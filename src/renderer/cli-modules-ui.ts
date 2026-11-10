@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 import type { AppApi } from '../preload/index.js';
 import type { CliSession } from '../main/cli-modules.js';
 import { createWorkspaceTerminal, type TerminalTransport } from './workspace-terminal.js';
@@ -91,7 +92,7 @@ export function createCliModulesUi(api: AppApi, hooks: {
       : t('Account status unavailable');
   }
   async function accountTerminal(id: 'claude' | 'codex', action: 'login' | 'logout'): Promise<void> {
-    if (action === 'logout' && !window.confirm(t('Sign out of the direct CLI account?'))) return;
+    if (action === 'logout' && !await askConfirm(t('Confirm'), t('Sign out of the direct CLI account?'))) return;
     const panel = accountPanels.get(id);
     if (!panel) return;
     for (const button of panel.buttons) button.disabled = true;
@@ -189,7 +190,7 @@ export function createCliModulesUi(api: AppApi, hooks: {
       finally { preview.disabled = false; }
     });
     apply.addEventListener('click', async () => {
-      if (!ticket || !window.confirm(t('Create a private backup and import compatible MarksClaw settings? Existing ZeroClaw profiles will be preserved.'))) return;
+      if (!ticket || !await askConfirm(t('Confirm'), t('Create a private backup and import compatible MarksClaw settings? Existing ZeroClaw profiles will be preserved.'))) return;
       const confirmed = ticket; ticket = ''; apply.hidden = true; preview.disabled = true;
       try {
         const reply = await api.upstreamMarksClawImport(confirmed);
@@ -341,8 +342,8 @@ export function createCliModulesUi(api: AppApi, hooks: {
         // External standalone binaries are not npm packages. Keep them untouched and
         // install a separately managed version; only a proven npm prefix can be updated in place.
         const action = state.installed ? (state.external && state.externalNpmWritable ? 'update-external' : 'update') : 'install';
-        if (action === 'update-external' && !window.confirm(t('Update the existing installation of {0} in place? This changes the CLI outside Chat Marks.', [NAMES[id]]))) return;
-        if (action !== 'update-external' && !window.confirm(
+        if (action === 'update-external' && !await askConfirm(t('Confirm'), t('Update the existing installation of {0} in place? This changes the CLI outside Chat Marks.', [NAMES[id]]))) return;
+        if (action !== 'update-external' && !await askConfirm(t('Confirm'),
           state.external
             ? t('Install {0} {1} in Chat Marks? Your existing external installation stays unchanged; the new version is used after current turns finish.', [NAMES[id], state.latest])
             : t('Install {0} {1}? Running answers continue; the new CLI is used after the turn finishes.', [NAMES[id], state.latest]))) return;

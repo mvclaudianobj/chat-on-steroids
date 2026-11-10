@@ -1,0 +1,9 @@
+Mesh-LLM v0.77.0 is an optional third-party executable distribution.
+
+The upstream project identifies its project license as Apache-2.0. This
+statement does not clear the native/runtime libraries bundled in the selected
+Linux archive. Their licenses and notices must be established from the SPDX
+SBOM for the exact artifact before Chat Marks enables installation.
+
+No upstream source, binary, runtime, model weights or third-party license text
+is copied into this repository by this notice.

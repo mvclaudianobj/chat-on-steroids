@@ -1,7 +1,10 @@
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { startWhatsAppWeb, disconnectWhatsAppWeb, getWhatsAppWebStatus, resumeWhatsAppWeb, stopWhatsAppWeb, WhatsAppPairingError } from './notification-whatsapp-web.js';
+import { requireMarksFeature } from './platform.js';
 import { startTelegramPairing, checkTelegramPairing, cancelTelegramPairing } from './notification-telegram-pair.js';
 import QRCode from 'qrcode';
-import { dialog, ipcMain, type BrowserWindow } from 'electron';
+import { dialog, type BrowserWindow } from 'electron';
 import { constants } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -79,14 +82,18 @@ async function importSettings(window: BrowserWindow): Promise<{ imported: boolea
 }
 export function registerNotificationCenterIpc(getWindow: () => BrowserWindow | null): void {
   async function applyWhatsAppSetting(): Promise<void> {
-    if ((await notificationSettings()).channels['whatsapp-web'].enabled) await resumeWhatsAppWeb();
+    const enabled = (await notificationSettings()).channels['whatsapp-web'].enabled;
+    requireMarkspanelAccess();
+    if (enabled) await resumeWhatsAppWeb();
     else await stopWhatsAppWeb();
   }
-  ipcMain.handle('marksNotify:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksNotify:request', async (event, payload: unknown) => {
     try {
       const window = getWindow();
       if (!window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || event.sender.isDestroyed()) throw new Error('Unauthorized notification request');
       const parsed = request.parse(payload);
+      if (parsed.action !== 'get' && parsed.action !== 'wa-status' && parsed.action !== 'wa-disconnect')
+        requireMarksFeature(parsed.action.startsWith('wa-') ? 'whatsapp' : 'notifications');
       let data: unknown;
       switch (parsed.action) {
         case 'get': data = await notificationView(); break;

@@ -8,6 +8,7 @@ import { logInfo, logWarn } from '../logger.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { listInputs } from './input.js';
 import { getSession, indexedSessions } from './store.js';
+import { isSessionProtectedByArchiveFamilyUndo } from './local-archive.js';
 
 const DAY_MS = 86_400_000;
 let running = false;
@@ -43,12 +44,17 @@ export async function sweepArchivedSessions(options: ArchiveRetentionSweep): Pro
   const pins = new Set(options.pinnedIds);
   let deleted = 0;
   for (const candidate of await options.sessions()) {
-    if (pins.has(candidate.id) || !eligibleArchivedSession(candidate, options.now, options.retentionDays)) continue;
+    if (pins.has(candidate.id) || isSessionProtectedByArchiveFamilyUndo(candidate.id, options.now) ||
+        !eligibleArchivedSession(candidate, options.now, options.retentionDays)) continue;
     const current = options.readSession ? await options.readSession(candidate.id) : candidate;
-    if (!current || pins.has(current.id) || !eligibleArchivedSession(current, options.now, options.retentionDays)) continue;
-    if ((current.conversationId && await options.protectedConversation(current.conversationId)) ||
-        await options.isBusy(current)) continue;
+    if (!current || pins.has(current.id) || isSessionProtectedByArchiveFamilyUndo(current.id, options.now) ||
+        !eligibleArchivedSession(current, options.now, options.retentionDays)) continue;
+    const protectedConversation = current.conversationId
+      ? await options.protectedConversation(current.conversationId) : false;
+    if (protectedConversation || isSessionProtectedByArchiveFamilyUndo(current.id, options.now) ||
+        await options.isBusy(current) || isSessionProtectedByArchiveFamilyUndo(current.id, options.now)) continue;
     try {
+      if (isSessionProtectedByArchiveFamilyUndo(current.id, options.now)) continue;
       await options.deleteSafely(current.id);
       options.log(`archive retention: deleted session ${current.id} after ${options.retentionDays} days`);
       deleted += 1;
@@ -100,7 +106,8 @@ export async function runArchiveRetentionSweep(deleteSafely: (id: string) => Pro
         // immediately before entering the shared destructive path.
         const latest = getConfig().ui;
         if (latest.archiveRetentionPinsReady !== true || (latest.archiveRetentionDays ?? 30) === 0 ||
-            (latest.archiveRetentionPins ?? []).includes(id)) throw new Error('retention settings or pins changed during scan');
+            (latest.archiveRetentionPins ?? []).includes(id) || isSessionProtectedByArchiveFamilyUndo(id))
+          throw new Error('retention settings, pins or reversible owner-family archive changed during scan');
         await deleteSafely(id);
       },
       log: logInfo

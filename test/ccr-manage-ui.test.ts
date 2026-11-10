@@ -1,3 +1,4 @@
+import { autoAnswerInAppDialog } from './helpers/inapp-confirm.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import type { CcrStatus } from '../src/shared/ccr-module.js';
@@ -9,6 +10,7 @@ const old = { document: globalThis.document, window: globalThis.window };
 beforeEach(() => {
   dom.window.document.querySelector('.appearance-content')!.replaceChildren();
   Object.assign(globalThis, { document: dom.window.document, window: dom.window });
+  autoAnswerInAppDialog(dom);
 });
 afterEach(() => { Object.assign(globalThis, old); });
 
@@ -80,6 +82,7 @@ it('a copy the user installed: "Using installed", update in place only when writ
   expect([shown('ccrStart'), shown('ccrStop'), shown('ccrRestart'), shown('ccrOpenUi')]).toEqual([false, true, true, true]);
   dom.window.confirm = vi.fn(() => false);
   $('ccrInstall').click();
+  await vi.waitFor(() => expect(dom.window.confirm).toHaveBeenCalled());
   expect(api.ccrInstall).not.toHaveBeenCalled();
   dom.window.confirm = vi.fn(() => true);
   $('ccrInstall').click();

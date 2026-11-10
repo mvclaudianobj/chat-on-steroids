@@ -9,11 +9,36 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [2.1.51.2] — Chat Marks integration of current community main
+## [2.1.51.8] — Protect schedules, queued messages and complete history search
 
-Carries the community updates after v2.1.51, including the scheduled chats list, full-history search, and Compact & Resume recovery after reload, while preserving Chat Marks identity and modules.
+- Keep damaged scheduled-run and outbox state from being treated as empty.
+- Restore full conversation search and global scheduled-message management.
+- Preserve unreadable credentials before saving a newly verified MarksPanel login.
 
-## [2.1.51] — Steps for you, a limit on busy chats, and Telegram
+## [2.1.51.7] — Keep settings and memories across the ChatMarks rename
+
+This local test candidate reuses the existing Chat On Steroids user profile when it is present, preserving Company coordinator assignments, Brain memories, sessions, credentials and installed CLI modules. It respects explicit profile paths and leaves both existing profile directories untouched.
+
+### Fixed
+
+- **Profile continuity:** packaged ChatMarks upgrades no longer strand user data under the old product name. Claude Code resolves from its existing module installation again, and missing tmux sessions can start from that installation.
+
+This is a local test build. Install it to verify the restored profile and Claude Code login; it is not a public production release.
+
+## [2.1.51.6] — Jarvis speech, session tools, Mixed Mode and chat responsiveness
+
+This local test candidate carries the integrated 2.1.51.29 code and restores the missing chat actions reported after 2.1.51.5.
+
+### Restored and improved
+
+- **Jarvis speech:** listen to an answer from its timeline action, pause/resume playback, and keep the configured local Piper voice available in chat as well as preview.
+- **Session import:** discover supported local session sources, preview the briefing, and import into a selected chat. The chat menu includes the restored continuation and compaction actions.
+- **Mixed Mode:** restores the user-configured handoff flow and its explicit activation/dispatch checks for evaluation.
+- **Chat responsiveness:** avoid unnecessary timeline layout scans while below the row cap and coalesce bursts of full state updates to the window.
+
+This is a local test build. Mixed Mode and the combined 2.1.51.29 integration have not received a production release review.
+
+## [2.1.51.29] — Steps for you, a limit on busy chats, and Telegram
 ChatGPT can now hand you a step it cannot do itself, you can limit how many chats work at once, and you can get your chat notifications in Telegram. Chats that get stuck after a Stop or a reload now end up where you expect, and the browser extension and ChatGPT's page share the app's look.
 
 ### 👉 After updating
@@ -43,7 +68,6 @@ ChatGPT can now hand you a step it cannot do itself, you can limit how many chat
 - **Tool calls find their chat.** Calls are matched to their chat through the proven ChatGPT session, so later calls in a long chat no longer end up unattributed.
 - **New chat tabs are followed** in your browser once the chat exists.
 - **Clear logs.** Who sent each Stop and each Goal or Loop switch is now in the log.
-- **The bundled OpenAI tunnel client** is updated to v0.0.20.
 
 ### 🛠 Fixed
 
@@ -52,165 +76,12 @@ ChatGPT can now hand you a step it cannot do itself, you can limit how many chat
 - Small layout fixes: the plugin offer in narrow windows, the folder choice in Related folders on one line, and the time of an answered step.
 - Text fixes in several languages in the extension popup.
 - Fewer false "chat closed" messages when a tab outlives its worker.
-- A damaged entry in a chat's saved bookmarks no longer hides the valid ones.
 - An answer that kept growing after a Stop that ChatGPT had not obeyed is no longer cut off after its first sentence in the app.
 - Tabs that an agent opens through the browser stay in the Chrome window it is already working in, instead of following the window you last clicked.
 - A chat no longer stays "working" for hours when ChatGPT's request keeps calling tools after the page reported its answer finished and then goes quiet: the app ends that turn again after 11 minutes.
 - Update downloads that are no longer needed are cleaned up without losing handoff receipts.
 
-## [2.1.48.3] — A reviewer for Goal steps, a theme that follows your system, and a question before the mouse and keyboard
-
-Goal can have a second chat check each step's file changes. The theme can follow your computer's light or dark mode, and the app can ask before a chat uses your mouse and keyboard. Ages read in days, weeks, months and years, tool rows speak your language, and sending recovers by itself in more situations.
-
-### 👉 After updating
-
-- Nothing to do. The browser extension updates itself once no chat is busy, now also while a message waits in the queue.
-
-### ✨ New
-
-- **Goal step reviewer.** Settings → Agents & automation → Review each Goal step's changes. While Goal runs, a reviewer worker reads what each step changed with the edit tools, and its findings go into the next step's message. A finding that starts with "BLOCKING:" pauses Goal and tells you why. It needs Sub-agents turned on, uses more of your ChatGPT usage, and is off by default.
-- **Same as system theme.** Settings → Appearance → Theme → Same as system follows your Mac's or Windows' light or dark mode, also when it switches while the app is open.
-- **Ask before using the mouse and keyboard.** On Home, under the permission to control the mouse and keyboard: Off (the default), Ask while I'm using the computer, or Always ask. A small question in the screen's corner asks before a step takes your mouse or keyboard, and never takes the focus; Go ahead lets that chat go on for up to 2 minutes, until you use the mouse or keyboard yourself. The same question also waits in the app's window, so you can answer it by keyboard.
-- **⌘K finds actions and settings.** While you type in ⌘K / Ctrl+K, a few matching actions (New chat, Find in chat, Terminal, Review …) and settings show under the chats.
-- **Jump between your messages.** Alt+↑ and Alt+↓ (⌥ on Mac) go to your previous and next message in a chat.
-
-### 💪 Better
-
-- **Ages read naturally.** The chat list says "2w", "3mo" or "1y" instead of "389h ago", in your language. Worker run times, background processes, tunnel uptime and countdowns follow the same rule: "3d 4h" or "2:05:30", never hundreds of hours or minutes.
-- **Diagnostics reports** say more about "Activity not attributed": where ChatGPT's page showed a request the app could not match.
-- **Tool rows in your language.** "Read", "Edited", "Ran", counts and times in a chat's tool rows are shown in your language, also in older chats.
-- **Dropping files** outlines the message box while you drag, and says the files will be attached.
-
-### 🛠 Fixed
-
-- **Sending into an existing chat** works again when ChatGPT's model menu lists every model of your account. It used to fail with "model unconfirmed".
-- **Adding a folder creates its ChatGPT Project again** on ChatGPT's new Projects page.
-- **The browser extension's self-update** no longer waits forever behind a message that only waits in the queue.
-- **A message you send just as you close the chat's tab** is sent instead of expiring.
-- **A chat tab that opened while you were offline** recovers by itself once you're back online, instead of every message to that chat expiring.
-- **The Quote button** no longer covers the Copy and Download buttons under a short answer.
-- **Goal and Loop with providers that don't support JSON schemas** (such as DeepSeek) work: the app falls back to a format the provider accepts instead of retrying the same refused request.
-- **A chat that recovered by itself** is no longer reloaded again by a late report about its old, failed turn.
-- **Diagnostics reports** no longer garble ordinary words such as "worker" when a project or chat has a short name like "Work".
-- **Workers in their own Git worktrees** start from a linked checkout whose repository is in another approved folder, and come back after a restart.
-- **Goal no longer waits for good** after a step whose progress note ChatGPT showed only once the step had finished.
-- **Ctrl+K / ⌘K** no longer opens chat search on top of another open window, such as What's New.
-- **A long task continued in fresh turns** no longer repeats the earlier turns' sentences in each later turn.
-
-
-### Chat Marks integration since 2.1.46.1 (2.1.47.1-1 through -9 QA candidates)
-
-- Includes all changes already merged into Marks base `4166f3a1`: native Jarvis voice and provider routing, Company/worker UX, notifications and WhatsApp bridge, archive and approval protections, local account and terminal login/clipboard fixes, SSH remote profiles, prompt persistence, CLI module UI, and browser/extension fixes.
-- Additional reviewed branches are part of this integration **by real Git merges**: `fix/marks-jarvis-voice-trigger` (`e38eca91`) for confirmed-answer speech, session-tail and Linux voice fallback, and `feat/marks-ccr-autoconfig` (`9b2447fb`) for ephemeral CCR UI token validation and backed-up CLIProxy routing.
-- The intermediate 2.1.47.1 builds were QA candidates, **not an official release**. The next planned release was **2.1.48.1**; 2.1.48.1 and 2.1.48.2 were tagged but never published (a pipeline time limit, then a Debian revision check), so the same scope ships as **2.1.48.3**. See `docs/release-notes/v2.1.48.3.md` for the consolidated release scope and verification limits.
-
-## [2.1.47.1] — Chat Marks integration of community 2.1.47
-
-- Preserves the upstream 2.1.47 features while integrating Chat Marks modules, desktop and mobile controls, approvals, and its established visual identity.
-- Local QA candidate; Android APK and real WhatsApp/ChatGPT host-grant confirmation require separate verification.
-
-## [2.1.46.1] — Chat Marks integration of community 2.1.46
-
-- Integrated upstream 2.1.46 into Chat Marks; see community changes and existing Marks releases below.
-
-## [2.1.45.3] — P0 technical testing candidate
-
-- **Technical Debian revision -4** adds local Archive / Archived / Restore for ordinary chats and completed workers. The archive hides rows from the main sidebar but preserves the same session ID, transcript, project association and pending jobs; guards refuse active/owner/approval/queued-worker sessions. It is separate from ChatGPT's remote worker archive queue.
-- Settings → Jarvis now explicitly presents normal ChatGPT (Chat Marks GPT), shows the selected chat and readiness, and offers an actionable microphone/setup path without requiring CLIProxy. Verified with a synthetic Electron STT → native confirmed turn → TTS.
-- Jarvis opt-in speech can submit the transcript through the currently selected native ChatGPT conversation and speaks only its confirmed matching turn; synthetic microphone and TTS validated.
-- External ChatGPT approval cards report stable observed dismissal or lack of confirmation. Dismissal is not proof of provider acceptance, and permanent host grants are not exposed by this app.
-- Company DEMO can be backed up and converted to an empty REAL workspace through explicit confirmation; broker-issued local conversation receipts are checked, but independent external worker attestation remains unavailable and automatic delegation stays disabled.
-- WhatsApp notification QR lifecycle, reconnect attempts and concurrent outbound notification deduplication tested with fake transport only; real pairing requires separate manual testing.
-- Archived entries are reversible only inside Chat Marks and do not change the remote ChatGPT archive state.
-- No production installation, account login, real WhatsApp connection, live microphone or external broker identity has been verified by this test build.
-
-## [2.1.45.2] — Chat Marks: Brain, Vault, Notifications and agents
-
-This release brings the community 2.1.45 improvements and the integrated Chat Marks modules into a single reviewed product revision.
-
-### Chat Marks
-
-- **Vault K:** encrypted local secret storage with controlled access, credential redaction, and actionable errors; notification credentials and optional SSH key passphrases are stored through the vault.
-- **Notification Center I:** dedicated Settings page with channel preferences, test sends, events, import/export of settings without credentials, vault-backed secrets, precise delivery errors and optional SMTP server certificate SHA-256 pinning.
-- **Brain H:** opt-in local SQLite memory, explicit `/recall` and `/remember`, read/search/save approvals; optional ai-memory, OpenViking and Marks API sources, agent-engine memory tools, and selective review/import of old MarksCode history. Memory providers and automated injection remain opt-in.
-- **Claude Code Router P:** managed module plus a per-chat choice between each Codex/Claude CLI account and the detected router, with real model identifiers. Codex and Claude Code CLI update/version management is available in Modules (U).
-- **Remote hosts L:** SSH host profiles, host-key confirmation, master-key setup via system SSH, reviewed import preview, project terminals and `remote_exec` with an explicit command approval.
-- **VMs N:** optional isolated Vagrant/Ansible lab foundation and host prerequisite checks. **Company O:** an agent company board/office prototype; executing a full autonomous organization is a later phase.
-- **Jarvis J/J2:** opt-in push-to-talk, CLIProxy chat routing and optional system TTS; Windows dictation and Linux microphone capture with a configured transcription engine, subject to local engine/CLIProxy availability.
-- **MarksClaw → ZeroClaw ZC:** preview and selective import of compatible profiles/agents with a private full backup, review of collisions, and imported agents disabled until enabled. Windows/WSL import is not implemented; credentials and sessions remain in the backup.
-- **Everyday chat improvements:** approvals from sub-agents appear in the app window; ZeroClaw has a dedicated page; the update notice follows the selected browser's extension; direct Codex/Claude routes preserve existing chat history as appropriate.
-
-### Community v2.1.45
-
-- Project chat groups, bookmarked answers and persistent unsent drafts; Review `.gitignore` actions; code blocks and terminal improvements, project usage CSV, optional Goal completion review, translated errors and Free-plan Compact & Resume improvements.
-
-## [2.1.45.1] — Chat Marks on community v2.1.45
-
-- Integrated the complete community 2.1.45 release with every Marks integration preserved (MarksPanel login, Marks modules and project terminals, CLIProxy module and chats, agent engines, the bridge instance, the dev profile, the extension build stamp, Chat Marks branding and icons, four-part release versions and Marks release links).
-- From the community: chat groups in a project's ⋯ menu; bookmarks on finished answers; drafts that survive a restart; Review can add untracked files to .gitignore; code blocks show their language, wrap and save as a file; send selected terminal output to the message box, and terminal tabs come back after a restart; Usage by project with Export CSV; Mark all as seen; optional Review Goal completion.
-- Also from the community: fewer ChatGPT permission prompts for the app's own connector; Goal and Loop see the chat's first message; Compact & Resume on the Free plan; the Windows Desktop connector refresh confirms with its full tool list; PowerShell tables return output; illustrations show in the app's copy of an answer; about 70 more error messages translated.
-
-### Chat Marks
-
-- **A route for each Codex and Claude Code chat.** Claude Code Router writes itself into `~/.claude/settings.json` and `~/.codex/config.toml`, so every Codex and Claude Code chat silently ran through the router. Each chat now has a route: the CLI's own account (direct, the default for new chats) or Claude Code Router, chosen in the composer when a router is detected and shown in the chat header. The app reads those files only and never writes them; the direct overrides apply only to the processes it starts. Existing chats keep the route they ran with. A Claude Code chat keeps its session when the route changes; a Codex chat starts a new thread on the other route and keeps its history.
-- **Real model names.** Model lists come from each route and show the concrete model with its version, as in `opus (claude-opus-5-5)` or `GPT-6.1-Sol (gpt-6.1-sol)`, instead of bare aliases or only the router's model.
-- **Direct Claude Code needs its own sign-in.** A direct Claude Code chat without an account of its own is refused before anything is sent and says to run `claude auth login`. Codex direct uses the CLI's ChatGPT account.
-- **ZeroClaw has its own page.** A ZeroClaw item right below Pets in the sidebar (shown while the module is enabled) opens a page with Status, Configure agent and Settings; Settings → Modules keeps install and update and links there.
-- **Configure agent draws.** The setup terminal opened with no height and was refused before it started; it now fills the page, terminal sizes are kept to what the app accepts, and when the setup ends the page says so and keeps its last output. ZeroClaw runs with private folder permissions, so its daemon no longer refuses `~/.zeroclaw/data` and exits before drawing.
-- **The right extension update notice.** The extension version the app reports now comes from the browser chosen for ChatGPT, so an older copy still running in another browser no longer asks you to update the built-in browser's extension.
-- **Pacote de homologação Marks (a detalhar):** cofre de segredos (K), notificações (I), Brain (H), módulo Claude Code Router, atualizações das CLIs (U), projetos remotos (L), VMs (N), empresa (O), Jarvis (J/J2) e importação do ZeroClaw (ZC).
-
-## [2.1.44.1] — Chat Marks on community v2.1.44
-
-- Integrated the complete community 2.1.44 release with every Marks integration preserved (MarksPanel login, Marks modules and project terminals, CLIProxy module and chats, agent engines, the bridge instance, the dev profile, the extension build stamp, branding and icons, and the four-part release version).
-- From the community: /image picture requests; keyboard shortcuts (Cmd/Ctrl+N new chat, Cmd/Ctrl+, Settings, Ctrl+Tab between chats, Esc twice to stop); /copy, /export and /find; copy a formula as LaTeX or MathML; hold to dictate on Windows; your own words for the automatic Continue; worker slots in the Sub-agents panel; an experimental stop-and-continue where ChatGPT offers no Send.
-- Also from the community: a message sent right after Stop goes out at once; finished sub-agent chats can be archived; "Keep plugin URLs across restarts" keeps the local port and says when it had to move; slow-starting sub-agents retry instead of giving up; gentler recovery while a page loads; and fixes for folder prompts outside a sub-agent run, refused chats, strict-trust notices, empty number fields, typed commands during an answer and Stop without a browser.
-- The blocked-chat notice in the extension now points to the chat's ⋯ menu → Release chat, as in the app.
-
-### Chat Marks
-
-- **Chats com motores próprios:** Codex, Claude Code, MarksCode e OpenCode 2.x integrados à interface de conversas, com projetos, sessões e ferramentas locais sujeitos às permissões existentes.
-- **ZeroClaw nas Configurações:** uma área própria para o módulo, separada das entradas de terminal dos outros motores.
-- **CLIProxy e identidade Marks:** acesso ao CLIProxy nos chats e módulos; ícones identificam os motores nas Configurações e no histórico das ferramentas.
-- **Consulta de versão OpenCode:** se o registro npm demorar a responder, a consulta não bloqueia o uso do módulo.
-- **Exclusividades preservadas:** login MarksPanel de sete dias, mascotes, ícones `icon_marks.png`, Skills/AI Hero e Marks Agency, atualizador do fork e sessões existentes.
-- **Plataformas:** instaladores Windows e Linux; alvos macOS permanecem pausados nesta revisão.
-
-## [2.1.43.2] — Chat with CLIProxy and a complete CLIProxyAPI module
-
-- **Chat with CLIProxy.** New chat → CLIProxy (or a project's menu → New CLIProxy chat in this project) opens a chat whose model runs through the local CLIProxyAPI, in the app's own chat screen: streamed answers, Stop, a model and reasoning choice per chat, history like any chat, and recovery of an answer cut off by a restart. It works in the chat's project with the app's local tools (read, search, edit, run commands), step by step, under the same folder, capability and command permissions as ChatGPT; edits and commands ask first unless the chat is set to run them automatically.
-- **CLIProxyAPI managed from Modules.** Installed and latest official versions, Install/Update from the official release with checksum verification, a confirmed repair so an existing service can save its settings, the console password stored once (the console opens signed in), and API keys you can create (saved for the CLIProxy chat) and revoke.
-- **Console sign-in fixed.** The module's status check called the management API without a password on every refresh; CLIProxyAPI counted each as a failed sign-in and locked 127.0.0.1 out for 30 minutes, so a correct password looked refused.
-- **New chat in every layout.** The Inbox layout's new chat button offers the same menu as the Projects sidebar.
-
-## [2.1.43.1] — Chat Marks on community v2.1.43
-
-- Integrated the complete community 2.1.43 release (sub-agent Activity, long turns that keep going, clearer Settings, the Whip pet and its fixes) with every Marks integration preserved: MarksPanel login, Marks modules and CLI sessions, Skills/AI Hero, the Marks pet, icons and branding.
-- Firefox: the fourth version part stays the Marks revision, so the add-on's update link names the whole Marks tag (v2.1.43.1). A Firefox-only build number is refused; a Firefox fix ships as the next Marks revision.
-- Linux menus, launchers and the taskbar show the Marks icon (a full hicolor size set instead of one 1024px file), and the Windows taskbar groups the window with its shortcut (AppUserModelId).
-- Setup recognizes the app's own four-part extension version (2.1.43.1); every version check now shares one pattern.
-- `npm run dev` uses its own profile and runs beside the installed app; `dev` and `build` rewrite the extension build stamp.
-- No macOS build for now: its release targets stay declared but disabled, so CI and releases run on Windows and Linux only (`MARKS_MACOS=true` re-enables the macOS UI checks).
-- AI Hero skills in the Book of Skills, dependency security updates, and new guard tests that fail when a merge brings back a three-number version check, a stale extension stamp or upstream branding in new UI text.
-
-## [2.1.42.1] — Chat Marks community v2.1.42 with Marks integrations preserved
-
-- Integrated the complete upstream 2.1.42 changes without dropping MarksPanel, Marks modules, custom icons, seven-day authentication or the native release fixes.
-- Added prompt recall, paragraph-level answer streaming and recovery/agent improvements from the upstream release.
-
-## [2.1.41.1] — Chat Marks integration with community v2.1.41
-
-- Brings upstream 2.1.41 chat editing, branching, sidebar and agent improvements into the Marks distribution.
-- Retains MarksPanel login, CLI modules and Marks branding, with updated desktop icons and seven-day session admission.
-
-## [2.1.40.1] — Marks modules and verified native packaging
-
-- Restored Marks module hooks and branding in the desktop renderer.
-- Repaired module initialization, navigation, project terminals and menus.
-- Aligned native smoke tests with MarksPanel login readiness and checked the Firefox signing probe independently from the release identity.
-- Rebuilt the Windows, Linux and macOS release candidate on all supported architectures with successful CI checks. Installation and runtime validation remain platform-specific.
-
-## [## [2.1.50] — Move chats between projects, and chats that keep going
+## [2.1.50] — Move chats between projects, and chats that keep going
 
 You can now move a chat into another project by dragging it or from its menu, with Undo. Long chats keep going in more situations: when a step is not picked up, the app keeps trying, tells you, and lets you continue with one click. The browser extension now updates itself even while long chats run, and very long chats no longer slow the app down.
 
@@ -2029,7 +1900,7 @@ Windows/macOS/Linux build matrix can be published under a fresh tag instead of t
 This is the post-2.0 hardening pass. It is unusually broad because it combines the reusable-worker
 rewrite, a live transcript/Goal investigation, session-store recovery work, the first Computer Use
 overhaul tranche, and an adversarial restart/race audit. The detailed engineering log is in
-`docs/archive/bughunt-2026-08-25.md`.
+`docs/bughunt-2026-08-25.md`.
 
 ### Added
 - **Workers are reusable ChatGPT conversations.** A worker that finishes normally now sleeps,
@@ -2249,7 +2120,7 @@ against the removed internals, or against the old pass-through behaviour, will n
   wrapper, and two dead MCP formatting exports.
 
 ### Fixed
-Full write-up, defect by defect, in `docs/archive/bughunt-follow-up-2026-08-24.md`. Credible leads that
+Full write-up, defect by defect, in `docs/bughunt-follow-up-2026-08-24.md`. Credible leads that
 were reviewed but not reproducible enough to fix are tracked privately rather than published, as
 `SECURITY.md` and the documentation rule in `AGENTS.md` require.
 
@@ -2354,8 +2225,8 @@ were reviewed but not reproducible enough to fix are tracked privately rather th
   worth spending a token on is asking it to think before it starts.
 
 ### Fixed
-Full write-up, with what each defect actually did, in `docs/archive/bug-audit-2026-08-23.md` and
-`docs/archive/bug-audit-2026-08-24.md` — the second pass audited the merged tree for ordering at the
+Full write-up, with what each defect actually did, in `docs/bug-audit-2026-08-23.md` and
+`docs/bug-audit-2026-08-24.md` — the second pass audited the merged tree for ordering at the
 crash, reload and navigation boundaries, where several of these were correct a second later and
 wrong at the moment a caller decides whether its operation happened.
 
@@ -3108,3 +2979,13 @@ Pre-public beta milestone.
 
 [1.9.5]: https://github.com/totec448-spec/chat-on-steroids/releases/tag/v1.9.5
 [1.9.4]: https://github.com/totec448-spec/chat-on-steroids/releases/tag/v1.9.4
+
+## 2.1.51.8
+
+- Protect scheduled-run and message outbox state from silent replacement after a damaged read.
+- Restore search across complete recorded conversations using bounded streaming reads.
+
+## 2.1.51.8
+
+- Protect scheduled-run and message outbox state from silent replacement after a damaged read.
+- Restore search across complete recorded conversations using bounded streaming reads.

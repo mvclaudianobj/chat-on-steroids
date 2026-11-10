@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApprovalGate } from '../src/main/agent-engine/approval.js';
+import { ApprovalGate, codexApprovalDecision } from '../src/main/agent-engine/approval.js';
 
 const request = {
   turnId: 'turn-1', toolCallId: 'call-1', tool: 'exec_command', summary: 'Run a local check',
@@ -7,6 +7,19 @@ const request = {
 };
 
 describe('engine approval retransmission', () => {
+  it('answers a narrowly scoped prefix as one native accept and caches only that exact request', async () => {
+    const gate = new ApprovalGate();
+    const pending = gate.request(request);
+    expect(gate.answer(gate.view()!.approvalId, 'prefix')).toBe(true);
+    expect(await pending).toBe('prefix');
+    expect(codexApprovalDecision('prefix')).toBe('accept');
+    expect(codexApprovalDecision('always')).toBe('accept');
+    expect(await gate.request(request)).toBe('prefix');
+    const newCommand = gate.request({ ...request, action: { command: 'git diff', cwd: '/tmp/synthetic' } });
+    expect(gate.view()).not.toBeNull();
+    gate.stop();
+    expect(await newCommand).toBe('stop');
+  });
   it('shows just one card for a repeated identical pending request and resolves both listeners once', async () => {
     const changed = vi.fn();
     const gate = new ApprovalGate(changed);

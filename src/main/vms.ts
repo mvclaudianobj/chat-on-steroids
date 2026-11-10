@@ -1,4 +1,6 @@
-import { app, ipcMain, type BrowserWindow } from 'electron';
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { app, type BrowserWindow } from 'electron';
+import { requireMarksFeature } from './platform.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -156,12 +158,13 @@ export function registerVmsIpc(getWindow: () => BrowserWindow | null): void {
     const target = getWindow();
     if (target && !target.isDestroyed()) target.webContents.send('marksVms:event', { ...state, log: [...state.log] });
   };
-  ipcMain.handle('marksVms:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksVms:request', async (event, payload: unknown) => {
     try {
       const target = getWindow();
       if (markspanelAccessBlocked() || !target || target.isDestroyed() || event.sender !== target.webContents || event.senderFrame !== target.webContents.mainFrame) throw new Error('Unauthorized window.');
       const data = request.parse(payload);
       if (data.action === 'view') return { ok: true, data: await view() };
+      if (data.action !== 'cancel') requireMarksFeature('vms');
       if (busy.has(data.name) && data.action !== 'cancel') throw new Error('VM operation in progress.');
       if (data.action === 'init') { await init(data.name, data.box, data.memory, data.cpus); return { ok: true, data: await view() }; }
       if (data.action === 'cancel') {

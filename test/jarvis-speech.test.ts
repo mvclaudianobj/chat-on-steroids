@@ -64,6 +64,77 @@ describe('Jarvis sentence splitting for streamed answers', () => {
 });
 
 describe('Jarvis speech queue', () => {
+  it('pauses the current segment without cancelling its provider group and resumes in order', async () => {
+    const played: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const pause = vi.fn();
+    const resume = vi.fn();
+    const drained = vi.fn();
+    const queue = new JarvisSpeechQueue<string>({
+      synthesize: async text => text,
+      play: async text => { played.push(text); const gate = deferred(); gates.set(text, gate); await gate.promise; },
+      pause, resume
+    }, { drained });
+    queue.enqueue(['First.', 'Second.', 'Third.'], 'native-turn');
+    await vi.waitFor(() => expect(played).toEqual(['First.']));
+    queue.pause();
+    expect(queue.paused).toBe(true);
+    expect(pause).toHaveBeenCalledOnce();
+    gates.get('First.')!.resolve(); await tick();
+    expect(played).toEqual(['First.']);
+    expect(drained).not.toHaveBeenCalled();
+    queue.resume();
+    expect(queue.paused).toBe(false);
+    expect(resume).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.']));
+    gates.get('Second.')!.resolve(); await tick();
+    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.', 'Third.']));
+    gates.get('Third.')!.resolve();
+    await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+    expect(played).toEqual(['First.', 'Second.', 'Third.']);
+  });
+
+  it('revokes a paused generation and cannot resume stale synthesis after stop', async () => {
+    const late = deferred();
+    const played: string[] = [];
+    const queue = new JarvisSpeechQueue<string>({
+      synthesize: async text => { if (text === 'Old.') await late.promise; return text; },
+      play: async (text, signal) => { played.push(text); await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); },
+      pause: vi.fn(), resume: vi.fn()
+    });
+    queue.enqueue(['Old.']); await tick();
+    queue.pause(); expect(queue.paused).toBe(true);
+    queue.stop(); expect(queue.paused).toBe(false);
+    late.resolve(); await tick();
+    queue.resume(); await tick();
+    expect(played).toEqual([]);
+    queue.enqueue(['New.']);
+    await vi.waitFor(() => expect(played).toEqual(['New.']));
+    queue.stop();
+  });
+
+  it('keeps per-request provider groups when manual speech joins the active queue', async () => {
+    const seen: Array<[string, string | undefined]> = [];
+    const holds = new Map<string, ReturnType<typeof deferred>>();
+    const queue = new JarvisSpeechQueue<string>({
+      synthesize: async (text, _signal, group) => { seen.push([text, group]); return text; },
+      play: async text => { const gate = deferred(); holds.set(text, gate); await gate.promise; }
+    });
+    queue.enqueue(['Automática 1.', 'Automática 2.', 'Automática 3.'], 'original');
+    await tick();
+    queue.enqueue(['Manual 1.'], 'manual');
+    await tick();
+    expect(seen.slice(0, 3)).toEqual([
+      ['Automática 1.', 'original'], ['Automática 2.', 'original'], ['Automática 3.', 'original']
+    ]);
+    for (const text of ['Automática 1.', 'Automática 2.', 'Automática 3.', 'Manual 1.']) {
+      await vi.waitFor(() => expect(holds.has(text)).toBe(true));
+      holds.get(text)!.resolve();
+      await tick();
+    }
+    expect(seen.at(-1)).toEqual(['Manual 1.', 'manual']);
+    expect(queue.speaking).toBe(false);
+  });
   it('recovers from synchronous synthesis failure and continues later sentences without stalling', async () => {
     const played: string[] = [];
     const errors: string[] = [];
@@ -78,7 +149,7 @@ describe('Jarvis speech queue', () => {
     queue.enqueue(['Falha.', 'Recuperada.']);
     await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
     expect(played).toEqual(['Recuperada.']);
-    expect(errors).toHaveLength(1);
+    expect(errors).toHaveLength(3);
   });
   it('primes two future TTS segments during the first playback to avoid a synthesis gap before the third', async () => {
     const timeline: string[] = [];
@@ -190,10 +261,38 @@ describe('Jarvis speech queue', () => {
       synthesize: async text => { if (text === 'bad.') throw new Error('nope'); return text; },
       play: async text => { played.push(text); }
     }, { error });
+    // A permanently failed item exhausts both retries before later items play.
     queue.enqueue(['bad.', 'good.']);
-    await tick(20);
+    await vi.waitFor(() => expect(played).toEqual(['good.']));
     expect(played).toEqual(['good.']);
-    expect(error).toHaveBeenCalledWith(expect.any(Error), 'bad.');
+    expect(error).toHaveBeenCalledTimes(3);
+    expect(error).toHaveBeenLastCalledWith(expect.any(Error), 'bad.', {
+      stage: 'synthesize', segment: 1, attempt: 3, retrying: false
+    });
+  });
+
+  it('speaks all eight segments when the response is complete and retries playback of segment six twice', async () => {
+    const played: string[] = [];
+    const failures: Array<{ stage: string; segment: number; attempt: number; retrying: boolean }> = [];
+    const attempts = new Map<string, number>();
+    const drained = vi.fn();
+    const queue = new JarvisSpeechQueue<string>({
+      synthesize: async text => text,
+      play: async text => {
+        const attempt = (attempts.get(text) ?? 0) + 1;
+        attempts.set(text, attempt);
+        if (text === '6.' && attempt < 3) throw new Error('synthetic playback failure');
+        played.push(text);
+      }
+    }, { drained, error: (_error, _text, detail) => failures.push(detail) });
+    queue.enqueue(Array.from({ length: 8 }, (_, index) => `${index + 1}.`));
+    await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+    expect(played).toEqual(['1.', '2.', '3.', '4.', '5.', '6.', '7.', '8.']);
+    expect(attempts.get('6.')).toBe(3);
+    expect(failures).toEqual([
+      { stage: 'play', segment: 6, attempt: 1, retrying: true },
+      { stage: 'play', segment: 6, attempt: 2, retrying: true }
+    ]);
   });
 });
 

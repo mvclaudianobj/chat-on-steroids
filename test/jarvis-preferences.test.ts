@@ -3,7 +3,7 @@ import { parseJarvisPreferences } from '../src/renderer/jarvis.js';
 import { jarvisVoiceSttReady, JARVIS_VOICE_PRESETS } from '../src/shared/jarvis-voice.js';
 
 const provider = { baseUrl: '', sttMode: 'transcriptions', sttModel: '', ttsModel: '', voice: '' };
-const base = { enabled: false, key: 'F8', language: '', tts: false, voice: '', engine: 'auto', audioModel: '', ttsEngine: 'auto', continuous: false, earcons: true, provider,
+const base = { enabled: false, key: 'F8', language: '', tts: false, voice: '', engine: 'auto', audioModel: '', ttsEngine: 'auto', studioVoice: '', studioStt: false, continuous: false, earcons: true, provider,
   routing: { mode: 'off', g4f: [
     { baseUrl: '', ttsModel: 'gpt-4o-mini-tts', voice: 'alloy' },
     { baseUrl: '', ttsModel: 'gpt-4o-mini-tts', voice: 'alloy' }
@@ -18,6 +18,13 @@ describe('Jarvis preference admission', () => {
       ...base, enabled: true, language: 'pt-BRscript', voice: 'a'.repeat(120)
     });
     expect(parseJarvisPreferences({ key: 'F10', tts: true }).key).toBe('F10');
+  });
+  it('accepts an explicit local VoiceStudio choice and rejects unsafe cloned voice identifiers', () => {
+    expect(parseJarvisPreferences({ ttsEngine: 'voice-studio', studioStt: true, studioVoice: 'sample-voice-1' })).toMatchObject({
+      ttsEngine: 'voice-studio', studioStt: true, studioVoice: 'sample-voice-1'
+    });
+    expect(parseJarvisPreferences({ studioVoice: '../private' }).studioVoice).toBe('');
+    expect(parseJarvisPreferences({ studioVoice: '<script>' }).studioVoice).toBe('');
   });
   it('moves J1/J2 saved defaults to the provider-first order but keeps an explicit J3 choice', () => {
     expect(parseJarvisPreferences({ engine: 'cliproxy' }).engine).toBe('auto');

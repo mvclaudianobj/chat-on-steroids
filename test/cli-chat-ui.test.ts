@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { createCliModulesUi } from '../src/renderer/cli-modules-ui.js';
+import { autoAnswerInAppDialog } from './helpers/inapp-confirm.js';
 
 const dom = new JSDOM(`<!doctype html>
   <div class="app"><div id="sidebarPrimary"><button id="newChat" type="button">New chat</button><button id="sidebarPets" data-sidebar-page="pets" type="button">Pets</button></div><details id="chatsSection"></details>
@@ -20,7 +21,10 @@ const oldCancelAnimationFrame = globalThis.cancelAnimationFrame;
 const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000000');
 
 beforeEach(() => {
+  autoAnswerInAppDialog(dom);
   dom.window.document.body.innerHTML = bodyMarkup;
+  // Renderer tests use an explicit fixture instead of the real Electron preload.
+  Object.assign(dom.window, { api: { onAgentOutput: () => () => undefined } });
   dom.window.matchMedia = (() => ({ matches: false, media: '', onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false })) as typeof dom.window.matchMedia;
   dom.window.requestAnimationFrame = callback => dom.window.setTimeout(() => callback(Date.now()), 0);
   dom.window.cancelAnimationFrame = handle => dom.window.clearTimeout(handle);

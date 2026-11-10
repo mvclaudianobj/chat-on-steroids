@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildSshHostArgs, deleteRemoteHost, importRemoteHosts, listRemoteHosts, normalizeHost, parseRemoteTargets, previewRemoteTargets, remoteHostsFileForTests, saveRemoteHost } from '../src/main/remote/hosts.js';
+import { buildSshHostArgs, deleteRemoteHost, importRemoteHosts, listRemoteHosts, listRemovedHosts, restoreRemoteHost, REMOVED_HOST_RETENTION_MS, normalizeHost, parseRemoteTargets, previewRemoteTargets, remoteHostsFileForTests, saveRemoteHost } from '../src/main/remote/hosts.js';
 import { decideRemoteApproval, remoteApprovals, requestRemoteApproval, resetRemoteApprovals, revokeRemoteChat } from '../src/main/remote/approval.js';
 
 let directory: string;
@@ -18,6 +18,25 @@ it('persists metadata without secret fields, serializes writes and rejects dupli
   expect(await readFile(path.join(directory, 'hosts.json'), 'utf8')).not.toContain('synthetic-password');
   await deleteRemoteHost(first.id);
   expect((await listRemoteHosts()).map(row => row.name)).toEqual(['Other']);
+});
+it('retains removed host identity for seven days and restores the same id without changing projects',async()=>{
+  const first=await saveRemoteHost(fixture);
+  const removed=await deleteRemoteHost(first.id);
+  expect(removed.profile).toEqual(first);
+  expect(await listRemoteHosts()).toEqual([]);
+  expect(await listRemovedHosts(removed.removedAt+REMOVED_HOST_RETENTION_MS-1)).toHaveLength(1);
+  expect(await listRemovedHosts(removed.removedAt+REMOVED_HOST_RETENTION_MS)).toEqual([]);
+  await expect(saveRemoteHost({...fixture,name:'new label'})).rejects.toThrow('Restore the removed host');
+  expect(await restoreRemoteHost(first.id)).toEqual(first);
+  expect(await listRemoteHosts()).toEqual([first]);
+  expect(await listRemovedHosts()).toEqual([]);
+});
+it('does not allow identity reuse by changing endpoint and blocks duplicate host names',async()=>{
+  const first=await saveRemoteHost(fixture);
+  await deleteRemoteHost(first.id);
+  await expect(saveRemoteHost({...first,host:'other.example'})).rejects.toThrow('identity');
+  await saveRemoteHost({...fixture,name:'Lab',host:'other.example'});
+  await expect(restoreRemoteHost(first.id)).rejects.toThrow('already exists');
 });
 
 it('previews an original file without changing its bytes or importing credentials', async () => {
@@ -44,6 +63,16 @@ it('imports atomically when a later profile collides with an existing name', asy
   expect((await listRemoteHosts()).map(row => row.name)).toEqual(['Lab']);
 });
 
+it('rejects imports of a removed host endpoint instead of orphaning its old identity',async()=>{
+  const first=await saveRemoteHost(fixture);
+  await deleteRemoteHost(first.id);
+  const incoming=parseRemoteTargets(JSON.stringify([{...fixture,name:'Lab imported'}]));
+  await expect(importRemoteHosts(incoming)).rejects.toThrow(/Restore|removed host/i);
+  expect(await listRemoteHosts()).toEqual([]);
+  expect((await listRemovedHosts())[0]?.profile.id).toBe(first.id);
+  expect((await restoreRemoteHost(first.id)).id).toBe(first.id);
+});
+
 it.each(['ssh', 'winrm', 'powershell', 'whm', 'custom'] as const)('prepares %s profiles but only builds SSH invocations', type => {
   const profile = normalizeHost({ ...fixture, type });
   if (type !== 'ssh') { expect(() => buildSshHostArgs(profile, 'hostname')).toThrow('not available'); return; }
@@ -60,6 +89,54 @@ it('rejects option injection, invalid users and NUL commands', () => {
     expect(() => normalizeHost({ ...fixture, ...patch })).toThrow();
   }
   expect(() => buildSshHostArgs(normalizeHost(fixture), 'echo\0bad')).toThrow();
+});
+
+it.each(['marks1', 'MARKS12', 'marks999', 'marks-coo', 'MARKS-CTO', 'marks-cqo', 'marks-cio', 'marks-cpo', 'marks-cko', 'marks-cco', 'marks-anyrole'])(
+  'refuses reserved Company name %s on new host save', async name => {
+    await expect(saveRemoteHost({ ...fixture, name })).rejects.toThrow(/reserved for Company employees/);
+    expect(await listRemoteHosts()).toEqual([]);
+  }
+);
+
+it('rejects renaming an existing host to a seat or role and preserves its saved identity', async () => {
+  const saved = await saveRemoteHost({ ...fixture, name: 'server1' });
+  for (const name of ['MARKS2', 'marks-cto']) {
+    await expect(saveRemoteHost({ ...saved, name })).rejects.toThrow(/reserved for Company employees/);
+    expect(await listRemoteHosts()).toEqual([saved]);
+  }
+  await saveRemoteHost({ ...saved, name: 'server2' });
+  expect((await listRemoteHosts())[0]).toMatchObject({ id: saved.id, name: 'server2' });
+});
+
+it('rejects a reserved host in atomic imports without affecting existing profiles', async () => {
+  const saved = await saveRemoteHost({ ...fixture, name: 'server1' });
+  const candidates = parseRemoteTargets(JSON.stringify([
+    { ...fixture, name: 'server3', host: 'other.example' },
+    { ...fixture, name: 'mArKs-CpO', host: 'role.example' }
+  ]));
+  await expect(importRemoteHosts(candidates)).rejects.toThrow(/reserved for Company employees/);
+  expect(await listRemoteHosts()).toEqual([saved]);
+});
+
+it('keeps legacy reserved profiles operational, updates by the same identity and lets them be renamed or restored', async () => {
+  const legacy = { ...fixture, name: 'MARKS4', id: '11111111-1111-4111-8111-111111111111' };
+  await writeFile(path.join(directory, 'hosts.json'), JSON.stringify([legacy]));
+  expect(await listRemoteHosts()).toEqual([legacy]);
+  // Updating an existing legacy ID (including endpoint changes) keeps identity stable.
+  expect(await saveRemoteHost({ ...legacy, port: 2201 })).toMatchObject({ ...legacy, port: 2201 });
+  expect(await listRemoteHosts()).toHaveLength(1);
+  await expect(saveRemoteHost({ ...legacy, id: '22222222-2222-4222-8222-222222222222' }))
+    .rejects.toThrow(/reserved for Company employees/);
+  await expect(saveRemoteHost({ ...legacy, name: 'marks-cto' })).rejects.toThrow(/reserved for Company employees/);
+  await expect(saveRemoteHost({ ...legacy, name: 'marks4' })).rejects.toThrow(/reserved for Company employees/);
+  await expect(saveRemoteHost({ ...fixture, name: 'MARKS4' })).rejects.toThrow(/reserved for Company employees/);
+  await deleteRemoteHost(legacy.id);
+  await expect(saveRemoteHost(legacy)).rejects.toThrow(/reserved for Company employees/);
+  expect(await restoreRemoteHost(legacy.id)).toEqual({ ...legacy, port: 2201 });
+  expect(await listRemoteHosts()).toEqual([{ ...legacy, port: 2201 }]);
+  const renamed = await saveRemoteHost({ ...legacy, port: 2201, name: 'server4' });
+  expect(renamed.id).toBe(legacy.id);
+  expect(await listRemoteHosts()).toEqual([renamed]);
 });
 
 it('requires an exact one-time decision and isolates then revokes chat grants', async () => {

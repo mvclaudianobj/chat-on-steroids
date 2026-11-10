@@ -1244,6 +1244,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     let offered = true;
     h.fetch.mockImplementation(async (input) => ({ ok: true, status: 200, json: async () => {
       if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true, model: 'gpt-5.6-sol', reasoningEffort: 'medium' } : null;
       offered = false;
       return { ok: true, placement, inputs: [], background: true };
@@ -1262,6 +1263,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     let offered = true, live = true;
     h.fetch.mockImplementation(async input => ({ ok: true, status: 200, json: async () => {
       if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true } : null; offered = false;
       return { ok: true, placement, commandIds: live ? [firstId] : [], inputs: [], background: true };
     } }));

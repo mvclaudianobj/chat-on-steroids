@@ -1,8 +1,10 @@
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { expectPrivateMode } from './helpers.js';
 import { createRequire } from 'node:module';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createWhatsAppDuplex } from '../src/main/whatsapp-duplex.js';
 // Baileys stores key bytes via BufferJSON ({ type: 'Buffer', data: base64 }).
 const fakeKey = { type: 'Buffer', data: Buffer.alloc(32, 1).toString('base64') };
 const pairedCreds = (registered = false) => ({
@@ -15,7 +17,7 @@ const pairedCreds = (registered = false) => ({
   account: { details: fakeKey, accountSignature: fakeKey, deviceSignature: fakeKey }
 });
 const mocks = vi.hoisted(() => ({
-  directory: '', startError: null as Error | null, authError: null as Error | null, authStuck: false, authCalls: 0, saveStarted: false, saveBarrier: null as Promise<void> | null, registered: false,
+  directory: '', lid: null as string | null, startError: null as Error | null, authError: null as Error | null, authStuck: false, authCalls: 0, saveStarted: false, saveBarrier: null as Promise<void> | null, registered: false,
   sockets: [] as Array<{ ev: import('node:events').EventEmitter; ws: { close: ReturnType<typeof vi.fn> }; sendMessage: ReturnType<typeof vi.fn>; logout: ReturnType<typeof vi.fn> }>
 }));
 it('uses the named socket factory exported by the actual Baileys CommonJS entry', () => {
@@ -45,7 +47,7 @@ vi.mock('@whiskeysockets/baileys', async () => {
       if (mocks.authError) throw mocks.authError;
       if (mocks.authStuck) return new Promise(() => undefined);
       return {
-      state: { creds: mocks.registered ? { registered: true, me: { id: 'synthetic@s.whatsapp.net' } } : { registered: false } }, saveCreds: vi.fn(async () => {
+      state: { creds: mocks.registered ? { registered: true, me: { id: '5511999999999:3@s.whatsapp.net', ...(mocks.lid ? { lid: mocks.lid } : {}) } } : { registered: false } }, saveCreds: vi.fn(async () => {
         mocks.saveStarted = true;
         if (mocks.saveBarrier) await mocks.saveBarrier;
         await fs.writeFile(path.join(dir, 'creds.json'), JSON.stringify(mocks.registered ? pairedCreds(true) : { synthetic: true, registered: false }));
@@ -65,6 +67,7 @@ beforeEach(async () => {
   mocks.saveStarted = false;
   mocks.saveBarrier = null;
   mocks.registered = false;
+  mocks.lid = null;
   logs.info.mockClear(); logs.warn.mockClear();
   vi.resetModules();
   web = await import('../src/main/notification-whatsapp-web.js');
@@ -115,13 +118,11 @@ it('connects, emits pairing QR without real network and sends to a validated JID
   expect(await web.startWhatsAppWeb()).toMatchObject({ state: 'connecting' });
   const sock = mocks.sockets.at(-1)!;
   const dir = path.join(mocks.directory, 'notifications', 'whatsapp-web');
-  if (process.platform !== 'win32') expect((await fs.stat(dir)).mode & 0o777).toBe(0o700);
+  expectPrivateMode(await fs.stat(dir), 0o700);
   sock.ev.emit('connection.update', { qr: 'fake-qr-text' });
   expect(await web.getWhatsAppWebStatus()).toMatchObject({ state: 'qr', qr: 'fake-qr-text' });
   sock.ev.emit('creds.update', {});
-  const creds = path.join(dir, 'creds.json');
-  await vi.waitFor(async () => expect(await fs.stat(creds).then(() => true, () => false)).toBe(true));
-  if (process.platform !== 'win32') expect((await fs.stat(creds)).mode & 0o777).toBe(0o600);
+  await vi.waitFor(async () => expectPrivateMode(await fs.stat(path.join(dir, 'creds.json')), 0o600));
   sock.ev.emit('connection.update', { connection: 'open' });
   expect(await web.getWhatsAppWebStatus()).toMatchObject({ state: 'connected' });
   await web.sendWhatsAppWeb('5511999999999', 'synthetic notice');
@@ -193,6 +194,55 @@ it('accepts only live direct text from other numbered users and never its own or
   sock.ev.emit('messages.upsert', { type: 'notify', messages: [message('5511999999999@s.whatsapp.net')] });
   expect(inbound).toHaveBeenCalledTimes(1);
 });
+it('FAIL-FIRST: accepts only its own PN self-chat approval replies, never echoes, commands to others, or group sends', async () => {
+  mocks.registered = true;
+  const inbound = vi.fn(async () => undefined);
+  web.setWhatsAppWebInbound(inbound);
+  await web.startWhatsAppWeb();
+  const sock = mocks.sockets.at(-1)!;
+  sock.ev.emit('connection.update', { connection: 'open' });
+  const own = (id: string, remoteJid: string, text: string) => ({
+    key: { id, remoteJid, fromMe: true }, message: { conversation: text }
+  });
+  sock.sendMessage.mockResolvedValueOnce({ key: { id: 'synthetic-outbound', remoteJid: '5511999999999@s.whatsapp.net', fromMe: true } });
+  await web.sendWhatsAppWeb('5511999999999', 'Aviso de aprovação sintético');
+  sock.ev.emit('messages.upsert', { type:'notify', messages: [
+    own('synthetic-outbound', '5511999999999@s.whatsapp.net', 'aprovar 8689'),
+    own('unrelated', '5511888888888@s.whatsapp.net', 'aprovar 8689'),
+    own('group', '5511999999999@g.us', 'aprovar 8689'),
+    own('self-other-command', '5511999999999@s.whatsapp.net', '/menu'),
+    own('self-prose', '5511999999999@s.whatsapp.net', 'aprovar 8689 e continue'),
+    own('self-approve', '5511999999999@s.whatsapp.net', 'aprovar 8689'),
+    own('self-deny', '5511999999999@s.whatsapp.net', 'negar 1')
+  ] });
+  expect(inbound.mock.calls).toEqual([
+    ['5511999999999', 'self-approve', 'aprovar 8689'],
+    ['5511999999999', 'self-deny', 'negar 1']
+  ]);
+  expect(logs.info.mock.calls.join(' ')).not.toContain('8689');
+});
+it('FAIL-FIRST: reconnects the approval listener on a newly authenticated socket after auto close', async () => {
+  mocks.registered = true;
+  const inbound = vi.fn(async () => undefined);
+  web.setWhatsAppWebInbound(inbound);
+  await web.startWhatsAppWeb();
+  const first = mocks.sockets.at(-1)!;
+  first.ev.emit('connection.update', { connection: 'open' });
+  first.ev.emit('messages.upsert', { type:'notify', messages: [
+    { key: { id:'pre-reconnect', remoteJid:'5511999999999@s.whatsapp.net', fromMe:true }, message:{ conversation:'aprovar 8689' } }
+  ] });
+  await web.stopWhatsAppWeb();
+  await web.startWhatsAppWeb();
+  const second = mocks.sockets.at(-1)!;
+  second.ev.emit('connection.update', { connection: 'open' });
+  first.ev.emit('messages.upsert', { type:'notify', messages: [
+    { key: { id:'old-socket', remoteJid:'5511999999999@s.whatsapp.net', fromMe:true }, message:{ conversation:'aprovar 8689' } }
+  ] });
+  second.ev.emit('messages.upsert', { type:'notify', messages: [
+    { key: { id:'new-socket', remoteJid:'5511999999999@s.whatsapp.net', fromMe:true }, message:{ conversation:'aprovar 8689' } }
+  ] });
+  expect((inbound.mock.calls as unknown as Array<[string,string,string]>).map(call=>call[1])).toEqual(['pre-reconnect','new-socket']);
+});
 it('resolves a LID direct message via its Baileys PN alternate, never via the LID digits or group participant', async () => {
   const inbound = vi.fn(async () => undefined);
   web.setWhatsAppWebInbound(inbound);
@@ -239,10 +289,8 @@ it('hardens legacy WhatsApp auth metadata before connecting without replacing fi
   await fs.chmod(creds, 0o664);
   await fs.chmod(legacy, 0o664);
   await web.startWhatsAppWeb();
-  if (process.platform !== 'win32') {
-    expect((await fs.stat(creds)).mode & 0o777).toBe(0o600);
-    expect((await fs.stat(legacy)).mode & 0o777).toBe(0o600);
-  }
+  expectPrivateMode(await fs.stat(creds), 0o600);
+  expectPrivateMode(await fs.stat(legacy), 0o600);
   expect(await fs.readFile(creds, 'utf8')).toBe('{"synthetic":true}');
   expect(await fs.readFile(legacy, 'utf8')).toBe('{"synthetic":"legacy"}');
 });
@@ -296,6 +344,10 @@ it('does not mark a live WhatsApp socket as storage unavailable when a session k
   const dir = path.join(mocks.directory, 'notifications', 'whatsapp-web');
   const transient = path.join(dir, 'transient-session.json');
   await fs.writeFile(transient, '{"synthetic":true}');
+  // The auth sweep only chmods insecure metadata. A restrictive process umask
+  // creates this fixture as 0600 and would never exercise the ENOENT race.
+  await fs.chmod(transient, 0o664);
+  expect((await fs.lstat(transient)).mode & 0o777).toBe(0o664);
   const original = fs.chmod.bind(fs);
   let vanished = false;
   const spy = vi.spyOn(fs, 'chmod').mockImplementation(async (file, mode) => {
@@ -477,6 +529,40 @@ it('does not restart a persisted WhatsApp session after shutdown wins a delayed 
   expect(await web.getWhatsAppWebStatus()).toEqual({ state: 'disconnected' });
 });
 
+it('fails closed if the socket refuses to close during strict MarksPanel suspension', async () => {
+  await web.startWhatsAppWeb();
+  expect(mocks.sockets).toHaveLength(1);
+  mocks.sockets[0]!.ws.close.mockRejectedValueOnce(new Error('synthetic socket close failure'));
+  await expect(web.stopWhatsAppWeb({ strict: true })).rejects.toThrow('teardown not confirmed');
+  expect(await web.getWhatsAppWebStatus()).toEqual({ state: 'disconnected' });
+});
+
+it('waits for an older socket close across reconnect before strict auth recovery can succeed', async () => {
+  await web.startWhatsAppWeb();
+  const first = mocks.sockets[0]!;
+  first.ev.emit('connection.update', { connection: 'open' });
+  let release!: () => void;
+  const oldClose = new Promise<void>(resolve => { release = resolve; });
+  first.ws.close.mockImplementationOnce(() => oldClose);
+  vi.useFakeTimers();
+  try {
+    first.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: new Error('synthetic drop') } });
+    await vi.advanceTimersByTimeAsync(9_200);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(mocks.sockets).toHaveLength(2), { timeout: 3_000 });
+    let settled = false;
+    const stopping = web.stopWhatsAppWeb({ strict: true }).then(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(settled).toBe(false);
+    release();
+    await stopping;
+    expect(settled).toBe(true);
+  } finally {
+    release();
+    vi.useRealTimers();
+  }
+});
+
 it('does not reconnect when shutdown supersedes an in-flight startup credential read', async () => {
   const dir = path.join(mocks.directory, 'notifications', 'whatsapp-web');
   await fs.mkdir(dir, { recursive: true });
@@ -606,11 +692,17 @@ it('classifies an authentication initialization timeout and allows another attem
 it('refuses a session directory symlink without inspecting its target', async () => {
   const target = path.join(mocks.directory, 'private-unrelated');
   await fs.mkdir(target);
+  // Give the unrelated directory a known, distinct mode; mkdir inherits umask
+  // and may already create 0700, making the original negative test meaningless.
+  await fs.chmod(target, 0o755);
+  const canary = path.join(target, 'untouched.txt');
+  await fs.writeFile(canary, 'unrelated synthetic content');
   await fs.mkdir(path.join(mocks.directory, 'notifications'));
   await fs.symlink(target, path.join(mocks.directory, 'notifications', 'whatsapp-web'));
   await expect(web.startWhatsAppWeb()).rejects.toMatchObject({ issue: 'storage_unavailable' });
   expect(mocks.sockets).toHaveLength(0);
-  if (process.platform !== 'win32') expect((await fs.stat(target)).mode & 0o777).not.toBe(0o700);
+  expect((await fs.stat(target)).mode & 0o777).toBe(0o755);
+  expect(await fs.readFile(canary, 'utf8')).toBe('unrelated synthetic content');
 });
 
 it('uses one socket for concurrent start requests and one socket on retry', async () => {
@@ -676,4 +768,102 @@ it('recovers a registered session when its socket never reaches open or close', 
     mocks.sockets[1]!.ev.emit('connection.update', { connection: 'open' });
     expect(await web.getWhatsAppWebStatus()).toMatchObject({ state: 'connected', stage: 'ready' });
   } finally { vi.useRealTimers(); }
+});
+
+describe('WA-APPROVE-2: self-chat approval replies reach the exact card through the app duplex', () => {
+  const OWN_PN = '5511999999999';
+  const OWN_LID = '123456789012345';
+  async function wired() {
+    mocks.registered = true;
+    mocks.lid = `${OWN_LID}:81@lid`;
+    const answer = vi.fn((_c: string, _k: string, _choice: 'allow' | 'deny') => ({ ok: true as const }));
+    let saved: unknown = null;
+    const duplexLog = vi.fn();
+    const duplex = createWhatsAppDuplex({
+      allowed: async () => [OWN_PN, '5511777777777'], sessions: async () => [], active: async () => null,
+      sendText: async (number, text) => { await web.sendWhatsAppWeb(number, text); },
+      send: async () => ({ id: 'never', state: 'queued' }),
+      approvals: () => [{ conversationId: 'chat-x', cardId: 'card-x', title: 'Solicitação', allow: true, outcome: null }],
+      answer, latest: async () => null, delivered: async () => null,
+      load: async () => saved, save: async value => { saved = structuredClone(value); }, log: duplexLog
+    });
+    web.setWhatsAppWebInbound((number, id, text) => duplex.incoming(number, id, text));
+    await web.startWhatsAppWeb();
+    const sock = mocks.sockets.at(-1)!;
+    let n = 0;
+    sock.sendMessage.mockImplementation(async () => ({ key: { id: `app-outbound-${++n}`, fromMe: true } }));
+    sock.ev.emit('connection.update', { connection: 'open' });
+    const code = (await duplex.approvalCode(OWN_PN, 'chat-x', 'card-x'))!;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 30));
+    const lines = () => [...logs.info.mock.calls, ...duplexLog.mock.calls].map(call => String(call[0])).join('\n');
+    return { sock, code, answer, settle, lines };
+  }
+  const upsert = (sock: { ev: import('node:events').EventEmitter }, key: Record<string, unknown>, message: unknown) =>
+    sock.ev.emit('messages.upsert', { type: 'notify', messages: [{ key, message }] });
+  it('FAIL-FIRST: a reply in the LID-addressed self-chat (no PN alternate) approves the notified card', async () => {
+    const app = await wired();
+    upsert(app.sock, { id: 'self-lid-1', remoteJid: `${OWN_LID}@lid`, fromMe: true },
+      { ephemeralMessage: { message: { extendedTextMessage: { text: `aprovar ${app.code}` } } } });
+    await app.settle();
+    expect(app.answer).toHaveBeenCalledExactlyOnceWith('chat-x', 'card-x', 'allow');
+    expect(app.lines()).toContain('WhatsApp inbound: received (self, approve)');
+    expect(app.lines()).toContain('WhatsApp inbound: command (approve) matched');
+    expect(app.lines()).not.toContain(app.code);
+    expect(app.lines()).not.toContain(OWN_PN);
+    expect(app.lines()).not.toContain(OWN_LID);
+  });
+  it('a LID self-chat whose PN alternate carries a device suffix is still the own account', async () => {
+    const app = await wired();
+    upsert(app.sock, { id: 'self-lid-2', remoteJid: `${OWN_LID}@lid`, remoteJidAlt: `${OWN_PN}:0@s.whatsapp.net`, fromMe: true },
+      { conversation: `negar ${app.code}` });
+    await app.settle();
+    expect(app.answer).toHaveBeenCalledExactlyOnceWith('chat-x', 'card-x', 'deny');
+  });
+  it('a reply in the PN-addressed self-chat as an extendedTextMessage quote approves the card', async () => {
+    const app = await wired();
+    upsert(app.sock, { id: 'self-pn-1', remoteJid: `${OWN_PN}@s.whatsapp.net`, fromMe: true },
+      { extendedTextMessage: { text: `Aprovar ${app.code}`, contextInfo: { stanzaId: 'app-outbound-1' } } });
+    await app.settle();
+    expect(app.answer).toHaveBeenCalledExactlyOnceWith('chat-x', 'card-x', 'allow');
+  });
+  it('a wrong code decides nothing and is logged as code-mismatch', async () => {
+    const app = await wired();
+    const wrong = app.code === '1111' ? '2222' : '1111';
+    upsert(app.sock, { id: 'self-wrong', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: `aprovar ${wrong}` });
+    await app.settle();
+    expect(app.answer).not.toHaveBeenCalled();
+    expect(app.lines()).toContain('WhatsApp inbound: command (approve) code-mismatch');
+    expect(app.lines()).not.toContain(wrong);
+  });
+  it('never honors another LID, another number, a group, or the app\'s own outbound echo', async () => {
+    const app = await wired();
+    const text = { conversation: `aprovar ${app.code}` };
+    // fromMe in somebody else's chat (their LID / their PN) is the owner talking to them.
+    upsert(app.sock, { id: 'own-to-other-lid', remoteJid: '999999999999999@lid', fromMe: true }, text);
+    upsert(app.sock, { id: 'own-to-other-pn', remoteJid: '5511888888888@s.whatsapp.net', fromMe: true }, text);
+    // A group, even one sent by the owner, never carries a command.
+    upsert(app.sock, { id: 'own-group', remoteJid: '120363000000000000@g.us', participant: `${OWN_LID}@lid`, fromMe: true }, text);
+    // Another person replaying the code: not on the allowlist, and their code namespace is separate.
+    upsert(app.sock, { id: 'stranger', remoteJid: '5511888888888@s.whatsapp.net', fromMe: false }, text);
+    // The app's own message in the self-chat, identified by its id.
+    await web.sendWhatsAppWeb(OWN_PN, 'aviso sintético');
+    upsert(app.sock, { id: 'app-outbound-1', remoteJid: `${OWN_LID}@lid`, fromMe: true }, text);
+    await app.settle();
+    expect(app.answer).not.toHaveBeenCalled();
+    expect(app.lines()).toContain('WhatsApp inbound: ignored (own-other-chat)');
+    expect(app.lines()).toContain('WhatsApp inbound: ignored (sender-not-allowed)');
+    expect(app.lines()).toContain('WhatsApp inbound: ignored (own-outbound)');
+    // The genuine self reply still works afterwards.
+    upsert(app.sock, { id: 'self-ok', remoteJid: `${OWN_LID}@lid`, fromMe: true }, text);
+    await app.settle();
+    expect(app.answer).toHaveBeenCalledOnce();
+  });
+  it('a self-chat note or the app notice text is never dispatched as a command', async () => {
+    const app = await wired();
+    upsert(app.sock, { id: 'self-note', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: `aprovar ${app.code} depois` });
+    upsert(app.sock, { id: 'self-menu', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: '/chats' });
+    await app.settle();
+    expect(app.answer).not.toHaveBeenCalled();
+    expect(app.lines()).not.toContain('received (self');
+  });
 });

@@ -333,6 +333,9 @@ interface Turn {
   promptSent: boolean;
   promptAt: number;
   promptMessageId: string | null;
+  /** Native /compact is a service operation, never a model prompt. Its ID derives from the durable turn. */
+  compactionId: string | null;
+  compactionStarted: boolean;
   stopped: boolean;
   ended: boolean;
   connectedOnce: boolean;
@@ -388,6 +391,8 @@ function newTurn(options: {
   const turn: Turn = {
     sessionId: options.sessionId, backendId: options.backendId, turnId: options.turnId, question: options.question, cwd: options.cwd,
     gate, abort: new AbortController(), queue: Promise.resolve(), promptSent: false, promptAt: 0, promptMessageId: null,
+    compactionId: options.question.trim() === '/compact' ? `msg_${options.turnId.slice(4).replaceAll('-', '')}` : null,
+    compactionStarted: false,
     stopped: false, ended: false, connectedOnce: false, reconcileFirst: false, connected: deferred(), failures: 0,
     toolNames: new Map(), started: new Set(), finished: new Set(), storedCalls: new Set(), texts: [], steps: new Map(), asked: new Map(),
     shownFiles: new Map(), answered: new Set(), replies: new Map(), rejected: new Set(), stopTimer: null, done: deferred(),
@@ -488,6 +493,21 @@ async function handle(turn: Turn, event: OpenCodeEvent): Promise<void> {
   if (data.sessionID !== turn.backendId) return;
   const toolId = text(data.id) ?? '';
   switch (event.type) {
+    case 'session.compaction.started':
+      if (turn.compactionId && data.inputID === turn.compactionId) turn.compactionStarted = true;
+      return;
+    case 'session.compaction.ended':
+      // The ended event has no inputID in OpenCode 2.x. A matching started event
+      // must have been observed; another client's compaction cannot settle ours.
+      if (turn.compactionId && turn.compactionStarted && data.reason === 'manual') await end(turn, 'completed');
+      return;
+    case 'session.compaction.failed':
+      if (turn.compactionId && data.inputID === turn.compactionId) {
+        const detail = (text(record(data.error).message) ?? 'unknown error').slice(0, 500);
+        await turn.projector.apply({ type: 'error', message: `OpenCode compaction failed: ${detail}`, fatal: true });
+        await end(turn, 'failed');
+      }
+      return;
     case 'session.text.delta':
       if (turn.promptSent && typeof data.delta === 'string') await turn.projector.apply({ type: 'text_delta', delta: data.delta });
       return;
@@ -548,7 +568,7 @@ async function handle(turn: Turn, event: OpenCodeEvent): Promise<void> {
       return;
     }
     case 'session.execution.succeeded':
-      if (turn.promptSent) await end(turn, 'completed');
+      if (turn.promptSent && !turn.compactionId) await end(turn, 'completed');
       return;
     case 'session.execution.failed':
       if (!turn.promptSent) return;
@@ -622,6 +642,25 @@ async function reconcile(turn: Turn): Promise<void> {
   const client = await connect();
   // Messages first: a card closes the answer step, which must already hold the settled text.
   const live = await client.running(turn.backendId);
+  if (turn.compactionId) {
+    // A reconnect/restart must never POST another compaction or infer success
+    // from some other execution. Only its own durable message is evidence.
+    const matching = (await client.messages(turn.backendId)).find(message =>
+      message.id === turn.compactionId && message.type === 'compaction');
+    if (matching?.status === 'completed') { await end(turn, 'completed'); return; }
+    if (matching?.status === 'failed') {
+      await turn.projector.apply({ type: 'error', message: 'OpenCode compaction failed; the original session is preserved', fatal: true });
+      await end(turn, 'failed');
+      return;
+    }
+    if (!live) {
+      const info = await client.session(turn.backendId);
+      if (typeof info.time?.idle === 'number' && info.time.idle >= turn.promptAt) {
+        await end(turn, 'interrupted', 'OpenCode compaction result could not be verified');
+      }
+    }
+    return;
+  }
   await importMessages(turn, await client.messages(turn.backendId), !live);
   const pending = await client.permissions(turn.backendId);
   for (const request of pending) await raiseApproval(turn, request);
@@ -762,6 +801,11 @@ async function recoverChat(sessionId: string, chat: ChatRecord): Promise<void> {
   }
   // No longer running: import what it finished, then close the turn with its outcome.
   await enqueue(turn, async () => {
+    if (turn.compactionId) {
+      await reconcile(turn);
+      if (!turn.ended) await end(turn, 'interrupted', 'OpenCode compaction result could not be verified');
+      return;
+    }
     await importMessages(turn, await client.messages(turn.backendId), true);
     const info = await client.session(turn.backendId).catch(() => null);
     const idle = typeof info?.time?.idle === 'number' ? info.time.idle : null;
@@ -888,7 +932,7 @@ export const openCodeEngine: AgentEngine = {
       title: 'Chat Marks', location: { directory }, permissions: openCodeRuleset('ask'), ...(model ? { model: modelRef(model, null) } : {})
     });
     if (!OPENCODE_SESSION.test(backend.id)) throw new Error('OpenCode returned an unexpected session id');
-    const summary = await createSession({ title: 'New OpenCode chat', titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
+    const summary = await createSession({ ...(options.sessionId ? { reservedId: options.sessionId } : {}), title: 'New OpenCode chat', titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
     if (options.projectId) await bindSessionProject(summary.id, options.projectId);
     await updateChatRecord(summary.id, () => ({ engine: ENGINE, backendSessionId: backend.id, model, effort: null }));
     notifyChanged(summary.id);
@@ -924,7 +968,13 @@ export const openCodeEngine: AgentEngine = {
       turn.promptAt = Date.now();
       turn.promptSent = true;
       const marks = (await readEvents(session.id, { kinds: ['turn_start'] })).length <= 1 ? currentMarksSystemPrompt('opencode') : '';
-      turn.promptMessageId = (await client.prompt(turn.backendId, marks ? `${marks}\n\n${question}` : question)).id;
+      if (turn.compactionId) {
+        // The native request shares the existing upstream session. An unknown
+        // HTTP result is not retried: it may already have been durably admitted.
+        await client.compact(turn.backendId, turn.compactionId);
+      } else {
+        turn.promptMessageId = (await client.prompt(turn.backendId, marks ? `${marks}\n\n${question}` : question)).id;
+      }
       return { turnId: turn.turnId };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

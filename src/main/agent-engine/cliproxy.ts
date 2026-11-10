@@ -19,7 +19,7 @@ export const cliProxyEngine: AgentEngine = {
     return endpoint ? { available: true, detail: endpoint } : { available: false, detail: 'No CLIProxy endpoint is set' };
   },
   models: query => listApiChatModels(query),
-  create: options => createApiChat({ projectId: options.projectId, ...(options.model ? { model: options.model } : {}) }),
+  create: options => createApiChat({ projectId: options.projectId, ...(options.model ? { model: options.model } : {}), ...(options.sessionId ? { sessionId: options.sessionId } : {}) }),
   view: sessionId => apiChatView(sessionId),
   send: async (sessionId, text) => ({ turnId: (await sendApiChat(sessionId, text)).turnId }),
   // The view refuses a session that is not one of this engine's chats.

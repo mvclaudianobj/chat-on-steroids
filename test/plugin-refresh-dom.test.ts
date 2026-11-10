@@ -57,7 +57,7 @@ it.each([118, 257])('accepts %s declarations for the Plugins connector including
 it.each(['legacy', 'native'])('reads unchanged MCP tool names from external Plugins (%s)', async route => {
   const fixture = route === 'native' ? settingsPage() : page();
   const connector = 'connector' in fixture ? fixture.connector : fixture.props.connector;
-  connector.name = 'Chat On Steroids Plugins';
+  connector.name = 'Chat Marks Plugins';
   const actions = ['resolve-library-id', 'translate-text', 'vendor.Tool', '1_tool'].map(name =>
     ({ name, description: tool.description, description_model: null, params: tool.inputSchema }));
   if ('connector' in fixture) fixture.connector.actions = actions as any;
@@ -67,7 +67,7 @@ it.each(['legacy', 'native'])('reads unchanged MCP tool names from external Plug
   expect(view?.refresh.id).toBe('refresh');
 });
 it.each(['bad name', 'bad/name', 'bad:name', 'x'.repeat(65)])('rejects invalid external MCP name %s', async name => {
-  const { api, connector } = settingsPage(); connector.name = 'Chat On Steroids Plugins';
+  const { api, connector } = settingsPage(); connector.name = 'Chat Marks Plugins';
   connector.actions[0]!.name = name;
   expect(await api.pluginRefreshView(connector.name)).toBeNull();
 });
@@ -499,7 +499,7 @@ it('keeps the Plugins connector\'s larger catalog limit after a rename, by its p
 });
 
 it('lets the refresh owner inspect the native tunnel despite colliding call-derived aliases', async () => {
-  const { api, connector } = settingsPage(); connector.name = 'Chat On Steroids Plugins';
+  const { api, connector } = settingsPage(); connector.name = 'Chat Marks Plugins';
   api.setConnectorApps({ core: [{ appId: connector.id, name: connector.name }], desktop: [],
     plugins: [{ appId: connector.id, name: connector.name }, { appId: 'asdk_app_foreign', name: 'Other app' }] });
   expect(await api.pluginRefreshView(connector.name)).toBeNull();
@@ -511,7 +511,7 @@ it('lets the refresh owner inspect the native tunnel despite colliding call-deri
 });
 it.each([['foreign-only', 'bound'], ['foreign-only', 'unbound'], ['colliding', 'bound'], ['colliding', 'unbound']])(
   'requires native tunnel evidence before accepting an exact ID learned on another surface (%s, %s)', async (aliases, enrollment) => {
-    const { api, connector } = settingsPage(); connector.name = 'Chat On Steroids Plugins';
+    const { api, connector } = settingsPage(); connector.name = 'Chat Marks Plugins';
     api.setConnectorApps({ core: [{ appId: connector.id, name: 'Chat On Steroids Core' }], desktop: [],
       plugins: aliases === 'colliding' ? [{ appId: connector.id, name: connector.name }] : [] });
     connector.tunnel_id = null;
@@ -541,14 +541,14 @@ it('preserves schema-only native observations when the exact ID is learned on th
 });
 it('navigates a unique configured-name row for tunnel inspection, never an ambiguous row', () => {
   const { api } = settingsPage('/settings/plugins-settings');
-  api.setConnectorApps({ core: [{ appId: 'asdk_app_synthetic', name: 'Chat On Steroids Plugins' }], desktop: [],
-    plugins: [{ appId: 'asdk_app_synthetic', name: 'Chat On Steroids Plugins' }] });
+  api.setConnectorApps({ core: [{ appId: 'asdk_app_synthetic', name: 'Chat Marks Plugins' }], desktop: [],
+    plugins: [{ appId: 'asdk_app_synthetic', name: 'Chat Marks Plugins' }] });
   const main = dom.window.document.querySelector('main')!;
-  main.innerHTML = '<a href="/settings/plugins-settings/plugin_asdk_app_synthetic"><div>Chat On Steroids Plugins</div></a>';
-  expect(api.pluginInstalledButtons('Chat On Steroids Plugins')).toBeNull();
-  expect(api.pluginInstalledButtons('Chat On Steroids Plugins', null, 'plugins', true)).toEqual([main.querySelector('a')]);
-  main.insertAdjacentHTML('beforeend', '<a href="/settings/plugins-settings/plugin_asdk_app_other"><div>Chat On Steroids Plugins</div></a>');
-  expect(api.pluginInstalledButtons('Chat On Steroids Plugins', null, 'plugins', true)).toHaveLength(2);
+  main.innerHTML = '<a href="/settings/plugins-settings/plugin_asdk_app_synthetic"><div>Chat Marks Plugins</div></a>';
+  expect(api.pluginInstalledButtons('Chat Marks Plugins')).toBeNull();
+  expect(api.pluginInstalledButtons('Chat Marks Plugins', null, 'plugins', true)).toEqual([main.querySelector('a')]);
+  main.insertAdjacentHTML('beforeend', '<a href="/settings/plugins-settings/plugin_asdk_app_other"><div>Chat Marks Plugins</div></a>');
+  expect(api.pluginInstalledButtons('Chat Marks Plugins', null, 'plugins', true)).toHaveLength(2);
 });
 it('keeps the requested Plugins catalog bound when aliases also put its exact ID on Core', async () => {
   const { api, connector } = settingsPage(); connector.name = 'Chat On Steroids Plugins';

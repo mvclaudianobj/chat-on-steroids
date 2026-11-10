@@ -21,15 +21,34 @@ class FakeAudio {
   static loaded = 0;
   static playAttempts = 0;
   static delayPlay = false;
+  static abortPendingOnPause = false;
   static releasePlay: (() => void) | null = null;
+  static rejectPendingPlay: (() => void) | null = null;
   constructor() { FakeAudio.created.push(this); }
   play(): Promise<void> {
     FakeAudio.playAttempts++;
     const start = () => { this.paused = false; FakeAudio.played++; this.onplaying?.(); };
-    if (FakeAudio.delayPlay) return new Promise(resolve => { FakeAudio.releasePlay = () => { start(); resolve(); }; });
+    if (FakeAudio.delayPlay) return new Promise((resolve, reject) => {
+      let settled = false;
+      FakeAudio.releasePlay = () => {
+        if (settled) return;
+        settled = true;
+        FakeAudio.rejectPendingPlay = null;
+        start(); resolve();
+      };
+      FakeAudio.rejectPendingPlay = () => {
+        if (settled) return;
+        settled = true;
+        FakeAudio.releasePlay = null;
+        reject(Object.assign(new Error('play() interrupted by pause()'), { name: 'AbortError' }));
+      };
+    });
     start(); return Promise.resolve();
   }
-  pause(): void { this.paused = true; }
+  pause(): void {
+    this.paused = true;
+    if (FakeAudio.abortPendingOnPause) FakeAudio.rejectPendingPlay?.();
+  }
   load(): void { FakeAudio.loaded++; }
   removeAttribute(): void { this.src = ''; }
   finish(): void { this.onended?.(); }
@@ -71,7 +90,9 @@ afterEach(() => {
   FakeAudio.loaded = 0;
   FakeAudio.playAttempts = 0;
   FakeAudio.delayPlay = false;
+  FakeAudio.abortPendingOnPause = false;
   FakeAudio.releasePlay = null;
+  FakeAudio.rejectPendingPlay = null;
   FakeBuffer.appended = [];
   FakeMediaSource.ended = 0;
   FakeMediaSource.last = null;
@@ -85,6 +106,59 @@ describe('Jarvis incremental audio playback', () => {
     vi.stubGlobal('URL', { createObjectURL: () => 'blob:synthetic', revokeObjectURL: vi.fn() });
     return new JarvisProgressiveAudio('turn-a', subscribe);
   }
+
+  it.each(['audio/mpeg', 'audio/ogg'])('keeps one %s segment after pending play → pause → AbortError → resume, even if resume races rejection', async mime => {
+    const player = prepare();
+    const controller = new AbortController();
+    const firstAudio = vi.fn();
+    FakeAudio.delayPlay = true;
+    FakeAudio.abortPendingOnPause = true;
+    const playing = player.play(controller.signal, firstAudio);
+    send({ requestId: 'turn-a', type: 'start', mime });
+    if (mime === 'audio/mpeg') FakeMediaSource.last!.open();
+    send({ requestId: 'other-turn', type: 'chunk', bytes: new Uint8Array([9]) });
+    send({ requestId: 'turn-a', type: 'chunk', bytes: new Uint8Array([1, 2, 3]) });
+    if (mime === 'audio/ogg') send({ requestId: 'turn-a', type: 'end' });
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(1));
+    const original = FakeAudio.created[0];
+    player.pause();
+    // Resume before the AbortError rejection handler has a chance to run.
+    player.resume();
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(2));
+    expect(FakeAudio.created).toHaveLength(1);
+    expect(disposed).toBe(0);
+    FakeAudio.releasePlay?.();
+    await vi.waitFor(() => expect(firstAudio).toHaveBeenCalledOnce());
+    expect(FakeAudio.played).toBe(1);
+    send({ requestId: 'turn-a', type: 'end' });
+    original!.finish();
+    await playing;
+    expect(disposed).toBe(1);
+    expect(FakeAudio.created).toHaveLength(1);
+    expect(FakeAudio.playAttempts).toBe(2);
+    expect(firstAudio).toHaveBeenCalledTimes(1);
+  });
+
+  it('Stop/revocation while a paused play rejects AbortError cannot restart or replay the old segment', async () => {
+    const player = prepare();
+    const controller = new AbortController();
+    FakeAudio.delayPlay = true;
+    FakeAudio.abortPendingOnPause = true;
+    const playing = player.play(controller.signal);
+    send({ requestId: 'turn-a', type: 'start', mime: 'audio/mpeg' });
+    FakeMediaSource.last!.open();
+    send({ requestId: 'turn-a', type: 'chunk', bytes: new Uint8Array([1, 2]) });
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(1));
+    player.pause();
+    controller.abort();
+    await playing;
+    player.resume();
+    send({ requestId: 'turn-a', type: 'chunk', bytes: new Uint8Array([3, 4]) });
+    await Promise.resolve();
+    expect(disposed).toBe(1);
+    expect(FakeAudio.playAttempts).toBe(1);
+    expect(FakeAudio.played).toBe(0);
+  });
 
   it('releases each cancellation listener after 30 completed or interrupted speech segments', async () => {
     for (let turn = 0; turn < 30; turn++) {

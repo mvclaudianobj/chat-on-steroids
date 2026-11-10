@@ -113,6 +113,14 @@ let connectionGeneration = 0;
  * briefly bringing a connector online while the app is already leaving.
  */
 let shutdownRequested = false;
+// Authentication recovery cannot treat an ignored stop failure as proof that
+// the local MCP endpoint or a tunnel has actually stopped. Ordinary disconnect
+// remains best-effort, while strict shutdown rejects and forces process exit.
+let teardownUncertain = false;
+async function observeStop(stopping: Promise<unknown>): Promise<void> {
+  try { await stopping; }
+  catch { teardownUncertain = true; logWarn('connection: protected transport stop was not confirmed'); }
+}
 
 let notifyConnectionLoss: ((surface: SurfaceId) => boolean | void) | null = null;
 const CONNECTION_LOSS_GRACE_MS = 30_000;
@@ -275,7 +283,7 @@ function describeSurfaces(): SurfaceStatus[] {
 
 function desktopUnavailableDetail(id: SurfaceId): string {
   if (id === 'desktop' && !desktopAutomationSupported()) {
-    return 'Enable screen or input access for browser control through the companion extension. Native desktop input requires Windows or supported macOS.';
+    return 'Browser screen and input remain available through the companion extension. Native desktop input requires Windows, supported macOS, or an available Linux X11 display with XTest.';
   }
   return id === 'desktop'
     ? 'Turn on "See the screen", "Control mouse and keyboard" or a clipboard permission to use this connector.'
@@ -423,7 +431,7 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
       logWarn('connector URLs: secure storage is unavailable, so they change at the next start');
     }
     if (shutdownRequested) {
-      await startedEndpoint.stop({ forceAfterMs: 30_000 }).catch(() => {});
+      await observeStop(startedEndpoint.stop({ forceAfterMs: 30_000 }));
       return;
     }
     if (!current()) {
@@ -438,7 +446,7 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
     }
     setStatus({ localUrl: endpoint.url, keptPortMoved: keptPort && endpoint.port !== keptPort ? { from: keptPort, to: endpoint.port } : null,
       surfaces: describeSurfaces() });
-    if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
+    if (process.platform !== 'linux' && desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
     updateSurface('core', { state: 'starting', detail: 'Connecting…' });
 
     const apiKey = await getSecret(setupApiKeySlot(config.tunnel.profileId));
@@ -491,7 +499,7 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
       // Final shutdown can finish without waiting for startup. A late handle still
       // belongs to this attempt, and its transport must outlive the accepted drain.
       await disconnectImpl(30_000);
-      await startedTunnel.stop().catch(() => {});
+      await observeStop(startedTunnel.stop());
       return;
     }
     tunnel = startedTunnel;
@@ -571,7 +579,7 @@ async function startOptionalTunnel(
     });
     if (shutdownRequested) {
       await disconnectImpl(30_000);
-      await started.stop().catch(() => {});
+      await observeStop(started.stop());
       return;
     }
     // The serialized teardown owns retirement, including when Disconnect arrived
@@ -595,7 +603,7 @@ async function stopOptionalTunnel(id: OptionalSurface, detail: string): Promise<
   if (!current) return;
   optionalTunnels.delete(id);
   current.lossReporter.retire();
-  await current.handle?.stop().catch(() => {});
+  if (current.handle) await observeStop(current.handle.stop());
   logInfo(`${id} connector unpublished`);
   updateSurface(id, { state: 'off', detail, publicUrl: null });
 }
@@ -621,7 +629,7 @@ async function applySettingsImpl(): Promise<void> {
     return;
   }
   const caps = effectiveCapabilities(config);
-  if (desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
+  if (process.platform !== 'linux' && desktopAutomationSupported() && (caps.screen || caps.control)) void prewarmComputerHelper();
   // Rebuild the cards first: permissions may have changed which tools each surface would
   // advertise, and on a whole-origin transport that is all there is to do.
   setStatus({ surfaces: describeSurfaces() });
@@ -677,16 +685,16 @@ async function disconnectResources(endpointForceAfterMs?: number): Promise<void>
     drainingEndpoint = stopping;
     try {
       const forceAfterMs = endpointForceAfterMs ?? (shutdownRequested ? 30_000 : undefined);
-      if (forceAfterMs === undefined) await stopping.stop().catch(() => {});
-      else await stopping.stop({ forceAfterMs }).catch(() => {});
+      if (forceAfterMs === undefined) await observeStop(stopping.stop());
+      else await observeStop(stopping.stop({ forceAfterMs }));
     } finally {
       drainingEndpoint = null;
     }
   }
-  for (const { handle } of optionalTunnels.values()) await handle?.stop().catch(() => {});
+  for (const { handle } of optionalTunnels.values()) if (handle) await observeStop(handle.stop());
   optionalTunnels.clear();
   if (tunnel) {
-    await tunnel.stop().catch(() => {});
+    await observeStop(tunnel.stop());
     tunnel = null;
   }
   activeCoreTransport = null;
@@ -728,17 +736,28 @@ export function disconnect(): Promise<void> {
  * User disconnects and settings reconnects deliberately do not use this path: they keep
  * running afterward, so dropping a committed response there could make ChatGPT retry it.
  */
-export function shutdownConnection(): Promise<void> {
+export function shutdownConnection(options: { strict?: boolean } = {}): Promise<void> {
+  const startupUncertain = status.state === 'starting-server' || status.state === 'connecting-tunnel' ||
+    [...optionalTunnels.values()].some(lifetime => lifetime.handle === null);
   // Invalidate reports/publication immediately rather than after the lifecycle queue catches up.
   // Ordinary disconnect does not set this flag, so Settings can still disconnect/reconnect.
   shutdownRequested = true;
   connectionGeneration += 1;
   retireConnectionLossReporters();
   // Do not enqueue the force deadline behind the ordinary drain it must bound.
-  void drainingEndpoint?.stop({ forceAfterMs: 30_000 }).catch(() => {});
+  // A second forced stop can fail AFTER an earlier graceful drain resolves.
+  // Auth recovery must join this completion before claiming all listeners gone.
+  const forcedDrain = drainingEndpoint ? observeStop(drainingEndpoint.stop({ forceAfterMs: 30_000 })) : Promise.resolve();
   // Quit is terminal: it must not inherit an unfinished startup/keychain wait.
   // Join the whole teardown if it is already running, not just its HTTP drain.
-  return disconnectImpl(30_000);
+  const drained = disconnectImpl(30_000);
+  if (!options.strict) { void forcedDrain; return drained; }
+  return Promise.all([drained, forcedDrain]).then(() => {
+    if (startupUncertain || teardownUncertain || endpoint || tunnel || optionalTunnels.size > 0 ||
+        status.state !== 'disconnected') {
+      throw new Error('Protected connection teardown not proven; recovery must terminate the process');
+    }
+  });
 }
 
 /** The running tunnel's own local health address, for the self-test. Null if none. */

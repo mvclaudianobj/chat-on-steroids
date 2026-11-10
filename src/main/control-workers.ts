@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { acknowledgeLocalReports, offerMessagesForCaller, ownedWorkerFleet, persistCriticalSwarmNow, requestWorkerBootstraps,
+import { acknowledgeLocalReports, offerMessagesForCaller, ownedWorkerFleet, persistCompletedReportAcksNow, persistCriticalSwarmNow, requestWorkerBootstraps,
   requestWorkerRevivals, stageMessages, statusForCaller, type Caller } from './agents.js';
 import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from './agent-admission.js';
 import { effectiveCapabilities, getConfig } from './config.js';
@@ -141,6 +141,7 @@ export async function serveWorkerAction(method: string, route: string, raw: unkn
   const body = parse(ackBody, raw);
   authorizeCurrent();
   const acknowledged = acknowledgeLocalReports({ ...selected.caller, runId: body.runId }, body.messageIds);
-  if (!(await persistCriticalSwarmNow())) throw new RequestError(503, 'broker_persistence_failed');
+  if (!(await persistCompletedReportAcksNow()) || !(await persistCriticalSwarmNow()))
+    throw new RequestError(503, 'broker_persistence_failed');
   return { status: 200, body: { acknowledged: acknowledged.map(message => message.id) } };
 }

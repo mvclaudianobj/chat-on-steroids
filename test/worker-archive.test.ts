@@ -1,11 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import {
   initWorkerArchivePath,
   loadWorkerArchive,
   nextWorkerArchive,
   onWorkerChatReady,
+  providerUnarchiveConfirmed,
   queueWorkerArchives,
+  requestWorkerArchiveRestore,
+  workerArchiveIntentAfter,
   readyForWake,
   resetWorkerArchiveForTests,
   settleWorkerArchive,
@@ -127,6 +132,252 @@ it('keeps queued chats across a restart', async () => {
   await workerArchiveWritten();
   await loadWorkerArchive();
   expect(nextArchive(1_000)).toBe(A);
+});
+
+it('persists explicit provider unarchive ACKs so owner-family Undo does not enqueue forever after restart', async () => {
+  queueWorkerArchives([A], 1_000, 0, true);
+  expect(nextArchive(1_000)).toBe(A);
+  settleWorkerArchive(A, 'archived', 1_000);
+  requestWorkerArchiveRestore([A], 1_001);
+  expect(nextWorkerArchive(1_001)).toEqual({ conversationId: A, archive: false });
+  settleWorkerArchive(A, 'unarchived', 1_001);
+  await workerArchiveWritten();
+  expect(providerUnarchiveConfirmed(A)).toBe(true);
+
+  await loadWorkerArchive();
+  expect(providerUnarchiveConfirmed(A)).toBe(true);
+  requestWorkerArchiveRestore([A]);
+  expect(nextWorkerArchive(1_002)).toBeNull();
+});
+
+it('does not let an older family Undo cancel a newer archive intent, including after restart', async () => {
+  queueWorkerArchives([A], 1_000, 0, true);
+  expect(nextArchive(1_000)).toBe(A);
+  settleWorkerArchive(A, 'archived', 1_000);
+  requestWorkerArchiveRestore([A], 1_001);
+  // A later completed assignment ends while the Undo's unarchive is still queued.
+  queueWorkerArchives([A], 1_002, 0, true);
+  expect(workerArchiveIntentAfter(A, 1_001)).toBe(true);
+  expect(nextWorkerArchive(1_003)).toBeNull(); // ChatGPT is still archived; no PATCH is needed.
+  expect(workerArchiveIntentAfter(A, 1_003)).toBe(false);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+  expect(workerArchiveIntentAfter(A, 1_001)).toBe(true);
+  expect(nextWorkerArchive(1_004)).toBeNull();
+});
+
+it('fences an older family Undo after a newer archive in the identical millisecond, including restart and reentry', async () => {
+  const now = 1_800_000_000_000;
+  const first = 'family-first:archive';
+  const undo = 'family-first:restore';
+  const second = 'family-second:archive';
+  queueWorkerArchives([A], now, 0, true, first);
+  const original = nextWorkerArchive(now);
+  expect(original).toMatchObject({ archive: true, sourceKey: first, generation: 1 });
+  expect(original?.leaseId).toEqual(expect.any(String));
+  settleWorkerArchive(A, 'archived', now, original!);
+  requestWorkerArchiveRestore([A], now, undo, first);
+  queueWorkerArchives([A], now, 0, true, second);
+  expect(workerArchiveIntentAfter(A, first)).toBe(true);
+  requestWorkerArchiveRestore([A], now, undo, first);
+  const secondJob = nextWorkerArchive(now);
+  expect(secondJob).toMatchObject({ archive: true, sourceKey: second, generation: 3 });
+  settleWorkerArchive(A, 'archived', now, secondJob!);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+  queueWorkerArchives([A], now, 0, true, second);
+  requestWorkerArchiveRestore([A], now, undo, first);
+  expect(workerArchiveIntentAfter(A, first)).toBe(true);
+  expect(nextWorkerArchive(now)).toBeNull();
+});
+
+it('keeps the family provider generation stable across a WAL replay and rejects a stale leased ACK', async () => {
+  const now = 1_800_000_000_000;
+  const first = 'family-one:archive';
+  const undo = 'family-one:restore';
+  queueWorkerArchives([A], now, 0, true, first);
+  queueWorkerArchives([A], now, 0, true, first);
+  const oldJob = nextWorkerArchive(now)!;
+  expect(oldJob).toMatchObject({ generation: 1, sourceKey: first, archive: true });
+  requestWorkerArchiveRestore([A], now, undo, first);
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(false);
+  settleWorkerArchive(A, 'archived', now, oldJob);
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(false);
+  expect(nextWorkerArchive(now)).toMatchObject({ archive: false, generation: 2, sourceKey: undo });
+  const restoreJob = nextWorkerArchive(now + WORKER_ARCHIVE_LEASE_MS);
+  expect(restoreJob).toMatchObject({ generation: 2, sourceKey: undo });
+  settleWorkerArchive(A, 'unarchived', now, oldJob);
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(false);
+  settleWorkerArchive(A, 'unarchived', now + WORKER_ARCHIVE_LEASE_MS, restoreJob!);
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(true);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(true);
+  requestWorkerArchiveRestore([A], now, undo, first);
+  expect(nextWorkerArchive(now + 2 * WORKER_ARCHIVE_LEASE_MS)).toBeNull();
+});
+
+it('compensates a late predecessor ACK even after the successor ACK, and survives a crash with a leased job', async () => {
+  const now = 1_800_000_000_000;
+  queueWorkerArchives([A], now, 0, true, 'family-a:archive');
+  const predecessor = nextWorkerArchive(now)!;
+  await workerArchiveWritten(); // An app crash can occur after dispatch, before provider result.
+  await loadWorkerArchive();
+  requestWorkerArchiveRestore([A], now, 'family-a:restore', 'family-a:archive');
+  const successor = nextWorkerArchive(now + WORKER_ARCHIVE_LEASE_MS)!;
+  expect(successor).toMatchObject({ archive: false, generation: 2, sourceKey: 'family-a:restore' });
+  settleWorkerArchive(A, 'unarchived', now + WORKER_ARCHIVE_LEASE_MS, successor);
+  expect(providerUnarchiveConfirmed(A, 'family-a:restore')).toBe(true);
+  settleWorkerArchive(A, 'archived', now + WORKER_ARCHIVE_LEASE_MS, predecessor);
+  expect(providerUnarchiveConfirmed(A, 'family-a:restore')).toBe(false);
+  const compensation = nextWorkerArchive(now + WORKER_ARCHIVE_LEASE_MS)!;
+  expect(compensation).toMatchObject({ archive: false, generation: 2, sourceKey: 'family-a:restore' });
+  expect(compensation.leaseId).not.toBe(successor.leaseId);
+  settleWorkerArchive(A, 'unarchived', now + WORKER_ARCHIVE_LEASE_MS, compensation);
+  expect(providerUnarchiveConfirmed(A, 'family-a:restore')).toBe(true);
+});
+
+it('adopts a version-four archive receipt without replaying Undo over a newer sourced archive', async () => {
+  const now = 1_800_000_000_000;
+  const file = path.join(dir, 'state', 'worker-archive.json');
+  await workerArchiveWritten();
+  await fs.writeFile(file, JSON.stringify({ version: 4, entries: [],
+    archived: [{ conversationId: A, at: now }], restored: [], archiveAgain: [] }), 'utf8');
+  await loadWorkerArchive();
+  requestWorkerArchiveRestore([A], now, 'legacy:restore', 'legacy:archive');
+  expect(nextWorkerArchive(now)).toMatchObject({ archive: false, generation: 2, sourceKey: 'legacy:restore' });
+  queueWorkerArchives([A], now, 0, true, 'newer:archive');
+  requestWorkerArchiveRestore([A], now, 'legacy:restore', 'legacy:archive');
+  expect(workerArchiveIntentAfter(A, 'legacy:archive')).toBe(true);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+  requestWorkerArchiveRestore([A], now, 'legacy:restore', 'legacy:archive');
+  expect(workerArchiveIntentAfter(A, 'legacy:archive')).toBe(true);
+  expect(nextWorkerArchive(now + WORKER_ARCHIVE_LEASE_MS)).toMatchObject({
+    archive: true, generation: 3, sourceKey: 'newer:archive'
+  });
+});
+
+it('fails closed on malformed causal ledger instead of processing an ambiguous replay', async () => {
+  const file = path.join(dir, 'state', 'worker-archive.json');
+  await workerArchiveWritten();
+  await fs.writeFile(file, JSON.stringify({ version: 5, nextGeneration: 2,
+    entries: [], archived: [], restored: [], archiveAgain: [], intents: [], sources: [] }), 'utf8');
+  await loadWorkerArchive();
+  expect(() => queueWorkerArchives([A], 1_000, 0, true, 'batch:archive')).toThrow(/required arrays/);
+  await expect(workerArchiveWritten()).rejects.toThrow(/required arrays/);
+  expect(nextWorkerArchive(1_000)).toBeNull();
+  resetWorkerArchiveForTests();
+});
+
+it('refuses an ACK without its matching lease and keeps the family provider state unconfirmed', async () => {
+  const now = 1_800_000_000_000;
+  queueWorkerArchives([A], now, 0, true, 'family:guard:archive');
+  const job = nextWorkerArchive(now)!;
+  settleWorkerArchive(A, 'archived', now); // Current bridge/extension omit generation/lease.
+  expect(nextWorkerArchive(now)).toBeNull();
+  const { providerArchiveConfirmed } = await import('../src/main/worker-archive.js');
+  expect(providerArchiveConfirmed(A)).toBe(false);
+  expect(providerArchiveConfirmed(A, 'family:guard:archive')).toBe(false);
+  settleWorkerArchive(A, 'archived', now, { ...job, leaseId: '00000000-0000-4000-8000-000000000000' });
+  expect(providerArchiveConfirmed(A)).toBe(false);
+  settleWorkerArchive(A, 'archived', now, job);
+  expect(providerArchiveConfirmed(A, 'family:guard:archive')).toBe(true);
+});
+
+// Every v5 record is causal evidence. Silently dropping a malformed row may
+// downgrade a family operation to the pre-fence conversationId-only protocol.
+const malformedCausalLedgers: Array<[string, (data: any) => void]> = [
+  ['sourced entry without generation', data => { delete data.entries[0].generation; }],
+  ['sourced entry with generation zero', data => { data.entries[0].generation = 0; }],
+  ['sourced entry with invalid generation', data => { data.entries[0].generation = '1'; }],
+  ['sourced entry with unknown sourceKey', data => { data.entries[0].sourceKey = 'other:archive'; }],
+  ['sourced entry with reversed operation', data => { data.entries[0].archive = false; }],
+  ['sourced entry with missing lease', data => { delete data.entries[0].leaseId; }],
+  ['sourced entry with malformed lease', data => { data.entries[0].leaseId = 'bad-lease'; }],
+  ['sourced entry with non-leased receipt', data => { data.entries[0].leased = false; }],
+  ['sourced intent laundered into legacy entry', data => {
+    delete data.entries[0].generation; delete data.entries[0].sourceKey;
+    delete data.entries[0].leaseId; data.entries[0].leased = false;
+  }],
+  ['invalid latest intent generation', data => { data.intents[0].generation = 0; }],
+  ['invalid latest intent key', data => { data.intents[0].sourceKey = 'bad source'; }],
+  ['latest intent wrong operation', data => { data.intents[0].archive = false; }],
+  ['latest intent assigned to another chat', data => { data.intents[0].conversationId = B; }],
+  ['source generation outside high-water mark', data => { data.sources[0].generation = 2; }],
+  ['source key inconsistent with latest intent', data => { data.sources[0].sourceKey = 'wrong:archive'; }],
+  ['source operation inconsistent with latest intent', data => { data.sources[0].archive = false; }],
+  ['duplicate source rows', data => { data.sources.push({ ...data.sources[0] }); }],
+  ['duplicate latest intent rows', data => { data.intents.push({ ...data.intents[0] }); }],
+  ['duplicate jobs for one chat', data => { data.entries.push({ ...data.entries[0] }); }],
+  ['ACK for unknown generation', data => { data.acknowledgements.push({ conversationId: A, generation: 99, archive: true }); }],
+  ['ACK operation contradicting generation', data => { data.acknowledgements.push({ conversationId: A, generation: 1, archive: false }); }],
+  ['ACK with malformed id', data => { data.acknowledgements.push({ conversationId: 'bad', generation: 1, archive: true }); }],
+  ['current ACK missing archived state', data => {
+    data.entries = [];
+    data.acknowledgements.push({ conversationId: A, generation: 1, archive: true });
+  }],
+  ['current restore ACK missing restored state', data => {
+    data.entries = [];
+    data.intents[0].archive = false;
+    data.sources[0].archive = false;
+    data.acknowledgements.push({ conversationId: A, generation: 1, archive: false });
+  }],
+  ['stale lease without an intent', data => { data.staleLeases.push({
+    conversationId: B, archive: true, generation: 1, sourceKey: 'family:archive',
+    leaseId: '22222222-2222-4222-8222-222222222222'
+  }); }],
+  ['stale lease with malformed lease id', data => { data.staleLeases.push({
+    conversationId: A, archive: true, generation: 1, sourceKey: 'family:archive', leaseId: 'invalid'
+  }); }],
+  ['stale lease contradicting archive direction', data => { data.staleLeases.push({
+    conversationId: A, archive: false, generation: 1, sourceKey: 'family:archive',
+    leaseId: '22222222-2222-4222-8222-222222222222'
+  }); }],
+  ['duplicate leased receipt', data => { data.staleLeases.push({
+    conversationId: A, archive: true, generation: 1, sourceKey: 'family:archive',
+    leaseId: data.entries[0].leaseId
+  }); }],
+  ['conflicting archived and restored maps', data => {
+    data.archived.push({ conversationId: A, at: 1000 });
+    data.restored.push({ conversationId: A, at: 1000 });
+  }],
+  ['malformed archive timestamp', data => { data.archived.push({ conversationId: A, at: '1000' }); }],
+  ['malformed later archive intent', data => { data.archiveAgain.push({ conversationId: A, at: -1 }); }],
+  ['regressed generation counter', data => { data.nextGeneration = 1; }]
+];
+
+it.each(malformedCausalLedgers)('blocks a partial v5 causal ledger: %s', async (_name, corrupt) => {
+  const now = 1_800_000_000_000;
+  const file = path.join(dir, 'state', 'worker-archive.json');
+  queueWorkerArchives([A], now, 0, true, 'family:archive');
+  const job = nextWorkerArchive(now)!;
+  expect(job).toMatchObject({ sourceKey: 'family:archive', generation: 1 });
+  await workerArchiveWritten();
+  const baseline = JSON.parse(await fs.readFile(file, 'utf8'));
+  corrupt(baseline);
+  const corrupted = JSON.stringify(baseline);
+  await fs.writeFile(file, corrupted, 'utf8');
+  await loadWorkerArchive();
+  expect(nextWorkerArchive(now + WORKER_ARCHIVE_LEASE_MS)).toBeNull();
+  expect(() => queueWorkerArchives([A], now, 0, true, 'family:archive')).toThrow();
+  await expect(workerArchiveWritten()).rejects.toThrow();
+  settleWorkerArchive(A, 'archived', now, job);
+  expect(await fs.readFile(file, 'utf8')).toBe(corrupted);
+  // Explicitly repairing the durable file and reloading is required for recovery.
+  const restoredFile = JSON.parse(corrupted);
+  // Use an entirely fresh v5 fixture rather than trusting parts of a corrupt WAL.
+  restoredFile.entries = []; restoredFile.intents = []; restoredFile.sources = [];
+  restoredFile.acknowledgements = []; restoredFile.staleLeases = [];
+  restoredFile.archived = []; restoredFile.restored = []; restoredFile.archiveAgain = [];
+  restoredFile.nextGeneration = 1;
+  await fs.writeFile(file, JSON.stringify(restoredFile), 'utf8');
+  await loadWorkerArchive();
+  queueWorkerArchives([A], now, 0, true, 'family:archive');
+  expect(nextWorkerArchive(now)).toMatchObject({
+    archive: true, sourceKey: 'family:archive', generation: 1,
+    leaseId: expect.any(String)
+  });
 });
 
 it('ignores a result for a chat it never queued', () => {

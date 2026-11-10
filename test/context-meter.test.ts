@@ -13,7 +13,7 @@ function setup(model: string, reasoningEffort: 'high' | 'pro' = 'high', auto = t
   vi.stubGlobal('Node', dom.window.Node);
   const session = { conversationId: 'chat', contextTokens: 100000,
     selectedModel: { conversationId: 'chat', model, reasoningEffort } } as SessionSummary;
-  const config = { sessions: { limitTokens: 200000 }, compaction: { auto, autoTokens: 150000 } } as Config;
+  const config = { sessions: { advisoryTokens: 200000, limitTokens: 266667 }, compaction: { auto, autoTokens: 150000 } } as Config;
   paintContextMeter(session, config);
   return dom.window.document;
 }
@@ -23,18 +23,19 @@ it('keeps Pro static and identifies token estimates and compaction exclusion', (
   expect(doc.getElementById('contextMeterInfo')?.textContent).toContain('Auto-compaction off for Pro');
   expect(doc.getElementById('contextMeterButton')?.getAttribute('aria-label')).toContain('estimated');
   expect(doc.getElementById('contextTokens')?.textContent).toBe('100K');
-  // Pro has no share to fill against: the row says so, and no warning size is offered.
+  // Pro has no share to fill against and keeps the warning hidden.
   expect(doc.getElementById('contextPercent')?.textContent).toBe('—');
   expect(shownRows(doc)).toEqual(['This chat (estimate)', 'Filled', 'Compacts automatically at']);
 });
 const shownRows = (doc: Document) => [...doc.querySelectorAll<HTMLElement>('.context-data dt')].filter(row => !row.hidden).map(row => row.textContent);
 it('fills toward the compaction point while auto-compaction is on, never toward a derived limit (#1806)', () => {
   const doc = setup('gpt-5.6-sol-high');
-  // 100K of a 150K compaction point; the 200K warning size is not a context limit.
+  // 100K of a 150K compaction point; the 200K warning remains separately visible.
   expect(doc.getElementById('contextMeterButton')?.getAttribute('aria-label')).toContain('67% of the compaction point');
   expect(doc.getElementById('contextMeterCompact')?.textContent).toBe('67%');
   expect(doc.getElementById('contextPercent')?.textContent).toBe('67%');
-  expect(shownRows(doc)).toEqual(['This chat (estimate)', 'Filled', 'Compacts automatically at']);
+  expect(shownRows(doc)).toEqual(['This chat (estimate)', 'Large-chat warning at', 'Filled', 'Compacts automatically at']);
+  expect(doc.getElementById('contextLimit')?.textContent).toBe('200K');
   expect(doc.getElementById('contextMeterInfo')?.textContent).not.toContain('Context limit');
   doc.getElementById('contextDisplay')!.click();
   expect(doc.getElementById('contextMeterCompact')?.textContent).toBe('100K / 150K');
@@ -86,7 +87,7 @@ it.each([['en', '150,000 tokens'], ['de', '150.000 Tokens']] as const)(
     try {
       const session = { conversationId: 'chat', contextTokens: 100000,
         selectedModel: { conversationId: 'chat', model: 'gpt-5.6-sol-high', reasoningEffort: 'high' } } as SessionSummary;
-      paintContextMeter(session, { sessions: { limitTokens: 533333 }, compaction: { auto: true, autoTokens: 150000 } } as Config);
+      paintContextMeter(session, { sessions: { advisoryTokens: 250000, limitTokens: 333333 }, compaction: { auto: true, autoTokens: 150000 } } as Config);
       // Every number in one sentence uses the same grouping: 2.1.21 printed "533,333" beside "400.000".
       expect(dom.window.document.getElementById('contextMeterButton')?.getAttribute('aria-label')).toContain(threshold);
     } finally { setLanguage('en'); }

@@ -10,6 +10,8 @@
     <link rel="stylesheet" href="./brain.css" />
     <link rel="stylesheet" href="./company.css" />
     <link rel="stylesheet" href="./dictation.css" />
+    <!-- Last: override legacy top-aligned dialogs from every feature stylesheet. -->
+    <link rel="stylesheet" href="./modal-center.css" />
   </head>
   <body>
 
@@ -76,7 +78,7 @@
               </details>
               <details class="sidebar-session-section" id="chatsSection" open>
                 <summary class="sidebar-session-heading">
-                  <span class="sidebar-session-label"><svg class="disclosure-chevron sidebar-section-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg>Chats</span>
+                  <span class="sidebar-session-label"><svg class="disclosure-chevron sidebar-section-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg>Chats <span id="automationGlobalCount" class="automation-global-count" hidden></span></span>
                   <span class="acts"><button class="btn" id="chatRefresh" type="button" title="Refresh chats" aria-label="Refresh chats"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i></button></span>
                 </summary>
                 <div id="chatList"><p class="empty" role="status">Loading chats…</p></div>
@@ -103,6 +105,9 @@
         </section>
 
         <div class="sidebar-bottom">
+          <button class="btn sidebar-resume-entry" id="resumeUnfinishedEntry" type="button" aria-controls="resumeUnfinishedDialog" aria-haspopup="dialog">
+            <i class="ico ph ph-arrow-counter-clockwise" aria-hidden="true"></i><span class="sidebar-bottom-label" id="resumeUnfinishedEntryLabel">Resume unfinished chats</span><span class="inbox-count" id="resumeUnfinishedCount" hidden></span>
+          </button>
           <button class="btn" id="workspaceSettings" type="button"><i class="ico ph ph-gear-six" aria-hidden="true"></i><span class="sidebar-bottom-label">Settings</span></button>
           <div class="connection-anchor">
             <button
@@ -148,9 +153,8 @@
            state.update plus the extension version the bridge already reports; see
            src/main/update.ts. Hidden whenever there is nothing to say. -->
       <div class="notices">
-      <!-- ChatGPT's tool approval card waiting in a chat that is not on screen, a worker's above all.
-           Painted by src/renderer/chat.ts (paintApprovalNotice); the lines carry their own text. -->
-      <div class="notice approval-notice" id="approvalNotice" role="alert" hidden></div>
+      <!-- One compact, non-modal toast for CEO/held approvals; the exact card stays in its chat. -->
+      <div class="notice approval-notice" id="approvalNotice" role="status" aria-live="polite" hidden></div>
       <!-- A new macOS build asks once for the Keychain password; everything that needs saved keys
            waits for the answer. See src/renderer/keychain-notice.ts. -->
       <div class="notice" id="keychainNotice" role="status" hidden>
@@ -230,8 +234,8 @@
                 <label class="setting"><span class="setting-text"><b>Follow new output</b><em>Stay at the end of the chat while answers grow, here and on ChatGPT. Scrolling up pauses it.</em></span><input id="followOutput" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Show message times</b><em>The time above each message. Point at a time for the full date.</em></span><input id="showMessageTimes" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Notify when a chat finishes</b><em>A notification when a chat's answer is done while this window is in the background. Workers and chats with Goal or Loop on don't notify.</em></span><input id="turnNotifications" type="checkbox" /></label>
-                <label class="setting"><span class="setting-text"><b>Delete archived chats after</b><em>Automatically delete locally archived chats that have not been used for this long. Active chats, pinned chats, workers and Company employees are protected. Deletion also cancels pending messages and revokes grants.</em></span><select id="archiveRetentionDays"><option value="0">Off</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Play sounds</b><em>For chats that need you, failures and finished chats. Follows the quiet hours below.</em></span><input id="soundCues" type="checkbox" /></label>
+                <label class="setting"><span class="setting-text"><b>Delete archived chats after</b><em>Automatically delete locally archived chats that have not been used for this long. Active chats, pinned chats, workers and Company employees are protected. Deletion also cancels pending messages and revokes grants.</em></span><select id="archiveRetentionDays"><option value="0">Off</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Prompt do Chat Marks</b><em>Identidade e instruções curtas ao iniciar ou retomar um chat.</em></span><input id="marksSystemPromptEnabled" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Como quer ser chamado</b><em>Deixe vazio para tratamento neutro.</em></span><input id="marksPreferredName" type="text" maxlength="80" autocomplete="off" placeholder="Senhor Marcos" translate="no" /></label>
                 <div class="setting"><span class="setting-text"><b>Prévia do prompt</b><em>Mostra o texto exato da variante ChatGPT conforme as configurações salvas.</em></span><button id="marksPromptPreviewButton" class="btn" type="button">Ver prompt</button></div>
@@ -297,6 +301,10 @@
                 <div class="setting"><span class="setting-text"><b>Sign out from MarksPanel</b><em>Clears the encrypted local login and closes Chat Marks. You will authenticate on the next start.</em></span><button id="marksPanelLogout" type="button" class="btn">Sign out</button></div>
               </div>
             </section>
+            <section class="appearance-section" id="platformCompatibility">
+              <header class="settings-section-head"><div><h2>Marks feature compatibility</h2><p>Availability depends on your operating system and Linux distribution. Experimental features require confirmation when enabled.</p></div></header>
+              <div class="settings-surface pane"><p class="muted" id="marksPlatformHost"></p><div class="marks-platform-list" id="marksCompatibilityList" role="list"></div></div>
+            </section>
             <section class="appearance-section" id="marksVault">
               <header class="settings-section-head"><div><h2>Chat Marks Vault</h2><p>Encrypted secrets: your master password is required only for recovery and administration. Chats never receive secret values.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
@@ -323,6 +331,8 @@
                 <label class="setting"><span class="setting-text"><b>Keep plugin URLs across restarts</b><em>For your own tunnel, such as a named Cloudflare tunnel, whose URL ChatGPT stores. The local port stays the same too, so the tunnel can point at it. Anyone with that URL can use your Chat Marks plugins until you turn this off. Needs secure storage.</em><em id="mcpPortMoved" class="is-warn" role="status" hidden></em></span><input id="mcpPersistentUrls" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Local control API</b><em>Let agents on this computer read app status and chats.</em></span><input id="controlApiEnabled" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Allow actions</b><em>Let those agents also send messages, start new chats and cancel messages. Needs the local control API.</em></span><input id="controlApiAllowActions" type="checkbox" disabled /></label>
+                <label class="setting"><span class="setting-text"><b>Core chat control tools</b><em>Let chats in the Empresa project send messages to other chats and wait for replies. Requires the local control API and Allow actions.</em></span><input id="controlApiCoreTools" type="checkbox" disabled /></label>
+                <label class="setting"><span class="setting-text"><b>Automatic approval in Company Codex chats</b><em>Codex chats that the COO creates in the Empresa project start with automatic approval, so the Company&#39;s own chatmarks_* tools run without waiting for a click. Secrets, destructive commands, external network and full access are still refused.</em></span><input id="companyChatApproval" type="checkbox" /></label>
                 <!-- #1794: veto-only; empty is off. Only an address on this computer is accepted. -->
                 <div class="setting setting-text-field"><label class="setting-text" for="sendCheckUrl"><b>Check automatic sends</b><em>Ask a program on this computer before the app sends a message by itself. Empty: off.</em><em>It receives the full message text. If it says no or doesn't answer, the message waits.</em><em class="is-warn" id="sendCheckUrlError" role="alert" hidden>Use an http address on this computer with a port, such as http://127.0.0.1:8080/check.</em></label><div class="setting-text-control"><input id="sendCheckUrl" type="text" inputmode="url" maxlength="300" spellcheck="false" autocomplete="off" translate="no" placeholder="http://127.0.0.1:8080/check" aria-describedby="sendCheckUrlError" /></div></div>
               </div>
@@ -343,18 +353,41 @@
                 <label class="setting"><span class="setting-text"><b>Enable Jarvis</b><em>Works in the selected ChatGPT conversation. Requires an available speech-to-text (STT) engine and microphone consent for this session.</em></span><input id="jarvisEnabled" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Transcription order</b><em>Jarvis uses the first available engine and tries the next one when it fails. Change priority here.</em></span><select id="jarvisEngine"><option value="auto">Voice provider → CLIProxy → local → Windows</option><option value="cliproxy">CLIProxy → local → Windows</option><option value="local">Local → CLIProxy → Windows</option><option value="windows">Windows → CLIProxy → local</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Transcription model</b><em>These CLIProxy audio models are optional. You can use the voice provider or a local STT engine instead.</em></span><select id="jarvisAudioModel"><option value="">Detect automatically</option></select></label>
+                <label class="setting"><span class="setting-text"><b>VoiceStudio local STT</b><em>Enabled only while its local server is running.</em></span><input id="jarvisStudioStt" type="checkbox" /></label>
                 <button type="button" class="btn" id="jarvisRefreshAudio">Refresh transcription engines</button>
                 <label class="setting"><span class="setting-text"><b>Push-to-talk key</b><em>Press the chosen key while in the chat composer.</em></span><select id="jarvisKey"><option value="F8">F8</option><option value="F9">F9</option><option value="F10">F10</option><option value="F11">F11</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Speech language</b><em>Optional language code (for example pt-BR). Windows must have its speech language installed; also sets the spoken reply language.</em></span><input id="jarvisLanguage" type="text" maxlength="35" placeholder="System default" /></label>
                 <label class="setting"><span class="setting-text"><b>Chat model</b><em>Jarvis uses the model of the selected ChatGPT or CLIProxy conversation. The voice provider supplies STT/TTS, not the chat model.</em></span><span id="jarvisModelInfo">Select a ChatGPT conversation</span></label>
                 <label class="setting"><span class="setting-text"><b>Speak replies</b><em>Off by default. Jarvis starts speaking while the answer is still being written, one sentence at a time.</em></span><input id="jarvisTts" type="checkbox" /></label>
-                <label class="setting"><span class="setting-text"><b>Speech engine</b><em>The voice provider when it is configured, otherwise the system voice.</em></span><select id="jarvisTtsEngine"><option value="auto">Voice provider, then system voice</option><option value="provider">Voice provider</option><option value="system">System voice</option></select></label>
+                <label class="setting"><span class="setting-text"><b>Speech engine</b><em>Choose your local Piper voice or an online provider.</em></span><select id="jarvisTtsEngine"><option value="auto">Provider when configured, otherwise local Piper or system voice</option><option value="provider">Voice provider</option><option value="local">Local Piper (offline)</option><option value="system">System voice</option></select></label>
+                <label class="setting"><span class="setting-text"><b>VoiceStudio cloned voice</b><em>Install and start VoiceStudio in Settings → Modules; choose a voice already authorized there. Audio stays on this computer.</em></span><select id="jarvisStudioVoice"><option value="">Choose a local voice</option></select></label>
+                <button type="button" class="btn" id="jarvisStudioRefresh">Refresh VoiceStudio voices</button>
                 <label class="setting"><span class="setting-text"><b>Voice</b><em>Choose a voice installed in your operating system.</em></span><select id="jarvisVoice"><option value="">System default</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Continuous conversation</b><em>After a spoken answer, Jarvis listens again and sends when you stop talking. Push-to-talk stays the default; pressing the key always interrupts Jarvis.</em></span><input id="jarvisContinuous" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Sound cues</b><em>Short tones when listening starts and stops.</em></span><input id="jarvisEarcons" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Always allow Jarvis microphone in every chat</b><em>This authorization stays enabled after restarting Chat Marks and applies to all chats. Turn it off here at any time. Jarvis only records when you press to talk or explicitly enable continuous conversation. Voice provider or CLIProxy may receive audio for transcription; local engines keep it here.</em></span><input id="jarvisConsent" type="checkbox" /></label>
                 <p id="jarvisReadiness" class="jarvis-readiness" role="status" aria-live="polite">Jarvis needs setup before speaking.</p>
                 <p id="jarvisSettingsStatus" role="status" aria-live="polite"></p>
+              </div>
+            </section>
+            <section class="appearance-section" id="jarvisLocalSettings">
+              <header class="settings-section-head"><div><h2>Local voice (offline)</h2><p>Install verified whisper.cpp and Piper releases in your user profile, without administrator privileges.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card">
+                <label class="setting"><span class="setting-text"><b>Whisper model</b><em>Base downloads faster; small generally recognizes speech more accurately.</em></span><select id="jarvisLocalModel"><option value="base">Base</option><option value="small">Small</option></select></label>
+                <button type="button" class="btn" id="jarvisLocalInstall">Install local speech</button>
+                <label class="setting"><span class="setting-text"><b>Piper PT-BR voice</b><em>Faber remains the default. Other voices require verified, optional downloads.</em></span><select id="jarvisPiperVoice"><option value="faber" translate="no">Faber</option><option value="cadu" translate="no">Cadu</option><option value="jeff" translate="no">Jeff</option><option value="edresson" translate="no">Edresson</option></select></label>
+                <p class="muted" id="jarvisEdressonAttribution">Edresson · <a href="https://github.com/Edresson/TTS-Portuguese-Corpus" rel="noopener noreferrer">TTS-Portuguese Corpus</a> · Edresson Casanova et al. (2020) · <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener noreferrer">CC BY 4.0</a> · <a href="https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/pt/pt_BR/edresson/low/MODEL_CARD" rel="noopener noreferrer">MODEL_CARD</a></p>
+                <label class="setting"><span class="setting-text"><b>Speech speed</b><em>Lower values speak faster.</em></span><input id="jarvisPiperSpeed" type="range" min="0.7" max="1.4" step="0.05" value="1" /></label>
+                <label class="setting"><span class="setting-text"><b>Speech variation</b><em>Adjust the local Piper voice variation.</em></span><input id="jarvisPiperVariation" type="range" min="0.3" max="1.4" step="0.05" value="0.8" /></label>
+                <label class="setting"><span class="setting-text"><b>Sentence pauses</b><em>Silence between sentences, in seconds.</em></span><input id="jarvisPiperPause" type="range" min="0" max="0.8" step="0.05" value="0.2" /></label>
+                <div class="settings-actions">
+                  <button type="button" class="btn" id="jarvisPiperPreview">Preview local voice</button>
+                  <button type="button" class="btn" id="jarvisPiperSave">Apply voice</button>
+                  <button type="button" class="btn" id="jarvisPiperDefaults">Restore voice defaults</button>
+                  <button type="button" class="btn" id="jarvisPiperDownload">Download selected voice (verified)</button>
+                </div>
+                <p id="jarvisPiperStatus" role="status" aria-live="polite"></p>
+                <p id="jarvisLocalStatus" role="status" aria-live="polite">Checking installed local engines…</p>
               </div>
             </section>
             <section class="appearance-section" id="jarvisProviderSettings">
@@ -419,6 +452,12 @@
             <section class="appearance-section">
               <header class="settings-section-head"><div><h2>Memories</h2><p>Search, review, edit, delete, or export your saved memories.</p></div><button class="btn" id="brainExport" type="button">Export JSONL</button></header>
               <div class="settings-surface brain-library">
+                <section aria-label="Automatically saved memories">
+                  <h3>Automatically saved memories</h3>
+                  <p>Review automatically saved facts. You can edit, remove, or undo a removal.</p>
+                  <div id="brainAutoSavedList" class="brain-results" role="region" aria-label="Automatically saved memories"></div>
+                  <div class="brain-actions"><button class="btn" id="brainAutoUndo" type="button" hidden>Undo removal</button></div>
+                </section>
                 <form id="brainSearchForm" class="brain-search"><label for="brainQuery">Search memories</label><input id="brainQuery" type="search" maxlength="400" autocomplete="off" spellcheck="false" placeholder="Search saved memories…" /><button class="btn" type="submit">Search</button><button class="btn" id="brainClear" type="button">Clear</button></form>
                 <div id="brainResults" class="brain-results" role="region" aria-label="Saved memories"></div>
                 <form id="brainEditor" class="brain-editor">
@@ -442,6 +481,9 @@
                 <label class="setting"><span class="setting-text"><b>ChatGPT memory tools</b><em>Allow ChatGPT chats to search and request saving local memories.</em></span><input id="brainChatgptTools" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>API chat memory tools</b><em>Allow CLIProxy chats to use local memory tools.</em></span><input id="brainApiChatTools" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Ask before model saves</b><em>Review each memory requested by a model. Manual saves happen immediately.</em></span><input id="brainAskBeforeSave" type="checkbox" checked /></label>
+                <label class="setting"><span class="setting-text"><b>Save important memories automatically</b><em>After a completed turn, save explicit durable facts locally, excluding sensitive topics. Does not scan old chats or sync automatically.</em></span><input id="brainAutoCapture" type="checkbox" /></label>
+                <p id="brainAutoCaptureStatus" role="status" aria-live="polite">Last automatic capture: Not attempted yet</p>
+                <label class="setting"><span class="setting-text"><b>Ask before automatically saving</b><em>Review each proposed automatic memory before saving. Off by default. Model-requested saves still require approval.</em></span><input id="brainAutoCaptureAskBefore" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Remote recall</b><em>Send recall queries to the enabled providers and merge their results with local memories.</em></span><input id="brainRemoteRecall" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Remote sync</b><em>Also save new memories to the enabled ai-memory and Marks API providers.</em></span><input id="brainRemoteSync" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Agent engine memory tools</b><em>Allow Claude Code, Codex and OpenCode chats to search and request saving local memories. Applies to new engine processes.</em></span><input id="brainEngineTools" type="checkbox" /></label>
@@ -460,6 +502,10 @@
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="notificationsTitle">Notifications</h1><p>Manage notifications and delivery channels.</p></div>
             </header>
+            <section class="appearance-section" aria-labelledby="approvalStyleTitle">
+              <header class="settings-section-head"><div><h2 id="approvalStyleTitle">Tool approval requests</h2><p>Choose how pending decisions appear without interrupting the current screen.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card"><label class="setting"><span class="setting-text"><b>Approval requests</b><em>Tool approvals stay inside their own chat; never a central dialog.</em></span><select id="approvalNoticeStyle"><option value="discreet">Discreet (default)</option><option value="highlighted">Highlighted</option></select></label></div>
+            </section>
             <section class="appearance-section notification-center" id="notificationCenterSection" aria-labelledby="notificationCenterTitle">
               <header class="settings-section-head">
                 <div><h2 id="notificationCenterTitle"><i class="ico ph ph-bell" aria-hidden="true"></i> Notification center</h2><p>Send important Chat Marks events through email, Telegram or WhatsApp. Each channel has its own recipients and event rules.</p></div>
@@ -476,6 +522,7 @@
           <div class="appearance-content settings-page-content" id="remoteHosts">
             <header class="settings-page-head"><h1 id="remoteHostsTitle">Remote hosts</h1><p>Saved connections. SSH uses your system key or agent.</p></header>
             <section class="appearance-section"><div class="settings-surface pane appearance-settings-card">
+              <div class="setting"><h2 id="remoteFormTitle">New host</h2><button class="btn" id="remoteNew" type="button" hidden>Cancel editing / New host</button></div>
               <label class="setting"><span class="setting-text"><b>Name</b></span><input id="remoteName" autocomplete="off" /></label>
               <label class="setting"><span class="setting-text"><b>Type</b></span><select id="remoteType"><option value="ssh">SSH</option><option value="winrm">WinRM (coming later)</option><option value="powershell">PowerShell (coming later)</option><option value="whm">WHM (coming later)</option><option value="custom">Custom (coming later)</option></select></label>
               <label class="setting"><span class="setting-text"><b>Host</b></span><input id="remoteAddress" autocomplete="off" /></label>
@@ -486,6 +533,7 @@
               <label class="setting"><span class="setting-text"><b>Project folder on host</b></span><input id="remoteFolder" placeholder="/srv/app" translate="no" autocomplete="off" /></label>
               <div class="setting"><button class="btn" id="remoteSave" type="button">Save host</button><button class="btn" id="remotePreview" type="button">Preview MarksCode targets</button><button class="btn" id="remoteImport" type="button" disabled>Import preview</button></div>
               <p id="remoteMessage" role="status"></p><div id="remotePreviewRows"></div><div id="remoteRows"></div>
+              <header class="settings-section-head"><h2>Recently removed hosts (7 days)</h2></header><div id="remoteTrashRows"></div>
               <div id="remoteTerminalMount" hidden style="min-height:320px;height:320px;position:relative"><button id="remoteTerminalClose" class="btn" type="button">Hide remote terminal</button></div>
               <header class="settings-section-head"><h2>Remote command approvals</h2></header><div id="remotePending"></div>
             </div></section>
@@ -497,6 +545,12 @@
               <h1 id="modulesTitle">Modules</h1>
               <p>Manage optional local services from one place. Each module keeps its own settings and console.</p>
             </header>
+            <section class="appearance-section" aria-labelledby="claudeNativeLoopSettingsTitle">
+              <header class="settings-section-head"><div><h2 id="claudeNativeLoopSettingsTitle">Claude Code native /loop</h2><p>Separate from Chat Marks Goal/Loop.</p></div></header>
+              <div class="settings-surface pane">
+                <label class="setting"><span class="setting-text"><b>Enable native /loop for new Claude chats</b><em>Off by default. Native scheduled work keeps the Claude process open and may consume usage. Closing Chat Marks ends the scheduler; verify tasks after a restart. Each chat has its own switch.</em></span><input id="claudeNativeLoopDefault" type="checkbox" /></label>
+              </div>
+            </section>
             <section class="appearance-section" aria-labelledby="cliProxyTitle">
               <header class="settings-section-head">
                 <div><h2 id="cliProxyTitle" translate="no"><i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i>CLIProxyAPI</h2><p>Local API proxy and its existing management console.</p></div>
@@ -701,6 +755,7 @@
             <section id="companyModeBanner" class="company-mode-banner" aria-live="polite" aria-label="Company operating mode">
               <div id="companyModeExplanation"></div><div id="companyModeActions" class="company-mode-actions"></div>
             </section>
+            <section id="companyBindingNotice" class="company-binding-notice" role="status" aria-label="COO chat links" hidden></section>
             <div class="company-metrics" id="companyMetrics"></div>
             <div class="company-toolbar"><div class="company-views" role="group" aria-label="Company view"><button type="button" class="btn is-sel" id="companyBoardTab" aria-pressed="true">Board</button><button type="button" class="btn" id="companyOfficeTab" aria-pressed="false">Office</button><button type="button" class="btn" id="companyRpgTab" aria-pressed="false">RPG</button></div><span class="company-mode">LOCAL PREVIEW · No live agents connected</span></div>
             <div id="companyEmpty" class="company-empty" hidden><div class="company-empty-icon"><i class="ico ph ph-house"></i></div><h2>Your company starts here</h2><p>Use sample requests to explore the board and office, or create your first request.</p><button type="button" class="btn btn-solid" id="companyLoadDemo">Explore sample data</button></div>
@@ -1322,6 +1377,9 @@
                  column runs from the title bar to the bottom, and expanding the panel hides it with the chat. -->
             <header class="chat-head">
               <span id="chatTitle">New chat</span>
+              <span id="chatAutomationBadge" class="chat-automation-badge" role="status" hidden></span>
+              <button class="btn chat-automation-stop" id="chatAutomationStop" type="button" hidden></button>
+              <button class="btn chat-import-button" type="button" id="chatSessionImport"><i class="ico ph ph-download-simple" aria-hidden="true"></i>Import session</button>
               <span id="chatProjectContext" class="chat-project-context" hidden>
                 <span aria-hidden="true">/</span>
                 <span id="chatProjectName"></span>
@@ -1432,6 +1490,8 @@
                   <label class="setting"><span class="setting-text"><b>Stop and continue when ChatGPT offers no Send</b><em>Some chats show only Stop at a tool result, so the fresh turn's Continue can't be sent there. After that happens twice in a turn, the app stops the turn right after a result and sends the Continue once the stop shows. Goal and Loop stay on, and a step that arrives meanwhile is not run.</em></span><input id="rotateStopFallback" type="checkbox" /></label>
                   <div class="setting"><span class="setting-text"><b id="goalBackendTitle">Goal response source</b><em>Where Goal's next message comes from: a separate ChatGPT chat in your account, your API key (most reliable), or Offline (prepared messages, no API cost).</em></span><select id="goalBackend" aria-labelledby="goalBackendTitle"><option value="chatgpt">Separate ChatGPT chat</option><option value="api">API key · Most reliable</option><option value="templates">Offline · No API cost</option></select></div>
                   <div class="setting"><span class="setting-text"><b id="loopBackendTitle">Loop response source</b><em>Where Loop's next message comes from: your API key (most reliable) or a separate ChatGPT chat in your account. Loop keeps going until you turn it off.</em></span><select id="loopBackend" aria-labelledby="loopBackendTitle"><option value="api">API key · Most reliable</option><option value="chatgpt">Separate ChatGPT chat</option></select></div>
+                  <div class="setting"><label class="setting-text" for="goalLoopInterval"><b>Wait between Loop continuations</b><em>Wait after each completed Loop answer before continuing. Does not change Goal, recovery or retry timers.</em></label><select id="goalLoopInterval"><option value="0">No wait</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="45">45 minutes</option><option value="60">60 minutes</option><option value="custom">Custom…</option></select><input id="goalLoopIntervalCustom" type="number" min="1" max="60" step="1" aria-label="Custom Loop interval (minutes)" hidden /></div>
+                  <div class="setting"><label class="setting-text" for="goalIdleReactivation"><b>Goal/Loop reactivation window</b><em>Today’s default is 12 hours: an exact pending step can be picked up during this window. Expiry never starts a chat by itself.</em></label><select id="goalIdleReactivation"><option value="60">1 hour</option><option value="240">4 hours</option><option value="720">12 hours</option><option value="1440">24 hours</option><option value="2880">48 hours</option><option value="4320">72 hours</option><option value="10080">7 days</option><option value="custom">Custom…</option></select><input id="goalIdleReactivationCustom" type="number" min="1" max="168" step="1" aria-label="Custom reactivation window (hours)" hidden /></div>
                   <div class="setting"><span class="setting-text"><b>Goal, Loop and Plan model</b><em>Model for ChatGPT-generated messages and plans.</em></span><select id="helperModel" aria-label="Goal, Loop and Plan model"></select></div>
                   <div class="setting"><span class="setting-text"><b>Goal, Loop and Plan reasoning</b><em>Used with the ChatGPT model above; independent from API reasoning.</em></span><select id="helperReasoning" aria-label="Goal, Loop and Plan reasoning"></select></div>
                   <label class="setting"><span class="setting-text"><b>Plan generation</b><em>Create staged tasks. ChatGPT uses the Goal, Loop and Plan model above; API uses the model and reasoning in API provider settings.</em></span><select id="planBackend"><option value="chatgpt">ChatGPT</option><option value="api">API provider</option></select></label>
@@ -1469,6 +1529,15 @@
                 </div>
                 <header class="settings-section-head automation-section-head"><div><h2 class="settings-section-title">Workers & recovery</h2><p>Set worker limits and which chats can resume after interruptions.</p></div></header>
                 <div class="settings-surface pane">
+                  <label class="setting"><span class="setting-text"><b>Close idle ChatGPT tabs</b><em>After work finishes, close a safe background tab after this delay. Never preserves it indefinitely. Active, pinned or unfinished chats stay open.</em></span><select id="closeIdleTabsMinutes"><option value="30">30 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="60">60 minutes</option><option value="120">120 minutes</option><option value="never">Never</option></select></label>
+                  <p id="closedTabCounts" role="status"></p>
+                  <div class="setting" id="perfPanel">
+                    <span class="setting-text"><b>Performance</b><em>CPU and memory of this window and of every ChatGPT tab. Tabs with a running turn, an approval card or an unsent message are never closed.</em></span>
+                    <span><button id="perfRefresh" class="btn" type="button">Refresh</button> <button id="perfCloseHeaviest" class="btn" type="button" disabled>Close the heaviest idle tab</button></span>
+                  </div>
+                  <p id="perfSummary" role="status"></p>
+                  <p id="perfBrowserNote" hidden>The built-in browser is not running, so there are no ChatGPT tabs to list here.</p>
+                  <table class="perf-table"><thead><tr><th>Process</th><th>CPU</th><th>Memory</th><th>Status</th></tr></thead><tbody id="perfRows"></tbody></table>
                   <div class="setting">
                     <span class="setting-text">
                       <b id="chatsAtOnceTitle">Chats working at once</b>
@@ -1585,6 +1654,11 @@
                   <label class="setting"><span class="setting-text"><b>Overwrite ChatGPT tool rows</b><em>Show recorded local activity in the ChatGPT page.</em></span><input id="browserOverwrite" type="checkbox" disabled /></label>
                   <label class="setting"><span class="setting-text"><b>Show durations in ChatGPT</b><em>Uses the same preference as the extension popup.</em></span><input id="browserDurations" type="checkbox" disabled /></label>
                   <div class="setting"><span class="setting-text"><b>Browser preferences</b><em id="browserPreferencesStatus" role="status">Refresh to read the browser's current preferences.</em></span><button id="browserPreferencesRefresh" class="btn" type="button">Refresh browser preferences</button></div>
+                  <div class="setting">
+                    <span class="setting-text"><b id="contextWarningTitle">Warn at</b><em>Estimated context tokens. The unknown-model fallback window is 400k.</em></span>
+                    <input id="contextWarningTokens" aria-labelledby="contextWarningTitle" class="num" type="number" min="10000" max="4000000" step="10000" />
+                    <span class="unit">tokens</span>
+                  </div>
                   <div class="setting">
                     <span class="setting-text">
                       <b id="autoCompactTitle">Compact automatically</b>
@@ -1823,6 +1897,8 @@
                   <summary aria-label="Add attachments" title="Add attachments"><i class="ico ph ph-plus" aria-hidden="true"></i></summary>
                   <div class="composer-popover">
                     <button id="attachImages" type="button"><i class="ico ph ph-image" aria-hidden="true"></i>Add photos &amp; files</button>
+                    <button id="pasteImage" type="button" disabled><i class="ico ph ph-clipboard" aria-hidden="true"></i><span id="pasteImageLabel">Paste image</span></button>
+                    <button id="captureScreen" type="button" disabled><i class="ico ph ph-camera" aria-hidden="true"></i><span id="captureScreenLabel">Capture screen</span></button>
                     <button id="composerFolder" type="button"><i class="ico ph ph-folder" aria-hidden="true"></i>Share a folder</button>
                     <div class="composer-skills-row">
                       <button id="composerSkills" type="button"><i class="ico ph ph-cube" aria-hidden="true"></i>Skills</button>
@@ -1852,7 +1928,7 @@
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
                   <button class="composer-dictation-button" id="dictationButton" type="button" aria-label="Start dictation" aria-pressed="false" aria-describedby="dictationStatus" data-state="idle" title="Start dictation" hidden disabled><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button>
-                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
+                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisPauseSpeech" type="button" class="btn jarvis-chat-action" aria-pressed="false" hidden>Pause</button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
                 </div>
                 <div class="context-meter" id="contextMeter">
                   <span id="contextMeterNotice" class="sr-only" role="status" aria-live="polite"></span>
@@ -2004,7 +2080,7 @@
         <label class="plugin-field" for="scheduleText"><span>Message</span><textarea id="scheduleText" rows="3" dir="auto" spellcheck="true"></textarea></label>
         <div class="schedule-when">
           <label class="plugin-field" for="scheduleRepeat"><span>Repeat</span><select id="scheduleRepeat">
-            <option value="hours">Every few hours</option><option value="daily">Every day</option><option value="weekdays">Weekdays</option><option value="weekly">Every week</option>
+            <option value="minutes">Time loop</option><option value="hours">Every few hours</option><option value="daily">Every day</option><option value="weekdays">Weekdays</option><option value="weekly">Every week</option>
           </select></label>
           <label class="plugin-field" id="scheduleEveryField" for="scheduleEvery" hidden><span>Every</span><select id="scheduleEvery"></select></label>
           <label class="plugin-field" id="scheduleDayField" for="scheduleDay" hidden><span>On</span><select id="scheduleDay"></select></label>

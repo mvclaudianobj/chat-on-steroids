@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { existsSync, promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { makeTempDir, removeTempDir, writeTree } from './helpers.js';
+import { IS_WINDOWS, makeTempDir, removeTempDir, writeTree } from './helpers.js';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/nonexistent' }, shell: { openExternal: async () => undefined }, ipcMain: { handle: () => undefined } }));
 
@@ -135,7 +135,9 @@ describe('Claude Code Router release and version gate', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('Claude Code Router install and update (module folder)', () => {
+// The installer implementation is Linux-only. Its native paths and symlinks are
+// tested on POSIX; Windows checks the explicit platform refusal separately.
+describe.skipIf(IS_WINDOWS)('Claude Code Router install and update (module folder)', () => {
   it('installs the verified tarball into a new version folder and points the module at it', async () => {
     useHost();
     const progress: string[] = [];
@@ -205,7 +207,15 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router install and up
   });
 });
 
-describe.skipIf(process.platform === 'win32')('Claude Code Router status', () => {
+describe('Claude Code Router status', () => {
+  it('refuses activation and installation on Windows without running npm', async () => {
+    useHost({ platform: 'win32' });
+    const status = await service.ccrStatus();
+    expect(status).toMatchObject({ installBlocked: 'unsupported_platform' });
+    await expect(service.ccrInstall('install', '3.1.3')).rejects.toThrow('unsupported_platform');
+    expect(runs.filter(call => call.file === '/usr/bin/npm')).toEqual([]);
+    expect(existsSync(path.join(root, 'ccr', 'current'))).toBe(false);
+  });
   it('parses the daemon from the process list and its gateway health', async () => {
     const listing = [
       ' 311913 /usr/bin/node /home/u/.local/lib/node_modules/@musistudio/claude-code-router/dist/main/cli.js serve --daemon-child --no-open',
@@ -242,7 +252,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router status', () =>
     expect(await service.readCcrConfigAddress(path.join(home, 'nobody'))).toBeNull();
   });
 
-  it('opens only a loopback web UI of a live daemon, and never hands its address to the renderer', async () => {
+  it.skipIf(IS_WINDOWS)('opens only a loopback web UI of a live daemon, and never hands its address to the renderer', async () => {
     let opened: string | null = null;
     let healthy = false;
     let issues = 0;
@@ -279,7 +289,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router status', () =>
     expect(await service.webUiUrl()).toBeNull();
   });
 
-  it('starts and stops through the CLI of the copy in use and waits for the gateway', async () => {
+  it.skipIf(IS_WINDOWS)('starts and stops through the CLI of the copy in use and waits for the gateway', async () => {
     let healthy = false;
     const run = fakeRun();
     useHost({ fetchImpl: registry({ health: () => healthy }).fetchImpl }, async (file, args) => {
@@ -300,7 +310,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router status', () =>
     expect(runs.filter(call => call.args[0] === cli).map(call => call.args.slice(1)).at(-1)).toEqual(['stop']);
   });
 
-  it('keeps startup opt-in durable and starts an installed stopped router on app launch', async () => {
+  it.skipIf(IS_WINDOWS)('keeps startup opt-in durable and starts an installed stopped router on app launch', async () => {
     let healthy = false;
     const run = fakeRun();
     useHost({ fetchImpl: registry({ health: () => healthy }).fetchImpl }, async (file, args) => {
@@ -320,7 +330,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router status', () =>
     expect((await service.ccrStatus()).autoStart).toBe(false);
   });
 
-  it('restarts after an update only when no routed turn runs', async () => {
+  it.skipIf(IS_WINDOWS)('restarts after an update only when no routed turn runs', async () => {
     let healthy = true;
     const run = fakeRun();
     useHost({ fetchImpl: registry({ health: () => healthy }).fetchImpl }, async (file, args) => {
@@ -342,7 +352,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router status', () =>
   });
 });
 
-describe.skipIf(process.platform === 'win32')('Claude Code Router and the chat routes', () => {
+describe('Claude Code Router and the chat routes', () => {
   const CCR_SETTINGS = JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:3456', ANTHROPIC_MODEL: 'Local/router-model' } });
 
   it('a fresh machine without CCR: nothing is detected and both routes are the CLI as it is', async () => {
@@ -359,7 +369,7 @@ describe.skipIf(process.platform === 'win32')('Claude Code Router and the chat r
     expect(status).toMatchObject({ managed: null, external: null, inUse: null, configured: { claude: false, codex: false }, service: { state: 'stopped' } });
   });
 
-  it('a configured router that is missing or stopped falls back to direct with the reason; one that answers is offered', async () => {
+  it.skipIf(IS_WINDOWS)('a configured router that is missing or stopped falls back to direct with the reason; one that answers is offered', async () => {
     await writeTree(home, { '.claude/settings.json': CCR_SETTINGS });
     let healthy = false;
     useHost({ fetchImpl: registry({ health: () => healthy }).fetchImpl });

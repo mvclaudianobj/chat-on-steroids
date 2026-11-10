@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!-- Keep the real app CSS order: last shared stylesheet is the contract. -->
+  <link rel="stylesheet" href="../../src/renderer/icons.css">
+  <link rel="stylesheet" href="../../src/renderer/styles.css">
+  <link rel="stylesheet" href="../../src/renderer/settings.css">
+  <link rel="stylesheet" href="../../src/renderer/brain.css">
+  <link rel="stylesheet" href="../../src/renderer/company.css">
+  <link rel="stylesheet" href="../../src/renderer/dictation.css">
+  <link rel="stylesheet" href="../../src/renderer/modal-center.css">
+  <style>* { animation: none !important; transition: none !important; }</style>
+</head>
+<body>
+  <button id="outside">Outside must not receive focus while modal is open</button>
+  <dialog id="resume" class="resume-unfinished-dialog modal-centered" aria-labelledby="resume-title">
+    <h2 id="resume-title">Resume unfinished chats</h2>
+    <p class="resume-unfinished-lead">Reopen interrupted tasks.</p>
+    <div class="resume-unfinished-rows" id="resume-rows"></div>
+    <p class="resume-unfinished-status">No automatic send is attempted</p>
+    <div class="resume-unfinished-actions"><button id="all">Resume all</button><button id="close">Not now</button></div>
+  </dialog>
+  <dialog id="search" class="search-dialog"><input aria-label="Search"/><div class="search-dialog-results">Results</div></dialog>
+  <dialog id="shortcuts" class="search-dialog shortcuts-dialog"><h2>Shortcuts</h2><button>Close</button></dialog>
+  <dialog id="whatsnew" class="whats-new-dialog"><h2>What's New</h2><button>Close</button></dialog>
+  <dialog id="plugin" class="plugin-dialog"><div class="plugin-dialog-head"><h2>Plugin</h2></div><button>Close</button></dialog>
+  <dialog id="settings" class="setup-profile-dialog"><h2>Settings</h2><button>Close</button></dialog>
+  <dialog id="company" class="company-dialog"><form method="dialog"><h2>Approval</h2><button>Close</button></form></dialog>
+  <dialog id="tool" class="tool-approval-dialog"><h2>Approval help</h2><button>Close</button></dialog>
+  <dialog id="brain" class="brain-import-dialog"><h2>Brain import</h2><button>Close</button></dialog>
+  <dialog id="brain-recall" class="brain-recall-dialog"><h2>Brain recall</h2><button>Close</button></dialog>
+  <dialog id="file" class="file-confirm-dialog"><h2>Confirm file change</h2><button>Close</button></dialog>
+  <script>
+    const rows = document.getElementById('resume-rows');
+    for(let i=0;i<30;i++){
+      const row=document.createElement('section');row.className='resume-unfinished-row';
+      const name=document.createElement('strong');name.textContent=`Task ${i+1}`;
+      const task=document.createElement('p');task.textContent=`Continue task ${i+1} after restart`;
+      const actions=document.createElement('div');actions.className='resume-unfinished-row-actions';
+      const button=document.createElement('button');button.textContent='Resume';actions.append(button);
+      row.append(name,task,actions);rows.append(row);
+    }
+  </script>
+</body>
+</html>

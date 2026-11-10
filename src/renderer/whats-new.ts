@@ -14,35 +14,95 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
-  '2.1.51.2': {
-    lead: () => t("Search complete chat histories, manage scheduled messages in one place, and resume project chats reliably after a reload."),
+  '2.1.51.8': {
+    lead: () => t("Protect scheduled work and search complete chats."),
     highlights: [
-      { icon: 'i-clock', title: () => t("Scheduled chats in one list"), text: () => t("Review, pause, run now, or remove scheduled messages across your chats.") },
-      { icon: 'i-search', title: () => t("Search every chat"), text: () => t("Find messages across complete conversation histories.") },
-      { icon: 'i-folder', title: () => t("Resume keeps its place"), text: () => t("After a reload, the app recognises and clears its old project brief.") },
-      { icon: 'i-check-circle', title: () => t("Safer scheduled delivery"), text: () => t("Schedule changes are preserved when saved state is unreadable or belongs to a newer version.") }
+      { icon: 'i-clock', title: () => t("Manage scheduled messages"), text: () => t("See and manage schedules across your chats from one place.") },
+      { icon: 'i-search', title: () => t("Search complete conversations"), text: () => t("History search now covers the full recorded conversation, including long chats.") }
     ]
   },
-  '2.1.51.1': {
-    lead: () => `${t("A reviewer for Goal steps, a theme that follows your system, and a question before the mouse and keyboard.")} ${t("Vault, notifications, Brain memory and new ways to work with agents.")}`,
+  '2.1.51.7': {
+    lead: () => t("Your settings and memories stay with you after the ChatMarks rename."),
     highlights: [
-      { icon: 'i-check-circle', title: () => t("Goal step reviewer"), text: () => t("A second chat checks each Goal step's file changes before the next one.") },
-      { icon: 'i-sun', title: () => t("Follows your system"), text: () => t("Light or dark as your computer is set, also when it switches.") },
-      { icon: 'i-keyboard', title: () => t("Asks before taking over"), text: () => t("A small question asks before a chat uses your mouse and keyboard.") },
-      { icon: 'i-chat', title: () => t("Messages that get through"), text: () => t("Also when you close the chat's tab while sending, or ChatGPT changes its model menu.") },
-      { icon: 'i-chat', title: () => t("Jarvis with ChatGPT normal"), text: () => t("Select a ChatGPT chat, enable Jarvis in Settings, and hold its microphone. CLIProxy is optional.") },
-      { icon: 'i-terminal', title: () => t("Agent routes and remote labs"), text: () => t("Choose Codex or Claude routes, manage SSH hosts, VMs and the agent company prototype.") },
-      { icon: 'i-lock', title: () => t("Vault and notifications"), text: () => t("Keep secrets in the vault and set up notifications with channel tests and SMTP certificate pinning.") },
-      { icon: 'i-search', title: () => t("Brain memory"), text: () => t("Recall and save local memories, connect optional sources and selectively import past conversations.") }
+      { icon: 'i-folder', title: () => t("Restore your existing profile"), text: () => t("ChatMarks reuses your existing settings, company coordinator assignments, memories and Claude Code installation when you upgrade.") }
     ]
   },
-  '2.1.51': {
-    lead: () => t("Steps for you, a limit on busy chats, and Telegram notifications."),
+  '2.1.50.10': {
+    lead: () => t("Import sessions from Codex CLI and Claude Code."),
     highlights: [
-      { icon: 'i-terminal', title: () => t("Steps for you"), text: () => t("When ChatGPT needs something only you can do, it hands you the step. You run it and mark it done.") },
-      { icon: 'i-agents', title: () => t("A limit on busy chats"), text: () => t("Choose how many chats may work at once. Your own messages always go out.") },
-      { icon: 'i-phone', title: () => t("Telegram notifications"), text: () => t("Link your own bot to get a message when a chat finishes or needs you, and stop or pause it from your phone.") },
-      { icon: 'i-stop', title: () => t("Stop works all the way"), text: () => t("After a Stop, a chat no longer stays busy, and your next message goes out.") }
+      { icon: 'i-terminal', title: () => t("CLI session imports"), text: () => t("Preview and import Codex CLI and Claude Code sessions into an existing chat; incomplete transcript exports are refused.") }
+    ]
+  },
+  '2.1.50.9': {
+    lead: () => t("Automatic resume recreation, Loop and cron, /permissions, Piper voices and session import/export."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Automatic resume recreation"), text: () => t("Unfinished chats are recreated from a saved briefing when the browser never picks them up, and you can reopen the resume dialog manually from the sidebar.") },
+      { icon: 'i-clock', title: () => t("Loop, cron and Claude /loop"), text: () => t("Loop runs on intervals and minute schedules with a global cap of 3, and each Claude chat gets an opt-in native /loop button.") },
+      { icon: 'i-lock', title: () => t("Permissions, voices and sessions"), text: () => t("A per-chat Codex /permissions selector (Read Only by default, Full Access opt-in with confirmation), optional Piper voices, and session import and export.") }
+    ]
+  },
+  '2.1.50.8': {
+    lead: () => t("Autonomous Codex COO chats, seat titles, centered dialogs and login expiry warnings."),
+    highlights: [
+      { icon: 'i-bolt', title: () => t("Autonomous Codex COO"), text: () => t("Codex chats created by the COO can answer Chat Marks tool confirmations on their own, under strict identity checks.") },
+      { icon: 'i-chat', title: () => t("Seat titles"), text: () => t("Company chat titles follow their seat, such as [*coo] or [marksN], and never grant authority.") },
+      { icon: 'i-clock', title: () => t("Centered dialogs and login warnings"), text: () => t("Native dialogs open centered with one responsive layout, and you can be warned 24 hours and 1 hour before your login expires.") }
+    ]
+  },
+  '2.1.50.7': {
+    lead: () => t("Resume unfinished chats, safer Compact & Resume recovery and a VPN grace period."),
+    highlights: [
+      { icon: 'i-bookmark-fill', title: () => t("Resume unfinished chats"), text: () => t("After a restart, a bounded dialog offers to resume chats that were still working.") },
+      { icon: 'i-check-circle', title: () => t("Compact & Resume recovery"), text: () => t("If the browser never picks up the new chat, the app retries and then releases the chat so you can continue.") },
+      { icon: 'i-folder', title: () => t("VPN outage grace"), text: () => t("A MarksPanel outage no longer stops local work already admitted; revoked or expired logins still block.") }
+    ]
+  },
+  '2.1.50.6': {
+    lead: () => t("Codex folders, safer command wrappers and queued Core chat messages."),
+    highlights: [
+      { icon: 'i-folder', title: () => t("Codex folders"), text: () => t("Codex chats no longer ask for extra approved folders or a network checkbox; writable roots follow the project.") },
+      { icon: 'i-check-circle', title: () => t("Command wrappers"), text: () => t("A routine command inside bash -lc or exec can be approved for the session through the same narrow allowlist.") },
+      { icon: 'i-bookmark-fill', title: () => t("Queued Core messages"), text: () => t("Core chat control holds a message for a busy Empresa chat until a safe turn and says it is waiting.") }
+    ]
+  },
+  '2.1.50.5': {
+    lead: () => t("Safer approvals, goals for CLI chats, Core chat control and Brain fixes."),
+    highlights: [
+      { icon: 'i-check-circle', title: () => t("Safer approvals"), text: () => t("Risky commands are held by intent, and the Company line shows what was approved for you, by you or held.") },
+      { icon: 'i-loop', title: () => t("Goal, Loop and Schedule"), text: () => t("CLI chats get /goal, /loop and /schedule in the / menu.") },
+      { icon: 'i-bookmark-fill', title: () => t("Brain memory"), text: () => t("Automatic capture reports its status, and each agent keeps its own memory.") }
+    ]
+  },
+  '2.1.50.4': {
+    lead: () => t("Slash commands for Codex, Claude and OpenCode chats."),
+    highlights: [
+      { icon: 'i-chat', title: () => t("Slash commands"), text: () => t("Type / in a CLI chat to compact it, resume an earlier chat, start a new one, change the model or see its status.") }
+    ]
+  },
+  '2.1.50.3': {
+    lead: () => t("Faster windows, chats that recover from history limits, a safer Mixed mode and smoother approvals."),
+    highlights: [
+      { icon: 'i-bolt', title: () => t("Performance"), text: () => t("A panel shows the CPU and memory of every tab; the app opens fewer pages and refreshes its window less often.") },
+      { icon: 'i-retry', title: () => t("Chats keep going"), text: () => t("A chat limited by ChatGPT reopens by itself or continues in a new chat from a summary the app wrote.") },
+      { icon: 'i-chat', title: () => t("Mixed mode"), text: () => t("Switching engines asks for your consent first, and Mixed mode stays off until you turn it on for a chat.") },
+      { icon: 'i-check-circle', title: () => t("Practical approvals"), text: () => t("Verified routine Codex CLI approvals are accepted in Auto mode, and per-chat folders and network consent are remembered.") }
+    ]
+  },
+  '2.1.50.2': {
+    lead: () => t("Practical approvals for tool cards, a four-hour project grant and calmer notifications."),
+    highlights: [
+      { icon: 'i-bolt', title: () => t("Practical approvals"), text: () => t("Fully read, safe tool cards are approved for you; risky ones still wait for a person.") },
+      { icon: 'i-clock', title: () => t("Four-hour project grant"), text: () => t("A CEO-confirmed grant covers a project's chats for four hours.") },
+      { icon: 'i-check-circle', title: () => t("Calmer notifications"), text: () => t("The same approval notice is not repeated for ten minutes, and a digest gathers the rest.") },
+      { icon: 'i-file-text', title: () => t("Card diagnostics"), text: () => t("Copy the last redacted cards to see why one is still waiting.") }
+    ]
+  },
+  '2.1.51.6': {
+    lead: () => t("Jarvis speech, session imports and faster long chats."),
+    highlights: [
+      { icon: 'i-speaker', title: () => t("Listen and pause Jarvis"), text: () => t("Listen to an answer from the timeline and pause or resume speech while it plays.") },
+      { icon: 'i-folder', title: () => t("Import sessions and restore chat actions"), text: () => t("Preview and import local sessions; use the chat menu for Compact & Resume and other actions.") },
+      { icon: 'i-bolt', title: () => t("Mixed Mode and chat performance"), text: () => t("Configure engine handoffs and reduce unnecessary work while long chats update.") }
     ]
   },
   '2.1.50': {
@@ -54,13 +114,66 @@ const RELEASES: Readonly<Record<string, Release>> = {
       { icon: 'i-bolt', title: () => t("Big chats stay fast"), text: () => t("Very long chats no longer slow the app down.") }
     ]
   },
-  '2.1.49': {
+  '2.1.49.3': {
+    lead: () => t("Mixed mode in a modal for every chat, approvals that apply on the first click, and chats that follow your ChatGPT account."),
+    highlights: [
+      { icon: 'i-chat', title: () => t("Mixed mode"), text: () => t("Open it from any chat's header: three suggested steps you can edit, reorder and save.") },
+      { icon: 'i-check-circle', title: () => t("Approvals on the first click"), text: () => t("Allow on a ChatGPT tool card works even when ChatGPT redraws the card.") },
+      { icon: 'i-lock', title: () => t("Chats follow your account"), text: () => t("A chat from another ChatGPT account moves its work to a new chat in the current account.") },
+      { icon: 'i-terminal', title: () => t("API chats by control API"), text: () => t("The control API drives Codex and OpenCode chats like ChatGPT chats.") }
+    ]
+  },
+  '2.1.49.2': {
+    lead: () => t("Quieter approvals, manual Mixed mode, employee aliases and a safer sign-out."),
+    highlights: [
+      { icon: 'i-check-circle', title: () => t("Discreet approvals"), text: () => t("Tool approvals no longer steal focus; temporary blanket approvals stay scoped and revocable.") },
+      { icon: 'i-chat', title: () => t("Mixed mode"), text: () => t("Switch engines yourself in a chat, using the models you chose from each engine's catalog.") },
+      { icon: 'i-terminal', title: () => t("Employee aliases"), text: () => t("Give seats display names; technical IDs and permissions never change.") },
+      { icon: 'i-lock', title: () => t("Safer sign-out"), text: () => t("Signing out stops pending CLI, SSH, Brain and Company work before anything else runs.") }
+    ]
+  },
+  '2.1.49.1': {
     lead: () => t("Long chats that get through ChatGPT's limits, pop-ups out of the way, and message times."),
     highlights: [
       { icon: 'i-chat', title: () => t("Long chats keep going"), text: () => t("When ChatGPT limits a long chat's history, the app waits instead of reloading it.") },
       { icon: 'i-check-circle', title: () => t("Pop-ups out of the way"), text: () => t("ChatGPT's announcements no longer block new chats or your messages.") },
       { icon: 'i-lock', title: () => t("Your mouse stays yours"), text: () => t("Only chats this app can name use your screen, mouse and keyboard.") },
       { icon: 'i-clock', title: () => t("Message times"), text: () => t("Turn on Show message times in Settings → General to see when each message was sent.") }
+    ]
+  },
+  '2.1.48.4': {
+    lead: () => t("Jarvis with ChatGPT normal"),
+    highlights: [
+      { icon: 'i-lock', title: () => t("COO chat-link confirmation"), text: () => t("Confirm or revoke chair-to-chat links before permitted COO approvals; CEO-only risks remain protected.") },
+      { icon: 'i-chat', title: () => t("Safer VoiceStudio and local Jarvis"), text: () => t("Trusted local tools and language-aware offline speech with Piper.") },
+      { icon: 'i-check-circle', title: () => t("WhatsApp self-chat approvals"), text: () => t("Approve or deny pending requests from your own linked WhatsApp chat, including LID.") },
+      { icon: 'i-lock', title: () => t("Company confirmed seats"), text: () => t("Confirm each seat and chat for COO approvals; read_file, secrets and disasters stay with the CEO.") },
+      { icon: 'i-image', title: () => t("Paste clipboard images"), text: () => t("Paste an image with Ctrl+V or the menu, including alongside text.") },
+      { icon: 'i-camera', title: () => t("Capture screen"), text: () => t("Screen capture is available only on Linux X11.") },
+      { icon: 'i-monitor', title: () => t("Linux X11 screen and input"), text: () => t("Native screen and input work only on Linux X11; Wayland is unavailable without its portal backend.") },
+      { icon: 'i-chat', title: () => t("Jarvis speech controls"), text: () => t("Listen uses the speech queue; typed questions and chat switches do not cut off playback.") },
+      { icon: 'i-search', title: () => t("Brain automatic memories"), text: () => t("Opt-in capture avoids sensitive information and respects daily limits.") },
+      { icon: 'i-lock', title: () => t("Recover saved SSH hosts"), text: () => t("Confirm host removal, undo it and preserve the original identity.") },
+      { icon: 'i-chat', title: () => t("Jarvis local speech on Linux"), text: () => t("Use optional offline recognition and Piper speech with retryable model installation.") },
+      { icon: 'i-terminal', title: () => t("Company live seats"), text: () => t("See verified activity separately from manual status and archive completed workers safely.") },
+      { icon: 'i-chat', title: () => t("VoiceStudio on Linux"), text: () => t("Choose an authorized local voice profile for speech on this computer.") },
+      { icon: 'i-check-circle', title: () => t("WhatsApp approval replies"), text: () => t("Reply to pending approvals from your own WhatsApp chat without losing important notices.") },
+      { icon: 'i-lock', title: () => t("Verified local releases"), text: () => t("Local publishing checks the exact public metadata commit and version before proceeding.") },
+      { icon: 'i-lock', title: () => t("COO risk categories"), text: () => t("The COO can approve selected categories; deletion, data loss, locking, freezing and read_file always require the CEO.") },
+      { icon: 'i-check-circle', title: () => t("Centered decisions and safe Continue"), text: () => t("Permission dialogs stay centered; automatic continuation restores only verified live work.") }
+    ]
+  },
+  '2.1.48.3': {
+    lead: () => `${t("A reviewer for Goal steps, a theme that follows your system, and a question before the mouse and keyboard.")} ${t("Vault, notifications, Brain memory and new ways to work with agents.")}`,
+    highlights: [
+      { icon: 'i-check-circle', title: () => t("Goal step reviewer"), text: () => t("A second chat checks each Goal step's file changes before the next one.") },
+      { icon: 'i-sun', title: () => t("Follows your system"), text: () => t("Light or dark as your computer is set, also when it switches.") },
+      { icon: 'i-keyboard', title: () => t("Asks before taking over"), text: () => t("A small question asks before a chat uses your mouse and keyboard.") },
+      { icon: 'i-chat', title: () => t("Messages that get through"), text: () => t("Also when you close the chat's tab while sending, or ChatGPT changes its model menu.") },
+      { icon: 'i-chat', title: () => t("Jarvis with ChatGPT normal"), text: () => t("Select a ChatGPT chat, enable Jarvis in Settings, and hold its microphone. CLIProxy is optional.") },
+      { icon: 'i-terminal', title: () => t("Agent routes and remote labs"), text: () => t("Choose Codex or Claude routes, manage SSH hosts, VMs and the agent company prototype.") },
+      { icon: 'i-lock', title: () => t("Vault and notifications"), text: () => t("Keep secrets in the vault and set up notifications with channel tests and SMTP certificate pinning.") },
+      { icon: 'i-search', title: () => t("Brain memory"), text: () => t("Recall and save local memories, connect optional sources and selectively import past conversations.") }
     ]
   },
   '2.1.48': {
@@ -352,7 +465,7 @@ const RELEASES: Readonly<Record<string, Release>> = {
 };
 
 export function hasHighlights(version: string): boolean {
-  return version === '2.1.48.3' || version === '2.1.46.1' || version === '2.1.47.1' || Object.hasOwn(RELEASES, version);
+  return version === '2.1.48.4' || version === '2.1.48.3' || version === '2.1.46.1' || version === '2.1.47.1' || Object.hasOwn(RELEASES, version);
 }
 
 /** Paints the dialog for one version; separate from showing it so a check can paint any entry. */

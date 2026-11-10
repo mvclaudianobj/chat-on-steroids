@@ -66,13 +66,26 @@ const {
   compactingConversation,
   continuationByToken,
   continuationForSession,
+  failedResumeForSession,
+  failedResumesAwaitingRecreation,
+  configureContinuationAdmissionFence,
+  withContinuationCheckpointAdmission,
   dispatchContinuationDestinationSendNow,
   dispatchContinuationSourceSendNow,
+  migrationPrincipalUnknown,
   openContinuationNow,
   releaseContinuationDestinationSendNow,
   reopenWithHandoffNow,
+  recreationSourceQuiet,
+  failResumeOpeningNow,
+  openLocalBriefContinuationNow,
+  adoptLocalBriefForOpenTicketNow,
+  openAccountMigrationNow,
+  releaseUndeliveredSourceDispatchNow,
   retryIncompleteHandoffNow,
   attachDurableFallback,
+  accountMigrationContinuationForCorrelation,
+  accountMigrationContinuationForSession,
   repairPrimeFromResumeShadow,
   resetContinuationsForTests,
   restoreContinuations,
@@ -117,6 +130,18 @@ async function handoffCount(sessionId: string): Promise<number> {
 
 const CHAT_A = 'chat-a';
 const CHAT_B = 'chat-b';
+
+function migrationCorrelation(sessionId: string, origin: string, overrides: Record<string, unknown> = {}) {
+  return {
+    migrationId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    owner: sessionId,
+    type: 'account-migration' as const,
+    origin,
+    target: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    epoch: 1,
+    ...overrides
+  };
+}
 const CHAT_C = 'chat-c';
 
 beforeAll(async () => {
@@ -153,6 +178,269 @@ async function readyContinuation(): Promise<{ sessionId: string; token: string }
   return { sessionId: summary.id, token: opened.token };
 }
 
+describe('account-migration principal_unknown at the continuation owner', () => {
+  it('never obtains a transition admission for a tagged migration even if a fence is available', async () => {
+    const session = await createSession({ title: 'tagged no-grant', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const saved = snapshotContinuations();
+    saved.entries[0]!.migrationCorrelation = migrationCorrelation(session.id, CHAT_A);
+    await restoreContinuations(saved);
+    const acquire = vi.fn(async () => { throw new Error('must_not_acquire'); });
+    configureContinuationAdmissionFence({ acquire,
+      assertCurrent: vi.fn(async () => undefined), release: vi.fn(async () => undefined) });
+    expect(await commitContinuation(opened.token, CHAT_B)).toBe(false);
+    expect(acquire).not.toHaveBeenCalled();
+    expect((await getSession(session.id))?.conversationId).toBe(CHAT_A);
+  });
+
+  it('uses marks2 typed acquire/assertCurrent/release across a manual transition only', async () => {
+    const { sessionId, token } = await readyContinuation();
+    const lease = { sessionId, sourceConversationId: CHAT_A, attemptId: token,
+      kind: 'transition' as const, purpose: 'continuation-rebind', epoch: 1,
+      leaseId: 'typed-real-lease', ownerPid: 1, ownerStartToken: 'start', acquiredAt: Date.now() };
+    const acquire = vi.fn(async () => lease);
+    const assertCurrent = vi.fn(async () => undefined);
+    const release = vi.fn(async () => undefined);
+    configureContinuationAdmissionFence({ acquire, assertCurrent, release });
+    expect(await claimContinuationNow(token, 'page-b')).not.toBeNull();
+    expect(await commitContinuation(token, CHAT_B)).toBe(true);
+    expect(acquire).toHaveBeenCalledWith({ sessionId, sourceConversationId: CHAT_A,
+      attemptId: token, kind: 'transition', purpose: 'continuation-rebind' });
+    expect(assertCurrent).toHaveBeenCalledTimes(2);
+    expect(release).toHaveBeenCalledWith(lease, 'committed');
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_B);
+  });
+
+  it('never executes a source checkpoint when marks2 rejects its current admission', async () => {
+    const session = await createSession({ title: 'source gate raced', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const lease = { sessionId: session.id, sourceConversationId: CHAT_A,
+      attemptId: `${opened.token}:continuation-source-dispatch`, kind: 'work' as const,
+      purpose: 'continuation-source-dispatch', epoch: 8, leaseId: 'source-lease',
+      ownerPid: 1, ownerStartToken: 'start', acquiredAt: Date.now() };
+    const acquire = vi.fn(async () => lease);
+    const assertCurrent = vi.fn(async () => { throw new Error('SESSION_ADMISSION_STALE'); });
+    const release = vi.fn(async () => undefined);
+    const effect = vi.fn(async () => true);
+    configureContinuationAdmissionFence({ acquire, assertCurrent, release });
+    await expect(withContinuationCheckpointAdmission(opened.token, 'continuation-source-dispatch', effect))
+      .rejects.toThrow('SESSION_ADMISSION_STALE');
+    expect(effect).not.toHaveBeenCalled();
+    expect(acquire).toHaveBeenCalledWith({ sessionId: session.id, sourceConversationId: CHAT_A,
+      attemptId: `${opened.token}:continuation-source-dispatch`, kind: 'work', purpose: 'continuation-source-dispatch' });
+    expect(release).toHaveBeenCalledWith(lease, 'aborted');
+  });
+
+  it('keeps a manual resume pending without rebind when marks2 transition admission is busy', async () => {
+    const { sessionId, token } = await readyContinuation();
+    expect(await claimContinuationNow(token, 'page-b')).not.toBeNull();
+    const acquire = vi.fn(async () => { throw new Error('SESSION_ADMISSION_BUSY'); });
+    const release = vi.fn(async () => undefined);
+    configureContinuationAdmissionFence({ acquire,
+      assertCurrent: vi.fn(async () => undefined), release });
+    expect(await commitContinuation(token, CHAT_B)).toBe(false);
+    expect(acquire).toHaveBeenCalledOnce();
+    expect(release).not.toHaveBeenCalled();
+    expect(continuationByToken(token)?.state).toBe('claimed');
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+  });
+  it('rejects a direct account migration open even when the correlation is valid', async () => {
+    const session = await createSession({ title: 'blocked migration', conversationId: CHAT_A });
+    const identity = migrationCorrelation(session.id, CHAT_A);
+    const before = snapshotContinuations().entries.length;
+    expect(await openAccountMigrationNow(session.id, CHAT_A, SAMPLE_BRIEF, identity)).toBeNull();
+    expect(accountMigrationContinuationForCorrelation(identity)).toBeNull();
+    expect(snapshotContinuations().entries.length).toBe(before);
+    expect(await handoffCount(session.id)).toBe(0);
+  });
+
+  it('rejects concurrent and retried attempts without creating a token', async () => {
+    const session = await createSession({ title: 'blocked parallel', conversationId: CHAT_A });
+    const first = migrationCorrelation(session.id, CHAT_A);
+    const second = migrationCorrelation(session.id, CHAT_A, { epoch: 2,
+      migrationId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' });
+    const results = await Promise.all([
+      openAccountMigrationNow(session.id, CHAT_A, SAMPLE_BRIEF, first),
+      openAccountMigrationNow(session.id, CHAT_A, SAMPLE_BRIEF, second),
+      openAccountMigrationNow(session.id, CHAT_A, SAMPLE_BRIEF, first)
+    ]);
+    expect(results).toEqual([null, null, null]);
+    expect(accountMigrationContinuationForSession(session.id)).toBeNull();
+    expect(await handoffCount(session.id)).toBe(0);
+  });
+
+  it('keeps an old migration WAL after restart but refuses claim, attempt, dispatch and rebind', async () => {
+    const session = await createSession({ title: 'legacy migration WAL', conversationId: CHAT_A });
+    const identity = migrationCorrelation(session.id, CHAT_A);
+    // A legacy WAL is a forensic record, not evidence that current account B is authenticated.
+    const old = await openContinuationNow(session.id, CHAT_A);
+    const snapshot = snapshotContinuations();
+    const row = snapshot.entries.find(entry => entry.token === old.token)!;
+    row.migrationCorrelation = identity;
+    row.state = 'claimed';
+    row.claimedBy = 'old-document';
+    row.sourceSend = { state: 'sent', messageId: null };
+    row.destinationSend = { state: 'dispatched-unresolved', messageId: null, conversationId: null };
+    row.handoffId = 'old-handoff';
+    row.summary = 'historical sensitive account migration brief';
+    await restoreContinuations(snapshot);
+    expect(accountMigrationContinuationForCorrelation(identity)?.token).toBe(old.token);
+    expect(await claimContinuationNow(old.token, 'old-document')).toBeNull();
+    expect(await claimContinuationNow(old.token, 'new-document')).toBeNull();
+    expect(await beginContinuationDestinationSendNow(old.token)).toBeNull();
+    expect(await dispatchContinuationDestinationSendNow(old.token)).toBe(false);
+    expect(await releaseContinuationDestinationSendNow(old.token)).toBe(false);
+    expect(await commitContinuation(old.token, CHAT_B)).toBe(false);
+    expect((await getSession(session.id))?.conversationId).toBe(CHAT_A);
+    expect(snapshotContinuations().entries.find(entry => entry.token === old.token)?.destinationSend?.state)
+      .toBe('dispatched-unresolved');
+    expect(await handoffCount(session.id)).toBe(0);
+  });
+
+  it('rejects direct continuation creation with a migration tuple', async () => {
+    const session = await createSession({ title: 'direct migration bypass', conversationId: CHAT_A });
+    const identity = migrationCorrelation(session.id, CHAT_A);
+    await expect(openContinuationNow(session.id, CHAT_A, false, null, identity)).rejects.toThrow('principal_unknown');
+    expect(accountMigrationContinuationForSession(session.id)).toBeNull();
+  });
+
+  it('does not accept a legacy committed WAL as replay authority without authenticated principals', async () => {
+    const session = await createSession({ title: 'legacy committed migration', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const saved = snapshotContinuations();
+    const row = saved.entries.find(entry => entry.token === opened.token)!;
+    row.migrationCorrelation = migrationCorrelation(session.id, CHAT_A);
+    row.state = 'committed';
+    row.to = CHAT_B;
+    row.sourceSend = { state: 'sent', messageId: null };
+    row.destinationSend = { state: 'sent', conversationId: CHAT_B, messageId: 'old-msg' };
+    await restoreContinuations(saved);
+    expect(await commitContinuation(opened.token, CHAT_B)).toBe(false);
+    expect(await bindContinuationDestinationMessageNow(opened.token, CHAT_B, 'old-msg')).toBe(false);
+    expect((await getSession(session.id))?.conversationId).toBe(CHAT_A);
+  });
+
+  it('does not launder a tagged awaiting-summary migration through a fresh untagged retry', async () => {
+    const session = await createSession({ title: 'legacy tagged source retry', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const snapshot = snapshotContinuations();
+    snapshot.entries[0]!.migrationCorrelation = migrationCorrelation(session.id, CHAT_A);
+    await restoreContinuations(snapshot);
+    const before = snapshotContinuations();
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    expect(await retryIncompleteHandoffNow(opened.token, 'short legacy brief', 2)).toBeNull();
+    expect(await beginContinuationSourceSendNow(opened.token)).toBeNull();
+    expect(await dispatchContinuationSourceSendNow(opened.token)).toBe(false);
+    expect(await bindContinuationSourceMessageNow(opened.token, 'old-source-ack')).toBe(false);
+    expect(snapshotContinuations().entries).toEqual(before.entries);
+  });
+
+  it('keeps a tagged pre-Send migration WAL intact when an old source page reports its draft lost', async () => {
+    const session = await createSession({ title: 'legacy source loss', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const saved = snapshotContinuations();
+    const row = saved.entries.find(entry => entry.token === opened.token)!;
+    row.migrationCorrelation = migrationCorrelation(session.id, CHAT_A);
+    row.sourceSend = { state: 'attempted-unresolved', messageId: null };
+    await restoreContinuations(saved);
+    const before = snapshotContinuations();
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    expect(await abortContinuationSourceBeforeSendNow(opened.token, 'stale page lost draft')).toBe(false);
+    expect(snapshotContinuations().entries).toEqual(before.entries);
+    await restoreContinuations(snapshotContinuations());
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+  });
+
+  it('does not reset a legacy migration Send fence from an old page after restart', async () => {
+    const session = await createSession({ title: 'legacy source redelivery', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const sentAt = Date.now() - 30_000;
+    const saved = snapshotContinuations();
+    const row = saved.entries.find(entry => entry.token === opened.token)!;
+    row.migrationCorrelation = migrationCorrelation(session.id, CHAT_A);
+    row.sourceSend = {
+      state: 'dispatched-unresolved', messageId: null,
+      before: 'old-page-last-user-message', dispatchedAt: sentAt
+    };
+    await restoreContinuations(saved);
+    const before = snapshotContinuations();
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    expect(await releaseUndeliveredSourceDispatchNow(
+      opened.token, 'old-page-last-user-message', sentAt + 1_000
+    )).toBeNull();
+    expect(snapshotContinuations().entries).toEqual(before.entries);
+    await restoreContinuations(snapshotContinuations());
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+  });
+
+  it('quarantines invalid migration correlation across a second restart, without replacing the old WAL', async () => {
+    const session = await createSession({ title: 'corrupt migration WAL', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const saved = snapshotContinuations();
+    saved.entries[0]!.migrationCorrelation = { ...migrationCorrelation(session.id, CHAT_A), owner: 'other-session' };
+    await restoreContinuations(saved);
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    const quarantined = snapshotContinuations();
+    expect(await beginContinuationSourceSendNow(opened.token)).toBeNull();
+    expect(await retryIncompleteHandoffNow(opened.token, 'retry after invalid tag', 2)).toBeNull();
+    await restoreContinuations(quarantined);
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    await expect(openContinuationNow(session.id, CHAT_A)).rejects.toThrow('principal_unknown');
+    expect(snapshotContinuations().entries).toHaveLength(1);
+  });
+
+  it('keeps an old app-sent awaiting-summary migration blocked when its correlation and account ledger are missing', async () => {
+    const session = await createSession({ title: 'ledger lost but app sent source', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    const saved = snapshotContinuations();
+    // Legacy migration source had no ChatGPT user message: the app assembled its brief.
+    saved.entries[0]!.sourceSend = { state: 'sent', messageId: null };
+    delete saved.entries[0]!.migrationCorrelation;
+    await restoreContinuations(saved);
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    expect(await beginContinuationSourceSendNow(opened.token)).toBeNull();
+    expect(await retryIncompleteHandoffNow(opened.token, 'legacy retry', 2)).toBeNull();
+    await restoreContinuations(snapshotContinuations());
+    expect(migrationPrincipalUnknown(opened.token)).toBe(true);
+    expect(snapshotContinuations().entries).toHaveLength(1);
+  });
+
+  it('recognizes a migration handoff file despite an erased correlation and neutralized WAL summary', async () => {
+    const { sessionId, token } = await readyContinuation();
+    const handoffId = (await getSession(sessionId))!.lastHandoffId!;
+    const handoffPath = path.join(sessionsRoot(), sessionId, 'handoffs', `${handoffId}.json`);
+    const file = JSON.parse(await fs.readFile(handoffPath, 'utf8')) as { notes: string[] };
+    file.notes = ['App-generated account migration brief: source ChatGPT account changed'];
+    await fs.writeFile(handoffPath, JSON.stringify(file));
+    const saved = snapshotContinuations();
+    const row = saved.entries.find(entry => entry.token === token)!;
+    delete row.migrationCorrelation;
+    row.summary = 'old neutral-looking saved summary';
+    row.sourceSend = { state: 'sent', messageId: null };
+    await restoreContinuations(saved);
+    expect(migrationPrincipalUnknown(token)).toBe(true);
+    expect(await claimContinuationNow(token, 'old-ack')).toBeNull();
+    expect(await commitContinuation(token, CHAT_B)).toBe(false);
+    await restoreContinuations(snapshotContinuations());
+    expect(migrationPrincipalUnknown(token)).toBe(true);
+    expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+  });
+
+  it('cannot reopen a legacy migration handoff as an ordinary manual resume', async () => {
+    const { sessionId, token } = await readyContinuation();
+    const handoffId = (await getSession(sessionId))!.lastHandoffId!;
+    await abortContinuationNow(token, 'old migration failed');
+    const saved = snapshotContinuations();
+    saved.entries.find(entry => entry.token === token)!.migrationCorrelation = migrationCorrelation(sessionId, CHAT_A);
+    await restoreContinuations(saved);
+    const count = await handoffCount(sessionId);
+    expect(await reopenWithHandoffNow(sessionId, handoffId)).toBeNull();
+    expect(await handoffCount(sessionId)).toBe(count);
+    expect(continuationForSession(sessionId)).toBeNull();
+    await expect(openContinuationNow(sessionId, CHAT_A)).rejects.toThrow('principal_unknown');
+  });
+});
+
 describe('reopening from a saved summary (#1215)', () => {
   /** A run that captured its brief and was then abandoned, as when chat B never opened. */
   async function abandonedAfterCapture(): Promise<{ sessionId: string; token: string; handoffId: string }> {
@@ -161,6 +449,147 @@ describe('reopening from a saved summary (#1215)', () => {
     expect(await abortContinuationNow(token, 'the new chat could not be opened')).toBe(true);
     return { sessionId, token, handoffId };
   }
+
+  it('recreates only once after three lost pre-Send pickups, preserving project and lineage across restart', async () => {
+    const { sessionId, token } = await readyContinuation();
+    const savedId = (await getSession(sessionId))!.lastHandoffId!;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const failed = await failResumeOpeningNow(token, 'lost-browser', 'extension missing', false, 3, [0, 0]);
+      expect(failed?.failures).toBe(attempt + 1);
+    }
+    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 3 attempts')).toBe(true);
+    expect(failedResumeForSession(sessionId)).toMatchObject({ token, openingFailures: 3 });
+    expect(failedResumesAwaitingRecreation().some(row => row.token === token)).toBe(true);
+    const reopened = await reopenWithHandoffNow(sessionId, savedId, {
+      recreatedFrom: token, heading: '[marks2] Continue from briefing'
+    });
+    expect(reopened).toMatchObject({ sessionId, state: 'awaiting-chat', recreatedFrom: token });
+    expect(await reopenWithHandoffNow(sessionId, savedId, { recreatedFrom: token })).toBeNull();
+    expect(failedResumesAwaitingRecreation().some(row => row.token === token)).toBe(false);
+    const state = snapshotContinuations();
+    resetContinuationsForTests();
+    await restoreContinuations(state);
+    expect(continuationForSession(sessionId)).toMatchObject({ token: reopened!.token, recreatedFrom: token });
+    expect(await reopenWithHandoffNow(sessionId, savedId, { recreatedFrom: token })).toBeNull();
+    const claimed = await claimContinuationNow(reopened!.token, 'new-browser');
+    expect(claimed?.summary).toContain('[marks2] Continue from briefing');
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
+    expect(await attachedChat(sessionId)).toBe(CHAT_B);
+  });
+
+  async function failedPickup(): Promise<{ sessionId: string; token: string; handoffId: string }> {
+    const { sessionId, token } = await readyContinuation();
+    const handoffId = (await getSession(sessionId))!.lastHandoffId!;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(await failResumeOpeningNow(token, 'missing-page', 'no extension pickup', false, 3, [0, 0]))
+        .toMatchObject({ failures: attempt + 1 });
+    }
+    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 3 attempts')).toBe(true);
+    return { sessionId, token, handoffId };
+  }
+
+  it('refuses a saved-brief recreation when A begins a turn after three missed pickups, including after restart', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    await store.appendEvent(sessionId, {
+      time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'source-active'
+    });
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(continuationForSession(sessionId)).toBeNull();
+    const snapshot = snapshotContinuations();
+    resetContinuationsForTests();
+    await restoreContinuations(snapshot);
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    await store.appendEvent(sessionId, {
+      time: Date.now(), source: 'extension', kind: 'turn_end', turnId: 'source-active', outcome: 'completed'
+    });
+    // The absence of an activeTurnId now cannot erase activity after the brief.
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('refuses new source messages after the briefing even without a currently running turn', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    await store.appendEvent(sessionId, {
+      time: Date.now(), source: 'extension', kind: 'user_message',
+      messageId: 'new-source-question', message: { text: 'New instructions', chars: 16, truncated: false }
+    });
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(continuationForSession(sessionId)).toBeNull();
+  });
+
+  it('refuses source activity arriving while the handoff is being read', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const original = store.readHandoff;
+    const read = vi.spyOn(store, 'readHandoff').mockImplementationOnce(async (...args) => {
+      const handoff = await original(...args);
+      await store.appendEvent(sessionId, {
+        time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'during-read'
+      });
+      return handoff;
+    });
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+    read.mockRestore();
+  });
+
+  it('rejects a source turn after B is opened but before the commit, leaving A attached', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token });
+    expect(reopened?.recreatedFrom).toBe(token);
+    await store.appendEvent(sessionId, {
+      time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'source-raced-commit'
+    });
+    expect(await claimContinuationNow(reopened!.token, 'new-page')).not.toBeNull();
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(false);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('permits immediate B work after rebind, also after crash recovery, while still vetoing late A activity', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token });
+    expect(reopened).not.toBeNull();
+    await claimContinuationNow(reopened!.token, 'page-b');
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
+
+    await recordChatObservations(CHAT_B, [
+      { kind: 'turn_start', time: Date.now(), turnId: 'b-immediate-turn' },
+      { kind: 'user_message', time: Date.now(), turnId: 'b-immediate-turn',
+        messageId: 'b-followup', text: 'continue working' },
+      { kind: 'assistant_message', time: Date.now(), turnId: 'b-immediate-turn',
+        messageId: 'b-answer', text: 'work in progress', state: 'streaming' }
+    ]);
+    const afterRebind = () => recreationSourceQuiet(sessionId, CHAT_A, handoffId, true, handoffId);
+    const bEvents = await store.readEvents(sessionId, { kinds: ['turn_start', 'user_message', 'assistant_message'] });
+    expect(bEvents.filter(event => event.turnId === 'b-immediate-turn')).toEqual([
+      expect.objectContaining({ kind: 'turn_start', conversationId: CHAT_B }),
+      expect.objectContaining({ kind: 'user_message', conversationId: CHAT_B }),
+      expect.objectContaining({ kind: 'assistant_message', conversationId: CHAT_B })
+    ]);
+    expect(await afterRebind()).toBe(true);
+
+    const wal = snapshotContinuations();
+    resetContinuationsForTests();
+    await restoreContinuations(wal);
+    expect(await afterRebind()).toBe(true);
+
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'user_message', turnId: 'a-late-turn', conversationId: CHAT_A,
+      messageId: 'a-new-message', message: { text: 'new work in A', chars: 13, truncated: false } });
+    const old = (await store.readEvents(sessionId, { kinds: ['user_message'] }))
+      .find(event => event.kind === 'user_message' && event.messageId === 'a-new-message');
+    expect(old).toMatchObject({ conversationId: CHAT_A });
+    expect(await afterRebind()).toBe(false);
+  });
+
+  it('refuses post-rebind activity with unknown ownership and A-owned turns', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token });
+    await claimContinuationNow(reopened!.token, 'page-b');
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', turnId: 'late-a', conversationId: CHAT_A });
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId, true)).toBe(false);
+  });
 
   it('opens chat B from the captured summary through the ordinary claim and commit', async () => {
     const { sessionId, token, handoffId } = await abandonedAfterCapture();
@@ -1502,6 +1931,18 @@ describe('restart lifetime recovery', () => {
  * refused brief costs a second press; an accepted truncated one costs the session.
  */
 describe('a brief that cannot be the whole handoff', () => {
+  it('measures the source and bounds the rebuilt briefing to the destination message budget', async () => {
+    const summary = await createSession({ title: 'long source', conversationId: CHAT_A });
+    const { MAX_CHATGPT_MESSAGE_CHARS } = await import('../src/shared/user-prompt.js');
+    const token = '1234567890abcdef';
+    const prepared = await prepareHandoff({ sessionId: summary.id,
+      text: `TASK\n${'Preserve the exact finding and next action. '.repeat(12_000)}`,
+      continuationToken: token, sourceConversationId: CHAT_A });
+    const measured = await getSession(summary.id);
+    expect(prepared.sourceTokens).toBe(measured?.estimatedTokens);
+    expect(resumeBootstrapText(prepared.text, token).length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
+  });
+
   it('refuses nothing at all', () => {
     expect(briefShortfall('', 50_000)).toMatch(/nothing/i);
     expect(briefShortfall('   \n  ', 50_000)).toMatch(/nothing/i);
@@ -2231,5 +2672,61 @@ describe('an exact handoff response owns its waiting deadline', () => {
       vi.setSystemTime(Date.now() + CONTINUATION_TTL_MS + 1);
       expect(continuationByToken(opened.token)?.state).toBe('aborted');
     } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('continuing from an app-written brief (history wait fast path, compaction timeout)', () => {
+  const LOCAL_BRIEF = 'APP BRIEF — assembled by Chat Marks from the durable session history. Continue the latest unfinished request.';
+
+  it('opens chat B without asking chat A, as one logical session A -> B', async () => {
+    const session = await createSession({ title: 'limited', conversationId: CHAT_A });
+    const opened = await openLocalBriefContinuationNow(session.id, CHAT_A, LOCAL_BRIEF);
+    expect(opened).toMatchObject({ sessionId: session.id, state: 'awaiting-chat', from: CHAT_A });
+    expect(opened!.sourceSend.state).toBe('sent');
+    const claim = await claimContinuationNow(opened!.token, 'page-b');
+    expect(claim?.summary).toContain('APP BRIEF');
+    expect(await commitContinuation(opened!.token, CHAT_B)).toBe(true);
+    expect(await attachedChat(session.id)).toBe(CHAT_B);
+    expect((await getSession(session.id))?.chatIds).toEqual([CHAT_A, CHAT_B]);
+  });
+
+  it('refuses while any other continuation owns the session, so the community path cannot double it', async () => {
+    const { sessionId, token } = await readyContinuation();
+    expect(await openLocalBriefContinuationNow(sessionId, CHAT_A, LOCAL_BRIEF)).toBeNull();
+    expect(continuationForSession(sessionId)?.token).toBe(token);
+    const second = await createSession({ title: 'other', conversationId: CHAT_B });
+    const opened = await openLocalBriefContinuationNow(second.id, CHAT_B, LOCAL_BRIEF);
+    expect(opened).not.toBeNull();
+    // ...and a saved-summary reopen is refused while the local one is open.
+    const handoffId = (await getSession(second.id))!.lastHandoffId!;
+    expect(await reopenWithHandoffNow(second.id, handoffId)).toBeNull();
+    expect(await openLocalBriefContinuationNow(second.id, CHAT_B, LOCAL_BRIEF)).toBeNull();
+  });
+
+  it('refuses a stale source chat and an empty brief', async () => {
+    const session = await createSession({ title: 'moved', conversationId: CHAT_A });
+    expect(await openLocalBriefContinuationNow(session.id, CHAT_B, LOCAL_BRIEF)).toBeNull();
+    expect(await openLocalBriefContinuationNow(session.id, CHAT_A, '   ')).toBeNull();
+    expect(continuationForSession(session.id)).toBeNull();
+  });
+
+  it('a compaction whose model brief never came takes the app brief on the same ticket, once', async () => {
+    const session = await createSession({ title: 'timeout', conversationId: CHAT_A });
+    const ticket = await openContinuationNow(session.id, CHAT_A);
+    expect(await adoptLocalBriefForOpenTicketNow(session.id, 'nope', LOCAL_BRIEF)).toBeNull();
+    const adopted = await adoptLocalBriefForOpenTicketNow(session.id, ticket.token, LOCAL_BRIEF);
+    expect(adopted).toMatchObject({ token: ticket.token, state: 'awaiting-chat' });
+    const again = await adoptLocalBriefForOpenTicketNow(session.id, ticket.token, LOCAL_BRIEF);
+    expect(again).toBeNull();
+    expect(await handoffCount(session.id)).toBe(1);
+    // A model brief arriving late does not make a second handoff.
+    await attachSummary(ticket.token, SAMPLE_BRIEF);
+    expect(await handoffCount(session.id)).toBe(1);
+    expect(await commitContinuation(ticket.token, CHAT_B)).toBe(true);
+  });
+
+  it('leaves a ticket that already holds the model brief alone', async () => {
+    const { sessionId, token } = await readyContinuation();
+    expect(await adoptLocalBriefForOpenTicketNow(sessionId, token, LOCAL_BRIEF)).toBeNull();
   });
 });

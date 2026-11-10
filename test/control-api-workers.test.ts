@@ -192,6 +192,10 @@ it('archives all exact local-owner worker slots without retiring another local o
 it('collects exact worker reports across parking, explicitly acknowledges them, and reuses the sleeper', async () => {
   const spawn = (await worker('spawn', { ownerId, workers: [{ task: 'First assignment.' }] })).body;
   broker.bindConversation('worker-1', 'local-worker-chat', spawn.runId);
+  // A wake fences the worker chat's previous tab-close receipt on its unique durable session.
+  await createSession({ title: 'Local worker', conversationId: 'local-worker-chat',
+    origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'First assignment.' }
+  });
   broker.finishAgent({ conversationId: 'local-worker-chat' }, 'RESULT: first assignment complete');
   broker.releaseQuiescentRun({ allowPendingReports: true }, spawn.runId);
   const reports = (await worker('reports', { ownerId, runId: spawn.runId })).body;

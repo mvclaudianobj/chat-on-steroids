@@ -2,15 +2,87 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { expectPrivateMode } from './helpers.js';
 import { companyIpcSchema } from '../src/main/company-ipc.js';
-import { COMPANY_ROLES, companySnapshotSchema, demoCompany, emptyCompany, companySeatView, companyRestingSeats } from '../src/shared/company.js';
-import { activateRealCompany, restoreDemoCompany, getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } from '../src/main/company-store.js';
+import { COMPANY_ROLES, companySnapshotSchema, demoCompany, emptyCompany, companySeatView, companyRestingSeats, resolveCompanyRole, assertCompanySeparation } from '../src/shared/company.js';
+import { activateRealCompany, restoreDemoCompany, getCompany, initCompanyStore, mutateCompany, recordCompanyContextAlert, resetCompanyStoreForTests } from '../src/main/company-store.js';
 let dir: string;
 beforeEach(async () => { dir = await fs.mkdtemp(path.join(tmpdir(), 'marks-company-')); initCompanyStore(dir); });
 afterEach(async () => { resetCompanyStoreForTests(); await fs.rm(dir, { recursive: true, force: true }); });
 const create = { title: 'Synthetic design review', project: 'Prototype', owner: 'marks-cpo' as const, origin: 'ceo' as const, acceptance: 'Include screenshots', engine: 'codex', model: 'example', tokenBudget: 1000, timeBudgetMinutes: 45, dueAt: null };
 describe('company contract', () => {
+  it('migrates existing company settings and resolves absence windows without overlapping implementation', async () => {
+    const legacy = emptyCompany();
+    const original = legacy.company.roleAssignments;
+    delete (legacy.company as Partial<typeof legacy.company>).roleAssignments;
+    const migrated = companySnapshotSchema.parse(legacy);
+    expect(migrated.company.roleAssignments).toEqual(original);
+    const assignments = structuredClone(original);
+    assignments['marks-cto'] = { primary:'marks-cto', substitute:'marks-cqo', awayFrom: 1000, awayUntil: 3000 };
+    expect(resolveCompanyRole(assignments, 'marks-cto', 999)).toBe('marks-cto');
+    expect(resolveCompanyRole(assignments, 'marks-cto', 1000)).toBe('marks-cqo');
+    expect(resolveCompanyRole(assignments, 'marks-cto', 3000)).toBe('marks-cto');
+    expect(() => assertCompanySeparation(assignments,'marks-cqo',2000)).toThrow(/distinct/);
+    expect(assertCompanySeparation(assignments,'marks3',2000)).toEqual({
+      implementer:'marks3',reviewer:'marks-cqo',launcher:'marks-cio'});
+    expect(companySnapshotSchema.safeParse({...migrated,company:{...migrated.company,roleAssignments:{...assignments,
+      'marks-coo':{primary:'marks1',substitute:'marks1',awayFrom:null,awayUntil:null}}}}).success).toBe(false);
+    const actual=await mutateCompany('roleAssignment',{role:'marks-cto',assignment:assignments['marks-cto']});
+    expect(actual.company.roleAssignments['marks-cto']).toEqual(assignments['marks-cto']);
+    expect(actual.activities[0]?.message).toContain('Role marks-cto');
+    resetCompanyStoreForTests(); initCompanyStore(dir);
+    expect((await getCompany()).company.roleAssignments['marks-cto']).toEqual(assignments['marks-cto']);
+    await expect(mutateCompany('roleAssignment',{role:'marks-coo',
+      assignment:{primary:'marks10',substitute:'marks-cpo',awayFrom:null,awayUntil:null}})).rejects.toThrow(/configured/);
+  });
   it('keeps seven fixed roles and five named seats', () => { const data = emptyCompany(); expect(data.company.roles).toEqual(COMPANY_ROLES); expect(data.company.seats).toEqual(['marks1','marks2','marks3','marks4','marks5']); expect(companySnapshotSchema.parse(data)).toEqual(data); });
+  it('records one durable COO context warning per exact employee chat', async () => {
+    await mutateCompany('demo', undefined);
+    await activateRealCompany();
+    expect(await recordCompanyContextAlert('session-1', 'worker-chat-1', 251_000, 250_000)).toBe(true);
+    expect(await recordCompanyContextAlert('session-1', 'worker-chat-1', 270_000, 250_000)).toBe(false);
+    const alert = (await getCompany()).activities[0]!;
+    expect(alert).toMatchObject({ actor: 'api', kind: 'company' });
+    expect(alert.message).toMatch(/COO context alert session-1 worker-chat-1: employee chat is at about 251k/);
+  });
+  it('requires distinct implementer, reviewer and launcher, including absence overrides', () => {
+    const roles=structuredClone(emptyCompany().company.roleAssignments);
+    roles['marks-cio']={primary:'marks-cto',substitute:'marks-coo',awayFrom:null,awayUntil:null};
+    expect(()=>assertCompanySeparation(roles,'marks1',100)).toThrow(/three distinct/);
+    const exception={approvedBy:'ceo' as const,at:90,reason:'CEO exceptional task',
+      implementer:'marks1' as const,reviewer:'marks-cto' as const,launcher:'marks-cto' as const};
+    expect(assertCompanySeparation(roles,'marks1',100,exception).launcher).toBe('marks-cto');
+    expect(()=>assertCompanySeparation(roles,'marks2',100,exception)).toThrow();
+    roles['marks-cio']={primary:'marks-cio',substitute:'marks-cto',awayFrom:100,awayUntil:200};
+    expect(()=>assertCompanySeparation(roles,'marks1',150)).toThrow();
+    expect(assertCompanySeparation(roles,'marks1',200).launcher).toBe('marks-cio');
+  });
+  it('persists CEO exception per ticket, rejects stale roles, and audits revocation', async () => {
+    const id=(await mutateCompany('create',create)).requests[0]!.id;
+    await mutateCompany('seat',{id,seat:'marks1'});
+    await mutateCompany('roleAssignment',{role:'marks-cio',
+      assignment:{primary:'marks-cto',substitute:'marks-coo',awayFrom:null,awayUntil:null}});
+    const expected={implementer:'marks1' as const,reviewer:'marks-cto' as const,launcher:'marks-cto' as const};
+    await expect(mutateCompany('separationException',{id,expected,reason:''})).rejects.toThrow(/reason/);
+    await expect(mutateCompany('separationException',{id,expected:{...expected,launcher:'marks-cio'},reason:'stale'})).rejects.toThrow(/changed/);
+    const approved=await mutateCompany('separationException',{id,expected,reason:'CEO special authorization'});
+    expect(approved.requests.find(row=>row.id===id)?.separationException).toMatchObject(expected);
+    expect(approved.activities[0]?.message).toContain('CEO authorized');
+    resetCompanyStoreForTests();initCompanyStore(dir);
+    expect((await getCompany()).requests.find(row=>row.id===id)?.separationException?.approvedBy).toBe('ceo');
+    await mutateCompany('roleAssignment',{role:'marks-cto',
+      assignment:{primary:'marks-cqo',substitute:'marks-cto',awayFrom:null,awayUntil:null}});
+    const changed=await getCompany();
+    expect(()=>assertCompanySeparation(changed.company.roleAssignments,'marks1',Date.now(),
+      changed.requests.find(row=>row.id===id)?.separationException)).not.toThrow();
+    await mutateCompany('roleAssignment',{role:'marks-cio',
+      assignment:{primary:'marks-cqo',substitute:'marks-coo',awayFrom:null,awayUntil:null}});
+    const clashing=await getCompany();
+    expect(()=>assertCompanySeparation(clashing.company.roleAssignments,'marks1',Date.now(),
+      clashing.requests.find(row=>row.id===id)?.separationException)).toThrow(/three distinct/);
+    await mutateCompany('separationExceptionRevoke',{id,expected:{...expected,reviewer:'marks-cqo',launcher:'marks-cqo'}});
+    expect((await getCompany()).requests.find(row=>row.id===id)?.separationException).toBeUndefined();
+  });
   it('rejects skipped/duplicate seats and assigned work without a seat', () => {
     const value = emptyCompany(); value.company.seats[1] = 'marks4'; expect(companySnapshotSchema.safeParse(value).success).toBe(false);
     const demo = demoCompany(); demo.requests[0]!.status = 'working'; expect(companySnapshotSchema.safeParse(demo).success).toBe(false);
@@ -43,7 +115,7 @@ describe('company durable store', () => {
     const file=path.join(dir,'company','demo-backups',`${real.demoRecovery!.backupId}.json`);
     const persisted=JSON.parse(await fs.readFile(file,'utf8'));
     expect(persisted).toMatchObject({version:1,snapshot:source});
-    if (process.platform !== 'win32') expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    expectPrivateMode(await fs.stat(file), 0o600);
     resetCompanyStoreForTests();initCompanyStore(dir);
     expect(await getCompany()).toEqual(real);
     expect(await restoreDemoCompany()).toEqual(source);

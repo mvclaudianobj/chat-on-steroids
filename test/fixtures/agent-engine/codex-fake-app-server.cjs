@@ -87,6 +87,17 @@ function result(method, params) {
       });
       return { turn: turnShape(turn) };
     }
+    case 'thread/compact/start': {
+      // Compaction is a thread task: Codex streams it as a turn of its own (`script.compact` = its steps).
+      if (script.failCompact) throw new Error(script.failCompact);
+      thread = params.threadId;
+      turn = `turn-${++turnCount}`;
+      setImmediate(() => {
+        send({ method: 'turn/started', params: { threadId: thread, turn: turnShape(turn) } });
+        void runSteps(script.compact ?? []);
+      });
+      return {};
+    }
     case 'turn/interrupt': {
       const status = script.interruptStatus === undefined ? 'interrupted' : script.interruptStatus;
       if (status) setImmediate(() => send({ method: 'turn/completed', params: { threadId: params.threadId, turn: turnShape(params.turnId, status) } }));

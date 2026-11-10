@@ -1,6 +1,7 @@
 /** Native desktop host for Pets. Package state stays in pet-library; the overlay renderer owns animation. */
 import path from 'node:path';
 import { BrowserWindow, ipcMain, nativeTheme, screen } from 'electron';
+import { markspanelAccessBlocked } from './markspanel-auth.js';
 import { defaultAppearance, resolveTheme } from '../shared/appearance.js';
 import type { PetActivity, PetLibraryState, PetOverlayBounds, PetOverlayControlState, PetOverlayHitRegion, PetOverlayPointer, PetOverlaySnapshot } from '../shared/pets.js';
 import { highestPetActivityLevel, petActivityForAgent, petActivityForSession, petTaskSessionId } from '../shared/pet-activity.js';
@@ -316,21 +317,21 @@ function registerOverlayIpc(): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
   ipcMain.on('pet-overlay:interactive', (event, value: unknown) => {
-    if (!validSender(event.sender.id) || !value || typeof value !== 'object') return;
+    if (markspanelAccessBlocked() || !validSender(event.sender.id) || !value || typeof value !== 'object') return;
     const request = value as Record<string, unknown>;
     setInteractive(request.interactive === true, request.regions);
   });
-  ipcMain.on('pet-overlay:focusOwner', event => { if (validSender(event.sender.id)) focusOwner(); });
-  ipcMain.on('pet-overlay:releaseFocus', event => { if (validSender(event.sender.id)) overlayFocus?.release(); });
-  ipcMain.on('pet-overlay:openLibrary', event => { if (validSender(event.sender.id)) showOwner('pets'); });
+  ipcMain.on('pet-overlay:focusOwner', event => { if (!markspanelAccessBlocked() && validSender(event.sender.id)) focusOwner(); });
+  ipcMain.on('pet-overlay:releaseFocus', event => { if (!markspanelAccessBlocked() && validSender(event.sender.id)) overlayFocus?.release(); });
+  ipcMain.on('pet-overlay:openLibrary', event => { if (!markspanelAccessBlocked() && validSender(event.sender.id)) showOwner('pets'); });
   ipcMain.on('pet-overlay:hidePet', (event, id: unknown) => {
-    if (!validSender(event.sender.id) || typeof id !== 'string') return;
+    if (markspanelAccessBlocked() || !validSender(event.sender.id) || typeof id !== 'string') return;
     if (!library.pets.some(pet => pet.id === id && pet.enabled)) return;
     dismissedPetIds.add(id);
     void syncVisibility();
   });
   ipcMain.on('pet-overlay:openActivity', (event, value: unknown) => {
-    if (!validSender(event.sender.id) || !value || typeof value !== 'object') return;
+    if (markspanelAccessBlocked() || !validSender(event.sender.id) || !value || typeof value !== 'object') return;
     const sessionId = (value as Record<string, unknown>).sessionId;
     if (typeof sessionId === 'string' && /^[0-9a-z-]{8,64}$/i.test(sessionId)) showOwner('chat', sessionId);
   });

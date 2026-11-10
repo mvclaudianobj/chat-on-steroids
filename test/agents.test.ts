@@ -32,6 +32,7 @@ const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('.
 const {
   AgentError,
   archiveWorkerAssignments,
+  completedIdleWorkerAssignments,
   PRIME_ID,
   acknowledgeOffers,
   acknowledgeOffersForConversation,
@@ -59,6 +60,7 @@ const {
   onSwarmPersist,
   onSwarmPersistNow,
   pendingCount,
+  persistCompletedReportAcksNow,
   pendingWorkerSpawns,
   pauseSwarmForDisable,
   WORKER_SILENCE_MS,
@@ -304,6 +306,9 @@ function fillContext(conversationId: string): void {
 it('recycles an exactly named sleeping worker through durable messaging, keeping its id and chat', async () => {
   startSwarm(1);
   const worker = startWorker('worker-1', 'c-reusable-worker');
+  await createSession({ conversationId: 'c-reusable-worker', origin: {
+    kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'task 1'
+  } });
   finishAgent(worker.caller, 'previous report');
   const revived: string[] = [];
   onReviveRequest(workers => revived.push(...workers.map(item => item.id)));
@@ -321,6 +326,9 @@ it('recycles an exactly named sleeping worker through durable messaging, keeping
 it('reuses a named worker from parked history without opening a replacement chat', async () => {
   startSwarm(1);
   const worker = startWorker('worker-1', 'c-reusable-parked');
+  await createSession({ conversationId: 'c-reusable-parked', origin: {
+    kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'task 1'
+  } });
   finishAgent(worker.caller, 'parked report');
   expect(releaseQuiescentRun()).toBe(true);
   const result = await spawnAgentWorkers({ caller: prime,
@@ -333,6 +341,9 @@ it('recycles the oldest idle member at the family limit and preserves its conver
   await setEnabled(true, 1);
   startSwarm(1);
   const worker = startWorker('worker-1', 'c-cap-reusable');
+  await createSession({ conversationId: 'c-cap-reusable', origin: {
+    kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'task 1'
+  } });
   finishAgent(worker.caller, 'first assignment complete');
   const answer = await spawnAgentWorkers({ caller: prime,
     workers: [{ label: 'New assignment', task: 'Continue the next assignment' }] }, async () => null, () => false);
@@ -1383,7 +1394,7 @@ describe('a worker whose chat closed', () => {
     expect(silentCeilingRecoveryTurn('c-worker-clear-ceiling-park')).toBeNull();
   });
 
-  it('preserves an ambiguous below-ceiling sleep when delayed accounting later crosses 400k', () => {
+  it('preserves an ambiguous below-ceiling sleep when delayed accounting later crosses 250k', () => {
     startSwarm(1);
     startWorker('worker-1');
     noteAgentContextTokens('c-worker-1', WORKER_CONTEXT_CEILING_TOKENS - 1);
@@ -2309,7 +2320,8 @@ describe('a worker that is sleeping', () => {
     expect(swarmRunning()).toBe(false);
   });
 
-  it('keeps a worker revivable when it stops one token below the 400k ceiling', () => {
+  it('keeps a worker revivable when it stops one token below the 250k ceiling', () => {
+    expect(WORKER_CONTEXT_CEILING_TOKENS).toBe(250_000);
     startSwarm(1);
     const worker = startWorker('worker-1');
     noteAgentContextTokens('c-worker-1', WORKER_CONTEXT_CEILING_TOKENS - 1);
@@ -2359,14 +2371,14 @@ describe('a worker that is sleeping', () => {
     expect(after?.revivable).toBe(false);
   });
 
-  it('upgrades a staged sleeping finish if the 400k crossing lands before its durable barrier', async () => {
+  it('upgrades a staged sleeping finish if the 250k crossing lands before its durable barrier', async () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
     const staged = stageFinishAgent(worker.caller, 'last piece done');
     expect(staged.info.state).toBe('sleeping');
 
     // Session accounting can finish while the broker fsync for the final observation is still
-    // pending. The one durable snapshot must not combine the new >=400k authority fact with the
+    // pending. The one durable snapshot must not combine the new at-ceiling authority fact with the
     // stale pre-crossing "sleeping/revivable" finish projection.
     fillContext('c-worker-1');
     let written: ReturnType<typeof snapshotSwarm> | undefined;
@@ -2387,7 +2399,7 @@ describe('a worker that is sleeping', () => {
     expect(swarmState().agents.find((agent) => agent.id === 'worker-1')?.state).toBe('finished');
   });
 
-  it('never rolls a waking worker back to revivable sleep after it crosses 400k', () => {
+  it('never rolls a waking worker back to revivable sleep after it crosses 250k', () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
     finishAgent(worker.caller, 'first piece done');
@@ -2525,7 +2537,7 @@ describe('a worker that is sleeping', () => {
     expect(isWorkerConversation('c-worker-1')).toBe(true);
   });
 
-  it('terminalises a failed in-flight revival if that chat crossed 400k while waking', () => {
+  it('terminalises a failed in-flight revival if that chat crossed 250k while waking', () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
     finishAgent(worker.caller, 'first piece done');
@@ -4555,7 +4567,7 @@ describe('through the MCP endpoint', () => {
     expect(releaseQuiescentRun()).toBe(true);
 
     // Simulate the exact authority edge measureSleepingWorkers can discover from the durable
-    // worker session: the parked chat is now over 400k and therefore no longer revivable. Leave
+    // worker session: the parked chat is now over the configured ceiling and therefore no longer revivable. Leave
     // that critical revision pending, then prove the read-only status path itself drains it.
     noteAgentContextTokens('c-worker-1', WORKER_CONTEXT_CEILING_TOKENS);
     let written: ReturnType<typeof snapshotSwarm> | undefined;
@@ -5783,6 +5795,173 @@ it('archives accepted renamed assignments before broker expiry and restores save
 
 /** A worker that reported its task done, for archiving its chat right away (#1701). */
 describe('finished worker chats', () => {
+  it('rejects a stale R1 acknowledgement after the same worker has finished R2', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'R1');
+    const old = offerMessages(PRIME_ID).find(message => message.text.startsWith('[worker-1 reported] R1'))!;
+    expect(old).toBeDefined();
+    sendMessage(prime, 'worker-1', 'R2 assignment');
+    const wake = pendingWorkerRevivals()[0]!;
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', wake.messageIds)).toBe(true);
+    // The browser delivery is not execution; a proven new tool call activates the worker.
+    expect(noteAgentAlive('c-worker-1', 'call')?.agentId).toBe('worker-1');
+    expect(acknowledgeOffers('worker-1').map(message => message.text)).toContain('R2 assignment');
+    expect(finishAgent(worker.caller, 'R2').repeat).toBe(false);
+    expect(acknowledgeOffers(PRIME_ID, false, old.offeredAt! + 1).map(message => message.id)).toContain(old.id);
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    const latest = offerMessages(PRIME_ID).find(message => message.text.includes('R2'))!;
+    expect(latest.id).not.toBe(old.id);
+    acknowledgeOffers(PRIME_ID);
+    expect(completedIdleWorkerAssignments()).toEqual([]); // ACK alone is not durable authority.
+    expect(await persistCompletedReportAcksNow()).toBe(true);
+    expect(completedIdleWorkerAssignments()).toHaveLength(1);
+  });
+
+  it('withholds completed-worker close authority while an ACK write is slow or rejected', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'report');
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    let fail = true;
+    onSwarmPersistNow(async () => {
+      entered();
+      await held;
+      if (fail) throw Error('injected ACK fsync failure');
+    });
+    const pending = persistCompletedReportAcksNow();
+    await started;
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    release();
+    await expect(pending).rejects.toThrow('injected ACK fsync failure');
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    fail = false;
+    expect(await persistCompletedReportAcksNow()).toBe(true);
+    expect(completedIdleWorkerAssignments()).toHaveLength(1);
+  });
+  it('restores the pending ACK guard when a stageMessages wake rolls back during a rejected ACK barrier', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'R1 completed');
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    onSwarmPersistNow(async () => {
+      entered();
+      await held;
+      throw Error('injected ACK barrier rejection during stageMessages wake');
+    });
+    const ackBarrier = persistCompletedReportAcksNow();
+    await started;
+    const staged = stageMessages(prime, [{ to: 'worker-1', text: 'R2 assignment' }]);
+    expect(staged.waking).toEqual(['worker-1']);
+    staged.rollback();
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    release();
+    await expect(ackBarrier).rejects.toThrow('injected ACK barrier rejection');
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    onSwarmPersistNow(async () => undefined);
+    expect(await persistCompletedReportAcksNow()).toBe(true);
+    expect(completedIdleWorkerAssignments()).toHaveLength(1);
+  });
+  it('restores the pending ACK guard when a queued-worker revival rolls back', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    sendMessage(prime, 'worker-1', 'queued R2 assignment');
+    finishAgent(worker.caller, 'R1 completed');
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    onSwarmPersistNow(async () => {
+      entered();
+      await held;
+      throw Error('injected ACK barrier rejection during queued revival');
+    });
+    const ackBarrier = persistCompletedReportAcksNow();
+    await started;
+    const staged = stageQueuedWorkerRevivals(['worker-1']);
+    expect(staged.waking).toEqual(['worker-1']);
+    staged.rollback();
+    expect(statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')?.state).toBe('sleeping');
+    offerMessages('worker-1');
+    acknowledgeOffers('worker-1');
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    release();
+    await expect(ackBarrier).rejects.toThrow('injected ACK barrier rejection');
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    onSwarmPersistNow(async () => undefined);
+    expect(await persistCompletedReportAcksNow()).toBe(true);
+    expect(completedIdleWorkerAssignments()).toHaveLength(1);
+  });
+  it('does not restore close authority from a rejected preparatory ACK snapshot', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'report before crash');
+    offerMessages(PRIME_ID);
+    acknowledgeOffers(PRIME_ID);
+    let possiblyWritten: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async snapshot => {
+      possiblyWritten = snapshot;
+      throw Error('write rejected after snapshot bytes were prepared');
+    });
+    await expect(persistCompletedReportAcksNow()).rejects.toThrow('write rejected');
+    expect(possiblyWritten).not.toBeNull();
+    resetAgentsForTests();
+    restoreSwarm(possiblyWritten);
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+  });
+  it('persists the exact staged finish report identity with its worker state', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const staged = stageFinishAgent(worker.caller, 'staged identity');
+    expect(staged.repeat).toBe(false);
+    let written: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async snapshot => { written = snapshot; });
+    expect(await persistCriticalSwarmNow()).toBe(true);
+    staged.commit();
+    expect(written).not.toBeNull();
+    resetAgentsForTests();
+    restoreSwarm(written);
+    const restored = snapshotSwarm()!;
+    const savedAgents = [...(restored.activeRuns ?? []), ...(restored.dormantRuns ?? [])]
+      .flatMap(run => run.agents);
+    const info = savedAgents.find(row => row.info.id === 'worker-1')!.info;
+    expect(info.completedReportId).toBe(staged.report!.id);
+    expect(info.completedReportAckedAt).toBeNull();
+    expect(savedAgents.find(row => row.info.id === PRIME_ID)?.queue)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ id: staged.report!.id })]));
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+  });
+  it('recovers the last completed worker and its finish time after restart for archive backfill', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    finishAgent(worker.caller, 'done');
+    expect(completedIdleWorkerAssignments()).toEqual([]); // The parent has not ACKed the report yet.
+    expect(offerMessages(PRIME_ID).some(message => message.text.startsWith('[worker-1 reported] done'))).toBe(true);
+    expect(acknowledgeOffers(PRIME_ID).some(message => message.text.startsWith('[worker-1 reported] done'))).toBe(true);
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    expect(await persistCompletedReportAcksNow()).toBe(true);
+    const before = completedIdleWorkerAssignments();
+    expect(before).toEqual([{ conversationId: 'c-worker-1', completedAt: expect.any(Number) }]);
+    const saved = snapshotSwarm();
+    expect(saved).not.toBeNull();
+    resetAgentsForTests();
+    restoreSwarm(saved);
+    expect(completedIdleWorkerAssignments()).toEqual(before);
+  });
+
   it('names a worker chat once when its worker finishes, and not for a repeated finish or the prime', () => {
     const finished: string[] = [];
     onWorkerFinished((id) => finished.push(id));

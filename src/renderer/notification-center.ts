@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 import { NOTIFICATION_CHANNELS, NOTIFICATION_EVENTS } from '../shared/notification-center.js';
 import type { NotificationChannel, NotificationCenterSettings, NotificationCenterView, NotificationEvent, NotificationFailure, WhatsAppSetupIssue } from '../shared/notification-center.js';
 import type { AppApi } from '../preload/index.js';
@@ -247,7 +248,7 @@ export function installNotificationCenter(api: Service): void {
       const accept = button('Trust this certificate');
       accept.id = 'notificationTrustCertificate';
       accept.addEventListener('click', async () => {
-        if (busy || !confirm(t('Trust only this exact certificate for SMTP? Compare its SHA-256 fingerprint with the server administrator first:\n{0}\nThe connection stays encrypted, and any other certificate will be refused.', [offered.fingerprint256]))) return;
+        if (busy || !await askConfirm(t('Confirm'), t('Trust only this exact certificate for SMTP? Compare its SHA-256 fingerprint with the server administrator first:\n{0}\nThe connection stays encrypted, and any other certificate will be refused.', [offered.fingerprint256]))) return;
         await savePin(entry, offered.fingerprint256, note, trust, 'Certificate trusted. Send a test again.');
       });
       box.append(accept);
@@ -286,6 +287,41 @@ export function installNotificationCenter(api: Service): void {
     batch.addEventListener('input', () => { if (draft && batch.validity.valid) draft.batchWindowSeconds = Number(batch.value); });
     controls.push(throttle, batch);
     timing.append(field('Minimum minutes between notifications', throttle), field('Batch window (seconds)', batch));
+    const approvalPolicy = draft.approvalNotices;
+    const approvalGroup = document.createElement('fieldset');
+    approvalGroup.className = 'notification-channel-events';
+    approvalGroup.append(el('legend', '', () => t('Approval notice flood protection')));
+    const approvalEnabled = input('notificationApprovalDigestEnabled', 'checkbox');
+    approvalEnabled.checked = approvalPolicy.enabled;
+    approvalEnabled.addEventListener('change', () => { approvalPolicy.enabled = approvalEnabled.checked; });
+    controls.push(approvalEnabled);
+    approvalGroup.append(settingLabel('Group pending approvals into digests (opt-in)', 'When enabled, pending cards are combined into one summary per notification window.', approvalEnabled));
+    const approvalWindow = number('notificationApprovalDigestWindow', 60, 600);
+    approvalWindow.value = String(approvalPolicy.windowSeconds);
+    approvalWindow.addEventListener('input', () => { if (approvalWindow.validity.valid) approvalPolicy.windowSeconds = Number(approvalWindow.value); });
+    controls.push(approvalWindow);
+    approvalGroup.append(field('Approval digest window (seconds)', approvalWindow));
+    const approvalInterval = number('notificationApprovalDigestInterval', 10, 1440);
+    approvalInterval.value = String(approvalPolicy.perDestinationMinutes);
+    approvalInterval.addEventListener('input', () => { if (approvalInterval.validity.valid) approvalPolicy.perDestinationMinutes = Number(approvalInterval.value); });
+    controls.push(approvalInterval);
+    approvalGroup.append(field('Minimum minutes between approval digests per destination', approvalInterval));
+    const approvalCap = number('notificationApprovalDigestDailyCap', 1, 24);
+    approvalCap.value = String(approvalPolicy.dailyCap);
+    approvalCap.addEventListener('input', () => { if (approvalCap.validity.valid) approvalPolicy.dailyCap = Number(approvalCap.value); });
+    controls.push(approvalCap);
+    approvalGroup.append(field('Maximum approval digests per destination per day', approvalCap));
+    for (const [id, key, label, detail] of [
+      ['notificationApprovalVisible', 'suppressWhenVisible', 'Suppress approval digests while Chat Marks is visible', 'Do not send external approval digests while the main app window is visible.'],
+      ['notificationApprovalQuiet', 'quietMode', 'Quiet mode for approval notifications', 'Temporarily suppress approval digests on every configured external channel.']
+    ] as const) {
+      const checkbox = input(id, 'checkbox');
+      checkbox.checked = approvalPolicy[key];
+      checkbox.addEventListener('change', () => { approvalPolicy[key] = checkbox.checked; });
+      controls.push(checkbox);
+      approvalGroup.append(settingLabel(label, detail, checkbox));
+    }
+    timing.append(approvalGroup);
     container!.append(timing);
 
     for (const channel of NOTIFICATION_CHANNELS) {

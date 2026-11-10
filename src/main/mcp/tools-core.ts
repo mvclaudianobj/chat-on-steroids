@@ -6,6 +6,7 @@ import { exportImage, ImageExportError } from '../image-export.js';
 import { awaitRequestCorrelation } from '../session/correlation.js';
 import { announceSessionFinish, sessionFinishDeadline } from '../session/finish.js';
 import { getConfig } from '../config.js';
+import { requireMarkspanelAccess } from '../markspanel-ipc-guard.js';
 import { createHash } from 'node:crypto';
 import { checkAutomaticSend } from '../send-check.js';
 import { liveConnectorName } from './surfaces.js';
@@ -62,6 +63,7 @@ import { approvalCardWaiting } from '../approval-wait.js';
 import { requestVaultApproval } from '../marks-vault-approval.js';
 import { useVault } from '../marks-vault.js';
 import { registerBrainTools } from '../brain/tools.js';
+import { registerChatmarksControl } from './chatmarks-control.js';
 import { executeRemoteHost, remoteHostByName } from '../remote/hosts.js';
 import { requestRemoteApproval } from '../remote/approval.js';
 import { maybeParseApplyPatchForExec } from '../codex/apply-patch/invocation.js';
@@ -268,6 +270,7 @@ function execPrincipal(): string | null {
 const SERVER_SHELL = { shellType: 'sh', shellPath: 'sh' } as const;
 
 export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' | 'api' = 'core'): void {
+  if (brainAudience === 'core') registerChatmarksControl(reg);
   const { ctx, caps, exposedCaps } = reg;
   // Chat Marks: Brain's local-only memory tools share the Core registrar and permission gates.
   registerBrainTools(reg, brainAudience);
@@ -296,7 +299,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
         return fail('Remote mode changed during approval');
       // The profile may have been removed or changed while the approval card was open.
       if (JSON.stringify(await remoteHostByName(name)) !== JSON.stringify(profile)) return fail('Remote host changed; request approval again');
-      try { return ok(await executeRemoteHost(profile, command)); }
+      try { requireMarkspanelAccess(); return ok(await executeRemoteHost(profile, command)); }
       catch (error) {
         // Password bootstrap is permitted only after a separate exact-host approval.
         // The password remains inside the main process and the PTY, never the model.
@@ -316,7 +319,8 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
           const keyApproval = await requestRemoteMasterKey(profile.name);
           if (!keyApproval.confirmed) return fail('Master key setup was not approved');
           const { prepareMasterKeyPair } = await import('../remote/master-key.js');
-          await prepareMasterKeyPair(keyApproval);
+          requireMarkspanelAccess();
+          await prepareMasterKeyPair({ ...keyApproval, assertAuthorized: requireMarkspanelAccess });
         }
         try { await installMasterKeyFromVault(profile); }
         catch (error) {
@@ -330,9 +334,11 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
           const stillMode = await remoteProfileForChat(caller.sessionId);
           if (!stillOwner || stillOwner.id !== caller.sessionId || (assigned?.id ?? null) !== (stillMode?.id ?? null))
             return fail('Remote chat changed while requesting the SSH password');
-          await installMasterKeyWithPassword(profile, answer.password);
           if (answer.remember) await saveRemoteHostWithPassword(profile, answer.password);
+          requireMarkspanelAccess();
+          await installMasterKeyWithPassword(profile, answer.password);
         }
+        requireMarkspanelAccess();
         return ok(await executeRemoteHost(profile, command));
       }
     } catch { return fail('Remote command failed. Check the saved host, trust and SSH key.'); }
@@ -626,8 +632,8 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
             // may send a chat's call to another computer's Core, which never sees that chat (#1097).
             return fail(`${liveConnectorName('core')} could not tell which chat this save_image call came from, ` +
               'so it does not know which image to save. If the chat belongs to another computer, call save_image of that ' +
-              'computer\'s Chat Marks Core instead. Otherwise call save_image directly as its own tool call, not from ' +
-              'inside a JavaScript or exec step, and try again.');
+              'computer\'s Chat Marks Core instead. Open the correct chat in the paired browser and retry; ' +
+              'calling it from an exec step is fine when the request has exact chat identity.');
           }
           if (!imageExportCapable()) {
             return fail('save_image needs the Chat Marks browser extension to be connected and up to date, so the chat\'s page can hand over the image.');

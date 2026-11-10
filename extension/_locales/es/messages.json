@@ -6,7 +6,7 @@
     "message": "la aplicación no respondió"
   },
   "content_app_not_running": {
-    "message": "Chat Marks no se está ejecutando en este PC."
+    "message": "Chat On Steroids no se está ejecutando en este PC."
   },
   "content_auto_compaction": {
     "message": "Compactación automática"
@@ -81,7 +81,7 @@
     "message": "la página abierta para ello mostraba una conversación distinta"
   },
   "content_browser_disconnected": {
-    "message": "La conexión del navegador está desconectada en Chat Marks."
+    "message": "La conexión del navegador está desconectada en Chat On Steroids."
   },
   "content_cancel": {
     "message": "Cancelar"
@@ -90,7 +90,7 @@
     "message": "Chat bloqueado"
   },
   "content_chat_blocked_tip": {
-    "message": "Este chat está bloqueado en la aplicación Chat Marks: se rechazan sus llamadas a herramientas y Objetivo, Bucle y la compactación automática están desactivados. Para desbloquearlo, abre el menú ⋯ de este chat en la barra lateral de la aplicación y elige «Desbloquear chat»."
+    "message": "Este chat está bloqueado en la aplicación Chat On Steroids: se rechazan sus llamadas a herramientas y Objetivo, Bucle y la compactación automática están desactivados. Para desbloquearlo, abre el menú ⋯ de este chat en la barra lateral de la aplicación y elige «Desbloquear chat»."
   },
   "content_chat_still_opening": {
     "message": "este chat aún se está abriendo — inténtalo de nuevo"
@@ -591,7 +591,7 @@
     "message": "Guardando…"
   },
   "content_settings_aria": {
-    "message": "Ajustes de Chat Marks"
+    "message": "Ajustes de Chat On Steroids"
   },
   "content_stage_handoff_attention": {
     "message": "La respuesta de traspaso necesita atención"
@@ -738,13 +738,13 @@
     "message": "Escribiendo…"
   },
   "extension_action_title": {
-    "message": "Chat Marks"
+    "message": "Chat On Steroids"
   },
   "extension_description": {
-    "message": "Conecta ChatGPT con Chat Marks y controla pestañas del navegador en segundo plano mediante DOM, capturas de pantalla y herramientas para desarrolladores."
+    "message": "Conecta ChatGPT con Chat On Steroids y controla pestañas del navegador en segundo plano mediante DOM, capturas de pantalla y herramientas para desarrolladores."
   },
   "extension_name": {
-    "message": "Extensión de navegador de Chat Marks"
+    "message": "Extensión de navegador de Chat On Steroids"
   },
   "popup_advanced": {
     "message": "Avanzado"
@@ -882,10 +882,10 @@
     "message": "pendiente"
   },
   "popup_pipeline_call_fallback_many": {
-    "message": "La aplicación no pudo ubicar $1 llamadas por ID de solicitud: $2"
+    "message": "La aplicación no pudo ubicar $1 llamadas por ID de solicitud. En su lugar: $2."
   },
   "popup_pipeline_call_fallback_one": {
-    "message": "La aplicación no pudo ubicar una llamada por ID de solicitud: $1"
+    "message": "La aplicación no pudo ubicar una llamada por ID de solicitud. En su lugar: $1."
   },
   "popup_pipeline_delivery_blocked": {
     "message": "El envío está bloqueado hasta conectar la aplicación y confirmar la compatibilidad del protocolo."
@@ -948,7 +948,7 @@
     "message": "Registro de la sesión"
   },
   "popup_secure_storage_unavailable": {
-    "message": "El almacenamiento seguro de credenciales no está disponible. Abre Chat Marks para ver las instrucciones de configuración."
+    "message": "El almacenamiento seguro de credenciales no está disponible. Abre Chat On Steroids para ver las instrucciones de configuración."
   },
   "popup_sent_to_app": {
     "message": "Enviado a la aplicación"
@@ -1038,7 +1038,7 @@
     "message": "Intentar de nuevo"
   },
   "popup_version_mismatch_help": {
-    "message": "Aplicación v$1 (protocolo $2); extensión v$3 (protocolo $4). Abre la página Extensiones del navegador, activa el modo de desarrollador y después actualiza o recarga esta extensión. Si la incompatibilidad continúa, usa Abrir carpeta de la extensión en Chat Marks y carga esa carpeta. Recarga las pestañas de ChatGPT cuando termine su trabajo activo."
+    "message": "Aplicación v$1 (protocolo $2); extensión v$3 (protocolo $4). Abre la página Extensiones del navegador, activa el modo de desarrollador y después actualiza o recarga esta extensión. Si la incompatibilidad continúa, usa Abrir carpeta de la extensión en Chat On Steroids y carga esa carpeta. Recarga las pestañas de ChatGPT cuando termine su trabajo activo."
   },
   "popup_yes": {
     "message": "sí"
@@ -1077,7 +1077,7 @@
     "message": "El endpoint de continuación personalizado no es válido. Revisa su URL en Ajustes; usa HTTPS o un endpoint HTTP local."
   },
   "content_history_rate_limited": {
-    "message": "ChatGPT ha limitado temporalmente el acceso al historial de este chat. Chat Marks pausa la recuperación automática hasta que termine la espera."
+    "message": "ChatGPT ha limitado temporalmente el acceso al historial de este chat. Chat On Steroids pausa la recuperación automática hasta que termine la espera."
   },
   "content_goal_error_rate_limited": {
     "message": "El proveedor de continuación está limitando la frecuencia de las solicitudes. Espera al reintento indicado o elige otro modelo de continuación."
@@ -1170,7 +1170,7 @@
     "message": "Falló. Vuelve a iniciar sesión desde CoS."
   },
   "popup_app_not_running_help": {
-    "message": "Asegúrate de que Chat Marks esté abierto en este ordenador. La extensión se conecta sola."
+    "message": "Asegúrate de que Chat On Steroids esté abierto en este ordenador. La extensión se conecta sola."
   },
   "content_bootstrap_composer_never_ready": {
     "message": "ChatGPT no mostró un editor utilizable para el arranque"
@@ -1233,10 +1233,10 @@
     "message": "$1 retenidos en la página"
   },
   "popup_pipeline_call_fallback_many__one": {
-    "message": "La aplicación no pudo ubicar $1 llamadas por ID de solicitud: $2"
+    "message": "La aplicación no pudo ubicar $1 llamada por ID de solicitud. En su lugar: $2."
   },
   "popup_pipeline_call_fallback_many__many": {
-    "message": "La aplicación no pudo ubicar $1 llamadas por ID de solicitud: $2"
+    "message": "La aplicación no pudo ubicar $1 de llamadas por ID de solicitud. En su lugar: $2."
   },
   "popup_pipeline_request_id_matched_many__one": {
     "message": "$1 ID de solicitud coincidió con actividad de herramientas registrada."
@@ -1317,15 +1317,15 @@
     "message": "esperando a la aplicación"
   },
   "content_task_waiting_app": {
-    "message": "Esperando la respuesta de Chat Marks."
+    "message": "Esperando la respuesta de Chat On Steroids."
+  },
+  "content_revival_draft_appeared": {
+    "message": "Se escribió algo en el chat mientras se preparaba el aviso del worker, así que el aviso no lo reemplazó."
   },
   "content_goal_wait_slots": {
     "message": "Esperando un hueco libre (Chats trabajando a la vez)"
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT pidió ir más despacio · espera hasta la hora indicada"
-  },
-  "content_revival_draft_appeared": {
-    "message": "Se escribió algo en el chat mientras se preparaba el aviso del worker, así que el aviso no lo reemplazó."
   }
 }

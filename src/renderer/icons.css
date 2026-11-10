@@ -61,6 +61,8 @@
 .ph.ph-checks::before { content: '\e53a'; }
 .ph.ph-stop-circle::before { content: '\e46e'; }
 .ph.ph-clock::before { content: '\e19a'; }
+.ph.ph-clipboard::before { content: '\e196'; }
+.ph.ph-camera::before { content: '\e10e'; }
 .ph.ph-copy::before { content: '\e1ca'; }
 .ph.ph-corners-in::before { content: '\e1ce'; }
 .ph.ph-corners-out::before { content: '\e1d0'; }
@@ -70,6 +72,7 @@
 .ph.ph-dots-three-vertical::before { content: '\e208'; }
 .ph.ph-download-simple::before { content: '\e20c'; }
 .ph.ph-eye::before { content: '\e220'; }
+.ph.ph-eye-slash::before { content: '\e224'; }
 .ph.ph-file::before { content: '\e230'; }
 .ph.ph-file-text::before { content: '\e23a'; }
 .ph.ph-folder::before { content: '\e24a'; }
@@ -111,6 +114,7 @@
 .ph.ph-sidebar-simple::before { content: '\ec24'; }
 .ph.ph-sliders-horizontal::before { content: '\e434'; }
 .ph.ph-sparkle::before { content: '\e6a2'; }
+.ph.ph-speaker-high::before { content: '\e44a'; }
 .ph.ph-squares-four::before { content: '\e464'; }
 .ph.ph-star::before { content: '\e46a'; }
 .ph.ph-sign-in::before { content: '\e428'; }

@@ -1,4 +1,7 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { BrowserWindow, dialog } from 'electron';
+import { requireMarksFeature } from './platform.js';
 import { z } from 'zod';
 import { createVault, vaultStatus, listVault, putVault, removeVault, revealVault, changeVaultPassword, recoverVault, importVault, exportVault, importEntries } from './marks-vault.js';
 import { decryptGpgVault } from './marks-vault-gpg.js';
@@ -28,12 +31,15 @@ export function vaultFailure(error: unknown): { code: string; field?: string } {
 
 /** Dedicated guarded IPC: renderer has no raw filesystem/keyring access. */
 export function registerVaultIpc(getWindow: () => BrowserWindow | null): void {
-  const register = (name: string, fn: (input: any) => Promise<unknown>) => ipcMain.handle(`vault:${name}`, async (event, input: unknown) => {
+  const register = (name: string, fn: (input: any) => Promise<unknown>) => registerMarkspanelProtectedIpc(`vault:${name}`, async (event, input: unknown) => {
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) {
       return { ok: false, error: 'Unauthorized window' };
     }
-    try { return { ok: true, data: await fn(input) }; }
+    try {
+      if (name !== 'status' && name !== 'list') requireMarksFeature('vault');
+      return { ok: true, data: await fn(input) };
+    }
     catch (error) {
       // The reason travels as a fixed code (never the input, never a secret) so the window can say
       // what to fix: one generic "check the master password" made a cleared field look like a wrong one.
@@ -65,19 +71,25 @@ export function registerVaultIpc(getWindow: () => BrowserWindow | null): void {
     const window = getWindow();
     if (!window) return false;
     const selection = await dialog.showSaveDialog(window, { ...dialogLabel('Export encrypted Chat Marks vault'), defaultPath: 'chat-marks-vault.json', filters: [{ name: mainText('Chat Marks vault'), extensions: ['json'] }] });
+    requireMarkspanelAccess();
     return !selection.canceled && !!selection.filePath ? (await exportVault(selection.filePath, data.password), true) : false;
   });
   register('import', async raw => {
     const data = password.parse(raw);
     const window = getWindow(); if (!window) return false;
     const selection = await dialog.showOpenDialog(window, { ...dialogLabel('Import encrypted Chat Marks vault'), properties: ['openFile'], filters: [{ name: mainText('Chat Marks vault'), extensions: ['json'] }] });
+    requireMarkspanelAccess();
     return selection.canceled || !selection.filePaths[0] ? false : (await importVault(selection.filePaths[0], data.password), true);
   });
   register('importGpg', async raw => {
     const data = z.object({ password: password.shape.password, gpgPassword: z.string().max(1024) }).strict().parse(raw);
     const window = getWindow(); if (!window) return 0;
     const selection = await dialog.showOpenDialog(window, { ...dialogLabel('Import GPG secrets'), properties: ['openFile'], filters: [{ name: mainText('GPG encrypted files'), extensions: ['gpg', 'asc'] }] });
-    return selection.canceled || !selection.filePaths[0] ? 0 : importEntries(await decryptGpgVault(selection.filePaths[0], data.gpgPassword), data.password);
+    requireMarkspanelAccess();
+    if (selection.canceled || !selection.filePaths[0]) return 0;
+    const entries = await decryptGpgVault(selection.filePaths[0], data.gpgPassword);
+    requireMarkspanelAccess();
+    return importEntries(entries, data.password);
   });
   register('pending', async () => vaultApprovals());
   // A held chat request reaches the window at once (no renderer polling); only the count of the

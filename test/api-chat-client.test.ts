@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiChatHttpError, resolveApiChatBaseUrl, streamCompletion } from '../src/main/api-chat/client';
+import { ApiChatHttpError, isMeshApiEndpoint, resolveApiChatBaseUrl, streamCompletion } from '../src/main/api-chat/client';
 import { isApiConversationId, isChatModelId } from '../src/shared/api-chat';
 
 const sse = (records: unknown[], { done = true, split = 7 } = {}): Response => {
@@ -84,6 +84,23 @@ describe('API chat client', () => {
     expect(resolveApiChatBaseUrl('https://proxy.example.com/v1')).toBe('https://proxy.example.com/v1');
     for (const bad of ['http://192.168.0.5:18081/v1', 'https://user:pw@example.com/v1', 'https://example.com/v1?key=1', 'ftp://127.0.0.1/v1', 'nonsense']) {
       expect(() => resolveApiChatBaseUrl(bad), bad).toThrow();
+    }
+  });
+
+  it('canonicalizes every supported loopback alias for Mesh credential isolation', () => {
+    for (const alias of [
+      'http://localhost:9337/v1', 'http://localhost.:9337/v1/',
+      'http://127.1:9337/v1', 'http://2130706433:9337/v1',
+      'http://0x7f000001:9337/v1', 'http://0177.0.0.1:9337/v1',
+      'http://[::1]:9337/v1/', 'http://[::ffff:127.0.0.1]:9337/v1',
+      'http://mesh.localhost:9337/v1', 'http://127.0.0.1:9337/v1///'
+    ]) {
+      expect(resolveApiChatBaseUrl(alias), alias).toBe('http://127.0.0.1:9337/v1');
+      expect(isMeshApiEndpoint(alias), alias).toBe(true);
+    }
+    for (const other of ['http://127.0.0.1:9338/v1',
+      'http://localhost:8317/v1', 'https://127.0.0.1:9337/v1']) {
+      expect(isMeshApiEndpoint(other), other).toBe(false);
     }
   });
 

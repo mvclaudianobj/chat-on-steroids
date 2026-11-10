@@ -6,11 +6,12 @@ import {initCompanyStore,mutateCompany,getCompany,resetCompanyStoreForTests,} fr
 import {createCompanyObserver,initializeCompanyObservability,resetCompanyObservabilityForTests,readObservationEvents,setObservationRetention} from '../src/main/company-observability.js';
 import type {CompanyWorkerBackend} from '../src/main/company-broker.js';
 import {demoCompany} from '../src/shared/company.js';
+import {initSessionStore,resetSessionStoreForTests} from '../src/main/session/store.js';
 let root:string;
 const runId='00000000-0000-4000-8000-000000000301';
 const create={title:'Synthetic job',project:'Test',origin:'ceo' as const,owner:'marks-cto' as const,acceptance:'Synthetic result',engine:'chatgpt',model:'test',tokenBudget:1000,timeBudgetMinutes:30,dueAt:null};
-beforeEach(async()=>{root=await fs.mkdtemp(path.join(tmpdir(),'company-observe-'));initCompanyStore(root);initializeCompanyObservability(root);});
-afterEach(async()=>{resetCompanyStoreForTests();resetCompanyObservabilityForTests();await fs.rm(root,{recursive:true,force:true});});
+beforeEach(async()=>{root=await fs.mkdtemp(path.join(tmpdir(),'company-observe-'));initSessionStore(root);initCompanyStore(root);initializeCompanyObservability(root);});
+afterEach(async()=>{resetSessionStoreForTests();resetCompanyStoreForTests();resetCompanyObservabilityForTests();await fs.rm(root,{recursive:true,force:true});});
 async function bind(){const id=(await mutateCompany('create',create)).requests[0]!.id;await mutateCompany('seat',{id,seat:'marks2'});await mutateCompany('move',{id,status:'assigned'});await mutateCompany('reserve',{id});await mutateCompany('bind',{id,workerId:'worker-7',runId});return id;}
 const fake=(ownerId:string,wrong=false):CompanyWorkerBackend=>({spawn:async()=>{throw Error('must not spawn');},send:async()=>{throw Error('must not send');},ack:async()=>{throw Error('must not ack');},reports:async()=>{throw Error('must not load transcripts');},status:async()=>({runId,workers:[{id:wrong?'worker-8':'worker-7',runId,label:`marks2:${ownerId}`,state:'active',conversationId:'observation-fixture-worker',result:null}]})});
 describe('Company O5 read-only observations',()=>{

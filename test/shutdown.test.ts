@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { runShutdownSequence, type ShutdownHooks } from '../src/main/shutdown.js';
+import { runShutdownSequence, suspendProtectedRuntime, type ShutdownHooks } from '../src/main/shutdown.js';
 import { UnifiedExecProcessManager, applyUnifiedExecEnv } from '../src/main/codex/unified-exec.js';
 import { DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS } from '../src/main/codex/unified-exec-constants.js';
 import { logInfo, logWarn, onLog } from '../src/main/logger.js';
@@ -42,6 +42,42 @@ function recordingHooks(overrides: Partial<ShutdownHooks> = {}): Recorded {
 }
 
 describe('shutdown sequence', () => {
+  it('suspends only after every protected resource settles; does not exit the process', async () => {
+    const hooks = recordingHooks();
+    const order: string[] = [];
+    const safe = await suspendProtectedRuntime([
+      { name: 'admission', budgetMs: 100, run: () => [Promise.resolve().then(() => { order.push('drained'); })] },
+      { name: 'flush', budgetMs: 100, run: () => [Promise.resolve().then(() => { order.push('flushed'); })] }
+    ], hooks);
+    expect(safe).toBe(true);
+    expect(order).toEqual(['drained', 'flushed']);
+    expect(hooks.exits).toEqual([]);
+  });
+
+  it('fails closed if any protected resource is still running after its deadline', async () => {
+    const hooks = recordingHooks();
+    const safe = await suspendProtectedRuntime([
+      { name: 'stuck service', budgetMs: 15, run: () => [new Promise<void>(() => {})] },
+      { name: 'flush', budgetMs: 100, run: () => [Promise.resolve()] }
+    ], hooks);
+    expect(safe).toBe(false);
+    expect(hooks.warnings).toHaveLength(1);
+    expect(hooks.exits).toEqual([]);
+  });
+
+  it('fails closed on process cleanup rejection and does not skip durable flush', async () => {
+    const hooks = recordingHooks();
+    let flushed = false;
+    const safe = await suspendProtectedRuntime([
+      { name: 'cleanup', budgetMs: 100, run: () => [Promise.reject(new Error('could not kill child'))] },
+      { name: 'flush', budgetMs: 100, run: () => [Promise.resolve().then(() => { flushed = true; })] }
+    ], hooks);
+    expect(safe).toBe(false);
+    expect(flushed).toBe(true);
+    expect(hooks.errors).toHaveLength(1);
+    expect(hooks.exits).toEqual([]);
+  });
+
   it('runs phases strictly in order and does not start a later phase early', async () => {
     const order: string[] = [];
     let release = (): void => {};

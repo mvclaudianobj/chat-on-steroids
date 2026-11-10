@@ -6,6 +6,9 @@
 .company-mode-banner{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:10px;background:var(--sunk);padding:16px 20px;margin-bottom:18px}
 .company-mode-banner[data-mode=demo]{border-left-color:var(--red)}
 .company-mode-banner strong{font-size:13px}.company-mode-banner p{color:var(--soft);font-size:12px;line-height:1.5;margin:5px 0 0;max-width:840px}
+.company-binding-notice{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;border:1px solid var(--line);border-left:4px solid #f59e0b;border-radius:10px;background:var(--sunk);padding:14px 20px;margin-bottom:18px}.company-binding-notice[hidden]{display:none}
+.company-binding-notice strong{font-size:13px}.company-binding-notice p{color:var(--soft);font-size:12px;line-height:1.5;margin:5px 0 0;max-width:840px}.company-binding-notice .btn{max-width:100%;white-space:normal}
+.company-binding-chip[data-binding=confirmed]{color:#10b981;border-color:#10b98155}.company-binding-chip[data-binding=pending]{color:#f59e0b;border-color:#f59e0b66}
 .company-mode-actions{display:flex;flex-wrap:wrap;gap:8px}.company-mode-actions .btn{max-width:100%;white-space:normal;text-align:center}
 .company-header h1 {font-size:32px;line-height:1.15;margin:0 0 8px;font-weight:720;letter-spacing:-1px}.company-header p{color:var(--soft);margin:0;font-size:13px}
 .company-header-actions {display:flex;gap:9px;flex-wrap:wrap}.company-header-actions .btn{display:flex;align-items:center;gap:7px;white-space:normal}
@@ -177,3 +180,58 @@
 @media(max-width:800px){.company-rpg-rooms{grid-template-columns:1fr;padding:9px}
  .company-pixel-lobby::after{font-size:9px}.company-pixel-header{display:block}}
 @media(prefers-reduced-motion:reduce){.company-rpg *{animation:none!important;transition:none!important}}
+/* Fixed actor footprint: transitions only animate compositor transforms, never
+   the grid geometry. Existing local pixel canvases remain the visual assets. */
+.company-rpg-actor{width:105px;min-height:112px;contain:layout style;align-self:end}
+.company-rpg-agent{min-height:99px;grid-template-rows:53px 13px 14px 13px}
+.company-rpg-task{min-height:12px}
+.company-rpg-actor[data-pose=typing] .company-rpg-pixel{animation:company-pixel-type .8s steps(2,end) infinite}
+.company-rpg-actor[data-pose=rest] .company-rpg-pixel{animation:company-pixel-chat 2.1s steps(2,end) infinite}
+.company-rpg-actor[data-pose=meeting] .company-rpg-pixel{animation:company-pixel-chat 1.6s steps(2,end) infinite}
+.company-rpg-actor[data-pose=approval] .company-rpg-pixel{animation:company-pixel-idle 2.5s steps(2,end) infinite}
+.company-refresh-cadence{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-left:auto}
+.company-refresh-cadence label{display:flex;align-items:center;gap:8px;font-size:12px;white-space:nowrap}
+.company-refresh-cadence select{min-width:74px;max-width:88px;padding:7px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.company-refresh-cadence .btn{white-space:nowrap;min-width:108px}
+.company-rpg[data-paused=true] *, .company-panel:not(.is-active) .company-rpg *{animation-play-state:paused!important}
+@media(prefers-reduced-motion:reduce){.company-rpg-actor .company-rpg-pixel{animation:none!important;transform:none!important}}
+
+/* Verified native worker children are rendered near their confirmed parent seat.
+   The small helper sprite is a visual hint, not broker authorization. */
+.company-rpg-helpers{display:flex;gap:4px;max-width:120px;flex-wrap:wrap;align-items:center;justify-content:center}
+.company-rpg-helper{display:flex;align-items:center;flex-direction:column;gap:1px;font-size:9px;max-width:70px;color:var(--soft)}
+.company-rpg-helper-sprite{height:22px;width:22px;object-fit:contain;image-rendering:pixelated}
+.company-rpg-helper-name{max-width:65px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.company-rpg-helper small{font-size:8px}
+.company-rpg-helper[data-state=active] .company-rpg-helper-sprite{animation:company-pixel-type 1.4s steps(2,end) infinite}
+@media(prefers-reduced-motion:reduce){.company-rpg-helper-sprite{animation:none!important}}
+/* Part 6: fixed floor positions, one per seat, not a flex overlay on pixel art. */
+.company-rpg-room:has(.company-rpg-slot) .company-pixel-stage{min-height:0;padding:12px}
+.company-rpg-room[data-room-key="common:desks"]{grid-column:1 / -1}
+.company-rpg-room:has(.company-rpg-slot) .company-pixel-floor{position:absolute;inset:0;width:100%;height:100%;opacity:.4;pointer-events:none}
+.company-rpg-room:has(.company-rpg-slot) .company-pixel-painting{pointer-events:none}
+.company-rpg-room:has(.company-rpg-slot) .company-rpg-actors{
+  position:relative;bottom:auto;left:auto;right:auto;
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr));
+  gap:10px;align-items:stretch;align-content:start;min-height:0
+}
+.company-rpg-slot{min-width:0;min-height:130px;display:flex;flex-direction:column;align-items:center;
+  justify-content:flex-end;gap:4px;padding:5px;background:#20384b9c;border:1px solid #d2b89a77;
+  border-radius:6px;position:relative}
+.company-rpg-slot-label{font-size:10px;color:#ffe8bd;font-weight:700;line-height:1}
+.company-rpg-room:not([data-room-key="common:desks"]) .company-rpg-slot:not(:has(.company-rpg-actor)){opacity:.22}
+.company-rpg-room:not([data-room-key="common:desks"]) .company-rpg-slot:not(:has(.company-rpg-actor)) .company-rpg-slot-label{visibility:hidden}
+.company-rpg-slot>.company-rpg-actor{flex-shrink:0;width:min(100%,105px);max-width:100%;margin:0}
+.company-office{grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+.company-room{min-width:0;overflow-wrap:anywhere}
+.company-desks{grid-template-columns:repeat(auto-fit,minmax(min(100%,122px),1fr))}
+.company-meeting{grid-column:1 / -1}
+.company-meeting .company-desk{display:inline-flex;max-width:100%;margin:4px}
+@media(max-width:750px){.company-office{grid-template-columns:minmax(0,1fr)}}
+.company-roles{margin-top:24px;border-top:1px solid var(--line);padding-top:12px}
+.company-role-row{padding:12px 0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px}
+.company-role-row h4,.company-role-row .company-dialog-hint{grid-column:1/-1;margin:4px 0}
+.company-role-row .company-field{min-width:0;margin:4px 0}
+.company-role-row button{justify-self:start}
+@media(max-width:450px){.company-role-row{grid-template-columns:1fr}}
+.company-binding-candidates{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}.company-binding-candidates li{display:flex;gap:8px;align-items:center;flex-wrap:wrap}

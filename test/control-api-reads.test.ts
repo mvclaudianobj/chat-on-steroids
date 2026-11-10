@@ -130,9 +130,9 @@ describe('read routes', () => {
   it('are listed by health and need the token like every other route', async () => {
     const health = await call('/v1/health');
     expect(health.body.routes).toEqual([
-      '/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models'
+      '/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview'
     ]);
-    for (const route of ['/v1/sessions', `/v1/sessions/${sessionId}`, `/v1/sessions/${sessionId}/events`, '/v1/inputs', '/v1/agents', '/v1/log', '/v1/models']) {
+    for (const route of ['/v1/sessions', '/v1/automations', `/v1/sessions/${sessionId}`, `/v1/sessions/${sessionId}/events`, '/v1/inputs', '/v1/agents', '/v1/log', '/v1/models']) {
       expect((await call(route, {})).status).toBe(401);
       expect((await call(route)).status).toBe(200);
     }
@@ -243,11 +243,11 @@ describe('projectLive', () => {
   it('publishes exactly the named fields, and false or null for what the owner leaves out', () => {
     const idle = reads.projectLive(controls());
     expect(Object.keys(idle).sort()).toEqual([
-      'activeTurnId', 'automation', 'blocked', 'canInject', 'canSendDirectly', 'finishHeld', 'finishWaiting', 'goalWait',
+      'activeTurnId', 'automation', 'automationNextRunAt', 'automationStatus', 'blocked', 'canInject', 'canSendDirectly', 'finishHeld', 'finishWaiting', 'goalWait',
       'job', 'queueAtFinish', 'recovery', 'stopPending'
     ]);
     expect(idle).toEqual({
-      activeTurnId: null, stopPending: false, automation: 'off', blocked: '', canSendDirectly: false, canInject: false,
+      activeTurnId: null, stopPending: false, automation: 'off', automationStatus: 'off', automationNextRunAt: null, blocked: '', canSendDirectly: false, canInject: false,
       queueAtFinish: false, finishHeld: false, finishWaiting: false, goalWait: null, recovery: [], job: null
     });
 
@@ -258,6 +258,10 @@ describe('projectLive', () => {
     expect(busy).toMatchObject({
       activeTurnId: 'turn-9', stopPending: true, automation: 'loop', blocked: 'blocked', canSendDirectly: true, canInject: true,
       queueAtFinish: true, finishHeld: true, finishWaiting: true
+    });
+    expect(busy.automationStatus).toBe('running');
+    expect(reads.projectLive(controls({ automation: 'goal', goalWait: { reason: 'quiet', until: 123 } }))).toMatchObject({
+      automationStatus: 'waiting', automationNextRunAt: 123, automation: 'goal'
     });
   });
 
@@ -353,6 +357,8 @@ describe('sessions', () => {
       activeTurnId: null,
       stopPending: false,
       automation: 'off',
+      automationStatus: 'off',
+      automationNextRunAt: null,
       blocked: '',
       canSendDirectly: false,
       canInject: false,

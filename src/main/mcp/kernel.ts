@@ -36,6 +36,7 @@ import { fsForRoot } from '../remote/project-fs.js';
 import { CAPABILITY_LABELS, WRITE_CAPABILITIES } from '../../shared/types.js';
 import { FsOpError, formatBytes, type FileInfo } from '../fsops.js';
 import { logInfo, logWarn } from '../logger.js';
+import { acceptWorkerRevival } from '../agent-admission.js';
 import { toolSchema } from './tool-declarations.js';
 import {
   SandboxError,
@@ -64,6 +65,8 @@ import {
   agentFamiliesForCaller,
   reconcileAgentRequestOwners,
   dormantWorkerNotice,
+  noteWorkerEndedRejection,
+  resetWorkerEndedRejectionStreak,
   reactivateDormantRunForConversation,
   reactivateSilentCeilingRunForTerminal,
   recoverSilentCeilingWorker,
@@ -81,7 +84,7 @@ import {
   agentForFinishCaller,
   hasRetiredWorkerLeases,
   offerMessagesForCaller,
-  persistCriticalSwarmNow,
+  persistCompletedReportAcksNow,
   workerPrimeOwner,
   requestWorkerRevivals,
   releaseQuiescentRun,
@@ -241,6 +244,8 @@ export interface ToolContext {
    */
   exposedSessionTools?: boolean;
   exposedAgentTools?: boolean;
+  /** Core chat control exposure is monotonic until a settings-driven connector reset. */
+  exposedCoreChatTools?: boolean;
   /**
    * Whether the steps-for-the-person tools (#1695) stay registered, for the same reason. They
    * follow Run programs, and also Read-only over it, which switches the command tools off.
@@ -980,15 +985,9 @@ async function dispatchTracked(
     const deferredWake = stageQueuedWorkerRevivals(ids, runId);
     if (deferredWake.waking.length > 0) {
       try {
-        if (await persistCriticalSwarmNow()) {
-          deferredWake.commit();
-          requestWorkerRevivals(deferredWake.waking, runId);
-        } else {
-          deferredWake.rollback();
-          logWarn('multi-agent: could not durably reserve queued work for a worker that just fell asleep');
-        }
+        await acceptWorkerRevival(deferredWake, 'could not durably reserve queued work for a worker that just fell asleep');
+        requestWorkerRevivals(deferredWake.waking, runId);
       } catch (err) {
-        deferredWake.rollback();
         logWarn(
           `multi-agent: could not durably reserve queued work for a worker that just fell asleep — ${err instanceof Error ? err.message : String(err)}`
         );
@@ -1018,6 +1017,8 @@ async function dispatchTracked(
   // inbox that rode on the missing result. Every other tool call from the same chat is refused
   // by endedWorkerNotice as before.
   const endedWorker = isFinish ? null : endedWorkerNotice(context.caller.conversationId);
+  if (endedWorker) noteWorkerEndedRejection(context.caller.conversationId);
+  else resetWorkerEndedRejectionStreak(context.caller.conversationId);
   // The user's own verdict on this chat, and the only one that outranks every other. It is not
   // a lifecycle state the broker derived: somebody looked at a rogue turn they could not stop
   // from the page and stopped it here instead, so it applies to every tool on every surface,
@@ -1197,6 +1198,12 @@ async function dispatchTracked(
         isFinish
       );
   const acknowledged = acknowledgedForConversation?.messages ?? [];
+  if (acknowledged.length) {
+    // In particular, a prime ACK of a worker finish cannot authorize the browser
+    // to retire that worker until the exact broker receipt crossed durable storage.
+    try { await persistCompletedReportAcksNow(); }
+    catch (error) { logWarn(`multi-agent: report ACK is not durable: ${String(error)}`); }
+  }
   for (const message of acknowledged) {
     // The exact caller conversation is stronger than the friendly recipient id and remains
     // unique after a run parks. Without this override, a parked Prime A acknowledging its report

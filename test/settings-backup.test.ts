@@ -165,7 +165,7 @@ describe('what an import would open up', () => {
   const base = {
     capabilities: { read: true, edit: false, command: false, screen: false }, readOnly: true,
     commandAllowlist: { enabled: true, mode: 'allow', rules: ['npm test'] },
-    controlApi: { enabled: false, allowActions: false }, multiAgent: { strictChatAllowlist: true, allowUnattributedCalls: false },
+    controlApi: { enabled: false, allowActions: false, coreTools: false }, multiAgent: { strictChatAllowlist: true, allowUnattributedCalls: false },
     ui: { secretsShield: true, theme: 'dark' }
   };
   const after = (patch: (copy: typeof base) => void) => { const copy = structuredClone(base); patch(copy); return copy; };
@@ -174,9 +174,9 @@ describe('what an import would open up', () => {
     expect(widerAccess(base, after(copy => { copy.ui.theme = 'light'; copy.capabilities.read = false; }))).toEqual([]);
     expect(widerAccess(base, after(copy => {
       copy.capabilities.edit = true; copy.capabilities.command = true; copy.readOnly = false;
-      copy.commandAllowlist.rules = ['npm test', 'rm -rf build']; copy.controlApi.allowActions = true;
+      copy.commandAllowlist.rules = ['npm test', 'rm -rf build']; copy.controlApi.allowActions = true; copy.controlApi.coreTools = true;
       copy.multiAgent.strictChatAllowlist = false; copy.multiAgent.allowUnattributedCalls = true; copy.ui.secretsShield = false;
-    }))).toEqual(['capabilities.command', 'capabilities.edit', 'commandAllowlist', 'controlApi.allowActions',
+    }))).toEqual(['capabilities.command', 'capabilities.edit', 'commandAllowlist', 'controlApi.allowActions', 'controlApi.coreTools',
       'multiAgent.allowUnattributedCalls', 'multiAgent.strictChatAllowlist', 'readOnly', 'ui.secretsShield']);
   });
 

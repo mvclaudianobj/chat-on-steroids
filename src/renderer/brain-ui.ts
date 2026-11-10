@@ -1,3 +1,5 @@
+import { createDecisionModal, presentDecisionModal } from './decision-modal.js';
+import { askConfirm } from './ask-dialog.js';
 /** Chat Marks H1a: local-only memory administration and explicit composer recall. */
 import type { AppApi } from '../preload/index.js';
 import type { BrainMemory, BrainProviderId, BrainProviderStatus, BrainRecallItem, BrainRecallResult, BrainSettings } from '../shared/brain.js';
@@ -5,6 +7,10 @@ import { onLanguageChange, t, ui } from './i18n.js';
 import { toast } from './dom.js';
 
 type Reply = { ok: true; data: unknown } | { ok: false; error: string };
+type AutoHealthCode = 'saved' | 'deduplicated' | 'no-source' | 'no-fact' | 'limit-or-repeat' |
+  'approval-denied' | 'revoked' | 'unknown-engine' | 'failed';
+type BrainStatus = { available: boolean; count: number; bytes: number; chatgptRefresh?: string | null;
+  autoCaptureHealth?: { at: number; code: AutoHealthCode } | null };
 const brain = (api: AppApi, action: string, payload?: unknown): Promise<Reply> => api.brain(action, payload) as Promise<Reply>;
 async function request<T>(api: AppApi, action: string, payload?: unknown): Promise<T> {
   const reply = await brain(api, action, payload);
@@ -41,12 +47,9 @@ function bindStaticText(root: HTMLElement): void {
 export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
   const root = element('brainSettings');
   bindStaticText(root);
-  const approvalBanner = document.createElement('aside');
-  approvalBanner.className = 'brain-approval-banner';
-  approvalBanner.setAttribute('role', 'alertdialog');
-  approvalBanner.setAttribute('aria-label', t('Pending memory saves'));
+  const approvalBanner = createDecisionModal('brainApprovalDialog', t('Pending memory saves'));
+  approvalBanner.classList.add('brain-approval-banner');
   approvalBanner.hidden = true;
-  document.body.append(approvalBanner);
   const results = element('brainResults');
   const editor = element<HTMLFormElement>('brainEditor');
   const fields = {
@@ -59,10 +62,28 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
   };
   const input = element<HTMLInputElement>('brainQuery');
   let selected: string | null = null;
+  let selectedAuto = false;
+  let autoUndoId: string | null = null;
   let generation = 0;
+  const healthCaptions: Record<AutoHealthCode, string> = {
+    saved: 'Saved locally', deduplicated: 'Already saved', 'no-source': 'Source question unavailable',
+    'no-fact': 'No eligible fact', 'limit-or-repeat': 'Already attempted or daily limit reached',
+    'approval-denied': 'Approval denied or expired', revoked: 'Capture authorization changed',
+    'unknown-engine': 'Chat engine unavailable', failed: 'Capture failed'
+  };
+  function paintAutoHealth(health: BrainStatus['autoCaptureHealth']): void {
+    const label = t('Last automatic capture');
+    if (!health || !Number.isFinite(health.at)) {
+      element('brainAutoCaptureStatus').textContent = `${label}: ${t('Not attempted yet')}`;
+      return;
+    }
+    const when = new Date(health.at).toLocaleString();
+    element('brainAutoCaptureStatus').textContent = `${label}: ${when} · ${t(healthCaptions[health.code] ?? 'Capture failed')}`;
+  }
 
   function clearEditor(): void {
     selected = null;
+    selectedAuto = false;
     fields.id.value = fields.title.value = fields.content.value = fields.tags.value = '';
     fields.type.value = 'semantic'; fields.mode.value = 'long_term';
     element('brainEditorTitle').textContent = t('New memory');
@@ -71,6 +92,7 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
   }
   function edit(memory: BrainMemory): void {
     selected = memory.id; fields.id.value = memory.id;
+    selectedAuto = memory.provenance.source === 'chat' && memory.tags.includes('auto');
     fields.title.value = memory.title ?? ''; fields.content.value = memory.content;
     fields.type.value = memory.type; fields.mode.value = memory.mode;
     fields.tags.value = memory.tags.join(', ');
@@ -103,15 +125,42 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
       if (epoch === generation) results.replaceChildren(plain((error as Error).message));
     }
   }
+  async function paintAutoSaved(): Promise<void> {
+    const host = element('brainAutoSavedList');
+    try {
+      const items = await request<BrainMemory[]>(api, 'memories.autoList');
+      host.replaceChildren();
+      if (!items.length) { host.append(plain(t('No automatically saved memories.'))); return; }
+      for (const memory of items) {
+        const line = document.createElement('div'); line.className = 'brain-memory-row';
+        const content = plain(memory.content);
+        const controls = document.createElement('div'); controls.className = 'brain-actions';
+        controls.append(button('Edit', () => { edit(memory); void search(); }), button('Remove', () => {
+          void (async () => {
+            if (!await askConfirm(t('Confirm'), t('Delete this memory?'))) return;
+            try {
+              if (!await request<boolean>(api, 'memories.autoDelete', { id: memory.id })) return;
+              autoUndoId = memory.id;
+              element('brainAutoUndo').hidden = false;
+              if (selected === memory.id) clearEditor();
+              await Promise.all([paintAutoSaved(), search(), refreshStatus()]);
+            } catch (error) { toast((error as Error).message); }
+          })();
+        }));
+        line.append(content, controls); host.append(line);
+      }
+    } catch (error) { host.replaceChildren(plain((error as Error).message)); }
+  }
   async function refresh(): Promise<void> {
     try {
       const [status, sources] = await Promise.all([
-        request<{ available: boolean; count: number; bytes: number; chatgptRefresh?: string | null }>(api, 'status'),
+        request<BrainStatus>(api, 'status'),
         request<BrainProviderStatus[]>(api, 'sources')
       ]);
       element('brainStatus').textContent = status.available ? t('Local memory available') : t('Local memory unavailable');
       element('brainCount').textContent = `${t('Memories')}: ${status.count}`;
       element('brainSize').textContent = `${t('Storage')}: ${Math.round(status.bytes / 1024)} KiB`;
+      paintAutoHealth(status.autoCaptureHealth);
       paintSources(sources);
       paintRefreshWarning(status.chatgptRefresh ?? null);
     } catch { element('brainStatus').textContent = t('Local memory unavailable'); }
@@ -120,13 +169,15 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
       element<HTMLInputElement>('brainChatgptTools').checked = settings.chatgptTools;
       element<HTMLInputElement>('brainApiChatTools').checked = settings.apiChatTools;
       element<HTMLInputElement>('brainAskBeforeSave').checked = settings.askBeforeSaving;
+      element<HTMLInputElement>('brainAutoCapture').checked = settings.autoCapture;
+      element<HTMLInputElement>('brainAutoCaptureAskBefore').checked = settings.autoCaptureAskBefore;
       element<HTMLInputElement>('brainRemoteRecall').checked = settings.remoteRecall;
       element<HTMLInputElement>('brainRemoteSync').checked = settings.remoteSync;
       providers.paint(settings);
       element<HTMLInputElement>('brainEngineTools').checked = settings.enginesEnabled;
       element<HTMLInputElement>('brainAutoInject').checked = settings.autoInject;
     } catch { /* No setting is silently changed when its saved file cannot be read. */ }
-    await Promise.all([search(), paintPending()]);
+    await Promise.all([search(), paintPending(), paintAutoSaved()]);
   }
   function paintSources(sources: BrainProviderStatus[]): void {
     element('brainSources').replaceChildren(...sources.map(source => plain(`${source.label}: ${providerStateText(source)}${source.count !== undefined ? ` · ${t('Memories')}: ${source.count}` : ''}`)));
@@ -146,9 +197,13 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
     approvalBanner.replaceChildren();
     try {
       const pending = await request<Array<{ id: string; chat: string; content: string }>>(api, 'pending.list');
-      approvalBanner.hidden = pending.length === 0;
       element('brainApprovalsSection').classList.toggle('has-pending', pending.length > 0);
-      if (!pending.length) { host.append(plain(t('No pending memory approvals.'))); return; }
+      if (!pending.length) {
+        presentDecisionModal(approvalBanner, false);
+        approvalBanner.hidden = true;
+        host.append(plain(t('No pending memory approvals.')));
+        return;
+      }
       const heading = document.createElement('strong'); heading.textContent = t('Approve saving a memory?');
       approvalBanner.append(heading);
       for (const entry of pending) {
@@ -166,12 +221,19 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
         bannerActions.replaceChildren(button('Approve', () => void decide(true)), button('Deny', () => void decide(false)));
         approvalBanner.append(bannerLine);
       }
+      approvalBanner.hidden = false;
+      presentDecisionModal(approvalBanner, true);
     } catch {
+      presentDecisionModal(approvalBanner, false);
       approvalBanner.hidden = true;
       host.append(plain(t('Could not load pending memory approvals.')));
     }
   }
   api.onBrainApprovalsChanged(() => { void paintPending(); });
+  api.onBrainAutoSaved(() => {
+    toast(t('Memory saved'));
+    void Promise.all([paintAutoSaved(), search(), refreshStatus()]);
+  });
   root.querySelector('#brainRefresh')?.addEventListener('click', () => void refresh());
   root.querySelector('#brainPendingRefresh')?.addEventListener('click', () => void paintPending());
   root.querySelector('#brainDoctorRun')?.addEventListener('click', async () => {
@@ -199,32 +261,51 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
       };
       const saved = await request<BrainMemory>(api, selected ? 'memories.update' : 'memories.save', selected ? { ...memory, id: selected } : memory);
       edit(saved); element('brainEditorStatus').textContent = t('Memory saved');
-      await search(); await refreshStatus();
+      await search(); await refreshStatus(); await paintAutoSaved();
     } catch (error) { element('brainEditorStatus').textContent = (error as Error).message; }
   });
   async function refreshStatus(): Promise<void> {
     try {
-      const status = await request<{count:number}>(api, 'status');
+      const status = await request<BrainStatus>(api, 'status');
       element('brainCount').textContent = `${t('Memories')}: ${status.count}`;
+      paintAutoHealth(status.autoCaptureHealth);
     } catch { /* existing status remains visible */ }
   }
   root.querySelector('#brainDelete')?.addEventListener('click', async () => {
-    if (!selected || !confirm(t('Delete this memory?'))) return;
-    try { await request(api, 'memories.delete', { id: selected }); clearEditor(); await search(); await refreshStatus(); }
+    if (!selected || !await askConfirm(t('Confirm'), t('Delete this memory?'))) return;
+    try {
+      const id = selected;
+      const auto = selectedAuto;
+      const removed = await request<boolean>(api, auto ? 'memories.autoDelete' : 'memories.delete', { id });
+      if (!removed) return;
+      if (auto) { autoUndoId = id; element('brainAutoUndo').hidden = false; }
+      clearEditor(); await Promise.all([search(), paintAutoSaved(), refreshStatus()]);
+    }
     catch (error) { toast((error as Error).message); }
+  });
+  root.querySelector('#brainAutoUndo')?.addEventListener('click', async () => {
+    if (!autoUndoId) return;
+    try {
+      const restored = await request<BrainMemory | null>(api, 'memories.autoUndo', { id: autoUndoId });
+      if (!restored) { toast(t('Could not undo removal.')); return; }
+      autoUndoId = null; element('brainAutoUndo').hidden = true;
+      await Promise.all([paintAutoSaved(), search(), refreshStatus()]);
+      toast(t('Memory restored'));
+    } catch (error) { toast((error as Error).message); }
   });
   root.querySelector('#brainExport')?.addEventListener('click', async () => {
     try { const done = await request<boolean>(api, 'memories.export'); if (done) toast(t('Memory export saved')); }
     catch (error) { toast((error as Error).message); }
   });
-  for (const [id, key] of [ ['brainChatgptTools', 'chatgptTools'], ['brainApiChatTools', 'apiChatTools'], ['brainAskBeforeSave', 'askBeforeSaving'], ['brainRemoteRecall', 'remoteRecall'], ['brainRemoteSync', 'remoteSync'], ['brainEngineTools', 'enginesEnabled'], ['brainAutoInject', 'autoInject'] ] as const) {
+  for (const [id, key] of [ ['brainChatgptTools', 'chatgptTools'], ['brainApiChatTools', 'apiChatTools'], ['brainAskBeforeSave', 'askBeforeSaving'], ['brainAutoCapture', 'autoCapture'], ['brainAutoCaptureAskBefore', 'autoCaptureAskBefore'], ['brainRemoteRecall', 'remoteRecall'], ['brainRemoteSync', 'remoteSync'], ['brainEngineTools', 'enginesEnabled'], ['brainAutoInject', 'autoInject'] ] as const) {
     const control = element<HTMLInputElement>(id);
     control.addEventListener('change', async () => {
-      try { await request(api, 'settings.set', { [key]: control.checked }); if (key === 'chatgptTools') void refresh(); }
+      try { await request(api, 'settings.set', { [key]: control.checked });
+        if (key === 'chatgptTools' || key === 'autoCapture') void refresh(); }
       catch (error) { control.checked = !control.checked; toast((error as Error).message); }
     });
   }
-  onLanguageChange(() => { void search(); });
+  onLanguageChange(() => { void search(); void refreshStatus(); });
   void refresh();
   return { refresh };
 }

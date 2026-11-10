@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  blocked: false,
   handler: undefined as undefined | ((event: unknown, payload: unknown) => Promise<unknown>),
   start: vi.fn(),
   status: vi.fn(),
@@ -8,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   stop: vi.fn(),
   warned: vi.fn()
 }));
+vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelAccessBlocked: () => mocks.blocked }));
 vi.mock('electron', () => ({
   ipcMain: { handle: (_name: string, fn: typeof mocks.handler) => { mocks.handler = fn; } },
   dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() }
@@ -33,7 +35,41 @@ vi.mock('../src/main/notification-center.js', () => ({
 vi.mock('../src/main/logger.js', () => ({ logWarn: mocks.warned }));
 vi.mock('../src/main/main-texts.js', () => ({ dialogLabel: vi.fn(), mainText: vi.fn() }));
 
-beforeEach(() => { mocks.start.mockReset(); mocks.status.mockReset(); mocks.warned.mockReset(); mocks.resume.mockReset(); mocks.stop.mockReset(); });
+beforeEach(() => { mocks.blocked = false; mocks.start.mockReset(); mocks.status.mockReset(); mocks.warned.mockReset(); mocks.resume.mockReset(); mocks.stop.mockReset(); });
+
+it('forbids the actual WhatsApp start IPC after the MarksPanel admission fence', async () => {
+  const { registerNotificationCenterIpc } = await import('../src/main/notification-ipc.js');
+  const window = { isDestroyed: () => false, webContents: { mainFrame: {}, isDestroyed: () => false } };
+  registerNotificationCenterIpc(() => window as never);
+  mocks.blocked = true;
+  const reply = await mocks.handler!({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, { action: 'wa-start' });
+  expect(reply).toMatchObject({ ok: false, error: expect.stringMatching(/MarksPanel.*blocked/) });
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it('does not resume WhatsApp when MarksPanel expires while saving its settings', async () => {
+  const center = await import('../src/main/notification-center.js');
+  const { registerNotificationCenterIpc } = await import('../src/main/notification-ipc.js');
+  const window = { isDestroyed: () => false, webContents: { mainFrame: {}, isDestroyed: () => false } };
+  registerNotificationCenterIpc(() => window as never);
+  let release!: () => void;
+  let reached!: () => void;
+  const entered = new Promise<void>(resolve => { reached = resolve; });
+  vi.mocked(center.saveNotificationSettings).mockImplementationOnce(async () => {
+    reached();
+    await new Promise<void>(resolve => { release = resolve; });
+    return {} as never;
+  });
+  vi.mocked(center.notificationSettings).mockResolvedValue({ channels: { 'whatsapp-web': { enabled: true } } } as never);
+  const request = mocks.handler!({ sender: window.webContents, senderFrame: window.webContents.mainFrame },
+    { action: 'save', settings: {} });
+  await entered;
+  mocks.blocked = true;
+  release();
+  expect(await request).toMatchObject({ ok: false });
+  expect(mocks.resume).not.toHaveBeenCalled();
+  expect(mocks.start).not.toHaveBeenCalled();
+});
 
 it('passes only a safe issue and stage when WhatsApp initialization fails in the authorized main frame', async () => {
   const { WhatsAppPairingError } = await import('../src/main/notification-whatsapp-web.js');

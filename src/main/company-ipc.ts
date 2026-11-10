@@ -1,7 +1,18 @@
-import { dialog, ipcMain, type BrowserWindow } from 'electron';
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { dialog, type BrowserWindow } from 'electron';
+import { requireMarksFeature } from './platform.js';
 import { z } from 'zod';
-import { companyRoleSchema, companyPresenceSchema, companySeatSchema, companyStateNameSchema, companyMeetingKindSchema, companyChiefSchema, companyDelegationScopeSchema, companyChiefTitleSchema, cooHostApprovalTermSchema } from '../shared/company.js';
-import { activateRealCompany, restoreDemoCompany, getCompany, mutateCompany, onCompanySaved } from './company-store.js';
+import { companyRoleSchema, companyRoleAssignmentSchema, companyPresenceSchema, companySeatSchema, companyStateNameSchema, companyMeetingKindSchema, companyChiefSchema, companyDelegationScopeSchema, companyChiefTitleSchema, cooHostApprovalTermSchema, cooRiskCategoriesSchema, cooHostApprovalModeSchema, companyChangePrincipals, companyDisplayAliasSchema } from '../shared/company.js';
+import { reconcileCompanyChats, companyChatSuggestions, companyChatCandidates, companySeatCandidates } from './company-live.js';
+import { getSession } from './session/store.js';
+import { indexedSessions } from './session/store.js';
+import { listProjects } from './projects.js';
+import { activateRealCompany, restoreDemoCompany, mutateCompany as persistCompanyMutation, onCompanySaved, getCompany } from './company-store.js';
+function mutateCompany(...args: Parameters<typeof persistCompanyMutation>): ReturnType<typeof persistCompanyMutation> {
+  requireMarkspanelAccess();
+  return persistCompanyMutation(args[0], args[1], requireMarkspanelAccess);
+}
 import { createCompanyBroker } from './company-broker.js';
 import { createCompanyOrchestrator } from './company-orchestrator.js';
 import { createCompanyObserver } from './company-observability.js';
@@ -10,11 +21,35 @@ import { mainText } from './main-texts.js';
 import { companyLocalConsentCopy, localGrantDecision, readLocalCompanyGrants, recordLocalCompanyRequest, revokeLocalCompanyGrant, verifyLocalCompanyGrant, companyLocalSubjectSchema,
   type CompanyLocalAttestation } from './company-local-grants.js';
 import { attestCompanyLocalSubject } from './company-local-attestation.js';
+import { approvalBlanketWaitingCount, companyApprovalBlankets, grantCompanyApprovalBlankets, grantCompanyProjectBlanket, revokeCompanyApprovalBlanket } from './approval-blanket.js';
+import { approvalDecisionSummary, copyableApprovalCardDiagnostics } from './approval-card-diagnostics.js';
+import { approvalNoticeStatus, unsilenceApprovalNotices } from './approval-notice-cooldown.js';
 
 export const companyIpcSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('get') }).strict(),
+  z.object({ action: z.literal('approvalBlanketCompanyList') }).strict(),
+  z.object({ action: z.literal('approvalCardsCopy') }).strict(),
+  z.object({ action: z.literal('approvalNoticeStatus') }).strict(),
+  z.object({ action: z.literal('approvalDecisionSummary') }).strict(),
+  z.object({ action: z.literal('approvalNoticeUnsilence') }).strict(),
+  z.object({ action: z.literal('approvalBlanketCompanyGrant') }).strict(),
+  z.object({ action: z.literal('approvalBlanketProjectGrant') }).strict(),
+  z.object({ action: z.literal('approvalBlanketCompanyRevoke'), payload: z.object({ id: z.string().uuid() }).strict() }).strict(),
+  z.object({action:z.literal('bindChat'),payload:z.object({principal:companyChiefSchema,
+    sessionId:z.string().regex(/^[0-9a-z-]{8,64}$/).nullable()}).strict()}).strict(),
+  z.object({action:z.literal('confirmChatBindings'),payload:z.object({entries:z.array(z.object({seat:companySeatSchema,sessionId:z.string().min(8).max(80),conversationId:z.string().min(1).max(160)}).strict()).min(1).max(99)}).strict()}).strict(),
+  z.object({action:z.literal('revokeConfirmedChatBinding'),payload:z.object({seat:companySeatSchema}).strict()}).strict(),
+  z.object({ action: z.literal('roleAssignment'), payload: z.object({ role: companyRoleSchema, assignment: companyRoleAssignmentSchema }).strict() }).strict(),
+  z.object({ action: z.literal('displayAlias'), payload: z.object({ principal: companyChiefSchema, alias: companyDisplayAliasSchema.nullable() }).strict() }).strict(),
+  z.object({action:z.literal('separationException'),payload:z.object({id:z.string().uuid(),
+    reason:z.string().trim().min(3).max(400),consent:z.literal(true)}).strict()}).strict(),
+  z.object({action:z.literal('separationExceptionRevoke'),payload:z.object({id:z.string().uuid(),
+    consent:z.literal(true)}).strict()}).strict(),
   z.object({ action: z.literal('cooHostPolicy'), payload: z.object({ enabled: z.boolean(),
-    riskTerms: z.array(cooHostApprovalTermSchema).max(64) }).strict() }).strict(),
+    riskTerms: z.array(cooHostApprovalTermSchema).max(64), categories: cooRiskCategoriesSchema.optional(),
+    mode: cooHostApprovalModeSchema.optional() }).strict()
+    // Enabling names its mode, so the native confirmation describes exactly what is stored.
+    .refine(payload => !payload.enabled || payload.mode !== undefined, { message: 'An enabled COO host approval needs an explicit mode' }) }).strict(),
   z.object({ action: z.literal('localGrants'), payload: z.object({ subject: companyLocalSubjectSchema }).strict().optional() }).strict(),
   z.object({ action: z.literal('localGrantRevoke'), payload: z.object({ id: z.string().uuid() }).strict() }).strict(),
   z.object({ action: z.literal('localGrantRequest'), payload: z.object({
@@ -64,15 +99,178 @@ export function registerCompanyIpc(
     const window = getWindow();
     if (window && !window.isDestroyed()) window.webContents.send('marksCompany:changed');
   });
-  ipcMain.handle('marksCompany:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksCompany:request', async (event, payload: unknown) => {
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
       return { ok: false, error: 'Unauthorized company window' };
     const parsed = companyIpcSchema.safeParse(payload);
     if (!parsed.success) return { ok: false, error: 'Invalid company request' };
     try {
+      if (!['view', 'status', 'get', 'localGrants', 'localGrantRevoke'].includes(parsed.data.action)) requireMarksFeature('company');
       if (parsed.data.action === 'authorize' || parsed.data.action === 'report' || parsed.data.action === 'confirm' || parsed.data.action === 'attendance') return { ok: false, error: 'Broker/COO identity and evidence verification are not yet connected; operation refused' };
       const request = parsed.data;
+      if(request.action==='confirmChatBindings' || request.action==='revokeConfirmedChatBinding'){
+        // Capture BEFORE async preflight and native consent. The saved cutoff must never
+        // move forward merely because the CEO spent time reading the dialog. Subtract one
+        // clock tick conservatively so a session born in the same millisecond cannot inherit.
+        const consentStartedAt=Math.max(0,Date.now()-1);
+        const original=await getCompany();
+        if(original.demo)return {ok:false,error:'Only real Company chats can be confirmed'};
+        // A confirmation names one of the chats currently titled for that seat: the suggestion,
+        // or another candidate the CEO picked. Titles only propose; this CEO gesture decides.
+        const candidateFor=(sessions:Awaited<ReturnType<typeof indexedSessions>>,entry:{seat:string;sessionId:string;conversationId:string})=>
+          companySeatCandidates(sessions,entry.seat).find(row=>row.id===entry.sessionId&&row.conversationId===entry.conversationId);
+        const currentSessions=await indexedSessions();
+        // The grant's preflight cutoff stays immutable across native dialog/persistence.
+        // Otherwise a session born during consent and titled only afterward can inherit ownership.
+        // Opening the native dialog fixes the candidate catalog. A newly titled session
+        // during consent makes the previously displayed choice stale, even without a chat id.
+        const candidateChanged=(before:typeof currentSessions,after:typeof currentSessions,seat:string)=>{
+          const named=(rows:typeof currentSessions)=>rows.filter(s=>s.origin?.kind!=='helper'&&
+            s.title.toLowerCase().startsWith(`${seat.toLowerCase()} — [`));
+          const old=new Map(named(before).map(s=>[s.id,s]));
+          return named(after).some(s=>!old.has(s.id)||old.get(s.id)!.title!==s.title||
+            old.get(s.id)!.conversationId!==s.conversationId);
+        };
+        if(request.action==='confirmChatBindings'&&request.payload.entries.some(entry=>!candidateFor(currentSessions,entry)))
+          return {ok:false,error:'Chat suggestion changed; refresh before confirming'};
+        const affected=request.action==='confirmChatBindings'?request.payload.entries.map(row=>row.seat):[request.payload.seat];
+        // The exact pairs stay dynamic: the CEO confirms these seats, chats and ids, not a summary.
+        const pairs=request.action==='confirmChatBindings'?request.payload.entries.map(entry=>{
+          const session=candidateFor(currentSessions,entry);
+          return mainText('{0} → {1} | last activity: {2} | session {3} | conversation {4}')
+            .replace('{0}',()=>entry.seat).replace('{1}',()=>session?.title||mainText('(untitled)'))
+            .replace('{2}',()=>session?.updatedAt?new Date(session.updatedAt).toLocaleString():mainText('unknown'))
+            .replace('{3}',()=>entry.sessionId.slice(0,8)).replace('{4}',()=>entry.conversationId.slice(0,8));
+        }).join('\n'):affected.join(', ');
+        const choice=await dialog.showMessageBox(window,{type:'warning',title:mainText('Confirm Company chat links'),
+          message:request.action==='confirmChatBindings'?mainText('CEO: confirm these chats belong to their seats for COO approvals?'):mainText('CEO: revoke the confirmed ownership of this chat?'),
+          detail:`${pairs}\n\n${mainText('This decision grants no permission for risky commands; risks stay with the CEO.')}`,
+          buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true});
+        if(choice.response!==1||window.isDestroyed()||event.sender!==window.webContents||event.senderFrame!==window.webContents.mainFrame)
+          return {ok:false,error:'Explicit CEO confirmation required'};
+        requireMarkspanelAccess();
+        await cooHostApprover().revoke('CEO changed confirmed chat bindings');
+        if(request.action==='confirmChatBindings'){
+          const refreshed=await indexedSessions();
+          if(request.payload.entries.some(entry=>!candidateFor(refreshed,entry)||candidateChanged(currentSessions,refreshed,entry.seat)))
+            return {ok:false,error:'Chat changed during confirmation'};
+        }
+        requireMarkspanelAccess();
+        const data=await mutateCompany(request.action,request.action==='confirmChatBindings'
+          ?{...request.payload,confirmedAt:consentStartedAt}:request.payload);
+        if(request.action==='confirmChatBindings'&&data.cooHostApproval.enabled)
+          void sweepCooHostApprovals().catch(()=>undefined);
+        const sessions=await indexedSessions();
+        return {ok:true,data:{...data,suggestedChatBindings:companyChatSuggestions(data,sessions),chatCandidates:companyChatCandidates(data,sessions)}};
+      }
+      if(request.action==='separationException' || request.action==='separationExceptionRevoke'){
+        const snapshot=await getCompany();
+        const ticket=snapshot.requests.find(row=>row.id===request.payload.id);
+        if(snapshot.demo||!ticket?.seat||ticket.status==='done')return {ok:false,error:'Change is not eligible for CEO exception'};
+        const expected=companyChangePrincipals(snapshot.company.roleAssignments,ticket.seat);
+        const revoke=request.action==='separationExceptionRevoke';
+        if(!revoke && new Set(Object.values(expected)).size===3)
+          return {ok:false,error:'The three responsible principals are already distinct'};
+        if(revoke && !ticket.separationException)return {ok:false,error:'No exception to revoke'};
+        const decision=await dialog.showMessageBox(window,{
+          type:'warning',title:mainText('Authorize'),
+          message:revoke?'Revoke the exception for this one change?':'CEO: authorize overlapping roles for this exact change?',
+          detail:`Change: ${ticket.title} (${ticket.id})\nImplementer: ${expected.implementer}\nCTO reviewer: ${expected.reviewer}\nCIO launcher: ${expected.launcher}`+
+            (revoke?'':`\nCEO reason: ${request.payload.reason}\nRecorded in the Company audit for this ticket. Any role change invalidates this exception.`),
+          buttons:[mainText('Cancel'),mainText('Authorize')],defaultId:0,cancelId:0,noLink:true
+        });
+        if(decision.response!==1||window.isDestroyed()||event.sender!==window.webContents||
+          event.senderFrame!==window.webContents.mainFrame)
+          return {ok:false,error:'Human CEO authorization was not granted'};
+        requireMarkspanelAccess();
+        return {ok:true,data:await mutateCompany(request.action,{
+          id:request.payload.id,expected,...(!revoke?{reason:request.payload.reason}:{})
+        })};
+      }
+      if (request.action === 'roleAssignment' && request.payload.role === 'marks-coo') {
+        // Withdraw any answer before the appointment/away window is persisted.
+        requireMarkspanelAccess();
+        await cooHostApprover().revoke('CEO changed the COO appointment or availability window');
+      }
+      if(request.action==='bindChat' && request.payload.sessionId && !await getSession(request.payload.sessionId))
+        return {ok:false,error:'Session not found'};
+      if (request.action === 'approvalBlanketCompanyList') {
+        const state = await companyApprovalBlankets();
+        const waiting = await approvalBlanketWaitingCount();
+        return { ok: true, data: { ...state, ...waiting } };
+      }
+      if (request.action === 'approvalCardsCopy') {
+        requireMarkspanelAccess();
+        return { ok: true, data: await copyableApprovalCardDiagnostics() };
+      }
+      if (request.action === 'approvalNoticeStatus') {
+        requireMarkspanelAccess();
+        return { ok: true, data: await approvalNoticeStatus() };
+      }
+      if (request.action === 'approvalDecisionSummary') {
+        requireMarkspanelAccess();
+        return { ok: true, data: await approvalDecisionSummary() };
+      }
+      if (request.action === 'approvalNoticeUnsilence') {
+        requireMarkspanelAccess();
+        await unsilenceApprovalNotices();
+        return { ok: true, data: await approvalNoticeStatus() };
+      }
+      if (request.action === 'approvalBlanketCompanyRevoke') {
+        requireMarkspanelAccess();
+        return { ok: true, data: await revokeCompanyApprovalBlanket(request.payload.id) };
+      }
+      if (request.action === 'approvalBlanketCompanyGrant') {
+        const before = await companyApprovalBlankets();
+        if (!before.targets.length) return { ok: false, error: 'Confirm a Company seat chat before granting approvals' };
+        const consent = await dialog.showMessageBox(window, {
+          type: 'warning', title: mainText('Authorize Company workers'),
+          message: mainText('Approve everything for the Company (4h)?'),
+          detail: `Cadeiras confirmadas pelo CEO (${before.targets.length}):\n${before.targets.map(row =>
+            `${row.seat} · sessão ${row.sessionId.slice(0, 8)} · conversa ${row.conversationId.slice(0, 8)}`).join('\n')}\n\n`+
+            'A concessão expira em 4 horas e pode atravessar reinícios. Cada cartão é revalidado. ' +
+            'Segredos, perda de dados, comandos desconhecidos e ações desastrosas continuam exigindo o CEO. ' +
+            'Novas cadeiras sem confirmação não recebem autoridade.',
+          buttons: [mainText('Cancel'), mainText('Authorize')], defaultId: 0, cancelId: 0, noLink: true
+        });
+        if (consent.response !== 1 || window.isDestroyed() || event.sender !== window.webContents ||
+            event.senderFrame !== window.webContents.mainFrame)
+          return { ok: false, error: 'Explicit CEO confirmation required' };
+        requireMarkspanelAccess();
+        const grants = await grantCompanyApprovalBlankets(before.targets);
+        return { ok: true, data: { grants, confirmedSeats: before.targets.length } };
+      }
+      if (request.action === 'approvalBlanketProjectGrant') {
+        requireMarkspanelAccess();
+        const matches = (await listProjects()).filter(project =>
+          project.id.toLowerCase().startsWith('436fdcf5') && !project.ungrouped);
+        if (matches.length !== 1) return { ok: false, error: 'Projeto da Empresa 436fdcf5 não encontrado de forma única' };
+        const project = matches[0]!;
+        const sessions = await indexedSessions();
+        const count = sessions.filter(session => session.projectId === project.id && session.endedAt === null).length;
+        const consent = await dialog.showMessageBox(window, {
+          type: 'warning', title: mainText('Authorize Company project'),
+          message: mainText('Approve everything in the Company project (4h)?'),
+          detail: `Projeto: ${project.name}\nIdentificador: ${project.id}\nChats atuais: ${count}\n\n` +
+            'A concessão abrange os chats atuais e novos deste projeto durante quatro horas e sobrevive ao reinício. ' +
+            'Cada autorização confere projeto, identidade e cartão atual. Segredos, destruição e cartões cortados exigem o CEO. ' +
+            'Você pode revogar esta autorização na área Empresa.',
+          buttons: [mainText('Cancel'), mainText('Authorize')],
+          defaultId: 0, cancelId: 0, noLink: true
+        });
+        if (consent.response !== 1 || window.isDestroyed() || event.sender !== window.webContents ||
+            event.senderFrame !== window.webContents.mainFrame)
+          return { ok: false, error: 'Confirmação explícita do CEO necessária' };
+        requireMarkspanelAccess();
+        const grant = await grantCompanyProjectBlanket(project.id);
+        return { ok: true, data: { grant, projectName: project.name, currentChats: count } };
+      }
+      if(request.action==='get') {
+        const data=await reconcileCompanyChats();
+        const sessions=await indexedSessions();
+        return {ok:true,data:{...data,suggestedChatBindings:companyChatSuggestions(data,sessions),chatCandidates:companyChatCandidates(data,sessions)}};
+      }
       if (request.action === 'localGrants') {
         const ledger = await readLocalCompanyGrants();
         const proof = await resolveLocalAttestation(request.payload?.subject);
@@ -109,6 +307,7 @@ export function registerCompanyIpc(
         // One trusted local proof is rechecked after the native dialog because a revocation
         // or switch of worker/run while the dialog is open must invalidate the grant.
         const stillVerified = await resolveLocalAttestation(request.payload.subject);
+        requireMarkspanelAccess();
         const result = await localGrantDecision({ ...request.payload,
           attestation: stillVerified && JSON.stringify(stillVerified.subject) === JSON.stringify(proof.subject) ? stillVerified : null,
           consent: true, expectedEpoch: frequency.epoch });
@@ -120,15 +319,17 @@ export function registerCompanyIpc(
       if (request.action === 'cooHostPolicy') {
         // Any change starts a new epoch, so answers filed under the old one are taken back first,
         // before the native dialog or the store's queue: revocation takes effect at once.
+        requireMarkspanelAccess();
         await cooHostApprover().revoke(request.payload.enabled ? 'COO host approval policy changed' : 'COO host approval revoked by the CEO');
         if (request.payload.enabled) {
           const decision = await dialog.showMessageBox(window, { type: 'warning', title: mainText('Authorize Company workers'),
             message: mainText('Let marks-coo press Allow once on tool approval cards in chats the Company provably owns?'),
-            detail: `Cards matching one of the ${request.payload.riskTerms.length} CEO risk terms, cards whose Allow once ChatGPT disabled, and cards in chats whose ownership is not exact stay for you. Every decision is audited. Switch it off at any time to revoke immediately.`,
+            detail: request.payload.mode === 'broad' ? mainText('Broad mode: marks-coo approves every command of confirmed seats except deleting, data loss, locking, freezing, secrets, read_file and hidden commands.') : request.payload.categories ? 'Only categories you enabled may be approved by the COO. Irreparable actions and uncertain commands always require the CEO. Every decision is audited and revocable.' : `Cards matching one of the ${request.payload.riskTerms.length} CEO risk terms, cards whose Allow once ChatGPT disabled, and cards in chats whose ownership is not exact stay for you. Every decision is audited. Switch it off at any time to revoke immediately.`,
             buttons: [mainText('Cancel'), mainText('Authorize')], defaultId: 0, cancelId: 0, noLink: true });
           if (decision.response !== 1 || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
             return { ok: false, error: 'Human authorization was not granted' };
         }
+        requireMarkspanelAccess();
         const data = await mutateCompany('cooHostPolicy', request.payload);
         if (data.cooHostApproval.enabled) void sweepCooHostApprovals().catch(() => undefined);
         return { ok: true, data };
@@ -146,16 +347,16 @@ export function registerCompanyIpc(
           detail: request.action === 'activateReal' ? 'All demo tickets, meetings and simulated worker states remain in the backup. No real workers will start. The company name and configured seats are preserved.' :
             request.action === 'restoreDemo' ? 'Backup integrity and the unchanged empty real state will be checked before restoring. The backup file is retained.' :
             'This uses the local worker broker with its existing permissions and budget guidance. It cannot guarantee hard token/time caps.',
-          buttons: ['Cancel', 'Authorize'], defaultId: 0, cancelId: 0, noLink: true
+          buttons: [mainText('Cancel'), mainText('Authorize')], defaultId: 0, cancelId: 0, noLink: true
         });
         if (decision.response !== 1 || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
           return { ok: false, error: 'Human authorization was not granted' };
       }
-      const data = request.action === 'get' ? await getCompany() :
-        request.action === 'startCompanyWork' ? await createCompanyOrchestrator().start(request.payload.id) :
+      requireMarkspanelAccess();
+      const data = request.action === 'startCompanyWork' ? await createCompanyOrchestrator().start(request.payload.id) :
         request.action === 'advanceCompanyWork' ? await createCompanyOrchestrator().advance(request.payload.id) :
-        request.action === 'activateReal' ? await activateRealCompany() :
-        request.action === 'restoreDemo' ? await restoreDemoCompany() :
+        request.action === 'activateReal' ? await activateRealCompany(requireMarkspanelAccess) :
+        request.action === 'restoreDemo' ? await restoreDemoCompany(requireMarkspanelAccess) :
         request.action === 'observe' ? await observer.snapshot() :
         request.action === 'delegationGrant' ? await broker.grantDelegation(request.payload.delegate,request.payload.scope,request.payload.chiefTitle) :
         request.action === 'syncDelegatedTriage' ? await broker.applyDelegatedTriage() :

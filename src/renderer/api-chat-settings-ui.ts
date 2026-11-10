@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 /**
  * Settings for Chat Marks API chats, inside the CLIProxyAPI module card. The key field only
  * writes: the main process answers whether a key is stored or needed, never the key.
@@ -170,7 +171,7 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     if (accept(await api.apiChatSetKey(value))) await loadModels(true);
   });
   removeKey.addEventListener('click', async () => {
-    if (status?.keyPresence !== 'saved' || !window.confirm(t('Remove the saved API key?'))) return;
+    if (status?.keyPresence !== 'saved' || !await askConfirm(t('Confirm'), t('Remove the saved API key?'))) return;
     key.value = '';
     say('');
     if (accept(await api.apiChatSetKey(''))) await loadModels(true);

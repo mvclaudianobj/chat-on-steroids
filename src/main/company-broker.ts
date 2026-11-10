@@ -2,7 +2,12 @@
  * Only calls from the trusted Electron main frame enter this module. No HTTP tokens or
  * worker/meeting assertions from the renderer are treated as evidence. */
 import { z } from 'zod';
-import { getCompany, mutateCompany } from './company-store.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { getCompany, mutateCompany as persistCompanyMutation } from './company-store.js';
+function mutateCompany(...args: Parameters<typeof persistCompanyMutation>): ReturnType<typeof persistCompanyMutation> {
+  requireMarkspanelAccess();
+  return persistCompanyMutation(args[0], args[1], requireMarkspanelAccess);
+}
 import { serveWorkerAction, serveWorkerRead } from './control-workers.js';
 import type { CompanyRequest, CompanySnapshot } from '../shared/company.js';
 
@@ -32,7 +37,7 @@ function unwrap(result: Awaited<ReturnType<typeof serveWorkerAction>>): Record<s
 export const localCompanyWorkerBackend: CompanyWorkerBackend = {
   async spawn(ownerId, label, task) {
     const result = unwrap(await serveWorkerAction('POST', `/v1/workers/${ownerId}/spawn`,
-      { workers: [{ label, task }] }, () => undefined));
+      { workers: [{ label, task }] }, requireMarkspanelAccess));
     const response = z.object({ runId: uuid, workers: z.array(z.object({ id: workerId })).length(1) }).parse(result);
     return { runId: response.runId, workerId: response.workers[0]!.id };
   },
@@ -46,14 +51,14 @@ export const localCompanyWorkerBackend: CompanyWorkerBackend = {
   },
   async send(ownerId, runId, to, text) {
     const response = unwrap(await serveWorkerAction('POST', `/v1/workers/${ownerId}/message`,
-      { runId, messages: [{ to, text }] }, () => undefined));
+      { runId, messages: [{ to, text }] }, requireMarkspanelAccess));
     const parsed = z.object({ queued: z.array(z.object({ id: z.string().min(1).max(100), to: workerId })).length(1) }).parse(response);
     if (parsed.queued[0]!.to !== to) throw new Error('Wrong worker in message receipt');
     return parsed.queued[0]!.id;
   },
   async ack(ownerId, runId, messageId) {
     const response = unwrap(await serveWorkerAction('POST', `/v1/workers/${ownerId}/ack`,
-      { runId, messageIds: [messageId] }, () => undefined));
+      { runId, messageIds: [messageId] }, requireMarkspanelAccess));
     if (!z.object({ acknowledged: z.array(z.string()) }).parse(response).acknowledged.includes(messageId))
       throw new Error('Worker report acknowledgement unconfirmed');
   }

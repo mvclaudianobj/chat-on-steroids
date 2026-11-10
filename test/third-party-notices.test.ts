@@ -26,6 +26,8 @@ beforeEach(async () => {
   await write('docs/licenses/codex/NOTICE', 'Codex notice fixture\n');
   await write('docs/licenses/phosphor/LICENSE', 'Phosphor license fixture\n');
   await write('docs/licenses/atkinson-hyperlegible-next/LICENSE', 'Atkinson Hyperlegible Next license fixture\n');
+  await write('docs/licenses/mesh-llm-v0.77.0/NOTICE', 'Fixture Mesh attribution\n');
+  await write('docs/licenses/mesh-llm-v0.77.0/LICENSE-AUDIT.md', 'Incomplete; distribution and execution remain blocked.\nNo verified SPDX SBOM subject for this exact upstream tar.gz.\n');
   await write('src/renderer/company-assets/LICENSE.md','Fixture Habblaud MIT license\n');
   for (const name of ['README.md', 'COMPONENT-NOTICES.txt', 'LGPL-3.0.txt', 'GPL-3.0.txt', 'MPL-2.0.txt']) await write(`docs/licenses/native/${name}`, `Fixture ${name}\n`);
 });
@@ -44,6 +46,17 @@ it('preserves license and NOTICE text; check mode leaves the shipped inventory u
   await write('THIRD-PARTY-NOTICES.txt', 'other platform inventory');
   expect(generate('--check').status).toBe(0);
   expect(await fs.readFile(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8')).toBe('other platform inventory');
+});
+
+it('includes the pinned Mesh-LLM attribution in the generated inventory', async () => {
+  expect(generate().status).toBe(0);
+  const notice = await fs.readFile(path.join(root, 'THIRD-PARTY-NOTICES.txt'), 'utf8');
+  expect(notice).toContain('Mesh-LLM v0.77.0 - optional local inference executable (NOT ENABLED)');
+  expect(notice).toContain('Source: https://github.com/Mesh-LLM/mesh-llm/tree/v0.77.0');
+  expect(notice).toContain('Declared project license: Apache-2.0');
+  expect(notice).toContain('Fixture Mesh attribution\n');
+  expect(notice).toContain('Incomplete; distribution and execution remain blocked.');
+  expect(notice).toContain('No verified SPDX SBOM subject for this exact upstream tar.gz.');
 });
 
 it('rejects a manifest license label with no license or NOTICE material', async () => {

@@ -1,6 +1,8 @@
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { expect } from 'vitest';
+import type { Stats } from 'node:fs';
 
 /**
  * Creates an isolated temp directory and canonicalises it. The canonical form
@@ -34,6 +36,20 @@ export async function writeTree(root: string, files: Record<string, string>): Pr
 export const DIR_LINK: 'junction' | 'dir' = process.platform === 'win32' ? 'junction' : 'dir';
 
 export const IS_WINDOWS = process.platform === 'win32';
+
+/**
+ * Windows Node stat().mode reflects the DOS read-only bit (typically 0666/0777),
+ * not an ACL. Verify the object type there; retain the exact POSIX privacy
+ * assertion on Linux/macOS. Tests must still verify the file's content/ownership
+ * and destination independently of this platform-specific mode representation.
+ */
+export function expectPrivateMode(stat: Stats, mode: 0o600 | 0o700, platform = process.platform): void {
+  if (platform === 'win32') {
+    expect(mode === 0o600 ? stat.isFile() : stat.isDirectory()).toBe(true);
+  } else {
+    expect(stat.mode & 0o777).toBe(mode);
+  }
+}
 
 /** Pause an existing async boundary; entry is observable and release is idempotent. */
 export function faultGate(): { entered: Promise<void>; hold(): Promise<void>; release(): void } {

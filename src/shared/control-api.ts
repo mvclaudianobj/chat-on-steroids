@@ -13,6 +13,7 @@ export const CONTROL_API_ROUTES = [
   '/v1/health',
   '/v1/status',
   '/v1/sessions',
+  '/v1/automations',
   '/v1/sessions/{id}',
   '/v1/sessions/{id}/events',
   '/v1/sessions/{id}/events/stream',
@@ -21,7 +22,10 @@ export const CONTROL_API_ROUTES = [
   '/v1/workers/{ownerId}',
   '/v1/workers/{ownerId}/reports',
   '/v1/log',
-  '/v1/models'
+  '/v1/models',
+  '/v1/session-import/sources',
+  '/v1/session-import/sessions',
+  '/v1/session-import/preview'
 ] as const;
 
 /**
@@ -29,8 +33,10 @@ export const CONTROL_API_ROUTES = [
  * `controlApi.allowActions`, and are listed apart from `CONTROL_API_ROUTES` for that reason.
  */
 export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel',
+  'POST /v1/company/requests', 'PATCH /v1/company/requests/{id}',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
-  'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive'] as const;
+  'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive',
+  'POST /v1/session-import/send', 'POST /v1/session-export/opencode'] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
 export interface ControlApiEndpoint {
@@ -56,6 +62,7 @@ export interface ControlApiHealth {
 
 export interface ControlApiStatus {
   appVersion: string;
+  automations: { activeCount: number; total: number };
   connection: {
     state: string;
     detail: string;
@@ -131,9 +138,32 @@ export interface ControlApiSession {
   lastTurnOutcome: string | null;
   /** The recorded open turn. Whether it is still running is `live.activeTurnId`. */
   activeTurnId: string | null;
+  /** An API chat's model is its ledger record's; a ChatGPT chat's is the one picked for the attached chat. */
   model: string | null;
+  /**
+   * Present only on an API chat (`cosapi-*` conversation): the engine that runs it (`cliproxy`,
+   * `opencode`, `codex`, `claude`, `markscode`), fixed when the chat was created.
+   */
+  engine?: string;
   agents: string[];
   origin: { kind: string; fromSessionId: string | null; agentId: string | null; task: string } | null;
+  automation?: ControlApiAutomation;
+}
+
+export interface ControlApiAutomation {
+  sessionId: string;
+  kind: string;
+  status: 'active' | 'paused' | 'done' | 'stopped';
+  nextRunAt: number | null;
+  turns: number;
+  maxTurns: number;
+  running: boolean;
+}
+
+export interface ControlApiAutomationList {
+  automations: ControlApiAutomation[];
+  activeCount: number;
+  total: number;
 }
 
 export interface ControlApiSessionList {
@@ -142,6 +172,7 @@ export interface ControlApiSessionList {
   /** Pass back as `cursor` for the next page; null on the last page. */
   nextCursor: string | null;
   activeId: string | null;
+  automationCount: number;
 }
 
 /**
@@ -188,6 +219,8 @@ export interface ControlApiLive {
   stopPending: boolean;
   /** `off`, `goal` or `loop`. */
   automation: string;
+  automationStatus: 'off' | 'running' | 'waiting' | 'paused' | 'done' | 'stopped';
+  automationNextRunAt: number | null;
   /**
    * Empty, or why the app has taken its hands off the chat: `blocked` (the user blocked it, so
    * its tools are refused and its loop is suspended) or `worker` (a worker's chat).
@@ -218,6 +251,27 @@ export interface ControlApiSessionDetail {
    * session moved to another chat while it was being read.
    */
   live?: ControlApiLive | null;
+  /** With `?live=1` on an API chat: its engine's own state. Absent on a ChatGPT chat. */
+  apiChat?: ControlApiApiChat | null;
+}
+
+/**
+ * An API chat as its engine reports it. Such a chat has no browser, outbox queue, goal or
+ * compaction: its `live` says only whether a turn runs (`activeTurnId`), and everything else
+ * about it is here.
+ */
+export interface ControlApiApiChat {
+  engine: string;
+  model: string | null;
+  /** `low`, `medium` or `high`; null keeps the engine's default. */
+  effort: string | null;
+  /** `ask` (edits and commands wait for the user in the app) or `auto`, as set in the app. */
+  approval: string;
+  /** A turn of this chat runs in this app process right now. */
+  running: boolean;
+  automation?: ControlApiAutomation;
+  /** The tool call the running turn waits on; only the app window can answer it. */
+  pendingApproval: { tool: string; summary: string; requestedAt: number } | null;
 }
 
 export type ControlApiEvent = {
@@ -384,6 +438,23 @@ export interface ControlApiSendResult {
   /** The outbox row. It is admitted, not delivered: `input.delivery` says what is known. */
   input: ControlApiInput;
   /** True when this id was already in the outbox, so nothing was sent again. */
+  replayed: boolean;
+  /** Original idempotency key when several queued requests share a single delivery row. */
+  requestId?: string;
+}
+
+/**
+ * `POST /v1/inputs` for an API chat, or one that creates an API chat (`engine`). There is no
+ * outbox row: the engine started the turn itself, as its composer does, and the session's events
+ * are the record of what it did.
+ */
+export interface ControlApiApiChatSendResult {
+  chat: { sessionId: string; conversationId: string; engine: string; model: string | null; effort: string | null; approval: string };
+  /** The turn the message started. Null on a replay the app can no longer match to its turn. */
+  turnId: string | null;
+  /** True when the chat was created by this request (its `sessionId` is the request's `id`). */
+  created: boolean;
+  /** True when this id was already used, so nothing was sent again. */
   replayed: boolean;
 }
 

@@ -9,11 +9,12 @@
  * an exact Core caller and CALLER_IDENTITY_REQUIRED. Resume requests also project their
  * opaque conversation id and HTTP status; the isolated recorder owns generation eligibility.
  * A bounded 404 answer to a history or send request contributes only whether its code is
- * `conversation_deleted`, with the exact conversation id.
+ * `conversation_deleted`, with the exact conversation id; a 404/403 history answer in ChatGPT's
+ * not-found/forbidden wording contributes only that signal (a chat of another account).
  */
 (() => {
   'use strict';
-  const OBSERVER_VERSION = 8;
+  const OBSERVER_VERSION = 9;
   const prior = window.__cosUsageObserver;
   // An extension update re-executes this file in pages that stay open, and the same protocol
   // version used to keep the *old* code running until the tab was reloaded — measured
@@ -37,6 +38,7 @@
   let latest = null;
   let latestHistoryLimit = null;
   let latestDeleted = null;
+  let latestInaccessible = null;
   let requestOrder = 0, latestOrder = 0;
   const CONVERSATION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   // @ehkogh/#318: the alternate shell also uses bare UUID workflow ids.
@@ -230,7 +232,7 @@
    * route names the id, and a send names it in its own request body.
    */
   async function inspectDeleted(response, method, sentTo, observedAt) {
-    if (!active || response.status !== 404) return;
+    if (!active || (response.status !== 404 && !(response.status === 403 && method === 'GET'))) return;
     let url;
     try { url = new URL(response.url); } catch { return; }
     if (url.origin !== location.origin) return;
@@ -249,7 +251,22 @@
         text += decoder.decode(value, { stream: true });
       }
       const detail = JSON.parse(text + decoder.decode())?.detail;
-      if (detail?.code !== 'conversation_deleted') return;
+      if (detail?.code !== 'conversation_deleted' || response.status !== 404) {
+        // Not deleted: the signed-in account does not find this chat (or may not read it), which
+        // is what a chat of another ChatGPT account answers after the browser switched accounts.
+        // Only the history request counts, and only ChatGPT's own not-found/forbidden wording.
+        if (!history) return;
+        const code = typeof detail?.code === 'string' ? detail.code : '';
+        const said = typeof detail === 'string' ? detail : typeof detail?.message === 'string' ? detail.message : '';
+        const notFound = response.status === 404 && (/^(?:conversation_)?not_found$/i.test(code) || /not\s*found/i.test(said));
+        const forbidden = response.status === 403 && (/forbidden|access|permission|workspace|account/i.test(code) || /forbidden|access|permission|workspace|account/i.test(said));
+        if (!notFound && !forbidden) return;
+        if (typeof detail?.conversation_id === 'string' && detail.conversation_id.toLowerCase() !== conversationId.toLowerCase()) return;
+        latestInaccessible = { type: 'cos-conversation-inaccessible', conversationId: conversationId.toLowerCase(),
+          signal: notFound ? 'not_found' : 'forbidden', observedAt };
+        post(latestInaccessible, location.origin);
+        return;
+      }
       // The history answer also names the conversation; one naming another proves nothing.
       if (typeof detail.conversation_id === 'string' && detail.conversation_id.toLowerCase() !== conversationId.toLowerCase()) return;
       latestDeleted = { type: 'cos-conversation-deleted', conversationId: conversationId.toLowerCase(), observedAt };
@@ -691,6 +708,7 @@
     if (latest) post(latest, location.origin);
     if (latestHistoryLimit && latestHistoryLimit.retryAt > Date.now()) post(latestHistoryLimit, location.origin);
     if (latestDeleted) post(latestDeleted, location.origin);
+    if (latestInaccessible) post(latestInaccessible, location.origin);
     if (coreMention) post(coreMention, location.origin);
     // Newest first: old evidence must not fill content's 16-ID pending capacity
     // before the current workflow can enter it during document startup.
@@ -699,7 +717,7 @@
   };
   const hide = () => {
     for (const reader of [...originReaders, ...otherTraceReaders]) void reader.cancel().catch(() => {});
-    origins.clear(); latestHistoryLimit = null; latestDeleted = null;
+    origins.clear(); latestHistoryLimit = null; latestDeleted = null; latestInaccessible = null;
   };
   window.addEventListener('message', request);
   window.addEventListener('pagehide', hide);
@@ -710,7 +728,7 @@
     dispose() {
       active = false;
       for (const reader of readers) void reader.cancel().catch(() => {});
-      readers.clear(); origins.clear(); latest = null; latestHistoryLimit = null; latestDeleted = null;
+      readers.clear(); origins.clear(); latest = null; latestHistoryLimit = null; latestDeleted = null; latestInaccessible = null;
       window.removeEventListener('message', request); window.removeEventListener('pagehide', hide);
       window.removeEventListener('DOMContentLoaded', installFetchObserver);
       window.removeEventListener('DOMContentLoaded', installSocketObserver);

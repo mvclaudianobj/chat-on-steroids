@@ -3,12 +3,14 @@ import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import type { DesktopAskPending } from '../shared/desktop-ask.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
 import type { ApprovalCardView } from '../shared/approval-wait.js';
+import type { ApprovalBlanketGrant, ApprovalBlanketScope } from '../main/approval-blanket.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import type { TaskProgress } from '../shared/task-progress.js';
 import type { BrowserPreferences } from '../shared/browser-preferences.js';
 import type { SessionControlsView } from '../main/bridge.js';
+import type { UnfinishedResumeRow } from '../shared/unfinished-resume.js';
 import type { InputAttachment } from '../shared/input.js';
 import type { UsageOverview } from '../shared/usage.js';
 import type { ProviderUsage } from '../shared/provider-usage.js';
@@ -37,10 +39,9 @@ import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, 
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
-import type { ScheduleRepeat } from '../shared/schedule.js';
+import type { ScheduledRunListItem, ScheduleRepeat } from '../shared/schedule.js';
 import { BRAIN_IMPORT_ACTIONS } from '../shared/brain-import-actions.js';
 import type { BrainImportProgress } from '../shared/brain-import.js';
-import type { ScheduledRunListItem } from '../shared/schedule.js';
 import type {
   Handoff,
   ImageStorageClearMode,
@@ -93,6 +94,8 @@ export interface SessionList {
   blocked: string[];
   /** ChatGPT conversation ids whose page shows ChatGPT's tool approval card, waiting for the user. */
   approval: string[];
+  /** Exact CEO/held cards to display in one compact notice; all approvals still get a sidebar badge. */
+  approvalNotice?: import('../shared/approval-wait.js').ApprovalNoticeChat[];
   /**
    * ChatGPT conversation ids whose recovery stopped after its last pickup reload while the input,
    * Continue or Goal/Loop step it was collecting is still owed: the user has to act. The same chats
@@ -105,6 +108,8 @@ export interface SessionList {
   /** Total retained sessions, not merely the current IPC page. */
   total: number;
   nextCursor: SessionListCursor | null;
+  /** Number of Goal/Loop/Schedule chats currently active or paused. */
+  automationCount?: number;
 }
 
 export interface SessionListCursor {
@@ -123,6 +128,25 @@ export interface SessionDetail {
 const api = {
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
+  companyBlanketStatus: () => call<{
+    targets: import('../main/approval-blanket.js').CompanyBlanketTarget[];
+    grants: import('../main/approval-blanket.js').ApprovalBlanketGrant[];
+    waitingWithGrant: number;
+    reasons: Partial<Record<import('../main/approval-blanket.js').ApprovalBlanketReason, number>>
+  }>('marksCompany:request', { action: 'approvalBlanketCompanyList' }),
+  companyApprovalCardsCopy: () => call<string>('marksCompany:request', { action: 'approvalCardsCopy' }),
+  companyApprovalNoticeStatus: () => call<{ quietUntil: number; distinctDuringCooldown: number }>(
+    'marksCompany:request', { action: 'approvalNoticeStatus' }),
+  companyApprovalDecisionSummary: () => call<import('../main/approval-card-diagnostics.js').ApprovalDecisionSummary>(
+    'marksCompany:request', { action: 'approvalDecisionSummary' }),
+  companyApprovalNoticeUnsilence: () => call<{ quietUntil: number; distinctDuringCooldown: number }>(
+    'marksCompany:request', { action: 'approvalNoticeUnsilence' }),
+  companyBlanketGrant: () => call<{ grants: import('../main/approval-blanket.js').ApprovalBlanketGrant[]; confirmedSeats: number }>(
+    'marksCompany:request', { action: 'approvalBlanketCompanyGrant' }),
+  companyProjectBlanketGrant: () => call<{ grant: import('../main/approval-blanket.js').ApprovalBlanketGrant; projectName: string; currentChats: number }>(
+    'marksCompany:request', { action: 'approvalBlanketProjectGrant' }),
+  companyBlanketRevoke: (id: string) => call<boolean>('marksCompany:request',
+    { action: 'approvalBlanketCompanyRevoke', payload: { id } }),
   onCompanyChanged: (listener: () => void): (() => void) => {
     const wrapped = (): void => listener();
     ipcRenderer.on('marksCompany:changed', wrapped);
@@ -158,13 +182,25 @@ const api = {
   jarvisMicrophoneConsent: (enabled?: boolean) => call<boolean>('jarvis:audio', enabled === undefined
     ? { action: 'microphone-consent' } : { action: 'microphone-consent', enabled }),
   jarvisAudioStatus: () => call<{ models: string[]; local: boolean; windows: boolean; error: string | null }>('jarvis:audio', { action: 'status' }),
-  jarvisTranscribe: (engine: 'cliproxy' | 'local' | 'provider', model: string, language: string, mime: 'audio/webm' | 'audio/ogg' | 'audio/mp4', bytes: Uint8Array, voice?: import('../shared/jarvis-voice.js').JarvisVoiceConfig) =>
+  jarvisLocalStatus: () => call<import('../main/jarvis-local.js').JarvisLocalStatus>('jarvis:audio', { action: 'local-status' }),
+  jarvisLocalVoices: () => call<import('../shared/jarvis-piper-voices.js').PiperVoiceView>('jarvis:audio', { action: 'local-voices' }),
+  jarvisLocalVoiceSave: (settings: import('../shared/jarvis-piper-voices.js').PiperVoiceSettings) =>
+    call<import('../shared/jarvis-piper-voices.js').PiperVoiceSettings>('jarvis:audio', { action: 'local-voice-save', settings }),
+  jarvisLocalVoiceInstall: (voice: import('../shared/jarvis-piper-voices.js').PiperVoiceId) =>
+    call<import('../shared/jarvis-piper-voices.js').PiperVoiceView>('jarvis:audio', { action: 'local-voice-install', voice }),
+  jarvisLocalVoicePreview: (settings: import('../shared/jarvis-piper-voices.js').PiperVoiceSettings) =>
+    call<{ mime: string; bytes: Uint8Array }>('jarvis:audio', { action: 'local-voice-preview', settings }),
+  jarvisLocalInstall: (model: 'base' | 'small') => call<import('../main/jarvis-local.js').JarvisLocalStatus>('jarvis:audio', { action: 'local-install', model }),
+  jarvisTranscribe: (engine: 'cliproxy' | 'local' | 'provider' | 'voice-studio', model: string, language: string, mime: 'audio/webm' | 'audio/ogg' | 'audio/mp4', bytes: Uint8Array, voice?: import('../shared/jarvis-voice.js').JarvisVoiceConfig) =>
     call<string>('jarvis:audio', { action: 'transcribe', engine, model, language, mime, bytes, ...(voice ? { voice } : {}) }),
   jarvisCancel: () => call<null>('jarvis:audio', { action: 'cancel' }),
+  jarvisStudioVoices: () => call<import('../main/voice-studio.js').StudioVoice[]>('jarvis:audio', { action: 'studio-voices' }),
+  jarvisStudioSpeak: (text: string, voice: string) => call<{ mime: string; bytes: Uint8Array }>('jarvis:audio', { action: 'studio-speak', text, voice }),
   /** Jarvis J3: the voice provider's catalog and whether its Vault K keys exist (never their values). */
   jarvisVoiceStatus: (voice: import('../shared/jarvis-voice.js').JarvisVoiceConfig) => call<import('../main/jarvis-voice.js').JarvisVoiceStatus>('jarvis:audio', { action: 'voice-status', voice }),
   jarvisVoiceSetKey: (slot: import('../shared/jarvis-voice.js').JarvisVoiceKeySlot, baseUrl: string, value: string, password: string) => call<boolean>('jarvis:audio', { action: 'voice-key', slot, baseUrl, value, password }),
   jarvisVoiceRouteStatus: (routing: import('../shared/jarvis-voice.js').JarvisVoiceRouting) => call<{ g4f1: boolean; g4f2: boolean; error: string | null }>('jarvis:audio', { action: 'voice-route-status', routing }),
+  jarvisLocalSpeak: (text: string) => call<{ mime: string; bytes: Uint8Array }>('jarvis:audio', { action: 'local-speak', text }),
   jarvisSpeak: (voice: import('../shared/jarvis-voice.js').JarvisVoiceConfig, text: string, routing?: import('../shared/jarvis-voice.js').JarvisVoiceRouting, groupId?: string) => call<{ mime: string; bytes: Uint8Array }>('jarvis:audio', { action: 'speak', voice, text, routing, groupId }),
   jarvisSpeakStream: (voice: import('../shared/jarvis-voice.js').JarvisVoiceConfig, text: string, requestId: string, routing?: import('../shared/jarvis-voice.js').JarvisVoiceRouting, groupId?: string) =>
     call<{ firstByteMs: number; totalMs: number; bytes: number }>('jarvis:audio', { action: 'speak-stream', voice, text, requestId, routing, groupId }),
@@ -215,10 +251,21 @@ const api = {
   /** Records the question and starts the answer; it streams into the session's history. */
   apiChatSend: (sessionId: string, text: string, options: { takeBackTerminal?: true } = {}) =>
     call<{ turnId: string }>('marksApiChat:request', { action: 'send', sessionId, text, ...(options.takeBackTerminal ? { takeBackTerminal: true } : {}) }),
+  /** A slash command of the composer (`/compact`, `/model x`, ...); `openSessionId` is a chat to show next. */
+  apiChatSlash: (sessionId: string, text: string) => call<{ command: string; turnId: string; openSessionId?: string }>('marksApiChat:request', { action: 'slash', sessionId, text }),
+  /** Goal / Loop / Schedule of an API/CLI chat: its state for the header, or pause, resume, stop. */
+  apiChatAutomation: (sessionId: string, op: 'get' | 'pause' | 'resume' | 'stop' = 'get') => call<import('../shared/cli-automation.js').AutomationView | null>('marksApiChat:request', { action: 'automation', sessionId, op }),
   apiChatStop: (sessionId: string) => call<{ stopped: boolean }>('marksApiChat:request', { action: 'stop', sessionId }),
   apiChatTerminal: (sessionId: string) => call<{ cliSessionId: string }>('marksApiChat:request', { action: 'terminal', sessionId }),
   apiChatChatSettings: (sessionId: string) => call<import('../shared/api-chat.js').ApiChatView>('marksApiChat:request', { action: 'chatSettings', sessionId }),
-  apiChatSetChatSettings: (sessionId: string, settings: { model?: string; effort?: import('../shared/api-chat.js').ApiChatEffort | null; approval?: import('../shared/api-chat.js').ApiChatApprovalMode; route?: import('../shared/agent-engine.js').AgentEngineRoute }) => call<import('../shared/api-chat.js').ApiChatView>('marksApiChat:request', { action: 'setChatSettings', sessionId, ...settings }),
+  apiChatMixedGet: (sessionId: string) => call<import('../shared/mixed-mode.js').MixedModeChat | null>('marksApiChat:request', { action: 'mixedGet', sessionId }),
+  apiChatMixedRuntime: (sessionId: string) => call<import('../shared/mixed-runtime.js').MixedRuntimeView | null>('marksApiChat:request', { action: 'mixedRuntime', sessionId }),
+  apiChatMixedAuthorize: (sessionId: string) => call<import('../shared/mixed-runtime.js').MixedRuntimeView | null>('marksApiChat:request', { action: 'mixedAuthorize', sessionId }),
+  apiChatMixedRevoke: (sessionId: string) => call<import('../shared/mixed-runtime.js').MixedRuntimeView | null>('marksApiChat:request', { action: 'mixedRevoke', sessionId }),
+  apiChatMixedSwitch: (sessionId: string, targetIndex?: number, trigger?: 'manual' | 'return') => call<{ result: import('../shared/mixed-runtime.js').MixedSwitchResult; view: import('../shared/mixed-runtime.js').MixedRuntimeView | null }>('marksApiChat:request', { action: 'mixedSwitch', sessionId, ...(targetIndex !== undefined ? { targetIndex } : {}), ...(trigger ? { trigger } : {}) }),
+  apiChatMixedResolve: (sessionId: string, resolution: 'delivered' | 'abandon') => call<import('../shared/mixed-runtime.js').MixedRuntimeView | null>('marksApiChat:request', { action: 'mixedResolve', sessionId, resolution }),
+  apiChatMixedSet: (sessionId: string, value: import('../shared/mixed-mode.js').MixedModeChat | null) => call<import('../shared/mixed-mode.js').MixedModeChat | null>('marksApiChat:request', { action: 'mixedSet', sessionId, value }),
+  apiChatSetChatSettings: (sessionId: string, settings: { model?: string; effort?: import('../shared/api-chat.js').ApiChatEffort | null; approval?: import('../shared/api-chat.js').ApiChatApprovalMode; codexPermissions?: import('../shared/api-chat.js').CodexPermissionMode; route?: import('../shared/agent-engine.js').AgentEngineRoute; codexRevokePrefixes?: true; claudeNativeLoop?: boolean }) => call<import('../shared/api-chat.js').ApiChatView>('marksApiChat:request', { action: 'setChatSettings', sessionId, ...settings }),
   apiChatApprove: (sessionId: string, approvalId: string, decision: import('../shared/api-chat.js').ApiChatApprovalDecision) => call<import('../shared/api-chat.js').ApiChatView>('marksApiChat:request', { action: 'approve', sessionId, approvalId, decision }),
   cliAction: (module: import('../main/cli-modules.js').CliId, action: 'enable' | 'disable' | 'install' | 'update' | 'update-external' | 'stop', version?: string) => call<unknown>('marksCli:request', { action, module, ...(version ? { version } : {}) }),
   cliSessions: () => call<import('../main/cli-modules.js').CliSession[]>('marksCli:request', { action: 'sessions' }),
@@ -389,9 +436,15 @@ const api = {
   },
   brain: (action: string, payload?: unknown) => {
     // Chat Marks: model memory administration is a fixed local-only IPC action list.
-    const allowed: string[] = ['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', ...BRAIN_IMPORT_ACTIONS];
+    const allowed: string[] = ['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.autoList','memories.autoDelete','memories.autoUndo','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', ...BRAIN_IMPORT_ACTIONS];
     if (!allowed.includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown Brain action' });
     return call<unknown>('marksBrain:request', { action, payload });
+  },
+  /** Dedicated session import with fixed actions; renderer never names an arbitrary file path. */
+  sessionImport: (action: string, payload: Record<string, unknown> = {}) => {
+    const allowed = ['databases', 'targets', 'sessions', 'preview', 'send', 'exportOpenCode'];
+    if (!allowed.includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown session import action' });
+    return call<unknown>('marksSessionImport:request', { action, ...payload });
   },
   /** Chat Marks H2: copy, index and import progress of old history. */
   onBrainProgress: (listener: (event: BrainImportProgress) => void): (() => void) => {
@@ -404,6 +457,11 @@ const api = {
     ipcRenderer.on('marksBrain:approvalsChanged', handler);
     return () => ipcRenderer.removeListener('marksBrain:approvalsChanged', handler);
   },
+  onBrainAutoSaved: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on('marksBrain:autoSaved', handler);
+    return () => ipcRenderer.removeListener('marksBrain:autoSaved', handler);
+  },
   /** The vault's pending chat requests changed; read them again with `vault('pending')`. */
   onVaultPendingChanged: (listener: () => void): (() => void) => {
     const wrapped = (): void => listener();
@@ -411,7 +469,7 @@ const api = {
     return () => ipcRenderer.removeListener('vault:pending-changed', wrapped);
   },
   remoteHosts: (action: string, payload?: unknown) => {
-    if (!['list', 'save', 'delete', 'test', 'install', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
+    if (!['list', 'save', 'delete', 'impact', 'trash', 'restore', 'test', 'install', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
     return call<unknown>(`remoteHosts:${action}`, payload);
   },
   onRemoteApprovalsChanged: (listener: () => void): (() => void) => {
@@ -473,6 +531,10 @@ const api = {
   getLogJson: () => call<string>('log:json'),
   writeClipboard: (text: string) => call<boolean>('clipboard:write', { text }),
   readClipboard: (primary = false) => call<string>('clipboard:read', { primary }),
+  hasClipboardImage: () => call<boolean>('clipboard:hasImage'),
+  readClipboardImage: () => call<{ name: string; mime: string; bytes: Uint8Array } | null>('clipboard:readImage'),
+  composerCaptureSupport: () => call<{ enabled: boolean; reason: 'unsupported' | 'wayland' | 'x11-unavailable' | null }>('composer:captureSupport'),
+  captureComposerScreen: () => call<{ name: string; mime: 'image/png'; bytes: Uint8Array }>('composer:captureScreen'),
   // A code block's Save: main asks where, in a native dialog, and `name` is only its suggestion.
   saveCode: (request: { text: string; name: string }) => call<{ done: 'saved'; name: string } | { done: 'cancelled' }>('code:save', request),
   exportMarkdown: (request: { id: string; scope: 'answer' | 'latest' | 'session'; turnId?: string; messageId?: string; target: 'clipboard' | 'file' }) =>
@@ -482,6 +544,8 @@ const api = {
   // `external`: the system's own browser even for a page the CoS browser would open.
   openLink: (url: string, options: { external?: boolean } = {}) => call<boolean>('link:open', { url, ...(options.external ? { external: true } : {}) }),
   showCosBrowser: () => call<boolean>('cosBrowser:show'),
+  perfSnapshot: () => call<import('../shared/perf.js').PerfSnapshot>('perf:snapshot'),
+  perfCloseHeaviestIdle: () => call<import('../shared/perf.js').PerfCloseResult>('perf:closeHeaviestIdle'),
   openChatGpt: () => call<boolean>('chatgpt:open'),
   signOutChatGpt: () => call<boolean>('chatgpt:signOut'),
   openSetupBrowser: (browser: 'chrome' | 'edge' | 'brave' | 'firefox', page: 'extensions' | 'chatgpt') => call<boolean>('browser:setupOpen', { browser, page }),
@@ -489,6 +553,7 @@ const api = {
   // installer runs, and the app comes back as the new version. It takes no argument because
   // there is nothing here to choose - the main process knows what is staged.
   modulesStatus: () => call<MarksModuleState[]>('modules:status'),
+  localLlmPreflight: () => call<import('../shared/local-llm.js').LocalLlmStatus>('localLlm:preflight'),
   moduleAction: (id: MarksModuleState['id'], action: MarksModuleAction, managementUrl?: string) => call<MarksModuleState[]>('modules:action', { id, action, managementUrl }),
   // Chat Marks: CLIProxyAPI management. The password only travels in; API keys come back masked.
   cliProxyStatus: (refresh = false) => call<import('../shared/cliproxy.js').CliProxyManageStatus>('marksCliProxy:request', { action: 'status', refresh }),
@@ -552,7 +617,13 @@ const api = {
   // named action; there is still no channel that takes a path or a command.
   listSessions: (options?: { cursor?: SessionListCursor; limit?: number; projectId?: string; archived?: boolean; search?: string }) =>
     call<SessionList>('sessions:list', options ?? {}),
+  unfinishedSessions: () => call<{ rows: UnfinishedResumeRow[]; slots: number }>('sessions:unfinished'),
+  resumeUnfinishedOne: (id: string, mode: 'resume' | 'retry' | 'recreate') =>
+    call<boolean>('sessions:resumeUnfinishedOne', { id, mode }),
+  resumeAllUnfinished: () =>
+    call<{attempted:number;succeeded:number;failures:number;deferred:number;openedIds:string[];queuedIds:string[]}>('sessions:resumeAllUnfinished'),
   listProjects: () => call<LocalProject[]>('projects:list'),
+  renameProject: (id: string, name: string) => call<LocalProject>('projects:rename', { id, name }),
   // `chatgpt: 'later'`: the person picks a new or an existing ChatGPT Project next (#1756).
   addProject: (options?: { chatgpt?: 'later' }) => call<LocalProject | null>('projects:add', options ?? {}),
   addRemoteProject: (address: string, folder: string, options?: { chatgpt?: 'later' }) => call<LocalProject>('projects:addRemote', { address, folder, ...(options ?? {}) }),
@@ -572,10 +643,10 @@ const api = {
   /** #1826: a chat's schedule (one per chat), or null. */
   getSchedule: (sessionId: string) => call<ScheduledRun | null>('schedules:get', { sessionId }),
   listSchedules: () => call<ScheduledRunListItem[]>('schedules:list'),
+  runScheduleNow: (sessionId: string) => call<boolean>('schedules:runNow', { sessionId }),
   saveSchedule: (request: { sessionId: string; text: string; repeat: ScheduleRepeat; until: number | null; catchUp?: boolean }) => call<ScheduledRun>('schedules:save', request),
   pauseSchedule: (sessionId: string, paused: boolean) => call<ScheduledRun | null>('schedules:pause', { sessionId, paused }),
   deleteSchedule: (sessionId: string) => call<boolean>('schedules:delete', { sessionId }),
-  runScheduleNow: (sessionId: string) => call<boolean>('schedules:runNow', { sessionId }),
   listProjectFiles: (projectId: string, directory = '') => call<ProjectDirectoryListing>('projectFiles:list', { projectId, directory }),
   watchProjectFiles: (projectId: string | null, directories: string[]) => call<boolean>('projectFiles:watch', { projectId, directories }),
   onProjectFilesChanged: (listener: (event: ProjectFilesChanged) => void): (() => void) => {
@@ -641,7 +712,10 @@ const api = {
   setSessionAutomation: (id: string, automation: SessionControlsView['automation'], afterTurn?: boolean) => call<SessionControlsView>('sessions:automation', { id, automation, afterTurn }),
   setSessionObjective: (id: string, text: string, mode: 'goal' | 'loop') => call<SessionControlsView>('sessions:objective', { id, text, mode }),
   compactSession: (id: string) => call<SessionControlsView>('sessions:compact', { id }),
-  resumeFromHandoff: (id: string, handoffId: string) => call<SessionControlsView>('sessions:resumeFromHandoff', { id, handoffId }),
+  resumeFromHandoff: (id: string, handoffId: string, ticket?: { token: string; openedAt: number; from: string }) => call<SessionControlsView>('sessions:resumeFromHandoff', { id, handoffId, ...(ticket ? { ticket } : {}) }),
+  /** Continue a chat that belongs to another ChatGPT account in a new chat of the current one. */
+  continueWaitingChat: (id: string) => call<SessionControlsView>('sessions:continueWaiting', { id }),
+  migrateSessionAccount: (id: string) => call<SessionControlsView>('sessions:migrateAccount', { id }),
   cancelSessionCompaction: (id: string) => call<SessionControlsView>('sessions:cancelCompaction', { id }),
   retrySessionResume: (id: string) => call<SessionControlsView>('sessions:retryResume', { id }),
   draftTaskPlan: (text: string, backend: 'api' | 'chatgpt', requestId?: string) => call<string[]>('sessions:plan', { text, backend, requestId }),
@@ -671,6 +745,12 @@ const api = {
   openSessionChat: (id: string) => call<boolean>('sessions:openChat', { id }),
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
+  approvalBlanket: (id: string) => call<ApprovalBlanketGrant | null>('sessions:approvalBlanket', { id }),
+  approvalBlanketDiagnosis: (id: string, cardId: string) => call<import('../main/approval-blanket.js').ApprovalBlanketDiagnosis | null>(
+    'sessions:approvalBlanketDiagnosis', { id, cardId }),
+  approvalBlankets: (id: string) => call<ApprovalBlanketGrant[]>('sessions:approvalBlankets', { id }),
+  grantApprovalBlanket: (id: string, scope: ApprovalBlanketScope, persistent = false) => call<{ ok: true; grant: ApprovalBlanketGrant } | { ok: false; error: string }>('sessions:grantApprovalBlanket', { id, scope, persistent }),
+  revokeApprovalBlanket: (id: string, grantId: string) => call<boolean>('sessions:revokeApprovalBlanket', { id, grantId }),
   /** The person's answer to that exact card; the page presses it only if the card still stands. */
   answerApproval: (id: string, cardId: string, choice: 'allow' | 'deny') =>
     call<{ ok: true } | { ok: false; error: string }>('sessions:answerApproval', { id, cardId, choice }),
@@ -706,6 +786,7 @@ const api = {
 
   getSwarm: () => call<SwarmState>('swarm:get'),
   archiveAllWorkers: (sessionId: string) => call<import('../main/worker-cleanup.js').WorkerCleanupReport>('swarm:archiveAll', { sessionId }),
+  archiveFinishedWorkers: () => call<import('../main/worker-auto-archive.js').FinishedWorkerArchiveReport>('swarm:archiveFinished'),
   resetSwarm: () => call<SwarmState>('swarm:reset'),
   // Clearing the prime ends the run; clearing a worker frees that slot. Which of the two
   // happened comes back in the result — the renderer does not decide it.

@@ -42,7 +42,7 @@ describe('native window activation', () => {
       restore: () => operations.push('restore'),
       show: () => operations.push('show'), focus: () => operations.push('focus') };
     const createWindow = vi.fn();
-    const context = vm.createContext({ window: native, quitting: false, createWindow });
+    const context = vm.createContext({ window: native, quitting: false, createWindow, setApprovalNoticeAppVisible: vi.fn() });
     vm.runInContext(present + '\nshowWindow();', context);
     expect(operations.splice(0)).toEqual(['show', 'focus']);
     state.minimized = true;
@@ -61,8 +61,9 @@ describe('native window activation', () => {
     const launch = vm.createContext({ window: {
       once: (_event: string, listener: () => void) => { ready = listener; },
       isFullScreen: () => startupState.fullscreen,
+      isVisible: () => true,
       maximize: () => startupOperations.push('maximize')
-    }, owner: {}, quitting: false, restored: false, restoreMaximized: false, showWindow, trackNormalWindowBounds });
+    }, owner: {}, quitting: false, restored: false, restoreMaximized: false, showWindow, trackNormalWindowBounds, setApprovalNoticeAppVisible: vi.fn() });
     vm.runInContext(startup, launch);
     ready();
     expect(startupOperations.splice(0)).toEqual(['maximize', 'showWindow', 'track']);
@@ -89,8 +90,8 @@ describe('native window activation', () => {
     let state = 'ready';
     const start = vi.fn(async () => { state = 'pending'; return {}; });
     const context = vm.createContext({ window: { on: (event: string, callback: () => void) => {
-      expect(event).toBe('show'); show = callback;
-    } }, quitting: false, getChatModels: () => ({ state }), startChatModelDiscovery: start, logWarn: vi.fn() });
+      if (event === 'show') show = callback;
+    } }, setApprovalNoticeAppVisible: vi.fn(), quitting: false, getChatModels: () => ({ state }), startChatModelDiscovery: start, logWarn: vi.fn(), markspanelAccessBlocked: () => false });
     vm.runInContext(listener, context);
     show(); await Promise.resolve(); expect(start).not.toHaveBeenCalled();
     state = 'unknown';

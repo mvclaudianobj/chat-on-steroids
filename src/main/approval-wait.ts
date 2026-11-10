@@ -20,9 +20,10 @@
  * Chat Marks (2026-10-29): the one other filer of that same answer is marks-coo, only for chats the
  * Company provably owns and only while the CEO's revocable authority is on (company-coo-approval.ts).
  */
-import { randomUUID } from 'node:crypto';
-import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
-import { queueOutboundNotice } from './notification-center.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT, type ApprovalCardView, type ApprovalNoticeChat } from '../shared/approval-wait.js';
+import { queueOutboundNotice, type OutboundNotice } from './notification-center.js';
+import { approvalCommandPrefix } from './approval-command-prefix.js';
 
 /** Hidden idle tabs poll every 30 s; two missed polls end the episode. */
 export const APPROVAL_FRESH_MS = 75_000;
@@ -36,16 +37,95 @@ export const APPROVAL_ANSWER_MS = 70_000;
  */
 export const APPROVAL_GONE_MS = 4_000;
 
+/**
+ * Approve-until-confirmed. A decision to Allow that the page could not confirm (`card_changed`: ChatGPT
+ * redrew the card; `not_confirmed`) is re-applied only to a positively identified, safe
+ * connector/action, a bounded number of times, never after a deny, dismissal or restart.
+ * Automatic sources (Blanket, COO) are re-issued by their own pipelines, which revalidate every time.
+ */
+export const APPROVAL_RETRY_MAX = 4; // attempts in total, the original one included
+export const APPROVAL_RETRY_DELAY_MS = 3_000;
+export const APPROVAL_RETRY_WINDOW_MS = 60_000;
+export interface ApprovalRetryInfo { attempt: number; max: number; state: 'retrying' | 'confirmed' | 'failed' }
+interface RetryIntent { key: string | null; presentation: string; sessionId: string | null; source: 'human' | 'auto'; attempts: number; firstAt: number; lastAt: number;
+  state: 'awaiting' | 'retrying' | 'confirmed' | 'failed'; pending: boolean }
+const intents = new Map<string, RetryIntent>();
+let retryObserver: ((conversationId: string, cardId: string, info: { source: 'human' | 'auto'; attempt: number; state: 'retrying' | 'confirmed' | 'failed' }) => void) | null = null;
+/** Diagnostics hook: one call per re-application and per final state. */
+export function setApprovalRetryObserver(observer: typeof retryObserver): void { retryObserver = observer; }
+/** A bounded structured connector/action identity, not an approval from a prose summary.
+ * An unknown or clipped worker card has no provable action identity: one human
+ * click may be delivered, but its replacement cannot be automatically approved.
+ */
+export function approvalActionKey(card: ApprovalCardFacts): string | null {
+  if (card.complete !== true || !card.allow || !card.raw || card.lines.length >= 8 ||
+      card.lines.some(line => line.length >= 300)) return null;
+  const connector = card.lines.filter(line =>
+    /^Chat (?:Marks|On Steroids) Core(?: \([a-z0-9-]+\))?$/i.test(line.trim()));
+  const tools = card.lines.map(line => /^Tool:\s*([a-z][\w.-]*)$/i.exec(line.trim()))
+    .filter((row): row is RegExpExecArray => !!row);
+  const commands = card.lines.map(line => /^(?:cmd|command|comando|exec_command|command_exec):\s*(.+)$/i.exec(line.trim()))
+    .filter((row): row is RegExpExecArray => !!row);
+  if (connector.length !== 1 || tools.length !== 1 || commands.length !== 1 ||
+      !['exec_command', 'command_exec'].includes(tools[0]![1]!.toLowerCase())) return null;
+  const prefix = approvalCommandPrefix(commands[0]![1]!.trim());
+  if (!prefix) return null;
+  // The prefix is only a safety classifier. It does not identify the action:
+  // a second card may have identical command text with a different cwd, arguments
+  // or reviewer context. Require complete observed facts including raw payload.
+  return createHash('sha256').update(JSON.stringify(['chat-marks-core', 'exec_command', card.lines, card.raw, card.allow])).digest('hex').slice(0, 24);
+}
+/** Exact observed words are a duplicate-click fence, never an authorization key. */
+function presentationKey(card: ApprovalCardFacts): string {
+  // A truncated card has no trustworthy full raw payload. Its visible words
+  // still suffice to suppress a second human click while this episode stands.
+  return createHash('sha256').update(JSON.stringify([card.lines,
+    card.complete === true ? card.raw ?? null : null, card.complete ?? null, card.allow])).digest('hex').slice(0, 24);
+}
+function observe(conversationId: string, cardId: string, it: RetryIntent, state: 'retrying' | 'confirmed' | 'failed'): void {
+  try { retryObserver?.(conversationId, cardId, { source: it.source, attempt: it.attempts, state }); } catch { /* diagnostics only */ }
+}
+function retryView(conversationId: string, card: ApprovalCardFacts): ApprovalRetryInfo | undefined {
+  const it = intents.get(conversationId);
+  if (!it || !it.key || it.key !== approvalActionKey(card) || it.attempts < 2 && it.state !== 'failed' && !it.pending && it.state !== 'confirmed') return undefined;
+  if (it.state === 'confirmed' && it.attempts < 2) return undefined;
+  return { attempt: it.attempts, max: APPROVAL_RETRY_MAX, state: it.state === 'awaiting' ? 'retrying' : it.state };
+}
+/** Same words, still unconfirmed: re-apply (human) or release the fences so the pipelines revalidate and re-issue (auto). */
+function maybeRetry(conversationId: string, wait: Wait, now: number): void {
+  const it = intents.get(conversationId);
+  if (!it || !it.pending || !wait.card) return;
+  if (!it.key || !wait.sessionId || it.sessionId !== wait.sessionId || !wait.card.allow || approvalActionKey(wait.card) !== it.key) { it.pending = false; return; }
+  if (now - it.firstAt >= APPROVAL_RETRY_WINDOW_MS || it.attempts >= APPROVAL_RETRY_MAX) {
+    it.state = 'failed'; it.pending = false; observe(conversationId, wait.card.id, it, 'failed'); return;
+  }
+  if (now - it.lastAt < APPROVAL_RETRY_DELAY_MS || (wait.answer && wait.answer.outcome === null)) return;
+  if (it.source === 'auto') {
+    wait.blanketIssued = null;
+    if (wait.answer) wait.answer = null;
+    return;
+  }
+  wait.answer = { token: randomUUID(), cardId: wait.card.id, choice: 'allow', at: now, outcome: null, delivered: false };
+  decisionReceipts.set(decisionKey(conversationId, wait.card.id), { token: wait.answer.token, at: now, outcome: null });
+  it.attempts++; it.lastAt = now; it.pending = false; it.state = 'retrying';
+  observe(conversationId, wait.card.id, it, 'retrying');
+}
+
 /** What the page reports about the card it shows. */
-export interface ApprovalCardFacts { id: string; lines: string[]; allow: boolean }
+export interface ApprovalCardFacts { id: string; lines: string[]; allow: boolean; raw?: string; complete?: boolean }
 export type ApprovalChoice = 'allow' | 'deny';
 export type ApprovalOutcome = 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired';
-interface ApprovalAnswer { token: string; cardId: string; choice: ApprovalChoice; at: number; outcome: ApprovalOutcome | null }
+export type ApprovalDecisionStatus = ApprovalOutcome | 'pending' | 'revoked' | null;
+/** The only authority routing outcomes that may affect a tool-approval presentation. */
+export type ApprovalRoute = 'coo-auto-approve' | 'ceo' | 'held' | 'none';
+interface ApprovalAnswer { token: string; cardId: string; choice: ApprovalChoice; at: number; outcome: ApprovalOutcome | null; delivered: boolean; valid?: () => boolean; blanketGrantId?: string; blanketClaimedAt?: number }
 
 export interface ApprovalWaitDeps {
   record(sessionId: string, progressId: string, text: string, anchor?: { seq: number; time: number }): Promise<{ seq: number; time: number } | null>;
-  /** One desktop notice; `false` means none was shown (the window had focus), so a later poll tries again. */
-  notify(sessionId: string): boolean | void;
+  /** One desktop notification attempt per card; false means the focused window did not show it. */
+  notify(sessionId: string, conversationId?: string, lines?: readonly string[]): boolean | void;
+  /** Notification Center delivery, always through its existing channel preferences. */
+  outbound?(notice: OutboundNotice): void | Promise<void>;
   log(message: string): void;
   /** A chat started or stopped waiting, so the session list's `approval` changed. */
   changed?(): void;
@@ -68,7 +148,13 @@ interface Wait {
   sessionId: string | null;
   row: Promise<{ seq: number; time: number } | null> | null;
   card: ApprovalCardFacts | null;
+  /** Last verified identity, retained only to dedupe redraw after an invalid poll. Never actionable. */
+  lastCard: ApprovalCardFacts | null;
   answer: ApprovalAnswer | null;
+  /** Automatic grants cannot create another token for a still-visible episode. */
+  blanketIssued: { cardId: string; lines: string[]; allow: boolean } | null;
+  /** One owner for this approval cue; separate from any host-issued token. */
+  route: ApprovalRoute | 'pending';
   /** Fires when no poll has refreshed the wait for `APPROVAL_FRESH_MS`: nothing else would say so. */
   stale: NodeJS.Timeout | null;
 }
@@ -77,12 +163,12 @@ const waits = new Map<string, Wait>();
 /** The previous episode, kept briefly to distinguish a redraw from a separately dismissed request. */
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
 /** Only a receipt of what the page observed, not a grant or host authorization. */
-const decisionReceipts = new Map<string, { token: string; at: number; outcome: ApprovalOutcome | null }>();
+const decisionReceipts = new Map<string, { token: string; at: number; outcome: ApprovalOutcome | null; revoked?: boolean }>();
 const DECISION_RECEIPT_MS = 5 * 60_000;
 const decisionKey = (conversationId: string, cardId: string): string => JSON.stringify([conversationId, cardId]);
 
 /** Exposes the exact card's page observation to an authorized outbound channel. */
-export function approvalDecisionStatus(conversationId: string, cardId: string, now = Date.now()): ApprovalOutcome | 'pending' | null {
+export function approvalDecisionStatus(conversationId: string, cardId: string, now = Date.now()): ApprovalDecisionStatus {
   const key = decisionKey(conversationId, cardId);
   const receipt = decisionReceipts.get(key);
   if (!receipt) return null;
@@ -90,6 +176,7 @@ export function approvalDecisionStatus(conversationId: string, cardId: string, n
     decisionReceipts.delete(key);
     return null;
   }
+  if (receipt.revoked) return 'revoked';
   if (receipt.outcome === null && now - receipt.at >= APPROVAL_ANSWER_MS) receipt.outcome = 'expired';
   return receipt.outcome ?? 'pending';
 }
@@ -101,7 +188,8 @@ function receiptOutcome(conversationId: string, answer: ApprovalAnswer, outcome:
 
 function sameWords(a: ApprovalCardFacts | null, b: ApprovalCardFacts | null | undefined): boolean {
   if (!a || !b) return !a && !b;
-  return a.lines.length === b.lines.length && a.lines.every((line, index) => line === b.lines[index]);
+  return a.lines.length === b.lines.length && a.lines.every((line, index) => line === b.lines[index]) &&
+    a.raw === b.raw && a.complete === b.complete;
 }
 
 /** Whether this chat's page said, recently enough to still be true, that the card is waiting. */
@@ -113,6 +201,60 @@ export function approvalCardWaiting(conversationId: string, now = Date.now()): b
 /** Every chat `approvalCardWaiting` holds true for; the session list carries it as `approval`. */
 export function approvalWaitingChats(now = Date.now()): string[] {
   return [...waits.keys()].filter(conversationId => approvalCardWaiting(conversationId, now));
+}
+
+/** CEO/held approvals only; derived from the existing wait ledger, never a second watcher. */
+export function approvalNoticeChats(now = Date.now()): ApprovalNoticeChat[] {
+  return [...waits.entries()].flatMap(([conversationId, wait]) =>
+    approvalCardWaiting(conversationId, now) && (wait.route === 'ceo' || wait.route === 'held') && wait.sessionId
+      ? [{ conversationId, sessionId: wait.sessionId, cardId: wait.card?.id ?? null }]
+      : []);
+}
+
+/**
+ * Publishes the result from the first owner (`cooHostApprover().consider`). A COO-safe card
+ * remains only a chat indicator. CEO cards get one cue and one Notification Center dispatch;
+ * held cards already sent their reason-bearing outbound notice from the COO owner, so they only
+ * get the desktop cue here and can never send a duplicate WhatsApp message.
+ */
+export function routeApprovalCard(
+  conversationId: string,
+  cardId: string | null,
+  route: ApprovalRoute,
+  deps: ApprovalWaitDeps,
+  now = Date.now()
+): void {
+  const wait = waits.get(conversationId);
+  // A missing/malformed poll invalidates facts from earlier polls. Never publish a
+  // COO decision (or a held reason) for a card not actually observed this poll.
+  if (!wait || (cardId !== (wait.card?.id ?? null)) || (!cardId && route !== 'ceo' && route !== 'none')) return;
+  // Filing, clicking or denying a host answer outranks any discretionary cue.
+  if (wait.answer) return;
+  const changed = wait.route !== route;
+  wait.route = route;
+  if (route === 'held') wait.outboundNoticed = true; // company-coo-approval already sent the reason-bearing notice.
+  if (changed) {
+    try { deps.changed?.(); } catch { /* The next list read remains authoritative. */ }
+  }
+  if ((route !== 'ceo' && route !== 'held') || !wait.sessionId || now - wait.since < APPROVAL_NOTICE_GRACE_MS) return;
+  if (!wait.noticed) {
+    // The notifier may send a phone alert before returning false because the
+    // desktop window has focus. Never re-enter it on a later activity poll.
+    wait.noticed = true;
+    try { deps.notify(wait.sessionId, conversationId, wait.card?.lines ?? []); }
+    catch { wait.noticed = true; /* The in-app toast and timeline indicator remain available. */ }
+  }
+  if (route === 'ceo' && !wait.outboundNoticed) {
+    wait.outboundNoticed = true;
+    const notice: OutboundNotice = {
+      event: 'approval-pending', title: 'Approval pending', project: 'Chat Marks',
+      dedupeKey: cardId && wait.card
+        ? `${conversationId}:${cardId}:${createHash('sha256').update(JSON.stringify([wait.card.lines, wait.card.allow])).digest('hex').slice(0, 16)}`
+        : conversationId,
+      ...(wait.card ? { approvals: [{ conversationId, cardId: wait.card.id, allow: wait.card.allow }] } : {})
+    };
+    void Promise.resolve(deps.outbound ? deps.outbound(notice) : queueOutboundNotice(notice)).catch(() => undefined);
+  }
 }
 
 /**
@@ -128,6 +270,15 @@ export async function noteApprovalCard(
   card?: ApprovalCardFacts | null
 ): Promise<void> {
   let wait = waits.get(conversationId);
+  if (wait?.sessionId && sessionId && wait.sessionId !== sessionId) {
+    // A new local session cannot inherit approval or progress custody from the
+    // previous session even if the provider reuses the same conversation id.
+    if (wait.stale) clearTimeout(wait.stale);
+    waits.delete(conversationId);
+    answered.delete(conversationId);
+    intents.delete(conversationId);
+    wait = undefined;
+  }
   let changedCard = false;
   const stale = !!wait && now - wait.seenAt >= APPROVAL_FRESH_MS;
   const replacedAfterGap = !!wait && waiting && wait.missingSince !== null && !!card &&
@@ -139,6 +290,12 @@ export async function noteApprovalCard(
     if (now - wait.missingSince < APPROVAL_GONE_MS) return;
   }
   if (wait && (!waiting || stale || replacedAfterGap)) {
+    // A proved close of the previous episode allows a future separate request.
+    // A transient disappearance keeps the prior one-shot decision fenced.
+    if (wait.answer?.outcome === 'dismissed' || stale ||
+        (!waiting && wait.missingSince !== null && now - wait.missingSince >= APPROVAL_GONE_MS)) {
+      intents.delete(conversationId);
+    }
     waits.delete(conversationId);
     if (wait.stale) clearTimeout(wait.stale);
     deps.log(`bridge: ${conversationId} no longer shows ChatGPT's tool approval card`);
@@ -174,7 +331,7 @@ export async function noteApprovalCard(
     if (before.anchor && wait.sessionId) await deps.record(wait.sessionId, wait.progressId, APPROVAL_WAITING_TEXT, before.anchor).catch(() => null);
   }
   if (!wait) {
-    wait = { since: now, seenAt: now, missingSince: null, noticed: false, progressId: `${APPROVAL_PROGRESS_PREFIX}${conversationId}:${now}`, sessionId: null, row: null, card: null, answer: null, stale: null };
+    wait = { since: now, seenAt: now, missingSince: null, noticed: false, progressId: `${APPROVAL_PROGRESS_PREFIX}${conversationId}:${now}`, sessionId: null, row: null, card: null, lastCard: null, answer: null, blanketIssued: null, route: 'pending', stale: null };
     waits.set(conversationId, wait);
     changedCard = true;
     deps.log(`bridge: ${conversationId} waits for the user to answer ChatGPT's tool approval card`);
@@ -199,15 +356,46 @@ export async function noteApprovalCard(
     };
     arm(APPROVAL_FRESH_MS);
   }
+  if (card === null && wait.card) {
+    // approval=1 without valid card facts cannot retain the previously verified
+    // Allow target. Leave the wait/badge visible while failing closed for COO.
+    if (wait.answer?.outcome === null) {
+      receiptOutcome(conversationId, wait.answer, 'card_changed');
+    }
+    wait.answer = null;
+    wait.card = null;
+    wait.lastCard = null; // Explicitly invalid facts cannot authorize or dedupe a later card.
+    wait.route = 'pending';
+    changedCard = true;
+  }
   if (card) {
+    const prior = wait.card ?? wait.lastCard;
+    const changedIdentity = !!prior && (prior.id !== card.id || !sameWords(prior, card) || prior.allow !== card.allow);
     if (wait.card?.id !== card.id || !sameWords(wait.card, card) || wait.card.allow !== card.allow) changedCard = true;
-    // Another card replaces this one: an answer filed for the old card must never reach it.
+    // A DOM node can be reused in-place by React. Content/Allow changes are a new
+    // consent identity even if a buggy or older page repeats the same card id.
+    if (changedIdentity && wait.answer) {
+      if (wait.answer.outcome === null) receiptOutcome(conversationId, wait.answer, 'card_changed');
+      if (wait.answer.outcome === 'dismissed') intents.delete(conversationId);
+      // A changed consent identity cannot inherit a clicked or unconfirmed host result.
+      wait.answer = null;
+    }
+    if (changedIdentity || !prior) {
+      wait.route = 'pending';
+      wait.noticed = false;
+      wait.outboundNoticed = false;
+    }
+    // Preserve blanketIssued across DOM redraw: same episode cannot mint another automatic token.
     if (wait.card && wait.card.id !== card.id) {
       if (wait.answer?.outcome === null) receiptOutcome(conversationId, wait.answer, 'card_changed');
       wait.answer = null;
+      // A new DOM card id without a proved dismissal is not a new authorization episode.
+      // Keep its automatic token fence until this wait itself has ended.
     }
     wait.card = card;
+    wait.lastCard = card;
   }
+  if (wait.card) maybeRetry(conversationId, wait, now);
   // Publish an atomic snapshot: the list says "needs approval" only after its exact
   // card is available. A replacement also wakes already-rendered home/worker controls.
   if (changedCard) {
@@ -229,19 +417,6 @@ export async function noteApprovalCard(
     })();
     await current.row;
   }
-  if (wait.sessionId && !wait.noticed && now - wait.since >= APPROVAL_NOTICE_GRACE_MS) {
-    // A notice the desktop did not show (the app's window had focus, perhaps on another chat) is
-    // tried again on a later poll, so leaving the window still tells the person.
-    try { wait.noticed = deps.notify(wait.sessionId) !== false; } catch { wait.noticed = true; /* The row still says it. */ }
-    // Chat Marks: the outbound channels (Notification center) hear of each wait once, retries or not.
-    if (!wait.outboundNoticed) {
-      wait.outboundNoticed = true;
-      // Keyed per card: the per-minute throttle otherwise swallowed a second card (and its reply code).
-      void queueOutboundNotice({ event: 'approval-pending', title: 'Approval pending', project: 'Chat Marks',
-        dedupeKey: wait.card ? `${conversationId}:${wait.card.id}` : conversationId,
-        ...(wait.card ? { approvals: [{ conversationId, cardId: wait.card.id, allow: wait.card.allow }] } : {}) }).catch(() => undefined);
-    }
-  }
 }
 
 /** The card a person can answer in the app, with the last answer filed for it. */
@@ -249,46 +424,145 @@ export function approvalCardView(conversationId: string, now = Date.now()): Appr
   const wait = waits.get(conversationId);
   if (!wait?.card || now - wait.seenAt >= APPROVAL_FRESH_MS) return null;
   expire(wait, now);
-  return { ...wait.card, lines: [...wait.card.lines], answer: wait.answer ? { choice: wait.answer.choice, outcome: wait.answer.outcome } : null };
+  const retry = retryView(conversationId, wait.card);
+  const human = intents.get(conversationId);
+  const awaitingConfirmation = !!human && human.source === 'human' &&
+    human.presentation === presentationKey(wait.card) && human.state !== 'failed' &&
+    now - human.firstAt < APPROVAL_RETRY_WINDOW_MS;
+  return { ...wait.card, lines: [...wait.card.lines], answer: wait.answer ? { choice: wait.answer.choice, outcome: wait.answer.outcome } : null,
+    ...(retry ? { retry } : {}), ...(awaitingConfirmation ? { awaitingConfirmation } : {}) };
 }
 
 /** A person's click in the app: one answer for exactly the card they were shown. */
-export function requestApprovalAnswer(conversationId: string, cardId: string, choice: ApprovalChoice, now = Date.now()):
-  { ok: true; token: string } | { ok: false; error: 'no_card' | 'card_changed' | 'allow_unavailable' | 'answer_pending' | 'bad_choice' } {
+export function requestApprovalAnswer(conversationId: string, cardId: string, choice: ApprovalChoice, now = Date.now(), validOrSource?: (() => boolean) | 'human' | 'blanket'):
+  { ok: true; token: string } | { ok: false; error: 'retry_limit' | 'no_card' | 'card_changed' | 'allow_unavailable' | 'answer_pending' | 'bad_choice' } {
+  const source = typeof validOrSource === 'string' ? validOrSource : 'human';
+  const valid = typeof validOrSource === 'function' ? validOrSource : undefined;
   if (choice !== 'allow' && choice !== 'deny') return { ok: false, error: 'bad_choice' };
   const wait = waits.get(conversationId);
   if (!wait?.card || now - wait.seenAt >= APPROVAL_FRESH_MS) return { ok: false, error: 'no_card' };
   if (wait.card.id !== cardId) return { ok: false, error: 'card_changed' };
   if (choice === 'allow' && !wait.card.allow) return { ok: false, error: 'allow_unavailable' };
+  if (source === 'blanket' && (wait.blanketIssued || wait.answer))
+    return { ok: false, error: 'answer_pending' };
   expire(wait, now);
   if (wait.answer && wait.answer.outcome === null) return { ok: false, error: 'answer_pending' };
-  wait.answer = { token: randomUUID(), cardId, choice, at: now, outcome: null };
+  const auto = source === 'blanket' || !!valid;
+  const intent = intents.get(conversationId);
+  const retrying = choice === 'allow' && auto && !!intent && intent.pending && intent.source === 'auto' &&
+    !!intent.key && intent.key === approvalActionKey(wait.card);
+  // One human decision remains in custody for the whole unresolved approval
+  // episode, including React remounts with new DOM ids. A later real request
+  // must first prove the old one was dismissed (or leave the wait altogether).
+  if (intent && intent.source === 'human' && intent.state !== 'failed' &&
+      choice === 'allow' && !retrying &&
+      intent.presentation === presentationKey(wait.card) &&
+      now - intent.firstAt < APPROVAL_RETRY_WINDOW_MS)
+    return { ok: false, error: 'answer_pending' };
+  if (retrying && intent) {
+    if (now - intent.firstAt >= APPROVAL_RETRY_WINDOW_MS || intent.attempts >= APPROVAL_RETRY_MAX) {
+      intent.state = 'failed'; intent.pending = false; observe(conversationId, wait.card.id, intent, 'failed');
+      return { ok: false, error: 'retry_limit' };
+    }
+    if (now - intent.lastAt < APPROVAL_RETRY_DELAY_MS) return { ok: false, error: 'answer_pending' };
+  }
+  wait.answer = { token: randomUUID(), cardId, choice, at: now, outcome: null, delivered: false, valid };
+  if (source === 'blanket') wait.blanketIssued = { cardId, lines: [...wait.card.lines], allow: wait.card.allow };
+  if (choice !== 'allow') intents.delete(conversationId);
+  else if (retrying && intent) {
+    intent.attempts++; intent.lastAt = now; intent.pending = false; intent.state = 'retrying';
+    observe(conversationId, cardId, intent, 'retrying');
+  } else intents.set(conversationId, { key: wait.sessionId ? approvalActionKey(wait.card) : null, presentation: presentationKey(wait.card), sessionId: wait.sessionId,
+    source: auto ? 'auto' : 'human', attempts: 1, firstAt: now, lastAt: now, state: 'awaiting', pending: false });
   decisionReceipts.set(decisionKey(conversationId, cardId), { token: wait.answer.token, at: now, outcome: null });
   if (decisionReceipts.size > 150) decisionReceipts.delete(decisionReceipts.keys().next().value!);
   return { ok: true, token: wait.answer.token };
 }
 
-/** The answer this chat's page should carry out on its next poll, if one is waiting. */
-export function approvalAnswerFor(conversationId: string, now = Date.now()): { token: string; cardId: string; choice: ApprovalChoice } | null {
+/** A non-consuming inspection for internal control/tests; never use this in a Bridge response. */
+export function approvalAnswerPreview(conversationId: string, now = Date.now()): { token: string; cardId: string; choice: ApprovalChoice } | null {
   const wait = waits.get(conversationId);
   if (!wait?.answer) return null;
   expire(wait, now);
   const answer = wait.answer;
-  return answer && answer.outcome === null ? { token: answer.token, cardId: answer.cardId, choice: answer.choice } : null;
+  if(answer?.valid && !answer.valid()) { withdrawApprovalAnswer(conversationId,answer.token); return null; }
+  if (!answer || answer.outcome !== null || answer.delivered) return null;
+  return { token: answer.token, cardId: answer.cardId, choice: answer.choice };
+}
+
+/** Called only from the ledger's serial commit, after the current context has been checked. */
+export function requestApprovalBlanketAnswer(conversationId: string, expected: ApprovalCardFacts, grantId: string): boolean {
+  const current = approvalCardView(conversationId);
+  if (!current || current.answer || current.id !== expected.id || current.allow !== expected.allow ||
+      current.raw !== expected.raw || current.complete !== expected.complete ||
+      current.lines.length !== expected.lines.length || current.lines.some((line, index) => line !== expected.lines[index])) return false;
+  const result = requestApprovalAnswer(conversationId, expected.id, 'allow', Date.now(), 'blanket');
+  if (!result.ok) return false;
+  const answer = waits.get(conversationId)?.answer;
+  if (!answer || answer.token !== result.token) return false;
+  answer.blanketGrantId = grantId;
+  return true;
+}
+
+/** An HTTP-delivered token is still revocable until the browser claims it before clicking. */
+export function approvalBlanketClaimCandidate(conversationId: string, token: string): { grantId: string; card: ApprovalCardFacts } | null {
+  const wait = waits.get(conversationId), answer = wait?.answer;
+  if (!wait?.card || !answer?.blanketGrantId || answer.token !== token || answer.outcome !== null || answer.delivered ||
+      answer.blanketClaimedAt !== undefined || answer.cardId !== wait.card.id || !wait.blanketIssued ||
+      wait.blanketIssued.cardId !== wait.card.id || !sameWords({ ...wait.blanketIssued, id: wait.blanketIssued.cardId }, wait.card) ||
+      wait.blanketIssued.allow !== wait.card.allow || !approvalCardView(conversationId)) return null;
+  return { grantId: answer.blanketGrantId, card: { id: wait.card.id, lines: [...wait.card.lines],
+    raw: wait.card.raw, complete: wait.card.complete, allow: wait.card.allow } };
+}
+
+export function claimApprovalBlanketAnswer(conversationId: string, token: string, grantId: string, card: ApprovalCardFacts): boolean {
+  const candidate = approvalBlanketClaimCandidate(conversationId, token);
+  if (!candidate || candidate.grantId !== grantId || candidate.card.id !== card.id ||
+      candidate.card.allow !== card.allow || !sameWords(candidate.card, card)) return false;
+  const answer = waits.get(conversationId)?.answer;
+  if (!answer || answer.token !== token) return false;
+  answer.blanketClaimedAt = Date.now();
+  answer.delivered = true;
+  return true;
+}
+
+/** Withdraw only undelivered Blanket tokens, never manual or COO answers. */
+export function withdrawApprovalBlanketGrantAnswers(grantId: string): number {
+  let withdrawn = 0;
+  for (const [conversationId, wait] of waits) {
+    if (wait.answer?.blanketGrantId === grantId && withdrawApprovalAnswer(conversationId, wait.answer.token)) withdrawn++;
+  }
+  return withdrawn;
+}
+
+/** The answer this chat's page should carry out on its next poll, if one is waiting. */
+export function approvalAnswerFor(conversationId: string, now = Date.now()): { token: string; cardId: string; choice: ApprovalChoice; claimRequired?: boolean } | null {
+  const wait = waits.get(conversationId);
+  if (!wait?.answer) return null;
+  expire(wait, now);
+  const answer = wait.answer;
+  if (!answer || answer.outcome !== null || answer.delivered) return null;
+  if (answer.valid && !answer.valid()) { withdrawApprovalAnswer(conversationId, answer.token); return null; }
+  if (answer.blanketGrantId) return { token: answer.token, cardId: answer.cardId, choice: answer.choice, claimRequired: true };
+  // The bridge is about to expose this token to the page. From this synchronous
+  // point onward it cannot be withdrawn as though the exposure never happened.
+  answer.delivered = true;
+  return { token: answer.token, cardId: answer.cardId, choice: answer.choice };
 }
 
 /**
- * Takes back an answer no page has reported on yet, so its card stays for a person: the CEO's
- * revocation of the COO's authority (company-coo-approval.ts). A page that already took the answer
- * from its last poll may still press it; its report then settles nothing here.
+ * Takes back an answer no Bridge response has exposed yet, so its card stays for a person:
+ * the CEO's revocation of the COO's authority (company-coo-approval.ts). Once exposed, the token
+ * cannot be recalled; a later page receipt remains evidence about that already-exposed answer.
  */
 export function withdrawApprovalAnswer(conversationId: string, token: string): boolean {
   const wait = waits.get(conversationId);
   const answer = wait?.answer;
-  if (!wait || !answer || answer.token !== token || answer.outcome !== null) return false;
+  if (!wait || !answer || answer.token !== token || answer.outcome !== null || answer.delivered || answer.blanketClaimedAt !== undefined) return false;
   wait.answer = null;
   const key = decisionKey(conversationId, answer.cardId);
-  if (decisionReceipts.get(key)?.token === token) decisionReceipts.delete(key);
+  const receipt = decisionReceipts.get(key);
+  if (receipt?.token === token) { receipt.revoked = true; receipt.outcome = null; }
   return true;
 }
 
@@ -298,9 +572,19 @@ export function settleApprovalAnswer(conversationId: string, token: string, outc
   // already told us the card is gone. Retain that exact token for the short
   // redraw window without ever applying it to a subsequent card/episode.
   const answer = waits.get(conversationId)?.answer ?? answered.get(conversationId)?.wait.answer;
-  if (!answer || answer.token !== token || answer.outcome !== null) return false;
+  if (!answer || answer.token !== token || answer.outcome !== null || (answer.blanketGrantId !== undefined && answer.blanketClaimedAt === undefined)) return false;
   answer.outcome = outcome;
   receiptOutcome(conversationId, answer, outcome);
+  const intent = intents.get(conversationId);
+  if (intent && answer.choice === 'allow') {
+    const now = Date.now();
+    if (outcome === 'clicked' || outcome === 'dismissed') {
+      intent.pending = false; intent.state = outcome === 'dismissed' ? 'confirmed' : 'awaiting';
+      if (intent.attempts > 1) observe(conversationId, answer.cardId, intent, 'confirmed');
+    } else if (outcome === 'card_changed' || outcome === 'not_confirmed') {
+      intent.pending = intent.state !== 'failed'; intent.lastAt = now;
+    } else intents.delete(conversationId);
+  }
   return true;
 }
 
@@ -312,7 +596,12 @@ export function parseApprovalCard(raw: string | null): ApprovalCardFacts | null 
     if (typeof value?.id !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(value.id) || typeof value.allow !== 'boolean' || !Array.isArray(value.lines)) return null;
     const lines = value.lines.filter((line): line is string => typeof line === 'string')
       .map(line => line.replace(/\s+/g, ' ').trim().slice(0, 300)).filter(Boolean).slice(0, 8);
-    return { id: value.id, lines, allow: value.allow };
+    const rawText = typeof value.raw === 'string' ? value.raw : '';
+    const complete = value.complete === true && value.lines.length === lines.length &&
+      value.lines.every((line, index) => typeof line === 'string' && line.length <= 300 && line.trim() === lines[index]) &&
+      rawText.length > 0 && rawText.length <= 4000 && lines.length > 0 && lines.length < 8 &&
+      lines.every(line => line.length < 300);
+    return { id: value.id, lines, allow: value.allow, raw: rawText.slice(0, 4000), complete };
   } catch { return null; }
 }
 
@@ -341,4 +630,5 @@ export function resetApprovalWaits(): void {
   waits.clear();
   answered.clear();
   decisionReceipts.clear();
+  intents.clear();
 }

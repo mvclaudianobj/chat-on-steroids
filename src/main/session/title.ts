@@ -46,7 +46,8 @@ export function firstTitleMessage(events: Iterable<SessionEvent>, branchOf?: { m
 /** Old builds used both 80 and 120 characters, before or after trimming. */
 export function automaticTitle(summary: SessionSummary, first?: Extract<SessionEvent, { kind: 'user_message' }>): boolean {
   if (summary.origin && summary.origin.kind !== 'desktop') return false;
-  if (summary.titleSource) return summary.titleSource !== 'manual';
+  // A seat's title (`[marks2]`) names the chat as firmly as the user's own: no request or provider title replaces it.
+  if (summary.titleSource) return summary.titleSource !== 'manual' && summary.titleSource !== 'seat';
   if (summary.title === 'ChatGPT session' || legacyContextTitle(summary)) return true;
   if (summary.origin?.kind === 'desktop' && summary.title === 'New chat') return true;
   if (!first) return false;

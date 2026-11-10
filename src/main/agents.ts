@@ -27,6 +27,7 @@ import { inheritWorkspace, releasePrimeWorkspace, bindAgentWorkspace } from './w
 import { requestCorrelation } from './session/correlation.js';
 import { getSession, findSessionByConversation, recordWorkerAssignment } from './session/store.js';
 import { continuationForSession, continuationForSourceConversation } from './session/continuation.js';
+import { recordWorkerEndedRejection, resetWorkerEndedRejections, workerLoopRejectionDiagnostics, clearWorkerLoopRejections, type WorkerLoopRejection } from './worker-loop-breaker.js';
 
 export const PRIME_ID = 'prime';
 
@@ -114,15 +115,14 @@ export const WORKER_THINKING_MAX_MS = 2 * 60 * 60_000;
 /**
  * The context a worker chat may reach before it stops being worth reviving.
  *
- * The same 400k figure the app uses for its own context ceiling, and for the same reason: it
- * is where ChatGPT has actually been observed to stop accepting more. Past it a revival would
- * reopen a chat with no room left to work in, so that worker's next stop is its last one.
+ * At 250k estimated local tokens, a revival would risk reopening a worker with too little
+ * useful room left for its next task, so that worker's next stop is its last one.
  *
  * It is never a stop signal. A worker that crosses the line mid-task keeps its slot, keeps its
  * inbox and keeps working until that work is done; all the crossing changes is that the sleep
  * at the end of it is `finished` instead.
  */
-export const WORKER_CONTEXT_CEILING_TOKENS = 400_000;
+export const WORKER_CONTEXT_CEILING_TOKENS = 250_000;
 
 export class AgentError extends Error {}
 
@@ -431,6 +431,7 @@ const listeners = new Set<() => void>();
 const endListeners = new Set<(reason: string, retired: RetiredChat[], runId: string) => void>();
 const retireListeners = new Set<(conversationIds: readonly string[]) => void>();
 const finishListeners = new Set<(conversationId: string) => void>();
+const loopBreakerListeners = new Set<(incident: WorkerLoopRejection) => void>();
 let persist: (() => void) | null = null;
 let persistNow: ((snapshot: SwarmSnapshot | null) => Promise<void>) | null = null;
 let criticalMutationRevision = 0;
@@ -563,6 +564,12 @@ interface FinishStageState {
   settled: boolean;
 }
 const activeFinishStages = new Map<Agent, FinishStageState>();
+/** Uncommitted parent receipt proofs; never grant close eligibility until immediate disk ACK. */
+const uncommittedCompletedReportAcks = new Set<Agent>();
+/** An ACK first crosses a durable inbox write without close authority, then a second barrier publishes it. */
+const preparedCompletedReportAcks = new Set<Agent>();
+/** Local archive transactions temporarily fence new work for one exact prime conversation. */
+const ownedWorkerArchiveReservations = new Map<string, symbol>();
 
 // ------------------------------------------------------------------ listeners
 
@@ -698,6 +705,38 @@ export function onWorkerFinished(listener: (conversationId: string) => void): ()
   return () => finishListeners.delete(listener);
 }
 
+/** Called only for a dispatcher refusal carrying the exact WORKER_ENDED reason. */
+export function noteWorkerEndedRejection(conversationId: string | null | undefined): WorkerLoopRejection | null {
+  if (!conversationId) return null;
+  const agent = boundAgent(conversationId) ?? dormantAgentForConversation(conversationId)?.agent ?? null;
+  if (!agent || agent.info.role !== 'worker' || !isOver(agent.info.state) || agent.info.revivable) return null;
+  const incident = recordWorkerEndedRejection({ conversationId, workerId: agent.info.id, runId: agent.info.runId ?? 'unknown' });
+  if (incident.tripped) for (const listener of loopBreakerListeners) listener(incident);
+  changed('telemetry');
+  return incident;
+}
+
+export function resetWorkerEndedRejectionStreak(conversationId: string | null | undefined): void {
+  resetWorkerEndedRejections(conversationId);
+}
+
+export function onWorkerLoopBreaker(listener: (incident: WorkerLoopRejection) => void): () => void {
+  loopBreakerListeners.add(listener);
+  return () => loopBreakerListeners.delete(listener);
+}
+
+export function workerLoopBreakerConversations(): WorkerLoopRejection[] {
+  return workerLoopRejectionDiagnostics().workers.filter(entry => entry.tripped);
+}
+
+/** Exact active children of this prime, for retiring their prior turn when it starts again. */
+export function activeWorkerConversationsForPrime(primeConversationId: string): Array<{ runId: string; workerId: string; conversationId: string }> {
+  return [...runs.values()].filter(run => run.primeConversationId === primeConversationId)
+    .flatMap(run => [...run.agents.values()].filter(agent => agent.info.role === 'worker' &&
+      ['active', 'detached', 'waking'].includes(agent.info.state) && agent.info.conversationId)
+      .map(agent => ({ runId: run.runId, workerId: agent.info.id, conversationId: agent.info.conversationId! })));
+}
+
 function announceRetired(conversationIds: readonly string[]): void {
   if (conversationIds.length === 0) return;
   for (const listener of retireListeners) listener(conversationIds);
@@ -819,6 +858,116 @@ function familyReplyAddress(owner: Family): string {
 
 function allFamilies(): Family[] {
   return [...runs.values(), ...dormantRuns.values()];
+}
+
+export interface OwnedWorkerArchiveSnapshot {
+  id: string;
+  runId: string;
+  conversationId: string | null;
+  state: AgentState;
+  result: string | null;
+  completedReportId: string | null;
+  completedReportAckedAt: number | null;
+  pending: number;
+  awaitingAck: number;
+  silenceParked: boolean;
+}
+
+export interface OwnedWorkerArchiveReservation {
+  readonly workers: readonly OwnedWorkerArchiveSnapshot[];
+  /** Throws if the broker family changed after the archive transaction's last await. */
+  assertCurrent(): void;
+  /** Releases the admission fence. Safe to call more than once. */
+  release(): void;
+}
+
+/** True when this conversation is retained as the prime of one or more broker families. */
+export function hasPrimeWorkerFamily(ownerConversationId: string): boolean {
+  return !!ownerConversationId && allFamilies().some(owner => owner.primeConversationId === ownerConversationId);
+}
+
+function ownedWorkerArchiveRows(ownerConversationId: string): OwnedWorkerArchiveSnapshot[] {
+  return allFamilies().filter(owner => !unpublishedRuns.has(owner as Run) &&
+    owner.primeConversationId === ownerConversationId)
+    .flatMap(owner => [...owner.agents.values()]
+      .filter(agent => agent.info.role === 'worker' && !unpublishedAgents.has(agent))
+      .map(agent => ({ id: agent.info.id, runId: familyKey(owner), conversationId: agent.info.conversationId,
+        state: agent.info.state, result: agent.info.result, completedReportId: agent.info.completedReportId ?? null,
+        completedReportAckedAt: agent.info.completedReportAckedAt ?? null, pending: agent.info.pending,
+        awaitingAck: agent.info.awaitingAck, silenceParked: agent.info.silenceParked === true })));
+}
+
+function sameOwnedWorkerArchiveRows(a: readonly OwnedWorkerArchiveSnapshot[], b: readonly OwnedWorkerArchiveSnapshot[]): boolean {
+  return a.length === b.length && a.every((row, index) => {
+    const other = b[index];
+    return !!other && row.id === other.id && row.runId === other.runId && row.conversationId === other.conversationId &&
+      row.state === other.state && row.result === other.result && row.completedReportId === other.completedReportId &&
+      row.completedReportAckedAt === other.completedReportAckedAt && row.pending === other.pending &&
+      row.awaitingAck === other.awaitingAck && row.silenceParked === other.silenceParked;
+  });
+}
+
+/**
+ * Reserves every published active/parked fleet of one exact prime while its sessions are archived.
+ *
+ * This is an admission fence, not a stop/retirement operation: it never changes worker state,
+ * inboxes, reports or revival authority. New spawns/messages/wakes and prime transfers are refused
+ * until the caller releases the lease. A durable family WAL in the session layer handles process
+ * crashes; this in-memory reservation closes the ordinary async race inside one process.
+ */
+export function reserveOwnedWorkerArchive(ownerConversationId: string): OwnedWorkerArchiveReservation {
+  if (!ownerConversationId) throw new AgentError('Owner archive requires an exact prime conversation.');
+  if (ownedWorkerArchiveReservations.has(ownerConversationId))
+    throw new AgentError('Owner archive is already in progress for this prime conversation.');
+  const families = allFamilies().filter(owner => owner.primeConversationId === ownerConversationId);
+  if (families.length > 1)
+    throw new AgentError('Owner archive is ambiguous: more than one broker family names this prime conversation.');
+  if (families.some(owner => unpublishedRuns.has(owner as Run) || ('runId' in owner && activeSpawnStages.has(owner))))
+    throw new AgentError('A worker spawn is still crossing its durable acceptance barrier.');
+  if (families.some(owner => owner.transfer !== null))
+    throw new AgentError('The owner conversation is being transferred by Compact & Resume.');
+  if (families.some(owner => [...owner.agents.values()].some(agent =>
+    unpublishedAgents.has(agent) || activeFinishStages.has(agent) ||
+      agent.queue.some(message => unpublishedMessages.has(message)))))
+    throw new AgentError('A worker or report is still crossing a broker durability barrier.');
+
+  const workers = ownedWorkerArchiveRows(ownerConversationId);
+  const token = Symbol(ownerConversationId);
+  ownedWorkerArchiveReservations.set(ownerConversationId, token);
+  let released = false;
+  return {
+    workers,
+    assertCurrent() {
+      if (released || ownedWorkerArchiveReservations.get(ownerConversationId) !== token)
+        throw new AgentError('Owner archive lost its broker reservation; refresh and retry.');
+      const currentFamilies = allFamilies().filter(owner => owner.primeConversationId === ownerConversationId);
+      if (currentFamilies.some(owner => owner.transfer !== null || unpublishedRuns.has(owner as Run) ||
+          ('runId' in owner && activeSpawnStages.has(owner)) || [...owner.agents.values()].some(agent =>
+            unpublishedAgents.has(agent) || activeFinishStages.has(agent) ||
+            agent.queue.some(message => unpublishedMessages.has(message)))) ||
+          !sameOwnedWorkerArchiveRows(workers, ownedWorkerArchiveRows(ownerConversationId)))
+        throw new AgentError('The owner worker family changed during archive; no further sessions were hidden.');
+    },
+    release() {
+      if (released) return;
+      released = true;
+      if (ownedWorkerArchiveReservations.get(ownerConversationId) === token)
+        ownedWorkerArchiveReservations.delete(ownerConversationId);
+    }
+  };
+}
+
+/** Whether a prime/worker conversation belongs to a family currently crossing local archive. */
+export function isOwnedWorkerArchiveReserved(conversationId: string): boolean {
+  if (!conversationId) return false;
+  if (ownedWorkerArchiveReservations.has(conversationId)) return true;
+  return allFamilies().some(owner => ownedWorkerArchiveReservations.has(owner.primeConversationId ?? '') &&
+    [...owner.agents.values()].some(agent => agent.info.role === 'worker' && agent.info.conversationId === conversationId));
+}
+
+function assertOwnedWorkerArchiveNotReserved(ownerConversationId: string | null | undefined): void {
+  if (ownerConversationId && ownedWorkerArchiveReservations.has(ownerConversationId))
+    throw new AgentError('OWNER_ARCHIVE_IN_PROGRESS: this prime family is being archived; retry after it settles.');
 }
 
 /** Setup-profile ids come from validated config/endpoint state, never model arguments. */
@@ -2177,7 +2326,9 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   requireEnabled();
   input = { ...input, caller: exactCaller(input.caller) };
   requireFamilySelection(input.caller);
+  assertOwnedWorkerArchiveNotReserved(input.caller.conversationId);
   let run = runForCaller(input.caller, true);
+  assertOwnedWorkerArchiveNotReserved(run?.primeConversationId);
   if (run && activeSpawnStages.has(run)) {
     throw new AgentError(
       'SPAWN_IN_PROGRESS: another worker spawn is still crossing its durable acceptance barrier. Retry this spawn after that call finishes.'
@@ -2526,6 +2677,8 @@ export interface StagedAgentMessages {
    * side effect must never happen for a broker revision that disk went on to reject.
    */
   waking: string[];
+  /** Exact worker conversations whose tab-close epoch must be durable before acceptance. */
+  wakeConversations: string[];
   /** Makes the already-durable queue entries visible to the recipient. Pure in-memory publish. */
   commit: () => void;
   /** Removes an unaccepted batch and supersedes any failed durable snapshot with the safe state. */
@@ -2702,6 +2855,7 @@ function stageMessagesActive(
   review = false
 ): StagedAgentMessages {
   const run = runForCaller(caller);
+  assertOwnedWorkerArchiveNotReserved(run?.primeConversationId);
   const from = requireMember(caller);
   if (run && (activeSpawnStages.has(run) || run.transfer)) throw new AgentError('OWNER_TRANSITION_IN_PROGRESS: wait for this run spawn or prime transfer to settle.');
   if (activeFinishStages.has(from)) {
@@ -2844,11 +2998,17 @@ function stageMessagesActive(
     runId: run!.runId,
     messages,
     waking: [...reserved].map((agent) => agent.info.id),
+    wakeConversations: [...new Set([...reserved].map(agent => agent.info.conversationId).filter((id): id is string => !!id))],
     commit: () => {
       if (settled) return;
       settled = true;
       if (!run || !runProjectionStillOwned(run)) return;
       for (const { message } of planned) unpublishedMessages.delete(message);
+      // A durable new assignment supersedes any pending ACK proof for the old finish.
+      for (const agent of reserved) {
+        uncommittedCompletedReportAcks.delete(agent);
+        preparedCompletedReportAcks.delete(agent);
+      }
       // The app's next-step brief starts the reviewer's own limit again (#1832).
       if (review) for (const { to } of planned) if (to.info.reviewer === true) to.info.reviewAskedAt = Date.now();
       for (const recipient of recipients) recount(recipient);
@@ -3027,8 +3187,66 @@ function acknowledgeAgentOffers(
   for (const message of offered) message.ackedAt = now;
   agent.info.delivered += offered.length;
   recount(agent);
-  changed('telemetry');
+  let completedReportAcknowledged = false;
+  if (agent.info.role === 'prime') {
+    const owner = allFamilies().find(family => family.agents.get(agent.info.id) === agent);
+    for (const message of offered) {
+      const worker = owner?.agents.get(message.from);
+      if (!worker || worker.info.role !== 'worker' || !worker.info.result) continue;
+      if (!worker.info.completedReportId || message.id !== worker.info.completedReportId ||
+          worker.info.runId !== agent.info.runId) continue;
+      worker.info.completedReportAckedAt = now;
+      uncommittedCompletedReportAcks.add(worker);
+      preparedCompletedReportAcks.delete(worker);
+      completedReportAcknowledged = true;
+    }
+  }
+  // This ACK now authorizes automatic worker-tab retirement, so its proof must
+  // cross the same critical broker snapshot as the delivery itself.
+  changed(completedReportAcknowledged ? 'critical' : 'telemetry');
   return offered.map((message) => ({ ...message }));
+}
+
+/** The caller must await this fsync-equivalent fence before any worker tab can retire. */
+export async function persistCompletedReportAcksNow(): Promise<boolean> {
+  if (uncommittedCompletedReportAcks.size === 0) return true;
+  const currentProofs = () => [...uncommittedCompletedReportAcks].map(agent => ({ agent,
+    reportId: agent.info.completedReportId, ackedAt: agent.info.completedReportAckedAt }))
+    .filter((proof): proof is { agent: Agent; reportId: string; ackedAt: number } =>
+      typeof proof.reportId === 'string' && proof.reportId.length > 0 &&
+      typeof proof.ackedAt === 'number' && Number.isFinite(proof.ackedAt) && proof.ackedAt > 0);
+  // A concurrent revival temporarily removes the old assignment identity. Its ACK guard
+  // remains attached to the worker until the wake commits or rolls back; a null staged
+  // identity must never consume that pending proof.
+  const pending = currentProofs();
+  if (pending.length === 0) return true;
+  // The first snapshot deliberately omits close authority, even if a debounced write wins
+  // the race or the persistence adapter writes bytes and then rejects. On restart, that
+  // preparatory snapshot must never make a worker eligible for close.
+  const unprepared = pending.filter(({ agent }) => !preparedCompletedReportAcks.has(agent));
+  if (unprepared.length > 0) {
+    if (!(await persistCriticalSwarmNow())) return false;
+    let preparedAny = false;
+    for (const { agent, reportId, ackedAt } of unprepared) {
+      if (!uncommittedCompletedReportAcks.has(agent) || agent.info.completedReportId !== reportId ||
+          agent.info.completedReportAckedAt !== ackedAt) continue;
+      preparedCompletedReportAcks.add(agent);
+      preparedAny = true;
+    }
+    if (preparedAny) changed('critical'); // Publish proven ACK authority only in a *later* durable revision.
+  }
+  const ready = pending.filter(({ agent, reportId, ackedAt }) =>
+    uncommittedCompletedReportAcks.has(agent) && preparedCompletedReportAcks.has(agent) &&
+    agent.info.completedReportId === reportId && agent.info.completedReportAckedAt === ackedAt);
+  if (ready.length === 0) return true;
+  if (!(await persistCriticalSwarmNow())) return false;
+  for (const { agent, reportId, ackedAt } of ready) {
+    if (agent.info.completedReportId === reportId && agent.info.completedReportAckedAt === ackedAt) {
+      uncommittedCompletedReportAcks.delete(agent);
+      preparedCompletedReportAcks.delete(agent);
+    }
+  }
+  return true;
 }
 
 /** Caller-scoped acknowledgement counterpart to {@link offerMessagesForConversation}. */
@@ -3196,6 +3414,7 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     sleptAt: now,
     detachedAt: null,
     result: result.slice(0, MAX_MESSAGE_CHARS),
+    completedReportAckedAt: null,
     revivable: !terminal,
     silenceParked: false,
     silenceRecoveryTurnId: null,
@@ -3254,16 +3473,19 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     PRIME_ID,
     `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${caveat}${capacity}`
   );
+  // The finish receipt is a high-integrity assignment identity, not a short UI message label.
+  report.id = randomUUID();
+  info.completedReportId = report.id;
   return { info, report };
 }
 
 /**
  * Upgrades a finish that is still behind its immediate durability barrier when session
- * accounting proves the worker crossed the 400k ceiling in the meantime.
+ * accounting proves the worker crossed the configured context ceiling in the meantime.
  *
  * The live Agent intentionally stays active until commit, so the staged overlay is the state
  * that is about to become authoritative. Leaving that overlay at sleeping/revivable=true while
- * writing contextTokens>=400k creates a crash snapshot that revives a worker which should be
+ * writing contextTokens at or above the ceiling creates a crash snapshot that revives a worker which should be
  * terminal. Keep the staged report identity stable and update only its projected authority and
  * wording.
  */
@@ -3296,6 +3518,10 @@ function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, dura
   agent.info.sleptAt = info.sleptAt;
   agent.info.detachedAt = null;
   agent.info.result = info.result;
+  agent.info.completedReportId = report.id;
+  agent.info.completedReportAckedAt = null;
+  uncommittedCompletedReportAcks.delete(agent);
+  preparedCompletedReportAcks.delete(agent);
   agent.info.revivable = info.revivable;
   agent.info.silenceParked = false;
   agent.info.silenceRecoveryTurnId = null;
@@ -3398,7 +3624,9 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
 
 /** Plans an explicit worker finish behind its durable acceptance barrier. */
 export function stageFinishAgent(caller: Caller, result: string): StagedFinish {
-  return stageFinish(finishTarget(caller), result);
+  const agent = finishTarget(caller);
+  assertOwnedWorkerArchiveNotReserved(runForAgent(agent)?.primeConversationId);
+  return stageFinish(agent, result);
 }
 
 /**
@@ -3411,6 +3639,7 @@ export function stageFinishAgent(caller: Caller, result: string): StagedFinish {
  */
 export function finishAgent(caller: Caller, result: string): FinishResult {
   const agent = finishTarget(caller);
+  assertOwnedWorkerArchiveNotReserved(runForAgent(agent)?.primeConversationId);
   if (!canStop(agent.info.state)) {
     logInfo(`multi-agent: ${agent.info.id} called finish again after it had already stopped (${agent.info.state})`);
     return { info: { ...agent.info }, report: null, repeat: true };
@@ -3433,6 +3662,7 @@ export function finishAgent(caller: Caller, result: string): FinishResult {
 export function finishWorkerConversation(conversationId: string, result: string): FinishResult | null {
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return null;
+  assertOwnedWorkerArchiveNotReserved(run.primeConversationId);
   const agent = agentForConversationId(conversationId);
   if (!agent || agent.info.role !== 'worker' || !canStop(agent.info.state)) return null;
   return finishAgent({ conversationId }, result);
@@ -3442,6 +3672,7 @@ export function finishWorkerConversation(conversationId: string, result: string)
 export function stageWorkerConversationFinish(conversationId: string, result: string): StagedFinish | null {
   const run = runForConversation(conversationId);
   if (!run || !conversationId) return null;
+  assertOwnedWorkerArchiveNotReserved(run.primeConversationId);
   const agent = agentForConversationId(conversationId);
   if (!agent || agent.info.role !== 'worker' || !canStageFinish(agent)) return null;
   // A settled browser answer is evidence the worker got past the preceding ordinary tool
@@ -3472,6 +3703,7 @@ export function failAgent(
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!run || !agent || agent.info.role !== 'worker' || isOver(agent.info.state)) return null;
+  if (isOwnedWorkerArchiveReserved(run.primeConversationId ?? '')) return null;
   // A final answer/explicit finish is stronger evidence than a concurrent timeout/cleanup.
   // The callers that can legitimately race this path are themselves retryable after the
   // in-flight acceptance barrier settles, so never publish two incompatible terminal reports.
@@ -3666,6 +3898,7 @@ export function sleepWorker(id: string, reason: string, runId?: string): FinishR
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent) return null;
+  if (isOwnedWorkerArchiveReserved(run?.primeConversationId ?? '')) return null;
   return sleepAgent(agent, reason);
 }
 
@@ -3838,7 +4071,7 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
 
 type WorkerAssignment = Pick<
   AgentInfo,
-  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
+  'label' | 'task' | 'result' | 'completedReportAckedAt' | 'completedReportId' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
 >;
 
 /**
@@ -3856,7 +4089,9 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
     result: agent.info.result,
     silenceParked: agent.info.silenceParked,
     silenceRecoveryTurnId: agent.info.silenceRecoveryTurnId,
-    silenceRecoveryRequestOriginMax: agent.info.silenceRecoveryRequestOriginMax
+    silenceRecoveryRequestOriginMax: agent.info.silenceRecoveryRequestOriginMax,
+    completedReportAckedAt: agent.info.completedReportAckedAt,
+    completedReportId: agent.info.completedReportId
   };
   // The prime explicitly names new work; an omitted label preserves the existing name.
   // An old report must not masquerade as the result of the waking assignment. Keep that
@@ -3866,6 +4101,8 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
     .filter((message) => message.ackedAt === null && !message.offeredViaRevival)
     .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
   agent.info.result = null;
+  agent.info.completedReportAckedAt = null;
+  agent.info.completedReportId = null;
   agent.info.state = 'waking';
   // `sleptAt` stays: the worker is still stopped while waking, and that timestamp is what tells
   // a turn the page reports *now* apart from the page replaying the turn that ended before the
@@ -3900,11 +4137,13 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
  */
 export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string): {
   waking: string[];
+  wakeConversations: string[];
   commit: () => void;
   rollback: () => void;
 } {
   const run = scopedRun(runId);
-  if (!run || ids.length === 0) return { waking: [], commit: () => undefined, rollback: () => undefined };
+  if (!run || ids.length === 0) return { waking: [], wakeConversations: [], commit: () => undefined, rollback: () => undefined };
+  assertOwnedWorkerArchiveNotReserved(run.primeConversationId);
   const wanted = new Set(ids);
   const reserved: Array<{ agent: Agent; sleptAt: number | null; assignment: WorkerAssignment }> = [];
   for (const agent of run.agents.values()) {
@@ -3929,14 +4168,20 @@ export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string
     const assignment = beginRevival(agent);
     reserved.push({ agent, sleptAt, assignment });
   }
-  if (reserved.length === 0) return { waking: [], commit: () => undefined, rollback: () => undefined };
+  if (reserved.length === 0) return { waking: [], wakeConversations: [], commit: () => undefined, rollback: () => undefined };
   changed();
   let settled = false;
   return {
     waking: reserved.map(({ agent }) => agent.info.id),
+    wakeConversations: [...new Set(reserved.map(({ agent }) => agent.info.conversationId).filter((id): id is string => !!id))],
     commit: () => {
       if (settled) return;
       settled = true;
+      // Only a durable accepted wake supersedes the prior finish's ACK proof.
+      for (const { agent } of reserved) {
+        uncommittedCompletedReportAcks.delete(agent);
+        preparedCompletedReportAcks.delete(agent);
+      }
       changed('telemetry');
     },
     rollback: () => {
@@ -3967,6 +4212,7 @@ export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string
 export function requestWorkerRevivals(ids: readonly string[], runId?: string): number {
   const run = scopedRun(runId);
   if (!run || ids.length === 0) return 0;
+  assertOwnedWorkerArchiveNotReserved(run.primeConversationId);
   const wanted = new Set(ids);
   const owed = pendingWorkerRevivals().filter((revival) => revival.runId === run.runId && wanted.has(revival.id));
   if (owed.length === 0) return 0;
@@ -3990,6 +4236,7 @@ export function noteWorkerRevived(
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || agent.info.state !== 'waking') return false;
+  if (isOwnedWorkerArchiveReserved(run?.primeConversationId ?? '')) return false;
   if (!conversationId || agent.info.conversationId !== conversationId) {
     logWarn(`multi-agent: refused a revival ack for ${id} naming conversation ${conversationId}`);
     return false;
@@ -4112,6 +4359,7 @@ export function failWorkerRevival(id: string, why: string, runId?: string, optio
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || agent.info.state !== 'waking') return null;
+  if (isOwnedWorkerArchiveReserved(run?.primeConversationId ?? '')) return null;
   const chat = agent.info.conversationId ?? id;
   if (options.transient) {
     const retries = (transientWakeRetries.get(chat) ?? 0) + 1;
@@ -4364,6 +4612,7 @@ export function noteAgentAlive(
   source: 'call' | 'page' | 'turn' | 'output' = 'call',
   at = Date.now()
 ): AliveResult | null {
+  if (conversationId && isOwnedWorkerArchiveReserved(conversationId)) return null;
   const primeRuns = conversationId ? [...runs.values()].filter(owner => owner.primeConversationId === conversationId) : [];
   if (primeRuns.length) {
     let revived = false;
@@ -4618,7 +4867,7 @@ export function sleepSilentWorkers(
       if (outcome.info.state === 'sleeping') {
         // Remember that this stop came only from silence, independently of whether recorder state
         // currently names the response. The optional exact turn id is latent provenance below the
-        // ceiling; if delayed token accounting later crosses 400k, silenceParked prevents the
+        // ceiling; if delayed token accounting later crosses the ceiling, silenceParked prevents the
         // accounting edge from turning this ambiguous stop into a terminal verdict.
         agent.info.silenceParked = true;
         agent.info.silenceRecoveryTurnId = recoveryTurnId;
@@ -4678,6 +4927,7 @@ export function cancelPrimeTransfer(conversationId: string): void {
  * leaves the handover open, so a retry is still possible.
  */
 export function freezePrimeTransfer(fromConversationId: string): 'absent' | 'unavailable' | 'frozen' {
+  assertOwnedWorkerArchiveNotReserved(fromConversationId);
   const owned = allFamilies().filter(owner => owner.primeConversationId === fromConversationId);
   if (!owned.length) return 'absent';
   if (owned.some(owner => owner.transfer?.from !== fromConversationId || !owner.agents.has(PRIME_ID))) return 'unavailable';
@@ -4704,6 +4954,7 @@ export function thawPrimeTransfer(fromConversationId: string): void {
  */
 export function commitPrimeTransfer(fromConversationId: string, toConversationId: string): boolean {
   if (!fromConversationId || !toConversationId || fromConversationId === toConversationId) return false;
+  if (ownedWorkerArchiveReservations.has(fromConversationId) || ownedWorkerArchiveReservations.has(toConversationId)) return false;
   const owned = allFamilies().filter(owner => owner.primeConversationId === fromConversationId);
   if (!owned.length || owned.some(owner => owner.transfer?.from !== fromConversationId ||
     !owner.agents.has(PRIME_ID) || conversationOwnedOutside(owner.agents, fromConversationId, toConversationId))) return false;
@@ -4790,19 +5041,30 @@ export function closableWorkerConversations(keep: number): string[] {
   return stopped.slice(0, surplus).map((entry) => entry.conversationId);
 }
 
-/** One-time archive migration: only a verified completed assignment, with no inbox debt. */
-export function completedIdleWorkerConversations(): string[] {
-  const conversations = new Set<string>();
+/** Verified completed workers, including parked runs recovered after an app restart. */
+export function completedIdleWorkerAssignments(): Array<{ conversationId: string; completedAt: number }> {
+  const conversations = new Map<string, number>();
   for (const owner of [...runs.values(), ...dormantRuns.values()]) {
     for (const agent of owner.agents.values()) {
       const info = agent.info;
       if (info.role !== 'worker' || !info.conversationId || unpublishedAgents.has(agent) ||
           (info.state !== 'sleeping' && info.state !== 'finished') ||
-          !info.result?.trim() || info.silenceParked || info.pending > 0 || info.awaitingAck > 0) continue;
-      conversations.add(info.conversationId);
+          !info.result?.trim() || !info.completedReportId || !info.completedReportAckedAt ||
+          uncommittedCompletedReportAcks.has(agent) || info.silenceParked ||
+          info.pending > 0 || info.awaitingAck > 0) continue;
+      // A late heartbeat is not another finish: use only the last committed finish timestamp.
+      const completedAt = Math.max(info.finishedAt ?? 0, info.sleptAt ?? 0);
+      // A timestamp of zero is not trustworthy evidence for an idle-duration cutoff.
+      if (completedAt <= 0) continue;
+      conversations.set(info.conversationId, Math.max(conversations.get(info.conversationId) ?? 0, completedAt));
     }
   }
-  return [...conversations];
+  return [...conversations].map(([conversationId, completedAt]) => ({ conversationId, completedAt }));
+}
+
+/** Existing settings migration also uses the same verified worker eligibility. */
+export function completedIdleWorkerConversations(): string[] {
+  return completedIdleWorkerAssignments().map(worker => worker.conversationId);
 }
 
 /** Any dormant worker conversation remains an identity fence, reusable or terminal. */
@@ -4876,6 +5138,7 @@ function stateForAgents(agents: Map<string, Agent>, running: boolean, retainedHi
 export function swarmState(runId?: string): SwarmState {
   const visible = [...runs.values()].filter(r => !unpublishedRuns.has(r) && (runId === undefined || r.runId === runId));
   return { enabled: getConfig().multiAgent.enabled, running: visible.length > 0, retainedHistory: dormantRuns.size > 0,
+    ...(runId === undefined ? { workerLoopDiagnostics: workerLoopRejectionDiagnostics() } : {}),
     retainedWorkers: [...dormantRuns.values()].filter(r => runId === undefined || answersTo(r, runId))
       .flatMap(r => stateForAgents(r.agents, false).agents.filter(agent => agent.role === 'worker')),
     agents: visible.flatMap(r => stateForAgents(r.agents, true).agents) };
@@ -5074,6 +5337,7 @@ export function bindConversation(id: string, conversationId: string, runId?: str
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || agent.info.role !== 'worker' || hasStopped(agent.info.state)) return false;
+  if (isOwnedWorkerArchiveReserved(run?.primeConversationId ?? '')) return false;
   if (unpublishedAgents.has(agent)) return false;
   const bound = activateWorker(agent, conversationId);
   if (bound && run) bindAgentWorkspace(id, conversationId, run.runId);
@@ -5581,12 +5845,16 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
               finishedAt: finish.info.finishedAt,
               sleptAt: finish.info.sleptAt,
               result: finish.info.result,
+              completedReportId: finish.report.id,
+              completedReportAckedAt: null,
               revivable: finish.info.revivable,
               silenceParked: finish.info.silenceParked,
               silenceRecoveryTurnId: finish.info.silenceRecoveryTurnId,
               silenceRecoveryRequestOriginMax: finish.info.silenceRecoveryRequestOriginMax
             }
           : { ...agent.info };
+      if (uncommittedCompletedReportAcks.has(agent) && (!includeUnpublished || !preparedCompletedReportAcks.has(agent)))
+        info.completedReportAckedAt = null;
       const finishAcknowledged =
         includeUnpublished && finish && !finish.settled && finish.run.agents === agents
           ? new Set(finish.acknowledgedMessageIds)
@@ -5638,6 +5906,8 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   unpublishedRuns.clear();
   activeSpawnStages.clear();
   activeFinishStages.clear();
+  uncommittedCompletedReportAcks.clear();
+  preparedCompletedReportAcks.clear();
   criticalMutationRevision = 0;
   persistedCriticalRevision = 0;
   criticalPersistFlight = null;
@@ -5932,6 +6202,10 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
 
 /** Test seam: forgets everything without touching disk. */
 export function resetAgentsForTests(): void {
+  clearWorkerLoopRejections();
+  uncommittedCompletedReportAcks.clear();
+  preparedCompletedReportAcks.clear();
+  ownedWorkerArchiveReservations.clear();
   requestOwnerEpoch++;
   requestOwnerRecovery = null;
   requestOwnerRecoveryAgain = false;

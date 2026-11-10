@@ -1,9 +1,11 @@
+import { registerMarkspanelProtectedIpc } from '../markspanel-ipc-guard.js';
 /**
  * Renderer access to CLIProxyAPI management (Chat Marks, Settings > Modules > CLIProxyAPI).
  * The management password and API keys travel in one direction only: the renderer can write
  * the password, and sees API keys as id + last four characters.
  */
-import { ipcMain, type BrowserWindow } from 'electron';
+import { type BrowserWindow } from 'electron';
+import { requireMarksFeature } from '../platform.js';
 import { z } from 'zod';
 import { markspanelAccessBlocked } from '../markspanel-auth.js';
 import { setSecret } from '../secrets.js';
@@ -98,12 +100,13 @@ export function registerCliProxyIpc(getWindow: () => BrowserWindow | null): void
     const target = getWindow();
     if (target && !target.isDestroyed()) target.webContents.send('marksCliProxy:progress', next);
   };
-  ipcMain.handle('marksCliProxy:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksCliProxy:request', async (event, payload: unknown) => {
     try {
       if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out');
       const target = getWindow();
       if (!target || target.isDestroyed() || event.sender !== target.webContents || event.senderFrame !== target.webContents.mainFrame) throw new Error('Window not authorized');
       const input = request.parse(payload);
+      if (input.action !== 'status') requireMarksFeature('cliproxy');
       switch (input.action) {
         case 'status': return { ok: true, data: await cliProxyStatus(input.refresh) };
         case 'setManagementKey':

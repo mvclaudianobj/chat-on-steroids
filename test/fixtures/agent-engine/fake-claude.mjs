@@ -37,6 +37,15 @@ async function play(text) {
     process.exit(3);
   }
   if (text === 'fail') { result({ subtype: 'error_during_execution', is_error: true, result: '', errors: ['API Error: 529 overloaded'] }); return; }
+  if (text === 'fail-after-consent' || text === 'exit-after-consent') {
+    const input = { command: 'echo consent-only' };
+    assistant([{ type: 'tool_use', id: 'toolu_fault', name: 'Bash', input }]);
+    await ask('req-fault', { tool_name: 'Bash', input, tool_use_id: 'toolu_fault' });
+    await new Promise(resolve => setTimeout(resolve, Number(process.env.FAKE_CLAUDE_TERMINAL_DELAY_MS ?? 600)));
+    if (text === 'exit-after-consent') { process.stderr.write('fatal: synthetic exit after approval\n'); process.exit(3); }
+    result({ subtype: 'error_during_execution', is_error: true, errors: ['synthetic failed result'] });
+    return;
+  }
   if (text === 'plain') { delta('Hi'); delta(' there.'); assistant([{ type: 'text', text: 'Hi there.' }]); result(); return; }
   if (text === 'full') {
     delta('Let me run'); delta(' the tests.');
@@ -82,6 +91,24 @@ async function play(text) {
     assistant([{ type: 'tool_use', id: 'toolu_h', name: 'Bash', input: { command: 'sleep 100' } }]);
     // Waits until the host answers or interrupts (the interrupt answers it with null).
     await ask('req-h', { tool_name: 'Bash', input: { command: 'sleep 100' }, tool_use_id: 'toolu_h' });
+    return;
+  }
+  if (text === 'reuse-request') {
+    assistant([{ type: 'tool_use', id: 'toolu_original', name: 'Bash', input: { command: 'echo original' } }]);
+    out({ type: 'control_request', request_id: 'req-reused', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo original' }, tool_use_id: 'toolu_original' } });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assistant([{ type: 'tool_use', id: 'toolu_replacement', name: 'Bash', input: { command: 'echo replacement' } }]);
+    out({ type: 'control_request', request_id: 'req-reused', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo replacement' }, tool_use_id: 'toolu_replacement' } });
+    return;
+  }
+  if (text === 'reuse-immediate') {
+    out({ type: 'control_request', request_id: 'req-fast', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo first' }, tool_use_id: 'toolu_first' } });
+    out({ type: 'control_request', request_id: 'req-fast', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo second' }, tool_use_id: 'toolu_second' } });
+    return;
+  }
+  if (text === 'mcp-permission') {
+    await ask('req-mcp', { tool_name: 'mcp__docs__search', input: { query: 'test' }, tool_use_id: 'toolu_mcp' });
+    result();
     return;
   }
   delta(`echo: ${text}`);

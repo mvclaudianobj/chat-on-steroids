@@ -168,6 +168,52 @@ beforeEach(async () => {
 });
 
 describe('silence after a confirmed assistant-error repair', () => {
+  it('does not recover a persisted old conversation that this recorder no longer watches', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const other = 'e0e00003-2222-4222-8222-222222222222';
+      const response = await request('POST', '/events', { body: {
+        conversationId: other, events: [
+          { kind: 'user_message', time: Date.now(), messageId: 'historic-question', text: 'Old work' },
+          { kind: 'turn_start', time: Date.now(), turnId: 'old-turn' }
+        ]
+      } });
+      expect(response.status).toBe(200);
+      expect(await findSessionByConversation(other)).not.toBeNull();
+      // Session metadata outlives a recorder reset. It must not itself authorize repairs.
+      resetRecorderForTests();
+      resetBridgeForTests();
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS + 10);
+      await sweepStaleSwarm(Date.now());
+      expect((await request('GET', '/status')).body.repairs ?? []).toEqual([]);
+      expect((await findSessionByConversation(other))?.conversationId).toBe(other);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('restores a lost volatile watch from an open MCP turn and retains its original deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      await events([
+        { kind: 'user_message', time: Date.now(), messageId: 'watch-question', text: 'Continue checking the code' },
+        { kind: 'turn_start', time: Date.now(), turnId: TURN }
+      ]);
+      await attributedCall();
+      const session = await findSessionByConversation(CHAT);
+      expect(session?.activeTurnId).toBe(TURN);
+      expect((await readEvents(session!.id)).some(row => row.kind === 'turn_end')).toBe(false);
+      resetBridgeForTests(); // Simulates losing the in-memory activity grant.
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS + 10);
+      await sweepStaleSwarm(Date.now());
+      const silence = await maintenance();
+      expect(silence).toMatchObject({ conversationId: CHAT, reason: 'silence' });
+      // A second sweep cannot grant another fresh silence window for the same turn.
+      await sweepStaleSwarm(Date.now());
+      expect((await readEvents(session!.id)).filter(row => row.kind === 'turn_end')).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('still queues the silence reload when the same turn never ends', async () => {
     vi.useFakeTimers();
     try {

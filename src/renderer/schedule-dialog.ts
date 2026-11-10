@@ -47,15 +47,19 @@ export function initScheduleDialog(
   const option = (label: string, value: string) => { const node = document.createElement('option'); node.value = value; node.textContent = label; return node; };
   // The lists are written in the chosen language each time the dialog opens.
   function fillChoices(): void {
-    every.replaceChildren(...Array.from({ length: 24 }, (_, index) => option(tn('{0} hour', '{0} hours', index + 1), String(index + 1))));
     // Monday first, as most calendars here; the value stays Date#getDay's (0 is Sunday).
     const names = new Intl.DateTimeFormat(currentLanguage(), { weekday: 'long' });
     day.replaceChildren(...[1, 2, 3, 4, 5, 6, 0].map(weekday => option(names.format(new Date(2024, 0, 7 + weekday)), String(weekday))));
     $('scheduleZone').textContent = t("Times are this computer's ({0}).", [Intl.DateTimeFormat().resolvedOptions().timeZone]);
   }
   function showFields(): void {
-    $('scheduleEveryField').hidden = repeat.value !== 'hours';
-    $('scheduleAtField').hidden = repeat.value === 'hours';
+    const timed = repeat.value === 'minutes' || repeat.value === 'hours';
+    const selectedEvery = every.value;
+    $('scheduleEveryField').hidden = !timed;
+    $('scheduleAtField').hidden = timed;
+    every.replaceChildren(...Array.from({ length: repeat.value === 'minutes' ? 60 : 24 }, (_, index) =>
+      option(repeat.value === 'minutes' ? tn('{0} minute', '{0} minutes', index + 1) : tn('{0} hour', '{0} hours', index + 1), String(index + 1))));
+    every.value = selectedEvery || (repeat.value === 'minutes' ? '1' : '2');
     $('scheduleDayField').hidden = repeat.value !== 'weekly';
     $('scheduleUntilField').hidden = untilKind.value !== 'date';
   }
@@ -64,6 +68,7 @@ export function initScheduleDialog(
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   };
   function chosenRepeat(): ScheduleRepeat {
+    if (repeat.value === 'minutes') return { kind: 'minutes', every: Number(every.value) };
     if (repeat.value === 'hours') return { kind: 'hours', every: Number(every.value) };
     if (repeat.value === 'weekly') return { kind: 'weekly', day: Number(day.value), at: at.value };
     return { kind: repeat.value === 'daily' ? 'daily' : 'weekdays', at: at.value };
@@ -136,8 +141,9 @@ export function initScheduleDialog(
     text.value = existing?.text ?? draftText.trim();
     const kind = existing?.repeat.kind ?? 'weekdays';
     repeat.value = kind;
-    every.value = String(existing?.repeat.kind === 'hours' ? existing.repeat.every : 2);
-    at.value = existing && existing.repeat.kind !== 'hours' ? existing.repeat.at : '09:00';
+    every.value = String(existing && (existing.repeat.kind === 'hours' || existing.repeat.kind === 'minutes') ? existing.repeat.every : 2);
+    at.value = existing && (existing.repeat.kind === 'daily' || existing.repeat.kind === 'weekdays' || existing.repeat.kind === 'weekly')
+      ? existing.repeat.at : '09:00';
     day.value = String(existing?.repeat.kind === 'weekly' ? existing.repeat.day : 1);
     untilKind.value = existing?.until ? 'date' : 'forever';
     until.value = existing?.until ? dateOf(existing.until) : '';

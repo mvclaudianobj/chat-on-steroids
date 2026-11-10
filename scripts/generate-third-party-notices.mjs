@@ -109,6 +109,20 @@ for (const entry of catalogLicenses) {
     notices.push(`--- ${notice.file} ---`, bytes.toString('utf8'), '');
   }
 }
+// Optional Mesh-LLM is acquired at runtime, not bundled. Preserve its reviewed
+// source/license status and the checked-in notice in every generated inventory.
+const meshNotice = await fs.readFile(path.join(root, 'docs/licenses/mesh-llm-v0.77.0/NOTICE'), 'utf8');
+const meshLicenseAudit = await fs.readFile(path.join(root, 'docs/licenses/mesh-llm-v0.77.0/LICENSE-AUDIT.md'), 'utf8');
+notices.push('='.repeat(80), 'Mesh-LLM v0.77.0 - optional local inference executable (NOT ENABLED)',
+  'Source: https://github.com/Mesh-LLM/mesh-llm/tree/v0.77.0',
+  'Packaging provenance: https://github.com/Mesh-LLM/mesh-packaging/releases/tag/packaging-v0.77.0',
+  'Upstream source commit: 4ae1ace57dbbe28d0c3d10a05ee542328e8e64e7',
+  'Pinned asset: mesh-llm-v0.77.0-x86_64-unknown-linux-gnu.tar.gz',
+  'Publisher-reported SHA-256: 775ee7611a99da18b14cb2eebe81a8e278b83809273ea70a27c898304fc12940',
+  'Declared project license: Apache-2.0 (project-level only; not a complete license inventory for the pinned binary).',
+  'Required copyright and attribution for native/runtime components in the exact asset remain unverified; installation and execution stay disabled.',
+  '', '--- Mesh-LLM NOTICE ---', meshNotice.trimEnd(), '',
+  '--- Mesh-LLM license audit and redistribution gate ---', meshLicenseAudit.trimEnd(), '');
 // Each CI host inventories its own optional native packages. Packaging regenerates the
 // shipped file on that host; comparing against another platform's text is not meaningful.
 if (!process.argv.includes('--check')) await fs.writeFile(path.join(root, 'THIRD-PARTY-NOTICES.txt'), notices.join('\n'));

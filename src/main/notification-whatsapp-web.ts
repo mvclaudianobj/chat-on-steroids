@@ -37,7 +37,8 @@ function inboundNumber(key: { remoteJid?: string | null; remoteJidAlt?: string |
   const primary = key.remoteJid ?? '';
   if (key.participant || key.participantAlt || !/^(?:\d{1,32})@lid$|^(?:\d{8,15})@s\.whatsapp\.net$/.test(primary)) { tally('nonDirect'); return null; }
   const pn = primary.endsWith('@lid') ? key.remoteJidAlt ?? '' : primary;
-  const match = /^(\d{8,15})@s\.whatsapp\.net$/.exec(pn);
+  // Baileys does not strip the device suffix from the alternate JID.
+  const match = /^(\d{8,15})(?::\d+)?@s\.whatsapp\.net$/.exec(pn);
   if (!match) { tally(primary.endsWith('@lid') ? 'lidWithoutPn' : 'invalidPn'); return null; }
   return match[1]!;
 }
@@ -92,10 +93,54 @@ let wantConnection = false;
 let connecting: Promise<void> | null = null;
 let disconnecting: Promise<void> | null = null;
 let saving: Promise<void> = Promise.resolve();
+// A reconnect can close socket A, open B and close B before A's asynchronous
+// close settles. Never mistake the last close for proof that *all* sockets died.
+const pendingSocketCloses = new Set<Promise<void>>();
+let socketCloseUncertain = false;
+let storageSaveUncertain = false;
 let retryCount = 0;
 let qrDeadline: ReturnType<typeof setTimeout> | null = null;
 let qrRefreshDeadline: ReturnType<typeof setTimeout> | null = null;
 let inbound: ((number: string, messageId: string, text: string) => Promise<void>) | null = null;
+const recentOutbound = new Set<string>();
+/** User part of a JID on one server, without device/agent suffix. */
+function jidUser(jid: string | null | undefined, server: 's.whatsapp.net' | 'lid'): string | null {
+  const match = /^(\d{1,32})(?::\d+)?@(s\.whatsapp\.net|lid)$/.exec(jid ?? '');
+  return match && match[2] === server ? match[1]! : null;
+}
+/**
+ * The account's own self-chat ("message yourself") is the only chat whose fromMe
+ * messages may carry a command. WhatsApp addresses it by the own PN *or* the own
+ * LID; both identities come from the paired credentials, never from the message.
+ * Returns the own PN digits (the notification destination identity) or null.
+ */
+function selfChatNumber(key: { remoteJid?: string | null; participant?: string | null },
+  me: { id?: string; lid?: string } | undefined): string | null {
+  const pn = jidUser(me?.id, 's.whatsapp.net');
+  if (!pn || !/^\d{8,15}$/.test(pn) || key.participant) return null;
+  const chatPn = jidUser(key.remoteJid, 's.whatsapp.net');
+  const chatLid = jidUser(key.remoteJid, 'lid');
+  const ownLid = jidUser(me?.lid, 'lid') ?? jidUser(me?.id, 'lid');
+  return chatPn === pn || (!!chatLid && chatLid === ownLid) ? pn : null;
+}
+type MessageContent = { conversation?: string | null; extendedTextMessage?: { text?: string | null } | null } & Record<string, unknown>;
+/** Same wrappers Baileys' normalizeMessageContent unwraps (ephemeral, view-once, edited...). */
+function messageText(message: unknown): string {
+  let content = message as MessageContent | null | undefined;
+  for (let depth = 0; depth < 5 && content; depth++) {
+    const inner = (['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension',
+      'documentWithCaptionMessage', 'editedMessage', 'deviceSentMessage'] as const)
+      .map(name => (content![name] as { message?: MessageContent } | undefined)?.message).find(Boolean);
+    if (!inner) break;
+    content = inner;
+  }
+  const text = content?.conversation ?? content?.extendedTextMessage?.text ?? '';
+  return typeof text === 'string' ? text : '';
+}
+function approvalReply(text: string): 'approve' | 'deny' | null {
+  const match = /^\/?(aprovar|negar)\s+\d{1,4}$/iu.exec(text.trim());
+  return match ? (match[1]!.toLowerCase() === 'aprovar' ? 'approve' : 'deny') : null;
+}
 /** The main process installs a single owner-gated handler; the socket itself grants no authority. */
 export function setWhatsAppWebInbound(handler: typeof inbound): void { inbound = handler; }
 const FIRST_QR_VALIDITY_MS = 65_000;
@@ -147,12 +192,22 @@ function closeSocket(): void {
     previous.ev.removeAllListeners('messages.upsert');
     previous.ev.removeAllListeners('messages.update');
     // Baileys 7 closes asynchronously; never leave an unhandled rejection on a stale socket.
-    try { void Promise.resolve(previous.ws.close()).catch(() => undefined); } catch { /* Socket already closed. */ }
+    try {
+      const closing = Promise.resolve(previous.ws.close());
+      const tracked = closing.then(
+        () => { pendingSocketCloses.delete(tracked); },
+        () => { socketCloseUncertain = true; pendingSocketCloses.delete(tracked); }
+      );
+      pendingSocketCloses.add(tracked);
+    } catch {
+      socketCloseUncertain = true;
+    }
   }
   // A new Baileys socket cannot attest delivery for message IDs owned by
   // the old socket. Do not preserve misleading delivery statuses across reconnects.
   deliveryByMessage.clear();
   latestByRecipient.clear();
+  recentOutbound.clear();
   for (const key of Object.keys(deliveryCounts) as DeliveryPhase[]) deliveryCounts[key] = 0;
 }
 function scheduleReconnect(): void {
@@ -202,18 +257,44 @@ async function connect(): Promise<void> {
     if (epoch !== generation) return;
     tally('batches');
     if (status.state !== 'connected') { tally('notLive'); return; }
-    if (type !== 'notify') { tally('history'); return; }
-    if (!inbound) { tally('noHandler'); return; }
+    if (type !== 'notify') {
+      tally('history');
+      // Offline/history replays are never commands; record only that a self command was skipped.
+      if (messages.some(item => item.key.fromMe && selfChatNumber(item.key, state.creds.me) && approvalReply(messageText(item.message)))) {
+        logInfo('WhatsApp inbound: ignored (not-live-history)');
+      }
+      return;
+    }
+    if (!inbound) { tally('noHandler'); logInfo('WhatsApp inbound: ignored (no-handler)'); return; }
     for (const item of messages) {
-      if (item.key.fromMe) { tally('own'); continue; }
-      if (!item.key.id) { tally('invalidText'); continue; }
-      const number = inboundNumber(item.key);
-      if (!number) continue;
-      const content = item.message?.ephemeralMessage?.message ?? item.message;
-      const text = content?.conversation ?? content?.extendedTextMessage?.text ?? '';
-      if (!text.trim() || text.length > 5000) { tally('invalidText'); continue; }
+      const id = item.key.id;
+      const text = messageText(item.message);
+      const command = approvalReply(text);
+      // Redacted trail: direction, reason and command kind only, never text, ids or numbers.
+      const ignore = (reason: InboundReason, why: string, log: boolean): void => {
+        tally(reason);
+        if (log || command) logInfo(`WhatsApp inbound: ignored (${why})`);
+      };
+      let number: string | null;
+      if (item.key.fromMe) {
+        if (id && recentOutbound.has(id)) { ignore('own', 'own-outbound', false); continue; }
+        number = selfChatNumber(item.key, state.creds.me);
+        // fromMe to anybody else (or in a group) is the owner's own conversation, not a command.
+        if (!number) { ignore('own', 'own-other-chat', false); continue; }
+        if (!id) { ignore('invalidText', 'no-id', true); continue; }
+        if (!text.trim()) { ignore('invalidText', 'self-no-text', true); continue; }
+        // Self-chat also holds the app's own notices and the owner's notes: only an exact command.
+        if (!command) { ignore('own', 'self-not-command', false); continue; }
+      } else {
+        if (!id) { ignore('invalidText', 'no-id', false); continue; }
+        number = inboundNumber(item.key);
+        if (!number) { if (command) logInfo('WhatsApp inbound: ignored (non-direct-or-unresolved)'); continue; }
+        if (!text.trim() || text.length > 5000) { ignore('invalidText', 'no-text', false); continue; }
+      }
+      // Ordinary direct chat from other people is only counted; the owner's channel traffic is logged.
+      if (item.key.fromMe || command) logInfo(`WhatsApp inbound: received (${item.key.fromMe ? 'self' : 'direct'}, ${command ?? 'text'})`);
       tally('dispatched');
-      void inbound(number, item.key.id, text).catch(() => { tally('handlerFailed'); });
+      void inbound(number, id, text).catch(() => { tally('handlerFailed'); });
     }
   });
   active.ev.on('messages.update', updates => {
@@ -251,6 +332,7 @@ async function connect(): Promise<void> {
       // races, never permission failures, disk I/O errors or symlinks.
       await secureAuthMetadata(dir);
     }).catch(() => {
+      storageSaveUncertain = true;
       if (epoch === generation) status = { state: 'error', reason: 'storage_unavailable', stage: 'storage' };
     });
   });
@@ -337,6 +419,10 @@ export async function sendWhatsAppWeb(number: string, message: string): Promise<
   if (!wantConnection || !socket || status.state !== 'connected') throw new Error('WhatsApp Web disconnected');
   if (!/^\d{8,15}$/.test(number)) throw new Error('Invalid WhatsApp number');
   const sent = await socket.sendMessage(`${number}@s.whatsapp.net`, { text: message });
+  if (sent?.key?.id) {
+    recentOutbound.add(sent.key.id);
+    if (recentOutbound.size > 256) recentOutbound.delete(recentOutbound.values().next().value!);
+  }
   setDelivery(number, sent?.key?.id ?? null, sent?.key?.id ? 'accepted' : 'untracked');
 }
 /** Reserved for Jarvis once an actual MP3 is produced; never synthesize/claim audio here. */
@@ -349,11 +435,21 @@ export async function sendWhatsAppWebMp3(number: string, audio: Buffer): Promise
   }
   await socket.sendMessage(`${number}@s.whatsapp.net`, { audio, mimetype: 'audio/mpeg', ptt: false });
 }
-export async function stopWhatsAppWeb(): Promise<void> {
+/** Strict auth suspension cannot report safe while a socket or credential write is uncertain. */
+export async function stopWhatsAppWeb(options: { strict?: boolean } = {}): Promise<void> {
   wantConnection = false; ++generation; closeSocket();
-  if (connecting) await bounded(connecting.catch(() => undefined), SETUP_IO_TIMEOUT_MS, 'unknown').catch(() => undefined);
-  await bounded(saving.catch(() => undefined), SETUP_IO_TIMEOUT_MS, 'storage_unavailable').catch(() => undefined);
+  let uncertain = false;
+  if (connecting) {
+    try { await bounded(connecting, SETUP_IO_TIMEOUT_MS, 'unknown'); }
+    catch { uncertain = true; }
+  }
+  try { await bounded(saving, SETUP_IO_TIMEOUT_MS, 'storage_unavailable'); }
+  catch { uncertain = true; }
+  await Promise.all([...pendingSocketCloses]);
   status = { state: 'disconnected' };
+  if (options.strict && (uncertain || socketCloseUncertain || storageSaveUncertain || socket !== null || wantConnection)) {
+    throw new Error('WhatsApp teardown not confirmed; authentication recovery must terminate the process');
+  }
 }
 export async function resumeWhatsAppWeb(): Promise<void> {
   if (wantConnection || status.state === 'connected' || status.state === 'connecting' || status.state === 'qr') {

@@ -42,6 +42,13 @@ describe('next run', () => {
     expect(across - local('2026-10-25T00:20:00')).toBeLessThanOrEqual(2 * 3600_000);
   });
 
+  it('runs minute loops from their creation time at intervals from one to sixty minutes', () => {
+    const loop = schedule({ kind: 'minutes', every: 5 }, { createdAt: local('2026-10-24T08:02:00') });
+    expect(at(nextRunAfter(loop, local('2026-10-24T08:04:59'))!)).toBe('2026-10-24 08:07');
+    expect(at(nextRunAfter(loop, local('2026-10-24T08:07:00'))!)).toBe('2026-10-24 08:12');
+    expect(dueRun(loop, local('2026-10-24T08:07:30'))).toEqual({ dueAt: local('2026-10-24T08:07:00'), late: false });
+  });
+
   it('runs a time the spring change skips at the first minute after it', () => {
     // 2027-03-28: clocks go from 02:00 to 03:00 in Berlin; 02:30 does not exist that day.
     const night = schedule({ kind: 'daily', at: '02:30' });
@@ -112,6 +119,10 @@ describe('due run', () => {
 
 describe('valid schedule', () => {
   it('accepts the four kinds and refuses what cannot run', () => {
+    expect(validSchedule({ kind: 'minutes', every: 1 })).toBe(true);
+    expect(validSchedule({ kind: 'minutes', every: 60 })).toBe(true);
+    expect(validSchedule({ kind: 'minutes', every: 0 })).toBe(false);
+    expect(validSchedule({ kind: 'minutes', every: 61 })).toBe(false);
     expect(validSchedule({ kind: 'hours', every: 1 })).toBe(true);
     expect(validSchedule({ kind: 'hours', every: 0.5 })).toBe(false); // shorter than an hour
     expect(validSchedule({ kind: 'hours', every: 25 })).toBe(false);

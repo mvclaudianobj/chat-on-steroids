@@ -6,7 +6,8 @@
 import { z } from 'zod';
 import { readDurable, writeDurableNow } from '../durable.js';
 import { getSecret, hasSecret, setSecret, secureStorageStatus, storedSecretsUnreadable } from '../secrets.js';
-import { resolveApiChatBaseUrl } from './client.js';
+import { isMeshApiEndpoint, resolveApiChatBaseUrl } from './client.js';
+import { meshApiToken } from '../mesh-llm.js';
 import {
   API_CHAT_EFFORTS, DEFAULT_API_CHAT_ENDPOINT, MAX_FAVORITE_MODELS, MAX_RECENT_MODELS,
   type ApiChatSettings, type ApiChatStatus, type ApiModelAvailability
@@ -106,9 +107,13 @@ export function noteKeyRequired(endpoint: string): void {
 export async function apiChatStatus(): Promise<ApiChatStatus> {
   const settings = await apiChatSettings();
   const before = await secureStorageStatus();
-  const hasKey = before.available && !storedSecretsUnreadable() && await hasSecret(API_CHAT_KEY);
+  const hasKey = isMeshApiEndpoint(settings.endpoint)
+    ? meshApiToken() !== null
+    : before.available && !storedSecretsUnreadable() && await hasSecret(API_CHAT_KEY);
   const after = await secureStorageStatus();
-  const keyPresence = !before.available || !after.available || storedSecretsUnreadable() ? 'unavailable' : hasKey ? 'saved' : 'absent';
+  const keyPresence = isMeshApiEndpoint(settings.endpoint)
+    ? hasKey ? 'saved' : 'absent'
+    : !before.available || !after.available || storedSecretsUnreadable() ? 'unavailable' : hasKey ? 'saved' : 'absent';
   return {
     ...settings,
     hasKey: keyPresence === 'saved',
@@ -126,6 +131,19 @@ export async function setApiChatKey(value: unknown): Promise<void> {
 
 export function apiChatKey(): Promise<string | null> {
   return getSecret(API_CHAT_KEY);
+}
+
+export function resolveApiChatCredential(endpoint: string, cliProxyKey: string | null, meshToken: string | null): string | null {
+  if (!isMeshApiEndpoint(endpoint)) return cliProxyKey;
+  if (!meshToken) throw new Error('Local Mesh-LLM is not running; no credential was sent.');
+  return meshToken;
+}
+
+/** Provider-scoped credential for API chat requests; CLIProxy management keeps apiChatKey(). */
+export async function apiChatCredential(requestEndpoint?: string): Promise<string | null> {
+  const endpoint = requestEndpoint ?? (await apiChatSettings()).endpoint;
+  if (isMeshApiEndpoint(endpoint)) return resolveApiChatCredential(endpoint, null, meshApiToken());
+  return apiChatKey();
 }
 
 export function resetApiChatSettingsForTests(): void {

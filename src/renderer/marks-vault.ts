@@ -1,3 +1,4 @@
+import { createDecisionModal, presentDecisionModal } from './decision-modal.js';
 /** Vault administration stays in a human-only Settings section. */
 import type { AppApi } from '../preload/index.js';
 import { toast } from './dom.js';
@@ -64,13 +65,7 @@ export function initMarksVaultUi(api: AppApi): void {
     secretPresence.textContent = !vaultReady || storedNames === null ? t('Vault unavailable.') : present ? t('Key in vault') : t('No key');
   };
   secretName.addEventListener('input', () => { secretValue.value = ''; paintSecretPresence(); });
-  const floating = document.createElement('aside');
-  floating.id = 'marksVaultApprovalBanner';
-  floating.setAttribute('role', 'alert');
-  ui(floating, 'aria-label', () => t('Secret approval required'));
-  floating.style.cssText = 'position:fixed;z-index:1200;right:16px;bottom:16px;max-width:min(500px,90vw);padding:16px;border:1px solid var(--border, #777);border-radius:12px;background:var(--surface, #202027);color:inherit;box-shadow:0 4px 24px #0005;';
-  floating.hidden = true;
-  document.body.append(floating);
+  const floating = createDecisionModal('marksVaultApprovalBanner', t('Secret approval required'));
   // Actions that take the master password; the field is cleared after each one, so it is asked for
   // again instead of an empty password reaching main and coming back as a misleading refusal.
   const NEEDS_PASSWORD = new Set(['vaultCreate', 'vaultRecover', 'vaultSave', 'vaultRemove', 'vaultImport', 'vaultImportGpg', 'vaultExport', 'vaultChangePassword', 'vaultReveal']);
@@ -113,26 +108,28 @@ export function initMarksVaultUi(api: AppApi): void {
     pending.replaceChildren();
     floating.replaceChildren();
     const requests = response.data as Array<{ id: string; chat: string; name: string; operation: string }>;
-    floating.hidden = requests.length === 0;
+    if (requests.length > 0) {
+      const text = document.createElement('p');
+      text.textContent = t('{0} chat secret request(s) awaiting approval. No value will be shown to the model.', [requests.length]);
+      floating.append(text);
+    }
     for (const request of requests) {
       const block = document.createElement('div'); block.className = 'setting';
       const caption = document.createElement('span'); caption.className = 'setting-text';
       // Opaque identifiers and names only; no secret value is ever shown here.
       caption.textContent = t('Chat {0} requests [secret:{1}] · {2}', [request.chat, request.name, request.operation]);
       block.append(caption);
-      for (const [choice, label] of [['once','Allow once'], ['session','Allow for this chat until app exits'], ['deny','Deny']] as const) {
+      // All decisions belong in the top-layer dialog. Buttons left in Settings
+      // would sit behind its backdrop and could not be activated.
+      for (const [choice, label] of [['deny','Deny'], ['once','Allow once'], ['session','Allow for this chat until app exits']] as const) {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'btn'; button.textContent = t(label);
         button.addEventListener('click', () => void action(() => call('decide', { id: request.id, choice })));
         block.append(button);
       }
-      pending.append(block);
+      floating.append(block);
     }
-    if (requests.length > 0) {
-      const text = document.createElement('p'); text.textContent = t('{0} chat secret request(s) awaiting approval. No value will be shown to the model.', [requests.length]);
-      const review = document.createElement('button'); review.type = 'button'; review.className = 'btn'; review.textContent = t('Review and approve');
-      review.addEventListener('click', () => document.querySelector<HTMLButtonElement>('[data-tab="general"]')?.click());
-      floating.append(text, review);
-    }
+    pending.textContent = requests.length ? t('{0} chat secret request(s) awaiting approval. No value will be shown to the model.', [requests.length]) : '';
+    presentDecisionModal(floating, requests.length > 0);
   }
   const buttons: Record<string, () => Promise<VaultResult>> = {
     vaultCreate: () => call('create', { password: pass() }),

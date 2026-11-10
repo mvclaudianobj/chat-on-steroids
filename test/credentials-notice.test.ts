@@ -1,3 +1,4 @@
+import { autoAnswerInAppDialog } from './helpers/inapp-confirm.js';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,7 +10,7 @@ beforeEach(() => {
   confirm.mockReset(); confirm.mockReturnValue(true);
   dom = new JSDOM(readFileSync('src/renderer/index.html', 'utf8'), { url: 'https://local.test/' });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node });
-  Object.assign(dom.window, { confirm });
+  Object.assign(dom.window, { confirm }); autoAnswerInAppDialog(dom);
 });
 afterEach(() => dom.window.close());
 

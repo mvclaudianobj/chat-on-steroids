@@ -15,9 +15,12 @@ it('keeps the mandatory MarksPanel boundary and seven-day, non-sliding login', (
   expect(auth).toContain('const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000');
   expect(auth).toContain('authenticatedAt: previous?.authenticatedAt ?? Date.now()');
   expect(auth).toContain('loginStillCurrent(data)');
-  for (const file of ['src/main/cli-modules.ts', 'src/main/cli-chat.ts', 'src/main/ipc.ts']) {
+  for (const file of ['src/main/cli-modules.ts', 'src/main/cli-chat.ts']) {
     expect(source(file), file).toContain('markspanelAccessBlocked');
   }
+  expect(source('src/main/ipc.ts')).toContain('registerMarkspanelProtectedIpc(');
+  expect(source('src/main/ipc.ts')).toContain('requireMarkspanelAccess(');
+  expect(source('src/main/markspanel-ipc-guard.ts')).toContain('markspanelAccessBlocked()');
 });
 
 it('preserves desktop modules, projects and the Marks Agency Skills catalog', () => {

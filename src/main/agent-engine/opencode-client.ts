@@ -233,6 +233,15 @@ export class OpenCodeClient {
     return { id: typeof reply?.data?.id === 'string' ? reply.data.id : null };
   }
 
+  /** Native, idempotently identified compaction of this session; never submits a user prompt. */
+  async compact(sessionId: string, id: string): Promise<void> {
+    const reply = await this.request<{ data?: { id?: string; sessionID?: string } }>(
+      'POST', `/api/session/${encodeURIComponent(sessionId)}/compact`, { body: { id } });
+    if (reply?.data?.id !== id || reply.data.sessionID !== sessionId) {
+      throw new Error('OpenCode did not acknowledge the exact compaction request');
+    }
+  }
+
   /** `POST /api/session/:id/interrupt` (`session.interrupt`): `{ interrupted }`. */
   async interrupt(sessionId: string): Promise<boolean> {
     const reply = await this.request<{ interrupted?: boolean }>('POST', `/api/session/${encodeURIComponent(sessionId)}/interrupt`);

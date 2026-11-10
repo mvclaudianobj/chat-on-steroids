@@ -666,6 +666,56 @@ describe('connection surface state', () => {
     expect(mocks.endpointStop).toHaveBeenLastCalledWith({ forceAfterMs: 30_000 });
   });
 
+  it('refuses auth recovery when MCP endpoint stop fails even though ordinary shutdown can proceed', async () => {
+    const connection = await import('../src/main/connection.js');
+    await connection.connect();
+    mocks.endpointStop.mockRejectedValueOnce(new Error('synthetic MCP listener closure failed'));
+    await expect(connection.shutdownConnection({ strict: true })).rejects.toThrow('teardown not proven');
+    expect(mocks.tunnelStop).toHaveBeenCalledTimes(1);
+    expect(connection.getStatus().state).toBe('disconnected');
+  });
+
+  it('refuses auth recovery when tunnel stop fails after MCP has drained', async () => {
+    const connection = await import('../src/main/connection.js');
+    await connection.connect();
+    mocks.tunnelStop.mockRejectedValueOnce(new Error('synthetic tunnel child still alive'));
+    await expect(connection.shutdownConnection({ strict: true })).rejects.toThrow('teardown not proven');
+    expect(mocks.endpointStop).toHaveBeenCalledWith({ forceAfterMs: 30_000 });
+  });
+
+  it('refuses auth recovery when endpoint startup is still in flight', async () => {
+    let release!: () => void;
+    mocks.endpointStartGate = new Promise<void>(resolve => { release = resolve; });
+    const connection = await import('../src/main/connection.js');
+    const starting = connection.connect();
+    await vi.waitFor(() => expect(mocks.endpointStartReached).toHaveBeenCalledTimes(1));
+    await expect(connection.shutdownConnection({ strict: true })).rejects.toThrow('teardown not proven');
+    release();
+    await starting;
+  });
+
+  it('waits for a forced stop racing an existing drain and refuses its late failure', async () => {
+    const connection = await import('../src/main/connection.js');
+    await connection.connect();
+    let releaseDrain!: () => void;
+    const graceful = new Promise<void>(resolve => { releaseDrain = resolve; });
+    mocks.endpointStop.mockImplementationOnce(() => graceful);
+    const disconnect = connection.disconnect();
+    await vi.waitFor(() => expect(mocks.endpointStop).toHaveBeenCalledTimes(1));
+    let rejectForced!: (error: Error) => void;
+    const forceStop = new Promise<void>((_resolve, reject) => { rejectForced = reject; });
+    mocks.endpointStop.mockImplementationOnce(() => forceStop);
+    let finished = false;
+    const strict = connection.shutdownConnection({ strict: true }).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(mocks.endpointStop).toHaveBeenCalledTimes(2));
+    releaseDrain();
+    await disconnect;
+    expect(finished).toBe(false);
+    rejectForced(new Error('synthetic force-close failed after drain'));
+    await expect(strict).rejects.toThrow('teardown not proven');
+    expect(finished).toBe(true);
+  });
+
   it('publishes Disconnect immediately and coalesces 100 clicks while accepted work drains', async () => {
     const connection = await import('../src/main/connection.js');
     await connection.connect();

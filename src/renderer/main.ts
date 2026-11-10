@@ -2,6 +2,7 @@ import { DEFAULT_CHAT_PERSONALITY, DEFAULT_CHAT_WRITING_STYLE } from '../shared/
 import { sendCheckUrl } from '../shared/send-check.js';
 import { applyPhonePush, initPhonePushSettings, readPhonePush } from './phone-push-settings.js';
 import { initBrowserSetup } from './setup-browser.js';
+import { initPerformancePanel } from './performance-panel.js';
 import { currentLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
 import { initSettingsBackup } from './settings-backup-dialog.js';
 import { initLayoutPreviews } from './layout-previews.js';
@@ -33,7 +34,9 @@ import { initPet } from './pet.js';
 import { initPets } from './pets.js';
 import { initSkillsLibrary } from './skills-library.js';
 import { initScheduled } from './scheduled.js';
+import './scheduled.css';
 import { initWhatsNew } from './whats-new.js';
+import { initUnfinishedResumeModal } from './resume-unfinished-modal.js';
 import { initTour } from './tour.js';
 import { playSoundCue } from './sound-cues.js';
 import { inQuietHours } from '../shared/phone-push.js';
@@ -81,9 +84,11 @@ import { paintSharedTunnel } from './tunnel-warning.js';
 import { initMarksModulesUi } from './marks-modules-ui.js';
 import { initMarksVaultUi } from './marks-vault.js';
 import { initBrainUi } from './brain-ui.js';
+import { initSessionImportUi } from './session-import-ui.js';
 import { initCompanyUi } from './company-ui.js';
 import { mountBrainImport } from './brain-import-ui.js';
 import { initRemoteHostsUi } from './remote-hosts.js';
+import { paintMarksCompatibility } from './platform-compat-ui.js';
 
 declare global {
   interface Window {
@@ -92,6 +97,7 @@ declare global {
 }
 
 const api = window.api;
+const scheduled = initScheduled({ list: () => api.listSchedules(), pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused), runNow: sessionId => api.runScheduleNow(sessionId), delete: sessionId => api.deleteSchedule(sessionId), openChat: sessionId => { showTab('chat'); openScheduledChat(sessionId); } });
 installNotificationCenter(api);
 
 document.getElementById('marksPanelLogout')?.addEventListener('click', async () => {
@@ -99,16 +105,6 @@ document.getElementById('marksPanelLogout')?.addEventListener('click', async () 
   button.disabled = true;
   const reply = await api.marksPanelLogout();
   if (!reply.ok) { toast(reply.error); button.disabled = false; }
-});
-const scheduled = initScheduled({
-  list: () => api.listSchedules(),
-  pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused),
-  runNow: sessionId => api.runScheduleNow(sessionId),
-  delete: sessionId => api.deleteSchedule(sessionId),
-  openChat: sessionId => { showTab('chat'); void openScheduledChat(sessionId); }
-});
-api.onSessionChanged(() => {
-  if (document.querySelector('.panel[data-panel="scheduled"]')?.classList.contains('is-active')) void scheduled.refresh();
 });
 // First: main announces a Keychain read before it starts and may not get through again until it ends.
 initKeychainNotice(api);
@@ -118,7 +114,15 @@ initLayoutPreviews();
 initMarksVaultUi(api);
 // Chat Marks: the local Brain page shares the Settings navigation and app IPC.
 const brainUi = initBrainUi(api);
-const companyUi = initCompanyUi(api, sessionId => { showTab('chat'); void selectChatSession(sessionId); });
+initSessionImportUi(api, () => selectedChatSession()?.id ?? null);
+const companyUi = initCompanyUi(api, sessionId => { showTab('chat'); void selectChatSession(sessionId); },
+  sessionId => {
+    showTab('chat');
+    void selectChatSession(sessionId).then(() => {
+      // The existing dock uses the selected chat to filter native active/history workers.
+      document.querySelector<HTMLButtonElement>('.work-dock-quick[data-view="agents"]')?.click();
+    });
+  });
 // Chat Marks H2: old-history search and confirmed imports on the Brain page.
 const brainImportUi = mountBrainImport(api, { showTab: name => showTab(name), selectChat: selectChatSession });
 initRemoteHostsUi(api);
@@ -170,6 +174,7 @@ initSettingsBackup(api, {
   },
   toast
 });
+initPerformancePanel(api, toast);
 initPhonePushSettings(api, { save: () => save(), applied: next => apply(next), toast });
 initJarvis(api, selectedChatSession, { createCliProxyChat: () => marksModulesUi.createJarvisChat(), selectChat: selectChatSession,
   openSettings: () => showTab('jarvis'), openChat: () => showTab('chat') });
@@ -308,7 +313,7 @@ function showTab(name: string): void {
   if (name === 'skills') openSkillsLibrary();
   placePermissions(name);
   // Chat Marks: ZeroClaw's page is a main view beside them, opened from the sidebar.
-  const library = name === 'plugins' || name === 'skills' || name === 'pets' || name === 'scheduled' || name === 'zeroclaw' || name === 'company';
+  const library = name === 'plugins' || name === 'skills' || name === 'pets' || name === 'zeroclaw' || name === 'company';
   const settings = name !== 'chat' && !library;
   // Opening Settings asks whether "Up to date" is still true (the check itself waits ten minutes).
   if (settings && document.querySelector<HTMLElement>('.app')!.dataset.screen !== 'settings') void api.refreshUpdate();
@@ -337,6 +342,7 @@ function showTab(name: string): void {
   for (const panel of document.querySelectorAll<HTMLElement>('.panel')) {
     panel.classList.toggle('is-active', panel.dataset.panel === (name === 'settings' ? 'chat' : name));
   }
+  document.dispatchEvent(new window.CustomEvent('chatmarks:tab-shown', { detail: name }));
   marksModulesUi.onTabShown(name);
   // After the panel shows: the chat and Agents & automation share its scroll pane, and a hidden
   // pane cannot be scrolled to where each view starts.
@@ -654,8 +660,8 @@ let linuxScreenshotConsentBusy = false;
 /** Only translate known, fixed main-process errors; never display arbitrary backend text. */
 function linuxScreenshotConsentErrorText(error: unknown): string {
   switch (error) {
-    case 'Activate the Chat Marks window before requesting screenshot permission.':
-    case 'The Chat Marks window lost focus; no screenshot was requested.':
+    case 'Activate the Chat On Steroids window before requesting screenshot permission.':
+    case 'The Chat On Steroids window lost focus; no screenshot was requested.':
       return t('Activate the Chat Marks window, then try again.');
     case 'Enable native Linux Desktop and Screen access first.':
     case 'Screen access was disabled before the screenshot request.':
@@ -799,7 +805,7 @@ function paintGroups(): void {
     root.hidden = false;
     root.classList.toggle('is-open', openGroup === group.id);
 
-    const names = [...new Set(group.caps.flatMap((cap) => capabilityTools(cap, state!.platform?.family)))];
+    const names = [...new Set(group.caps.flatMap((cap) => capabilityTools(cap, state!.platform?.family, desktopSupported)))];
     if (group.id === 'desktop' && names.length > 0) names.push('exec');
     const namesRow = root.querySelector<HTMLElement>('.tool-names')!;
     if (Array.from(namesRow.children, child => child.textContent).join('\n') !== names.join('\n')) {
@@ -946,6 +952,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     },
     ui: {
       ...previous.ui,
+      closeIdleTabsMinutes: $<HTMLSelectElement>('closeIdleTabsMinutes').value === 'never' ? null : Number($<HTMLSelectElement>('closeIdleTabsMinutes').value),
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
       chatBrowser: $<HTMLSelectElement>('chatBrowser').value as ChatBrowser,
@@ -975,7 +982,9 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       marksSystemPromptEnabled: $<HTMLInputElement>('marksSystemPromptEnabled').checked,
       marksPreferredName: $<HTMLInputElement>('marksPreferredName').value.trim() || undefined,
       sounds: $<HTMLInputElement>('soundCues').checked,
+      approvalNoticeStyle: $<HTMLSelectElement>('approvalNoticeStyle').value === 'highlighted' ? 'highlighted' : 'discreet',
       localAppUsage: $<HTMLInputElement>('localAppUsage').checked,
+      claudeNativeLoopDefault: $<HTMLInputElement>('claudeNativeLoopDefault').checked,
       keepAwake: $<HTMLSelectElement>('keepAwake').value !== 'off',
       keepScreenAwake: $<HTMLSelectElement>('keepAwake').value === 'screen',
       minimizeToTray: $<HTMLInputElement>('minimizeToTray').checked,
@@ -997,7 +1006,9 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       theme: over.theme ?? previous.ui.theme,
       appearance: over.appearance ?? previous.ui.appearance
     },
-    controlApi: { enabled: $<HTMLInputElement>('controlApiEnabled').checked, allowActions: $<HTMLInputElement>('controlApiAllowActions').checked },
+    controlApi: { enabled: $<HTMLInputElement>('controlApiEnabled').checked, allowActions: $<HTMLInputElement>('controlApiAllowActions').checked,
+      coreTools: $<HTMLInputElement>('controlApiCoreTools').checked,
+      companyChatApproval: $<HTMLInputElement>('companyChatApproval').checked ? 'auto' : 'ask' },
     projects: { codeCheckpoints: $<HTMLInputElement>('codeCheckpoints').checked },
     ...chatPatch,
     // After the chat patch, which still carries the stored mcp settings it no longer edits.
@@ -1019,6 +1030,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
 async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']): Promise<boolean> {
   const toolSurfaceChanged =
     previous.multiAgent.enabled !== patch.multiAgent.enabled ||
+    (previous.controlApi?.coreTools === true) !== (patch.controlApi?.enabled === true && patch.controlApi?.allowActions === true && patch.controlApi?.coreTools === true) ||
     (Object.keys(patch.capabilities) as Capability[]).some((cap) => {
       const before = previous.capabilities[cap] && !(previous.readOnly && WRITE_CAPABILITIES.includes(cap));
       const after = patch.capabilities[cap] && !(patch.readOnly && WRITE_CAPABILITIES.includes(cap));
@@ -1034,7 +1046,7 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     sessions: previous.sessions,
     compaction: previous.compaction,
     mcp: previous.mcp ?? { instructions: '', persistentUrls: false },
-    controlApi: previous.controlApi ?? { enabled: false, allowActions: false },
+    controlApi: previous.controlApi ?? { enabled: false, allowActions: false, coreTools: false },
     projects: previous.projects ?? { codeCheckpoints: false },
     multiAgent: previous.multiAgent,
     goal: previous.goal
@@ -1048,6 +1060,8 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
       // A cached snapshot keeps offering the `agents` tool until the connector is
       // reloaded. Say so plainly rather than letting it look sticky.
       toast(t("Multi-agent off. Refresh the Core plugin in ChatGPT (then start a new chat) to drop the agents tool."));
+    } else if ((previous.controlApi?.coreTools === true) !== (patch.controlApi?.enabled === true && patch.controlApi?.allowActions === true && patch.controlApi?.coreTools === true)) {
+      toast(t('Core chat control tools changed. Refresh the Core plugin in ChatGPT, then start a new chat.'));
     } else if (toolSurfaceChanged) {
       toast(t("Tools changed. Start a new ChatGPT conversation to guarantee the new tool list is loaded."));
     }
@@ -1064,6 +1078,12 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     // send its value again with the next unrelated save, and grant what was never saved.
     if (state && (!requestedSettings || requestedSettings.controlApi?.allowActions === patch.controlApi?.allowActions)) {
       $<HTMLInputElement>('controlApiAllowActions').checked = state.config.controlApi?.allowActions === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.controlApi?.coreTools === patch.controlApi?.coreTools)) {
+      $<HTMLInputElement>('controlApiCoreTools').checked = state.config.controlApi?.coreTools === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.controlApi?.companyChatApproval === patch.controlApi?.companyChatApproval)) {
+      $<HTMLInputElement>('companyChatApproval').checked = state.config.controlApi?.companyChatApproval !== 'ask';
     }
     if (state && (!requestedSettings || requestedSettings.controlApi?.enabled === patch.controlApi?.enabled)) {
       $<HTMLInputElement>('controlApiEnabled').checked = state.config.controlApi?.enabled === true;
@@ -1825,6 +1845,10 @@ function apply(next: AppState): void {
   if (previousConnectionState !== null && previousConnectionState !== status.state) {
     ui($('connectionAnnounce'), 'textContent', () => t(statusText(status)));
   }
+  if (connected && previousConnectionState !== null && previousConnectionState !== 'connected') {
+    void unfinishedResumeModal.check('reconnect').catch(error =>
+      console.warn('Unfinished recovery reconnect check unavailable', error));
+  }
   previousConnectionState = status.state;
   const connectionPopover = $('connectionPopover');
   connectionPopover.className = `connection-popover scroll${capsuleTone ? ` ${capsuleTone}` : ''}`;
@@ -1943,11 +1967,13 @@ function apply(next: AppState): void {
   applyValue($<HTMLSelectElement>('cosBrowserMinimize'), config.ui.cosBrowserMinimize ?? 'taskbar', previousState?.config.ui.cosBrowserMinimize ?? 'taskbar');
   applyValue($<HTMLSelectElement>('desktopAsk'), config.ui.desktopAsk ?? 'off', previousState?.config.ui.desktopAsk ?? 'off');
   applyChecked($<HTMLInputElement>('desktopUnattributed'), config.ui.desktopUnattributed === true, previousState?.config.ui.desktopUnattributed === true);
+  // The system says when it was last used only on macOS and Windows; elsewhere nothing would ask.
+  ($('desktopAsk').closest('.desktop-ask-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
+  // Native Linux X11 screen/input uses the same fail-closed caller gate.
+  ($('desktopUnattributed').closest('.desktop-unattributed-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
   applyChecked($<HTMLInputElement>('linuxDesktopEnabled'), config.ui.linuxDesktopEnabled === true, previousState?.config.ui.linuxDesktopEnabled === true);
   // The optional native approval row is available on Linux too; the gate
   // stays disabled by default and conservatively asks when idle proof is absent.
-  ($('desktopAsk').closest('.desktop-ask-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
-  ($('desktopUnattributed').closest('.desktop-unattributed-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
   ($('linuxDesktopEnabled').closest('.linux-desktop-row') as HTMLElement).hidden = next.platform?.family !== 'linux';
   ($('linuxScreenshotConsent').closest('.linux-consent-row') as HTMLElement).hidden = next.platform?.family !== 'linux';
   $<HTMLButtonElement>('linuxScreenshotConsent').disabled = linuxScreenshotConsentBusy ||
@@ -2003,7 +2029,9 @@ function apply(next: AppState): void {
   applyValue($<HTMLInputElement>('marksPreferredName'), config.ui.marksPreferredName ?? '', previousState?.config.ui.marksPreferredName ?? '');
   $('marksPromptPreview').hidden = true;
   applyChecked($<HTMLInputElement>('soundCues'), config.ui.sounds === true, previousState?.config.ui.sounds);
+  applyValue($<HTMLSelectElement>('approvalNoticeStyle'), config.ui.approvalNoticeStyle ?? 'discreet', previousState?.config.ui.approvalNoticeStyle ?? 'discreet');
   applyChecked($<HTMLInputElement>('localAppUsage'), config.ui.localAppUsage !== false, previousState ? previousState.config.ui.localAppUsage !== false : undefined);
+  applyChecked($<HTMLInputElement>('claudeNativeLoopDefault'), config.ui.claudeNativeLoopDefault === true, previousState?.config.ui.claudeNativeLoopDefault === true);
   // The saved switch, not the click, decides what the main process reads.
   if (previousState && (previousState.config.ui.localAppUsage !== false) !== (config.ui.localAppUsage !== false)) void refreshOtherApps(true);
   const awakeChoice = (ui: typeof config.ui) => ui.keepAwake === false ? 'off' : ui.keepScreenAwake === true ? 'screen' : 'computer';
@@ -2048,6 +2076,10 @@ function apply(next: AppState): void {
   applyChecked($<HTMLInputElement>('controlApiAllowActions'), config.controlApi?.allowActions === true, previousState?.config.controlApi?.allowActions);
   // Actions need the API itself, so the switch stays off and disabled until it is on.
   $<HTMLInputElement>('controlApiAllowActions').disabled = config.controlApi?.enabled !== true;
+  applyChecked($<HTMLInputElement>('controlApiCoreTools'), config.controlApi?.coreTools === true, previousState?.config.controlApi?.coreTools);
+  applyChecked($<HTMLInputElement>('companyChatApproval'), config.controlApi?.companyChatApproval !== 'ask', previousState?.config.controlApi?.companyChatApproval === undefined ? undefined : previousState.config.controlApi.companyChatApproval !== 'ask');
+  // Core chat control tools need both API actions and their local API listener.
+  $<HTMLInputElement>('controlApiCoreTools').disabled = config.controlApi?.enabled !== true || config.controlApi?.allowActions !== true;
   applyChecked(
     $<HTMLInputElement>('minimizeToTray'),
     config.ui.minimizeToTray,
@@ -2267,6 +2299,9 @@ function apply(next: AppState): void {
     : t("Recent activity only. File contents and credentials are never recorded."));
 
   chatApply(next, previousState?.config);
+  const marksHost = next.marksHost;
+  if (marksHost) $('marksPlatformHost').textContent = [marksHost.os, marksHost.distroId, marksHost.distroVersion, marksHost.session].filter(Boolean).join(' · ');
+  paintMarksCompatibility(next.marksCompatibility);
 
   applying = false;
 }
@@ -3170,10 +3205,13 @@ for (const id of [
   'marksSystemPromptEnabled',
   'marksPreferredName',
   'soundCues',
+  'approvalNoticeStyle',
   'mentionCore',
   'mentionPlugins',
   'controlApiEnabled',
   'controlApiAllowActions',
+  'controlApiCoreTools',
+  'companyChatApproval',
   'codeCheckpoints',
   'mcpPersistentUrls',
   'privacyScreenshots',
@@ -3301,6 +3339,9 @@ initChat({ save: () => save(), state: () => state ,
     .filter(entry => !/[.!?…]$/.test(entry.title) && matchesWords(entry.title, query))
     .map(entry => ({ title: entry.title, place: [entry.page, entry.section].filter(Boolean).join(' › '), open: () => settingsSearch.reveal(entry) }))
 } });
+const unfinishedResumeModal=initUnfinishedResumeModal(api);
+window.setInterval(() => void unfinishedResumeModal.check('periodic').catch(error =>
+  console.warn('Unfinished recovery periodic check unavailable', error)), 60_000);
 
 /** The keys the shortcuts dialog prints for one of its rows, by its English name. */
 function paletteKeys(name: string): string[] {
@@ -3314,6 +3355,7 @@ void (async () => {
   // What's New after a real update (#1172); a first run on the Setup wizard has nothing new to show.
   const started = state as AppState | null;
   if (started && missingStep(started)?.step !== 'folder') initWhatsNew(started.update.current, started.config.ui.lastSeenVersion);
+  void unfinishedResumeModal.check('startup').catch(error=>console.warn('Unfinished recovery dialog unavailable', error));
   const entries = await run(api.getLog());
   const key = (entry: LogEntry): string => `${entry.time}\0${entry.level}\0${entry.agent ?? ''}\0${entry.message}`;
   const shown = new Map<string, number>();

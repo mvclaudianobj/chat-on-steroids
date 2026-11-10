@@ -32,7 +32,7 @@ vi.mock('electron', () => ({
 // The two switches are read from config on every request; this suite flips the second one.
 vi.mock('../src/main/config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/config.js')>();
-  return { ...actual, getConfig: () => ({ ...actual.getConfig(), controlApi: { enabled: gate.enabled, allowActions: gate.actions } }) };
+  return { ...actual, getConfig: () => ({ ...actual.getConfig(), controlApi: { enabled: gate.enabled, allowActions: gate.actions, coreTools: false } }) };
 });
 // Only the effects that would leave the process are replaced: the tunnel, the bridge listener and the browser.
 vi.mock('../src/main/connection.js', async (importOriginal) => {
@@ -143,6 +143,8 @@ function call(
 
 const post = (route: string, body?: unknown, headers?: Record<string, string>) =>
   call('POST', route, { headers, body: body === undefined ? undefined : JSON.stringify(body) });
+const patchCompany = (id: string, body: unknown) =>
+  call('PATCH', `/v1/company/requests/${id}`, {body:JSON.stringify(body)});
 
 const outbox = () => listInputs();
 const text = (value: string) => ({ text: value, truncated: false, chars: value.length });
@@ -218,6 +220,12 @@ afterAll(async () => {
 });
 
 describe('with actions switched off', () => {
+  it('refuses Company creation and PATCH before parsing the body',async()=>{
+    gate.actions=false;
+    const id=randomUUID();
+    expect((await post('/v1/company/requests',{id,seat:'marks2',title:'blocked'})).status).toBe(403);
+    expect((await call('PATCH',`/v1/company/requests/${id}`,{body:'{bad-json'})).status).toBe(403);
+  });
   it('answers every action route the same way, before reading anything, and changes nothing', async () => {
     gate.actions = false;
     await seed([row({ id: '00000000-0000-4000-8000-000000000001', text: 'queued before' })]);
@@ -257,7 +265,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/company/requests', 'PATCH /v1/company/requests/{id}', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive', 'POST /v1/session-import/send', 'POST /v1/session-export/opencode'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -267,6 +275,41 @@ describe('with actions switched off', () => {
     const now = await post('/v1/inputs', { nonsense: true });
     expect(now.status).toBe(400);
     expect((await call('GET', '/v1/health')).body.actions.enabled).toBe(true);
+  });
+});
+
+describe('Company live delegation control actions',()=>{
+  it('rejects an API client claiming CEO or COO authority without principal attestation',async()=>{
+    for(const delegatedBy of ['ceo','marks-coo']){
+      const id=randomUUID();
+      expect((await post('/v1/company/requests',{id,seat:'marks2',title:'Spoofed principal',delegatedBy})).status).toBe(400);
+      const {getCompany}=await import('../src/main/company-store.js');
+      expect((await getCompany()).requests.some(request=>request.id===id)).toBe(false);
+    }
+  });
+  it('validates, authorizes and idempotently updates an explicitly delegated ticket over HTTP',async()=>{
+    const id=randomUUID();
+    expect((await post('/v1/company/requests',{id,seat:'marks2',title:'Agent job',unknown:1})).status).toBe(400);
+    expect((await post('/v1/company/requests',{id,seat:'marks99',title:'Agent job'})).status).toBe(400);
+    expect((await post('/v1/company/requests',{id,seat:'marks2',title:'Agent job',sessionId:'unknown-123'})).status).toBe(404);
+    const created=await post('/v1/company/requests',{id,seat:'marks2',title:'Agent job',sessionId:chatSession});
+    expect(created.status).toBe(201);
+    expect(created.body.request).toMatchObject({id,seat:'marks2',live:{sessionId:chatSession,sourceKey:`api:${id}`}});
+    expect(created.body.request).toMatchObject({origin:'api',live:{delegatedBy:'api'},
+      history:expect.arrayContaining([expect.objectContaining({actor:'api'})])});
+    expect((await post('/v1/company/requests',{id,seat:'marks2',title:'Agent job',sessionId:chatSession})).status).toBe(201);
+    const changed=await patchCompany(id,{status:'review',branch:'feat/live',sha:'abcdef123'});
+    expect(changed.status).toBe(200);
+    expect(changed.body.request).toMatchObject({status:'review',live:{branch:'feat/live',sha:'abcdef123'}});
+    const manual=await patchCompany(id,{status:'done'});
+    expect(manual.status).toBe(200);
+    expect(manual.body.request).toMatchObject({status:'done',live:{statusSource:'manual'},
+      history:expect.arrayContaining([expect.objectContaining({actor:'api',note:expect.stringContaining('completion not verified')})])});
+    expect(manual.body.request.cooConfirmation).toBeUndefined();
+    expect((await patchCompany(id,{status:'done',unauthorized:true})).status).toBe(400);
+    expect((await patchCompany(randomUUID(),{status:'done'})).status).toBe(404);
+    gate.actions=false;
+    expect((await patchCompany(id,{status:'done'})).status).toBe(403);
   });
 });
 
@@ -527,6 +570,78 @@ describe('sending', () => {
     expect(allowed.status).toBe(202);
     // The outbox itself marked the row as one that stops the answer; the caller had agreed to that.
     expect((await outbox())[0]).toMatchObject({ directTurn: { id: 'turn-live' } });
+  });
+
+  it('queues three Goal requests as one durable ordered browser delivery, retaining the batch behind a native draft', async () => {
+    const goal = await import('../src/main/goal.js');
+    const armed = vi.spyOn(goal, 'goalArmedFor').mockReturnValue(true);
+    try {
+      const sessionId = await answeringSession('Goal', 'chat-goal-queue', 'turn-goal');
+      const requests = ['Review the patch', 'Run focal tests', 'Report the SHA'].map(text =>
+        sendBody({ sessionId, text }));
+      for (const body of requests) {
+        const accepted = await post('/v1/inputs', body);
+        expect(accepted.status).toBe(202);
+        expect(accepted.body.requestId).toBe(body.id);
+        expect(accepted.body.input.mode).toBe('after-turn');
+      }
+      const before = await outbox();
+      expect(before).toHaveLength(1);
+      const head = before[0]!;
+      expect(head).toMatchObject({
+        state: 'queued', controlQueued: true,
+        controlQueueParts: requests.map(({ id, text }) => ({ id, text }))
+      });
+      expect(head).not.toHaveProperty('directTurn');
+      expect(head.text).toBe(requests.map((request, index) =>
+        `Queued instruction ${index + 1}:\n${request.text}`).join('\n\n'));
+      const replay = await post('/v1/inputs', requests[1]);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toMatchObject({ replayed: true, requestId: requests[1]!.id, input: { id: head.id } });
+      expect((await post('/v1/inputs', { ...requests[1], text: 'Different instruction' })).body.error).toBe('id_conflict');
+      resetInputForTests();
+      expect((await outbox())[0]!.controlQueueParts).toEqual(head.controlQueueParts);
+      expect((await input.pendingBrowserInputs()).some(row => row.id === head.id)).toBe(false);
+
+      await appendEvent(sessionId, { kind: 'assistant_message', source: 'extension', time: Date.now(),
+        turnId: 'turn-goal', messageId: 'answer-goal', final: true, message: text('Done.') });
+      await appendEvent(sessionId, { kind: 'turn_end', source: 'extension', time: Date.now(),
+        turnId: 'turn-goal', outcome: 'completed' });
+      const offered = await input.pendingBrowserInputs();
+      expect(offered.filter(row => row.id === head.id)).toHaveLength(1);
+      const claim = await input.claimBrowserInput(head.id, 'native-page', 'chat-goal-queue', true);
+      expect(claim?.text).toContain('Queued instruction 1:\nReview the patch');
+      expect(claim?.text).toContain('Queued instruction 2:\nRun focal tests');
+      expect(claim?.text).toContain('Queued instruction 3:\nReport the SHA');
+      expect(await input.failBrowserInput(head.id, 'native-page', 'The composer already contains a draft')).toBe(true);
+      resetInputForTests();
+      const waiting = (await outbox())[0]!;
+      expect(waiting).toMatchObject({ id: head.id, state: 'queued', controlQueueParts: head.controlQueueParts });
+      expect(waiting.dueAt).toBeGreaterThan(Date.now());
+      expect((await input.pendingBrowserInputs()).some(row => row.id === head.id)).toBe(false);
+    } finally {
+      armed.mockRestore();
+    }
+  });
+
+  it('defaults to the durable queue while an active scheduled chat is answering', async () => {
+    const schedules = await import('../src/main/scheduled-runs.js');
+    const sessionId = await answeringSession('Scheduled', 'chat-scheduled-queue', 'turn-scheduled');
+    const active = vi.spyOn(schedules, 'listSchedules').mockResolvedValue([{
+      id: randomUUID(), sessionId, text: 'Hourly check', repeat: { kind: 'hours', every: 1 },
+      until: null, paused: false, createdAt: Date.now(), lastDueAt: null
+    }]);
+    try {
+      const request = sendBody({ sessionId, text: 'Please include this in the next turn' });
+      const reply = await post('/v1/inputs', request);
+      expect(reply.status).toBe(202);
+      expect(reply.body.input).toMatchObject({ mode: 'after-turn' });
+      const [row] = await outbox();
+      expect(row).toMatchObject({ controlQueued: true, state: 'queued', controlQueueParts: [{ id: request.id, text: request.text }] });
+      expect(row).not.toHaveProperty('directTurn');
+    } finally {
+      active.mockRestore();
+    }
   });
 
   it('withdraws a message whose send turned into an interruption after the check', async () => {

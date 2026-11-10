@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile, spawn } from 'node:child_process';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { duplexPair } from 'node:stream';
 import { createRequire } from 'node:module';
@@ -106,7 +106,9 @@ function fakeHost(options: { script?: Record<string, unknown>; version?: string;
   let terminalHook: ((chatSessionId: string | null) => Promise<void>) | null = null;
   const host: CodexHost = {
     runtime: async () => options.unavailable ? { ok: false, detail: options.unavailable } : { ok: true, runtime: { binary: FAKE, windows: false } },
-    run: async (_runtime, args) => (await run(process.execPath, [FAKE, ...args], { env })).stdout.trim(),
+    run: async (_runtime, args) => args[0] === '--version'
+      ? `codex-cli ${env.CODEX_FAKE_VERSION}`
+      : (await run(process.execPath, [FAKE, ...args], { env })).stdout.trim(),
     routing: () => routing,
     open: async (_runtime, route) => {
       const socket = route === 'router' ? ROUTER_SOCKET : SOCKET;
@@ -140,9 +142,9 @@ async function until<T>(check: () => Promise<T | null | undefined | false> | T |
   throw new Error(`${what} not reached`);
 }
 
-function start(options: Parameters<typeof fakeHost>[0] = {}) {
+function start(options: Parameters<typeof fakeHost>[0] = {}, isCompanyOwned: (sessionId: string, conversationId: string) => Promise<boolean> = async () => false) {
   const fake = fakeHost(options);
-  engine = createCodexEngine({ host: fake.host, streamWriteMs: 0 });
+  engine = createCodexEngine({ host: fake.host, streamWriteMs: 0, isCompanyOwned });
   return { fake, engine };
 }
 
@@ -322,8 +324,8 @@ describe('Codex engine (fake app-server)', () => {
     ]);
     const { fake, engine } = start({ script: { turns: [steps], models: [{ id: 'gpt-5.5-codex', model: 'gpt-5.5-codex', displayName: 'GPT-5.5 Codex', hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }], defaultReasoningEffort: 'medium' }] } });
     const chat = await engine.create({ projectId: null });
-    expect(chat).toMatchObject({ engine: 'codex', model: 'gpt-5.5-codex', approval: 'ask', running: false });
-    expect((await ledger.storedChatRecord(chat.sessionId))).toMatchObject({ engine: 'codex', backendSessionId: 'thread-1' });
+    expect(chat).toMatchObject({ engine: 'codex', model: 'gpt-5.5-codex', approval: 'ask', codexPermissions: 'read-only', running: false });
+    expect((await ledger.storedChatRecord(chat.sessionId))).toMatchObject({ engine: 'codex', backendSessionId: 'thread-1', codexPermissions: 'read-only' });
     await engine.setChatSettings(chat.sessionId, { effort: 'medium' });
     await engine.send(chat.sessionId, 'Fix the failing test');
     await until(async () => (await transcript(chat.sessionId)).some(row => row.startsWith('turn_end')), 'turn end');
@@ -334,13 +336,13 @@ describe('Codex engine (fake app-server)', () => {
     expect(fake.messages().some(message => message.method === 'initialized' && message.id === undefined)).toBe(true);
     const [threadStart] = fake.requests('thread/start');
     conforms('ThreadStartParams', threadStart!.params);
-    expect(threadStart!.params).toEqual({ model: 'gpt-5.5-codex', cwd, approvalPolicy: 'untrusted', approvalsReviewer: 'user', sandbox: 'workspace-write', ephemeral: false });
+    expect(threadStart!.params).toEqual({ model: 'gpt-5.5-codex', cwd, approvalPolicy: 'untrusted', approvalsReviewer: 'user', sandbox: 'read-only', ephemeral: false });
     const [turnStart] = fake.requests('turn/start');
     conforms('TurnStartParams', turnStart!.params);
     expect(turnStart!.params).toEqual({
       threadId: 'thread-1', input: [{ type: 'text', text: `${currentMarksSystemPrompt('codex')}\n\nFix the failing test`, text_elements: [] }], model: 'gpt-5.5-codex', effort: 'medium', cwd,
       approvalPolicy: 'untrusted', approvalsReviewer: 'user',
-      sandboxPolicy: { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+      sandboxPolicy: { type: 'readOnly', networkAccess: false }
     });
     for (const method of ['account/read', 'model/list']) for (const request of fake.requests(method)) conforms(method === 'model/list' ? 'ModelListParams' : 'GetAccountParams', request.params);
     // The fake records its argv: the server was started with the pinned overrides only.
@@ -370,6 +372,24 @@ describe('Codex engine (fake app-server)', () => {
     expect(fake.terminalHook()).not.toBeNull();
   });
 
+  it('/compact runs thread/compact/start (no turn/start, no model prompt) as one recorded turn, and a refusal fails it', async () => {
+    const { fake, engine } = start({ script: { compact: [{ notify: 'item/completed', params: { threadId: '$THREAD', turnId: '$TURN', item: { type: 'contextCompaction', id: 'item-compact-1' }, completedAtMs: 1 } }, completed()] } });
+    const chat = await engine.create({ projectId: null });
+    await engine.compact(chat.sessionId);
+    await until(async () => (await transcript(chat.sessionId)).some(row => row.startsWith('turn_end')), 'turn end');
+    const [request] = fake.requests('thread/compact/start');
+    expect(request!.params).toEqual({ threadId: 'thread-1' });
+    expect(fake.requests('turn/start')).toEqual([]);
+    expect(await transcript(chat.sessionId)).toEqual(['user /compact', 'turn_start', 'turn_end completed']);
+    expect((await engine.view(chat.sessionId)).running).toBe(false);
+
+    const failing = start({ script: { failCompact: 'compaction refused' } });
+    const other = await failing.engine.create({ projectId: null });
+    await failing.engine.compact(other.sessionId);
+    await until(async () => (await transcript(other.sessionId)).some(row => row.startsWith('turn_end')), 'failed end');
+    expect(await transcript(other.sessionId)).toEqual(expect.arrayContaining(['turn_end failed']));
+  });
+
   it('asks Codex for on-request approvals in Auto mode', async () => {
     const { fake, engine } = start({ script: { turns: [[completed()]] } });
     const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
@@ -378,6 +398,17 @@ describe('Codex engine (fake app-server)', () => {
     await until(() => fake.requests('turn/start').length > 0 && fake.requests('turn/start')[0]);
     expect(fake.requests('turn/start')[0]!.params).toMatchObject({ approvalPolicy: 'on-request', sandboxPolicy: { type: 'workspaceWrite' } });
     expect(fake.requests('turn/start')[0]!.params).not.toHaveProperty('effort');
+  });
+
+  it("sends the model's own default effort when nothing listed the models yet, never config.toml's", async () => {
+    const sol = { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', hidden: false, isDefault: true,
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'].map(reasoningEffort => ({ reasoningEffort, description: '' })), defaultReasoningEffort: 'medium' };
+    const { fake, engine } = start({ script: { turns: [[completed()]], models: [sol] } });
+    // An explicit model skips model/list on create, as right after a restart: the cache is still empty.
+    const chat = await engine.create({ projectId: null, model: 'gpt-6.1-sol' });
+    await engine.send(chat.sessionId, 'hi');
+    await until(() => fake.requests('turn/start').length > 0 && fake.requests('turn/start')[0]);
+    expect(fake.requests('turn/start')[0]!.params).toMatchObject({ model: 'gpt-6.1-sol', effort: 'medium' });
   });
 
   it('answers command and file approvals with the exact decisions, refuses stale ids, and declines legacy requests', async () => {
@@ -399,19 +430,23 @@ describe('Codex engine (fake app-server)', () => {
     await engine.send(chat.sessionId, 'go');
 
     const first = await until(async () => (await engine.view(chat.sessionId)).pending, 'command card');
-    expect(first).toMatchObject({ tool: 'exec_command', toolCallId: 'item-cmd-1', summary: 'npm test\nin /work/app\nRuns the test suite' });
+    expect(first).toMatchObject({ tool: 'exec_command', toolCallId: 'item-cmd-1' });
+    expect(first.summary).toContain('npm test\nin /work/app\nRuns the test suite');
+    expect(first.summary).toContain('Pediu porque:');
     await engine.approve(chat.sessionId, first.approvalId, 'approve');
     await expect(engine.approve(chat.sessionId, first.approvalId, 'approve')).rejects.toThrow('This approval is no longer pending');
     const second = await until(async () => { const pending = (await engine.view(chat.sessionId)).pending; return pending?.approvalId !== first.approvalId && pending; }, 'patch card');
-    expect(second).toMatchObject({ tool: 'apply_patch', toolCallId: 'item-patch-1', summary: 'Edit 1 file', files: ['update src/sum.ts'] });
-    expect((await engine.approve(chat.sessionId, second.approvalId, 'always')).approval).toBe('auto');
+    expect(second).toMatchObject({ tool: 'apply_patch', toolCallId: 'item-patch-1', files: ['update src/sum.ts'] });
+    expect(second.summary).toContain('Edit 1 file');
+    await expect(engine.approve(chat.sessionId, second.approvalId, 'always')).rejects.toThrow('not eligible');
+    await engine.approve(chat.sessionId, second.approvalId, 'approve');
     const third = await until(async () => { const pending = (await engine.view(chat.sessionId)).pending; return pending && pending.toolCallId === 'item-cmd-2' && pending; }, 'third card');
     await engine.approve(chat.sessionId, third.approvalId, 'deny');
     await until(async () => (await transcript(chat.sessionId)).some(row => row.startsWith('turn_end')), 'turn end');
 
     const replies = (id: number | string) => fake.messages().filter(message => message.id === id && !message.method);
     expect(replies(11)).toEqual([{ id: 11, result: { decision: 'accept' } }]);
-    expect(replies(12)).toEqual([{ id: 12, result: { decision: 'acceptForSession' } }]);
+    expect(replies(12)).toEqual([{ id: 12, result: { decision: 'accept' } }]);
     expect(replies(13)).toEqual([{ id: 13, result: { decision: 'decline' } }]);
     conforms('CommandExecutionRequestApprovalResponse', replies(11)[0]!.result);
     conforms('FileChangeRequestApprovalResponse', replies(12)[0]!.result);
@@ -431,6 +466,153 @@ describe('Codex engine (fake app-server)', () => {
       'tool exec_command tool_rejected Declined: Ran curl example.com [declined]',
       'turn_end completed'
     ]);
+  });
+
+  it('answers the chatmarks_* MCP confirmations of a Company chat from the announced mcpToolCall, and refuses everything else', async () => {
+    const mcpItem = (id: string, tool: string, args: Record<string, unknown>, server = 'chat-marks') =>
+      ({ type: 'mcpToolCall', id, server, tool, status: 'inProgress', arguments: args, appContext: null, mcpAppUi: null, pluginId: null, readOnlyHint: null, result: null, error: null, durationMs: null });
+    const elicitation = (id: number, tool: string, args: Record<string, unknown> = {}, serverName = 'chat-marks', meta: Record<string, unknown> = {}) => ({
+      request: 'mcpServer/elicitation/request', id, params: {
+        threadId: '$THREAD', turnId: '$TURN', serverName, mode: 'form', message: `Allow the ${serverName} MCP server to run tool "${tool}"?`,
+        requestedSchema: { type: 'object', properties: {} }, _meta: { codex_approval_kind: 'mcp_tool_call', persist: ['session', 'always'], tool_params: args, ...meta }
+      }
+    });
+    const call = (n: number, tool: string, args: Record<string, unknown>, server?: string, meta?: Record<string, unknown>) => [
+      item('started', mcpItem(`mcp-${n}`, tool, args, server)), elicitation(n, tool, args, server, meta), { waitForResponse: n },
+      item('completed', { ...mcpItem(`mcp-${n}`, tool, args, server), status: 'failed' })
+    ];
+    const steps = fixCwd([
+      ...call(21, 'chatmarks_sessions', {}),
+      ...call(22, 'chatmarks_send', { sessionId: 'worker-1', text: 'oi' }),
+      ...call(23, 'chatmarks_send', { sessionId: 'worker-1', text: 'de novo' }),
+      ...call(24, 'chatmarks_sessions', {}, 'chat_marks'),
+      ...call(25, 'chatmarks_stop', {}),
+      // A request whose _meta lacks the approval kind, and one with no announced call at all.
+      item('started', mcpItem('mcp-26', 'chatmarks_sessions', {})), { ...elicitation(26, 'chatmarks_sessions'), params: { ...elicitation(26, 'chatmarks_sessions').params, _meta: { tool_params: {} } } }, { waitForResponse: 26 },
+      item('completed', { ...mcpItem('mcp-26', 'chatmarks_sessions', {}), status: 'failed' }),
+      elicitation(27, 'chatmarks_sessions'), { waitForResponse: 27 },
+      // Two identical in-flight calls at once; a missing turnId; a divergent turnId.
+      item('started', mcpItem('mcp-28a', 'chatmarks_sessions', {})), item('started', mcpItem('mcp-28b', 'chatmarks_sessions', {})),
+      elicitation(28, 'chatmarks_sessions'), { waitForResponse: 28 },
+      item('completed', { ...mcpItem('mcp-28a', 'chatmarks_sessions', {}), status: 'failed' }),
+      item('completed', { ...mcpItem('mcp-28b', 'chatmarks_sessions', {}), status: 'failed' }),
+      item('started', mcpItem('mcp-29', 'chatmarks_sessions', {})),
+      { ...elicitation(29, 'chatmarks_sessions'), params: (({ turnId: _t, ...rest }) => rest)(elicitation(29, 'chatmarks_sessions').params) }, { waitForResponse: 29 },
+      { ...elicitation(30, 'chatmarks_sessions'), params: { ...elicitation(30, 'chatmarks_sessions').params, turnId: 'another-turn' } }, { waitForResponse: 30 },
+      completed()
+    ]);
+    const fake = fakeHost({ script: { turns: [steps] } });
+    const ledger: Record<string, number> = {};
+    engine = createCodexEngine({
+      host: fake.host, streamWriteMs: 0,
+      mcpAuto: {
+        isCompanyChat: async () => true, isEligibleTarget: async id => id === 'worker-1', isCompanyProject: async () => true, now: () => 5,
+        loadNudges: async () => ({ ...ledger }), saveNudges: async rows => { Object.assign(ledger, rows); }
+      }
+    });
+    const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+    await engine.send(chat.sessionId, 'go');
+    await until(async () => (await transcript(chat.sessionId)).some(row => row.startsWith('turn_end')), 'turn end');
+    const replies = (id: number) => fake.messages().filter(message => message.id === id && !message.method);
+    const refused = (id: number) => [{ id, error: { code: -32601, message: 'Chat Marks does not handle mcpServer/elicitation/request' } }];
+    expect(replies(21)).toEqual([{ id: 21, result: { action: 'accept', content: null } }]);
+    expect(replies(22)).toEqual([{ id: 22, result: { action: 'accept', content: null } }]);
+    expect(replies(23)).toEqual([{ id: 23, result: { action: 'decline', content: null } }]);
+    expect(replies(24)).toEqual(refused(24));
+    expect(replies(25)).toEqual(refused(25));
+    expect(replies(26)).toEqual(refused(26));
+    for (const id of [27, 28, 29, 30]) expect(replies(id)).toEqual(refused(id));
+  });
+
+  it('auto accepts a routine Codex command once, but still asks for a destructive command', async () => {
+    const steps = fixCwd([
+      item('started', { ...commandItem('inProgress'), command: 'git status' }),
+      { ...commandApproval(41), params: { ...commandApproval(41).params, command: 'git status', cwd: '$CWD' } },
+      { waitForResponse: 41 },
+      item('completed', commandItem('completed', { command: 'git status', exitCode: 0 })),
+      item('started', { ...commandItem('inProgress'), id: 'item-cmd-2', command: 'rm -rf folder' }),
+      { ...commandApproval(42), params: { ...commandApproval(42).params, itemId: 'item-cmd-2', command: 'rm -rf folder', cwd: '$CWD' } },
+      { waitForResponse: 42 },
+      completed()
+    ]);
+    const { fake, engine } = start({ script: { turns: [steps] } });
+    const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+    await engine.setChatSettings(chat.sessionId, { approval: 'auto' });
+    await engine.send(chat.sessionId, 'inspect');
+    await until(() => fake.messages().some(message => message.id === 41 && !message.method), 'routine auto acceptance');
+    expect(fake.messages().filter(message => message.id === 41 && !message.method)).toEqual([{ id: 41, result: { decision: 'accept' } }]);
+    const pending = await until(async () => (await engine.view(chat.sessionId)).pending, 'destructive manual card');
+    expect(pending.summary).toContain('rm -rf folder');
+    expect(fake.messages().filter(message => message.id === 42 && !message.method)).toEqual([]);
+    await engine.approve(chat.sessionId, pending.approvalId, 'deny');
+    await until(() => fake.messages().some(message => message.id === 42 && !message.method));
+    expect(fake.messages().filter(message => message.id === 42 && !message.method)).toEqual([{ id: 42, result: { decision: 'decline' } }]);
+  });
+
+  it('enables Full Access only on the selected chat and keeps destructive commands behind the approval gate', async () => {
+    const steps = fixCwd([
+      item('started', { ...commandItem('inProgress'), command: 'npm run typecheck', cwd }),
+      { ...commandApproval(61), params: { ...commandApproval(61).params, command: 'npm run typecheck', cwd } }, { waitForResponse: 61 },
+      item('completed', commandItem('completed', { command: 'npm run typecheck', exitCode: 0 })),
+      item('started', { ...commandItem('inProgress'), id: 'item-cmd-2', command: 'rm -rf build', cwd }),
+      { ...commandApproval(62), params: { ...commandApproval(62).params, itemId: 'item-cmd-2', command: 'rm -rf build', cwd } }, { waitForResponse: 62 },
+      item('completed', { ...commandItem('declined'), id: 'item-cmd-2', command: 'rm -rf build' }), completed()
+    ]);
+    const { fake, engine } = start({ script: { turns: [steps] } });
+    const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+    const other = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+    expect(chat.codexPermissions).toBe('read-only');
+    await engine.setChatSettings(chat.sessionId, { codexPermissions: 'full-access' });
+    expect(await engine.view(other.sessionId)).toMatchObject({ codexPermissions: 'read-only' });
+    await engine.send(chat.sessionId, 'check and clean build output');
+    await until(() => fake.messages().some(message => message.id === 61 && !message.method), 'safe routine command');
+    expect(fake.requests('turn/start')[0]!.params?.sandboxPolicy).toEqual({ type: 'workspaceWrite', writableRoots: ['/'], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false });
+    const pending = await until(async () => (await engine.view(chat.sessionId)).pending, 'destructive action approval');
+    expect(pending.summary).toContain('rm -rf build');
+    expect(fake.messages().filter(message => message.id === 62 && !message.method)).toEqual([]);
+    await engine.approve(chat.sessionId, pending.approvalId, 'deny');
+    await until(async () => !(await engine.view(chat.sessionId)).running, 'turn end');
+  });
+
+  it('revokes Full Access before turn/start when the chat becomes Company-owned after consent', async () => {
+    let companyOwned = false;
+    const { fake, engine } = start({ script: { turns: [[completed()]] } }, async () => companyOwned);
+    const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+    await engine.setChatSettings(chat.sessionId, { codexPermissions: 'full-access' });
+    companyOwned = true;
+    await engine.send(chat.sessionId, 'continue');
+    await until(() => fake.requests('turn/start').length > 0, 'Company-fenced turn start');
+    expect(fake.requests('turn/start')[0]!.params).toMatchObject({
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      approvalPolicy: 'untrusted'
+    });
+    expect(await ledger.storedChatRecord(chat.sessionId)).toMatchObject({ codexPermissions: 'read-only', approval: 'ask' });
+  });
+
+  it('derives all extra writable roots from approved local folders and ignores legacy chat grants', async () => {
+    const secondRootPath = path.join(directory, 'second-project');
+    mkdirSync(secondRootPath);
+    await saveConfig({ ...defaultConfig(), roots: [
+      { name: 'extra-project', path: directory },
+      { name: 'second-project', path: secondRootPath },
+      { name: 'remote-project', path: '/remote/project', remote: { host: 'build-host', path: '/remote/project' } }
+    ] });
+    try {
+      const { fake, engine } = start({ script: { turns: [[completed()]] } });
+      const chat = await engine.create({ projectId: null, model: 'gpt-5.5-codex' });
+      await engine.setChatSettings(chat.sessionId, { codexPermissions: 'auto' });
+      await ledger.updateChatRecord(chat.sessionId, record => ({
+        ...record!,
+        codexExtraWritableRoots: [{ name: 'stale-manual-grant', path: '/outside/approved/roots' }],
+        codexAllowNetwork: true
+      }));
+      await engine.send(chat.sessionId, 'check');
+      await until(() => fake.requests('turn/start').length > 0);
+      expect(fake.requests('turn/start')[0]!.params).toMatchObject({
+        sandboxPolicy: { writableRoots: [cwd, directory, secondRootPath], networkAccess: false }
+      });
+      await until(async () => !(await engine.view(chat.sessionId)).running);
+    } finally { await saveConfig(defaultConfig()); }
   });
 
   it('clears the card when the TUI answers it (serverRequest/resolved) and sends nothing for it', async () => {
@@ -495,7 +677,7 @@ describe('Codex engine (fake app-server)', () => {
     await engine.recover();
     const [resume] = fake.requests('thread/resume');
     conforms('ThreadResumeParams', resume!.params);
-    expect(resume!.params).toEqual({ threadId: 'thread-1', cwd, approvalPolicy: 'untrusted', approvalsReviewer: 'user', sandbox: 'workspace-write' });
+    expect(resume!.params).toEqual({ threadId: 'thread-1', cwd, approvalPolicy: 'untrusted', approvalsReviewer: 'user', sandbox: 'read-only' });
     expect(fake.requests('turn/interrupt')[0]!.params).toEqual({ threadId: 'thread-1', turnId: 'turn-9' });
     expect(await transcript(chat.sessionId)).toEqual(['turn_start', 'turn_end interrupted (Chat Marks closed before Codex finished this turn; the Codex thread was resumed and keeps its history)']);
     expect((await ledger.storedChatRecord(chat.sessionId))?.openTurn).toBeUndefined();
@@ -545,6 +727,17 @@ describe('Codex engine: routes (one app-server per route)', () => {
     ]);
     expect(() => protocol.codexServerArgv(SOCKET, ['approval_policy="never"'])).toThrow('Invalid Codex route override');
     expect(() => protocol.codexServerArgv(SOCKET, ['model_provider="evil"'])).toThrow();
+  });
+
+  it('maps the per-chat permission modes to the Codex sandbox without changing approval policy', () => {
+    const base = { model: null, cwd, approval: 'ask' as const };
+    expect(protocol.codexThreadStartParams({ ...base, permissions: 'read-only' })).toMatchObject({ sandbox: 'read-only', approvalPolicy: 'untrusted', approvalsReviewer: 'user' });
+    expect(protocol.codexThreadStartParams({ ...base, permissions: 'auto' })).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'untrusted', approvalsReviewer: 'user' });
+    expect(protocol.codexThreadStartParams({ ...base, permissions: 'full-access' })).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'untrusted', approvalsReviewer: 'user' });
+    const turn = protocol.codexTurnStartParams({ threadId: 'thread-1', text: 'hi', model: null, effort: null, cwd, approval: 'auto', permissions: 'full-access' });
+    expect(turn).toMatchObject({ approvalPolicy: 'on-request', approvalsReviewer: 'user', sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['/'], networkAccess: false } });
+    expect(JSON.stringify(turn)).not.toContain('never');
+    expect(JSON.stringify(turn)).not.toContain('--yolo');
   });
 
   it('reports the direct account and the detected router, and lists each route\'s own models', async () => {

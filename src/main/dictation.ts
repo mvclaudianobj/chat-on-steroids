@@ -1,3 +1,4 @@
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
 /**
  * Opt-in speech-to-text for Windows. It uses Windows' own dictation engine
  * (Windows.Media.SpeechRecognition, which Windows runs online when the person's
@@ -10,7 +11,7 @@
  * recognition events). It watches the owning app PID so a crash or forced quit
  * cannot leave the microphone listening; only an explicit Stop allows grace.
  */
-import { app, ipcMain, type BrowserWindow, type WebContents } from 'electron';
+import { app, type BrowserWindow, type WebContents } from 'electron';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -237,7 +238,7 @@ export function registerDictationIpc(getWindow: () => BrowserWindow | null): voi
     active.child.kill();
     fs.rmSync(active.stopFile, { force: true });
   });
-  ipcMain.handle('dictation:start', async (event, request?: unknown) => {
+  registerMarkspanelProtectedIpc('dictation:start', async (event, request?: unknown) => {
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents)
       return { ok: false as const, error: 'Dictation can only start from the CoS window' };
@@ -300,7 +301,7 @@ export function registerDictationIpc(getWindow: () => BrowserWindow | null): voi
     event.sender.once('destroyed', () => { if (active === row) stop(row); });
     return { ok: true as const, data: { status: 'starting' as const } };
   });
-  ipcMain.handle('dictation:stop', async event => {
+  registerMarkspanelProtectedIpc('dictation:stop', async event => {
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents)
       return { ok: false as const, error: 'Dictation is not owned by this window' };

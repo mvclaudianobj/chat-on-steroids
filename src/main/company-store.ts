@@ -1,18 +1,36 @@
 /** Main-owned, local-only company state; never executes requests or calls external services. */
 import { createHash, randomUUID } from 'node:crypto';
+import { renameSync } from 'node:fs';
 import { promises as fs, constants } from 'node:fs';
 import path from 'node:path';
-import { companySnapshotSchema, companySeats, demoCompany, emptyCompany, type CompanySnapshot, type CompanyRequest, type CooHostApprovalAudit } from '../shared/company.js';
+import { companySnapshotSchema, companyRoleAssignmentSchema, companyChiefSchema, companyDisplayAliasSchema, companySeats, demoCompany, emptyCompany, resolveCompanyRole, companyChangePrincipals, assertCompanySeparation, type CompanyRole, type CompanySnapshot, type CompanyRequest, type CooHostApprovalAudit, type CooHostApprovalMode } from '../shared/company.js';
 
 let root = '';
 let queue: Promise<void> = Promise.resolve();
+let authoritySnapshot: CompanySnapshot | null = null;
+let authorityRevision = 0;
+let pendingMutations = 0;
+function sameCooAuthorityState(a: CompanySnapshot, b: CompanySnapshot): boolean {
+  return a.demo===b.demo && a.cooHostApproval.enabled===b.cooHostApproval.enabled && a.cooHostApproval.epoch===b.cooHostApproval.epoch &&
+    JSON.stringify(a.company.roleAssignments)===JSON.stringify(b.company.roleAssignments) &&
+    JSON.stringify(a.company.seats)===JSON.stringify(b.company.seats) &&
+    JSON.stringify(a.chatBindings)===JSON.stringify(b.chatBindings) &&
+    JSON.stringify(a.confirmedChatBindings)===JSON.stringify(b.confirmedChatBindings) &&
+    JSON.stringify(a.requests)===JSON.stringify(b.requests) && JSON.stringify(a.delegation)===JSON.stringify(b.delegation);
+}
 const companySubscribers = new Set<() => void>();
 export function onCompanySaved(listener: () => void): () => void {
   companySubscribers.add(listener);
   return () => { companySubscribers.delete(listener); };
 }
-export function initCompanyStore(userData: string): void { root = path.join(userData, 'company'); }
-export function resetCompanyStoreForTests(): void { root = ''; queue = Promise.resolve(); }
+export function initCompanyStore(userData: string): void { root = path.join(userData, 'company'); authoritySnapshot = null; authorityRevision++; pendingMutations = 0; }
+export function resetCompanyStoreForTests(): void { root = ''; queue = Promise.resolve(); authoritySnapshot = null; authorityRevision++; pendingMutations = 0; }
+/** A synchronous, fail-closed view of the last persisted Company state. */
+export function companyAuthoritySnapshot(): { snapshot: CompanySnapshot; revision: number } | null {
+  return pendingMutations === 0 && authoritySnapshot
+    ? { snapshot: companySnapshotSchema.parse(authoritySnapshot), revision: authorityRevision }
+    : null;
+}
 
 async function directory(): Promise<string> {
   if (!root) throw new Error('Company storage not initialized');
@@ -21,21 +39,47 @@ async function directory(): Promise<string> {
   return root;
 }
 async function load(): Promise<CompanySnapshot> {
-  const location = path.join(await directory(), 'company.json');
+  let location: string;
+  try { location = path.join(await directory(), 'company.json'); }
+  catch (error) { authoritySnapshot = null; authorityRevision++; throw error; }
   try {
     const info = await fs.lstat(location);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 2_000_000) throw new Error('Invalid company state file');
-    return companySnapshotSchema.parse(JSON.parse(await fs.readFile(location, 'utf8')));
+    const snapshot=companySnapshotSchema.parse(JSON.parse(await fs.readFile(location, 'utf8')));
+    if (authoritySnapshot && !sameCooAuthorityState(authoritySnapshot,snapshot)) {
+      authoritySnapshot=null;
+      authorityRevision++;
+    }
+    return snapshot;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyCompany();
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      const empty=emptyCompany();
+      if (authoritySnapshot && !sameCooAuthorityState(authoritySnapshot,empty)) {
+        authoritySnapshot=null;
+        authorityRevision++;
+      }
+      return empty;
+    }
+    // An unreadable or malformed persisted file invalidates any previously hydrated view.
+    authoritySnapshot = null;
+    authorityRevision++;
     throw new Error('Company state could not be read');
   }
 }
-async function save(value: CompanySnapshot): Promise<void> {
+async function save(value: CompanySnapshot, assertAuthorized?: () => void): Promise<void> {
   const target = path.join(await directory(), 'company.json');
   const next = companySnapshotSchema.parse(value);
   const tmp = path.join(root, `.${randomUUID()}.tmp`);
-  try { await fs.writeFile(tmp, JSON.stringify(next), { encoding: 'utf8', flag: 'wx', mode: 0o600 }); await fs.rename(tmp, target);
+  try { await fs.writeFile(tmp, JSON.stringify(next), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    // A serialized mutation can be queued before proof loss and reach disk later.
+    // Revalidate at the final atomic publish boundary, not just at admission.
+    assertAuthorized?.();
+    // Atomic synchronous publish closes the event-loop gap between proof check
+    // and the irreversible rename: no monitor callback can revoke mid-publish.
+    renameSync(tmp, target);
+    const authorityChanged=!authoritySnapshot || !sameCooAuthorityState(authoritySnapshot,next);
+    authoritySnapshot = next;
+    if (authorityChanged) authorityRevision++;
     for (const listener of companySubscribers) { try { listener(); } catch { /* persisted authority is independent of a view */ } }
   }
   finally { await fs.rm(tmp, { force: true }); }
@@ -43,7 +87,106 @@ async function save(value: CompanySnapshot): Promise<void> {
 function serialized<T>(fn: () => Promise<T>): Promise<T> {
   const job = queue.then(fn); queue = job.then(() => undefined, () => undefined); return job;
 }
-export function getCompany(): Promise<CompanySnapshot> { return serialized(load); }
+function serializedMutation<T>(fn: () => Promise<T>): Promise<T> {
+  pendingMutations++;
+  const job = serialized(fn);
+  return job.finally(() => { pendingMutations = Math.max(0, pendingMutations - 1); });
+}
+export function getCompany(): Promise<CompanySnapshot> { return serialized(async () => {
+  const snapshot = await load();
+  if (pendingMutations === 0) authoritySnapshot = companySnapshotSchema.parse(snapshot);
+  return snapshot;
+}); }
+/** One durable Company activity alert per exact employee chat crossing its warning line. */
+export function recordCompanyContextAlert(sessionId: string, conversationId: string, tokens: number, warning: number): Promise<boolean> {
+  return serializedMutation(async () => {
+    const current = await load();
+    if (current.demo || !sessionId || !conversationId || !Number.isSafeInteger(tokens) || tokens < warning) return false;
+    const key = `COO context alert ${sessionId} ${conversationId}`;
+    if (current.activities.some(activity => activity.message.startsWith(key))) return false;
+    current.activities.unshift({ id: randomUUID(), at: Date.now(), actor: 'api', kind: 'company',
+      message: `${key}: employee chat is at about ${Math.floor(tokens / 1000)}k estimated tokens; warning is ${Math.floor(warning / 1000)}k. Review before the next assignment.`.slice(0, 400) });
+    current.activities = current.activities.slice(0, 1000);
+    await save(current);
+    return true;
+  });
+}
+export async function resolveRole(role: CompanyRole, now = Date.now()): Promise<string> {
+  const snapshot = await getCompany();
+  return resolveCompanyRole(snapshot.company.roleAssignments, role, now);
+}
+
+/** Exact chat delegation record. No broker identity or completion is created by this path. */
+export interface LiveDelegation {
+  id?: string; sourceKey: string; seat: string; title: string; sessionId: string | null;
+  delegatedBy: 'ceo' | 'marks-coo' | 'unattested' | 'api'; at: number;
+  status?: CompanyRequest['status']; branch?: string; sha?: string; batchId?: string;
+}
+export function recordLiveDelegation(fields: LiveDelegation, assertAuthorized?: () => void): Promise<CompanySnapshot> {
+  return serializedMutation(async () => {
+    assertAuthorized?.();
+    const current = await load();
+    assertAuthorized?.();
+    if (current.demo) throw new Error('Real Company required for live delegation');
+    if (!current.company.seats.includes(fields.seat)) throw new Error('Unconfigured employee seat');
+    const title = fields.title.trim().slice(0,160);
+    if (!title || fields.at > Date.now()+60_000 || fields.at < 0) throw new Error('Invalid delegation');
+    const present = current.requests.find(row=>row.live?.sourceKey===fields.sourceKey || row.id===fields.id);
+    if (present && (present.live?.sourceKey!==fields.sourceKey || present.seat!==fields.seat))
+      throw new Error('Delegation identity already belongs to another ticket');
+    if (present) {
+      // A historical scan cannot overwrite a human's completed or reviewed disposition.
+      let changed=false;
+      // Reconciliation cannot downgrade a ticket already explicitly reviewed or completed.
+      if (fields.status && !['done','review','needs-ceo'].includes(present.status) && present.status!==fields.status) {
+        present.status=fields.status;present.updatedAt=Date.now();
+        present.history.push({at:present.updatedAt,actor:fields.delegatedBy,note:`Live status: ${fields.status}`});
+        changed=true;
+      }
+      if (fields.branch && present.live && !present.live.branch){present.live.branch=fields.branch;changed=true;}
+      if (fields.sha && present.live && !present.live.sha){present.live.sha=fields.sha;changed=true;}
+      if (present.history.length>300) present.history=present.history.slice(-300);
+      if (changed) await save(current, assertAuthorized);
+      return current;
+    }
+    const now=Date.now();
+    const id=fields.id??randomUUID();
+    const status=fields.status??'assigned';
+    const request:CompanyRequest={id,title,project:'Live Company',origin:fields.delegatedBy,owner:'marks-coo',
+      seat:fields.seat as CompanyRequest['seat'],engine:'chatgpt',model:'observed chat',acceptance:'Review this delegated task against its instructions.',
+      tokenBudget:0,timeBudgetMinutes:0,tokensUsed:0,minutesUsed:0,dueAt:null,status,
+      raci:{responsible:fields.seat as `marks${number}`,accountable:'marks-coo',consulted:[],informed:['ceo']},
+      live:{sessionId:fields.sessionId,sourceKey:fields.sourceKey,delegatedBy:fields.delegatedBy,
+        ...(fields.branch?{branch:fields.branch}:{}),...(fields.sha?{sha:fields.sha}:{}),...(fields.batchId?{batchId:fields.batchId}:{})},
+      history:[{at:fields.at,actor:fields.delegatedBy,note:`Observed task for ${fields.seat}; provenance: ${fields.delegatedBy}; not broker authorization`}],
+      createdAt:fields.at,updatedAt:now};
+    current.requests.unshift(request);
+    current.activities.unshift({id:randomUUID(),at:now,actor:fields.delegatedBy,kind:'request',
+      requestId:id,message:`Delegated to ${fields.seat}: ${title}`.slice(0,400)});
+    current.activities=current.activities.slice(0,1000);
+    await save(current, assertAuthorized);return current;
+  });
+}
+export function updateLiveDelegation(id:string,status:CompanyRequest['status'],branch?:string,sha?:string,assertAuthorized?:()=>void):Promise<CompanySnapshot>{
+  return serializedMutation(async()=>{
+    assertAuthorized?.();
+    const company=await load();
+    assertAuthorized?.();
+    const ticket=company.requests.find(row=>row.id===id && row.live);
+    if(!ticket)throw new Error('Live Company ticket not found');
+    if(ticket.status===status && (!branch||ticket.live?.branch===branch) && (!sha||ticket.live?.sha===sha))return company;
+    ticket.status=status;ticket.updatedAt=Date.now();
+    ticket.live!.statusSource='manual';
+    if(branch)ticket.live!.branch=branch;
+    if(sha)ticket.live!.sha=sha;
+    ticket.history.push({at:ticket.updatedAt,actor:'api',note:`Manual API status: ${status}; ${status==='done'?'completion not verified by broker':'no broker receipt'}`});
+    ticket.history=ticket.history.slice(-300);
+    company.activities.unshift({id:randomUUID(),at:ticket.updatedAt,actor:'api',kind:'request',
+      requestId:id,message:`Live ticket ${id}: manual status ${status} (not broker verified)`});
+    company.activities=company.activities.slice(0,1000);
+    await save(company, assertAuthorized);return company;
+  });
+}
 
 /** Migration is deliberately separate from sample data insertion and broker admission.
  * The complete demo must reach a private immutable backup before the empty live view is published. */
@@ -71,14 +214,17 @@ async function readDemoBackup(id: string): Promise<CompanySnapshot> {
     if (!saved || typeof saved !== 'object') throw new Error('Invalid demo backup');
     const record = saved as Record<string, unknown>;
     if (record['version'] !== 1 || record['backupId'] !== id || typeof record['sha256'] !== 'string') throw new Error('Invalid demo backup');
-    const snapshot = companySnapshotSchema.parse(record['snapshot']);
-    if (!snapshot.demo || createHash('sha256').update(JSON.stringify(snapshot)).digest('hex') !== record['sha256'])
+    // Verify the original bytes before migration inserts defaults into legacy demo snapshots.
+    if (createHash('sha256').update(JSON.stringify(record['snapshot'])).digest('hex') !== record['sha256'])
       throw new Error('Demo backup integrity check failed');
+    const snapshot = companySnapshotSchema.parse(record['snapshot']);
+    if (!snapshot.demo) throw new Error('Demo backup integrity check failed');
     return snapshot;
   } finally { await handle.close(); }
 }
-export function activateRealCompany(): Promise<CompanySnapshot> {
-  return serialized(async () => {
+export function activateRealCompany(assertAuthorized?: () => void): Promise<CompanySnapshot> {
+  return serializedMutation(async () => {
+    assertAuthorized?.();
     const demo = await load();
     if (!demo.demo) throw new Error('Only a demonstration can be converted to a real company');
     const backupId = randomUUID(), startedAt = Date.now();
@@ -91,12 +237,13 @@ export function activateRealCompany(): Promise<CompanySnapshot> {
     finally { await handle.close(); }
     await readDemoBackup(backupId);
     const live = blankFromDemo(source, backupId, startedAt);
-    await save(live);
+    await save(live, assertAuthorized);
     return live;
   });
 }
-export function restoreDemoCompany(): Promise<CompanySnapshot> {
-  return serialized(async () => {
+export function restoreDemoCompany(assertAuthorized?: () => void): Promise<CompanySnapshot> {
+  return serializedMutation(async () => {
+    assertAuthorized?.();
     const current = await load();
     if (current.demo || !current.demoRecovery) throw new Error('No real company with a demo backup to restore');
     const original = await readDemoBackup(current.demoRecovery.backupId);
@@ -104,29 +251,171 @@ export function restoreDemoCompany(): Promise<CompanySnapshot> {
     const pristine = blankFromDemo(original, current.demoRecovery.backupId, current.demoRecovery.startedAt);
     if (JSON.stringify(current) !== JSON.stringify(pristine))
       throw new Error('Real company has changed; backup retained, automatic restore refused');
-    await save(original);
+    await save(original, assertAuthorized);
     return original;
   });
 }
-export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown): Promise<CompanySnapshot> {
-  return serialized(async () => {
+export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
+  return serializedMutation(async () => {
+    assertAuthorized?.();
     const current = await load();
+    assertAuthorized?.();
     if (action === 'demo') {
       if (current.requests.length || current.meetings.length || current.delegationAudit.length) throw new Error('Example data requires an empty company');
-      const demo = demoCompany(); await save(demo); return demo;
+      const demo = demoCompany(); await save(demo, assertAuthorized); return demo;
     }
     const now = Date.now();
+    if (action === 'separationException' || action === 'separationExceptionRevoke') {
+      if (current.demo) throw new Error('Only live Company changes can receive CEO exceptions');
+      const fields = payload as { id: string; reason?: string; expected: ReturnType<typeof companyChangePrincipals> };
+      const request = current.requests.find(row => row.id === fields.id && !!row.seat);
+      if (!request || request.status === 'done') throw new Error('A current, assigned change is required');
+      const effective = companyChangePrincipals(current.company.roleAssignments, request.seat!, now);
+      if (JSON.stringify(effective) !== JSON.stringify(fields.expected))
+        throw new Error('Role assignments changed during CEO authorization; try again');
+      if (action === 'separationException') {
+        if (!fields.reason?.trim() || fields.reason.trim().length > 400)
+          throw new Error('The CEO must state a reason for this exception');
+        if (new Set(Object.values(effective)).size === 3) throw new Error('No conflict requires an exception');
+        if (request.separationException) throw new Error('Revoke the existing exception before replacing it');
+        request.separationException = { ...effective, approvedBy: 'ceo', at: now, reason: fields.reason.trim() };
+      } else {
+        if (!request.separationException) throw new Error('No CEO exception to revoke');
+        delete request.separationException;
+      }
+      request.updatedAt = now;
+      const note = action === 'separationException' ?
+        `CEO authorized separation exception: ${effective.implementer} / ${effective.reviewer} / ${effective.launcher}; ${fields.reason}` :
+        'CEO revoked separation exception';
+      request.history.push({at:now,actor:'ceo',note:note.slice(0,400)});
+      request.history=request.history.slice(-300);
+      current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',requestId:request.id,
+        message:note.slice(0,400)});
+      current.activities=current.activities.slice(0,1000);
+      await save(current, assertAuthorized);return current;
+    }
+    if (action === 'accountMigrationRebind' || action === 'resumeRebind') {
+      // The app moved this exact session S from chat A to chat B because A belongs to another
+      // ChatGPT account (session/account-migration.ts). A CEO confirmation holds by session, so
+      // only the bindings naming S *and* A follow it; confirmedBy/confirmedAt stay the CEO's.
+      // Any other pairing is left for the CEO, and nothing here creates a new grant.
+      const fields = payload as { sessionId: string; from: string; to: string };
+      if (current.demo || !fields.sessionId || !fields.from || !fields.to || fields.from === fields.to) return current;
+      const seats = Object.entries(current.confirmedChatBindings)
+        .filter(([seat, binding]) => current.company.seats.includes(seat) &&
+          binding.sessionId === fields.sessionId && binding.conversationId === fields.from)
+        .map(([seat]) => seat);
+      if (!seats.length) return current;
+      if (Object.values(current.confirmedChatBindings).some(binding => binding.conversationId === fields.to))
+        throw new Error('One conversation cannot belong to several employees');
+      for (const seat of seats) current.confirmedChatBindings[seat] = { ...current.confirmedChatBindings[seat]!, conversationId: fields.to };
+      // An in-flight Allow under the previous chat can no longer be admitted.
+      current.cooHostApproval.epoch++;
+      current.cooHostApproval.changedAt = now;
+      current.activities.unshift({ id: randomUUID(), at: now, actor: 'unattested', kind: 'company',
+        message: `${action === 'resumeRebind' ? 'Briefing recreation' : 'Account migration'} moved the confirmed chat of ${seats.join(', ')} to its new conversation`.slice(0, 400) });
+      current.activities = current.activities.slice(0, 1000);
+      await save(current, assertAuthorized); return current;
+    }
+    if (action === 'bindChat') {
+      if (current.demo) throw new Error('Real Company required to link a work chat');
+      const fields = payload as {principal:string;sessionId:string|null};
+      const principal = companyChiefSchema.parse(fields.principal);
+      if (!current.company.seats.includes(principal) && !current.company.roles.includes(principal as CompanyRole))
+        throw new Error('Company principal is not configured');
+      if (fields.sessionId === null) delete current.chatBindings[principal];
+      else current.chatBindings[principal] = fields.sessionId;
+      current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',
+        message:`Chat for ${principal}: ${fields.sessionId ?? 'automatic'}`});
+      current.activities=current.activities.slice(0,1000);
+      await save(current, assertAuthorized);return current;
+    }
+    if (action === 'confirmChatBindings' || action === 'revokeConfirmedChatBinding') {
+      if(current.demo)throw new Error('Real Company required to confirm work chats');
+      if(action==='revokeConfirmedChatBinding'){
+        const seat=(payload as {seat:string}).seat;
+        if(!current.company.seats.includes(seat))throw new Error('Unknown employee seat');
+        if(!current.confirmedChatBindings[seat])return current;
+        delete current.confirmedChatBindings[seat];
+        current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',message:`CEO revoked confirmed chat ownership for ${seat}`});
+      } else {
+        const grant=payload as {entries:Array<{seat:string;sessionId:string;conversationId:string}>;confirmedAt?:number};
+        const entries=grant.entries;
+        // This timestamp is supplied only by main's validated native dialog path, not the renderer.
+        const confirmedAt=grant.confirmedAt;
+        if(confirmedAt!==undefined&&(!Number.isSafeInteger(confirmedAt)||confirmedAt<0||confirmedAt>now))
+          throw new Error('Invalid confirmation cutoff');
+        if(!entries.length || entries.length>current.company.seats.length)throw new Error('Invalid confirmation batch');
+        const seats=new Set(entries.map(row=>row.seat));
+        if(seats.size!==entries.length||entries.some(row=>!current.company.seats.includes(row.seat)||!row.sessionId||!row.conversationId))
+          throw new Error('Invalid seat confirmation');
+        const merged={...current.confirmedChatBindings};
+        for(const entry of entries)merged[entry.seat]={sessionId:entry.sessionId,conversationId:entry.conversationId,confirmedBy:'ceo',confirmedAt:confirmedAt??now};
+        if(new Set(Object.values(merged).map(row=>row.conversationId)).size!==Object.keys(merged).length)
+          throw new Error('One conversation cannot belong to several employees');
+        current.confirmedChatBindings=merged;
+        current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',message:`CEO confirmed exact chat ownership for ${entries.map(row=>row.seat).join(', ')}`.slice(0,400)});
+      }
+      // An in-flight Allow under a previous binding can no longer be admitted.
+      current.cooHostApproval.epoch++;
+      current.cooHostApproval.changedAt=now;
+      current.activities=current.activities.slice(0,1000);
+      await save(current, assertAuthorized);return current;
+    }
+    if (action === 'displayAlias') {
+      const fields = payload as { principal: string; alias: string | null };
+      const principal = companyChiefSchema.parse(fields.principal);
+      const isRole = current.company.roles.includes(principal as CompanyRole);
+      if (!isRole && !current.company.seats.includes(principal)) throw new Error('Unknown employee seat');
+      const alias = fields.alias === null ? null : companyDisplayAliasSchema.parse(fields.alias);
+      const names = isRole ? current.company.roleAliases : current.company.seatAliases;
+      if ((names[principal] ?? null) === alias) return current;
+      if (alias === null) delete names[principal]; else names[principal] = alias;
+      current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',
+        message:`Display alias ${principal} ${alias === null ? 'cleared' : 'updated'}`});
+      current.activities=current.activities.slice(0,1000);
+      await save(current, assertAuthorized);
+      return current;
+    }
+    if (action === 'roleAssignment') {
+      const fields = payload as { role: CompanyRole; assignment: CompanySnapshot['company']['roleAssignments'][CompanyRole] };
+      const role = fields.role;
+      const assignment = companyRoleAssignmentSchema.parse(fields.assignment);
+      if (!current.company.roles.includes(role)) throw new Error('Unknown Company role');
+      for (const holder of [assignment.primary, assignment.substitute]) {
+        if (/^marks\d+$/.test(holder) && !current.company.seats.includes(holder))
+          throw new Error('Role holder must be a configured employee');
+      }
+      const previous = current.company.roleAssignments[role];
+      if (JSON.stringify(previous) === JSON.stringify(assignment)) return current;
+      current.company.roleAssignments[role] = assignment;
+      if (role === 'marks-coo') {
+        // A changed appointment or away window invalidates every pending COO Allow.
+        current.cooHostApproval.epoch++;
+        current.cooHostApproval.changedAt = now;
+      }
+      const describe = (entry: typeof assignment) => `${entry.primary} / ${entry.substitute} / ${entry.awayFrom ?? 'available'}–${entry.awayUntil ?? 'available'}`;
+      current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company',
+        message: `Role ${role}: ${describe(previous)} → ${describe(assignment)}`.slice(0, 400) });
+      current.activities = current.activities.slice(0, 1000);
+      await save(current, assertAuthorized);
+      return current;
+    }
     if (action === 'cooHostPolicy') {
       if (current.demo) throw new Error('COO host approval requires a real company');
-      const fields = payload as { enabled: boolean; riskTerms: string[] };
+      const fields = payload as { enabled: boolean; riskTerms: string[]; categories?: CompanySnapshot['cooHostApproval']['categories']; mode?: CooHostApprovalMode };
       const terms = [...new Set(fields.riskTerms.map(term => term.trim().toLowerCase()).filter(term => term.length >= 2))];
       const policy = current.cooHostApproval;
       // Every change is a new epoch: an answer authorized under the previous one is never sent.
-      current.cooHostApproval = { ...policy, enabled: fields.enabled, riskTerms: terms, epoch: policy.epoch + 1, changedAt: now };
+      // Only an enabling change, which main confirms natively with this exact mode, sets the mode:
+      // an enabling payload without one is strict, and a disabling payload keeps the CEO's last
+      // confirmed choice whatever it carries.
+      const mode = fields.enabled ? fields.mode ?? 'strict' : policy.mode ?? 'strict';
+      current.cooHostApproval = { ...policy, enabled: fields.enabled, riskTerms: terms, ...(fields.categories ? { categories: fields.categories } : {}), mode, epoch: policy.epoch + 1, changedAt: now };
       current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company',
-        message: `COO host approval ${fields.enabled ? 'enabled' : 'revoked'} · ${terms.length} risk terms (epoch ${policy.epoch + 1})` });
+        message: `COO host approval ${fields.enabled ? 'enabled' : 'revoked'} · mode ${mode} · ${terms.length} risk terms (epoch ${policy.epoch + 1})` });
       current.activities = current.activities.slice(0, 1000);
-      await save(current); return current;
+      await save(current, assertAuthorized); return current;
     } else if (action === 'cooHostAudit') {
       if (current.demo) throw new Error('COO host approval requires a real company');
       const entry = payload as CooHostApprovalAudit;
@@ -139,10 +428,10 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
       policy.audit.unshift(entry);
       policy.audit = policy.audit.slice(0, 300);
       if (entry.decision !== 'clicked')
-        current.activities.unshift({ id: randomUUID(), at: now, actor: 'marks-coo', kind: 'company', ...(entry.requestId ? { requestId: entry.requestId } : {}),
-          message: `Host approval ${entry.decision}: ${entry.tool} · ${entry.seat ?? entry.conversationId} · ${entry.reason}`.slice(0, 400) });
+        current.activities.unshift({ id: randomUUID(), at: now, actor: entry.actor, kind: 'company', ...(entry.requestId ? { requestId: entry.requestId } : {}),
+          message: `Host approval ${entry.decision}: ${entry.tool} · ${entry.mode ?? 'strict'} · ${entry.category ?? 'legacy'} · ${entry.command ?? 'approval'} · ${entry.seat ?? entry.conversationId} · ${entry.reason}`.slice(0, 400) });
       current.activities = current.activities.slice(0, 1000);
-      await save(current); return current;
+      await save(current, assertAuthorized); return current;
     } else if (action === 'prepare') {
       if (current.demo) throw new Error('Convert the demonstration before assigning real workers');
       const fields = payload as { id: string; seat: string };
@@ -155,7 +444,7 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
       request.seat = fields.seat as `marks${number}`; request.status = 'assigned'; request.updatedAt = now;
       request.history.push({at:now,actor:'ceo',note:`Prepared configured seat ${fields.seat}; broker admission still requires approval`,from:'inbox',to:'assigned'});
       current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'seat',requestId:request.id,message:`Ticket assigned to ${fields.seat}; worker not started`});
-      await save(current); return current;
+      await save(current, assertAuthorized); return current;
     }
     if (action.startsWith('auto')) {
       const fields = payload as { id: string; workerId?: string; runId?: string; conversationId?: string;
@@ -189,11 +478,11 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
         const children=fields.plan.map(item=>{
           const child:CompanyRequest={...rootRequest,id:randomUUID(),title:item.title,acceptance:item.acceptance,
             owner:rootRequest.owner,seat:item.seat as CompanyRequest['seat'],parentId:rootRequest.id,
-            workflow:undefined,status:'assigned',execution:undefined,cooConfirmation:undefined,
+            workflow:undefined,status:'assigned',execution:undefined,cooConfirmation:undefined,separationException:undefined,
             tokensUsed:0,minutesUsed:0,createdAt:now,updatedAt:now,
             raci:{responsible:item.seat as `marks${number}`,accountable:'marks-coo',consulted:[],informed:['ceo']},
             history:[{at:now,actor:'marks-coo',note:`Delegated from ${rootRequest.id}`}]};
-          delete child.workflow;delete child.execution;delete child.cooConfirmation;
+          delete child.workflow;delete child.execution;delete child.cooConfirmation;delete child.separationException;
           return child;
         });
         const meetingId=randomUUID();
@@ -208,35 +497,72 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
       } else if (action === 'autoNeedsCeo') {
         workflow.phase='needs-ceo';workflow.error=(fields.reason??'COO action needs attention').slice(0,240);
         rootRequest.status='needs-ceo';
+      } else if (action === 'autoReviewerReserve') {
+        if (!['running','reviewing'].includes(workflow.phase) || workflow.reviewer) throw Error('CTO reviewer already reserved');
+        const role = resolveCompanyRole(current.company.roleAssignments,'marks-cto',now);
+        for (const childId of workflow.children) {
+          const child = current.requests.find(row=>row.id===childId);
+          if (!child?.seat) throw Error('The implementer is not assigned');
+          assertCompanySeparation(current.company.roleAssignments,child.seat,now,child.separationException);
+        }
+        workflow.reviewer={role,ownerId:randomUUID(),runId:null,workerId:null,conversationId:null};
+      } else if (action === 'autoReviewerBind') {
+        const reviewer=workflow.reviewer;
+        if (!reviewer || reviewer.runId || reviewer.workerId || !fields.runId || !fields.workerId ||
+            reviewer.role!==resolveCompanyRole(current.company.roleAssignments,'marks-cto',now))
+          throw Error('CTO reviewer identity changed');
+        for (const childId of workflow.children) {
+          const child=current.requests.find(row=>row.id===childId);
+          if (!child?.seat) throw Error('The implementer is not assigned');
+          assertCompanySeparation(current.company.roleAssignments,child.seat,now,child.separationException);
+        }
+        reviewer.runId=fields.runId;reviewer.workerId=fields.workerId;
+      } else if (action === 'autoReviewerConversation') {
+        const reviewer=workflow.reviewer;
+        if (!reviewer?.runId || !reviewer.workerId || !fields.conversationId ||
+            reviewer.role!==resolveCompanyRole(current.company.roleAssignments,'marks-cto',now) ||
+            reviewer.conversationId && reviewer.conversationId!==fields.conversationId)
+          throw Error('CTO reviewer identity changed');
+        reviewer.conversationId=fields.conversationId;
       } else if (action === 'autoHandoffReserve' || action === 'autoHandoffSent' || action === 'autoReview') {
         if (!planner?.runId||!planner.workerId||!planner.conversationId||!fields.childId||
             !workflow.children.includes(fields.childId)||!['running','reviewing'].includes(workflow.phase)) throw Error('Invalid COO handoff');
         const child=current.requests.find(row=>row.id===fields.childId&&row.parentId===rootRequest.id);
         if (!child?.execution || child.status!=='review'||child.execution.phase!=='reported') throw Error('Verified worker report required');
         const handoff=workflow.handoffs.find(row=>row.childId===fields.childId);
+        const reviewer=workflow.reviewer;
+        if (!reviewer?.runId || !reviewer.workerId || !reviewer.conversationId ||
+          reviewer.role!==resolveCompanyRole(current.company.roleAssignments,'marks-cto',now))
+          throw Error('CTO reviewer is not verified');
+        assertCompanySeparation(current.company.roleAssignments,child.seat!,now,child.separationException);
         if (action==='autoHandoffReserve') {
-          if (handoff) throw Error('Report was already submitted to COO');
+          if (handoff) throw Error('Report was already submitted to CTO');
           workflow.handoffs.push({childId:fields.childId,queuedId:null,state:'reserved',reviewReceiptId:null});
         } else if (action==='autoHandoffSent') {
           if (!handoff||handoff.state!=='reserved'||!fields.queuedId) throw Error('Report submission not reserved');
           handoff.queuedId=fields.queuedId;handoff.state='sent';workflow.phase='reviewing';
         } else {
           if (!handoff||handoff.state!=='sent'||!fields.receiptId||
-              workflow.handoffs.some(row=>row.reviewReceiptId===fields.receiptId)) throw Error('COO review receipt already used');
+              workflow.handoffs.some(row=>row.reviewReceiptId===fields.receiptId)) throw Error('CTO review receipt already used');
           handoff.reviewReceiptId=fields.receiptId;handoff.state='approved';
-          child.cooConfirmation={actor:'marks-coo',at:now,reportId:child.execution.reportId!,workerId:child.execution.workerId!,evidence:`coo:${fields.receiptId}`};
+          // Existing report confirmation remains a completion receipt, with independent CTO evidence.
+          child.cooConfirmation={actor:'marks-coo',at:now,reportId:child.execution.reportId!,workerId:child.execution.workerId!,evidence:`cto:${reviewer.role}:${fields.receiptId}`};
           child.status='done';child.updatedAt=now;
-          child.history.push({at:now,actor:'marks-coo',note:`COO approved broker report ${fields.receiptId}`,from:'review',to:'done'});
+          child.history.push({at:now,actor:reviewer.role,note:`CTO reviewed broker report ${fields.receiptId}`,from:'review',to:'done'});
         }
       } else if (action === 'autoFinish') {
         if (workflow.children.length!==2 || workflow.handoffs.filter(row=>row.state==='approved').length!==2 ||
             workflow.children.some(id=>!current.requests.some(row=>row.id===id&&row.status==='done'))) throw Error('COO reviews pending');
+        for (const childId of workflow.children) {
+          const child=current.requests.find(row=>row.id===childId)!;
+          assertCompanySeparation(current.company.roleAssignments,child.seat!,now,child.separationException);
+        }
         workflow.phase='done';rootRequest.status='done';
       }
       rootRequest.updatedAt=now;
       rootRequest.history.push({at:now,actor:'marks-coo',note:action.slice(0,100)});
       current.activities.unshift({id:randomUUID(),at:now,actor:'marks-coo',kind:'request',requestId:rootRequest.id,message:action});
-      await save(current);return current;
+      await save(current, assertAuthorized);return current;
     }
     if (action === 'delegationGrant' || action === 'delegationRevoke') {
       if (current.demo) throw new Error('Delegation is unavailable for synthetic company data');
@@ -322,6 +648,8 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
       if (seatCount < current.company.seatCount && current.requests.some(r => r.seat && Number(r.seat.slice(5)) > seatCount))
         throw new Error('Reassign occupied seats before reducing capacity');
       current.company.name = name; current.company.seatCount = seatCount; current.company.seats = companySeats(seatCount);
+      for(const seat of Object.keys(current.company.seatAliases))if(!current.company.seats.includes(seat))delete current.company.seatAliases[seat];
+      for(const seat of Object.keys(current.confirmedChatBindings))if(!current.company.seats.includes(seat))delete current.confirmedChatBindings[seat];
       current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company', message: 'Company settings updated.' });
     } else if (action === 'create') {
       const fields = payload as Pick<CompanyRequest, 'title'|'project'|'owner'|'origin'|'acceptance'|'engine'|'model'|'tokenBudget'|'timeBudgetMinutes'|'dueAt'> & { autoRun?: boolean };
@@ -474,7 +802,7 @@ export function mutateCompany(action: 'demo' | 'configure' | 'create' | 'prepare
     }
     current.activities = current.activities.slice(0, 1000);
     current.delegationAudit = current.delegationAudit.slice(0, 300);
-    await save(current);
+    await save(current, assertAuthorized);
     return current;
   });
 }

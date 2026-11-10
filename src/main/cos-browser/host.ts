@@ -7,6 +7,7 @@
  * into the model. Windows belong to the app, so a window the extension keeps in the background is
  * simply never shown: nothing appears in a taskbar or dock on any platform.
  */
+import { conversationOfUrl, planTabOpen, TabCounters } from './tab-pool.js';
 import { BaseWindow, BrowserWindow, WebContentsView, app, nativeImage, session, shell, type NativeImage, type Session, type WebContents } from 'electron';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -181,6 +182,9 @@ export class CosBrowser {
   private signIn: SignInPanel | null = null;
   private browserEpoch = 0;
   private importingSignIn = false;
+  private readonly counters = new TabCounters();
+  /** Installed by the app: the page cap and which conversations' pages it may retire to stay under it. */
+  private tabPolicy: { max(): number; evictable(conversationId: string): boolean } = { max: () => 16, evictable: () => false };
 
   constructor(private readonly assets: {
     preloadDir: string; rendererUrl: () => string | null; rendererDir: string;
@@ -221,6 +225,29 @@ export class CosBrowser {
     if (ids.size === this.generating.size && [...ids].every(id => this.generating.has(id))) return;
     this.generating = new Set(ids);
     for (const id of this.frames.keys()) this.paintToolbar(id);
+  }
+
+  /**
+   * The operating-system process behind each open tab, for the Performance panel. Read-only: it
+   * names a tab's renderer so its memory can be shown; closing a tab stays with the extension's
+   * own proof and the bridge's close policy.
+   */
+  tabProcesses(): Array<{ tabId: number; pid: number; title: string; conversationId: string | null }> {
+    const rows: Array<{ tabId: number; pid: number; title: string; conversationId: string | null }> = [];
+    for (const tab of this.model.query({})) {
+      const contents = this.views.get(tab.id)?.webContents;
+      if (!contents || contents.isDestroyed()) continue;
+      const pid = contents.getOSProcessId();
+      if (pid > 0) rows.push({ tabId: tab.id, pid, title: tab.title, conversationId: conversationOf(tab.url) });
+    }
+    return rows;
+  }
+
+  setTabPolicy(policy: { max(): number; evictable(conversationId: string): boolean }): void { this.tabPolicy = policy; }
+
+  /** Pages alive now and the last hour's opens, reopens, reuses, evictions and closes. */
+  tabStats(): { alive: number; lastHour: ReturnType<TabCounters['lastHour']> } {
+    return { alive: this.views.size, lastHour: this.counters.lastHour() };
   }
 
   onChange(listener: () => void): () => void {
@@ -956,6 +983,22 @@ export class CosBrowser {
       const url = loadable(requested) ? requested : 'about:blank';
       const frame = this.frames.get(windowId);
       if (!frame || !this.ses) throw new Error(`No window with id: ${windowId}.`);
+      // One page per conversation: a request for a chat that already has a page uses that page.
+      const plan = planTabOpen({
+        url, max: this.tabPolicy.max(), evictable: id => !this.generating.has(id) && this.tabPolicy.evictable(id),
+        tabs: this.model.query({}).filter(tab => this.views.has(tab.id)).map(tab => ({ id: tab.id, url: tab.url, lastAccessed: tab.lastAccessed, active: tab.active }))
+      });
+      if (plan.reuse !== null) {
+        this.counters.record('reused', conversationOfUrl(url));
+        if (options?.active) this.model.activate(plan.reuse);
+        return plan.reuse;
+      }
+      for (const evicted of plan.evict) {
+        this.counters.record('evicted', conversationOfUrl(this.model.tab(evicted)?.url ?? ''));
+        logWarn(`cos browser: page cap reached, retiring the least recently used quiet page`);
+        this.control.closeTab(evicted);
+      }
+      this.counters.record('opened', conversationOfUrl(url));
       const view = new WebContentsView({
         webPreferences: { session: this.ses, contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false }
       });
@@ -987,6 +1030,7 @@ export class CosBrowser {
 
     closeTab: tabId => {
       const view = this.views.get(tabId);
+      if (view) this.counters.record('closed', conversationOfUrl(this.model.tab(tabId)?.url ?? ''));
       const windowId = this.model.tab(tabId)?.windowId;
       if (view && windowId !== undefined) this.frames.get(windowId)?.base.contentView.removeChildView(view);
       this.views.delete(tabId);

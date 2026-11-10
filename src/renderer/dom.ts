@@ -35,6 +35,8 @@ const ICONS: Readonly<Record<string, string>> = {
   'i-check-circle': 'check-circle',
   'i-checks': 'checks',
   'i-clock': 'clock',
+  'i-clipboard': 'clipboard',
+  'i-camera': 'camera',
   'i-copy': 'copy',
   'i-dock-expand': 'corners-out',
   'i-engine-claude': 'cm:spark',
@@ -46,6 +48,7 @@ const ICONS: Readonly<Record<string, string>> = {
   'i-dock-restore': 'corners-in',
   'i-export': 'download-simple',
   'i-eye': 'eye',
+  'i-edit': 'pencil-simple',
   'i-file': 'file',
   'i-file-text': 'file-text',
   'i-folder': 'folder',
@@ -77,6 +80,7 @@ const ICONS: Readonly<Record<string, string>> = {
   'i-pinned': 'fill:push-pin-simple',
   'i-plug': 'plug',
   'i-play': 'play',
+  'i-speaker': 'speaker-high',
   'i-plus': 'plus',
   'i-power': 'power',
   'i-pulse': 'activity',
@@ -219,19 +223,23 @@ export function paintWhenShown(node: Element, paint: () => void): void {
 let toastTimer: number | undefined;
 let toastWatch: ResizeObserver | undefined;
 
-/** A button in a toast (Chat Marks): it runs once and closes the toast. */
+/** A button in a toast: it runs once and closes the toast (Chat Marks accepts one or several). */
 export interface ToastAction { label: string; run: () => void }
 
-/** How long a toast with one action (Undo) stays before it fades. */
+/** How long a toast with an action (Undo) stays: long enough to read it and reach the button. */
 export const ACTION_TOAST_MS = 6000;
 
-/** Toast accepts one community action or the multiple actions used by Chat Marks. */
-export function toast(message: string, action?: ToastAction | readonly ToastAction[]): void {
-  const actions: readonly ToastAction[] = action === undefined ? [] : Array.isArray(action) ? action : [action as ToastAction];
+/**
+ * A short notice. With actions, it carries buttons (Undo after a move, #1919) and stays
+ * `ACTION_TOAST_MS`; the pointer resting on it keeps it until the pointer leaves.
+ */
+export function toast(message: string, actionOrActions?: ToastAction | readonly ToastAction[]): void {
+  const actions: readonly ToastAction[] = actionOrActions === undefined ? [] : Array.isArray(actionOrActions) ? actionOrActions : [actionOrActions as ToastAction];
   document.querySelector('.toast')?.remove();
   toastWatch?.disconnect();
   const node = el('div', 'toast', message);
   node.setAttribute('role', 'status');
+  // Focus that was in the toast goes back to where it came from, never to the page body.
   const before = document.activeElement as HTMLElement | null;
   const close = () => {
     const hadFocus = node.contains(document.activeElement);
@@ -239,16 +247,16 @@ export function toast(message: string, action?: ToastAction | readonly ToastActi
     if (hadFocus && before?.isConnected && typeof before.focus === 'function') before.focus({ preventScroll: true });
   };
   if (actions.length) {
-    node.classList.add('has-action', 'has-actions');
-    const row = el('div', 'toast-actions');
-    for (const item of actions) {
-      const button = el('button', 'toast-action', item.label) as HTMLButtonElement;
+    node.classList.add(actions.length === 1 ? 'has-action' : 'has-actions');
+    const row = actions.length === 1 ? node : el('div', 'toast-actions');
+    for (const action of actions) {
+      const button = el('button', 'toast-action', action.label) as HTMLButtonElement;
       button.type = 'button';
-      button.addEventListener('click', () => { window.clearTimeout(toastTimer); close(); item.run(); });
+      button.addEventListener('click', () => { window.clearTimeout(toastTimer); close(); action.run(); });
       row.append(button);
     }
-    node.append(row);
-    // Pointer or keyboard focus keeps the action available until the person leaves it.
+    if (row !== node) node.append(row);
+    // A pointer resting on it, or the keyboard on its button, keeps it until they leave.
     const hold = () => window.clearTimeout(toastTimer);
     const release = () => { window.clearTimeout(toastTimer); toastTimer = window.setTimeout(close, 2000); };
     node.addEventListener('pointerenter', hold);
@@ -262,7 +270,7 @@ export function toast(message: string, action?: ToastAction | readonly ToastActi
   toastWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (node.isConnected) placeToast(node); }) : undefined;
   for (const target of document.querySelectorAll('main, .card.is-session > .composer, .card.is-session > .composer-dock')) toastWatch?.observe(target);
   window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(close, actions.length > 1 ? 10_000 : actions.length ? ACTION_TOAST_MS : 3200);
+  toastTimer = window.setTimeout(close, actions.length ? ACTION_TOAST_MS : 3200);
 }
 
 /** Shown over the content it is about: centred on the open chat's composer and just above it and

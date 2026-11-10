@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { installPublishedCli, publishedLatest, publishedUpdateAvailable, externalNpmPrefix } from '../src/main/cli-source-install.js';
+import { IS_WINDOWS } from './helpers.js';
 
 const fixture = vi.hoisted(() => ({
+  blocked: false,
+  projectGate: null as Promise<void> | null,
+  projectReached: vi.fn(),
   command: true,
   project: '/approved/project',
   commands: [] as string[][],
@@ -18,6 +22,7 @@ const fixture = vi.hoisted(() => ({
   managedNonExecutable: false,
   accountLogged: false
 }));
+vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelAccessBlocked: () => fixture.blocked }));
 vi.mock('electron', () => ({
   app: { getPath: (name: string) => name === 'home' ? '/home/test' : '/home/test/.config/chat-marks', on: vi.fn() },
   ipcMain: { handle: (_name: string, callback: typeof fixture.handle) => { fixture.handle = callback; } }
@@ -84,7 +89,10 @@ vi.mock('node:child_process', () => {
   });
   return { execFile };
 });
-vi.mock('../src/main/projects.js', () => ({ projectWorkspace: async () => ({ real: fixture.project }) }));
+vi.mock('../src/main/projects.js', () => ({ projectWorkspace: async () => {
+  if (fixture.projectGate) { fixture.projectReached(); await fixture.projectGate; }
+  return { real: fixture.project };
+} }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({}), effectiveCapabilities: () => ({ command: fixture.command }) }));
 vi.mock('../src/main/durable.js', () => ({
   readDurable: async () => fixture.durable,
@@ -100,9 +108,9 @@ import {
   OPENCODE_TERMINAL_SCRIPT, ZEROCLAW_TERMINAL_SCRIPT, registerCliEngineOpenHook, registerCliModuleIpc, registerCliModuleStopHook
 } from '../src/main/cli-modules.js';
 
-beforeEach(() => { fixture.command = true; fixture.project = '/approved/project'; fixture.durable = ['codex']; fixture.blockHasSession = false; fixture.missingSession = false; fixture.clients = ''; fixture.resumeHasSession = null; fixture.commands.length = 0; fixture.managedNonExecutable = false; vi.clearAllMocks(); });
+beforeEach(() => { fixture.blocked = false; fixture.projectGate = null; fixture.command = true; fixture.project = '/approved/project'; fixture.durable = ['codex']; fixture.blockHasSession = false; fixture.missingSession = false; fixture.clients = ''; fixture.resumeHasSession = null; fixture.commands.length = 0; fixture.managedNonExecutable = false; vi.clearAllMocks(); });
 
-it.skipIf(process.platform === 'win32')('queries direct Claude and Codex account status using only their CLIs, without proxy credentials', async () => {
+it.skipIf(IS_WINDOWS)('queries direct Claude and Codex account status using only their CLIs, without proxy credentials', async () => {
   await cliAction('claude', 'enable');
   fixture.accountLogged = false;
   expect((await cliDirectAccount('claude')).signedIn).toBe(false);
@@ -116,7 +124,7 @@ it.skipIf(process.platform === 'win32')('queries direct Claude and Codex account
   await cliAction('claude', 'disable');
 });
 
-it.skipIf(process.platform === 'win32')('opens dedicated login and logout terminals for each direct CLI account', async () => {
+it.skipIf(IS_WINDOWS)('opens dedicated login and logout terminals for each direct CLI account', async () => {
   await cliAction('claude', 'enable');
   fixture.missingSession = true;
   try {
@@ -133,7 +141,25 @@ it.skipIf(process.platform === 'win32')('opens dedicated login and logout termin
   } finally { fixture.missingSession = false; await cliAction('claude', 'disable'); }
 });
 
-describe.skipIf(process.platform === 'win32')('Codex standalone and Claude npm update routes (synthetic)', () => {
+describe.skipIf(IS_WINDOWS)('Codex standalone and Claude npm update routes (synthetic Linux paths)', () => {
+  it('does not launch a CLI installer if MarksPanel proof is lost during the async preflight', async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    vi.mocked(externalNpmPrefix).mockImplementationOnce(async () => {
+      entered();
+      await gate;
+      return null;
+    });
+    const running = cliAction('codex', 'update', '1.2.3');
+    await reached;
+    fixture.blocked = true;
+    release();
+    await expect(running).rejects.toThrow(/MarksPanel.*blocked/);
+    expect(installPublishedCli).not.toHaveBeenCalled();
+  });
+
   it('does not advertise npm in-place update for a standalone external Codex', async () => {
     vi.mocked(publishedLatest).mockResolvedValue('1.2.3');
     vi.mocked(publishedUpdateAvailable).mockReturnValue(true);
@@ -143,7 +169,7 @@ describe.skipIf(process.platform === 'win32')('Codex standalone and Claude npm u
     await expect(cliAction('codex', 'update-external', '1.2.3')).rejects.toThrow('external_not_writable');
     expect(installPublishedCli).not.toHaveBeenCalled();
     await cliAction('codex', 'update', '1.2.3');
-    expect(installPublishedCli).toHaveBeenCalledWith('codex', '@openai/codex', '1.2.3', 'update', null, undefined);
+    expect(installPublishedCli).toHaveBeenCalledWith('codex', '@openai/codex', '1.2.3', 'update', null, undefined, expect.any(Function));
   });
 
   it('advertises in-place npm only after verifying Claude package ownership', async () => {
@@ -232,6 +258,34 @@ describe('Persistent coding CLI terminal', () => {
       const runtime = await cliChatRuntime('codex', 'project-a');
       expect(runtime).toEqual({ bin: 'wsl.exe', cwd: 'C:\\approved\\project', argsPrefix: ['--cd', '/mnt/c/approved/project', '--exec', '/home/test/.local/share/chat-marks-modules/codex/bin/codex'] });
     } finally { vi.restoreAllMocks(); }
+  });
+
+  it('rejects a terminal write when MarksPanel proof is lost while resolving its workspace', async () => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    let release!: () => void;
+    try {
+      fixture.project = 'C:\\approved\\project';
+      const contents = { mainFrame: {}, send: vi.fn(), once: vi.fn(), isDestroyed: () => false };
+      registerCliModuleIpc(() => ({ webContents: contents, isDestroyed: () => false } as any));
+      await fixture.handle!({ sender: contents, senderFrame: contents.mainFrame }, { action: 'status' });
+      const session = await cliCreateSession('codex', 'project-a');
+      const attachmentId = '00000000-0000-4000-8000-000000000007';
+      await cliOpen(session.id, 80, 25, attachmentId);
+      fixture.pty.write.mockClear();
+      fixture.projectGate = new Promise<void>(resolve => { release = resolve; });
+      const writing = fixture.handle!({ sender: contents, senderFrame: contents.mainFrame },
+        { action: 'write', attachmentId, data: 'must-never-execute\n' });
+      await vi.waitFor(() => expect(fixture.projectReached).toHaveBeenCalledTimes(1));
+      fixture.blocked = true;
+      release();
+      const reply = await writing;
+      expect(reply).toMatchObject({ ok: false, error: expect.stringMatching(/MarksPanel.*blocked/) });
+      expect(fixture.pty.write).not.toHaveBeenCalled();
+    } finally {
+      release?.();
+      fixture.projectGate = null;
+      vi.restoreAllMocks();
+    }
   });
 
   it('serializes opening against Stop, detaches the attachment and tells headless consumers to cancel', async () => {

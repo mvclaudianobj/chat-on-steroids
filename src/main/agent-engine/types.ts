@@ -13,7 +13,7 @@
  */
 import type { AgentEngineId, AgentEngineRoute, AgentEngineTerminalMode } from '../../shared/agent-engine.js';
 import type {
-  ApiChatApprovalDecision, ApiChatApprovalMode, ApiChatEffort, ApiChatModel, ApiChatView, ApiModelModality
+  ApiChatApprovalDecision, ApiChatApprovalMode, ApiChatEffort, ApiChatModel, ApiChatView, ApiModelModality, CodexPermissionMode
 } from '../../shared/api-chat.js';
 import type { TurnOutcome } from '../../shared/session.js';
 
@@ -31,6 +31,11 @@ export interface EngineChatSettingsPatch {
   model?: string;
   effort?: ApiChatEffort | null;
   approval?: ApiChatApprovalMode;
+  codexPermissions?: CodexPermissionMode;
+  /** Revokes every transient Codex command-prefix approval, including during a turn. */
+  codexRevokePrefixes?: true;
+  /** Claude Code only: opt in to its own native Cron tools; change between turns. */
+  claudeNativeLoop?: boolean;
   /** Codex and Claude Code only, between turns; other engines refuse it. */
   route?: AgentEngineRoute;
 }
@@ -40,6 +45,11 @@ export interface EngineCreateOptions {
   model?: string;
   /** Codex and Claude Code: default `direct`. */
   route?: AgentEngineRoute;
+  /**
+   * The local session id to create, chosen by a control API caller (its message id), so a
+   * repeated request finds this chat instead of opening another. Absent: a generated id.
+   */
+  sessionId?: string;
 }
 
 /** The chat an engine is asked about: the app's ids and the engine's own session, once it has one. */
@@ -74,6 +84,12 @@ export interface AgentEngine {
    * user's explicit "Close the terminal and continue here" (hand-over engines only).
    */
   send(sessionId: string, text: string, options?: { takeBackTerminal?: boolean }): Promise<{ turnId: string }>;
+  /**
+   * Slash command /compact for an engine whose compaction is its own RPC (Codex `thread/compact/start`):
+   * a recorded turn like `send`, with no model prompt. Engines without it compact through their own
+   * `/compact` message (Claude Code, OpenCode) or not at all.
+   */
+  compact?(sessionId: string): Promise<{ turnId: string }>;
   /** False when no turn of that chat runs in this process. */
   stop(sessionId: string): Promise<boolean>;
   approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision): Promise<ApiChatView>;

@@ -1,26 +1,47 @@
 /** The Markspanel login is an application admission boundary, owned by main. */
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
-import { getSecret, setSecret } from './secrets.js';
-import { logError, logInfo } from './logger.js';
+import { getSecret, setSecret, setAsideUnreadableSecrets, storedSecretsUnreadable } from './secrets.js';
+import { logError, logInfo, logWarn } from './logger.js';
+import { abortPublishedCliInstallations } from './cli-source-install.js';
 
 const SERVER = 'https://marks.ia.br';
 const CLIENT = 'opencode-cli'; // Same registered public device client used by MarksCode.
 const STORE = 'markspanel:session';
 const RECHECK_MS = 60_000;
 const CHECK_DEADLINE_MS = 20_000;
+const RETRY_MIN_MS = 5_000;
+const RETRY_MAX_MS = 60_000;
 const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
-// Runtime access must have fresh server proof. Even a transient outage ends this app
-// runtime, but it does not erase credentials that may work again on the next launch.
-export type MarkspanelAccessLoss = 'revoked' | 'unavailable';
+const EXPIRY_WARNING_24H_MS = 24 * 60 * 60 * 1000;
+const EXPIRY_WARNING_1H_MS = 60 * 60 * 1000;
+const DEFAULT_OFFLINE_GRACE_HOURS = 24;
+/** Operator setting: MARKSPANEL_OFFLINE_GRACE_HOURS=0..72, default 24. */
+export function markspanelOfflineGraceMs(): number {
+  const raw = process.env.MARKSPANEL_OFFLINE_GRACE_HOURS;
+  const hours = raw === undefined ? DEFAULT_OFFLINE_GRACE_HOURS : Number(raw);
+  return Number.isFinite(hours) && hours >= 0 && hours <= 72 ? hours * 3_600_000 : DEFAULT_OFFLINE_GRACE_HOURS * 3_600_000;
+}
+/** Missing server proof never grants access; the reason only controls recovery UX. */
+export type MarkspanelAccessLoss = 'revoked' | 'expired' | 'invalid' | 'unavailable';
 let activeMonitor: (() => void) | null = null;
 let monitorAccessLoss: ((reason: MarkspanelAccessLoss) => void) | null = null;
 let sessionEpoch = 0;
+let authorizedUntil = 0;
+let offlineSince: number | null = null;
 let logoutInFlight: Promise<void> | null = null;
 let accessClosing = false;
+let cancelRemoteCommandsOnLogout: (() => void) | null = null;
+/** Main registers a synchronous abort hook without importing SSH into the login gate. */
+export function setMarkspanelLogoutRemoteAbort(abort: (() => void) | null): void {
+  cancelRemoteCommandsOnLogout = abort;
+}
+let nextServerRetryAt = 0;
+export function markspanelRetryDelayMs(now = Date.now()): number { return Math.max(0, nextServerRetryAt - now); }
 /** Close admissions synchronously while logout or loss of server proof shuts down the app. */
 export function markspanelAccessBlocked(): boolean { return accessClosing || logoutInFlight !== null; }
 class AuthRejected extends Error {}
 class AuthUnavailable extends Error {}
+class AuthInvalid extends Error {}
 
 function requireShutdown(onAccessLost: ((reason: MarkspanelAccessLoss) => void) | null, reason: MarkspanelAccessLoss): void {
   try {
@@ -35,6 +56,9 @@ function requireShutdown(onAccessLost: ((reason: MarkspanelAccessLoss) => void) 
 type Tokens = { access_token: string; refresh_token: string; expires_in: number };
 type Saved = { access: string; refresh: string; expiry: number; email: string; id?: string; authenticatedAt: number };
 type Profile = { id: string; email: string };
+let verifiedIdentity: Readonly<Profile> | null = null;
+/** Validated server identity, never an access token or an unverified stored claim. */
+export function markspanelVerifiedIdentity(): Readonly<Profile> | null { return verifiedIdentity; }
 type Device = { device_code: string; user_code: string; verification_uri_complete: string; expires_in: number; interval: number };
 const MAX_RESPONSE_BYTES = 131_072;
 
@@ -82,6 +106,13 @@ async function json(route: string, body?: Record<string, string>, access?: strin
     });
     content = await boundedResponse(response);
   } catch { throw new AuthUnavailable(); }
+  if (response.status === 429 || response.status === 503) {
+    const raw = response.headers?.get('retry-after')?.trim() ?? '';
+    const delta = /^\d+$/.test(raw) ? Number(raw) * 1000 : Number.isFinite(Date.parse(raw)) ? Date.parse(raw) - Date.now() : RETRY_MIN_MS;
+    nextServerRetryAt = Math.max(nextServerRetryAt, Date.now() + Math.min(RETRY_MAX_MS, Math.max(RETRY_MIN_MS, delta)));
+  } else if (response.status === 200) {
+    nextServerRetryAt = 0;
+  }
   let data: unknown;
   try { data = JSON.parse(content); } catch { data = {}; }
   return { status: response.status, data: data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : {} };
@@ -91,21 +122,22 @@ function tokens(data: Record<string, unknown>, refreshed = false): Tokens {
   if (typeof data.access_token !== 'string' || !data.access_token || typeof data.refresh_token !== 'string' || !data.refresh_token ||
     (refreshed ? data.token_type !== undefined && data.token_type !== 'Bearer' : data.token_type !== 'Bearer') ||
     typeof data.expires_in !== 'number' || !Number.isFinite(data.expires_in) ||
-    data.expires_in <= 0 || data.expires_in > 2_592_000) throw new AuthRejected();
+    data.expires_in <= 0 || data.expires_in > 2_592_000) throw new AuthInvalid();
   return { access_token: data.access_token, refresh_token: data.refresh_token, expires_in: data.expires_in };
 }
 
 function requireSuccess(status: number): void {
   if (status === 200) return;
-  if (status === 408 || status === 429 || status >= 500) throw new AuthUnavailable();
-  throw new AuthRejected();
+  if (status === 401 || status === 403) throw new AuthRejected();
+  // Unrecognized HTTP status is not authentication revocation evidence.
+  throw new AuthUnavailable();
 }
 
 async function validate(access: string, signal?: AbortSignal): Promise<Profile> {
   const response = await json('/api/user', undefined, access, signal);
   requireSuccess(response.status);
   if (response.status !== 200 || typeof response.data.id !== 'string' || !response.data.id ||
-    typeof response.data.email !== 'string' || !response.data.email.includes('@')) throw new AuthRejected();
+    typeof response.data.email !== 'string' || !response.data.email.includes('@')) throw new AuthInvalid();
   return { id: response.data.id, email: response.data.email };
 }
 
@@ -115,13 +147,16 @@ function loginStillCurrent(data: Saved, now = Date.now()): boolean {
     data.authenticatedAt <= now && now - data.authenticatedAt < SESSION_LIFETIME_MS;
 }
 
-async function prepareSession(result: Tokens, previous?: Saved, signal?: AbortSignal, epoch = sessionEpoch): Promise<Saved> {
+async function prepareSession(result: Tokens, previous?: Saved, signal?: AbortSignal, epoch = sessionEpoch, expected?: Readonly<Profile>): Promise<Saved> {
   if (previous && !loginStillCurrent(previous)) throw new AuthRejected();
   const profile = await validate(result.access_token, signal);
   if (previous && (profile.email.toLowerCase() !== previous.email.toLowerCase() ||
     (previous.id && profile.id !== previous.id))) throw new AuthRejected();
+  if (expected && (profile.id !== expected.id || profile.email.toLowerCase() !== expected.email.toLowerCase())) throw new AuthRejected();
   if (epoch !== sessionEpoch || signal?.aborted) throw new AuthRejected();
   if (previous && !loginStillCurrent(previous)) throw new AuthRejected();
+  verifiedIdentity = { id: profile.id, email: profile.email };
+  authorizedUntil = (previous?.authenticatedAt ?? Date.now()) + SESSION_LIFETIME_MS;
   return { access: result.access_token, refresh: result.refresh_token,
     expiry: Date.now() + result.expires_in * 1000, email: profile.email, id: profile.id,
     authenticatedAt: previous?.authenticatedAt ?? Date.now() };
@@ -138,19 +173,22 @@ async function verifyStoredSession(signal?: AbortSignal): Promise<'valid' | Mark
   try {
     const epoch = sessionEpoch;
     const stored = await getSecret(STORE);
-    if (!stored) return 'revoked';
+    if (!stored) return 'expired';
     const data: Saved = JSON.parse(stored);
     if (typeof data.access !== 'string' || !data.access || typeof data.refresh !== 'string' || !data.refresh ||
       typeof data.email !== 'string' || !data.email.includes('@') || typeof data.expiry !== 'number' ||
-      !Number.isFinite(data.expiry)) return 'revoked';
+      !Number.isFinite(data.expiry)) return 'invalid';
     // Older saved sessions without an issuance timestamp require a fresh login:
     // their age cannot be established, and refreshing tokens must not restart the clock.
-    if (!loginStillCurrent(data)) return 'revoked';
+    if (!loginStillCurrent(data)) return 'expired';
     if (epoch !== sessionEpoch || signal?.aborted) return 'revoked';
     if (data.expiry - Date.now() > 300_000) {
       const profile = await validate(data.access, signal);
       if (profile.email.toLowerCase() !== data.email.toLowerCase() || (data.id && profile.id !== data.id)) return 'revoked';
-      return epoch === sessionEpoch && !signal?.aborted && loginStillCurrent(data) ? 'valid' : 'revoked';
+      if (epoch !== sessionEpoch || signal?.aborted || !loginStillCurrent(data)) return 'revoked';
+      verifiedIdentity = { id: profile.id, email: profile.email };
+      authorizedUntil = data.authenticatedAt + SESSION_LIFETIME_MS;
+      return 'valid';
     }
     const refreshed = await json('/auth/device/token', { grant_type: 'refresh_token', refresh_token: data.refresh, client_id: CLIENT }, undefined, signal);
     if (refreshed.status === 400 && refreshed.data.error === 'invalid_grant') throw new AuthRejected();
@@ -158,7 +196,32 @@ async function verifyStoredSession(signal?: AbortSignal): Promise<'valid' | Mark
     // MarksCode's TokenRefresh schema does not require token_type on refresh.
     await persist(tokens(refreshed.data, true), data, signal, epoch);
     return 'valid';
-  } catch (error) { return error instanceof AuthUnavailable ? 'unavailable' : error instanceof AuthRejected || error instanceof SyntaxError ? 'revoked' : 'unavailable'; }
+  } catch (error) {
+    if (error instanceof AuthUnavailable) return 'unavailable';
+    if (error instanceof SyntaxError || error instanceof AuthInvalid) return 'invalid';
+    if (error instanceof AuthRejected) return 'revoked';
+    return 'unavailable';
+  }
+}
+
+/** Recovery never unblocks the current runtime. A new process must re-establish admission. */
+export async function recheckMarkspanelForRestart(): Promise<'valid' | MarkspanelAccessLoss> {
+  if (!markspanelAccessBlocked() || logoutInFlight !== null) return 'invalid';
+  if (markspanelRetryDelayMs() > 0) return 'unavailable';
+  const abort = new AbortController();
+  let timeout: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      verifyStoredSession(abort.signal),
+      new Promise<'unavailable'>(resolve => {
+        timeout = setTimeout(() => { abort.abort(); resolve('unavailable'); }, CHECK_DEADLINE_MS);
+        timeout.unref?.();
+      })
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    abort.abort();
+  }
 }
 
 async function restore(): Promise<boolean> {
@@ -187,11 +250,17 @@ async function writeSessionWithinDeadline(value: string): Promise<void> {
  */
 export async function markspanelBrainSession(): Promise<{ access: string; id?: string } | null> {
   if (markspanelAccessBlocked()) return null;
+  const admittedEpoch = sessionEpoch;
   try {
     const stored = await getSecret(STORE);
+    // OS keyring reads can settle after logout, 401/503 or another login.
+    // Never hand the previously admitted bearer to a remote Brain request.
+    if (markspanelAccessBlocked() || admittedEpoch !== sessionEpoch) return null;
     if (!stored) return null;
     const data = JSON.parse(stored) as Saved;
-    if (typeof data.access !== 'string' || !data.access || typeof data.expiry !== 'number' || data.expiry <= Date.now()) return null;
+    if (typeof data.access !== 'string' || !data.access || typeof data.expiry !== 'number' || data.expiry <= Date.now() ||
+        typeof data.authenticatedAt !== 'number' || !Number.isFinite(data.authenticatedAt) ||
+        data.authenticatedAt > Date.now() || Date.now() - data.authenticatedAt >= SESSION_LIFETIME_MS) return null;
     return { access: data.access, ...(typeof data.id === 'string' && data.id ? { id: data.id } : {}) };
   } catch { return null; }
 }
@@ -200,7 +269,16 @@ export async function markspanelBrainSession(): Promise<{ access: string; id?: s
 export function logoutMarkspanel(): Promise<void> {
   if (logoutInFlight) return logoutInFlight;
   accessClosing = true;
+  offlineSince = null;
+  authorizedUntil = 0;
   sessionEpoch += 1;
+  // The admission fence is synchronous. Already-running npm/Claude children
+  // must also receive cancellation now, not after the encrypted erase or quit.
+  // Child descendants/WSL are not attested; logout remains terminal.
+  abortPublishedCliInstallations();
+  // Close remote command admission and request cancellation in the same turn as
+  // credential revocation; before-quit remains a second, terminal fence.
+  try { cancelRemoteCommandsOnLogout?.(); } catch { /* bounded app shutdown remains fail closed */ }
   const notify = monitorAccessLoss;
   // This is a terminal admission transition. Avoid a racing monitor check
   // interpreting our own epoch change as server revocation and quitting before
@@ -224,15 +302,18 @@ export function logoutMarkspanel(): Promise<void> {
 /**
  * Start one main-process owner for runtime authentication (once the startup gate succeeded).
  * Every 60s GET /api/user validates the bearer, or refreshes before token expiry and
- * validates the replacement. 401/403, malformed identities and refresh refusals revoke
- * access; 5xx/429, network failures and 15s timeouts mean unavailable. Both stop this
- * runtime immediately via onAccessLost; unavailable preserves the encrypted session for
- * a later launch, while revoked erases it. The app owner must call app.quit() in the hook
- * so its existing bounded shutdown releases bridge, processes, sessions and IPC.
+ * validates the replacement. 401/403 and refresh refusals revoke access; the
+ * seven-day expiry requires a new login, malformed credentials are invalid, and
+ * 5xx/429/network/keyring timeouts mean unavailable. All failures synchronously
+ * block admissions. The owner must drain protected resources before displaying
+ * recovery UI; revalidating does not reopen this already suspended runtime.
  * Call the returned stop function on before-quit. No renderer or secrets are exposed.
  */
 export function startMarkspanelSessionMonitor(options: {
   onAccessLost: (reason: MarkspanelAccessLoss) => void;
+  onDegraded?: (degraded: boolean, remainingMs: number) => void;
+  /** Non-blocking reminders about the admitted login's original seven-day expiry. */
+  onExpiryWarning?: (threshold: '24h' | '1h', remainingMs: number) => void;
   isQuitting?: () => boolean;
 }): () => void {
   if (activeMonitor) throw new Error('MarksPanel session monitor is already running');
@@ -240,6 +321,23 @@ export function startMarkspanelSessionMonitor(options: {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let watchdog: ReturnType<typeof setTimeout> | null = null;
   let abort: AbortController | null = null;
+  let warningDeadline = 0;
+  const warned = new Set<'24h' | '1h'>();
+  const warnBeforeExpiry = (): void => {
+    if (!options.onExpiryWarning || !authorizedUntil) return;
+    const remaining = authorizedUntil - Date.now();
+    if (remaining <= 0) return;
+    if (warningDeadline !== authorizedUntil) { warningDeadline = authorizedUntil; warned.clear(); }
+    // A session restored inside the last hour needs just the urgent reminder,
+    // not both notices at once. Token refresh must not reset this deadline.
+    const threshold = remaining <= EXPIRY_WARNING_1H_MS ? '1h'
+      : remaining <= EXPIRY_WARNING_24H_MS ? '24h' : null;
+    if (!threshold || warned.has(threshold)) return;
+    warned.add(threshold);
+    logInfo(`MarksPanel session expiry reminder: ${threshold} (remaining ${Math.ceil(remaining / 60_000)} minutes)`);
+    try { options.onExpiryWarning(threshold, remaining); }
+    catch (error) { logWarn(`MarksPanel session expiry reminder failed: ${error instanceof Error ? error.message : 'unknown'}`); }
+  };
   const stop = (): void => {
     active = false;
     if (timer) clearTimeout(timer);
@@ -268,10 +366,27 @@ export function startMarkspanelSessionMonitor(options: {
     watchdog = null;
     abort = null;
     if (!active || options.isQuitting?.()) { stop(); return; }
+    if (outcome === 'unavailable' && authorizedUntil > Date.now()) {
+      const now = Date.now();
+      offlineSince ??= now;
+      const deadline = Math.min(authorizedUntil, offlineSince + markspanelOfflineGraceMs());
+      if (now < deadline) {
+        warnBeforeExpiry();
+        if (now === offlineSince) {
+          logWarn(`MarksPanel unreachable: continuing local work in degraded mode (${Math.ceil((deadline - now) / 3_600_000)}h maximum)`);
+          options.onDegraded?.(true, deadline - now);
+        }
+        timer = setTimeout(() => { timer = null; void check(); }, Math.min(RECHECK_MS, Math.max(1000, deadline - now)));
+        timer.unref?.();
+        return;
+      }
+    }
     if (outcome !== 'valid') {
+      if (offlineSince !== null) logWarn(`MarksPanel degraded period ended: ${outcome === 'unavailable' ? 'offline grace exhausted' : outcome}`);
+      offlineSince = null;
       accessClosing = true;
       stop();
-      if (outcome === 'revoked') {
+      if (outcome !== 'unavailable') {
         sessionEpoch += 1;
         // Begin durable erasure before quit; do not delay shutdown if the keyring
         // blocks. Startup always checks the server even if this write was unfinished.
@@ -280,6 +395,12 @@ export function startMarkspanelSessionMonitor(options: {
       if (!options.isQuitting?.()) requireShutdown(options.onAccessLost, outcome);
       return;
     }
+    if (offlineSince !== null) {
+      logInfo('MarksPanel connectivity restored; local mode back to normal');
+      offlineSince = null;
+      options.onDegraded?.(false, 0);
+    }
+    warnBeforeExpiry();
     timer = setTimeout(() => { timer = null; void check(); }, RECHECK_MS);
     timer.unref();
   };
@@ -289,9 +410,9 @@ export function startMarkspanelSessionMonitor(options: {
   return stop;
 }
 
-export async function requireMarkspanelLogin(options: { loginPage: string; loginUrl?: string; preload: string; isQuitting?: () => boolean }): Promise<boolean> {
+export async function requireMarkspanelLogin(options: { loginPage: string; loginUrl?: string; preload: string; forceLogin?: boolean; expectedIdentity?: Readonly<Profile>; isQuitting?: () => boolean }): Promise<boolean> {
   if (options.isQuitting?.()) return false;
-  if (await restore()) return true;
+  if (!options.forceLogin && await restore()) return true;
   if (options.isQuitting?.()) return false;
 
   const gateEpoch = sessionEpoch;
@@ -317,7 +438,7 @@ export async function requireMarkspanelLogin(options: { loginPage: string; login
     try {
       const response = await json('/auth/device/login', { email, password }, undefined, loginAbort.signal);
       if (response.status !== 200) return { ok: false, message: response.status === 401 ? 'E-mail ou senha incorretos' : 'Não foi possível autenticar' };
-      const approved = await prepareSession(tokens(response.data), undefined, loginAbort.signal, gateEpoch);
+      const approved = await prepareSession(tokens(response.data), undefined, loginAbort.signal, gateEpoch, options.expectedIdentity);
       if (closed || options.isQuitting?.() || gateEpoch !== sessionEpoch) return { ok: false, message: 'Autenticação cancelada' };
       // Commit on the approved window-close transition, never from an IPC handler
       // that can complete long after someone has closed/cancelled this login.
@@ -362,7 +483,7 @@ export async function requireMarkspanelLogin(options: { loginPage: string; login
         return { ok: true, pending: true, retryAfterMs: Math.max(1000, device.next - Date.now()), message: 'Aguardando autorização' };
       }
       if (response.status !== 200) return { ok: false, message: 'Autorização recusada ou expirada' };
-      const approved = await prepareSession(tokens(response.data), undefined, loginAbort.signal, gateEpoch);
+      const approved = await prepareSession(tokens(response.data), undefined, loginAbort.signal, gateEpoch, options.expectedIdentity);
       if (closed || options.isQuitting?.() || gateEpoch !== sessionEpoch) return { ok: false, message: 'Autenticação cancelada' };
       approvedSession = approved;
       win.close();
@@ -402,7 +523,15 @@ export async function requireMarkspanelLogin(options: { loginPage: string; login
         // Only this main-process authorization owns the encrypted commit.
         // Successful validation is necessary; a missing/unavailable keyring
         // still refuses entry even after the UI has closed.
-        void writeSessionWithinDeadline(JSON.stringify(session)).then(async () => {
+        void (async () => {
+          // A prior app identity may have left an encrypted credential blob this build cannot
+          // decrypt. After the user has just completed a fresh, server-verified login, preserve
+          // that blob under its unreadable backup name before committing the new session.
+          // setAsideUnreadableSecrets retries the read and refuses to move it if keyring access
+          // recovered, so a temporary lock never triggers this recovery path.
+          if (storedSecretsUnreadable()) await setAsideUnreadableSecrets();
+          await writeSessionWithinDeadline(JSON.stringify(session));
+        })().then(async () => {
           if (options.isQuitting?.() || gateEpoch !== sessionEpoch) {
             try { await setSecret(STORE, ''); } catch { /* No workspace access is granted. */ }
             resolve(false);

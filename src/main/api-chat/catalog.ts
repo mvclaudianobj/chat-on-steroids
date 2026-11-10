@@ -5,7 +5,7 @@
  */
 import { secretsRevision } from '../secrets.js';
 import { resolveApiChatBaseUrl } from './client.js';
-import { apiChatKey, apiChatSettings, modelAvailability, noteEndpointDetected } from './settings.js';
+import { apiChatCredential, apiChatSettings, modelAvailability, noteEndpointDetected } from './settings.js';
 import { modelModality, type ApiChatModel, type ApiModelModality } from '../../shared/api-chat.js';
 
 const CACHE_MS = 5 * 60_000;
@@ -58,7 +58,7 @@ export async function allApiModels(options: { refresh?: boolean; fetchImpl?: typ
   const baseUrl = resolveApiChatBaseUrl(endpoint);
   // Read the revision before the key: replacing the key changes the scope at once.
   const revision = secretsRevision();
-  const key = await apiChatKey();
+  const key = await apiChatCredential(endpoint);
   const scope = `${baseUrl}:${key ? `key@${revision}` : 'public'}`;
   if (!options.refresh && cache && cache.scope === scope && Date.now() - cache.at < CACHE_MS) return cache.models;
   const abort = new AbortController();

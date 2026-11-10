@@ -4,17 +4,18 @@ const models = vi.hoisted(() => vi.fn(async () => [
   { id: 'whisper-1', modality: 'audio' }, { id: 'gpt-4o-mini-tts', modality: 'audio' },
   { id: 'gpt-6-sol', modality: 'chat' }
 ]));
-vi.mock('electron', () => ({ app: { on: vi.fn() }, ipcMain: { handle: vi.fn() } }));
+const credential = vi.hoisted(() => vi.fn(async () => 'test-only-token'));
+vi.mock('electron', () => ({ app: { on: vi.fn(), getPath: () => '/tmp/marks-jarvis-test-uninstalled' }, ipcMain: { handle: vi.fn() } }));
 vi.mock('../src/main/api-chat/catalog.js', () => ({ allApiModels: models }));
 vi.mock('../src/main/api-chat/settings.js', () => ({
-  apiChatKey: async () => 'test-only-token',
+  apiChatCredential: credential,
   apiChatSettings: async () => ({ endpoint: 'http://127.0.0.1:18081/v1' })
 }));
 vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelAccessBlocked: () => false }));
 
 import { jarvisAudioStatus, transcribeJarvis } from '../src/main/jarvis-audio.js';
 
-beforeEach(() => { models.mockClear(); });
+beforeEach(() => { models.mockClear(); credential.mockClear(); });
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Jarvis audio main-process boundary', () => {
@@ -39,6 +40,7 @@ describe('Jarvis audio main-process boundary', () => {
     const result = await transcribeJarvis({ action: 'transcribe', engine: 'cliproxy', model: 'whisper-1', language: 'pt-BR', mime: 'audio/webm', bytes: new Uint8Array([1, 2, 3]) }, new AbortController().signal);
     expect(result).toBe('áudio sintético');
     expect(fetchMock).toHaveBeenCalledOnce();
+    expect(credential).toHaveBeenCalledWith('http://127.0.0.1:18081/v1');
   });
 
   it('rejects models outside the live catalog before sending recorded samples', async () => {

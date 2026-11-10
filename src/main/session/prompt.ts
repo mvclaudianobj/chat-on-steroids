@@ -17,17 +17,12 @@ import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
   workingDirectory?: string;
+  subAgent?: boolean;
   /** Chat Marks: the ChatGPT opening may carry optional Brain context (H1c, `autoInject`). */
   brainContext?: boolean;
-  /** A sub-agent's opening: it reads its source project's instructions, never the project's related folders. */
-  subAgent?: boolean;
 };
 export type PromptLimits = { maxChars: number; maxBytes: number };
-type ProjectInstructions = { directory: string; text: string; truncated: boolean;
-  /** Related folders (#1689): available ones only, by their approved names. Context, not a working directory. */
-  related?: string[];
-  /** A next-turn project note (#1919): an empty list is said, so a folder named earlier no longer applies. */
-  relatedNote?: boolean };
+type ProjectInstructions = { directory: string; text: string; truncated: boolean; related?: string[]; relatedNote?: boolean };
 const limits: PromptLimits = { maxChars: MAX_CHATGPT_MESSAGE_CHARS, maxBytes: Infinity };
 const cutNotice = '\n\n[Cut off because of the message limit. Read AGENTS.md yourself for the remaining instructions.]';
 
@@ -47,6 +42,7 @@ const relatedFolders = async (scope: PromptScope): Promise<string[]> => {
 export function relatedFoldersLine(related: readonly string[]): string {
   return related.length ? `\nRelated folders (other approved folders this work also uses): ${related.join(', ')}. Your working directory stays the project directory; read a related folder's own AGENTS.md before you change files there.` : '';
 }
+
 
 /** One selected folder, never cwd inference, global discovery or a recursive document scan. */
 async function projectInstructions(scope: PromptScope): Promise<ProjectInstructions | null> {
@@ -99,10 +95,12 @@ async function projectInstructions(scope: PromptScope): Promise<ProjectInstructi
 export function fitSessionPrompt(text: string, core: string, agents: ProjectInstructions | null = null, budget = limits, skills: SelectedSkill[] = [], workingDirectory?: string): string {
   const fits = (value: string): boolean => value.length <= Math.min(MAX_CHATGPT_MESSAGE_CHARS, budget.maxChars) &&
     Buffer.byteLength(value, 'utf8') <= budget.maxBytes;
+  const relatedLine = workingDirectory || !agents ? '' : agents.related?.length
+    ? relatedFoldersLine(agents.related)
+    : agents.relatedNote ? '\nRelated folders: none. A related folder named earlier in this chat no longer applies.' : '';
   const projectHeader = workingDirectory
     ? `Worker working directory (allocated Git worktree): ${workingDirectory}\nUse this directory as your default working directory and keep worker task changes in this allocated worktree. The source project's AGENTS.md supplies instructions only; never use the source project as your working directory. This worktree grants no additional filesystem permissions.`
-    : agents ? `Selected project directory: ${agents.directory}\nUse this directory as your default working directory and keep task work there unless the user or task requires another approved location. This project association grants no additional filesystem permissions.${agents.relatedNote && !agents.related?.length
-      ? '\nRelated folders: none. A related folder named earlier in this chat no longer applies.' : relatedFoldersLine(agents.related ?? [])}` : '';
+    : agents ? `Selected project directory: ${agents.directory}\nUse this directory as your default working directory and keep task work there unless the user or task requires another approved location. This project association grants no additional filesystem permissions.${relatedLine}` : '';
   const mandatory = [core, projectHeader].filter(Boolean).join('\n\n');
   const base = prependUserPrompt(text, mandatory);
   if (!fits(base)) throw new Error('The message and main instructions exceed the delivery limit (maximum 96,000 characters). Shorten the message or standing instructions.');
@@ -163,12 +161,19 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
   fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
   // Local mirrors are caches, not the working directory of a remote chat.
   const found = remote.includes('[CHAT REMOTE MODE]') ? null : await projectInstructions(scope);
-  // A worker, in its own worktree or not, keeps only its directory line: its source project's related
-  // folders are the person's context for the project's chats, not a worker's (CodeRabbit on #2053).
   const agents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
   // Chat Marks: Brain context joins the opening's COS_CONTEXT only when the whole message still fits.
-  const memory = scope.brainContext ? await brainContextBlock(authored) : '';
+  let agent: string | null = null;
+  if (scope.brainContext && scope.sessionId) {
+    const { getSession } = await import('./store.js');
+    const session = await getSession(scope.sessionId);
+    if (session?.conversationId) {
+      const { brainAgentForChat } = await import('../brain/agent-identity.js');
+      agent = await brainAgentForChat(session.id, session.conversationId).catch(() => null);
+    }
+  }
+  const memory = scope.brainContext ? await brainContextBlock(authored, undefined, agent ?? undefined) : '';
   if (memory) {
     try { return fitSessionPrompt(text, `${core}\n\n${memory}`, agents, budget, skills, scope.workingDirectory); }
     catch { /* Without it: the memory block is optional, the instructions are not. */ }
@@ -184,7 +189,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
 export async function prepareSkillFollowup(text: string, authored: string, budget = limits, scope: PromptScope = {}, projectNote = false): Promise<string> {
   const folder = await promptFolder(scope);
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
-  const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
+  const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
   return skills.length || note ? fitSessionPrompt(text, '', note, budget, skills) : text;
 }

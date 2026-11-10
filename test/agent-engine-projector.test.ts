@@ -268,6 +268,20 @@ describe('turn projector into the real session store', () => {
     ]);
   });
 
+  it('keeps slash command entries (slash- turns) out of the replayed model context', async () => {
+    const chat = await engineChat('cliproxy');
+    const run = async (turnId: string, question: string, answer: string) => {
+      const turn = new TurnProjector({ engine: 'cliproxy', conversationId: chat.conversationId, turnId, sink: storeProjectorSink(chat.sessionId),
+        approvals: { gate: new approval.ApprovalGate(), answer: () => undefined } });
+      await turn.start(question);
+      await turn.apply({ type: 'text_final', text: answer });
+      await turn.finish('completed');
+    };
+    await run('api-real-1', 'Hello', 'Hi there');
+    await run('slash-1', '/status', 'Engine: CLIProxy');
+    expect(await executor.apiChatContext(chat.sessionId)).toEqual([{ role: 'user', content: 'Hello' }, { role: 'assistant', content: 'Hi there' }]);
+  });
+
   it('leaves a turn the restart cut to the engine-neutral recovery, which closes it interrupted', async () => {
     const chat = await engineChat('claude');
     const turn = new TurnProjector({ engine: 'claude', conversationId: chat.conversationId, turnId: 'api-cli-2', sink: storeProjectorSink(chat.sessionId),

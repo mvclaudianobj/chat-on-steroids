@@ -8,6 +8,20 @@ import { MARKS_MODULE_SOURCES } from '../shared/module-sources.js';
 import { managementKey } from './cliproxy/management.js';
 import type { MarksModuleAction, MarksModuleState } from '../shared/modules.js';
 import { externalModuleStatus } from './external-modules.js';
+import { voiceStudio } from './voice-studio.js';
+import { meshLlm } from './mesh-llm.js';
+
+async function meshModuleState(): Promise<MarksModuleState> {
+  try { return await meshLlm.status(); }
+  catch {
+    return {
+      id: 'mesh-llm', name: 'Mesh-LLM', description: 'Inferência GGUF local (fase 1)',
+      source: MARKS_MODULE_SOURCES['mesh-llm'],
+      installed: false, enabled: false, running: false, supported: false,
+      consoleAvailable: false, managementUrl: '', detail: 'Não foi possível ler o estado do Mesh-LLM.'
+    };
+  }
+}
 
 const exec = promisify(execFile);
 const SERVICE = 'cli-proxy-api.service';
@@ -228,7 +242,7 @@ export async function modulesStatus(): Promise<MarksModuleState[]> {
     installed: false, enabled: false, running: false, supported: false, managementUrl: '',
     consoleAvailable: false, detail: 'System service management is currently available on Linux only.'
   };
-  if (process.platform !== 'linux') return [base, ...await externalModuleStatus()];
+  if (process.platform !== 'linux') return [base, ...await externalModuleStatus(), await voiceStudio.status(), await meshModuleState()];
   const service = await serviceState();
   const port = service.installed && service.running ? await verifiedPort() : null;
   return [{ ...base, ...service, supported: true, consoleAvailable: port !== null,
@@ -237,7 +251,7 @@ export async function modulesStatus(): Promise<MarksModuleState[]> {
       : !service.running ? 'The CLIProxyAPI systemd service is stopped.'
         : port === null ? 'CLIProxyAPI is active, but its management console could not be safely identified. Check the service port.'
           : 'Managed through the existing systemd service. Configuration and credentials stay with CLIProxyAPI.'
-  }, ...await externalModuleStatus()];
+  }, ...await externalModuleStatus(), await voiceStudio.status(), await meshModuleState()];
 }
 
 export async function moduleAction(action: MarksModuleAction, managementUrl?: string): Promise<MarksModuleState[]> {

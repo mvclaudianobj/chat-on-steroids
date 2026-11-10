@@ -1,7 +1,9 @@
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 /** Workspace-scoped local CLI conversations. Separate durable owner from ChatGPT sessions. */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { app, ipcMain, type BrowserWindow } from 'electron';
+import { app, type BrowserWindow } from 'electron';
 import { z } from 'zod';
 import { cliChatRuntime, registerCliModuleStopHook } from './cli-modules.js';
 import { getConfig, effectiveCapabilities } from './config.js';
@@ -157,6 +159,7 @@ async function send(backend: CliChatBackend, projectId: string | null, prompt: s
   const args = [...current.argsPrefix, ...headlessArgs(backend, remote)];
   const env = normalizeEnvironment(); deleteEnvValue(env, 'ELECTRON_RUN_AS_NODE');
   let child: ChildProcessWithoutNullStreams;
+  requireMarkspanelAccess();
   try { child = spawn(current.bin, args, { cwd: current.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }); }
   catch { starting.delete(thread.key); cancelledBeforeSpawn.delete(thread.key); await finish(thread.key, messageId, 'failed', 'Cannot start this CLI.', null, window); return snapshot(thread); }
   let text = '';
@@ -221,7 +224,7 @@ export function registerCliChatIpc(getWindow: () => BrowserWindow | null): void 
     z.object({ action: z.literal('send'), backend, projectId, prompt: z.string().trim().min(1).max(32_000) }).strict(),
     z.object({ action: z.literal('cancel'), backend, projectId }).strict()
   ]);
-  ipcMain.handle('cliChat:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('cliChat:request', async (event, payload: unknown) => {
     try {
       const window = getWindow();
       if (!window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) throw new Error('Window not authorized');

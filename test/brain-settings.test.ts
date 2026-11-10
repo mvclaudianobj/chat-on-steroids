@@ -3,9 +3,11 @@ import { expect, it, vi } from 'vitest';
 const written: unknown[] = [];
 vi.mock('../src/main/durable.js', () => ({ readDurable: async () => null, writeDurableNow: async (_name: string, value: unknown) => { written.push(value); } }));
 vi.mock('../src/main/connection.js', () => ({ refreshPluginPublication: vi.fn() }));
-const { getBrainSettings, setBrainSettings } = await import('../src/main/brain/settings.js');
+const { getBrainSettings, setBrainSettings, initBrainSettings, loadBrainSettings } = await import('../src/main/brain/settings.js');
 
 it('changes only the sent settings, one provider field at a time', async () => {
+  initBrainSettings('test-profile');
+  await loadBrainSettings();
   await setBrainSettings({ apiChatTools: true });
   await setBrainSettings({ askBeforeSaving: false });
   await setBrainSettings({ providers: { marksApi: { enabled: true } } });

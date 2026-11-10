@@ -1,13 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Capabilities } from '../src/shared/types.js';
 import { randomFillSync } from 'node:crypto';
 import sharp from 'sharp';
 import { MAX_VIEW_IMAGE_BYTES } from '../src/main/codex/view-image.js';
 import { MAX_LINUX_DESKTOP_REF_LENGTH } from '../src/main/computer/linux-desktop-ref.js';
 import { logInfo } from '../src/main/logger.js';
-
-const electronClipboard = vi.hoisted(() => ({ readText: vi.fn(), writeText: vi.fn() }));
-vi.mock('electron', () => ({ clipboard: electronClipboard }));
 
 const testState = vi.hoisted(() => ({
   enabled: true, screen: true, control: true, readOnly: false, allowedUnknown: false,
@@ -30,7 +26,7 @@ vi.mock('../src/main/computer/linux-agent-desktop.js', () => ({
   runLinuxDesktop: (...args: unknown[]) => testState.backend(...args),
   checkLinuxDesktopVersion: (...args: unknown[]) => testState.version(...args)
 }));
-import { registerLinuxClipboardTools, registerLinuxDesktopTools } from '../src/main/mcp/tools-desktop-linux.js';
+import { registerLinuxDesktopTools } from '../src/main/mcp/tools-desktop-linux-readonly.js';
 
 const window = { id: 'w-1.3-test', app_name: 'test-gtk', pid: 304, process_instance: 'boot:4', title: 'Test' };
 const browser = { ...window, id: 'w-browser', app_name: 'chrome' };
@@ -61,7 +57,6 @@ beforeEach(() => {
   testState.correlation = null;
   testState.backend.mockReset(); testState.version.mockReset(); testState.ask.mockReset(); testState.ended.mockReset();
   testState.ask.mockResolvedValue(null); testState.version.mockResolvedValue(undefined);
-  electronClipboard.readText.mockReturnValue('fixture');
 });
 
 // The production registrar deliberately does not expose Linux tools on
@@ -432,43 +427,4 @@ it.runIf(process.platform !== 'linux')('never registers Linux Desktop tools on n
     guarded: async (_cap: string, _name: string, fn: () => Promise<unknown>) => fn()
   } as never);
   expect(entries).toEqual([]);
-});
-
-function clipboardSurface(exposed: Partial<Capabilities> = { clipboardRead: true, clipboardWrite: true }) {
-  const caps = { clipboardRead: true, clipboardWrite: true, ...exposed } as Capabilities;
-  const tools = new Map<string, { schema: any; call: (args: any) => Promise<any> }>();
-  registerLinuxClipboardTools({ caps, exposedCaps: { ...caps }, register: (name: string, config: any, call: any) => {
-    tools.set(name, { schema: config.inputSchema, call });
-  }, guarded: async (cap: keyof Capabilities, _name: string, fn: () => Promise<any>) =>
-    caps[cap] ? fn() : { isError: true, content: [{ type: 'text', text: 'TOOL_DISABLED' }] } } as never);
-  return { caps, names: [...tools.keys()], call: (name: string, args: unknown) => {
-    const tool = tools.get(name)!;
-    return tool.call(tool.schema.parse(args));
-  } };
-}
-
-beforeEach(() => { vi.resetAllMocks(); electronClipboard.readText.mockReturnValue('fixture'); });
-
-it('reads and writes text with the same independent permissions as Windows', async () => {
-  const api = clipboardSurface();
-  expect(api.names).toEqual(['read_clipboard', 'write_clipboard']);
-  expect(await api.call('read_clipboard', {})).toMatchObject({ structuredContent: { value: 'fixture' } });
-  expect(await api.call('write_clipboard', { text: 'line 1\nline 2' })).toMatchObject({ structuredContent: { value: null } });
-  expect(electronClipboard.writeText).toHaveBeenCalledWith('line 1\nline 2');
-  api.caps.clipboardRead = false;
-  expect(await api.call('read_clipboard', {})).toMatchObject({ isError: true });
-  expect(electronClipboard.readText).toHaveBeenCalledTimes(1);
-  api.caps.clipboardWrite = false;
-  expect(await api.call('write_clipboard', { text: 'blocked' })).toMatchObject({ isError: true });
-  expect(electronClipboard.writeText).toHaveBeenCalledTimes(1);
-});
-
-it('bounds reads and writes and never echoes the replacement text', async () => {
-  const api = clipboardSurface();
-  electronClipboard.readText.mockReturnValue('s'.repeat(64_001));
-  expect(await api.call('read_clipboard', {})).toMatchObject({ isError: true });
-  expect(() => api.call('write_clipboard', { text: 'x'.repeat(100_001) })).toThrow();
-  expect(electronClipboard.writeText).not.toHaveBeenCalled();
-  const result = await api.call('write_clipboard', { text: 'private fixture text' });
-  expect(JSON.stringify(result)).not.toContain('private fixture text');
 });

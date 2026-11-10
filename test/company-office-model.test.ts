@@ -43,3 +43,14 @@ it('marks approval pending as attention without claiming a different worker sess
  observed.seats[0]!.source='company';
  expect(companyOfficeEmployees(company,observed,now)[0]?.state).toBe('unverified');
 });
+it('shows a linked unverified employee in visual rest, but keeps identity unverified',()=>{
+  const {company,observed,now}=fixture();
+  company.requests=[];
+  Object.assign(observed.seats[0]!,{state:'unverified',source:'session',observedAt:null,ownerId:null,runId:null,workerId:null,ticketId:null});
+  expect(companyOfficeEmployees(company,observed,now)[0]).toMatchObject({location:'rest',state:'unverified',source:'session',sessionId:'00000000-0000-4000-8000-000000000333'});
+});
+it('places review in meeting without claiming verified meeting attendance',()=>{
+  const {company,observed,now}=fixture();
+  observed.seats[0]!.state='review';observed.seats[0]!.source='session';
+  expect(companyOfficeEmployees(company,observed,now)[0]).toMatchObject({location:'meeting',state:'review'});
+});

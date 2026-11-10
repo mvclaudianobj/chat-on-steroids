@@ -53,12 +53,31 @@ export function resolveApiChatBaseUrl(raw: string): string {
   } catch {
     throw new Error('The API chat address is not a valid URL');
   }
-  const host = url.hostname.toLowerCase();
-  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  const loopback = isLoopbackHost(url.hostname);
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) || url.username || url.password || url.search || url.hash) {
     throw new Error('The API chat address must be https, or http on this computer');
   }
+  if (url.protocol === 'http:' && url.port === '9337' && loopback && url.pathname.replace(/\/+$/, '') === '/v1') {
+    return 'http://127.0.0.1:9337/v1';
+  }
   return url.toString().replace(/\/+$/, '');
+}
+
+/** Canonical Mesh identity; WHATWG URL parsing normalizes integer/hex IPv4 and IPv6 literals. */
+export function isMeshApiEndpoint(raw: string): boolean {
+  // Credential isolation is broader than route canonicalization: even malformed
+  // paths, query strings or userinfo on this loopback port must never get a CLIProxy key.
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'http:' && url.port === '9337' && isLoopbackHost(url.hostname);
+  }
+  catch { return false; }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === 'localhost.' || host.endsWith('.localhost') ||
+    host === '127.0.0.1' || host === '[::1]' || host === '[::ffff:7f00:1]';
 }
 
 export class ApiChatHttpError extends Error {

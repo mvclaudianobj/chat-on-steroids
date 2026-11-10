@@ -95,6 +95,12 @@ export interface ApiChatView {
   running: boolean;
   /** Chat Marks D4: ask before edits and commands, or run them automatically. */
   approval: ApiChatApprovalMode;
+  /** Claude Code only: native /loop scheduler, independent of Chat Marks' /loop. */
+  claudeNativeLoop?: boolean;
+  /** Codex-only native permission selector. Absent for all other engines. */
+  codexPermissions?: CodexPermissionMode;
+  /** Codex only: current app-process grants, never written to the chat ledger. */
+  codexApprovedPrefixes?: string[];
   /** The tool call this chat's running turn waits on, if any. */
   pending: ApiChatPendingApproval | null;
   /** Codex and Claude Code: the chat's route (agent-engine.ts `AgentEngineRoute`). */
@@ -117,7 +123,10 @@ export interface ApiChatView {
 /** Whether an API chat asks before running a tool that edits files or runs commands. */
 export const API_CHAT_APPROVAL_MODES = ['ask', 'auto'] as const;
 export type ApiChatApprovalMode = typeof API_CHAT_APPROVAL_MODES[number];
-export type ApiChatApprovalDecision = 'approve' | 'deny' | 'always';
+/** Codex-only sandbox permissions selected explicitly for one chat. */
+export const CODEX_PERMISSION_MODES = ['read-only', 'auto', 'full-access'] as const;
+export type CodexPermissionMode = typeof CODEX_PERMISSION_MODES[number];
+export type ApiChatApprovalDecision = 'approve' | 'deny' | 'always' | 'prefix';
 
 /** One paused tool call waiting for the user, as the renderer may see it (no secrets). */
 export interface ApiChatPendingApproval {
@@ -130,4 +139,6 @@ export interface ApiChatPendingApproval {
   /** Files a patch adds, updates, moves or deletes; bounded. */
   files: string[];
   requestedAt: number;
+  /** Codex only, server-validated narrowly safe command family. */
+  codexPrefix?: string;
 }

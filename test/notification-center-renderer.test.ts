@@ -1,3 +1,4 @@
+import { autoAnswerInAppDialog } from './helpers/inapp-confirm.js';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Language } from '../src/renderer/i18n.js';
@@ -8,7 +9,7 @@ let dom: JSDOM;
 beforeEach(() => {
   vi.resetModules();
   dom = new JSDOM('<body><div id="notificationCenterStatus"></div><div id="notificationCenterSettings"></div></body>', { url: 'https://local.test/' });
-  vi.stubGlobal('window', dom.window); vi.stubGlobal('document', dom.window.document);
+  vi.stubGlobal('window', dom.window); vi.stubGlobal('document', dom.window.document); autoAnswerInAppDialog(dom);
 });
 afterEach(() => { vi.unstubAllGlobals(); dom.window.close(); });
 
@@ -49,7 +50,8 @@ it.each(languages)('explains every failure code in %s', async locale => {
 
 function settings(): NotificationCenterSettings {
   const channel = () => ({ enabled: false, events: Object.fromEntries(NOTIFICATION_EVENTS.map(e => [e, false])) as never, destinations: [] as string[], titleTemplate: '{title}', bodyTemplate: '{project}', includeExcerpt: false, config: {} as Record<string, string> });
-  const value = { channels: Object.fromEntries(NOTIFICATION_CHANNELS.map(c => [c, channel()])) as unknown as NotificationCenterSettings['channels'], throttleMinutes: 1, batchWindowSeconds: 10 };
+  const value = { channels: Object.fromEntries(NOTIFICATION_CHANNELS.map(c => [c, channel()])) as unknown as NotificationCenterSettings['channels'], throttleMinutes: 1, batchWindowSeconds: 10,
+    approvalNotices: { enabled: false, windowSeconds: 300, perDestinationMinutes: 10, dailyCap: 12, suppressWhenVisible: true, quietMode: false } };
   value.channels.smtp.destinations = ['to@example.com'];
   value.channels.smtp.config = { host: 'mail.example.com', port: '587', security: 'starttls', from: 'from@example.com' };
   return value;
@@ -81,10 +83,10 @@ it('offers to pin the presented certificate after an explicit confirmation and c
   expect(document.querySelector('[id="notificationTitle-smtp"]')!.closest('section')!.textContent).toContain('The server certificate is not trusted');
 
   const confirm = vi.fn(() => false);
-  vi.stubGlobal('confirm', confirm);
+  dom.window.confirm = confirm;
   const before = saves.length;
   $('notificationTrustCertificate')!.click();
-  expect(confirm).toHaveBeenCalledWith(expect.stringContaining(FINGERPRINT));
+  await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.stringContaining(FINGERPRINT)));
   await new Promise(resolve => setTimeout(resolve, 10));
   expect(saves.length).toBe(before);
 

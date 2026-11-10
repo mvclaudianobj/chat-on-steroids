@@ -237,8 +237,8 @@ export interface ToolCallRecord {
   requestId: string | null;
   /** Recorded conversation; generation placement is provisional and never caller proof. */
   conversationId: string | null;
-  /** Deterministic placement outcome for request, generation, engine, unresolved or retired callers. */
-  attributionMethod: 'request_id' | 'unattributed' | 'superseded' | 'engine' | 'generation';
+  /** Deterministic placement outcome for current, unresolved, or deliberately retired callers (upstream adds 'generation': exact, provisional, unresolved or retired recording placement). */
+  attributionMethod: 'request_id' | 'unattributed' | 'superseded' | 'generation' | 'engine';
   /** Chat Marks: the agent engine whose own tool this row records (never a kernel call). */
   engine?: AgentEngineId;
   /** Native request that anchored a verified host conversation-metadata correlation. */
@@ -362,6 +362,8 @@ export function normalizedToolOutcome(
 }
 
 interface BaseEvent {
+  /** Exact provider chat that produced this observation; survives A-to-B session rebinds. */
+  conversationId?: string | null;
   /** Selection verified for this exact delivered native message, never enqueue intent. */
   model?: string;
   reasoningEffort?: ReasoningEffort;
@@ -389,7 +391,7 @@ export type SessionEvent =
       inputId?: string;
       /** #1826: the message was a run of the chat's schedule, due then, and sent late when `late`. */
       scheduled?: { dueAt: number; late: boolean };
-      /** Sent by the person from elsewhere: a reply to a Telegram notification (Haz on #1990). */
+      /** Origin of a person-authored reply sent through Telegram. */
       via?: 'telegram';
       /** Tool handout remains unconfirmed until a later exact invocation proves receipt. */
       inputDelivery?: 'offered' | 'confirmed';
@@ -492,9 +494,7 @@ export type SessionEvent =
    * event written before this model existed, or by a page whose commentary had no readable
    * identity, is still a plain standalone caption.
    */
-  | (BaseEvent & { kind: 'progress'; message: StoredText; progressId?: string; origin?: number;
-      /** Set by foldProgress: when its newest update came; `time` stays when it began. */
-      updatedAt?: number; reason?: 'helper_stop_unverified'; finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number } })
+  | (BaseEvent & { kind: 'progress'; message: StoredText; progressId?: string; origin?: number; updatedAt?: number; reason?: 'helper_stop_unverified'; finishControl?: { state: 'released' | 'notified' | 'decision'; conversationId: string; revision?: string; inputRevision?: string; workSeq?: number } })
   /**
    * Visible ChatGPT-native tool activity that never passed through this MCP server.
    *
@@ -673,6 +673,13 @@ export interface SessionSummary {
   temporaryChat?: boolean;
   /** Explicit local Chat Marks archive; absent means visible. It never changes ChatGPT's archive. */
   archivedAt?: number;
+  /** Automatic tab closure acknowledgement. Durable so recovery never loops after restart. */
+  tabAutoClosedAt?: number;
+  tabAutoClosedReason?: 'archived' | 'worker-finished' | 'idle';
+  /** Monotone persistent generation; any explicit reopen invalidates older close receipts. */
+  tabCloseEpoch?: number;
+  /** Last accepted exact removal, for replay safety in the current generation. */
+  tabCloseRemovalId?: string;
   /** Rebuildable transcript boundaries; no message bodies or execution authority. */
   timelineTurns?: import('./chronology.js').TimelineTurns;
   /** Rebuildable request-to-turn proof from recorded MCP calls, never a caller permission. */
@@ -680,12 +687,14 @@ export interface SessionSummary {
   /** Rebuildable native question boundary; tool-result instructions never replace it. */
   nativeQuestion?: { messageId: string; origin: number } | null;
   /** Durable naming authority; absent only on legacy recordings. */
-  titleSource?: 'fallback' | 'provider' | 'manual';
+  titleSource?: 'fallback' | 'provider' | 'manual' | 'seat';
   /**
    * While the user's own name is shown (`titleSource: 'manual'`), the title the app would show
    * otherwise, kept current, so clearing the name brings back ChatGPT's present title (#1107).
    */
-  autoTitle?: { title: string; source: 'fallback' | 'provider' };
+  autoTitle?: { title: string; source: 'fallback' | 'provider' | 'seat' };
+  /** The title and naming source a seat title replaced (or hides behind the user's name); restored when the chat leaves its seat. */
+  seatPrev?: { title: string; source: 'fallback' | 'provider' };
   /** Latest proven native picker selection; scoped to its frontend, never worker creation intent. */
   selectedModel?: { conversationId: string; model: string; observedAt: number; reasoningEffort?: ReasoningEffort };
   /** Explicit local project; durable across frontend conversation replacement. */
@@ -697,6 +706,11 @@ export interface SessionSummary {
    * renderer reads the list (`agent-engine/ledger.ts` `withChatEngines`). Never stored here.
    */
   engine?: AgentEngineId;
+  /** Read-only main-process projection of the active logical Mixed chat engine. */
+  mixedEngine?: string;
+  mixedHeld?: boolean;
+  /** Read-only, transient main-process projection of the chat's active Goal/Loop/Schedule. */
+  automation?: import('./cli-automation.js').AutomationSummary;
   /**
    * The person moved this chat to its project, or out of one (#1919). The app then never binds it
    * to a project by itself again, as it does for a chat started in a linked ChatGPT Project.
@@ -736,7 +750,7 @@ export interface SessionSummary {
   toolCalls: number;
   /** Calls provisionally placed by the only observed running turn; never caller proof. */
   provisionalToolCalls?: number;
-  /** Provider-proven calls whose provenance can be upgraded by native request evidence. */
+  /** Provider-proven calls that may be upgraded with native request evidence. */
   providerSessionToolCalls?: number;
   /** Start time of the newest exact attributed tool call, independent of later page noise. */
   lastToolCallAt: number | null;
@@ -1008,6 +1022,10 @@ export interface AgentInfo {
   finishedAt: number | null;
   /** Current completion report; cleared when work resumes. Prior reports remain in history/inbox. */
   result: string | null;
+  /** Durable ACK from the owning prime for the current completion report. */
+  completedReportAckedAt?: number | null;
+  /** Exact immutable message identity for this assignment's current finish report. */
+  completedReportId?: string | null;
   /**
    * The Goal step reviewer (#1832): a worker the app puts into a Goal chat's family to read each
    * step's changes. It only reads, and it holds that chat's next Goal step while it works.
@@ -1170,6 +1188,12 @@ export interface SwarmState {
   retainedHistory?: boolean;
   /** Local UI projection of dormant workers; never grants caller/model access. */
   retainedWorkers?: AgentInfo[];
+  /** Process-local count of exact WORKER_ENDED refusal loops; presentation/diagnostics only. */
+  workerLoopDiagnostics?: {
+    total: number;
+    tripped: number;
+    workers: Array<{ conversationId: string; workerId: string; runId: string; total: number; consecutive: number; tripped: boolean }>;
+  };
   agents: AgentInfo[];
 }
 
@@ -1309,7 +1333,7 @@ export function foldProgress(events: readonly SessionEvent[]): SessionEvent[] {
     }
     const held = out[at];
     if (held && held.kind === 'progress' && event.kind === 'progress') {
-      out[at] = { ...held, message: event.message, updatedAt: event.time };
+      out[at] = { ...held, message: event.message };
     } else if (held && held.kind === 'page_tool' && event.kind === 'page_tool') {
       out[at] = { ...held, label: event.label };
     } else if (held && held.kind === 'tool_call' && event.kind === 'tool_call') {

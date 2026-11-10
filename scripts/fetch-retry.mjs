@@ -53,3 +53,45 @@ export async function fetchFirst(urls, options = {}, dependencies = {}) {
   if (last) return last;
   throw failure;
 }
+
+/**
+ * The complete bytes of the first address, in order, that both answers OK and finishes its body
+ * (2026-10-31: cairographics.org answered 200 and then streamed at ~20 KB/s, so the 32 MB cairo
+ * archive hit the timeout mid-body and the whole release stopped although the Debian mirror had
+ * the same bytes). A timeout, reset or oversize while reading a body moves on to the next address
+ * like a connection error does. The caller still verifies the SHA-256 of whatever is returned.
+ */
+export async function fetchBytesFirst(urls, { maxBytes = Infinity, ...options } = {}, dependencies = {}) {
+  const log = dependencies.log ?? console.warn;
+  let failure = null;
+  for (const url of urls) {
+    let response;
+    try { response = await fetchWithRetry(url, options, dependencies); }
+    catch (error) {
+      failure = error;
+      log(`Download of ${url} failed after retries; trying the next address.`);
+      continue;
+    }
+    if (!response.ok) {
+      failure = new Error(`HTTP ${response.status} from ${url}`);
+      await response.body?.cancel().catch(() => undefined);
+      log(`Download of ${url} answered HTTP ${response.status}; trying the next address.`);
+      continue;
+    }
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response.body ?? []) {
+        size += chunk.length;
+        if (size > maxBytes) throw new Error(`Download of ${url} exceeds the reviewed size of ${maxBytes} bytes`);
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)));
+    } catch (error) {
+      failure = error;
+      await response.body?.cancel().catch(() => undefined);
+      log(`Download of ${url} broke while reading (${error?.cause?.code ?? error?.name ?? 'error'}); trying the next address.`);
+    }
+  }
+  throw failure ?? new Error('No download address given');
+}

@@ -98,7 +98,20 @@ export async function runShutdownSequence(
   }
 }
 
-async function runPhases(phases: readonly ShutdownPhase[], hooks: ShutdownHooks): Promise<void> {
+/**
+ * Suspend protected runtime services without exiting only when EVERY resource is
+ * known to have settled successfully. A deadline/error leaves background work
+ * uncertain, so the caller MUST terminate the process using the normal shutdown.
+ * Never use a successful suspension to re-admit work in this same process.
+ */
+export async function suspendProtectedRuntime(
+  phases: readonly ShutdownPhase[], hooks: Pick<ShutdownHooks, 'info' | 'warn' | 'error'>
+): Promise<boolean> {
+  return runPhases(phases, hooks);
+}
+
+async function runPhases(phases: readonly ShutdownPhase[], hooks: Pick<ShutdownHooks, 'info' | 'warn' | 'error'>): Promise<boolean> {
+  let complete = true;
   for (const phase of phases) {
     hooks.info(`shutdown ${phase.name} starting`);
     let tasks: Array<Promise<unknown>>;
@@ -107,17 +120,23 @@ async function runPhases(phases: readonly ShutdownPhase[], hooks: ShutdownHooks)
     } catch (error) {
       // A phase that throws while merely starting its work has produced nothing to wait for.
       hooks.error(`shutdown ${phase.name} failed: ${describe(error)}`);
+      complete = false;
       continue;
     }
     const settled = Promise.allSettled(tasks);
     if (await raceDeadline(settled, phase.budgetMs)) {
       hooks.warn(`shutdown ${phase.name} did not finish within ${phase.budgetMs}ms; continuing to quit`);
+      complete = false;
       continue;
     }
     for (const result of await settled) {
-      if (result.status === 'rejected') hooks.error(`shutdown ${phase.name} failed: ${describe(result.reason)}`);
+      if (result.status === 'rejected') {
+        complete = false;
+        hooks.error(`shutdown ${phase.name} failed: ${describe(result.reason)}`);
+      }
     }
     hooks.info(`shutdown ${phase.name} done`);
   }
   hooks.info('shutdown sequence complete');
+  return complete;
 }

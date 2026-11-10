@@ -24,6 +24,7 @@ import { updateStatus } from './update.js';
 import { APP_VERSION } from './version.js';
 import { closeEventStreams, eventStreamSession, serveEventStream } from './control-stream.js';
 import { serveWorkerRead } from './control-workers.js';
+import { automationStatusIndex } from './automation-status.js';
 
 /**
  * The local control API: an opt-in loopback listener for a trusted local caller. It reads by
@@ -228,14 +229,14 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-function rateLimited(now = Date.now()): boolean {
+export function rateLimited(now = Date.now()): boolean {
   while (recentRequests.length && now - recentRequests[0]! >= 60_000) recentRequests.shift();
   if (recentRequests.length >= RATE_LIMIT) return true;
   recentRequests.push(now);
   return false;
 }
 
-function actionRateLimited(now = Date.now()): boolean {
+export function actionRateLimited(now = Date.now()): boolean {
   while (recentActions.length && now - recentActions[0]! >= 60_000) recentActions.shift();
   if (recentActions.length >= ACTION_RATE_LIMIT) return true;
   recentActions.push(now);
@@ -306,7 +307,7 @@ function readBody(req: http.IncomingMessage, res: http.ServerResponse): Promise<
  * a stale message must not be admitted after the caller has moved on. One answered 504 while it
  * was running may still finish, which is why the answer says to check the outbox first.
  */
-function runAction<T>(work: () => Promise<T>): Promise<T> {
+export function runAction<T>(work: () => Promise<T>): Promise<T> {
   if (pendingActions >= MAX_PENDING_ACTIONS) throw new RequestError(503, 'busy', 'too many actions are waiting; retry shortly');
   pendingActions += 1;
   let expired = false;
@@ -385,14 +386,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   const route = url.pathname;
   // An action is told apart by method and path alone, before any body is read or any id looked
   // up, so that with the switch off every one of them gets the same answer and nothing changes.
-  if (req.method === 'POST' && isActionPath(route)) {
+  if ((req.method === 'POST' || req.method==='PATCH') && isActionPath(route)) {
     if (!actionsAllowed()) return refuseActions(res);
     return handleAction(req, res, route, url);
   }
   // Charged only after authentication, so another local process cannot spend the budget.
   if (rateLimited()) return reply(res, 429, { error: 'rate_limited' });
   if (req.method !== 'GET') {
-    const allow = route === '/v1/inputs' ? 'GET, POST' : isActionPath(route) ? 'POST' : 'GET';
+    const allow = route === '/v1/inputs' ? 'GET, POST' : isActionPath(route) ? route.startsWith('/v1/company/requests/')?'PATCH':'POST' : 'GET';
     return reply(res, 405, { error: 'method_not_allowed' }, { allow });
   }
   if (Number(req.headers['content-length'] ?? 0) > 0 || req.headers['transfer-encoding'] !== undefined) {
@@ -400,7 +401,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
     return reply(res, 413, { error: 'body_not_allowed' });
   }
   // A cancel path answers to POST only; a GET there is a wrong method, not a missing page.
-  if (isActionPath(route) && route !== '/v1/inputs') return reply(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+  if (isActionPath(route) && route !== '/v1/inputs') return reply(res, 405, { error: 'method_not_allowed' }, { allow: route.startsWith('/v1/company/requests/')?'PATCH':'POST' });
 
   const streamed = eventStreamSession(route);
   if (streamed) {
@@ -441,6 +442,7 @@ async function read(route: string, params: URLSearchParams): Promise<unknown> {
   const workers = await serveWorkerRead(route, params);
   if (workers !== undefined) return workers;
   if (route !== '/v1/status') return serveRead(route, params);
+  const automations = await automationStatusIndex();
   return projectStatus({
     connection: getStatus(),
     bridge: await bridgeStatus(),
@@ -451,7 +453,8 @@ async function read(route: string, params: URLSearchParams): Promise<unknown> {
       settling: settlingToolCalls(null),
       inFlight: inFlightToolCalls(null),
       inFlightMcpRequests: inFlightMcpRequests()
-    }
+    },
+    automations: { activeCount: automations.activeCount, total: automations.total }
   });
 }
 
@@ -485,6 +488,7 @@ export interface StatusSources {
   plugins: PluginSnapshot;
   update: UpdateStatus;
   toolCalls: ControlApiStatus['toolCalls'];
+  automations: ControlApiStatus['automations'];
 }
 
 /** An allowlist projection: a field is published only by being named here. */
@@ -493,6 +497,7 @@ export function projectStatus(sources: StatusSources): ControlApiStatus {
   const text = (value: string | null | undefined) => (value ? redact(value) : null);
   return {
     appVersion: APP_VERSION,
+    automations: { ...sources.automations },
     connection: {
       state: connection.state,
       detail: redact(connection.detail),

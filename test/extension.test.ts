@@ -2138,7 +2138,10 @@ describe('active agent tab discard protection', () => {
           managedConversations: [CHAT, OLD_WORKER, COMPACTED],
           retiredConversations: [COMPACTED],
           tabsToKeepOpen: 1,
-          closableConversations: [OLD_WORKER, COMPACTED]
+          closableConversations: [OLD_WORKER, COMPACTED],
+          closureReasons: { [OLD_WORKER]: 'worker-finished', [COMPACTED]: 'idle' },
+          tabCloseEpochs: { [OLD_WORKER]: 0, [COMPACTED]: 0 },
+          tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1
         });
       }
       return response(404, {});
@@ -2159,7 +2162,7 @@ describe('active agent tab discard protection', () => {
     });
 
     await worker.fireAlarm();
-    expect(worker.tabsRemove.mock.calls.map((call) => call[0]).sort()).toEqual([92, 93, 94]);
+    expect(worker.tabsRemove.mock.calls.map((call) => call[0]).sort()).toEqual([92, 94]);
     // The live prime chat is still protected, never closed.
     expect(worker.tabsUpdate).toHaveBeenCalledWith(91, { autoDiscardable: false });
   });
@@ -2914,7 +2917,10 @@ describe('app-owned retained tab pool', () => {
         ok: true, repairs: [], tabsToKeepOpen: options.keep ?? 2, retiredConversations: options.retired ? [id(2), id(5)] : [],
         workerConversations: [1, 2, 3, 5].filter(n => n !== options.ordinary).map(id), sleepingWorkerConversations: [2, 3, 5].map(id),
         conversationActivityAt: Object.fromEntries([1, 2, 3, 5].map(n => [id(n), (options.reverseActivity ? 10 - n : n) * 1000])),
-        managedConversations: [1, 2, 3, 5].map(id), nonDiscardableConversations: [id(1), ...(options.protectDuplicate ? [id(3)] : [])], closableConversations: options.idle ? [2, 3, 5].map(id) : []
+        managedConversations: [1, 2, 3, 5].map(id), nonDiscardableConversations: [id(1), ...(options.protectDuplicate ? [id(3)] : [])], closableConversations: options.idle ? [2, 3, 5].map(id) : [],
+        closureReasons: Object.fromEntries((options.idle || options.retired ? [2, 3, 5] : []).map(n => [id(n), 'worker-finished'])),
+        tabCloseEpochs: Object.fromEntries([1, 2, 3, 5].map(n => [id(n), 0])),
+        tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1
       }),
       tabsQuery: async () => tabs,
       windowsGet: async () => ({ focused: true }),
@@ -2932,7 +2938,7 @@ describe('app-owned retained tab pool', () => {
   });
   it('preserves a user-pinned duplicate while still retiring an unpinned terminal worker', async () => {
     const worker = await budget({ pinned: 4, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([2, 5]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([2]);
   });
   it('retires explicitly terminal workers while preserving drafts and live work', async () => {
     const worker = await budget({ keep: 20, retired: true, safe: n => n !== 5 });
@@ -2958,11 +2964,11 @@ describe('app-owned retained tab pool', () => {
   });
   it('never removes copies of a protected active conversation', async () => {
     const worker = await budget({ protectDuplicate: true, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0]).sort()).toEqual([2, 5]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0]).sort()).toEqual([2]);
   });
   it('orders terminal retirement by work time without evicting other waiting chats', async () => {
     const worker = await budget({ reverseActivity: true, recent: 5, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([4, 5, 2]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([4, 2]);
   });
   it('retains drafts/unreadable pages and refuses a navigated candidate', async () => {
     const worker = await budget({ safe: n => n !== 3 && n !== 4, changed: 5, retired: true });
@@ -6129,6 +6135,120 @@ describe('extension connection', () => {
   });
 });
 
+describe('causal automatic tab-close receipt outbox', () => {
+  const conversationId = 'abababab-cdcd-4efe-8a8a-343434343434';
+  function harness(local: FakeStorageArea, call: ReturnType<typeof vi.fn>) {
+    const code = backgroundSource.slice(backgroundSource.indexOf('function automaticCloseId()'),
+      backgroundSource.indexOf('async function pruneManagedTabs('));
+    const setup = [
+      "let automaticCloseOutbox = []; let automaticCloseFlight = null; let automaticCloseMutationQueue = Promise.resolve(); let failStorageWrite = false;",
+      "async function load() { automaticCloseOutbox = Array.isArray(storage.data.automaticCloseOutbox) ? structuredClone(storage.data.automaticCloseOutbox) : []; } const token = 'paired';",
+      "const CHATGPT_TAB_URLS = ['https://chatgpt.com/*'];",
+      "const storage = { data: storageData }; const tabs = [];",
+      "const chrome = { storage: { local: { set: async values => { if (failStorageWrite) { failStorageWrite = false; throw Error('quota'); } Object.assign(storage.data, structuredClone(values)); } } },",
+      "tabs: { get: async id => { if (tabs.some(tab => tab.id === id)) return tabs.find(tab => tab.id === id); throw Error('gone'); }, query: async () => tabs } };",
+      "const cleanConversationId = value => value;",
+      "const conversationFromUrl = url => /\\/c\\/([^/?#]+)/.exec(url || '')?.[1] || null;",
+      "const conversationForTab = tab => conversationFromUrl(tab?.url) || conversationFromUrl(tab?.pendingUrl);",
+      "const call = (...args) => send(...args); const scheduleRetry = () => {};"
+    ].join('\n');
+    const api = vm.runInNewContext(setup + '\n' + code + `
+      ({stageAutomaticTabClose, finishAutomaticTabClose, drainAutomaticTabCloses,
+        setTabs(value) { tabs.splice(0, tabs.length, ...value); },
+        setRows(value) { automaticCloseOutbox = value; }, failNextStorageWrite() { failStorageWrite = true; },
+        rows() { return automaticCloseOutbox; }})
+    `, { crypto: { randomUUID: () => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }, structuredClone, storageData: local.data, send: call });
+    return api;
+  }
+  it('keeps an exact removal receipt across failed POST and MV3 restart, then ACKs once', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const post = vi.fn().mockResolvedValueOnce(response(503, {})).mockResolvedValueOnce(response(200, { ok: true }));
+    const first = harness(local, post);
+    const entry = await first.stageAutomaticTabClose(conversationId, 'idle', 4,
+      { tab: 71, documentId: 'doc-a', navigationEpoch: 9 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    expect(entry).toMatchObject({ conversationId, epoch: 4, tabId: 71, removed: false });
+    await first.finishAutomaticTabClose(entry, true);
+    expect(local.data.automaticCloseOutbox).toHaveLength(1);
+    await first.drainAutomaticTabCloses();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(local.data.automaticCloseOutbox).toHaveLength(1);
+    const restarted = harness(local, post);
+    restarted.setTabs([]);
+    await restarted.drainAutomaticTabCloses();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(local.data.automaticCloseOutbox).toEqual([]);
+  });
+  it('refuses to evict unacknowledged receipts and drops one when a new copy is visible', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
+    const worker = harness(local, post);
+    const entry = await worker.stageAutomaticTabClose(conversationId, 'archived', 2,
+      { tab: 72, documentId: 'doc-old', navigationEpoch: 3 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    await worker.finishAutomaticTabClose(entry, true);
+    worker.setRows([entry]);
+    worker.setTabs([{ id: 73, url: `https://chatgpt.com/c/${conversationId}` }]);
+    await worker.drainAutomaticTabCloses();
+    expect(post).not.toHaveBeenCalled();
+    expect(local.data.automaticCloseOutbox).toEqual([]);
+  });
+  it('fails closed when pre-remove custody cannot be persisted', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const worker = harness(local, vi.fn());
+    worker.failNextStorageWrite();
+    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 1,
+      { tab: 71, documentId: 'doc-a', navigationEpoch: 0 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    expect(entry).toBeNull();
+    expect(local.data.automaticCloseOutbox).toBeUndefined();
+    expect(worker.rows()).toEqual([]);
+  });
+  it('does not ACK a close while a second tab has reopened the same conversation', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
+    const worker = harness(local, post);
+    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 1,
+      { tab: 71, documentId: 'doc-a', navigationEpoch: 0 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    await worker.finishAutomaticTabClose(entry, true);
+    worker.setTabs([{ id: 72, url: `https://chatgpt.com/c/${conversationId}` }]);
+    await worker.drainAutomaticTabCloses();
+    expect(post).not.toHaveBeenCalled();
+    expect(local.data.automaticCloseOutbox).toEqual([]);
+  });
+  it('does not promote prepared-only custody after a manual tab close during MV3 downtime', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
+    const beforeCrash = harness(local, post);
+    const entry = await beforeCrash.stageAutomaticTabClose(conversationId, 'idle', 2,
+      { tab: 71, documentId: 'doc-a', navigationEpoch: 1 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    expect(entry).toMatchObject({ removed: false });
+    // No remove() happened. A person closes the tab while the service worker is down.
+    const restarted = harness(local, post);
+    restarted.setTabs([]);
+    await restarted.drainAutomaticTabCloses();
+    expect(post).not.toHaveBeenCalled();
+    expect(local.data.automaticCloseOutbox).toEqual([expect.objectContaining({ removed: false })]);
+  });
+  it('never ACKs a rejected removal after cleanup storage failure and later manual close', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
+    const worker = harness(local, post);
+    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 3,
+      { tab: 71, documentId: 'doc-a', navigationEpoch: 1 },
+      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
+    worker.failNextStorageWrite();
+    await worker.finishAutomaticTabClose(entry, false);
+    const restarted = harness(local, post);
+    restarted.setTabs([]);
+    await restarted.drainAutomaticTabCloses();
+    expect(post).not.toHaveBeenCalled();
+    expect(local.data.automaticCloseOutbox).toEqual([expect.objectContaining({ removed: false })]);
+  });
+});
+
 /**
  * A CSS `animation` naming keyframes nobody wrote is not an error. The declaration parses,
  * the name resolves to nothing, and the element simply appears — which is how the settings
@@ -6250,6 +6370,8 @@ it.each(['matching', 'wrong-document', 'unsafe-draft', 'newer-navigation', 'pinn
   });
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
+    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
+    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': scenario === 'wrong-document' ? 'replacement' : 'doc' },
@@ -6270,6 +6392,8 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   let probed = false;
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
+    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
+    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': 'doc' },
@@ -6287,19 +6411,51 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
   expect(remove).toHaveBeenCalledTimes(scenario === 'idle' ? 1 : 0);
 });
 
+it.each(['active', 'pinned', 'draft', 'navigation', 'aba', 'rejected-removal', 'safe', 'worker-loop-breaker', 'worker-loop-pinned-breaker'])(
+  'requires a safe exact document before provider-archived tab removal: %s', async scenario => {
+    const id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const tab = { id: 71, url: `https://chatgpt.com/c/${id}`, active: scenario === 'active' || scenario === 'worker-loop-breaker',
+      pinned: scenario === 'pinned' || scenario === 'worker-loop-pinned-breaker', lastAccessed: Date.now() - 3_600_000 };
+    let epoch = 0;
+    const remove = vi.fn(async () => { if (scenario === 'rejected-removal') throw Error('Chrome refused'); });
+    const stage = vi.fn(async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }));
+    const finish = vi.fn(async () => undefined);
+    const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('),
+      backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
+    const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
+      stageAutomaticTabClose: stage,
+      finishAutomaticTabClose: finish, drainAutomaticTabCloses: async () => undefined,
+      Date, serializeTab: (_id: number, fn: () => Promise<unknown>) => fn(), tabRemovals: {},
+      persistLive: async () => undefined, cleanConversationId: (x: string) => x,
+      conversationForTab: () => id, conversationFromUrl: (url: string) => url.split('/c/')[1],
+      tabDocuments: { '71': 'doc' }, tabEpochs: { '71': 0 },
+      ownsDocument: () => epoch === 0, journalCountForConversation: () => 0,
+      tabReply: async () => { if (scenario === 'navigation') epoch++; if (scenario === 'aba') epoch += 2; return { safe: scenario !== 'draft', conversationId: id, navigationEpoch: 0 }; },
+      chrome: { tabs: { get: async () => tab, remove } }
+    });
+    await prune([tab], { managedConversations: [id], retiredConversations: [id],
+      closureReasons: { [id]: scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker' ? 'worker-loop-breaker' : 'archived' }, tabCloseEpochs: { [id]: 0 } }, new Set(), new Set([id]));
+    const closes = scenario === 'safe' || scenario === 'rejected-removal' || scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker';
+    expect(remove).toHaveBeenCalledTimes(closes ? 1 : 0);
+    expect(stage).toHaveBeenCalledTimes(closes ? 1 : 0);
+    expect(finish).toHaveBeenCalledTimes(closes ? 1 : 0);
+    if (scenario === 'safe') expect(finish).toHaveBeenCalledWith(expect.objectContaining({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }), true);
+    if (scenario === 'rejected-removal') expect(finish).toHaveBeenCalledWith(expect.objectContaining({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }), false);
+  });
+
 it.each([
   { name: 'just read then switched away', age: 0, close: false },
-  { name: 'one millisecond before grace expires', age: 299_999, close: false },
-  { name: 'exact grace boundary', age: 300_000, close: true },
-  { name: 'old access', age: 600_000, close: true },
+  { name: 'one millisecond before grace expires', age: 1_799_999, close: false },
+  { name: 'exact grace boundary', age: 1_800_000, close: true },
+  { name: 'old access', age: 3_600_000, close: true },
   { name: 'absent timestamp', timestamp: undefined, close: true },
   { name: 'invalid timestamp', timestamp: NaN, close: true },
   { name: 'infinite timestamp', timestamp: Infinity, close: true },
   { name: 'zero timestamp', timestamp: 0, close: true },
   { name: 'negative timestamp', timestamp: -1, close: true },
   { name: 'future timestamp', age: -1, close: true },
-  { name: 'read and left before proof', age: 600_000, freshAt: 1, close: false },
-  { name: 'read and left during proof', age: 600_000, freshAt: 2, close: false },
+  { name: 'read and left before proof', age: 3_600_000, freshAt: 1, close: false },
+  { name: 'read and left during proof', age: 3_600_000, freshAt: 2, close: false },
   { name: 'explicit retired cleanup', age: 0, retired: true, close: true },
   { name: 'surplus copy cleanup', age: 10, duplicate: true, close: true }
 ])('honors tab-local reading intent without changing separate retirement authority: $name', async scenario => {
@@ -6315,6 +6471,8 @@ it.each([
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('),
     backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
+    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
+    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     Date: { now: () => now },
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
@@ -6322,7 +6480,7 @@ it.each([
     tabEpochs: { '71': 0 }, ownsDocument: (source: { tab: number }) => source.tab === 71,
     journalCountForConversation: () => 0, tabReply: proof, chrome: { tabs: { get, remove } }
   });
-  const policy = { managedConversations: [conversationId], idleCloseAfterMs: 300_000,
+  const policy = { managedConversations: [conversationId], idleCloseAfterMs: 1_800_000,
     retiredConversations: scenario.retired ? [conversationId] : [],
     conversationActivityAt: { [conversationId]: now - 3_600_000 } };
   const tabs = scenario.duplicate ? [tab, { ...tab, id: 72, lastAccessed: now }] : [tab];
@@ -6518,21 +6676,29 @@ describe('this install\'s connector names', () => {
 
 describe('archiving retired worker chats (#1460)', () => {
   const chat = 'aaaaaaaa-1111-4222-8333-444444444444';
-  function archiveWorker(outcome: unknown, job: Record<string, unknown> = { conversationId: chat }) {
-    const results: unknown[] = [];
+  function archiveWorker(outcome: unknown, job: Record<string, unknown> = { conversationId: chat }, options: {
+    local?: FakeStorageArea; results?: unknown[]; resultStatuses?: number[]
+  } = {}) {
+    const results = options.results ?? [];
+    const local = options.local ?? new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const resultStatuses = [...(options.resultStatuses ?? [])];
+    let nextCalls = 0;
     let next: Record<string, unknown> | null = job;
     const worker = loadWorker({
-      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
+      local, session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
         if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        if (route === '/worker-archive/next') { const body = next ?? { conversationId: null }; next = null; return response(200, body); }
-        if (route === '/worker-archive/result') { results.push(JSON.parse(String(init.body))); return response(200, { ok: true }); }
+        if (route === '/worker-archive/next') { nextCalls += 1; const body = next ?? { conversationId: null }; next = null; return response(200, body); }
+        if (route === '/worker-archive/result') {
+          results.push(JSON.parse(String(init.body)));
+          return response(resultStatuses.shift() ?? 200, { ok: true });
+        }
         return response(200, {});
       },
       tabsSendMessage: async (_tabId, message) => message.type === 'clf-archive-chat' ? outcome : { ok: true }
     });
-    return { worker, results };
+    return { worker, results, local, nextCalls: () => nextCalls };
   }
 
   it('archives the next chat from a registered ChatGPT page and reports what it said', async () => {
@@ -6579,6 +6745,98 @@ describe('archiving retired worker chats (#1460)', () => {
     await worker.registerTab(1);
     await worker.fireAlarm();
     expect(results).toEqual([{ conversationId: chat, outcome: 'failed' }]);
+  });
+
+  it('preserves the exact sourced receipt for archive, deferred, failed and unarchive results', async () => {
+    const archiveReceipt = {
+      conversationId: chat, archive: true, generation: 7, sourceKey: 'family:seven:archive',
+      leaseId: '11111111-1111-4111-8111-111111111111'
+    };
+    const archived = archiveWorker({ outcome: 'archived' }, archiveReceipt);
+    await archived.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await archived.worker.registerTab(1);
+    await archived.worker.fireAlarm();
+    expect(archived.results).toEqual([{ ...archiveReceipt, outcome: 'archived' }]);
+
+    const deferred = archiveWorker({ outcome: 'archived' }, archiveReceipt);
+    await deferred.worker.fireAlarm();
+    expect(deferred.results).toEqual([{ ...archiveReceipt, outcome: 'deferred' }]);
+
+    const failed = archiveWorker({ outcome: 'deleted' }, archiveReceipt);
+    await failed.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await failed.worker.registerTab(1);
+    await failed.worker.fireAlarm();
+    expect(failed.results).toEqual([{ ...archiveReceipt, outcome: 'failed' }]);
+
+    const restoreReceipt = { ...archiveReceipt, archive: false, generation: 8,
+      sourceKey: 'family:seven:restore', leaseId: '22222222-2222-4222-8222-222222222222' };
+    const restored = archiveWorker({ outcome: 'unarchived' }, restoreReceipt);
+    await restored.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await restored.worker.registerTab(1);
+    await restored.worker.fireAlarm();
+    expect(restored.worker.tabsSendMessage).toHaveBeenCalledWith(1,
+      { type: 'clf-archive-chat', conversationId: chat, archive: false }, expect.objectContaining({ documentId: expect.any(String) }));
+    expect(restored.results).toEqual([{ ...restoreReceipt, outcome: 'unarchived' }]);
+  });
+
+  it('replays a persisted dispatching receipt after an extension restart without fetching a new job', async () => {
+    const receipt = {
+      conversationId: chat, archive: true, generation: 11, sourceKey: 'family:restart:archive',
+      leaseId: '33333333-3333-4333-8333-333333333333'
+    };
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token',
+      workerArchivePending: { receipt, stage: 'dispatching' } });
+    const { worker, results, nextCalls } = archiveWorker({ outcome: 'archived' }, { conversationId: null }, { local });
+    await worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await worker.registerTab(1);
+    await worker.fireAlarm();
+    expect(nextCalls()).toBe(0);
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(1,
+      { type: 'clf-archive-chat', conversationId: chat, archive: true }, expect.objectContaining({ documentId: expect.any(String) }));
+    expect(results).toEqual([{ ...receipt, outcome: 'archived' }]);
+    expect(local.data.workerArchivePending).toBeUndefined();
+  });
+
+  it('does not dispatch a sourced PATCH until its receipt is durable in local storage', async () => {
+    const receipt = {
+      conversationId: chat, archive: true, generation: 13, sourceKey: 'family:durable:archive',
+      leaseId: '55555555-5555-4555-8555-555555555555'
+    };
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token', browserId: 'a'.repeat(32) });
+    const { worker, results } = archiveWorker({ outcome: 'archived' }, receipt, { local });
+    await worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await worker.registerTab(1);
+    worker.tabsSendMessage.mockClear();
+    local.failNextSets = 1;
+    await worker.fireAlarm();
+    expect(worker.tabsSendMessage.mock.calls.some(([, message]) => message?.type === 'clf-archive-chat')).toBe(false);
+    expect(results).toEqual([]);
+    expect(local.data.workerArchivePending).toBeUndefined();
+  });
+
+  it('retries a persisted result after restart without repeating the provider PATCH', async () => {
+    const receipt = {
+      conversationId: chat, archive: false, generation: 12, sourceKey: 'family:restart:restore',
+      leaseId: '44444444-4444-4444-8444-444444444444'
+    };
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const results: unknown[] = [];
+    const first = archiveWorker({ outcome: 'unarchived' }, receipt, { local, results, resultStatuses: [503] });
+    await first.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
+    await first.worker.registerTab(1);
+    await first.worker.fireAlarm();
+    expect(results).toEqual([{ ...receipt, outcome: 'unarchived' }]);
+    expect(local.data.workerArchivePending).toEqual({ receipt, stage: 'settling', outcome: 'unarchived' });
+
+    const restarted = archiveWorker({ outcome: 'unarchived' }, { conversationId: null }, { local, results });
+    await restarted.worker.fireAlarm();
+    expect(restarted.nextCalls()).toBe(0);
+    expect(restarted.worker.tabsSendMessage).not.toHaveBeenCalled();
+    expect(results).toEqual([
+      { ...receipt, outcome: 'unarchived' },
+      { ...receipt, outcome: 'unarchived' }
+    ]);
+    expect(local.data.workerArchivePending).toBeUndefined();
   });
 });
 
@@ -6755,11 +7013,13 @@ describe('discovery finds the app instance this browser paired with', () => {
     expect(pairs).toEqual([8766]);
     expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
   });
+});
+
+
 // CodeRabbit on #2027: every lease change the worker waits for goes through the bounded, non-failing
 // `renderingLeases`, so another tab's stuck lease can neither hold nor fail an unrelated caller.
 it('waits for rendering leases only through renderingLeases', () => {
   const source = readFileSync('extension/background.js', 'utf8');
   const raw = source.split('\n').filter(line => /await\s+activeTabs/.test(line) && !line.includes('renderingLeases'));
   expect(raw).toEqual([]);
-});
 });

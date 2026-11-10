@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { BrowserWindow, ipcMain, powerMonitor, screen } from 'electron';
+import { markspanelAccessBlocked } from './markspanel-auth.js';
 import { getConfig } from './config.js';
 import { mainText } from './main-texts.js';
 import { currentCaller } from './mcp/call-context.js';
@@ -53,7 +54,7 @@ export function showDesktopAskPrompt(prompt: DesktopAskPrompt): Promise<'go' | '
   const win = new BrowserWindow({
     x: Math.round(area.x + area.width - WIDTH - MARGIN), y: Math.round(area.y + MARGIN), width: WIDTH, height: HEIGHT,
     frame: false, resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
-    alwaysOnTop: true, show: false, title: 'Chat Marks', backgroundColor: palette.background,
+    alwaysOnTop: true, show: false, title: 'Chat On Steroids', backgroundColor: palette.background,
     // Never takes the focus: a non-activating panel on macOS, a window that is not activated by a click on Windows.
     ...(process.platform === 'darwin' ? { type: 'panel' } : { focusable: false }),
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, preload: path.join(__dirname, '../preload/desktop-ask.js') }
@@ -76,7 +77,7 @@ export function showDesktopAskPrompt(prompt: DesktopAskPrompt): Promise<'go' | '
     };
     const onAnswer = (event: Electron.IpcMainEvent, choice: unknown): void => {
       if (win.isDestroyed() || event.sender !== win.webContents) return;
-      finish(choice === 'go' ? 'go' : 'not-now');
+      finish(!markspanelAccessBlocked() && choice === 'go' ? 'go' : 'not-now');
     };
     const timer = setTimeout(() => finish('timeout'), ASK_ANSWER_MS);
     ipcMain.on('desktop-ask:answer', onAnswer);
@@ -114,7 +115,9 @@ export function showDesktopAskPrompt(prompt: DesktopAskPrompt): Promise<'go' | '
 
 /** The setting where the app can tell idle time and drive input; elsewhere it never asks. */
 function desktopAskMode(): DesktopAskMode {
-  if (process.platform !== 'darwin' && process.platform !== 'win32' && process.platform !== 'linux') return 'off';
+  // Linux native input must be explicitly approved regardless of saved 'off' mode.
+  if (process.platform === 'linux') return 'always';
+  if (process.platform !== 'darwin' && process.platform !== 'win32') return 'off';
   return getConfig().ui.desktopAsk ?? 'off';
 }
 

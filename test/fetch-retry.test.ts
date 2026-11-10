@@ -89,6 +89,45 @@ describe('packaging downloads', () => {
       const { readFileSync } = await import('node:fs');
       const source = readFileSync(`scripts/${script}`, 'utf8');
       expect(source).not.toMatch(/(?<![\w.])fetch\(/);
-      expect(source).toMatch(/fetch(?:WithRetry|First)\(/);
+      expect(source).toMatch(/fetch(?:WithRetry|First|BytesFirst)\(/);
     });
+});
+
+// 2026-10-31: cairographics.org answered 200 and then streamed too slowly; the body timeout ended
+// the release although the Debian mirror holds the same bytes.
+describe('fetchBytesFirst (whole bodies, falling back on a broken read)', () => {
+  type BytesFirst = (urls: string[], o: object, d: object) => Promise<Buffer>;
+  const load = async () => (await import('../scripts/fetch-retry.mjs' as string) as { fetchBytesFirst: BytesFirst }).fetchBytesFirst;
+  const stalling = (name: string) => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('partial')); controller.error(new DOMException('The operation was aborted due to timeout', name)); }
+  }), { status: 200 });
+
+  it.each(['TimeoutError', 'AbortError'])('moves to the next address when the body read ends in %s', async name => {
+    const fetchBytesFirst = await load();
+    const calls: string[] = [];
+    const bytes = await fetchBytesFirst(['https://slow.test/a', 'https://mirror.test/a'], { maxBytes: 100 }, { ...noWait, log: () => undefined,
+      fetchImpl: async (url: string) => { calls.push(url); return url.startsWith('https://slow') ? stalling(name) : ok('whole archive'); } });
+    expect(bytes.toString()).toBe('whole archive');
+    expect(calls).toEqual(['https://slow.test/a', 'https://mirror.test/a']);
+  });
+
+  it('moves on from an oversized body and a missing file, and throws the last failure when none completes', async () => {
+    const fetchBytesFirst = await load();
+    const bytes = await fetchBytesFirst(['https://big.test/b', 'https://gone.test/b', 'https://good.test/b'], { maxBytes: 4 }, { ...noWait, log: () => undefined,
+      fetchImpl: async (url: string) => url.startsWith('https://big') ? ok('too large') : url.startsWith('https://gone') ? new Response('', { status: 404 }) : ok('fits') });
+    expect(bytes.toString()).toBe('fits');
+
+    await expect(fetchBytesFirst(['https://slow.test/c', 'https://gone.test/c'], {}, { ...noWait, log: () => undefined,
+      fetchImpl: async (url: string) => url.startsWith('https://slow') ? stalling('TimeoutError') : new Response('', { status: 404 }) }))
+      .rejects.toThrow('HTTP 404');
+    await expect(fetchBytesFirst(['https://slow.test/d'], {}, { ...noWait, log: () => undefined, fetchImpl: async () => stalling('TimeoutError') }))
+      .rejects.toThrow(/timeout/);
+  });
+
+  it('is what native source packaging uses, trying mirrors before the canonical address', async () => {
+    const { readFileSync } = await import('node:fs');
+    const source = readFileSync('scripts/package-native-sources.mjs', 'utf8');
+    expect(source).toContain('fetchBytesFirst([...(source.mirrors ?? []), source.url]');
+    expect(source).toContain('maxBytes: source.bytes');
+  });
 });

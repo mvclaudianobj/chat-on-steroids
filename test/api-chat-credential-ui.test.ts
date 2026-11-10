@@ -1,3 +1,4 @@
+import { autoAnswerInAppDialog } from './helpers/inapp-confirm.js';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { createApiChatSettingsUi } from '../src/renderer/api-chat-settings-ui.js';
@@ -10,6 +11,7 @@ const settle = async (): Promise<void> => { await vi.waitFor(() => undefined); a
 beforeEach(() => {
   dom.window.document.body.innerHTML = '<div id="after"></div><div id="card"><div class="modules-service-overview"></div><div class="modules-console"></div></div>';
   Object.assign(globalThis, { document: dom.window.document, window: dom.window, Event: dom.window.Event });
+  autoAnswerInAppDialog(dom);
   dom.window.confirm = vi.fn(() => true);
 });
 afterEach(() => { Object.assign(globalThis, original); vi.restoreAllMocks(); });

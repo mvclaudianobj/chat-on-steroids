@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 /**
  * Chat Marks Brain H2: "Search old history" on the Brain page. Copies of old MarksCode, OpenCode
  * and MarksClaw history are made on request, indexed, searched by topic and read here; each
@@ -82,7 +83,7 @@ export function mountBrainImport(api: AppApi, host: BrainImportHost): { refresh:
   }
 
   async function runExport(action: string, question: string): Promise<void> {
-    if (busy || !confirm(t(question))) return;
+    if (busy || !await askConfirm(t('Confirm'), t(question))) return;
     busy = true;
     try { await request(action, { confirmed: true }); progress.textContent = ''; }
     catch (error) { toast((error as Error).message); }
@@ -134,7 +135,7 @@ export function mountBrainImport(api: AppApi, host: BrainImportHost): { refresh:
     await refresh();
   }
   async function removeCopy(stagingId: string): Promise<void> {
-    if (!confirm(t('Delete this copy and its search index? The original files are not affected.'))) return;
+    if (!await askConfirm(t('Confirm'), t('Delete this copy and its search index? The original files are not affected.'))) return;
     try { await request('import.deleteStaging', { stagingId, confirmed: true }); } catch (error) { toast((error as Error).message); }
     await refresh();
   }
@@ -231,16 +232,16 @@ export function mountBrainImport(api: AppApi, host: BrainImportHost): { refresh:
       button('Save as memory', () => { memoryText.value = (window.getSelection()?.toString() ?? '').trim().slice(0, 4000); editor.hidden = false; memoryText.focus(); }),
       'archive' in ref
         ? button('Remove from archive', async () => {
-          if (!confirm(t('Remove this conversation from the archive?'))) return;
+          if (!await askConfirm(t('Confirm'), t('Remove this conversation from the archive?'))) return;
           try { await request('archive.remove', { key: ref.key, confirmed: true }); dialog.close(); await refresh(); } catch (error) { toast((error as Error).message); }
         })
         : button('Keep in archive', async () => {
-          if (!confirm(t('Keep this conversation in the Brain archive?'))) return;
+          if (!await askConfirm(t('Confirm'), t('Keep this conversation in the Brain archive?'))) return;
           try { const done = await request<{ added: boolean }>('import.archive', { ref, confirmed: true }); toast(done.added ? t('Kept in archive') : t('Already in archive')); await refresh(); }
           catch (error) { toast((error as Error).message); }
         }),
       button('Open as read-only chat', async () => {
-        if (!confirm(t('Open this conversation as a read-only chat?'))) return;
+        if (!await askConfirm(t('Confirm'), t('Open this conversation as a read-only chat?'))) return;
         try {
           const { sessionId } = await request<{ sessionId: string }>('import.openChat', { ref, confirmed: true });
           dialog.close(); host.showTab('chat'); await host.selectChat(sessionId);

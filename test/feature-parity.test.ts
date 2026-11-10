@@ -14,7 +14,9 @@ describe('portable browser-backed feature parity', () => {
       expect(surfaceIsUseful('core', config.capabilities, platform)).toBe(true);
       expect(config.sessions.record).toBe(true);
       expect(config.compaction.auto).toBe(true);
-      expect(config.compaction.autoTokens).toBe(config.sessions.advisoryTokens);
+      expect(config.sessions.advisoryTokens).toBe(250_000);
+      expect(config.compaction.autoTokens).toBe(300_000);
+      expect(config.sessions.limitTokens).toBe(333_333);
       // Goal is intentionally off until the user opts in and supplies a key, but that policy is
       // identical on every host. Its only product dependency is recording, not Windows/Desktop.
       expect(config.goal).toEqual(windows.goal);
@@ -22,8 +24,8 @@ describe('portable browser-backed feature parity', () => {
       expect(config.multiAgent).toEqual({
         enabled: true,
         maxWorkers: 2,
-        globalMaxWorkers: 0,
         chatsAtOnce: 0,
+        globalMaxWorkers: 0,
         allowUnattributedCalls: true,
         strictChatAllowlist: false,
         recoverAgentTabs: false,
@@ -83,6 +85,11 @@ describe('portable browser-backed feature parity', () => {
       'memory_search',
       'memory_save',
       'remote_exec',
+      // Declared with the surface; exposed only while the opt-in Core chat control setting is on.
+      'chatmarks_send',
+      'chatmarks_new_chat',
+      'chatmarks_status',
+      'chatmarks_wait',
       'exec'
     ]);
     expect(surfaceIsUseful('core', config.capabilities, 'darwin')).toBe(true);

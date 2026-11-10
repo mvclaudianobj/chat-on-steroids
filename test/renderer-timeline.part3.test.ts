@@ -130,7 +130,7 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     await waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Allow ChatGPT to use Gmail?'));
     // The recorded English is unchanged; the row now says the answer can be given here too.
     expect(timeline.querySelector('.approval-wait')?.textContent).toContain('here or in the browser');
-    const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card button')];
+    const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
     expect(buttons().map(button => button.textContent)).toEqual(['Deny', 'Allow once']);
     expect(buttons().every(button => !button.disabled)).toBe(true);
     buttons()[1]!.click();
@@ -150,7 +150,7 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     const middle = { ...waitingRow, seq: 2, progressId: 'approval-wait:chat-a:2' } as SessionEvent;
     const newest = { ...waitingRow, seq: 3, progressId: 'approval-wait:chat-a:3' } as SessionEvent;
     const { w } = await boot([older, middle, newest], true, [], [], {
-      approvalCard: () => ({ id: 'card-1', lines: ['Allow ChatGPT to use Chat Marks Core?', 'Start a worker.'], allow: true, answer: null })
+      approvalCard: () => ({ id: 'card-1', lines: ['Allow ChatGPT to use Chat On Steroids Core?', 'Start a worker.'], allow: true, answer: null })
     });
     const timeline = w.document.getElementById('timeline')!;
     await waitFor(() => expect(timeline.querySelectorAll('.approval-card')).toHaveLength(1));

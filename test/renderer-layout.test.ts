@@ -266,6 +266,7 @@ describe('the session card header', () => {
     expect(header.contains(connection)).toBe(false);
     expect(footer).not.toBeNull();
     expect([...footer.children].map((node) => (node as HTMLElement).id || (node as HTMLElement).className)).toEqual([
+      'resumeUnfinishedEntry',
       'workspaceSettings',
       'connection-anchor'
     ]);
@@ -460,6 +461,15 @@ describe('the session-row chat actions', () => {
   it('uses the configured accent for working and unseen response state', () => {
     expect(rule('.session-status.is-active, .session-status.is-working')).toContain('border-top-color: var(--accent)');
     expect(rule('.session-status.is-unseen')).toContain('background: var(--accent)');
+  });
+
+  it('offers to stop an active automation before archiving its chat', () => {
+    expect(chatSource).toContain("'{0} is active for this chat. Stop it and archive the chat?'");
+    expect(chatSource).toMatch(/if \(archived && summary\?\.automation && \['active', 'paused'\]\.includes\(summary\.automation\.status\)\)/);
+    expect(chatSource).toContain("api.apiChatAutomation(summary.id, 'stop')");
+    expect(chatSource).toContain("api.setSessionAutomation(summary.id, 'off')");
+    expect(chatSource).toContain('api.apiChatStop(summary.id)');
+    expect(chatSource).toContain('api.stopSessionTurn(summary.id, summary.activeTurnId)');
   });
 
   /**
@@ -689,10 +699,10 @@ describe('the settings sheet', () => {
   });
 
   /** One threshold. Three inputs for the same number is three ways to disagree. */
-  it('asks for a single compaction threshold', () => {
+  it('asks separately for a context warning and proactive compaction threshold', () => {
     const pane = document.querySelector('.view[data-view="settings"]')!;
     const numbers = [...pane.querySelectorAll('input[type="number"]')].map((input) => input.id);
-    expect(numbers).toEqual(['maWorkers', 'globalMaWorkers', 'archiveWorkerDelayMinutes', 'autoCompactTokens']);
+    expect(numbers).toEqual(['goalLoopIntervalCustom', 'goalIdleReactivationCustom', 'maWorkers', 'globalMaWorkers', 'archiveWorkerDelayMinutes', 'contextWarningTokens', 'autoCompactTokens']);
     const globalWorkers = document.getElementById('globalMaWorkers') as HTMLInputElement;
     expect([globalWorkers.min, globalWorkers.max, globalWorkers.step]).toEqual(['0', '64', '1']);
     const globalSetting = globalWorkers.closest('.setting')!;

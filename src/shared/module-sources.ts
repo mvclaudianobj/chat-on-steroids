@@ -30,6 +30,16 @@ export type MarksModuleSource =
 
 /** Only explicitly reviewed sources appear here; no arbitrary URL/command manifests. */
 export const MARKS_MODULE_SOURCES = {
+  'voice-studio': {
+    kind: 'github', repository: 'debpalash/VoiceStudio',
+    homepage: 'https://github.com/debpalash/VoiceStudio',
+    install: 'external-guide', update: 'upstream-managed'
+  },
+  'mesh-llm': {
+    kind: 'github', repository: 'Mesh-LLM/mesh-llm',
+    homepage: 'https://github.com/Mesh-LLM/mesh-llm',
+    install: 'external-guide', update: 'upstream-managed'
+  },
   'firefox-vpn': {
     kind: 'github',
     repository: 'armanlife/firefox-vpn-client',

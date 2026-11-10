@@ -2410,6 +2410,8 @@ describe('a chat driven towards a specific goal', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date('2026-09-01T08:00:00Z'));
+      const config = getConfig();
+      await saveConfig({ ...config, goal: { ...config.goal, idleReactivationMinutes: 60 } });
       const conversationId = 'c-reply-expired-rearm';
       await goal.acceptGoalReplyNow({
         conversationId,
@@ -2421,7 +2423,7 @@ describe('a chat driven towards a specific goal', () => {
       });
       expect(await goal.setGoalReplyActiveNow(conversationId, false)).toBe(true);
 
-      vi.advanceTimersByTime(13 * 60 * 60_000);
+      vi.advanceTimersByTime(61 * 60_000);
       expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
       // Exercise the normal snapshot/prune boundary that previously deleted the only exact
       // identity an explicit later activation could safely pick up.

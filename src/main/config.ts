@@ -46,7 +46,7 @@ import {
   SUPERSEDED_GOAL_SYSTEM_PROMPTS
 } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS } from '../shared/handoff.js';
-import { logError, logWarn } from './logger.js';
+import { logError, logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
 import { RESERVED_ROOT_NAMES } from './sandbox.js';
 import { capabilitiesForPlatform } from './platform.js';
@@ -80,24 +80,20 @@ export const browserBridgePortSchema = z.union([z.literal('auto'), z.literal(BRO
  * number and never will be: the app cannot see the system prompt, the memory, the file
  * attachments or the model's own reasoning, and ChatGPT's counter is private.
  *
- * So the thresholds are calibrated against observed behaviour rather than a published
- * context window. The first pair (180k/200k) was set from the published figure, and a real
- * session then ran past 400k of these units before ChatGPT would take no more — meaning the
- * meter had been demanding a compaction since roughly the halfway mark, for hours, on a
- * chat that was fine. A warning that cries wolf at half the real capacity is a warning
- * people learn to click past, which costs more than having no warning at all.
+ * So the thresholds are local policy, not a claim about a published context window. For an
+ * unknown model window, use the conservative 400k fallback: warn at 62.5%, start proactive
+ * recreation at 75%, and mark 83% as the local urgent line. These are fallback fractions,
+ * never a claim about the provider's private context counter.
  *
- * 300k/400k put the amber line where there was still comfortable room to compact and the
- * red line at the point that had actually been seen to fail. In use that was still early:
- * chats sat amber and compacted themselves well before anything was wrong with them, and a
- * threshold that fires on a conversation that is fine costs a fresh chat every time. The
- * window is 400k now, at the figure the ceiling has actually been observed near, and the
- * red line follows it a third further on.
+ * 250k/300k leave room for a compaction brief before the local urgent line. The provider ceiling
+ * varies by account/model, so these remain local estimates rather than claims about capacity.
  *
  * All of it remains a setting, because the real ceiling moves with the account, the model
  * and the size of what is attached.
  */
 const DEFAULT_CONTEXT_WINDOW = 400_000;
+const DEFAULT_CONTEXT_THRESHOLD = Math.round(DEFAULT_CONTEXT_WINDOW * 0.625);
+const DEFAULT_COMPACTION_THRESHOLD = Math.round(DEFAULT_CONTEXT_WINDOW * 0.75);
 /** Only the sizes Settings offers; anything else in a hand-edited file falls back to the default. */
 const recordingStorageLimit = z.number()
   .refine(size => (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(size))
@@ -106,11 +102,11 @@ const recordingStorageLimit = z.number()
 const DEFAULT_SESSIONS: SessionSettings = {
   record: true,
   retainDays: 0,
-  advisoryTokens: DEFAULT_CONTEXT_WINDOW,
+  advisoryTokens: DEFAULT_CONTEXT_THRESHOLD,
   // Derived, never typed. The Chat panel writes `limit = threshold × 4/3` on every save,
   // so a default that did not already satisfy that relation would be a state the UI cannot
   // produce: the red line would move the first time anyone opened the panel and saved.
-  limitTokens: Math.round((DEFAULT_CONTEXT_WINDOW * 4) / 3),
+  limitTokens: Math.round((DEFAULT_CONTEXT_THRESHOLD * 4) / 3),
   storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB
 };
 
@@ -124,7 +120,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
  */
 const OLD_TOKEN_DEFAULTS = [
   { advisoryTokens: 180_000, limitTokens: 200_000 },
-  { advisoryTokens: 300_000, limitTokens: 400_000 }
+  { advisoryTokens: 300_000, limitTokens: 400_000 },
+  { advisoryTokens: 400_000, limitTokens: 533_333 }
 ];
 const DEFAULT_COMPACTION: CompactionSettings = {
   // On, at the advisory line.
@@ -134,7 +131,7 @@ const DEFAULT_COMPACTION: CompactionSettings = {
   // the crossing turn still finishes and still writes its handoff, rather than the app
   // waiting for a chat that is already over the line and compacting it on sight.
   auto: true,
-  autoTokens: DEFAULT_SESSIONS.advisoryTokens,
+  autoTokens: DEFAULT_COMPACTION_THRESHOLD,
   handoffPrompt: DEFAULT_HANDOFF_PROMPT,
   handoffLength: DEFAULT_HANDOFF_LENGTH
 };
@@ -155,6 +152,8 @@ const DEFAULT_GOAL: GoalSettings = {
   backend: 'chatgpt',
   loopBackend: 'chatgpt',
   impulseMinutes: 0,
+  loopIntervalMinutes: 0,
+  idleReactivationMinutes: 720,
   includeToolCalls: false,
   helperModel: DEFAULT_HELPER_CHAT_MODEL,
   helperReasoning: 'high',
@@ -180,7 +179,6 @@ const DEFAULT_MULTI_AGENT: MultiAgentSettings = {
   // Preserve the historical behavior unless the user explicitly opts into a cap shared by
   // independent prime families. Existing per-family maxWorkers remains authoritative too.
   globalMaxWorkers: 0,
-  // Off: automatic sends go out as soon as their chat is ready, however many chats work (#1694).
   chatsAtOnce: 0,
   allowUnattributedCalls: false,
   strictChatAllowlist: false,
@@ -298,7 +296,7 @@ const capabilitiesSchema = z
 export const MAX_MCP_INSTRUCTIONS_CHARS = 4000;
 const DEFAULT_MCP = { instructions: '', persistentUrls: false } as const;
 /** Off for fresh installs and for every config written before the switches existed. */
-const DEFAULT_CONTROL_API = { enabled: false, allowActions: false } as const;
+const DEFAULT_CONTROL_API = { enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' } as const;
 /** Off for fresh installs and for every config written before the switch existed. */
 const DEFAULT_PROJECTS = { codeCheckpoints: false } as const;
 const DEFAULT_COMMAND_ALLOWLIST = { enabled: false, mode: 'allow', rules: [] } as const;
@@ -378,11 +376,7 @@ const configSchema = z.object({
       logWarn('config: the saved ui.desktopUnattributed was damaged; desktop control is used only for chats the app can name until it is chosen again');
       return undefined;
     }),
-    /** Browser screen/control grants never opt Linux into native AT-SPI or portal access. */
-    linuxDesktopEnabled: z.boolean().default(false).catch(() => {
-      logWarn('config: the saved ui.linuxDesktopEnabled was damaged; native Linux Desktop access remains off');
-      return false;
-    }),
+    linuxDesktopEnabled: z.boolean().optional().default(false).catch(false),
     developerMode: z.boolean().optional(),
     playfulStatus: z.boolean().optional(),
     playfulContinue: z.boolean().optional(),
@@ -430,6 +424,7 @@ const configSchema = z.object({
     autoRefreshPluginsAsked: z.boolean().optional().default(false),
     autoSelectSkills: z.boolean().optional().default(false),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
+    closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable().optional().default(30),
     minimizeToTray: z.boolean(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional().default(false),
@@ -439,6 +434,7 @@ const configSchema = z.object({
     archiveRetentionPinsReady: z.boolean().optional().default(false).catch(false),
     // #1802: a short sound when a chat needs you, fails or finishes. Missing means off.
     sounds: z.boolean().optional().default(false),
+    approvalNoticeStyle: z.enum(['discreet', 'highlighted']).optional().default('discreet').catch('discreet'),
     // #1402: a fresh turn after this many minutes of one (0 = off). A malformed value keeps the default.
     rotateTurnMinutes: z.number().int().min(0).max(120).optional().default(30).catch(30),
     // On by default since 2.1.49 (user decision 2026-10-31); see adoptStopFallback for earlier configs.
@@ -448,6 +444,7 @@ const configSchema = z.object({
     rotateStopFallbackAdopted: z.boolean().optional().catch(true),
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
+    claudeNativeLoopDefault: z.boolean().optional().default(false).catch(false),
     keepAwake: z.boolean().optional().default(true),
     keepScreenAwake: z.boolean().optional().default(false),
     privacyScreenshots: z.boolean().optional().default(false),
@@ -463,7 +460,6 @@ const configSchema = z.object({
       return { ...raw, enabled: false, server: '' };
     }, z.object({
       enabled: z.boolean().catch(false),
-      // ntfy as a destination; Telegram (#1934) is the other. Settings from before Telegram: on.
       ntfy: z.boolean().optional().default(true).catch(true),
       server: z.string().max(2048).optional().default(DEFAULT_PHONE_PUSH.server).catch(''),
       topic: z.string().max(64).catch(''),
@@ -473,7 +469,6 @@ const configSchema = z.object({
       onlyWhenAway: z.boolean().catch(true),
       quietHours: z.object({ from: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/), to: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/) }).nullable().catch(null),
       includeDetails: z.boolean().catch(false),
-      // Replies from Telegram as messages (phase 2, 2026-10-31): missing or damaged is off.
       telegramSteer: z.boolean().optional().catch(undefined)
     })).optional().catch(undefined),
     // Masking credentials in tool output before ChatGPT sees them (#1797). On unless turned off.
@@ -542,7 +537,7 @@ const configSchema = z.object({
     defaultReasoning: z.enum(['', ...REASONING_EFFORTS]).optional(),
       maxWorkers: z.number().int().min(1).max(8).optional().default(DEFAULT_MULTI_AGENT.maxWorkers),
       globalMaxWorkers: z.number().int().min(0).max(64).optional().default(DEFAULT_MULTI_AGENT.globalMaxWorkers ?? 0),
-      chatsAtOnce: z.number().int().min(0).max(10).optional().catch(0).default(DEFAULT_MULTI_AGENT.chatsAtOnce ?? 0),
+      chatsAtOnce: z.number().int().min(0).max(10).optional().default(0).catch(0),
       allowUnattributedCalls: z.boolean().optional().default(DEFAULT_MULTI_AGENT.allowUnattributedCalls),
       strictChatAllowlist: z.boolean().optional().default(DEFAULT_MULTI_AGENT.strictChatAllowlist ?? false),
       recoverAgentTabs: z.boolean().optional().default(DEFAULT_MULTI_AGENT.recoverAgentTabs),
@@ -573,6 +568,9 @@ const configSchema = z.object({
   goal: z
     .object({
       impulseMinutes: z.number().int().min(0).max(60).optional().default(0).catch(0),
+      // Older custom values above an hour migrate to the new supported ceiling.
+      loopIntervalMinutes: z.number().int().min(0).max(1440).transform(value => Math.min(value, 60)).optional().default(0).catch(0),
+      idleReactivationMinutes: z.number().int().min(60).max(10_080).optional().default(720).catch(720),
       includeToolCalls: z.boolean().optional().default(false),
       enabled: z.boolean().optional().default(DEFAULT_GOAL.enabled),
       backend: z.enum(['api', 'chatgpt', 'templates']).optional().default('chatgpt'),
@@ -646,7 +644,8 @@ const configSchema = z.object({
         .catch(DEFAULT_GOAL.loopPrompt)
     })
     .optional()
-    .default({ ...DEFAULT_GOAL, backend: 'chatgpt', loopBackend: 'chatgpt', impulseMinutes: 0, includeToolCalls: false, helperModel: DEFAULT_HELPER_CHAT_MODEL, helperReasoning: 'high', reviewerModel: '' }),
+    .default({ ...DEFAULT_GOAL, backend: 'chatgpt', loopBackend: 'chatgpt', impulseMinutes: 0, loopIntervalMinutes: 0,
+      idleReactivationMinutes: 720, includeToolCalls: false, helperModel: DEFAULT_HELPER_CHAT_MODEL, helperReasoning: 'high', reviewerModel: '' }),
   mcp: z
     .object({
       // Repaired rather than rejected, like the Goal prompts above: this is free text a person
@@ -671,9 +670,13 @@ const configSchema = z.object({
   controlApi: z
     .object({
       enabled: z.boolean().optional().default(DEFAULT_CONTROL_API.enabled).catch(DEFAULT_CONTROL_API.enabled),
-      allowActions: z.boolean().optional().default(DEFAULT_CONTROL_API.allowActions).catch(DEFAULT_CONTROL_API.allowActions)
+      allowActions: z.boolean().optional().default(DEFAULT_CONTROL_API.allowActions).catch(DEFAULT_CONTROL_API.allowActions),
+      coreTools: z.boolean().optional().default(DEFAULT_CONTROL_API.coreTools).catch(DEFAULT_CONTROL_API.coreTools),
+      // Approval a Codex chat created in the Empresa project through the control API/Core tools starts with.
+      companyChatApproval: z.enum(['ask', 'auto']).optional().default(DEFAULT_CONTROL_API.companyChatApproval).catch(DEFAULT_CONTROL_API.companyChatApproval)
     })
-    .transform((value) => ({ enabled: value.enabled, allowActions: value.enabled && value.allowActions }))
+    .transform((value) => ({ enabled: value.enabled, allowActions: value.enabled && value.allowActions,
+      coreTools: value.enabled && value.allowActions && value.coreTools, companyChatApproval: value.companyChatApproval }))
     .optional()
     .default({ ...DEFAULT_CONTROL_API })
     .catch({ ...DEFAULT_CONTROL_API }),
@@ -710,7 +713,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { closeIdleTabsMinutes: 30, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },
@@ -855,6 +858,11 @@ export async function loadConfig(): Promise<Config> {
       recovered = true;
     } else {
       current = adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(parsed.data)))));
+      if (current.sessions.advisoryTokens !== parsed.data.sessions.advisoryTokens ||
+          current.sessions.limitTokens !== parsed.data.sessions.limitTokens ||
+          current.compaction.autoTokens !== parsed.data.compaction.autoTokens) {
+        logInfo(`context threshold changed ${parsed.data.sessions.advisoryTokens}/${parsed.data.sessions.limitTokens}/${parsed.data.compaction.autoTokens} -> ${current.sessions.advisoryTokens}/${current.sessions.limitTokens}/${current.compaction.autoTokens}`);
+      }
       // Duplicate root names would make a virtual path ambiguous.
       const seen = new Set<string>();
       current.roots = current.roots.filter((r) => {
@@ -891,8 +899,8 @@ function recalibrateTokens(config: Config): Config {
     ...config,
     sessions: {
       ...config.sessions,
-      advisoryTokens: DEFAULT_SESSIONS.advisoryTokens,
-      limitTokens: DEFAULT_SESSIONS.limitTokens
+      advisoryTokens: Math.min(advisoryTokens, DEFAULT_SESSIONS.advisoryTokens),
+      limitTokens: Math.min(limitTokens, DEFAULT_SESSIONS.limitTokens)
     }
   };
 }
@@ -913,26 +921,24 @@ function adoptAutoCompaction(config: Config): Config {
   if (auto !== OLD_AUTO_DEFAULTS.auto || autoTokens !== OLD_AUTO_DEFAULTS.autoTokens) return config;
   return {
     ...config,
-    compaction: { ...config.compaction, auto: DEFAULT_COMPACTION.auto, autoTokens: DEFAULT_COMPACTION.autoTokens }
+    compaction: { ...config.compaction, auto: DEFAULT_COMPACTION.auto, autoTokens: Math.min(autoTokens, DEFAULT_COMPACTION.autoTokens) }
   };
 }
 
 /**
- * The 1.8 automatic default, moved up with the window.
+ * Exact app-shipped automatic thresholds, moved with the advisory default.
  *
- * This is the third time a stored number that was never chosen has had to follow a default,
- * and it is the one case where the file's own rule is uncomfortable. `adoptAutoCompaction`
- * above deliberately leaves `auto: true` at the old threshold alone, on the grounds that
- * switching it on was a decision — but that was written when `auto: false` was the shipped
- * default. Since 1.8 the app writes `auto: true` at 300k for itself, so the two populations
- * are no longer distinguishable in the file, and the larger of them never decided anything.
+ * The app shipped `auto: true` first at 300k and later at 400k. Their exact values are not
+ * distinguishable from a manually chosen identical value, but changing an adjacent/custom
+ * threshold is unsafe, so only these exact app-written thresholds move.
  *
  * They move. A threshold that is any other number was typed by somebody and stays.
  *
- * There is no matching migration downward: 400k is what this now defaults to, so a config
- * that already holds it, whether from 1.7 or from a person, simply keeps it.
  */
-const SUPERSEDED_AUTO_DEFAULTS = { auto: true, autoTokens: 300_000 };
+const SUPERSEDED_AUTO_DEFAULTS = [
+  { auto: true, autoTokens: 300_000 },
+  { auto: true, autoTokens: 400_000 }
+];
 
 /**
  * The stop-and-continue fallback for fresh turns became the default in 2.1.49: in long chats
@@ -947,10 +953,10 @@ function adoptStopFallback(config: Config): Config {
 
 function adoptWiderWindow(config: Config): Config {
   const { auto, autoTokens } = config.compaction;
-  if (auto !== SUPERSEDED_AUTO_DEFAULTS.auto || autoTokens !== SUPERSEDED_AUTO_DEFAULTS.autoTokens) return config;
+  if (!SUPERSEDED_AUTO_DEFAULTS.some(old => auto === old.auto && autoTokens === old.autoTokens)) return config;
   return {
     ...config,
-    compaction: { ...config.compaction, autoTokens: DEFAULT_COMPACTION.autoTokens }
+    compaction: { ...config.compaction, autoTokens: Math.min(autoTokens, DEFAULT_COMPACTION.autoTokens) }
   };
 }
 

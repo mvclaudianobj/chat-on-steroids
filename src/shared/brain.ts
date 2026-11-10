@@ -95,6 +95,9 @@ export const brainSettingsSchema = z.object({
   chatgptTools: z.boolean().default(false),
   apiChatTools: z.boolean().default(false),
   askBeforeSaving: z.boolean().default(true),
+  autoCapture: z.boolean().default(false),
+  /** Independent of model-requested saves, which still require approval by default. */
+  autoCaptureAskBefore: z.boolean().default(false),
   autoInject: z.boolean().default(false),
   remoteRecall: z.boolean().default(false),
   remoteSync: z.boolean().default(false),

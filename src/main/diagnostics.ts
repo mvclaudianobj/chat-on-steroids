@@ -29,6 +29,7 @@ import type { Capabilities, Check, Diagnosis, MacOSDesktopAccessStatus, SurfaceI
 import { connectorsSharingTunnel, type ConnectorTunnelIds } from '../shared/tunnel-ids.js';
 import { surfaceIsUseful } from './mcp/surfaces.js';
 import { refreshMacOSDesktopAccess } from './computer/index.js';
+import { workerLoopRejectionDiagnostics } from './worker-loop-breaker.js';
 
 async function fetchJson(
   url: string,
@@ -338,6 +339,13 @@ export async function runDiagnostics(): Promise<Diagnosis> {
   const config = getConfig();
   const caps = effectiveCapabilities(config);
   const status = getStatus();
+  const workerLoops = workerLoopRejectionDiagnostics();
+  checks.push({
+    name: 'Worker rejected-call loops',
+    status: workerLoops.tripped ? 'fail' : 'pass',
+    ok: workerLoops.tripped === 0,
+    detail: `${workerLoops.total} WORKER_ENDED/tool_rejected calls across ${workerLoops.workers.length} worker chat(s); ${workerLoops.tripped} circuit breaker(s) tripped this app session.`
+  });
 
   // 1. Is there anything to serve at all?
   const enabled = Object.entries(caps)

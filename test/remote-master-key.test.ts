@@ -16,6 +16,24 @@ it('cannot operate without explicit confirmation', async () => {
   await expect(prepareMasterKeyPair({ local: key, confirmed: false, run: async () => ({ stdout: 'absent' }) })).rejects.toThrow('approval');
 });
 
+it('does not perform privileged key operations after proof loss during the presence query', async () => {
+  let unblock!: () => void;
+  let queried!: () => void;
+  const gate = new Promise<void>(resolve => { unblock = resolve; });
+  const reached = new Promise<void>(resolve => { queried = resolve; });
+  const commands: string[] = [];
+  let denied = false;
+  const operation = prepareMasterKeyPair({ local: key, confirmed: true,
+    assertAuthorized: () => { if (denied) throw Error('MarksPanel blocked'); },
+    run: async (_program, args) => { commands.push(args[0] ?? ''); queried(); await gate; return { stdout: 'absent' }; }
+  });
+  await reached;
+  denied = true;
+  unblock();
+  await expect(operation).rejects.toThrow(/MarksPanel blocked/);
+  expect(commands).toHaveLength(1);
+});
+
 it('detects a root-only master key and copies the same pair to the user', async () => {
   const calls: string[][] = [];
   const fake = async (_program: string, args: string[]) => {

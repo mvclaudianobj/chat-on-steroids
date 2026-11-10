@@ -3,7 +3,7 @@ import { getConfig } from './config.js';
 import { noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
 import { setWorkspaceFor } from './workspace.js';
-import { findSessionByConversation } from './session/store.js';
+import { findSessionByConversation, setSessionTabAutoClosed } from './session/store.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
 
@@ -41,14 +41,29 @@ export async function measureSleepingWorkers(caller: Caller): Promise<void> {
   }
 }
 
+/** Persist one reopen fence per exact worker chat before the broker can accept its wake. */
+export async function persistWorkerWakeEpochs(conversationIds: readonly string[]): Promise<void> {
+  for (const conversationId of new Set(conversationIds.filter(Boolean))) {
+    const session = await findSessionByConversation(conversationId, { requireUnique: true });
+    if (!session || session.conversationId !== conversationId) {
+      throw new Error('A worker wake has no unique durable session to fence its previous tab-close receipt.');
+    }
+    // This write is intentionally not rolled back if broker admission later fails: any old
+    // removal receipt must stay stale across both accepted wakes and rejected/rolled-back ones.
+    await setSessionTabAutoClosed(session.id, null);
+  }
+}
+
 /** Publish a staged broker mutation only after its exact revision is durable. */
 export async function acceptAgentMutation(
-  staged: { commit(): void | boolean; rollback(): void },
+  staged: { commit(): void | boolean; rollback(): void; wakeConversations?: readonly string[] },
   failure: string,
   commitFailure: string = failure,
   admission?: { validate(): Promise<void>; assertCurrent(): void }
 ): Promise<void> {
+  const rollbackNeedsBarrier = !!admission || (staged.wakeConversations?.length ?? 0) > 0;
   try {
+    await persistWorkerWakeEpochs(staged.wakeConversations ?? []);
     let durable: boolean;
     try {
       durable = await persistCriticalSwarmNow();
@@ -65,10 +80,10 @@ export async function acceptAgentMutation(
     if (staged.commit() === false) throw new Error(commitFailure);
   } catch (error) {
     staged.rollback();
-    if (admission) {
-      // A rejected admission can happen after the persistence sink successfully wrote
-      // the staged topology. Publish the compensating rollback before returning the
-      // rejection, otherwise an immediate restart could restore unaccepted workers.
+    // A rejected admission can happen after the persistence sink wrote its staged topology.
+    // Always publish the compensating rollback, not only when optional admission validation
+    // was supplied. The independently advanced tab epoch remains monotonic either way.
+    if (rollbackNeedsBarrier) {
       try {
         if (!(await persistCriticalSwarmNow())) {
           throw new Error('the broker has no immediate durable persistence sink');
@@ -76,6 +91,26 @@ export async function acceptAgentMutation(
       } catch (rollbackError) {
         throw new Error(`Worker admission rollback could not be made durable (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
       }
+    }
+    throw error;
+  }
+}
+
+/** Durable-before-publish counterpart for broker-created deferred worker revivals. */
+export async function acceptWorkerRevival(
+  staged: { wakeConversations: readonly string[]; commit(): void | boolean; rollback(): void },
+  failure: string
+): Promise<void> {
+  try {
+    await persistWorkerWakeEpochs(staged.wakeConversations);
+    if (!(await persistCriticalSwarmNow())) throw new Error(failure);
+    if (staged.commit() === false) throw new Error(failure);
+  } catch (error) {
+    staged.rollback();
+    try {
+      if (!(await persistCriticalSwarmNow())) throw new Error('the broker has no immediate durable persistence sink');
+    } catch (rollbackError) {
+      throw new Error(`Worker revival rollback could not be made durable (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
     }
     throw error;
   }

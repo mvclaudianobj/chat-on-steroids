@@ -10,7 +10,7 @@
  */
 import { z } from 'zod';
 import { readDurable, writeDurableNow } from '../durable.js';
-import { API_CHAT_APPROVAL_MODES, API_CHAT_EFFORTS, isApiConversationId } from '../../shared/api-chat.js';
+import { API_CHAT_APPROVAL_MODES, API_CHAT_EFFORTS, CODEX_PERMISSION_MODES, isApiConversationId } from '../../shared/api-chat.js';
 import { AGENT_ENGINE_IDS, AGENT_ENGINE_ROUTES, DEFAULT_AGENT_ENGINE, type AgentEngineId, type AgentEngineRoute } from '../../shared/agent-engine.js';
 
 export const API_CHAT_SESSIONS_STATE = 'marks-api-chat-sessions';
@@ -26,11 +26,28 @@ export const chatRecordSchema = z.object({
   effort: z.enum(API_CHAT_EFFORTS).nullable(),
   /** Absent means `ask`, the default. */
   approval: z.enum(API_CHAT_APPROVAL_MODES).optional(),
+  /** Codex only; absent legacy Codex chats are projected as read-only unless they already use Auto. */
+  codexPermissions: z.enum(CODEX_PERMISSION_MODES).optional(),
+  /** Exact paths are pinned at consent time; changing an approved root name never retargets a grant. */
+  codexExtraWritableRoots: z.array(z.object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/),
+    path: z.string().min(2).max(4096)
+  }).strict()).max(8).optional(),
+  codexAllowNetwork: z.boolean().optional(),
+  /** Claude Code's native Cron tools. Absent remains off, even if the default for new chats changes. */
+  claudeNativeLoop: z.boolean().optional(),
   /**
    * Codex and Claude Code (router.ts): `direct` or `router`. Absent means `router`: every chat
    * created before routes ran with the user's CLI configuration as it was. New chats store it.
    */
   route: z.enum(AGENT_ENGINE_ROUTES).optional(),
+  /** Consent receipt, not a session permission grant or host ACK. Never replay it. */
+  claudeConsent: z.object({
+    turnId: z.string().min(1).max(100), requestId: z.string().min(1).max(200),
+    toolUseId: z.string().min(1).max(200), fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    choice: z.literal('always'), stage: z.enum(['consent_only', 'revoked']),
+    hostAcknowledged: z.literal(false), effectObserved: z.literal(false)
+  }).optional(),
   openTurn: turnSchema.optional()
 });
 export type ChatRecord = z.infer<typeof chatRecordSchema>;

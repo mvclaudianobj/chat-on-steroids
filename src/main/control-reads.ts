@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type {
+  ControlApiAutomationList,
   ControlApiAgents,
   ControlApiEvent,
   ControlApiEvents,
@@ -27,6 +28,8 @@ import { redactSecretText } from './redaction.js';
 import { deliveryProof, listInputs } from './session/input.js';
 import type { InputEntry } from './session/input.js';
 import { readSession, readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
+import { apiChatLive, apiChatState, isApiChat, withApiChatEngine } from './control-api-chats.js';
+import { automationStatusIndex, attachAutomationSummary } from './automation-status.js';
 
 /**
  * The read routes of the local control API: sessions, their events, the input outbox, agents
@@ -38,11 +41,8 @@ import { readSession, readSessionEvents, readSessionList, sessionListCursorSchem
  * known credential shapes redacted and is cut to a fixed size; the stored record is untouched.
  */
 
-export class RequestError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly detail?: string) {
-    super(code);
-  }
-}
+export { RequestError } from './control-request-error.js';
+import { RequestError } from './control-request-error.js';
 
 /** Caps on free text, so a page's size is bounded by its row limit. */
 const TEXT_CAP = 4_000;
@@ -85,7 +85,7 @@ function clip(text: string, cap: number): { text: string; clipped: boolean } {
 }
 
 /** Redact first, then cut: a cut through a key must not leave a recognisable prefix behind. */
-function line(value: string, cap: number): string {
+export function line(value: string, cap: number): string {
   return clip(redactSecretText(value), cap).text;
 }
 
@@ -179,7 +179,8 @@ export function projectSession(summary: SessionSummary): ControlApiSession {
           agentId: summary.origin.agentId,
           task: line(summary.origin.task, TASK_CAP)
         }
-      : null
+      : null,
+    ...(summary.automation ? { automation: summary.automation } : {})
   };
 }
 
@@ -196,15 +197,24 @@ async function sessionList(params: URLSearchParams): Promise<ControlApiSessionLi
   const query = parseQuery(params, { limit: integer(1, 50).optional(), cursor: z.string().min(1).max(100).optional() });
   const page = await readSessionList({ cursor: query.cursor ? decodeCursor(query.cursor) : undefined, limit: query.limit ?? 20 });
   const pressure = new Map(page.pressure.map((entry) => [entry.id, entry]));
+  const automations = await automationStatusIndex(new Set(page.sessions.map(summary => summary.id)));
   return {
-    sessions: page.sessions.map((summary) => {
+    sessions: await Promise.all(page.sessions.map(async (summary) => {
       const { level, advisory, limit } = pressure.get(summary.id)!;
-      return { ...projectSession(summary), pressure: { level, advisory, limit } };
-    }),
+      const withAutomation = attachAutomationSummary(summary, automations);
+      return { ...(await withApiChatEngine(withAutomation, projectSession(withAutomation))), pressure: { level, advisory, limit } };
+    })),
     total: page.total,
     nextCursor: page.nextCursor ? page.nextCursor.updatedAt + '.' + page.nextCursor.id : null,
-    activeId: page.activeId
+    activeId: page.activeId,
+    automationCount: automations.total
   };
+}
+
+async function automationList(params: URLSearchParams): Promise<ControlApiAutomationList> {
+  parseQuery(params, {});
+  const index = await automationStatusIndex();
+  return { automations: Object.values(index.bySession), activeCount: index.activeCount, total: index.total };
 }
 
 /**
@@ -220,6 +230,8 @@ export function projectLive(controls: SessionControlsView): ControlApiLive {
     activeTurnId: controls.activeTurnId,
     stopPending: controls.stopPending === true,
     automation: controls.automation,
+    automationStatus: controls.automation === 'off' ? 'off' : controls.activeTurnId ? 'running' : 'waiting',
+    automationNextRunAt: controls.goalWait?.until ?? null,
     blocked: controls.blocked,
     canSendDirectly: controls.canSendDirectly === true,
     canInject: controls.canInject === true,
@@ -254,8 +266,15 @@ async function sessionDetail(id: string, params: URLSearchParams): Promise<Contr
   return heavy(async () => {
     const summary = await readSession(id);
     if (!summary) throw new RequestError(404, 'session_not_found');
-    const session = projectSession(summary);
+    const automations = await automationStatusIndex(new Set([id]));
+    const withAutomation = attachAutomationSummary(summary, automations);
+    const session = await withApiChatEngine(withAutomation, projectSession(withAutomation));
     if (!query.live) return { session };
+    // An API chat has no browser state: its engine says whether a turn runs and what it waits on.
+    if (isApiChat(summary)) {
+      const apiChat = await apiChatState(id);
+      return { session, live: apiChat ? apiChatLive(summary, apiChat.running, automations.bySession[id]) : null, apiChat };
+    }
     // The live state comes from the same code the app runs when a chat is opened. It can load
     // the session into memory and seal a torn last line of its journal, so it is asked for
     // rather than attached to every read. A chat with nothing to describe, or one whose state
@@ -547,7 +566,31 @@ const SESSION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})(\/events)?$/;
  * that ignore case, so only the exact spelling is a route.
  */
 export async function serveRead(route: string, params: URLSearchParams): Promise<unknown | undefined> {
+  if (route === '/v1/session-import/sources') {
+    parseQuery(params, {});
+    const { listSessionImportDatabases } = await import('./session-import/catalog.js');
+    return listSessionImportDatabases();
+  }
+  if (route === '/v1/session-import/sessions') {
+    const { sourceId, query, page } = parseQuery(params, {
+      sourceId: z.string().regex(/^[a-f0-9]{24}$/), query: z.string().max(200).optional(),
+      page: integer(0, 10000).optional()
+    });
+    const { listSessionImports } = await import('./session-import/catalog.js');
+    try { return listSessionImports(sourceId, query ?? '', page ?? 0); }
+    catch { throw new RequestError(404, 'source_unavailable'); }
+  }
+  if (route === '/v1/session-import/preview') {
+    const { sourceId, sessionId } = parseQuery(params, {
+      sourceId: z.string().regex(/^[a-f0-9]{24}$/),
+      sessionId: z.string().min(1).max(200).regex(/^[A-Za-z0-9_:.@-]+$/)
+    });
+    const { readSessionImportPreview } = await import('./session-import/brief.js');
+    try { return readSessionImportPreview(sourceId, sessionId); }
+    catch { throw new RequestError(404, 'source_unavailable'); }
+  }
   if (route === '/v1/sessions') return sessionList(params);
+  if (route === '/v1/automations') return automationList(params);
   if (route === '/v1/inputs') return inputs(params);
   if (route === '/v1/agents') {
     parseQuery(params, {});

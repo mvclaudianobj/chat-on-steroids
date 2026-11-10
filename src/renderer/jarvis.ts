@@ -7,33 +7,37 @@ import { isApiConversationId } from '../shared/api-chat.js';
 import { responseTurnId, type TimelineTurns } from '../shared/chronology.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { SessionEvent } from '../shared/session.js';
+import { markdownVisibleText } from '../shared/markdown-text.js';
 import {
   JARVIS_VOICE_PRESETS, JARVIS_VOICE_SUGGESTIONS, emptyJarvisVoiceConfig, jarvisVoiceSttReady,
   jarvisVoiceTtsReady, parseJarvisVoiceConfig, emptyJarvisVoiceRouting, parseJarvisVoiceRouting,
   type JarvisVoiceConfig, type JarvisVoiceRouting
 } from '../shared/jarvis-voice.js';
 import type { AppApi } from '../preload/index.js';
-import { onLanguageChange, t } from './i18n.js';
+import { currentLanguage, onLanguageChange, t } from './i18n.js';
 import { JarvisSpeechQueue, JarvisStreamingSplitter, playEarcon, watchSilence } from './jarvis-speech.js';
 import { JarvisProgressiveAudio } from './jarvis-progressive.js';
 import { JarvisPlaybackMetrics } from './jarvis-playback-metrics.js';
 import type { JarvisTrace } from '../shared/jarvis-trace.js';
+import {
+  DEFAULT_PIPER_VOICE_SETTINGS, parsePiperVoiceSettings, type PiperVoiceSettings, type PiperVoiceId
+} from '../shared/jarvis-piper-voices.js';
 
 const KEY = 'chat-marks.jarvis.settings.v1';
-type Engine = 'provider' | 'cliproxy' | 'local' | 'windows';
+type Engine = 'provider' | 'cliproxy' | 'local' | 'windows' | 'voice-studio';
 type EngineChoice = 'auto' | Engine;
-type TtsEngine = 'auto' | 'provider' | 'system';
+type TtsEngine = 'auto' | 'provider' | 'local' | 'system' | 'voice-studio';
 export type JarvisPhase = 'idle' | 'listening' | 'stopping' | 'transcribing' | 'thinking' | 'speaking';
 type Preferences = {
   enabled: boolean; key: 'F8' | 'F9' | 'F10' | 'F11'; language: string; tts: boolean; voice: string; engine: EngineChoice; audioModel: string;
-  ttsEngine: TtsEngine; continuous: boolean; earcons: boolean; provider: JarvisVoiceConfig; routing: JarvisVoiceRouting; version: 2;
+  ttsEngine: TtsEngine; studioVoice: string; studioStt: boolean; continuous: boolean; earcons: boolean; provider: JarvisVoiceConfig; routing: JarvisVoiceRouting; version: 2;
 };
 const defaults: Preferences = {
   enabled: false, key: 'F8', language: '', tts: false, voice: '', engine: 'auto', audioModel: '',
-  ttsEngine: 'auto', continuous: false, earcons: true, provider: emptyJarvisVoiceConfig(), routing: emptyJarvisVoiceRouting(), version: 2
+  ttsEngine: 'auto', studioVoice: '', studioStt: false, continuous: false, earcons: true, provider: emptyJarvisVoiceConfig(), routing: emptyJarvisVoiceRouting(), version: 2
 };
 /** Default order once a voice provider is configured: provider → CLIProxy → local Whisper → Windows. */
-const ORDER: Engine[] = ['provider', 'cliproxy', 'local', 'windows'];
+const ORDER: Engine[] = ['provider', 'cliproxy', 'local', 'voice-studio', 'windows'];
 const MAX_SPOKEN = 8000;
 
 export function parseJarvisPreferences(value: unknown): Preferences {
@@ -50,7 +54,9 @@ export function parseJarvisPreferences(value: unknown): Preferences {
     voice: typeof data.voice === 'string' ? data.voice.slice(0, 120) : '',
     engine,
     audioModel: typeof data.audioModel === 'string' && /^[\w./-]{0,128}$/.test(data.audioModel) ? data.audioModel : '',
-    ttsEngine: data.ttsEngine === 'provider' || data.ttsEngine === 'system' ? data.ttsEngine : 'auto',
+    ttsEngine: data.ttsEngine === 'provider' || data.ttsEngine === 'local' || data.ttsEngine === 'system' || data.ttsEngine === 'voice-studio' ? data.ttsEngine : 'auto',
+    studioVoice: typeof data.studioVoice === 'string' && /^[a-zA-Z0-9][\w.:-]{0,127}$/.test(data.studioVoice) ? data.studioVoice : '',
+    studioStt: data.studioStt === true,
     continuous: data.continuous === true,
     earcons: data.earcons !== false,
     provider: parseJarvisVoiceConfig(data.provider),
@@ -76,6 +82,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const maybe = <T extends HTMLElement>(id: string): T | null => document.getElementById(id) as T | null;
   const button = find<HTMLButtonElement>('jarvisTalk');
+  const pauseSpeech = maybe<HTMLButtonElement>('jarvisPauseSpeech');
   const status = find<HTMLElement>('jarvisSettingsStatus');
   const targetLabel = maybe<HTMLElement>('jarvisActiveChat');
   const readiness = maybe<HTMLElement>('jarvisReadiness');
@@ -91,6 +98,9 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   const engine = maybe<HTMLSelectElement>('jarvisEngine');
   const audioModel = maybe<HTMLSelectElement>('jarvisAudioModel');
   const ttsEngine = maybe<HTMLSelectElement>('jarvisTtsEngine');
+  const studioVoice = maybe<HTMLSelectElement>('jarvisStudioVoice');
+  const studioStt = maybe<HTMLInputElement>('jarvisStudioStt');
+  const studioRefresh = maybe<HTMLButtonElement>('jarvisStudioRefresh');
   const continuous = maybe<HTMLInputElement>('jarvisContinuous');
   const earcons = maybe<HTMLInputElement>('jarvisEarcons');
   const preset = maybe<HTMLSelectElement>('jarvisProviderPreset');
@@ -100,6 +110,18 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   const ttsModel = maybe<HTMLInputElement>('jarvisTtsModel');
   const providerVoice = maybe<HTMLInputElement>('jarvisProviderVoice');
   const providerStatus = maybe<HTMLElement>('jarvisProviderStatus');
+  const localStatus = maybe<HTMLElement>('jarvisLocalStatus');
+  const localInstall = maybe<HTMLButtonElement>('jarvisLocalInstall');
+  const localModel = maybe<HTMLSelectElement>('jarvisLocalModel');
+  const piperVoice = maybe<HTMLSelectElement>('jarvisPiperVoice');
+  const piperSpeed = maybe<HTMLInputElement>('jarvisPiperSpeed');
+  const piperVariation = maybe<HTMLInputElement>('jarvisPiperVariation');
+  const piperPause = maybe<HTMLInputElement>('jarvisPiperPause');
+  const piperStatus = maybe<HTMLElement>('jarvisPiperStatus');
+  const piperPreview = maybe<HTMLButtonElement>('jarvisPiperPreview');
+  const piperSave = maybe<HTMLButtonElement>('jarvisPiperSave');
+  const piperDefaults = maybe<HTMLButtonElement>('jarvisPiperDefaults');
+  const piperDownload = maybe<HTMLButtonElement>('jarvisPiperDownload');
   const routeMode = maybe<HTMLSelectElement>('jarvisRoutingMode');
   const routeStatus = maybe<HTMLElement>('jarvisG4fStatus');
   const routeFields = [1, 2].map(n => ({
@@ -121,6 +143,21 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   tts.checked = preferences.tts;
   if (engine) engine.value = preferences.engine;
   if (ttsEngine) ttsEngine.value = preferences.ttsEngine;
+  if (studioStt) studioStt.checked = preferences.studioStt;
+  let studioReady = false;
+  const refreshStudio = (): void => {
+    if (!api.jarvisStudioVoices) return;
+    void Promise.all([api.jarvisStudioVoices(), api.modulesStatus()]).then(([result, modules]) => {
+      studioReady = modules.ok && Array.isArray(modules.data) &&
+        modules.data.some(item => item.id === 'voice-studio' && item.running && item.supported);
+      studioVoice?.replaceChildren(new Option('Choose a local voice', ''));
+      if (result.ok) for (const voice of result.data) studioVoice?.append(new Option(voice.name, voice.id));
+      if (studioVoice) studioVoice.value = result.ok && result.data.some(v => v.id === preferences.studioVoice) ? preferences.studioVoice : '';
+      paint();
+    }).catch(() => { studioReady = false; paint(); });
+  };
+  studioRefresh?.addEventListener('click', refreshStudio);
+  refreshStudio();
   if (continuous) continuous.checked = preferences.continuous;
   if (earcons) earcons.checked = preferences.earcons;
   const showRouting = (): void => {
@@ -161,7 +198,12 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   let phase: JarvisPhase = 'idle';
   let speechVoice = preferences.voice;
   let speechGroup: { turn: string; id: string } | null = null;
+  let selectionIdentity = `${selected()?.id ?? ''}:${selected()?.conversationId ?? ''}`;
   let playbackMetric: JarvisPlaybackMetrics | null = null;
+  let manualAnswer: string | null = null;
+  const manualState = (): void => {
+    window.dispatchEvent(new window.CustomEvent('jarvis:listen-state', { detail: { identity: manualAnswer } }));
+  };
   const activateSpeechGroup = (sessionId: string, turnId: string): void => {
     const turn = `${sessionId}:${turnId}`;
     if (speechGroup?.turn !== turn) {
@@ -212,15 +254,115 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     catch { return false; }
   };
   let capability: { models: string[]; local: boolean; windows: boolean; error: string | null } = { models: [], local: false, windows: recognitionAvailable, error: null };
+  let localVoice = false;
+  let localStatusPending: Promise<void> | null = null;
+  const refreshLocal = (): void => {
+    if (!api.jarvisLocalStatus) return;
+    localStatusPending = api.jarvisLocalStatus().then(reply => {
+      if (!reply.ok) { if (localStatus) localStatus.textContent = reply.error; return; }
+      localVoice = reply.data.tts; // Piper alone is enough to speak; Whisper is a separate capability.
+      capability.local = reply.data.stt || capability.local;
+      if (localStatus) localStatus.textContent = `${reply.data.version}. ${reply.data.detail}`;
+      paint();
+    }).catch(() => { if (localStatus) localStatus.textContent = 'Local voice status unavailable.'; }).finally(() => { localStatusPending = null; });
+  };
+  let piperInstalled = new Set<PiperVoiceId>();
+  let piperPreviewAudio: HTMLAudioElement | null = null;
+  let piperPreviewUrl: string | null = null;
+  const showPiperSettings = (value: PiperVoiceSettings): void => {
+    if (piperVoice) piperVoice.value = value.voice;
+    if (piperSpeed) piperSpeed.value = String(value.lengthScale);
+    if (piperVariation) piperVariation.value = String(value.noiseW);
+    if (piperPause) piperPause.value = String(value.sentenceSilence);
+  };
+  const currentPiperSettings = (): PiperVoiceSettings => parsePiperVoiceSettings({
+    voice: piperVoice?.value,
+    lengthScale: Number(piperSpeed?.value),
+    noiseW: Number(piperVariation?.value),
+    sentenceSilence: Number(piperPause?.value)
+  });
+  const piperNotice = (label: string): void => { if (piperStatus) piperStatus.textContent = t(label); };
+  const refreshPiper = (): void => {
+    if (!api.jarvisLocalVoices) return;
+    void api.jarvisLocalVoices().then(result => {
+      if (!result.ok) { piperNotice('Local voice status unavailable.'); return; }
+      piperInstalled = new Set(result.data.voices.filter(item => item.installed).map(item => item.id));
+      showPiperSettings(result.data.settings);
+      if (piperVoice) {
+        for (const option of Array.from(piperVoice.options)) {
+          const item = result.data.voices.find(voice => voice.id === option.value);
+          option.text = item ? item.label + ' (' + item.quality + ', ' + item.datasetLicense + (item.installed ? '' : ', ' + t('not installed')) + ')' : option.text;
+        }
+      }
+      piperNotice('Local Piper voice settings loaded.');
+    }).catch(() => piperNotice('Local voice status unavailable.'));
+  };
+  refreshPiper();
+  piperDefaults?.addEventListener('click', () => {
+    showPiperSettings(DEFAULT_PIPER_VOICE_SETTINGS);
+    piperSave?.click();
+  });
+  piperSave?.addEventListener('click', () => {
+    if (!api.jarvisLocalVoiceSave) return;
+    piperSave.disabled = true;
+    void api.jarvisLocalVoiceSave(currentPiperSettings()).then(result => {
+      piperNotice(result.ok ? 'Local Piper voice saved.' : 'Could not save local Piper voice.');
+      if (result.ok) refreshLocal();
+    }).catch(() => piperNotice('Could not save local Piper voice.'))
+      .finally(() => { piperSave.disabled = false; });
+  });
+  piperDownload?.addEventListener('click', () => {
+    if (!api.jarvisLocalVoiceInstall || !piperVoice) return;
+    const chosen = currentPiperSettings().voice;
+    if (chosen === 'faber' || piperInstalled.has(chosen)) {
+      piperNotice('This Piper voice is already available.');
+      return;
+    }
+    piperDownload.disabled = true;
+    piperNotice('Downloading and verifying local voice models…');
+    void api.jarvisLocalVoiceInstall(chosen).then(result => {
+      piperNotice(result.ok ? 'Verified Piper voice installed.' : 'Piper voice download failed.');
+      if (result.ok) refreshPiper();
+    }).catch(() => piperNotice('Piper voice download failed.'))
+      .finally(() => { piperDownload.disabled = false; });
+  });
+  piperPreview?.addEventListener('click', () => {
+    if (!api.jarvisLocalVoicePreview) return;
+    piperPreviewAudio?.pause();
+    if (piperPreviewUrl) URL.revokeObjectURL(piperPreviewUrl);
+    piperPreview.disabled = true;
+    piperNotice('Preparing local voice preview…');
+    void api.jarvisLocalVoicePreview(currentPiperSettings()).then(async result => {
+      if (!result.ok) { piperNotice('Local voice preview failed.'); return; }
+      piperPreviewUrl = URL.createObjectURL(new Blob([new Uint8Array(result.data.bytes)], { type: result.data.mime }));
+      piperPreviewAudio = new Audio(piperPreviewUrl);
+      const preview = piperPreviewAudio;
+      const previewUrl = piperPreviewUrl;
+      preview.addEventListener('ended', () => {
+        URL.revokeObjectURL(previewUrl);
+        if (piperPreviewAudio === preview) {
+          piperPreviewAudio = null;
+          piperPreviewUrl = null;
+        }
+      }, { once: true });
+      await piperPreviewAudio.play();
+      piperNotice('Playing local voice preview.');
+    }).catch(() => piperNotice('Local voice preview failed.'))
+      .finally(() => { piperPreview.disabled = false; });
+  });
   let provider: ProviderCapability = { checked: false, primary: false, fallback: false, ffmpeg: false, stt: [], tts: [], error: null };
   let providerCheckGeneration = 0;
   let providerStatusConfig: string | null = null;
   let media: { recorder: MediaRecorder; stream: MediaStream; chunks: Blob[]; bytes: number; id: number; mode: Engine } | null = null;
-  const modes = (): Engine[] => preferences.engine === 'auto' ? ORDER : [preferences.engine, ...ORDER.filter(candidate => candidate !== preferences.engine)];
+  // An explicit offline choice is a privacy boundary: never send its audio to a
+  // remote fallback when whisper.cpp is unavailable or returns no speech.
+  const modes = (): Engine[] => preferences.engine === 'auto' ? ORDER
+    : preferences.engine === 'local' ? ['local']
+      : [preferences.engine, ...ORDER.filter(candidate => candidate !== preferences.engine)];
   const providerReachable = (): boolean => provider.primary || provider.fallback ||
     provider.fallback2 === true || provider.fallback3 === true || (provider.checked && !provider.error);
   const usable = (mode: Engine): boolean => mode === 'windows' ? recognitionAvailable
-    : recorderAvailable && (mode === 'provider' ? jarvisVoiceSttReady(preferences.provider) && providerReachable()
+    : recorderAvailable && (mode === 'voice-studio' ? preferences.studioStt && studioReady : mode === 'provider' ? jarvisVoiceSttReady(preferences.provider) && providerReachable()
       : mode === 'local' ? capability.local : capability.models.length > 0);
   const mode = (): Engine | null => modes().find(usable) ?? null;
   // The credential-status request is advisory and can lag the already completed
@@ -228,12 +370,19 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   // completed answer; the main process owns the definitive credential check.
   const providerSpeaks = (): boolean => jarvisVoiceTtsReady(preferences.provider) && typeof api.jarvisSpeak === 'function' &&
     (preferences.ttsEngine === 'provider' || preferences.ttsEngine === 'auto');
-  const speaks = (): boolean => preferences.tts && (providerSpeaks() || systemSpeech());
+  const localSpeaks = (): boolean => localVoice && typeof api.jarvisLocalSpeak === 'function' &&
+    (preferences.ttsEngine === 'local' || preferences.ttsEngine === 'auto');
+  /** Same order as the speech queue: an explicit Local choice, or Auto without a provider voice, uses Piper. */
+  const piperFirst = (): boolean => localSpeaks() && (preferences.ttsEngine === 'local' || !providerSpeaks());
+  const gateReason = (): JarvisTrace['reason'] => !preferences.tts ? 'tts-disabled'
+    : preferences.ttsEngine === 'voice-studio' && studioReady && !!preferences.studioVoice ? 'provider'
+      : piperFirst() ? 'local' : providerSpeaks() ? 'provider' : systemSpeech() ? 'system' : 'unavailable';
+  const speaks = (): boolean => preferences.tts && ((preferences.ttsEngine === 'voice-studio' && studioReady && !!preferences.studioVoice) || providerSpeaks() || localSpeaks() || systemSpeech());
   const traceGate = (reason: JarvisTrace['reason'], sessionId?: string, turnId?: string): void => {
     trace('gate', { reason, sessionId, turnId, enabled: preferences.enabled, tts: preferences.tts,
-      consented, target: !!eligible(), engine: preferences.ttsEngine,
+      consented, target: !!eligible(), engine: preferences.ttsEngine === 'voice-studio' ? 'provider' : preferences.ttsEngine,
       providerReady: jarvisVoiceTtsReady(preferences.provider), providerChecked: provider.checked,
-      providerSpeaks: providerSpeaks(), systemSpeech: systemSpeech() });
+      providerSpeaks: providerSpeaks(), localSpeaks: localSpeaks(), systemSpeech: systemSpeech() });
   };
   const liveStreams = new Set<JarvisProgressiveAudio>();
   type RouteReply = { ok: true; data: { g4f1: boolean; g4f2: boolean; error: string | null } } | { ok: false; error: string };
@@ -297,8 +446,29 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       [sample.first ?? '—', sample.meanGap ?? '—', sample.played, sample.failures, sample.queuePeak]);
   };
 
+  let activeAudio: HTMLAudioElement | null = null;
+  let pauseConventionalAudio: (() => void) | null = null;
+  let resumeConventionalAudio: (() => void) | null = null;
+  let activeStream: JarvisProgressiveAudio | null = null;
   const speech = new JarvisSpeechQueue<Playable>({
-    synthesize: async (text, signal) => {
+    synthesize: async (text, signal, groupId) => {
+      if (preferences.ttsEngine === 'voice-studio' && preferences.studioVoice && studioReady && api.jarvisStudioSpeak) {
+        const reply = await api.jarvisStudioSpeak(text, preferences.studioVoice);
+        if (reply.ok) return signal.aborted ? { kind: 'system', text: '' } : {
+          kind: 'audio', url: URL.createObjectURL(new Blob([new Uint8Array(reply.data.bytes)], { type: reply.data.mime }))
+        };
+        if (!systemSpeech()) throw new Error(reply.error);
+      }
+      if (piperFirst()) {
+        trace('speak-call', { reason: 'local' });
+        const reply = await api.jarvisLocalSpeak(text);
+        trace('speak-result', { reason: reply.ok ? 'success' : 'failed' });
+        if (reply.ok) return signal.aborted ? { kind: 'system', text: '' }
+          : { kind: 'audio', url: URL.createObjectURL(new Blob([new Uint8Array(reply.data.bytes)], { type: reply.data.mime })) };
+        if (!systemSpeech()) throw new Error(reply.error);
+        trace('decision', { reason: 'system' });
+        return { kind: 'system', text };
+      }
       if (providerSpeaks()) {
         try {
           // Start the HTTP request before the next sentence finishes: the player can begin
@@ -309,22 +479,22 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
             const player = new JarvisProgressiveAudio(requestId, api.onJarvisSpeechStream);
             liveStreams.add(player);
             if (signal.aborted) { player.cancel(); liveStreams.delete(player); return { kind: 'system', text: '' }; }
-            const groupId = speechGroup?.id ?? crypto.randomUUID();
+            const requestGroup = groupId ?? speechGroup?.id ?? crypto.randomUUID();
             const speakStream = api.jarvisSpeakStream as unknown as (
               provider: JarvisVoiceConfig, text: string, requestId: string, routing: JarvisVoiceRouting, groupId: string
             ) => ReturnType<NonNullable<typeof api.jarvisSpeakStream>>;
-            void speakStream(preferences.provider, text, requestId, preferences.routing, groupId).then(reply => {
+            void speakStream(preferences.provider, text, requestId, preferences.routing, requestGroup).then(reply => {
               trace('speak-result', { reason: reply.ok ? 'success' : 'failed' });
               if (!reply.ok) player.fail(new Error(reply.error));
             }).catch(error => { trace('speak-result', { reason: 'error' }); player.fail(error); });
             return { kind: 'stream', player };
           }
-          const groupId = speechGroup?.id ?? crypto.randomUUID();
+          const requestGroup = groupId ?? speechGroup?.id ?? crypto.randomUUID();
           trace('speak-call', { reason: 'audio' });
           const speak = api.jarvisSpeak as unknown as (
             provider: JarvisVoiceConfig, text: string, routing: JarvisVoiceRouting, groupId: string
           ) => ReturnType<typeof api.jarvisSpeak>;
-          const reply = await speak(preferences.provider, text, preferences.routing, groupId);
+          const reply = await speak(preferences.provider, text, preferences.routing, requestGroup);
           trace('speak-result', { reason: reply.ok ? 'success' : 'failed' });
           if (reply.ok) {
             if (signal.aborted) return { kind: 'system', text: '' };
@@ -337,12 +507,15 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       trace('decision', { reason: systemSpeech() ? 'system' : 'unavailable' });
       return { kind: 'system', text };
     },
+    pause: () => { activeStream?.pause(); if (pauseConventionalAudio) pauseConventionalAudio(); else activeAudio?.pause(); if (systemSpeechApi()) speechSynthesis.pause(); },
+    resume: () => { activeStream?.resume(); resumeConventionalAudio?.(); if (systemSpeechApi()) speechSynthesis.resume(); },
     play: (item, signal) => new Promise<void>((resolve, reject) => {
       const metric = playbackMetric;
       if (item.kind === 'stream') {
+        activeStream = item.player;
         void item.player.play(signal, () => recordFirstPlaying(metric))
           .then(() => { if (!signal.aborted) recordEnded(metric); resolve(); }, reject)
-          .finally(() => { item.player.cancel(); liveStreams.delete(item.player); });
+          .finally(() => { if (activeStream === item.player) activeStream = null; item.player.cancel(); liveStreams.delete(item.player); });
         return;
       }
       if (signal.aborted) { if (item.kind === 'audio') URL.revokeObjectURL(item.url); resolve(); return; }
@@ -360,28 +533,95 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         return;
       }
       const audio = new Audio(item.url);
-      const done = (error?: unknown): void => { audio.onended = audio.onerror = null; URL.revokeObjectURL(item.url); if (error) reject(error); else resolve(); };
+      activeAudio = audio;
+      let settled = false;
+      let playPending = false;
+      let pausedPending = false;
+      const done = (error?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        if (activeAudio === audio) { activeAudio = null; pauseConventionalAudio = null; resumeConventionalAudio = null; }
+        audio.onended = audio.onerror = audio.onplaying = null;
+        URL.revokeObjectURL(item.url);
+        if (error) reject(error); else resolve();
+      };
+      const start = (): void => {
+        if (settled || signal.aborted || speech.paused || playPending) return;
+        playPending = true;
+        void audio.play().then(() => {
+          playPending = false;
+          pausedPending = false;
+          if (settled || signal.aborted) return;
+          if (speech.paused) audio.pause();
+        }).catch(error => {
+          playPending = false;
+          if (settled || signal.aborted) return;
+          const expectedPause = pausedPending && (error as { name?: string })?.name === 'AbortError';
+          pausedPending = false;
+          if (!expectedPause) { done(error); return; }
+          // Resume may have arrived before this rejection settled: retry the same Audio/URL once the old play promise is done.
+          start();
+        });
+      };
+      pauseConventionalAudio = () => { if (playPending) pausedPending = true; audio.pause(); };
+      resumeConventionalAudio = () => { start(); };
       audio.onplaying = () => recordFirstPlaying(metric);
       audio.onended = () => { if (!signal.aborted) recordEnded(metric); done(); };
       audio.onerror = () => done(new Error('Audio playback failed'));
       signal.addEventListener('abort', () => { audio.pause(); done(); }, { once: true });
-      audio.play().catch(error => done(error));
+      start();
     })
   }, {
-    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); },
-    drained: () => { publishPlayback(); if (answerDone) turnComplete(); },
-    error: () => { playbackMetric?.failed(); status.textContent = t('Jarvis could not speak part of the answer.'); }
+    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); paintSpeechPause(); },
+    drained: () => {
+      if (manualAnswer) { manualAnswer = null; manualState(); }
+      publishPlayback(); if (answerDone) turnComplete();
+    },
+    error: (_error, _text, detail) => {
+      playbackMetric?.failed();
+      trace('speak-result', { reason: detail.stage === 'synthesize' ? 'synthesis-failed' : 'playback-failed',
+        segment: detail.segment, attempt: detail.attempt, retrying: detail.retrying });
+      if (!detail.retrying) status.textContent = t('Jarvis could not speak part of the answer.');
+    }
+  });
+  const paintSpeechPause = (): void => {
+    if (!pauseSpeech) return;
+    pauseSpeech.hidden = !speech.speaking;
+    pauseSpeech.setAttribute('aria-pressed', String(speech.paused));
+    pauseSpeech.textContent = t(speech.paused ? 'Resume' : 'Pause');
+  };
+  pauseSpeech?.addEventListener('click', () => {
+    if (!speech.speaking) return;
+    if (speech.paused) speech.resume(); else speech.pause();
+    paintSpeechPause();
   });
   /** Barge-in or cancel: stop the voice now, wherever it comes from. */
-  const silence = (): void => {
+  const silence = (reason: JarvisTrace['reason']): void => {
+    if (manualAnswer) { manualAnswer = null; manualState(); }
+    if (speech.speaking || speech.queued || liveStreams.size) trace('cancel', { reason });
     speechGroup = null;
     playbackMetric = null;
     speech.stop();
+    paintSpeechPause();
     for (const stream of liveStreams) stream.cancel();
     liveStreams.clear();
     void api.jarvisSpeakCancel?.().catch(() => undefined);
     if (systemSpeechApi()) speechSynthesis.cancel();
   };
+  // The timeline uses the same TTS queue and configured engine/voice as Jarvis.
+  // Manual playback does not require microphone consent or Jarvis to be enabled.
+  window.addEventListener('jarvis:listen-answer', event => {
+    const detail = (event as CustomEvent<{ identity: string; sessionId: string; text: string }>).detail;
+    if (!detail || selected()?.id !== detail.sessionId) return;
+    if (manualAnswer === detail.identity) { silence('user-stop'); return; }
+    const text = markdownVisibleText(detail.text, { codeBlocks: false }).trim().slice(0, MAX_SPOKEN);
+    if (!text) return;
+    manualAnswer = detail.identity;
+    manualState();
+    activateSpeechGroup(detail.sessionId, detail.identity);
+    const splitter = new JarvisStreamingSplitter();
+    speech.enqueue(splitter.finish(text), speechGroup?.id);
+  });
   const clearNativeDeadline = (): void => {
     if (nativeDeadline) { clearTimeout(nativeDeadline); nativeDeadline = null; }
   };
@@ -463,6 +703,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     });
   };
   const refresh = (): void => {
+    refreshLocal();
     refreshProvider();
     if (!api.jarvisAudioStatus) return;
     void api.jarvisAudioStatus().then(result => {
@@ -599,7 +840,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       if (!reply.ok) { cancel(); status.textContent = t(reply.error); }
     }).catch(() => { cancel(); });
   }
-  function cancel(): void {
+  function cancel(reason: JarvisTrace['reason'] = 'error', preserveSpeech = false): void {
     attempt++;
     resetTypedWatch();
     owner = null;
@@ -625,8 +866,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     nativePending = null;
     clearNativeDeadline();
     answerDone = false;
-    silence();
-    phase = 'idle';
+    if (!preserveSpeech) silence(reason);
+    phase = preserveSpeech && speech.speaking ? 'speaking' : 'idle';
     paint();
   }
   /** Recorded audio goes to the first usable recorder engine; a failure tries the next one. */
@@ -636,9 +877,10 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     for (const candidate of chain) {
       if (id !== attempt) return null;
       const model = preferences.audioModel && capability.models.includes(preferences.audioModel) ? preferences.audioModel : capability.models[0] ?? '';
+      const speechLanguage = preferences.language || currentLanguage();
       const reply = candidate === 'provider'
-        ? await api.jarvisTranscribe('provider', '', preferences.language, mime, bytes, preferences.provider)
-        : await api.jarvisTranscribe(candidate === 'local' ? 'local' : 'cliproxy', model, preferences.language, mime, bytes);
+        ? await api.jarvisTranscribe('provider', '', speechLanguage, mime, bytes, preferences.provider)
+        : await api.jarvisTranscribe(candidate === 'voice-studio' ? 'voice-studio' : candidate === 'local' ? 'local' : 'cliproxy', model, speechLanguage, mime, bytes);
       if (reply.ok && reply.data.trim()) return reply;
       last = reply.ok ? { ok: false, error: t('No speech was recognized.') } : reply;
     }
@@ -647,7 +889,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   function start(options: { handsFree?: boolean } = {}): void {
     if (phase === 'speaking' || phase === 'thinking' || answer || nativePending) {
       // Barge-in: the person talks over Jarvis, so its voice stops at once.
-      answer = null; nativePending = null; clearNativeDeadline(); answerDone = false; silence();
+      answer = null; nativePending = null; clearNativeDeadline(); answerDone = false; silence('new-turn');
       if (phase === 'speaking' || phase === 'thinking') phase = 'idle';
     }
     if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null; }
@@ -811,7 +1053,6 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       watch.ready = true;
       return;
     }
-    let newQuestion = false;
     for (const event of questions) {
       const id = event.messageId!;
       if (watch.questions.has(id)) continue;
@@ -822,11 +1063,10 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         watch.pending.clear();
         watch.pending.add(id);
         watch.streaming = null;
-        newQuestion = true;
       }
     }
-    // A new typed question interrupts the last response rather than mixing both audios.
-    if (newQuestion && !answer && !nativePending && !running && (speech.speaking || speech.queued)) silence();
+    // An authored question changes response ownership, but is not itself an
+    // interruption: keep speaking until the linked new answer really arrives.
     if (!turns || answer || nativePending || running || stopping) return;
     for (const questionId of watch.pending) {
       const linked = [...new Set(Object.entries(turns)
@@ -840,7 +1080,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         responseTurnId(turns, event.turnId) === turnId);
       if (terminal && terminal.kind === 'turn_end' && terminal.outcome !== 'completed') {
         // A stopped/failed turn cannot continue speech from buffered partials.
-        if (watch.streaming?.turnId === turnId) silence();
+        if (watch.streaming?.turnId === turnId) silence(terminal.outcome === 'stopped' ? 'user-stop' : 'failed');
         watch.pending.delete(questionId);
         watch.streaming = null;
         watch.spoken.add(key);
@@ -853,6 +1093,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       }
       const text = [...messages.values()].map(event => event.message.text).join('\n\n');
       if (!text.trim()) continue;
+      if (watch.streaming?.turnId !== turnId && (speech.speaking || speech.queued)) silence('new-turn');
       if (!watch.streaming || watch.streaming.questionId !== questionId || watch.streaming.turnId !== turnId) {
         watch.streaming = { questionId, turnId, splitter: new JarvisStreamingSplitter(), spokenChars: 0, snapshot: '' };
       }
@@ -870,7 +1111,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       if (speaks() && bounded.length) {
         activateSpeechGroup(watch.sessionId, turnId);
         playbackMetric?.queued(bounded.length + speech.queued);
-        speech.enqueue(bounded);
+        speech.enqueue(bounded, speechGroup?.id);
       }
       if (complete) {
         watch.spoken.add(key);
@@ -887,6 +1128,10 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     if (reading) { readAgain = true; return; }
     reading = true;
     try {
+      // The first finished answer can race the initial asynchronous Piper check.
+      // Resolve it before applying the TTS gate, without substituting a remote voice.
+      if (preferences.tts && preferences.ttsEngine === 'local' && localStatusPending)
+        await Promise.race([localStatusPending, new Promise<void>(resolve => setTimeout(resolve, 3000))]);
       do {
         readAgain = false;
         let current = answer;
@@ -899,7 +1144,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         const reply = await api.getSession(sessionId, { limit: 80 });
         if (!reply.ok || answer !== current || nativePending !== pending) { trace('wait', { reason: 'stale', sessionId }); continue; }
         if (typed && (typed !== typedWatch || epoch !== typedEpoch)) continue;
-        if (selected()?.id !== sessionId || !consented || !preferences.enabled) { cancel(); return; }
+        if (selected()?.id !== sessionId) return; // Selection already detached the old watch; do not silence its voice.
+        if (!consented || !preferences.enabled) { cancel(); return; }
         let page = reply.data;
         // The native outbox stores the exact inputId on its confirmed user bubble, but
         // the ordinary timeline exposes only 80 recent events. A long tool-heavy turn
@@ -910,7 +1156,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
           const expanded = await api.getSession(sessionId, { limit: 1000 });
           if (!expanded.ok || answer !== current || nativePending !== pending ||
               (typed && (typed !== typedWatch || epoch !== typedEpoch))) continue;
-          if (selected()?.id !== sessionId || !consented || !preferences.enabled) { cancel(); return; }
+          if (selected()?.id !== sessionId) return;
+          if (!consented || !preferences.enabled) { cancel(); return; }
           page = expanded.data;
         }
         if (typed && typedSelection()?.conversationId === typed.conversationId) {
@@ -943,15 +1190,23 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         }
         if (!current) continue;
         const messages = new Map<string, Extract<SessionEvent, { kind: 'assistant_message' }>>();
-        let ended = false;
+        let terminal: Extract<SessionEvent, { kind: 'turn_end' }> | null = null;
         const turns = page.summary?.timelineTurns;
         for (const event of page.events) {
           if (!event.turnId || responseTurnId(turns, event.turnId) !== current.turnId) continue;
           if (event.kind === 'assistant_message') messages.set(event.messageId ?? String(event.seq), event);
-          else if (event.kind === 'turn_end') ended = true;
+          else if (event.kind === 'turn_end') terminal = event;
         }
+        if (terminal && terminal.outcome !== 'completed') {
+          answer = null;
+          answerDone = false;
+          silence(terminal.outcome === 'stopped' ? 'user-stop' : 'failed');
+          if (phase === 'thinking') setPhase('idle');
+          continue;
+        }
+        const ended = !!terminal;
         const text = [...messages.values()].map(event => event.message.text).join('\n\n');
-        traceGate(!preferences.tts ? 'tts-disabled' : providerSpeaks() ? 'provider' : systemSpeech() ? 'system' : 'unavailable', sessionId, current.turnId);
+        traceGate(gateReason(), sessionId, current.turnId);
         if (speaks()) {
           const sentences = (ended ? current.splitter.finish(text) : current.splitter.push(text)).filter(sentence => {
             current.spoken += sentence.length;
@@ -960,7 +1215,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
           if (sentences.length) activateSpeechGroup(current.sessionId, current.turnId);
           if (sentences.length) playbackMetric?.queued(sentences.length + speech.queued);
           trace('decision', { reason: sentences.length ? 'accepted' : text ? 'empty-sentences' : 'no-text', sessionId, turnId: current.turnId });
-          speech.enqueue(sentences);
+          speech.enqueue(sentences, speechGroup?.id);
         } else {
           trace('decision', { reason: !preferences.tts ? 'tts-disabled' : 'unavailable', sessionId, turnId: current.turnId });
         }
@@ -987,18 +1242,22 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     voice: providerVoice?.value ?? preferences.provider.voice
   });
   function persist(): void {
-    if (running || stopping || nativePending || answer || phase === 'thinking' || speech.speaking) cancel();
+    if ((!enable.checked || !tts.checked) &&
+        (running || stopping || nativePending || answer || phase === 'thinking' || speech.speaking))
+      cancel(!enable.checked ? 'jarvis-disabled' : 'tts-disabled');
     resetTypedWatch();
     const before = JSON.stringify(preferences.provider);
     const oldRouting = JSON.stringify(preferences.routing);
     preferences = parseJarvisPreferences({
       enabled: enable.checked, key: key.value, language: language.value, tts: tts.checked, voice: voice.value, engine: engine?.value ?? preferences.engine,
       audioModel: audioModel?.value ?? preferences.audioModel, ttsEngine: ttsEngine?.value ?? preferences.ttsEngine,
+      studioVoice: studioVoice?.value ?? preferences.studioVoice,
+      studioStt: studioStt?.checked ?? preferences.studioStt,
       continuous: continuous?.checked ?? preferences.continuous, earcons: earcons?.checked ?? preferences.earcons,
       provider: readProvider(), routing: readRouting(), version: 2
     });
     try { localStorage.setItem(KEY, JSON.stringify(preferences)); } catch { /* preferences stay for this session */ }
-    if (!preferences.enabled) cancel();
+    if (!preferences.enabled && phase !== 'idle') cancel('jarvis-disabled');
     if (JSON.stringify(preferences.provider) !== before) { showProvider(); refreshProvider(); }
     else if (preferences.enabled) refresh();
     if (JSON.stringify(preferences.routing) !== oldRouting) { showRouting(); refreshRouteStatus(); }
@@ -1006,8 +1265,18 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     paint();
     void readAnswer();
   }
-  for (const element of [enable, key, language, tts, voice, engine, audioModel, ttsEngine, continuous, earcons, providerUrl, sttMode, sttModel, ttsModel, providerVoice,
+  for (const element of [enable, key, language, tts, voice, engine, audioModel, ttsEngine, studioVoice, studioStt, continuous, earcons, providerUrl, sttMode, sttModel, ttsModel, providerVoice,
     routeMode, ...routeFields.flatMap(fields => [fields.url, fields.model, fields.voice])]) element?.addEventListener('change', persist);
+  localInstall?.addEventListener('click', () => {
+    if (!api.jarvisLocalInstall) return;
+    localInstall.disabled = true;
+    if (localStatus) localStatus.textContent = 'Downloading and verifying local voice models…';
+    void api.jarvisLocalInstall(localModel?.value === 'small' ? 'small' : 'base').then(reply => {
+      if (localStatus) localStatus.textContent = reply.ok ? `${reply.data.version}. ${reply.data.detail}` : reply.error;
+      if (reply.ok) refresh();
+    }).catch(error => { if (localStatus) localStatus.textContent = String(error); })
+      .finally(() => { localInstall.disabled = false; });
+  });
   preset?.addEventListener('change', () => {
     const chosen = JARVIS_VOICE_PRESETS[preset.value as keyof typeof JARVIS_VOICE_PRESETS];
     if (!chosen) return;
@@ -1085,7 +1354,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     const enabled = consent.checked;
     const epoch = ++consentRequest;
     consented = false;
-    if (!enabled) cancel();
+    if (!enabled) cancel('microphone-revoked');
     resetTypedWatch();
     paint();
     void api.jarvisMicrophoneConsent(enabled).then(reply => {
@@ -1122,15 +1391,23 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     event.preventDefault(); held = true; start();
   });
   window.addEventListener('keyup', event => { if (held && event.code === preferences.key) { held = false; stop(); } }, true);
-  window.addEventListener('blur', () => { held = false; cancel(); });
+  // Changing window focus alone does not revoke a completed answer's audio queue.
+  // An active microphone capture must still stop when it loses focus.
+  window.addEventListener('blur', () => { held = false; if (running || stopping) cancel('focus-lost'); });
   window.addEventListener('jarvis:selection', () => {
-    if (running || stopping || nativePending || answer || phase === 'thinking' || speech.speaking) cancel();
+    const identity = `${selected()?.id ?? ''}:${selected()?.conversationId ?? ''}`;
+    if (identity === selectionIdentity) return;
+    selectionIdentity = identity;
+    // Switching chats abandons capture/turn ownership, never an already-playing
+    // response. Its queue continues to drain in the original voice and order.
+    if (running || stopping || nativePending || answer || phase === 'thinking')
+      cancel('chat-switch', true);
     resetTypedWatch();
     paint();
     void readAnswer();
   });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) cancel(); });
-  window.addEventListener('beforeunload', cancel, { once: true });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && (running || stopping)) cancel('focus-lost'); });
+  window.addEventListener('beforeunload', () => cancel('window-close'), { once: true });
   onLanguageChange(paint);
   // Only permission survives reload. Running capture/turn ownership never does.
   void api.jarvisMicrophoneConsent().then(reply => {

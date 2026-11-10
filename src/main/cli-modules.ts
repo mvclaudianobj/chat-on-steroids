@@ -1,11 +1,14 @@
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { execFile } from 'node:child_process';
+import { requireMarksFeature } from './platform.js';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import os from 'node:os';
 import { UPSTREAM_VERSION } from '../shared/upstream-module.js';
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { app, ipcMain, type BrowserWindow, type WebContents } from 'electron';
+import { app, type BrowserWindow, type WebContents } from 'electron';
 import { spawn as spawnPty, type IPty } from 'node-pty';
 import { z } from 'zod';
 import { projectWorkspace } from './projects.js';
@@ -444,15 +447,19 @@ async function tmux(args: string[]): Promise<string> {
 const pendingRestarts = new Set<CliId>();
 let restartTimer: NodeJS.Timeout | null = null;
 function deferIdleRestart(): void {
+  if (markspanelAccessBlocked()) { pendingRestarts.clear(); return; }
   if (restartTimer) return;
   restartTimer = setInterval(() => {
+    if (markspanelAccessBlocked()) { pendingRestarts.clear(); if (restartTimer) clearInterval(restartTimer); restartTimer = null; return; }
     void (async () => {
       if (pendingRestarts.has('codex')) {
         const { codexEngine, codexHasActiveTurns } = await import('./agent-engine/codex.js');
+        requireMarkspanelAccess();
         if (!codexHasActiveTurns()) { codexEngine().shutdown(); pendingRestarts.delete('codex'); }
       }
       if (pendingRestarts.has('claude')) {
         const { claudeEngine } = await import('./agent-engine/claude.js');
+        requireMarkspanelAccess();
         if (await claudeEngine.restartIdleHosts()) pendingRestarts.delete('claude');
       }
       if (!pendingRestarts.size && restartTimer) { clearInterval(restartTimer); restartTimer = null; }
@@ -491,10 +498,12 @@ export async function cliAction(id: CliId, action: 'enable' | 'disable' | 'insta
         if (id === 'codex' && (await import('./agent-engine/codex.js')).codexHasActiveTurns()) throw new Error('Wait for Codex to finish answering before updating its installed CLI');
         if (id === 'claude' && (await import('./agent-engine/claude.js')).claudeEngine.hasActiveTurns()) throw new Error('Wait for Claude to finish answering before updating its installed CLI');
       }
+      requireMarkspanelAccess();
       await installPublishedCli(id, source.package, expected, action, prefix, action === 'update-external' ? async () => {
         if (id === 'codex' && (await import('./agent-engine/codex.js')).codexHasActiveTurns()) throw new Error('Wait for Codex to finish answering before updating its installed CLI');
         if (id === 'claude' && (await import('./agent-engine/claude.js')).claudeEngine.hasActiveTurns()) throw new Error('Wait for Claude to finish answering before updating its installed CLI');
-      } : undefined);
+      } : undefined, requireMarkspanelAccess);
+      requireMarkspanelAccess();
       pendingRestarts.add(id);
       deferIdleRestart();
     } finally { installations.delete(id); }
@@ -840,7 +849,7 @@ export function registerCliModuleIpc(getWindow: () => BrowserWindow | null): voi
     if (window && !window.isDestroyed()) window.webContents.send('marksCli:event', { id: attachmentId, ...event });
   };
   emit = send;
-  ipcMain.handle('marksCli:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksCli:request', async (event, payload: unknown) => {
     try {
       if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out');
       const target = getWindow();
@@ -850,6 +859,10 @@ export function registerCliModuleIpc(getWindow: () => BrowserWindow | null): voi
         registerOwner(event.sender);
       }
       const input = request.parse(payload);
+      if (!['status', 'sessions', 'account', 'disable', 'stop', 'delete', 'ack', 'resize'].includes(input.action) &&
+          'module' in input) {
+        requireMarksFeature(input.module === 'codex' ? 'cli-codex' : input.module === 'claude' ? 'cli-claude' : 'cli-opencode');
+      }
       const data = input.action === 'status' ? await cliStatus()
         : input.action === 'sessions' ? await cliSessions()
         : input.action === 'account' ? await cliDirectAccount(input.module)
@@ -862,6 +875,7 @@ export function registerCliModuleIpc(getWindow: () => BrowserWindow | null): voi
               const entry = attachments.get(input.attachmentId);
               if (!entry || !enabled.has(entry.cli)) throw new Error('Terminal disconnected or disabled');
               if (entry.projectId && (await projectWorkspace(entry.projectId)).real !== entry.nativeCwd) throw new Error('Workspace changed');
+              requireMarkspanelAccess();
               if (attachments.get(input.attachmentId) !== entry || !enabled.has(entry.cli) || !effectiveCapabilities(getConfig()).command) throw new Error('Terminal disconnected or disabled');
               entry.pty.write(input.data); return null;
             })()

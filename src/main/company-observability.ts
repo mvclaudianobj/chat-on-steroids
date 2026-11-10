@@ -6,15 +6,18 @@ import path from 'node:path';
 import { z } from 'zod';
 import { getCompany } from './company-store.js';
 import { localCompanyWorkerBackend, type CompanyWorkerBackend } from './company-broker.js';
-import { companySeatView, type CompanySnapshot } from '../shared/company.js';
+import { COMPANY_ROLES, companySeatView, type CompanySnapshot } from '../shared/company.js';
+import { indexedSessions, readEvents } from './session/store.js';
+import { companyLinkedSessions, companyLiveState } from './company-live.js';
 
 export const OP_STATES = ['working','approval-wait','shell-wait','needs-ceo','review','available-confirmed','meeting-present','disconnected','unverified'] as const;
 const stateSchema = z.enum(OP_STATES);
-const eventSchema = z.object({ id:z.string().uuid(),at:z.number().int().nonnegative(),seat:z.string().regex(/^marks(?:[1-9][0-9]?)$/),ticketId:z.string().uuid().nullable(),kind:stateSchema,source:z.enum(['broker','company','meeting','expired','error']),runId:z.string().uuid().nullable(),workerId:z.string().regex(/^worker-[1-9][0-9]*$/).nullable() }).strict();
+const eventSchema = z.object({ id:z.string().uuid(),at:z.number().int().nonnegative(),seat:z.string().regex(/^marks(?:[1-9][0-9]?)$/),ticketId:z.string().uuid().nullable(),kind:stateSchema,source:z.enum(['broker','company','meeting','expired','error','session']),runId:z.string().uuid().nullable(),workerId:z.string().regex(/^worker-[1-9][0-9]*$/).nullable() }).strict();
 const journalSchema=z.object({version:z.literal(1),retentionDays:z.number().int().min(1).max(30),events:z.array(eventSchema).max(2000)}).strict();
 export type CompanyObservationEvent=z.infer<typeof eventSchema>;
 export type CompanyOperationalState={seat:string;state:typeof OP_STATES[number];statusSince:number;observedAt:number|null;source:CompanyObservationEvent['source'];provenance:string;ticketId:string|null;ownerId:string|null;runId:string|null;workerId:string|null;sessionId?:string|null;tokensUsed:number|null;minutesUsed:number|null;error:boolean};
-export type CompanyObservabilityView={at:number;demo:boolean;seats:CompanyOperationalState[];events:CompanyObservationEvent[];attention:number;statusCounts:Record<string,number>};
+export type CompanyObservabilityView={at:number;demo:boolean;seats:CompanyOperationalState[];events:CompanyObservationEvent[];attention:number;statusCounts:Record<string,number>;
+  roles?:Record<string,{sessionId:string;state:CompanyOperationalState['state'];observedAt:number|null}>};
 let directoryPath='';let serialize:Promise<void>=Promise.resolve();
 const memory=new Map<string,{at:number;state:CompanyOperationalState['state'];source:CompanyObservationEvent['source'];since:number}>();
 const TTL=90_000;
@@ -48,6 +51,17 @@ async function record(entries:Omit<CompanyObservationEvent,'id'>[],now:number):P
 export function createCompanyObserver(backend:CompanyWorkerBackend=localCompanyWorkerBackend){
  async function snapshot(now=Date.now(),refreshBroker=true,fixture?:CompanySnapshot):Promise<CompanyObservabilityView>{
   const company=fixture??await getCompany();const records:CompanyOperationalState[]=[];
+  const sessions=company.demo||fixture?[]:await indexedSessions();
+  const links=companyLinkedSessions(company,sessions);
+  const roles:NonNullable<CompanyObservabilityView['roles']>={};
+  for(const role of COMPANY_ROLES){
+    const linked=links[role];if(!linked)continue;
+    const events=await readEvents(linked.id,{from:Math.max(0,linked.events-80),limit:80,kinds:['assistant_message']});
+    const final=events.filter((e):e is Extract<typeof events[number],{kind:'assistant_message'}>=>e.kind==='assistant_message'&&e.final)
+      .sort((a,b)=>b.seq-a.seq)[0];
+    const live=companyLiveState(linked,final?.message.text??'',now);
+    roles[role]={sessionId:linked.id,state:live.state,observedAt:live.state==='unverified'?null:live.state==='review'?(final?.time??null):linked.updatedAt};
+  }
   const previous=await readObservationEvents(now);
   const updates:Omit<CompanyObservationEvent,'id'>[]=[];
   for(const seat of company.company.seats){
@@ -78,6 +92,14 @@ export function createCompanyObserver(backend:CompanyWorkerBackend=localCompanyW
     else if(state==='unverified'&&last&&now-last.at<=TTL){state=last.state;source=last.source;observedAt=last.at;}
     else if(state==='unverified'){state='disconnected';source='expired';}
    }
+   if(!company.demo && !exec && links[seat]){
+     const linked=links[seat]!;
+     const events=await readEvents(linked.id,{from:Math.max(0,linked.events-80),limit:80,kinds:['assistant_message']});
+     const latest=events.filter((e):e is Extract<typeof events[number],{kind:'assistant_message'}>=>e.kind==='assistant_message'&&e.final)
+       .sort((a,b)=>b.seq-a.seq)[0];
+     const live=companyLiveState(linked,latest?.message.text??'',now);
+     state=live.state;source='session';sessionId=linked.id;observedAt=live.state==='unverified'?null:live.state==='review'?(latest?.time??null):linked.updatedAt;error=false;
+   }
    const prior=previous.findLast(e=>e.seat===seat&&e.ticketId===(current?.id??null));
    const statusSince=prior?.kind===state&&prior.source===source&&prior.runId===(exec?.runId??null)&&prior.workerId===(exec?.workerId??null)?prior.at:now;
    records.push({seat,state,statusSince,observedAt,source,provenance:exec?.runId?'bound-owner-run-worker':'company-state',ticketId:current?.id??null,ownerId:exec?.ownerId??null,runId:exec?.runId??null,workerId:exec?.workerId??null,sessionId,tokensUsed:current?.execution?.mode==='live'&&current.tokensUsed>0?current.tokensUsed:null,minutesUsed:current?.execution?.mode==='live'&&current.minutesUsed>0?current.minutesUsed:null,error});
@@ -85,7 +107,7 @@ export function createCompanyObserver(backend:CompanyWorkerBackend=localCompanyW
   }
   const events=company.demo?[]:await record(updates,now);
   const statusCounts:Record<string,number>={};for(const record of records)statusCounts[record.state]=(statusCounts[record.state]??0)+1;
-  return {at:now,demo:company.demo,seats:records,events:events.slice(-100).reverse(),attention:records.filter(r=>r.state==='needs-ceo').length,statusCounts};
+  return {at:now,demo:company.demo,seats:records,events:events.slice(-100).reverse(),attention:records.filter(r=>r.state==='needs-ceo').length,statusCounts,roles};
  }
  return {snapshot};
 }

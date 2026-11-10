@@ -7,6 +7,7 @@
  */
 import type { BrainMemory, BrainProviders } from '../../../shared/brain.js';
 import { markspanelBrainSession } from '../../markspanel-auth.js';
+import { requireMarkspanelAccess } from '../../markspanel-ipc-guard.js';
 import { boundedRequest, checkTransport, parseJson, ProviderError, vaultCredential, type RemoteHit } from './http.js';
 
 type Config = BrainProviders['marksApi'];
@@ -34,6 +35,9 @@ async function authHeaders(config: Config, url: URL): Promise<{ headers: Record<
 async function call(config: Config, route: string, body?: unknown): Promise<any> {
   const url = checkTransport(config.url, config.insecureHttp);
   const { headers, userId } = await authHeaders(config, url);
+  // Both keyring and vault/header preparation can finish after proof loss.
+  // Refuse any remote memory effect once admission has been revoked.
+  requireMarkspanelAccess();
   const payload = body && typeof body === 'object' ? { user_id: userId, ...body } : undefined;
   const reply = await boundedRequest(new URL(route, url), { method: 'POST', headers: { ...headers, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(payload ?? {}) }, config.timeoutMs);
   if (reply.status >= 400) throw new ProviderError('error', `HTTP ${reply.status}`);

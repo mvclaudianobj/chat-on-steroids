@@ -16,13 +16,18 @@ export interface CompanyRpgObservation {
   source: string;
   error: boolean;
   taskTitle?: string|null;
+  /** Presentation only, never an attestation of meeting presence or availability. */
+  visualRoom?: 'rest'|'meeting';
 }
 export interface CompanyRpgLayout {
   projects: Array<{ id:string; title:string }>;
   /** Only tickets from the existing Company snapshot, not broker claims. */
   assignments: Record<string,string>;
-  areas: Array<{ role:string; name:string }>;
+  areas: Array<{ role:string; name:string; displayName?:string }>;
+  seatNames?: Record<string,string>;
   seatRoles: Record<string,string>;
+  /** Presentation-only native workers already attributed to an explicitly confirmed seat. */
+  helpersBySeat?: Record<string,Array<{id:string;name:string;level:'intern'|'junior'|'mid'|'helper';state:string;archived?:boolean}>>;
 }
 type SceneKind = 'project'|'department'|'rest'|'meeting'|'attention'|'offline'|'garden';
 interface Room { element:HTMLElement; list:HTMLElement; heading:HTMLElement; kind:SceneKind; }
@@ -31,19 +36,19 @@ const statuses = new Set<CompanyRpgState>([
   'available-confirmed','meeting-present','disconnected','unverified'
 ]);
 export function companyRpgRoom(state:CompanyRpgState):CompanyRpgRoom {
-  if(state==='meeting-present')return 'meeting';
+  if(state==='meeting-present'||state==='review')return 'meeting';
   if(state==='available-confirmed')return 'rest';
   if(state==='needs-ceo'||state==='approval-wait')return 'attention';
-  if(state==='working'||state==='shell-wait'||state==='review')return 'desks';
+  if(state==='working'||state==='shell-wait')return 'desks';
   return 'offline';
 }
 function safeState(row:CompanyRpgObservation|undefined,demo:boolean):CompanyRpgState {
   if(!row||demo||row.error||!statuses.has(row.state as CompanyRpgState))return 'unverified';
   const state=row.state as CompanyRpgState;
-  if(['working','approval-wait','shell-wait'].includes(state)&&row.source!=='broker')return 'unverified';
+  if(['working','approval-wait','shell-wait'].includes(state)&&!['broker','session'].includes(row.source))return 'unverified';
   if(state==='meeting-present'&&row.source!=='meeting')return 'unverified';
-  if(state==='available-confirmed'&&row.source!=='company')return 'unverified';
-  if(['needs-ceo','review'].includes(state)&&row.source!=='company')return 'unverified';
+  if(state==='available-confirmed'&&!['company','session'].includes(row.source))return 'unverified';
+  if(['needs-ceo','review'].includes(state)&&!['company','session'].includes(row.source))return 'unverified';
   return state;
 }
 type Motion=(element:HTMLElement,from:DOMRect,to:DOMRect)=>void;
@@ -121,6 +126,8 @@ export function createCompanyRpgWorld(
     const badge=document.createElement('span');badge.className='company-rpg-symbol';
     badge.setAttribute('aria-hidden','true');
     button.append(sprite,badge,name,status,task);li.append(button);
+    const helpers=document.createElement('div');helpers.className='company-rpg-helpers';
+    li.append(helpers);
     actors.set(seat,li);return li;
   }
   function badgeFor(state:CompanyRpgState):string{
@@ -147,8 +154,8 @@ export function createCompanyRpgWorld(
           const manager=document.createElement('button');manager.type='button';manager.className='company-pixel-manager';
           const sprite=document.createElement('canvas');sprite.className='company-pixel-manager-sprite';
           sprite.setAttribute('aria-hidden','true');paintCompanyCharacter(sprite,hash(area.role));
-          const label=document.createElement('span');label.textContent=area.role;
-          manager.setAttribute('aria-label',`${area.role} · ${translate('Unverified / disconnected')}`);
+          const label=document.createElement('span');label.textContent=area.displayName??area.role;
+          manager.setAttribute('aria-label',`${area.displayName??area.role} · ${translate('Unverified / disconnected')}`);
           manager.append(sprite,label);
           manager.addEventListener('click',()=>openManager(area.role));
           roleRoom.element.append(manager);
@@ -159,6 +166,7 @@ export function createCompanyRpgWorld(
         if(projectIds.has(project.id))continue;projectIds.add(project.id);
         add(`project:${project.id}`,project.title,'project');
       }
+      add('common:desks',translate('Work desks'),'project');
       add('common:meeting',translate('Meeting room'),'meeting');
       add('common:rest',translate('Rest room'),'rest');
       add('common:attention',translate('Needs CEO'),'attention');
@@ -167,28 +175,76 @@ export function createCompanyRpgWorld(
       const bySeat=new Map(observations.map(row=>[row.seat,row]));
       const present=new Set(seats);
       for(const [seat,actor] of actors)if(!present.has(seat)){actor.remove();actors.delete(seat);}
+      // Stable keyed capacity: one individual desk per configured seat, plus
+      // individual, non-overlapping places in the shared rooms. A slot does
+      // not move or change order as observation/ticket metadata updates.
+      for(const key of ['common:desks','common:meeting','common:rest','common:attention','common:offline']){
+        const list=roomMap.get(key)!.list;
+        for(const seat of seats){
+          if(list.querySelector<HTMLElement>(`[data-slot-seat="${seat}"]`))continue;
+          const slot=document.createElement('li');
+          slot.className='company-rpg-slot';
+          slot.dataset.slotSeat=seat;
+          const label=document.createElement('span');
+          label.className='company-rpg-slot-label';
+          label.textContent=layout.seatNames?.[seat]??seat;
+          slot.append(label);
+          list.append(slot);
+        }
+        for(const slot of [...list.querySelectorAll<HTMLElement>('.company-rpg-slot')]){
+          if(!present.has(slot.dataset.slotSeat??''))slot.remove();
+        }
+      }
       for(const seat of present){
         const observation=bySeat.get(seat);
         const state=safeState(observation,demo);
-        const room=companyRpgRoom(state);
-        const projectId=layout.assignments[seat];
-        const area=layout.seatRoles[seat];
-        const key=room==='desks'
-          ?projectId&&projectIds.has(projectId)?`project:${projectId}`
-            :area&&layout.areas.some(row=>row.role===area)?`area:${area}`:'common:offline'
-          :`common:${room}`;
-        const destination=roomMap.get(key)?.list??roomMap.get('common:offline')!.list;
+        const visuallyIdle=observation?.visualRoom==='rest'&&state==='unverified'&&observation.source==='session';
+        const visuallyCoordinating=observation?.visualRoom==='meeting'&&
+          ['working','review','unverified'].includes(state)&&observation.source==='session';
+        const room=visuallyIdle?'rest':visuallyCoordinating?'meeting':companyRpgRoom(state);
         const actor=actors.get(seat)??makeActor(seat);
+        const previousKey=actor.closest<HTMLElement>('.company-rpg-room')?.dataset.roomKey;
+        const computedKey=room==='desks'?'common:desks':`common:${room}`;
+        // Changing metadata, project, or a visual-only hint may update the
+        // animation in place, but cannot teleport an unchanged worker state.
+        const key=actor.dataset.state===state && previousKey && roomMap.has(previousKey)
+          ?previousKey:computedKey;
+        const destination=roomMap.get(key)?.list.querySelector<HTMLElement>(`[data-slot-seat="${seat}"]`)
+          ??roomMap.get('common:offline')!.list.querySelector<HTMLElement>(`[data-slot-seat="${seat}"]`)!;
         const previous=actor.parentElement;
         const moved=!!previous&&previous!==destination;
         const before=moved?actor.getBoundingClientRect():null;
         if(previous!==destination)destination.append(actor);
         actor.dataset.state=state;actor.dataset.source=demo?'demo':observation?.source??'unverified';
-        actor.querySelector<HTMLElement>('.company-rpg-state')!.textContent=translate(state);
-        const task=state==='working'&&observation?.source==='broker'&&!demo?observation.taskTitle?.trim().slice(0,160):null;
-        actor.querySelector<HTMLElement>('.company-rpg-task')!.textContent=task??'';
-        actor.querySelector<HTMLElement>('.company-rpg-symbol')!.textContent=badgeFor(state);
-        actor.querySelector<HTMLButtonElement>('button')!.setAttribute('aria-label',`${seat} · ${translate(state)}${task?` · ${task}`:''}`);
+        actor.dataset.pose=room==='rest'?'rest':room==='meeting'?'meeting':room==='attention'?'approval':state==='working'?'typing':'idle';
+        const nameNode=actor.querySelector<HTMLElement>('.company-rpg-name')!;
+        nameNode.textContent=layout.seatNames?.[seat]??seat;
+        const stateLabel=translate(state);
+        const stateNode=actor.querySelector<HTMLElement>('.company-rpg-state')!;
+        if(stateNode.textContent!==stateLabel)stateNode.textContent=stateLabel;
+        const task=state==='working'&&['broker','session'].includes(observation?.source??'')&&!demo?observation?.taskTitle?.trim().slice(0,160):null;
+        const taskNode=actor.querySelector<HTMLElement>('.company-rpg-task')!;
+        if(taskNode.textContent!==(task??''))taskNode.textContent=task??'';
+        const symbol=actor.querySelector<HTMLElement>('.company-rpg-symbol')!;
+        if(symbol.textContent!==badgeFor(state))symbol.textContent=badgeFor(state);
+        actor.querySelector<HTMLButtonElement>('button')!.setAttribute('aria-label',`${layout.seatNames?.[seat]??seat} · ${translate(state)}${task?` · ${task}`:''}`);
+        const helpersContainer=actor.querySelector<HTMLElement>('.company-rpg-helpers')!;
+        const visibleHelpers=(layout.helpersBySeat?.[seat]??[]).filter(row=>!row.archived).slice(0,5);
+        const nextHelpers=JSON.stringify(visibleHelpers);
+        if(helpersContainer.dataset.identity!==nextHelpers){
+        helpersContainer.replaceChildren();
+        helpersContainer.dataset.identity=nextHelpers;
+        for(const helper of visibleHelpers){
+          const item=document.createElement('span');item.className='company-rpg-helper';
+          item.dataset.helperId=helper.id;item.dataset.level=helper.level;item.dataset.state=helper.state;
+          item.title=`${helper.name} · ${helper.level} · ${helper.state}`;
+          const mini=document.createElement('canvas');mini.className='company-rpg-helper-sprite';
+          mini.setAttribute('aria-hidden','true');paintCompanyCharacter(mini,hash(`${seat}:${helper.id}`));
+          const label=document.createElement('span');label.className='company-rpg-helper-name';label.textContent=helper.name;
+          const caption=document.createElement('small');caption.textContent=`${helper.level} · ${helper.state}`;
+          item.append(mini,label,caption);helpersContainer.append(item);
+        }
+        }
         if(moved&&before&&!reducedMotion()&&visible)move(actor,before,actor.getBoundingClientRect());
       }
       for(const [key,room] of roomMap){
@@ -199,6 +255,7 @@ export function createCompanyRpgWorld(
       // autonomous worker simulation is introduced by the visualization.
       const order=[...[...projectIds].map(id=>`project:${id}`),
         ...layout.areas.map(row=>`area:${row.role}`),
+        'common:desks',
         'common:meeting','common:rest','common:attention','common:offline','common:garden'];
       let slot=0;
       for(const key of order){

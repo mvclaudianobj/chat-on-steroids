@@ -81,6 +81,12 @@ import { unifiedExecManager } from '../src/main/codex/manager.js';
 import * as execHints from '../src/main/exec-hints.js';
 import { locateRipgrep } from '../src/main/ripgrep.js';
 import { IS_WINDOWS, makeTempDir, removeTempDir, writeTree } from './helpers.js';
+// Linux native Desktop requires a separate, default-off opt-in and exposes semantic
+// linux_observe/linux_act tools. Browser + clipboard are the default Linux surface.
+const NATIVE_DESKTOP = process.platform === 'darwin';
+const nativeReadTools = () => NATIVE_DESKTOP ? ['exec', 'observe'] : ['exec'];
+const nativeDesktopTools = () => process.platform === 'darwin' ? ['computer', 'exec', 'observe']
+  : ['read_clipboard', 'write_clipboard', 'exec'];
 
 // ---------------------------------------------------------------- transport
 
@@ -900,6 +906,28 @@ describe('surface boundaries', () => {
     ctx.agentTools = true;
   };
 
+  it('exposes Empresa chat control on Core only by opt-in, and keeps cached tools with live revocation', async () => {
+    const previous = getConfig().controlApi;
+    try {
+      everything();
+      expect(toolNames(await core('tools/list'))).not.toContain('chatmarks_send');
+      getConfig().controlApi = { enabled: true, allowActions: true, coreTools: true };
+      const names = toolNames(await core('tools/list'));
+      for (const name of ['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait']) expect(names).toContain(name);
+      expect(toolNames(await desktop('tools/list'))).not.toContain('chatmarks_send');
+      const schema = toolList(await core('tools/list')).find(tool => tool.name === 'chatmarks_send')!;
+      expect(Object.keys(schema.inputSchema.properties).sort()).toEqual(['delivery', 'id', 'interrupt', 'sessionId', 'text']);
+      expect(JSON.stringify(schema.inputSchema)).not.toMatch(/token|secret|profile/i);
+      getConfig().controlApi = { enabled: true, allowActions: false, coreTools: false };
+      expect(toolNames(await core('tools/list'))).toContain('chatmarks_send');
+      const revoked = await core('tools/call', { name: 'chatmarks_send', arguments: { sessionId: 'session-99', text: 'hello' } });
+      expect(failed(revoked)).toBe(true);
+      expect(textOf(revoked)).toContain('core_tools_disabled');
+    } finally {
+      getConfig().controlApi = previous;
+    }
+  });
+
   it('advertises exactly Core’s tools on Core, with nothing from Desktop', async () => {
     everything();
     const names = toolNames(await core('tools/list'));
@@ -1062,7 +1090,7 @@ describe('surface boundaries', () => {
   it('advertises exactly Desktop’s tools on Desktop, with nothing from Core', async () => {
     everything();
     const names = toolNames(await desktop('tools/list'));
-    expect(names).toEqual([...BROWSER_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : process.platform === 'darwin' ? ['computer', 'exec', 'observe'] : ['read_clipboard', 'write_clipboard', 'exec'])].sort());
+    expect(names).toEqual([...BROWSER_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : nativeDesktopTools())].sort());
     for (const name of surfaceDefinition('core').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -1071,7 +1099,7 @@ describe('surface boundaries', () => {
     // snapshot, because ChatGPT caches these two connectors independently.
     ctx.readOnly = false;
     ctx.caps = withCaps({ search: true, screen: true });
-    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : nativeReadTools())].sort());
 
     // Before Core's first discovery the user enables command execution. Core should make
     // its one-time find-vs-exec choice from *this* state, not the state Desktop happened to
@@ -1238,8 +1266,8 @@ describe('surface boundaries', () => {
     // It names the Core that answered, so a call sent to another computer's Core says so (#1097).
     expect(refusal).toContain('Chat Marks Core could not tell');
     expect(refusal).toContain('If the chat belongs to another computer');
-    expect(refusal).toContain('inside a JavaScript or exec step');
-    expect(refusal).toContain('not from inside a JavaScript or exec step');
+    expect(refusal).toContain('calling it from an exec step is fine');
+    expect(refusal).not.toMatch(/not from inside a/);
   });
 
   it('keeps the worst-case no-query discovery of each surface small', async () => {
@@ -1249,7 +1277,8 @@ describe('surface boundaries', () => {
 
     // Each populated surface includes code mode; find and the shell exec pair remain exclusive.
     expect(coreTools).toHaveLength(14);
-    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 3));
+    // Linux includes read/write clipboard plus code mode; semantic control needs separate opt-in.
+    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 3 + (getConfig().ui.linuxDesktopEnabled ? 2 : 0)));
 
     // And the size, which is what a discovery pull actually costs the model on every
     // conversation that touches the connector. The ceilings sit just above what the
@@ -1443,8 +1472,10 @@ describe('2025-era clients', () => {
       expect(desktopReply.body.result.instructions).toContain('verify');
     } else {
       expect(desktopReply.body.result.instructions).toContain('browser_snapshot');
-      expect(toolNames(await desktop('tools/list'))).not.toContain('observe');
-      expect(toolNames(await desktop('tools/list'))).not.toContain('computer');
+      const names = toolNames(await desktop('tools/list'));
+      expect(names).not.toContain('observe');
+      expect(names).not.toContain('computer');
+      if (process.platform === 'linux') expect(names).not.toContain('linux_observe');
     }
   });
 
@@ -1794,7 +1825,7 @@ describe('desktop capabilities', () => {
   it('offers looking at the screen without offering control of it', async () => {
     ctx.caps = withCaps({ screen: true });
     const names = toolNames(await desktop('tools/list'));
-    expect(names).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(names).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : nativeReadTools())].sort());
   });
 
   // Seeing the screen changes nothing, so it survives read-only mode; driving the
@@ -1808,11 +1839,11 @@ describe('desktop capabilities', () => {
     ctx.caps = effectiveCapabilities({ ...config, readOnly: true }, 'win32');
     expect(ctx.caps.screen).toBe(true);
     expect(ctx.caps.control).toBe(false);
-    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : process.platform === 'darwin' ? ['exec', 'observe'] : ['exec'])].sort());
+    expect(toolNames(await desktop('tools/list'))).toEqual([...BROWSER_READ_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_READ_METHODS, 'exec'] : nativeReadTools())].sort());
 
     ctx.readOnly = false;
     ctx.caps = effectiveCapabilities({ ...config, readOnly: false }, 'win32');
-    expect(toolNames(await desktop('tools/list'))).toContain(IS_WINDOWS ? 'click' : process.platform === 'darwin' ? 'computer' : 'browser_action');
+    expect(toolNames(await desktop('tools/list'))).toContain(IS_WINDOWS ? 'click' : NATIVE_DESKTOP ? 'computer' : 'browser_action');
   });
 
   it('offers clipboard access alone and refuses operations whose permission is revoked', async () => {
@@ -1826,14 +1857,15 @@ describe('desktop capabilities', () => {
       name: IS_WINDOWS ? 'click' : 'computer',
       arguments: IS_WINDOWS ? { window: { app: 'fixture.exe', id: 1 }, x: 5, y: 5 } : { actions: [{ type: 'click', x: 5, y: 5 }] }
     });
-    if (!IS_WINDOWS && process.platform !== 'darwin') {
+    if (!IS_WINDOWS && !NATIVE_DESKTOP) {
       expect(failed(clicked)).toBe(true);
       expect(clicked.body.error?.message).toMatch(/unknown|not found/i);
       expect(toolNames(await desktop('tools/list'))).not.toContain('computer');
-      return;
+      if (process.platform !== 'linux') return;
+    } else {
+      expect(clicked.body.result?.isError).toBe(true);
+      expect(textOf(clicked)).toMatch(IS_WINDOWS ? /TOOL_DISABLED/ : /TOOL_DISABLED|mouse and keyboard control is disabled/);
     }
-    expect(clicked.body.result?.isError).toBe(true);
-    expect(textOf(clicked)).toContain(IS_WINDOWS ? 'TOOL_DISABLED' : 'mouse and keyboard control is disabled');
 
     const written = await desktop('tools/call', {
       name: IS_WINDOWS || process.platform === 'linux' ? 'write_clipboard' : 'computer',
@@ -1853,11 +1885,33 @@ describe('desktop capabilities', () => {
     ctx.caps = withCaps({ screen: true, control: true });
     ctx.readOnly = false;
     const tools = toolList(await desktop('tools/list'));
-    const observe = tools.find((t) => t.name === (IS_WINDOWS ? 'get_window_state' : process.platform === 'darwin' ? 'observe' : 'browser_snapshot'));
-    const computer = tools.find((t) => t.name === (IS_WINDOWS ? 'click' : process.platform === 'darwin' ? 'computer' : 'browser_action'));
+    const observe = tools.find((t) => t.name === (IS_WINDOWS ? 'get_window_state' : NATIVE_DESKTOP ? 'observe' : 'browser_snapshot'));
+    const computer = tools.find((t) => t.name === (IS_WINDOWS ? 'click' : NATIVE_DESKTOP ? 'computer' : 'browser_action'));
     expect(observe?.annotations?.readOnlyHint).toBe(true);
     expect(computer?.annotations?.readOnlyHint).toBe(false);
     expect(computer?.annotations?.destructiveHint).toBe(true);
+  });
+
+  it.runIf(process.platform === 'linux')('requires the independent Linux Desktop opt-in before advertising native tools', async () => {
+    const ui = getConfig().ui;
+    const prior = ui.linuxDesktopEnabled;
+    try {
+      ctx.readOnly = false;
+      ctx.caps = allCaps();
+      ui.linuxDesktopEnabled = false;
+      expect(toolNames(await desktop('tools/list'))).not.toContain('linux_observe');
+      ui.linuxDesktopEnabled = true;
+      // A newly published MCP endpoint gets a fresh permitted tool snapshot.
+      await endpoint.stop();
+      endpoint = await startMcpServer(() => ctx);
+      const names = toolNames(await desktop('tools/list'));
+      expect(names).toContain('linux_observe');
+      expect(names).toContain('linux_act');
+      expect(names).not.toContain('computer');
+      expect(names).not.toContain('observe');
+    } finally {
+      ui.linuxDesktopEnabled = prior;
+    }
   });
 
   it.skipIf(!IS_WINDOWS)('publishes Window2 schemas with exact window ownership and bounded wheel deltas', async () => {

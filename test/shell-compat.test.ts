@@ -1715,6 +1715,7 @@ it.each([false, true])('commits a shell resume and records its response before i
     compact: m => {
       if (m.destinationAttempt) return { ok: true, data: { allowed: true } };
       if (m.destinationDispatch) return { ok: true, data: { armed: true } };
+      if (m.destinationPreClick) return { ok: true, data: { allowed: true } };
       if (m.destinationMessageId && m.token === token && m.conversationId === THREAD) committed = true;
       return { ok: true, data: { committed, conversationId: THREAD, commandId } };
     },

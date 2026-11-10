@@ -8,13 +8,15 @@ vi.mock('electron', () => ({
   shell: { openExternal: vi.fn() },
   dialog: { showErrorBox: vi.fn() }
 }));
-vi.mock('../src/main/secrets.js', () => ({ getSecret: vi.fn(), setSecret: vi.fn() }));
-vi.mock('../src/main/logger.js', () => ({ logError: vi.fn(), logInfo: vi.fn() }));
+vi.mock('../src/main/secrets.js', () => ({ getSecret: vi.fn(), setSecret: vi.fn(), storedSecretsUnreadable: vi.fn(() => false), setAsideUnreadableSecrets: vi.fn(async () => null) }));
+vi.mock('../src/main/logger.js', () => ({ logError: vi.fn(), logInfo: vi.fn(), logWarn: vi.fn() }));
+vi.mock('../src/main/cli-source-install.js', () => ({ abortPublishedCliInstallations: vi.fn() }));
 
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { getSecret, setSecret } from '../src/main/secrets.js';
 import { logInfo } from '../src/main/logger.js';
-import { logoutMarkspanel, requireMarkspanelLogin, startMarkspanelSessionMonitor } from '../src/main/markspanel-auth.js';
+import { abortPublishedCliInstallations } from '../src/main/cli-source-install.js';
+import { logoutMarkspanel, requireMarkspanelLogin, setMarkspanelLogoutRemoteAbort, startMarkspanelSessionMonitor } from '../src/main/markspanel-auth.js';
 
 const options = { loginPage: '/app/login.html', preload: '/app/login.js' };
 const fakeResponse = (body: unknown, status = 200): Response => ({ status, text: async () => JSON.stringify(body) }) as Response;
@@ -52,6 +54,50 @@ describe('MarksPanel login gate', () => {
     expect(setSecret).toHaveBeenCalledWith('markspanel:session', '');
   });
 
+  it('cancels admitted CLI installation children synchronously before waiting for keyring logout', async () => {
+    let release!: () => void;
+    vi.mocked(setSecret).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const logout = logoutMarkspanel();
+    const abortOrder = vi.mocked(abortPublishedCliInstallations).mock.invocationCallOrder[0];
+    const eraseOrder = vi.mocked(setSecret).mock.invocationCallOrder[0];
+    release();
+    await logout;
+    expect(abortPublishedCliInstallations).toHaveBeenCalledOnce();
+    expect(abortOrder).toBeLessThan(eraseOrder!);
+  });
+
+  it('requests immediate cancellation of SSH commands during explicit logout', async () => {
+    const abort = vi.fn();
+    setMarkspanelLogoutRemoteAbort(abort);
+    try {
+      let release!: () => void;
+      vi.mocked(setSecret).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const logout = logoutMarkspanel();
+      expect(abort).toHaveBeenCalledOnce();
+      expect(abort.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(setSecret).mock.invocationCallOrder[0]!);
+      release();
+      await logout;
+    } finally { setMarkspanelLogoutRemoteAbort(null); }
+  });
+
+  it('never releases a Brain bearer when logout races with an unresolved keyring read', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    let finishRead!: (value: string) => void;
+    vi.mocked(getSecret).mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const reading = auth.markspanelBrainSession();
+    await auth.logoutMarkspanel();
+    finishRead(saved());
+    expect(await reading).toBeNull();
+  });
+
+  it('never releases a Brain bearer past the original seven-day lifetime', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValueOnce(saved(Date.now() + 3600_000, Date.now() - SEVEN_DAYS_MS - 1));
+    expect(await auth.markspanelBrainSession()).toBeNull();
+  });
+
   it('validates a stored session with the server and does not show a login window', async () => {
     vi.mocked(getSecret).mockResolvedValue(saved());
     const fetcher = vi.fn().mockResolvedValue(fakeResponse({ id: 'user-id', email: 'owner@example.com' }));
@@ -60,6 +106,34 @@ describe('MarksPanel login gate', () => {
     expect(fetcher).toHaveBeenCalledWith('https://marks.ia.br/api/user', expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer valid-access' }) }));
     expect(setSecret).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
+  });
+
+  it('forceLogin never restores an existing bearer without user interaction', async () => {
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const fetcher = vi.fn();
+    vi.stubGlobal('fetch', fetcher);
+    const login = loginWindow();
+    const gate = requireMarkspanelLogin({ ...options, forceLogin: true });
+    await vi.waitFor(() => expect(login.win.loadFile).toHaveBeenCalled());
+    expect(fetcher).not.toHaveBeenCalled();
+    login.win.close();
+    expect(await gate).toBe(false);
+  });
+
+  it('refuses a different MarksPanel owner during recovery login before saving credentials', async () => {
+    vi.mocked(getSecret).mockResolvedValue(null);
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(fakeResponse({ access_token: 'other-access', refresh_token: 'other-refresh', token_type: 'Bearer', expires_in: 3600 }))
+      .mockResolvedValueOnce(fakeResponse({ id: 'other-owner', email: 'other@example.com' })));
+    const login = loginWindow();
+    const gate = requireMarkspanelLogin({ ...options, forceLogin: true,
+      expectedIdentity: { id: 'original-owner', email: 'owner@example.com' } });
+    await vi.waitFor(() => expect(ipcMain.handle).toHaveBeenCalledTimes(3));
+    const result = await login.handler('markspanel:password')(login.event, { email: 'other@example.com', password: 'synthetic-only' });
+    expect(result.ok).toBe(false);
+    expect(setSecret).not.toHaveBeenCalled();
+    login.win.close();
+    expect(await gate).toBe(false);
   });
 
   it('shows a safe error when the login page cannot be loaded', async () => {
@@ -109,22 +183,139 @@ describe('MarksPanel login gate', () => {
     await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('revoked'));
   });
 
-  it('fails closed on temporary network failures without deleting a potentially valid session', async () => {
+  it('does not revoke a potentially valid session on temporary network failures', async () => {
     vi.mocked(getSecret).mockResolvedValue(saved());
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('private URL or token must not be logged')));
     const onAccessLost = vi.fn();
     stop = startMarkspanelSessionMonitor({ onAccessLost });
-    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(onAccessLost).not.toHaveBeenCalled();
     expect(setSecret).not.toHaveBeenCalled();
   });
 
-  it('treats HTTP 503 as unavailable and refuses to keep running without server proof', async () => {
+  it('does not stop an admitted runtime because of HTTP 503', async () => {
     vi.mocked(getSecret).mockResolvedValue(saved());
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(fakeResponse({ error: 'maintenance' }, 503)));
     const onAccessLost = vi.fn();
     stop = startMarkspanelSessionMonitor({ onAccessLost });
-    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(onAccessLost).not.toHaveBeenCalled();
     expect(setSecret).not.toHaveBeenCalled();
+  });
+
+  it('keeps admitted local turns alive during an outage and resumes checks after VPN recovery', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(fakeResponse({ id: 'user-id', email: 'owner@example.com' }))
+      .mockRejectedValueOnce(new Error('VPN offline'))
+      .mockResolvedValue(fakeResponse({ id: 'user-id', email: 'owner@example.com' }));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await auth.requireMarkspanelLogin(options)).toBe(true);
+    const onAccessLost = vi.fn(), onDegraded = vi.fn();
+    vi.useFakeTimers();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost, onDegraded });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onDegraded).toHaveBeenCalledWith(true, expect.any(Number));
+    expect(onAccessLost).not.toHaveBeenCalled();
+    expect(auth.markspanelAccessBlocked()).toBe(false);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onDegraded).toHaveBeenCalledWith(false, 0);
+    expect(onAccessLost).not.toHaveBeenCalled();
+    expect(auth.markspanelAccessBlocked()).toBe(false);
+  });
+
+  it('ends an admitted offline grace at the configured boundary without losing credential history', async () => {
+    vi.resetModules();
+    vi.stubEnv('MARKSPANEL_OFFLINE_GRACE_HOURS', '0.001');
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(fakeResponse({ id: 'user-id', email: 'owner@example.com' }))
+      .mockRejectedValue(new Error('VPN offline'));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await auth.requireMarkspanelLogin(options)).toBe(true);
+    vi.useFakeTimers();
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(onAccessLost).toHaveBeenCalledWith('unavailable');
+    expect(auth.markspanelAccessBlocked()).toBe(true);
+    expect(setSecret).not.toHaveBeenCalledWith('markspanel:session', '');
+    vi.unstubAllEnvs();
+  });
+
+  it('rechecks a transient outage but never reopens the suspended runtime', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const fetcher = vi.fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(fakeResponse({ id: 'user-id', email: 'owner@example.com' }));
+    vi.stubGlobal('fetch', fetcher);
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    expect(auth.markspanelAccessBlocked()).toBe(true);
+    expect(await auth.recheckMarkspanelForRestart()).toBe('valid');
+    expect(auth.markspanelAccessBlocked()).toBe(true);
+    expect(onAccessLost).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes malformed saved credentials from temporary service failure', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue('{invalid json');
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('invalid'));
+    expect(auth.markspanelAccessBlocked()).toBe(true);
+    expect(setSecret).toHaveBeenCalledWith('markspanel:session', '');
+  });
+
+  it('does not classify an unsupported HTTP response as an explicit credential revocation', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(fakeResponse({ error: 'not_found' }, 404)));
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    expect(onAccessLost).not.toHaveBeenCalledWith('revoked');
+    expect(setSecret).not.toHaveBeenCalledWith('markspanel:session', '');
+  });
+
+  it('honors Retry-After delta seconds without performing another authentication request', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'busy' }),
+      { status: 429, headers: { 'retry-after': '10' } }));
+    vi.stubGlobal('fetch', fetcher);
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    expect(auth.markspanelRetryDelayMs()).toBeGreaterThan(8_000);
+    expect(await auth.recheckMarkspanelForRestart()).toBe('unavailable');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('honors Retry-After HTTP-date with a bounded cooldown', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.mocked(getSecret).mockResolvedValue(saved());
+    const future = new Date(Date.now() + 29_000).toUTCString();
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'busy' }),
+      { status: 429, headers: { 'retry-after': future } }));
+    vi.stubGlobal('fetch', fetcher);
+    const onAccessLost = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost });
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    expect(auth.markspanelRetryDelayMs()).toBeGreaterThan(20_000);
+    expect(auth.markspanelRetryDelayMs()).toBeLessThanOrEqual(60_000);
+    expect(await auth.recheckMarkspanelForRestart()).toBe('unavailable');
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
   it('calls the normal app shutdown even if the main callback fails unexpectedly', async () => {
@@ -170,6 +361,54 @@ describe('MarksPanel login gate', () => {
     expect(await gate).toBe(false);
   });
 
+  it('reminds once at 24h and once at 1h, keeping verified work admitted between alerts', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.useFakeTimers();
+    const now = 1_800_000_000_000;
+    vi.setSystemTime(now);
+    const day = 24 * 60 * 60_000;
+    // Admission was six days ago, with 24h30m of the original login left.
+    const authenticatedAt = now - SEVEN_DAYS_MS + day + 30 * 60_000;
+    vi.mocked(getSecret).mockResolvedValue(saved(now + 8 * day, authenticatedAt));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(fakeResponse({ id: 'user-id', email: 'owner@example.com' })));
+    expect(await auth.requireMarkspanelLogin(options)).toBe(true);
+    const onAccessLost = vi.fn(), onExpiryWarning = vi.fn();
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost, onExpiryWarning });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onExpiryWarning).not.toHaveBeenCalled();
+    vi.setSystemTime(now + 31 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onExpiryWarning).toHaveBeenCalledTimes(1);
+    expect(onExpiryWarning).toHaveBeenCalledWith('24h', expect.any(Number));
+    vi.setSystemTime(now + 23 * 60 * 60_000 + 31 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onExpiryWarning).toHaveBeenCalledTimes(2);
+    expect(onExpiryWarning).toHaveBeenLastCalledWith('1h', expect.any(Number));
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(onExpiryWarning).toHaveBeenCalledTimes(2);
+    expect(onAccessLost).not.toHaveBeenCalled();
+    expect(auth.markspanelAccessBlocked()).toBe(false);
+  });
+
+  it('only sends the urgent reminder for a late restart, even when the notice handler fails', async () => {
+    vi.resetModules();
+    const auth = await import('../src/main/markspanel-auth.js');
+    vi.useFakeTimers();
+    const now = 1_800_000_000_000;
+    vi.setSystemTime(now);
+    vi.mocked(getSecret).mockResolvedValue(saved(now + SEVEN_DAYS_MS, now - SEVEN_DAYS_MS + 40 * 60_000));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(fakeResponse({ id: 'user-id', email: 'owner@example.com' })));
+    expect(await auth.requireMarkspanelLogin(options)).toBe(true);
+    const onAccessLost = vi.fn(), onExpiryWarning = vi.fn(() => { throw new Error('Desktop notice unavailable'); });
+    stop = auth.startMarkspanelSessionMonitor({ onAccessLost, onExpiryWarning });
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(onExpiryWarning).toHaveBeenCalledOnce();
+    expect(onExpiryWarning).toHaveBeenCalledWith('1h', expect.any(Number));
+    expect(onAccessLost).not.toHaveBeenCalled();
+    expect(auth.markspanelAccessBlocked()).toBe(false);
+  });
+
   it('requires a fresh login for sessions saved before the seven-day timestamp existed', async () => {
     vi.mocked(getSecret).mockResolvedValue(JSON.stringify({ access: 'access', refresh: 'refresh', expiry: Date.now() + 3600_000, email: 'owner@example.com' }));
     const fetcher = vi.fn();
@@ -188,7 +427,7 @@ describe('MarksPanel login gate', () => {
     vi.stubGlobal('fetch', fetcher);
     const onAccessLost = vi.fn();
     stop = startMarkspanelSessionMonitor({ onAccessLost });
-    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('revoked'));
+    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('expired'));
     expect(fetcher).not.toHaveBeenCalled();
     expect(setSecret).toHaveBeenCalledWith('markspanel:session', '');
   });
@@ -233,13 +472,13 @@ describe('MarksPanel login gate', () => {
     expect(setSecret).toHaveBeenCalledWith('markspanel:session', '');
   });
 
-  it('closes access after a bounded deadline when secure credential storage hangs', async () => {
+  it('bounds a stalled keyring verification without turning the timeout into revocation', async () => {
     vi.useFakeTimers();
     vi.mocked(getSecret).mockImplementation(() => new Promise(() => {}));
     const onAccessLost = vi.fn();
     stop = startMarkspanelSessionMonitor({ onAccessLost });
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(onAccessLost).toHaveBeenCalledWith('unavailable');
+    expect(onAccessLost).not.toHaveBeenCalled();
     expect(setSecret).not.toHaveBeenCalled();
   });
 
@@ -436,7 +675,7 @@ describe('MarksPanel login gate', () => {
     expect(ipcMain.removeHandler).toHaveBeenCalledTimes(3);
   });
 
-  it('bounds streamed server responses before they are buffered', async () => {
+  it('bounds streamed responses without treating oversized payload as explicit revocation', async () => {
     vi.mocked(getSecret).mockResolvedValue(saved());
     const oversized = new Uint8Array(150_000);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new ReadableStream({
@@ -444,7 +683,8 @@ describe('MarksPanel login gate', () => {
     }), { status: 200 })));
     const onAccessLost = vi.fn();
     stop = startMarkspanelSessionMonitor({ onAccessLost });
-    await vi.waitFor(() => expect(onAccessLost).toHaveBeenCalledWith('unavailable'));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(onAccessLost).not.toHaveBeenCalled();
     expect(setSecret).not.toHaveBeenCalled();
   });
 

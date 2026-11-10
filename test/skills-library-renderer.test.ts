@@ -330,6 +330,7 @@ it('refreshes Agency metadata separately from explicitly confirmed single-skill 
   expect(w.document.querySelector('#skillsAgencySection')?.textContent).toContain('Customizações locais');
 });
 
+
 // Design audit 2026-11-01: a failed first load kept saying "Loading…" for good.
 it('says the skills could not be loaded when the first load fails, and lists them after Refresh', async () => {
   dom = new JSDOM(`<!doctype html><body>

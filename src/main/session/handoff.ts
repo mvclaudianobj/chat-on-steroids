@@ -43,13 +43,26 @@ export interface PrepareHandoffInput {
  * verified tool outcomes, unresolved work, and provenance without inventing a completion.
  * Bounded output keeps the same replacement-message budget as an ordinary handoff.
  */
-export async function durableRecoveryBrief(sessionId: string): Promise<string> {
+export interface DurableBriefOptions {
+  /** Replaces the opening paragraph that says why the app, not the model, assembled the brief. */
+  heading?: string;
+  /** Extra sections placed before the extracted evidence (objective, queue, task, files). */
+  extra?: string;
+  /** Scales every section budget (1 = the ordinary ~84k characters). */
+  scale?: number;
+  /** Adds the files the recorded tool calls changed. */
+  files?: boolean;
+}
+
+export async function durableRecoveryBrief(sessionId: string, options: DurableBriefOptions = {}): Promise<string> {
+  const scale = options.scale && options.scale > 0 && options.scale <= 1 ? options.scale : 1;
   const session = await getSession(sessionId);
   if (!session) throw new Error('The recorded session is unavailable for recovery');
   const events = await readEvents(sessionId);
   const users: string[] = [];
   const reports: string[] = [];
   const results: string[] = [];
+  const files = new Map<string, true>();
   const excerpts = (s: string, limit: number) => s.length <= limit ? s :
     `${s.slice(0, Math.floor(limit * 0.7))}\n[Excerpt cut; full record remains in the local session.]\n${s.slice(-(limit - Math.floor(limit * 0.7)))}`;
   for (const event of events) {
@@ -62,6 +75,10 @@ export async function durableRecoveryBrief(sessionId: string): Promise<string> {
       reports.push(`[seq ${event.seq}] ${event.from} → ${event.to} (${event.delivery}): ${excerpts(event.message.text, 2400)}`);
     } else if (event.kind === 'tool_call') {
       const c = event.call;
+      if (options.files && ['edit', 'create', 'delete', 'move'].includes(c.summary.kind)) {
+        files.delete(c.summary.title);
+        files.set(c.summary.title.slice(0, 300), true);
+      }
       results.push(`[seq ${event.seq}] ${c.tool} (${c.outcome}, ${c.summary.title}): arguments ${excerpts(c.args.text, 900)}; result ${excerpts(c.result.text, 1100)}`);
     } else if (event.kind === 'assistant_message' && event.final && event.message.text.trim()) {
       reports.push(`[seq ${event.seq}] Assistant final (claim; verify against tool results): ${excerpts(event.message.text, 1700)}`);
@@ -87,10 +104,10 @@ export async function durableRecoveryBrief(sessionId: string): Promise<string> {
       : '';
     return `\n\n## ${title}\n${head}${omitted}${tail}`;
   };
-  return `DURABLE RECOVERY BRIEF — assembled by Chat Marks after three incomplete model handoffs.\n` +
+  return (options.heading ?? `DURABLE RECOVERY BRIEF — assembled by Chat Marks after three incomplete model handoffs.\n` +
     `The original session and its complete recorded history remain available in Chat Marks. ` +
     `This is a bounded extraction of durable evidence, not a claim that all work succeeded. ` +
-    `Continue the latest unfinished user request; inspect the repository and logs for anything omitted.\n\n` +
+    `Continue the latest unfinished user request; inspect the repository and logs for anything omitted.\n\n`) +
     `## CURRENT STATE / ENVIRONMENT\nSession ${session.id}, current source chat ${session.conversationId ?? 'unknown'}, ` +
     `title ${JSON.stringify(session.title)}, project ${session.projectId ?? 'unrecorded'}, ` +
     `${session.events} recorded events, ~${session.estimatedTokens} estimated tokens, ` +
@@ -99,9 +116,11 @@ export async function durableRecoveryBrief(sessionId: string): Promise<string> {
     `## NEXT / DO NOT\nUse the newest user corrections as the specification. Verify Git status, active work and pending ` +
     `agents/queues before changing anything. Preserve unrelated worktrees, uncommitted files and user approvals. ` +
     `Recorded assistant claims are not proof of completion.\n` +
-    section('USER SPECIFICATION (original and latest corrections)', users, 43_000) +
-    section('EXECUTION EVIDENCE (tool calls, inputs and results)', results, 23_000) +
-    section('ASSISTANT, WORKERS, ERRORS AND PENDING WORK', reports, 18_000);
+    (options.extra ? `\n${options.extra.trim()}\n` : '') +
+    (files.size ? `\n## FILES CHANGED (recorded tool calls, latest last)\n${[...files.keys()].slice(-80).join('\n')}\n` : '') +
+    section('USER SPECIFICATION (original and latest corrections)', users, Math.floor(43_000 * scale)) +
+    section('EXECUTION EVIDENCE (tool calls, inputs and results)', results, Math.floor(23_000 * scale)) +
+    section('ASSISTANT, WORKERS, ERRORS AND PENDING WORK', reports, Math.floor(18_000 * scale));
 }
 
 /** A public, non-authority id for provenance. The raw continuation token is never persisted here. */
@@ -138,6 +157,14 @@ function handoffPlanNotice(plan: AgentPlan | null): string {
     '\nContinue the unfinished work using this plan and the brief. Report progress with update_plan.';
 }
 
+/**
+ * The exact ordinary user message typed into the replacement ChatGPT conversation.
+ *
+ * Keep this beside the stored handoff rather than in bridge.ts: Compact & Resume has two
+ * consumers of the same semantic message. The browser command types it into chat B, and Goal
+ * reconstructs that chat-facing conversation from the durable session after the local session
+ * has been rebound. Sharing one formatter prevents those two model contexts from drifting.
+ */
 /** Steps still waiting for the person (#1695): the next chat must not assume their results. */
 export function handoffUserRequestsNotice(requests: readonly UserRequest[]): string {
   const open = requests.filter(request => request.state === 'open');
@@ -149,14 +176,6 @@ export function handoffUserRequestsNotice(requests: readonly UserRequest[]): str
     '\nDo not assume their results. Check them with user_request_status before relying on them.';
 }
 
-/**
- * The exact ordinary user message typed into the replacement ChatGPT conversation.
- *
- * Keep this beside the stored handoff rather than in bridge.ts: Compact & Resume has two
- * consumers of the same semantic message. The browser command types it into chat B, and Goal
- * reconstructs that chat-facing conversation from the durable session after the local session
- * has been rebound. Sharing one formatter prevents those two model contexts from drifting.
- */
 export function resumeBootstrapText(summary: string, token = ''): string {
   const identity = destinationContinuationMarker(token);
   return (
@@ -276,10 +295,11 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   // tool cannot supply it to the replacement model. Budget this same snapshot once.
   const planNotice = handoffPlanNotice(await readSessionPlan(input.sessionId)) +
     handoffUserRequestsNotice(await readSessionUserRequests(input.sessionId));
-  // Reserve exactly the frame that the bridge adds to the destination's first message.
+  // Reserve the exact destination frame and durable recovery context before bounding the brief.
   const marks = currentMarksSystemPrompt('chatgpt');
-  const overhead = (marks ? prependUserPrompt(resumeBootstrapText('', input.continuationToken), marks)
-    : resumeBootstrapText('', input.continuationToken)).length + planNotice.length;
+  const bootstrap = resumeBootstrapText('', input.continuationToken);
+  const framedBootstrap = marks ? prependUserPrompt(bootstrap, marks) : bootstrap;
+  const overhead = (remote ? remote + '\n\n' : '').length + framedBootstrap.length + planNotice.length;
   text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the

@@ -22,8 +22,8 @@ beforeEach(async () => {
   await brainSave({ content: 'The release train leaves every Thursday', title: 'release' });
 });
 afterEach(async () => {
-  configureBrainForTests(path.join(directory, 'brain-closed.sqlite'));
   resetSessionStoreForTests(); resetDurableForTests();
+  configureBrainForTests(path.join(directory, 'closed-brain.sqlite'));
   await removeTempDir(directory);
 });
 

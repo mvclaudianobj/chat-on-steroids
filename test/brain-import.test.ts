@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { expectPrivateMode } from './helpers.js';
 import { createHash } from 'node:crypto';
 import { chmodSync, chownSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,7 +133,7 @@ INSERT INTO session_metadata VALUES ('claw-1', '2026-01-01T00:00:00Z', '2026-01-
   configureBrainImport({ stagingRoot, archivePath: path.join(dir, 'userData', 'brain', 'archive.sqlite'),
     userSources: [{ id: 'home-opencode', family: 'opencode', kind: 'opencode-db', path: mixed }, { id: 'marksclaw', family: 'marksclaw', kind: 'marksclaw-db', path: marksclaw }] });
 });
-afterAll(() => { closeArchive(); configureBrainForTests(path.join(tmpdir(), 'marks-brain-unused.sqlite')); rmSync(dir, { recursive: true, force: true }); });
+afterAll(() => { closeArchive(); configureBrainForTests(path.join(tmpdir(), 'marks-brain-unused.sqlite')); rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
 
 const adminSources = (): ImportSource[] => [
   { id: 'root-markscode', family: 'opencode', kind: 'opencode-db', path: mixed },
@@ -183,7 +184,7 @@ describe('H2 administrator export script', () => {
     expect(run.stdout).toContain(`export-complete ${id}`);
     const folder = path.join(base, id);
     expect(statSync(folder).uid).toBe(uid);
-    if (process.platform !== 'win32') expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expectPrivateMode(statSync(folder), 0o700);
     const manifest = readManifest(folder)!;
     expect(manifest.complete).toBe(true);
     const byId = Object.fromEntries(manifest.sources.map(source => [source.id, source]));
@@ -226,7 +227,7 @@ describe('H2 user-readable export, index and search', () => {
     ]);
     userStaging = stagingId;
     const folder = path.join(stagingRoot, stagingId);
-    if (process.platform !== 'win32') expect(statSync(folder).mode & 0o777).toBe(0o700);
+    expectPrivateMode(statSync(folder), 0o700);
     expect(manifest.sources.map(source => [source.id, source.status, source.unchanged])).toEqual([['home-opencode', 'copied', true], ['marksclaw', 'copied', true]]);
     expect(manifest.sources[1]!.counts).toMatchObject({ sessions: 2, conversations: 1 });
     const claw = new DatabaseSync(path.join(folder, 'db', 'marksclaw.sqlite'), { readOnly: true });
@@ -308,7 +309,7 @@ describe('H2 confirmed imports', () => {
     expect(kept).toEqual({ key: 'opencode:ses_aaa', added: true });
     expect(await handleBrainImport('import.archive', { ref: hit.ref, confirmed: true }, () => undefined)).toEqual({ key: 'opencode:ses_aaa', added: false });
     const archive = path.join(dir, 'userData', 'brain', 'archive.sqlite');
-    if (process.platform !== 'win32') expect(statSync(archive).mode & 0o777).toBe(0o600);
+    expectPrivateMode(statSync(archive), 0o600);
     expect(readFileSync(archive).includes('ghp_')).toBe(false);
     const again = await handleBrainImport('history.search', { query: 'flicker' }, () => undefined) as HistorySearchResult;
     expect(again.hits.find(item => item.ref.key === 'opencode:ses_aaa')?.archived).toBe(true);

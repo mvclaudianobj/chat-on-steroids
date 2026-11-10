@@ -15,6 +15,10 @@ import { sendTerminalSelection } from './terminal-selection.js';
 import { createWorkspaceDocks } from './workspace-docks.js';
 import { showMarksProjectDockPicker } from './marks-project-dock.js';
 import { currentLanguage, ui, t, tn } from './i18n.js';
+import { ACCOUNT_MIGRATION_PROGRESS_PREFIX } from '../shared/account-migration.js';
+import { accountMigrationActionable, accountMigrationRowText } from './account-migration-text.js';
+import { historyWaitActionable, historyWaitRowText } from './history-wait-text.js';
+import { HISTORY_WAIT_PROGRESS_PREFIX } from '../shared/history-wait.js';
 import { askFields } from './ask-dialog.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { openBrainRecall, rememberBrainSelection, rememberChatContext, rememberLatestAnswer } from './brain-ui.js';
@@ -38,7 +42,7 @@ import { goalErrorMessage } from '../shared/goal-errors.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
 import { renderGoalReasoning } from './goal-reasoning.js';
 import { MAX_TASK_REQUEST_CHARS, taskRequestProblem } from '../shared/task-progress.js';
-import { shownSessionTitle } from './session-title.js';
+import { shownSessionTitle, sessionIdLines, sidebarSessionTitle } from './session-title.js';
 import { preserveTimelineViewport, ROUNDING_PX } from './timeline-scroll.js';
 import { createSidebarOrder, SIDEBAR_PROJECT_SCOPE } from './sidebar-order.js';
 import { dateSections, type DateSection } from './date-sections.js';
@@ -187,6 +191,15 @@ interface Deps {
 
 let deps: Deps;
 let initialized = false;
+// One shared subscription for all recycled timeline controls. Newly built
+// buttons inherit the last state without waiting for another Jarvis event.
+let listeningAnswerIdentity: string | null = null;
+function syncListenButton(button: HTMLButtonElement): void {
+  const active = button.dataset.listenIdentity === listeningAnswerIdentity;
+  button.setAttribute('aria-pressed', String(active));
+  button.title = t(active ? 'Stop listening' : 'Listen');
+  button.setAttribute('aria-label', t(active ? 'Stop listening' : 'Listen'));
+}
 let visible = false;
 
 let sessions: SessionSummary[] = [];
@@ -201,6 +214,7 @@ let archiveAppendQueued = false;
 let archiveLoadedOlder = false;
 let pressure = new Map<string, TokenPressure>();
 let sessionTotal = 0;
+let automationTotal = 0;
 let sessionPageCursor: { updatedAt: number; id: string } | null = null;
 let sessionPageLoading = false;
 /** True after the user has explicitly paged beyond the newest page. */
@@ -365,6 +379,48 @@ const projectVisibleCounts = new Map<string, number>();
 function projectGroup(id: string | null | undefined): string | null {
   return id && !projects.find(project => project.id === id)?.ungrouped ? id : null;
 }
+/** A native durable ChatGPT session can resume or branch in a different provider chat. */
+function rowCanContinueInNewChat(summary: SessionSummary): boolean {
+  return !!summary.conversationId && NATIVE_ID.test(summary.conversationId) && !summary.temporaryChat &&
+    !isApiConversationId(summary.conversationId) && summary.origin?.kind !== 'worker' && summary.origin?.kind !== 'helper';
+}
+
+async function compactFromChatMenu(summary: SessionSummary): Promise<void> {
+  await run(api.compactSession(summary.id));
+  if (selectedId === summary.id) void refreshSessionControls();
+}
+
+async function handoffChatToNewChat(summary: SessionSummary): Promise<void> {
+  const controls = await run(api.getSessionControls(summary.id));
+  if (!controls) return;
+  if (controls.lastSummary) {
+    const resumed = await run(api.resumeFromHandoff(summary.id, controls.lastSummary.handoffId, controls.lastSummary.ticket));
+    if (resumed) toast(t('Opening a new chat with the saved summary'));
+    return;
+  }
+  const saved = await run(api.getHandoff(summary.id));
+  if (!saved) { toast(t('This summary can no longer be used. Start Compact & Resume again.')); return; }
+  const resumed = await run(api.resumeFromHandoff(summary.id, saved.id));
+  if (resumed) toast(t('Opening a new chat with the saved summary'));
+}
+
+/** Only branch a native response recorded against this chat's current provider conversation. */
+async function forkChatFromMenu(summary: SessionSummary): Promise<void> {
+  const detail = await run(api.getSession(summary.id, { limit: 1000 }));
+  if (!detail) return;
+  const current = sessions.find(row => row.id === summary.id);
+  if (!current || current.conversationId !== summary.conversationId ||
+      detail.summary?.conversationId !== current.conversationId) return;
+  const reply = [...detail.events].reverse().find(event =>
+    event.kind === 'assistant_message' && !!event.messageId &&
+    !!branchPointFor(current, event.messageId, event.conversationId));
+  const branch = reply?.kind === 'assistant_message' ? branchPointFor(current, reply.messageId, reply.conversationId) : null;
+  if (!branch) {
+    toast(t('ChatGPT did not offer Branch in new chat for that reply. Open the original chat, then try again.'));
+    return;
+  }
+  selectNewChat(projectGroup(summary.projectId), branch);
+}
 /** The row's "⋯" button as the sidebar holds it now; repaints replace it. */
 function rowMenuButton(owner: string): HTMLElement | null {
   return [...document.querySelectorAll<HTMLElement>('[data-row-menu]')].find(button => button.dataset.rowMenu === owner) ?? null;
@@ -372,6 +428,7 @@ function rowMenuButton(owner: string): HTMLElement | null {
 
 /** Projects whose color or removal is being saved: their choices wait for the answer. */
 const savingProjectColor = new Set<string>();
+const renamingProjects = new Set<string>();
 const removingProject = new Set<string>();
 
 /** A project's menu, including New chat; the row keeps the same action as an inline shortcut. */
@@ -403,6 +460,8 @@ function projectMenuItems(id: string): RowMenuItem[] {
     // Chat Marks: a CLIProxy chat that belongs to this project.
     ...(project ? deps.projectChatItems?.(project.id) ?? [] : []),
     ...(newTerminal ? [newTerminal] : []),
+    { action: 'rename-project', icon: 'i-edit', label: () => t('Rename'),
+      disabled: renamingProjects.has(id), run: () => void renameProjectInSidebar(id) },
     ...(project?.remoteProfile ? [{ action: 'mirror-pull', icon: 'i-folder', label: () => t('Download from SSH profile (SFTP)…'),
       run: () => void syncRemoteMirror(project.id, 'pull') }, { action: 'mirror-push', icon: 'i-folder', label: () => t('Upload to SSH profile (SFTP)…'),
       run: () => void syncRemoteMirror(project.id, 'push') }] satisfies RowMenuItem[] : []),
@@ -547,6 +606,22 @@ async function saveProjectColor(id: string, choice: ProjectColor | null): Promis
     projects = projects.map(row => row.id === id ? updated : row);
     paintSessions();
   } finally { savingProjectColor.delete(id); }
+}
+
+async function renameProjectInSidebar(id: string): Promise<void> {
+  const project = projects.find(row => row.id === id && !row.ungrouped);
+  if (!project || renamingProjects.has(id)) return;
+  renamingProjects.add(id);
+  try {
+    const answer = await askFields(t('Rename'), [{ label: t('Project name'), value: project.name }]);
+    const name = answer?.[0]?.trim();
+    if (!name || name === project.name) return;
+    const updated = await run(api.renameProject(id, name));
+    if (!updated) return;
+    ++sessionsLoadGeneration;
+    projects = projects.map(row => row.id === id ? updated : row);
+    paintSessions();
+  } finally { renamingProjects.delete(id); }
 }
 
 const savingProjectShield = new Set<string>();
@@ -1104,6 +1179,7 @@ let blockedChats = new Set<string>();
  * like `blockedChats`; only the main process can tell either.
  */
 let approvalChats = new Set<string>();
+let approvalNotices: Array<{ conversationId: string; sessionId: string; cardId: string | null }> = [];
 let stoppedChats = new Set<string>();
 /** Exact conversations explicitly allowed while strict chat allowlisting is enabled. */
 let trustedChats = new Set<string>();
@@ -1122,13 +1198,6 @@ let changedTranscripts: { all: boolean; ids: Set<string> } = { all: false, ids: 
 let detailStamp: { updatedAt: number; events: number } | null = null;
 let toolActivityTimer: number | undefined;
 let sessionsLoadGeneration = 0;
-/** The newest whole-catalog read still running. Scheduled-list navigation waits for it before
- * deciding that a target is outside the newest page, so opening a chat never races showTab's load. */
-let sessionsLoadPromise: Promise<void> | null = null;
-/** One exact summary fetched to open a chat outside the newest catalog page. It stays alongside
- * that page while selected; this is not pagination and therefore must not set loadedOlderSessions. */
-let selectedCatalogFallback: SessionSummary | null = null;
-let scheduledOpenGeneration = 0;
 let detailLoadGeneration = 0;
 let handoffLoadGeneration = 0;
 
@@ -1261,8 +1330,19 @@ function sessionBadges(summary: SessionSummary): Badge[] {
   else if (!agent && workerReportedFinish(summary)) badges.push(AGENT_BADGE.sleeping);
   else if (sessionWorking(summary)) badges.push(AGENT_BADGE.active);
   else if (agent && agent.role !== 'prime') badges.push(AGENT_BADGE[agent.state]);
+  if (summary.automation) {
+    badges.push({ text: automationLabel(summary.automation), tone: '' });
+    const { nextRunAt } = summary.automation;
+    if (nextRunAt) badges.push({ text: `Next ${new Date(nextRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, tone: '' });
+  }
   if (newResponse(summary)) badges.push({ text: 'New response', tone: 'is-unseen' });
   return badges;
+}
+
+function automationLabel(automation: NonNullable<SessionSummary['automation']>): string {
+  const state = automation.status === 'paused' ? t('Paused') : automation.running ? t('Running') : t('Waiting');
+  const kind = automation.kind === 'goal' ? t('Goal') : automation.kind === 'loop' ? t('Loop') : t('Schedule');
+  return `${kind} · ${state}`;
 }
 
 /** The row's New response badge: a finished reply not yet seen on this device. A chat working again shows its spinner instead. */
@@ -1309,8 +1389,9 @@ function draftedChat(summary: SessionSummary): boolean { return summary.id !== s
 
 /** A row's tooltip: its name, then `state` when a card says more than its badges, then the badges and its age. */
 function sessionRowTitle(summary: SessionSummary, pinned: boolean, badges: Badge[], state: string[] = []): string {
-  return [shownSessionTitle(summary), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
-    ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · ');
+  // The list shows only a `[ref]`; the full title and the chat's ids are here, on their own lines.
+  return [[shownSessionTitle(summary), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
+    ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · '), ...sessionIdLines(summary)].join('\n');
 }
 
 function sessionRow(summary: SessionSummary): HTMLElement {
@@ -1330,10 +1411,22 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   if (type) top.append(chatTypeMark(type, 'sess-type'));
   if (renaming?.id === summary.id) top.append(renameField(summary));
   else {
-    const title = el('b', '', () => shownSessionTitle(summary)); title.dir = 'auto';
+    const title = el('b', '', () => sidebarSessionTitle(summary)); title.dir = 'auto';
     // Double-click names the chat, like the pencil does (#1107).
     if (summary.conversationId) title.addEventListener('dblclick', (event) => { event.stopPropagation(); startRename(summary); });
     top.append(title);
+  }
+  if (summary.mixedEngine) {
+    const mark = el('span', 'sess-mixed-tag', () => t(summary.mixedHeld ? 'Mixed mode transfer is paused.' : 'Mixed mode on'));
+    mark.title = t(summary.mixedHeld ? 'Mixed mode transfer is paused.' : 'Mixed mode on');
+    top.append(mark);
+  }
+  if (summary.automation) {
+    const automationTag = el('span', 'sess-automation-badge', () => automationLabel(summary.automation!));
+    automationTag.title = summary.automation.nextRunAt
+      ? `${automationLabel(summary.automation)} · ${t('Next')} ${new Date(summary.automation.nextRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+      : automationLabel(summary.automation);
+    top.append(automationTag);
   }
   const badges = sessionBadges(summary);
   const pinned = pinnedChat(summary);
@@ -1467,8 +1560,17 @@ function sessionRow(summary: SessionSummary): HTMLElement {
       { action: 'share', icon: 'i-globe', label: () => t('Share as web page'),
         title: () => t('Save this chat as one web page file to send to anyone. You see the page before it is saved.'), run: () => openSharePage(summary.id) }
     );
+    if (rowCanContinueInNewChat(summary)) items.push(
+      { action: 'compact-resume', icon: 'i-copy', separated: true, label: () => t('Compact & resume'),
+        run: () => void compactFromChatMenu(summary) },
+      { action: 'handoff-new-chat', icon: 'i-arrow-right', label: () => t('Open a new chat with this summary'),
+        title: () => t('If Compact & Resume stops after ChatGPT wrote its summary, open the new chat with that summary instead of starting over.'),
+        run: () => void handoffChatToNewChat(summary) },
+      { action: 'fork-new-chat', icon: 'i-git-branch', label: () => t('Branch in new chat'),
+        title: () => t('Branch in new chat'), run: () => void forkChatFromMenu(summary) }
+    );
     // #1826: a chat sends its own message at set times; workers are started by their prime, never on a clock.
-    if (summary.origin?.kind !== 'worker' && !!summary.conversationId) {
+    if (summary.origin?.kind !== 'worker') {
       items.push({ action: 'schedule', icon: 'i-clock', label: () => t('Schedule…'), title: () => t('Send a message into this chat at set times'),
         run: () => void scheduleDialog?.open(summary.id, summary.id === selectedId ? $<HTMLTextAreaElement>('chatInput').value : '') });
     }
@@ -1523,6 +1625,11 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   }
   // Chat Marks: an API chat has no ChatGPT page to open or link, and no tool calls to block or trust.
   if (isApiConversationId(summary.conversationId)) items.splice(0, items.length, ...items.filter(item => !['open', 'copy-link', 'block', 'trust'].includes(item.action)));
+  // The ids are shown in the row's tooltip; these copy them (the tooltip itself cannot be clicked).
+  items.push({ action: 'copy-id', icon: 'i-copy', separated: true, label: () => t('Copy chat ID'), title: () => t('Copy this chat\'s Chat Marks id'),
+    run: async () => { if (await run(api.writeClipboard(summary.id))) toast(t('Chat ID copied')); } });
+  if (summary.conversationId) items.push({ action: 'copy-chatgpt-id', icon: 'i-copy', label: () => t('Copy ChatGPT chat ID'), title: () => t('Copy this chat\'s ChatGPT conversation id'),
+    run: async () => { if (await run(api.writeClipboard(summary.conversationId!))) toast(t('Chat ID copied')); } });
   items.push(remove);
   const more = el('button', 'btn row-menu-button sess-menu') as HTMLButtonElement;
   more.type = 'button'; more.dataset.rowMenu = owner; more.append(icon('i-more-vertical'));
@@ -1754,7 +1861,9 @@ function renameField(summary: SessionSummary): HTMLInputElement {
   field.dir = 'auto';
   field.value = renaming!.value;
   ui(field, 'aria-label', () => t("Name for this chat"));
-  ui(field, 'placeholder', () => t("Leave empty to use ChatGPT's title"));
+  // A seat's chat falls back to the seat's own title, not to ChatGPT's.
+  const seated = summary.titleSource === 'seat' || summary.autoTitle?.source === 'seat';
+  ui(field, 'placeholder', () => seated ? t("Leave empty to use the seat title") : t("Leave empty to use ChatGPT's title"));
   const own = (): boolean => renaming?.id === summary.id;
   // The row selects on click and starts a drag on pointer down; typing in its name does neither.
   for (const type of ['click', 'dblclick', 'pointerdown', 'mousedown']) field.addEventListener(type, (event) => event.stopPropagation());
@@ -1847,7 +1956,23 @@ async function deleteSession(id: string): Promise<void> {
   await loadSessions();
 }
 
+async function stopAutomationForChat(summary: SessionSummary): Promise<boolean> {
+  if (isApiConversationId(summary.conversationId)) {
+    if (!await run(api.apiChatAutomation(summary.id, 'stop'))) return false;
+    if (summary.activeTurnId && !await run(api.apiChatStop(summary.id))) return false;
+    return true;
+  }
+  if (summary.activeTurnId) return !!await run(api.stopSessionTurn(summary.id, summary.activeTurnId));
+  return !!await run(api.setSessionAutomation(summary.id, 'off'));
+}
+
 async function changeArchiveStatus(id: string, archived: boolean): Promise<void> {
+  const summary = sessions.find(row => row.id === id) ?? archivedSessions.find(row => row.id === id);
+  if (archived && summary?.automation && ['active', 'paused'].includes(summary.automation.status)) {
+    const kind = summary.automation.kind === 'goal' ? 'Goal' : summary.automation.kind === 'loop' ? 'Loop' : 'Schedule';
+    if (!window.confirm(t('{0} is active for this chat. Stop it and archive the chat?', [kind]))) return;
+    if (!await stopAutomationForChat(summary)) return;
+  }
   const result = await run(api.archiveSession(id, archived));
   if (!result) return;
   if (archived) {
@@ -1968,44 +2093,13 @@ function requestSelectedTabFollow(id: string | null): void {
  * explicit refreshes keep `'reread'`. Pushes are consumed after the list arrives, so the
  * detail read that follows always starts after every write they announced.
  */
-async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
+async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
   const generation = ++sessionsLoadGeneration;
   const [list, catalog] = await Promise.all([run(api.listSessions({ limit: SESSION_PAGE_SIZE })), run(api.listProjects())]);
   if (!list || generation !== sessionsLoadGeneration) return;
   const changed = changedTranscripts;
   changedTranscripts = { all: false, ids: new Set() };
   if (catalog) projects = catalog;
-  let fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
-  let fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
-  const present = new Set(list.sessions.map(row => row.id));
-  if (fallbackId && !present.has(fallbackId)) {
-    // A bounded page is not authoritative for a selected chat fetched from another
-    // surface. Verify that exact id before dropping it; only a confirmed missing-session
-    // response is deletion, while an IPC error or unreadable summary keeps the last known row.
-    const fallbackSelectionGeneration = selectionGeneration;
-    let verification: Awaited<ReturnType<typeof api.getSession>> | null = null;
-    try { verification = await api.getSession(fallbackId, { limit: 1 }); } catch { /* Keep the last known summary. */ }
-    if (generation !== sessionsLoadGeneration) return;
-    if (selectionGeneration !== fallbackSelectionGeneration) {
-      // The user may have selected another chat while the exact-id read was in flight.
-      // Rebase the fallback on the current selection; never apply the old result to it.
-      fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
-      fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
-    } else if (selectedId === fallbackId && selectedCatalogFallback?.id === fallbackId) {
-      if (verification?.ok && verification.data?.summary) {
-        fallbackToKeep = verification.data.summary;
-        selectedCatalogFallback = fallbackToKeep;
-      } else if (verification && !verification.ok && verification.error === 'Session not found') {
-        fallbackToKeep = null;
-        selectedCatalogFallback = null;
-      }
-    } else fallbackToKeep = null;
-  }
-  if (fallbackId && present.has(fallbackId)) {
-    fallbackToKeep = list.sessions.find(row => row.id === fallbackId) ?? fallbackToKeep;
-    if (fallbackToKeep) selectedCatalogFallback = fallbackToKeep;
-  }
-  const fallbackWasDropped = fallbackId !== null && !present.has(fallbackId) && fallbackToKeep === null;
   // Once older pages have been requested, a hot refresh only replaces/updates the newest page.
   // Throwing the older rows away here would make scrolling history vanish every 400 ms while a
   // live chat is recording. Before pagination begins, replacing the first page is cheaper and
@@ -2014,28 +2108,27 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     // This page is authoritative for its covered range, including withdrawn openings.
     // Keep older pages, but do not merge a deleted newest row back into the sidebar.
     const oldest = list.sessions.at(-1);
-    sessions = sessions.filter(row => {
-      if (row.id === fallbackId && fallbackWasDropped) return false;
-      if (row.id === fallbackToKeep?.id) return true;
-      return present.has(row.id) || (!!list.nextCursor && !!oldest &&
-        (row.updatedAt < oldest.updatedAt || (row.updatedAt === oldest.updatedAt && row.id < oldest.id)));
-    });
+    const present = new Set(list.sessions.map(row => row.id));
+    sessions = sessions.filter(row => present.has(row.id) || (!!list.nextCursor && !!oldest &&
+      (row.updatedAt < oldest.updatedAt || (row.updatedAt === oldest.updatedAt && row.id < oldest.id))));
     mergeSessionRows(list.sessions);
-    if (fallbackToKeep && !present.has(fallbackToKeep.id)) mergeSessionRows([fallbackToKeep]);
   }
   else {
     sessions = list.sessions;
     sessionPageCursor = list.nextCursor ?? null;
-    // A selected chat opened from a global surface can sit outside this newest page. Keep that
-    // exact fetched summary mounted without pretending the user paged older history.
-    if (fallbackToKeep && !present.has(fallbackToKeep.id)) mergeSessionRows([fallbackToKeep]);
   }
   sessionTotal = typeof list.total === 'number' ? list.total : list.sessions.length;
+  automationTotal = list.automationCount ?? list.sessions.filter(row => row.automation && ['active', 'paused'].includes(row.automation.status)).length;
+  const globalCount = $('automationGlobalCount');
+  globalCount.hidden = automationTotal === 0;
+  globalCount.textContent = String(automationTotal);
+  globalCount.title = t('{0} chats with active or paused automation', [automationTotal]);
   activeId = list.activeId;
   // Whole-set replacement on every page, older pages included: a block belongs to a
   // conversation, not to whichever page happened to carry its row.
   blockedChats = new Set(list.blocked);
   approvalChats = new Set(list.approval);
+  approvalNotices = list.approvalNotice ?? [];
   stoppedChats = new Set(list.recoveryStopped);
   trustedChats = new Set(list.trusted ?? []);
   if (loadedOlderSessions) {
@@ -2048,8 +2141,11 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
       selectedId = null;
       detailFor = null;
       detailCursor = null;
-      requestSelectedTabFollow(null);
     }
+    selectedId = null;
+    detailFor = null;
+    detailCursor = null;
+    requestSelectedTabFollow(null);
   }
   paintSessions();
   chatSearch?.refresh();
@@ -2059,20 +2155,6 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
       row?.updatedAt !== detailStamp?.updatedAt || row?.events !== detailStamp?.events) await loadDetail();
   else void refreshSessionControls();
   void refreshInputQueue();
-}
-
-function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
-  const read = readSessions(detail);
-  let tracked: Promise<void>;
-  tracked = read.finally(() => { if (sessionsLoadPromise === tracked) sessionsLoadPromise = null; });
-  sessionsLoadPromise = tracked;
-  return tracked;
-}
-
-/** Wait for the catalog read that was current when navigation began. A later session-change read
- * must not starve navigation; selectedCatalogFallback keeps the fetched target through it. */
-async function awaitCurrentSessionsLoad(): Promise<void> {
-  await (sessionsLoadPromise ?? loadSessions());
 }
 
 async function loadMoreSessions(): Promise<void> {
@@ -2088,6 +2170,7 @@ async function loadMoreSessions(): Promise<void> {
     sessionPageCursor = page.nextCursor;
     blockedChats = new Set(page.blocked);
     approvalChats = new Set(page.approval);
+    approvalNotices = page.approvalNotice ?? [];
     stoppedChats = new Set(page.recoveryStopped);
     trustedChats = new Set(page.trusted ?? []);
     for (const entry of page.pressure) pressure.set(entry.id, entry);
@@ -3338,11 +3421,14 @@ async function openBranchSource(sessionId: string, messageId: string): Promise<v
 }
 
 /** The reply a new chat may branch from: a native reply in a chat ChatGPT knows, never a worker's. */
-function branchPoint(messageId: string | undefined): typeof newChatBranch {
-  const source = sessions.find(row => row.id === selectedId);
+function branchPointFor(source: SessionSummary | undefined, messageId: string | undefined, messageConversationId: string | null | undefined): typeof newChatBranch {
   if (!source || !messageId || !NATIVE_ID.test(messageId) || !source.conversationId || !NATIVE_ID.test(source.conversationId)) return null;
   if (source.origin?.kind === 'worker' || source.origin?.kind === 'helper') return null;
+  if (messageConversationId !== source.conversationId) return null;
   return { sessionId: source.id, conversationId: source.conversationId, messageId, title: shownSessionTitle(source) };
+}
+function branchPoint(messageId: string | undefined, messageConversationId: string | null | undefined): typeof newChatBranch {
+  return branchPointFor(sessions.find(row => row.id === selectedId), messageId, messageConversationId);
 }
 
 /** Repaint once at the nearest activity-window boundary; no polling clock is needed. */
@@ -3960,6 +4046,22 @@ function applyUserRequests(sessionId: string | null, requests: UserRequestView[]
  */
 let controlsAskedAt = 0;
 const RUNNING_CONTROLS_RECHECK_MS = 20_000;
+function paintChatAutomationStatus(kind: string, status: string, nextRunAt: number | null, running: boolean): void {
+  const badge = $('chatAutomationBadge'), stop = $<HTMLButtonElement>('chatAutomationStop');
+  if (kind === 'off' || status === 'off' || status === 'done' || status === 'stopped') {
+    badge.hidden = true; stop.hidden = true; badge.textContent = ''; return;
+  }
+  const state = status === 'paused' ? t('Paused') : running ? t('Running') : t('Waiting');
+  const label = kind === 'goal' ? t('Goal') : kind === 'loop' ? t('Loop') : t('Schedule');
+  badge.hidden = false;
+  badge.textContent = `${label} · ${state}${nextRunAt ? ` · ${t('Next')} ${new Date(nextRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}`;
+  badge.className = `chat-automation-badge is-${status === 'paused' ? 'paused' : running ? 'running' : 'waiting'}`;
+  stop.hidden = false;
+  stop.disabled = false;
+  stop.textContent = t('Stop');
+  stop.dataset.sessionId = selectedId ?? '';
+}
+
 async function refreshSessionControls(): Promise<void> {
   const id = selectedId, generation = ++controlsGeneration;
   const askedAt = controlsAskedAt = Date.now();
@@ -3976,7 +4078,7 @@ async function refreshSessionControls(): Promise<void> {
     clearSummaryOffer();
   }
   paintAutomationSwitch();
-  if (!id) { controlledSessionId = null; controlledTurnId = null; controlledHeldTurnId = null; controlledPageless = false; paintDeliveryControls(); menu.hidden = false;
+  if (!id) { controlledSessionId = null; controlledTurnId = null; controlledHeldTurnId = null; controlledPageless = false; paintChatAutomationStatus('off', 'off', null, false); paintDeliveryControls(); menu.hidden = false;
     $<HTMLTextAreaElement>('sessionObjective').disabled = false;
     paintTaskActions();
     for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
@@ -3984,8 +4086,15 @@ async function refreshSessionControls(): Promise<void> {
   const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === id && ['queued', 'browser'].includes(row.state));
   // Chat Marks: an API chat has no ChatGPT controls; its executor says whether a turn runs (Send becomes Stop).
   const apiChat = sessions.find(row => row.id === id);
-  const apiTurn = apiChat && isApiConversationId(apiChat.conversationId) ? await api.apiChatChatSettings(id).then(reply => reply.ok && reply.data.running ? apiChat.activeTurnId ?? `api:${id}` : null, () => null) : undefined;
+  const apiSession = !!apiChat && isApiConversationId(apiChat.conversationId);
+  const [apiSettings, apiAutomation] = apiSession ? await Promise.all([
+    api.apiChatChatSettings(id).catch(() => null), api.apiChatAutomation(id).catch(() => null)
+  ]) : [null, null];
+  const apiTurn = apiSession ? (apiSettings?.ok && apiSettings.data.running ? apiChat!.activeTurnId ?? `api:${id}` : null) : undefined;
   if (generation !== controlsGeneration || id !== selectedId) return;
+  const apiAutomationView = apiAutomation?.ok ? apiAutomation.data : null;
+  if (apiSession) paintChatAutomationStatus(apiAutomationView?.kind ?? 'off', apiAutomationView?.status ?? 'off', apiAutomationView?.nextRunAt ?? null, apiAutomationView?.running ?? false);
+  else paintChatAutomationStatus('off', 'off', null, false);
   if (!sessions.find(row => row.id === id)?.conversationId || apiTurn !== undefined) {
     controlledSessionId = id; controlledSelection = selectionGeneration; controlledTurnId = apiTurn ?? null; controlledHeldTurnId = null;
     controlledCanInject = false; controlledCanSendDirectly = false; controlledQueueAtFinish = false;
@@ -4005,6 +4114,7 @@ async function refreshSessionControls(): Promise<void> {
   const controls = await run(api.getSessionControls(id));
   if (generation !== controlsGeneration || id !== selectedId) return;
   renderAgentPlan(planHost, id, controls?.plan ?? null);
+  paintChatAutomationStatus(controls?.automation ?? 'off', controls?.automation === 'off' ? 'off' : 'active', controls?.goalWait?.until ?? null, !!controls?.activeTurnId);
   // A failed read is not an empty list: keep the last view instead of calling steps gone (CodeRabbit on #2049).
   if (controls) applyUserRequests(id, controls.userRequests ?? [], askedAt);
   controlledSessionId = id;
@@ -4066,6 +4176,7 @@ async function refreshSessionControls(): Promise<void> {
     ? t("ChatGPT has not written the summary for 15 minutes. The last saved summary can continue the work in a new chat.") : '');
   $('resumeLastSummary').hidden = !lastSummary;
   $('resumeLastSummary').dataset.handoffId = lastSummary?.handoffId ?? '';
+  $('resumeLastSummary').dataset.ticket = lastSummary ? JSON.stringify(lastSummary.ticket) : '';
   $<HTMLButtonElement>('resumeLastSummary').disabled = summaryActions.has(id);
   $('contextMeter').toggleAttribute('data-attention', !!lastSummary);
   // The saved-summary offer is announced once, by the notice: the popover's status line shows the same words
@@ -5399,30 +5510,66 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const actions = el('div', 'approval-card-actions');
   const status = el('p', 'approval-card-status');
   status.hidden = true;
+  const denialReason = el('p', 'approval-card-status');
+  denialReason.hidden = true;
   const nativeOptions = el('p', 'approval-card-status', () => t('For other approval options, continue in ChatGPT if they are available there.'));
+  const blanket = el('div', 'approval-card-blanket');
+  const blanketStatus = el('p', 'approval-card-status');
+  const chatGrant = el('button', 'btn btn-quiet', () => t('Approve all in this chat')) as HTMLButtonElement;
+  const taskGrant = el('button', 'btn btn-quiet', () => t('Until this task ends')) as HTMLButtonElement;
+  const timedGrant = el('button', 'btn btn-quiet', () => t('For 4 hours')) as HTMLButtonElement;
+  const seatGrant = el('button', 'btn btn-quiet', () => t('For the confirmed Company seat (4 hours)')) as HTMLButtonElement;
+  const persistentGrant = el('button', 'btn btn-quiet', () => t('4 hours, including after restart (confirm)')) as HTMLButtonElement;
+  chatGrant.type = taskGrant.type = timedGrant.type = seatGrant.type = persistentGrant.type = 'button';
+  blanket.append(el('p', 'approval-card-status', () => t('Optional temporary approval. Every new card is checked again; CEO-only actions are never covered.')),
+    chatGrant, taskGrant, timedGrant, persistentGrant, seatGrant, blanketStatus);
   const deny = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
   const allow = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
   deny.type = allow.type = 'button';
   actions.append(deny, allow);
-  panel.append(words, actions, nativeOptions, status);
+  panel.append(words, actions, nativeOptions, blanket, status, denialReason);
   let card: ApprovalCardView | null = null;
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
     card = next;
-    if (!next) { panel.hidden = true; return; }
+    if (!next) { panel.hidden = true; denialReason.hidden = true; delete panel.dataset.cardId; return; }
     panel.hidden = false;
+    panel.dataset.cardId = next.id;
     words.replaceChildren(...next.lines.map((text, index) => el(index === 1 ? 'strong' : 'span', '', text)));
-    const pending = next.answer !== null && next.answer.outcome === null;
+    const pending = next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
     deny.disabled = pending;
     allow.disabled = pending || !next.allow;
     const outcome = next.answer?.outcome;
-    if (pending) say(() => t('Sending your answer to ChatGPT…'));
+    if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
+    else if (next.retry?.state === 'confirmed') say(() => t('Confirmed in ChatGPT'));
+    else if (next.retry?.state === 'failed') say(() => t('Not confirmed: click again'));
+    else if (pending) say(() => t('Sending your answer to ChatGPT…'));
     else if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
     else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
     else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
     else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
+    else if (next.lines.length >= 8 || next.lines.some(line => line.length >= 300) || next.lines.length === 0)
+      say(() => t('Card text may be cut off. The CEO must inspect and answer this approval manually.'));
     else if (!next.allow) say(() => t('ChatGPT does not allow it in this chat. You can only deny it.'));
     else status.hidden = true;
+    denialReason.hidden = true;
+    void api.approvalBlanketDiagnosis(sessionId, next.id).then(reply => {
+      if (!card || card.id !== next.id || !panel.isConnected || !reply.ok || !reply.data) return;
+      const labels: Record<string, string> = {
+        card_truncated: 'cartão cortado', allow_disabled: 'Allow desabilitado no ChatGPT',
+        secrets: 'segredos', disaster: 'risco de desastre', unverified_read: 'arquivo não verificado',
+        unrecognized_command: 'comando não reconhecido', ceo_policy: 'política do CEO',
+        outside_workspace: 'fora da pasta aprovada', awaiting_host: 'aguardando aceite do ChatGPT'
+      };
+      denialReason.textContent = `pediu porque: ${labels[reply.data.reason] ?? 'autorização pendente'}`;
+      denialReason.hidden = false;
+    }).catch(() => { denialReason.hidden = true; });
+    void api.approvalBlanket(sessionId).then(reply => {
+      const grant = reply.ok ? reply.data : null;
+      chatGrant.hidden = taskGrant.hidden = timedGrant.hidden = seatGrant.hidden = false;
+      taskGrant.disabled = !sessions.find(row => row.id === sessionId)?.activeTurnId;
+      blanketStatus.textContent = grant ? t('Temporary approval saved. Every new card is checked again.') : '';
+    }).catch(() => { blanketStatus.textContent = t('Temporary approval storage is unavailable.'); });
   };
   const refresh = async (): Promise<ApprovalCardView | null> => {
     const reply = await api.approvalCard(sessionId);
@@ -5462,19 +5609,90 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   };
   deny.addEventListener('click', () => void answer('deny'));
   allow.addEventListener('click', () => void answer('allow'));
+  const createGrant = async (scope: 'chat' | 'task' | 'four-hours' | 'seat', persistent = false) => {
+    const reply = await api.grantApprovalBlanket(sessionId, scope, persistent);
+    if (!reply.ok || !reply.data.ok) { blanketStatus.textContent = t('Could not save temporary approval.'); return; }
+    blanketStatus.textContent = t('Temporary approval saved. Every new card is checked again.');
+    refreshApprovalGrantsManager();
+    await refresh();
+  };
+  chatGrant.addEventListener('click', () => void createGrant('chat'));
+  taskGrant.addEventListener('click', () => void createGrant('task'));
+  timedGrant.addEventListener('click', () => void createGrant('four-hours'));
+  persistentGrant.addEventListener('click', () => void createGrant('four-hours', true));
+  seatGrant.addEventListener('click', () => void createGrant('seat'));
   void refresh();
   return panel;
 }
 
-/**
- * ChatGPT's approval card waiting in a chat that is not on screen, in the window's notices: one line
- * per chat naming it ("worker-1 waits for your approval"), with Open and the chat row's own Deny and
- * Allow once. 2026-10-22: two workers waited 85 minutes on the card while the window showed their
- * prime, whose chat said nothing; the folded workers' dot was the only sign, and the desktop notice
- * never comes while the window has focus. Lines are kept by chat, so a repaint never re-reads a card
- * or loses an answer being sent.
- */
-const approvalNoticeLines = new Map<string, HTMLElement>();
+/** A stable revocation surface independent of approval-card timeline rows. */
+let approvalGrantsRefresh: (() => void) | null = null;
+function refreshApprovalGrantsManager(): void { approvalGrantsRefresh?.(); }
+
+function paintApprovalGrantsManager(): void {
+  const host = $('timelineContent');
+  let manager = document.getElementById('approvalBlanketManager') as HTMLDetailsElement | null;
+  if (!manager) {
+    manager = document.createElement('details');
+    manager.id = 'approvalBlanketManager';
+    manager.className = 'approval-blanket-manager';
+    const heading = document.createElement('summary');
+    ui(heading, 'textContent', () => t('Manage temporary approvals'));
+    const content = el('div', 'approval-blanket-manager-list');
+    manager.append(heading, content);
+    host.prepend(manager);
+    let revision = 0;
+    approvalGrantsRefresh = () => {
+      const current = ++revision;
+      const id = selectedId;
+      if (!id || !manager?.isConnected) return;
+      void api.approvalBlankets(id).then(reply => {
+        if (revision !== current || id !== selectedId || !manager?.isConnected) return;
+        const list = manager.querySelector<HTMLElement>('.approval-blanket-manager-list');
+        if (!list) return;
+        if (!reply.ok) {
+          list.replaceChildren(el('p', 'approval-card-status', () => t('Temporary approval storage is unavailable.')));
+          return;
+        }
+        const grants = reply.data;
+        if (!grants.length) {
+          list.replaceChildren(el('p', 'approval-card-status', () => t('No active temporary approvals.')));
+          return;
+        }
+        const rows = grants.map(grant => {
+          const row = el('div', 'approval-blanket-manager-row');
+          const scope = grant.scope === 'chat' ? t('this chat') :
+            grant.scope === 'task' ? t('until this task ends') :
+            grant.scope === 'seat' ? `${t('Company seat')}: ${grant.seat}` : t('4 hours');
+          const expiration = grant.expiresAt === null ? '' : ` · ${t('Expires at {0}', [new Date(grant.expiresAt).toLocaleString(currentLanguage())])}`;
+          const revoke = el('button', 'btn btn-quiet', () => t('Revoke blanket approval')) as HTMLButtonElement;
+          revoke.type = 'button';
+          revoke.addEventListener('click', () => void (async () => {
+            revoke.disabled = true;
+            const result = await api.revokeApprovalBlanket(id, grant.id);
+            if (result.ok && result.data) refreshApprovalGrantsManager();
+            else {
+              revoke.disabled = false;
+              list.append(el('p', 'approval-card-status', () => t('Could not save temporary approval.')));
+            }
+          })());
+          row.append(el('span', 'approval-card-status', `${scope}${expiration}`), revoke);
+          return row;
+        });
+        list.replaceChildren(...rows);
+      }).catch(() => undefined);
+    };
+    manager.addEventListener('toggle', () => { if (manager?.open) refreshApprovalGrantsManager(); });
+  }
+  const current = selectedId && sessions.find(row => row.id === selectedId)?.conversationId;
+  manager.hidden = !current;
+  if (current && manager.dataset.sessionId !== selectedId) {
+    manager.dataset.sessionId = selectedId ?? '';
+    refreshApprovalGrantsManager();
+  } else if (current && manager.open) refreshApprovalGrantsManager();
+}
+
+/** Only the timeline can contain actionable approval cards; the Discreet cue is navigation-only. */
 function approvalNoticeName(summary: SessionSummary): string {
   if (summary.origin?.kind !== 'worker') return shownSessionTitle(summary);
   const parentId = summary.origin.fromSessionId;
@@ -5485,32 +5703,55 @@ function approvalNoticeName(summary: SessionSummary): string {
 function paintApprovalNotice(): void {
   const box = document.getElementById('approvalNotice');
   if (!box) return;
-  // The open chat's own row shows its card; every other waiting chat is named here.
-  const onScreen = visible && document.querySelector<HTMLElement>('.app')?.dataset.screen === 'chat' && timelineShown() ? selectedId : null;
-  const waiting = sessions.filter(row => !!row.conversationId && approvalChats.has(row.conversationId) && row.id !== onScreen);
-  // The open chat's own workers first: that is the run the person is watching.
-  const own = (row: SessionSummary) => row.origin?.kind === 'worker' && row.origin.fromSessionId === selectedId ? 0 : 1;
-  waiting.sort((a, b) => own(a) - own(b));
-  for (const [id, line] of approvalNoticeLines) if (!waiting.some(row => row.id === id)) { line.remove(); approvalNoticeLines.delete(id); }
-  for (const row of waiting) {
-    let line = approvalNoticeLines.get(row.id);
-    if (!line) {
-      line = el('div', 'approval-notice-line');
-      line.dataset.approvalSession = row.id;
-      const head = el('div', 'approval-notice-head');
-      const open = el('button', 'btn btn-quiet', () => t('Open')) as HTMLButtonElement;
-      open.type = 'button';
-      const id = row.id;
-      open.addEventListener('click', () => { deps.showChat?.(); void selectChatSession(id); });
-      head.append(icon('i-lock'), el('span', 'approval-notice-text'), open);
-      line.append(head, approvalCardPanel(row.id));
-      approvalNoticeLines.set(row.id, line);
-    }
-    const name = approvalNoticeName(row);
-    ui(line.querySelector<HTMLElement>('.approval-notice-text')!, 'textContent', () => t('{0} waits for your approval', [name]));
-    box.append(line);
-  }
-  box.hidden = waiting.length === 0;
+  const waiting = approvalNotices.filter(item => item.sessionId !== selectedId && approvalChats.has(item.conversationId) &&
+    sessions.some(row => row.id === item.sessionId && row.conversationId === item.conversationId))
+    .filter((item, index, items) => items.findIndex(other =>
+      other.sessionId === item.sessionId && other.conversationId === item.conversationId && other.cardId === item.cardId) === index);
+  const style = document.querySelector<HTMLSelectElement>('#approvalNoticeStyle')?.value === 'highlighted' ? 'highlighted' : 'discreet';
+  const key = waiting.map(item => JSON.stringify([item.sessionId, item.conversationId, item.cardId])).sort().join('|');
+  if (box.dataset.approvalKey === key && box.dataset.style === style) { box.hidden = waiting.length === 0; return; }
+  box.dataset.approvalKey = key;
+  box.dataset.style = style;
+  box.replaceChildren();
+  box.hidden = !waiting.length;
+  if (!waiting.length) return;
+  const first = waiting[0]!;
+  const row = sessions.find(item => item.id === first.sessionId)!;
+  const message = el('span', 'approval-notice-text');
+  ui(message, 'textContent', () => waiting.length === 1
+    ? t('{0} waits for your approval', [approvalNoticeName(row)]) : t('{0} approvals waiting', [waiting.length]));
+  const badge = el('span', 'approval-notice-badge', String(waiting.length));
+  badge.setAttribute('aria-label', t('{0} waiting', [waiting.length]));
+  const open = el('button', 'btn btn-quiet', () => t('Open')) as HTMLButtonElement;
+  open.type = 'button';
+  open.addEventListener('click', () => {
+    const target = { ...first }; // Freeze the card identity across asynchronous list refresh.
+    deps.showChat?.();
+    void selectChatSession(target.sessionId).then(async () => {
+      if (!target.cardId) return; // Old extensions have no exact identity to focus.
+      const selection = selectionGeneration;
+      const stillSelected = () => selectionGeneration === selection && selectedId === target.sessionId &&
+        sessions.some(row => row.id === target.sessionId && row.conversationId === target.conversationId);
+      // selectChatSession selects synchronously after loading the list, but its
+      // detail fetch is asynchronous. Never focus a prior chat's first card.
+      for (let attempt = 0; attempt < 80 && stillSelected(); attempt++) {
+        const card = target.cardId && detailFor === target.sessionId
+          ? [...$('timelineContent').querySelectorAll<HTMLElement>('.approval-wait-box .approval-card:not([hidden])')]
+            .find(panel => panel.dataset.cardId === target.cardId)
+          : null;
+        if (card) {
+          card.scrollIntoView?.({ block: 'center' });
+          card.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus({ preventScroll: true });
+          return;
+        }
+        await new Promise<void>(resolve => window.setTimeout(resolve, 50));
+      }
+      // A replaced/absent card is never substituted by another approval.
+      // Its chat remains selected for the CEO to inspect safely.
+    });
+  });
+  // Discreet style keeps a small count badge for the cards waiting, even when the text is coalesced.
+  box.append(icon('i-lock'), badge, message, open);
 }
 
 /**
@@ -6223,6 +6464,36 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       }
       if (event.progressId?.startsWith(STRICT_REFUSAL_PROGRESS_PREFIX)) return el('p', 'meta is-progress', () => trustNoticeText(event.message.text));
       if (event.source === 'app' && event.progressId?.startsWith('browser-repair:')) return el('p', 'meta is-progress', () => repairRowText(event.message.text));
+      if (event.source === 'app' && event.progressId?.startsWith(HISTORY_WAIT_PROGRESS_PREFIX)) {
+        const line = el('p', 'meta is-progress thinking-line history-wait');
+        line.append(icon('i-out', 'ico thinking-ico'), el('span', '', () => historyWaitRowText(event.message.text)));
+        const owner = context?.id ?? selectedId;
+        if (owner && historyWaitActionable(event.message.text)) {
+          const go = el('button', 'btn') as HTMLButtonElement;
+          go.type = 'button';
+          go.append(el('span', '', () => t('Continue now in a new chat')));
+          go.addEventListener('click', () => void run(api.continueWaitingChat(owner)).then(done => {
+            if (done) toast(t('Continuing this chat in a new one'));
+          }));
+          line.append(go);
+        }
+        return line;
+      }
+      if (event.source === 'app' && event.progressId?.startsWith(ACCOUNT_MIGRATION_PROGRESS_PREFIX)) {
+        const line = el('p', 'meta is-progress thinking-line account-migration');
+        line.append(icon('i-out', 'ico thinking-ico'), el('span', '', () => accountMigrationRowText(event.message.text)));
+        const owner = context?.id ?? selectedId;
+        if (owner && accountMigrationActionable(event.message.text)) {
+          const go = el('button', 'btn') as HTMLButtonElement;
+          go.type = 'button';
+          go.append(el('span', '', () => t('Continue in this account')));
+          go.addEventListener('click', () => void run(api.migrateSessionAccount(owner)).then(done => {
+            if (done) toast(t('Moving this chat to the current ChatGPT account'));
+          }));
+          line.append(go);
+        }
+        return line;
+      }
       if (!event.progressId?.startsWith(APPROVAL_PROGRESS_PREFIX)) return el('p', 'meta is-progress', event.message.text);
       // ChatGPT's own tool approval card stands in this chat's page (approval-wait.ts). The app
       // writes the English source; only the user can answer the card, so the row opens the page.
@@ -6338,7 +6609,7 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
  * cut there, so a long answer copies and exports whole; the timeline only decides where the
  * actions appear.
  */
-function answerActions(turnId: string | null, messageId?: string, answer?: { text: string; time: number }): HTMLElement {
+function answerActions(turnId: string | null, messageId?: string, answer?: { text: string; time: number; conversationId?: string | null }): HTMLElement {
   const bar = el('div', 'answer-actions');
   const sessionId = selectedId;
   // A turn's answer is named by its turn; one recorded outside any turn by its message.
@@ -6390,7 +6661,7 @@ function answerActions(turnId: string | null, messageId?: string, answer?: { tex
   menu.addEventListener('keydown', event => { if (event.key === 'Escape') { menu.open = false; trigger.focus(); } });
   bar.append(copy, menu);
   if (sessionId && messageId && NATIVE_ID.test(messageId) && answer) bar.append(bookmarkButton(sessionId, messageId, answer));
-  const branch = branchPoint(messageId);
+  const branch = branchPoint(messageId, answer?.conversationId);
   if (branch) {
     // Branch in new chat (#482): ChatGPT's own branch at this reply, made with the first message.
     const button = el('button', 'answer-action answer-branch') as HTMLButtonElement;
@@ -6398,11 +6669,28 @@ function answerActions(turnId: string | null, messageId?: string, answer?: { tex
     button.append(icon('i-git-branch'));
     ui(button, 'title', () => t('Branch in new chat')); ui(button, 'aria-label', () => t('Branch in new chat'));
     button.addEventListener('click', () => {
-      const current = branchPoint(messageId);
+      const current = branchPoint(messageId, answer?.conversationId);
       if (!current) return;
       selectNewChat(projectGroup(sessions.find(row => row.id === current.sessionId)?.projectId) ?? null, current);
     });
     bar.append(button);
+  }
+  if (sessionId && answer?.text.trim()) {
+    const listen = el('button', 'answer-action answer-listen') as HTMLButtonElement;
+    listen.type = 'button';
+    listen.append(icon('i-speaker'));
+    const identity = `${sessionId}:${messageId ?? turnId ?? answer.time}`;
+    listen.dataset.listenIdentity = identity;
+    syncListenButton(listen);
+    ui(listen, 'title', () => t(listen.getAttribute('aria-pressed') === 'true' ? 'Stop listening' : 'Listen'));
+    ui(listen, 'aria-label', () => t(listen.getAttribute('aria-pressed') === 'true' ? 'Stop listening' : 'Listen'));
+    listen.addEventListener('click', () => {
+      if (selectedId !== sessionId) return;
+      window.dispatchEvent(new window.CustomEvent('jarvis:listen-answer', { detail: {
+        identity, sessionId, text: answer.text
+      } }));
+    });
+    bar.append(listen);
   }
   return bar;
 }
@@ -6515,6 +6803,9 @@ function retainTimelinePage(source: SessionEvent[], direction: 'older' | 'newer'
   // Residency and navigation share one domain, the one the store pages by (`residenceOf`):
   // immutable origins, except that a turn's final answer lives beside its turn's end.
   source = [...source].sort((a, b) => residenceOf(a) - residenceOf(b));
+  // Under the row cap nothing is evicted either way (both directions keep every row), so the
+  // protected-row scan, which reads the layout of every painted row, can only confirm that.
+  if (source.length <= MAX_TIMELINE_ROWS) return chronological(source);
   const pane = $('chatBody');
   const edge = pane.getBoundingClientRect().top;
   const protectedKeys = new Set<string>();
@@ -7297,6 +7588,7 @@ function messageBeingWritten(): { seq: number; shown: string } | null {
 
 function paintDetail(followBottom = historyBefore === null): void {
   paintStateLine();
+  paintApprovalGrantsManager();
   paintBackgroundProcesses();
   const summary = sessions.find((s) => s.id === selectedId) ?? null;
   applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, composerSessionSelection(summary) ?? null);
@@ -7445,7 +7737,9 @@ function paintDetail(followBottom = historyBefore === null): void {
       : item.kind === 'earlier' ? earlierVersionsRow(item.fold, key) : eventRow(held ?? item.event);
     if (answerTurn || looseAnswer) built.querySelector('.said')?.append(answerActions(answerTurn,
       item.kind === 'event' && item.event.kind === 'assistant_message' ? item.event.messageId : undefined,
-      item.kind === 'event' && item.event.kind === 'assistant_message' ? { text: item.event.message.text, time: item.event.time } : undefined));
+      item.kind === 'event' && item.event.kind === 'assistant_message' ? {
+        text: item.event.message.text, time: item.event.time, conversationId: item.event.conversationId
+      } : undefined));
     if (changedFiles && answerTurn && selectedId) {
       const sessionId = selectedId;
       built.querySelector('.said')?.append(renderTurnChanges({ sessionId, turnId: answerTurn, from: turnFrom(events, answerTurn),
@@ -8691,23 +8985,24 @@ export function chatSettingsPatch(current: Config): {
     if (!Number.isFinite(raw)) return fallback;
     return Math.min(max, Math.max(min, Math.round(raw)));
   };
-  const threshold = number('autoCompactTokens', current.compaction.autoTokens, 10_000, 4_000_000);
+  const warningThreshold = number('contextWarningTokens', current.sessions.advisoryTokens, 10_000, 4_000_000);
+  const compactionThreshold = number('autoCompactTokens', current.compaction.autoTokens, 10_000, 4_000_000);
   return {
     sessions: {
       // Main enforces these invariants too. Keeping the canonical values in the complete
       // renderer snapshot prevents an old/foreign control value from being proposed at all.
       record: true,
       retainDays: 0,
-      // Both follow the single threshold above rather than being typed separately.
-      advisoryTokens: threshold,
-      limitTokens: urgentFrom(threshold),
+      // The urgent limit is derived from the independently editable warning threshold.
+      advisoryTokens: warningThreshold,
+      limitTokens: urgentFrom(warningThreshold),
       storageLimitGiB: (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(Number($<HTMLSelectElement>('recordingStorageLimit').value))
         ? Number($<HTMLSelectElement>('recordingStorageLimit').value) as RecordingStorageLimitGiB
         : current.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB
     },
     compaction: {
       auto: $<HTMLInputElement>('autoCompact').checked,
-      autoTokens: threshold,
+      autoTokens: compactionThreshold,
       handoffPrompt: $<HTMLTextAreaElement>('handoffPrompt').value.trim() || DEFAULT_HANDOFF_PROMPT,
       handoffLength: (HANDOFF_LENGTHS as readonly string[]).includes($<HTMLSelectElement>('handoffLength').value)
         ? $<HTMLSelectElement>('handoffLength').value as HandoffLength
@@ -8733,6 +9028,12 @@ export function chatSettingsPatch(current: Config): {
     },
     goal: {
       enabled: current.goal.enabled, mode: current.goal.mode,
+      loopIntervalMinutes: $<HTMLSelectElement>('goalLoopInterval').value === 'custom'
+        ? number('goalLoopIntervalCustom', current.goal.loopIntervalMinutes ?? 0, 1, 60)
+        : Number($<HTMLSelectElement>('goalLoopInterval').value),
+      idleReactivationMinutes: $<HTMLSelectElement>('goalIdleReactivation').value === 'custom'
+        ? number('goalIdleReactivationCustom', current.goal.idleReactivationMinutes ?? 720, 1, 168) * 60
+        : Number($<HTMLSelectElement>('goalIdleReactivation').value),
       includeToolCalls: $<HTMLInputElement>('goalIncludeToolCalls').checked,
       backend: $<HTMLSelectElement>('goalBackend').value as Config['goal']['backend'],
       loopBackend: $<HTMLSelectElement>('loopBackend').value as Config['goal']['loopBackend'],
@@ -8909,6 +9210,22 @@ function applyChatChecked(input: HTMLInputElement, value: boolean, previous: boo
 function applyGoal(state: AppState, previous?: Config): void {
   const { config } = state;
   applyChatChecked($<HTMLInputElement>('goalIncludeToolCalls'), config.goal.includeToolCalls === true, previous?.goal.includeToolCalls);
+  const loopInterval = config.goal.loopIntervalMinutes ?? 0;
+  const loopIntervalPresets = [0, 1, 5, 10, 15, 30, 45, 60];
+  const loopIntervalSelect = $<HTMLSelectElement>('goalLoopInterval');
+  applyChatValue(loopIntervalSelect, loopIntervalPresets.includes(loopInterval) ? String(loopInterval) : 'custom',
+    previous?.goal.loopIntervalMinutes === undefined ? undefined : String(previous.goal.loopIntervalMinutes));
+  applyChatValue($<HTMLInputElement>('goalLoopIntervalCustom'), String(loopIntervalPresets.includes(loopInterval) ? '' : loopInterval),
+    previous?.goal.loopIntervalMinutes === undefined ? undefined : String(previous.goal.loopIntervalMinutes));
+  $('goalLoopIntervalCustom').hidden = loopIntervalSelect.value !== 'custom';
+  const idleWindow = config.goal.idleReactivationMinutes ?? 720;
+  const idlePresets = [60, 240, 720, 1440, 2880, 4320, 10080];
+  const idleSelect = $<HTMLSelectElement>('goalIdleReactivation');
+  applyChatValue(idleSelect, idlePresets.includes(idleWindow) ? String(idleWindow) : 'custom',
+    previous?.goal.idleReactivationMinutes === undefined ? undefined : String(previous.goal.idleReactivationMinutes));
+  applyChatValue($<HTMLInputElement>('goalIdleReactivationCustom'), String(idlePresets.includes(idleWindow) ? '' : idleWindow / 60),
+    previous?.goal.idleReactivationMinutes === undefined ? undefined : String(previous.goal.idleReactivationMinutes / 60));
+  $('goalIdleReactivationCustom').hidden = idleSelect.value !== 'custom';
   const automation = $<HTMLSelectElement>('chatAutomation');
   automation.disabled = false;
   ui(automation, 'title', () => t("Continue this chat automatically"));
@@ -8970,6 +9287,14 @@ function applyGoal(state: AppState, previous?: Config): void {
 }
 
 function wireGoal(save: () => Promise<boolean>): void {
+  $('goalLoopInterval').addEventListener('change', () => {
+    $('goalLoopIntervalCustom').hidden = $<HTMLSelectElement>('goalLoopInterval').value !== 'custom';
+    if (!$('goalLoopIntervalCustom').hidden) $<HTMLInputElement>('goalLoopIntervalCustom').focus();
+  });
+  $('goalIdleReactivation').addEventListener('change', () => {
+    $('goalIdleReactivationCustom').hidden = $<HTMLSelectElement>('goalIdleReactivation').value !== 'custom';
+    if (!$('goalIdleReactivationCustom').hidden) $<HTMLInputElement>('goalIdleReactivationCustom').focus();
+  });
   $<HTMLTextAreaElement>('handoffPrompt').maxLength = MAX_HANDOFF_PROMPT_CHARS;
   $('handoffPromptEdit').addEventListener('click', () => {
     const panel = $('handoffPromptPanel');
@@ -9149,7 +9474,7 @@ function wireGoal(save: () => Promise<boolean>): void {
  */
 function applyAutoCompactHint(config: Config): void {
   ui($('autoCompactHint'), 'textContent', () => config.compaction.auto
-    ? t("Interrupts an active answer at this many tokens, writes a handoff, and opens a fresh chat.")
+    ? t("After a completed turn, writes a handoff and opens a fresh chat when the estimate reaches this value.")
     : t("Off — only the Compact & resume button in the ChatGPT tab compacts."));
 }
 
@@ -9166,17 +9491,21 @@ const CHAT_INPUTS = [
   'chatBrowser', 'cosBrowserMinimize', 'browserBridgePort',
   'goalIncludeToolCalls',
   'planBackend',
-  'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
+  'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'claudeNativeLoopDefault', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
   'goalBackend',
   'loopBackend',
+  'goalLoopInterval', 'goalLoopIntervalCustom',
+  'goalIdleReactivation', 'goalIdleReactivationCustom',
   'helperModel', 'helperReasoning',
   'goalReviewer',
   'autoCompact',
   'autoCompactTokens',
+  'contextWarningTokens',
   'maWorkers', 'globalMaWorkers', 'chatsAtOnce',
   'allowUnattributedCalls',
   'strictChatAllowlist',
   'recoverAgentTabs',
+  'closeIdleTabsMinutes',
   'waitForSubAgents',
   'autoWorktrees',
   'endSleepingWorkerProcesses',
@@ -9254,6 +9583,10 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
 
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
+  const closed = state.closedTabCounts;
+  $('closedTabCounts').textContent = t('Tabs closed: {0}', [
+    (closed?.archived ?? 0) + (closed?.workerFinished ?? 0) + (closed?.idle ?? 0)
+  ]);
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
   selectedTabFollow?.observe(sessions.find(row => row.id === selectedId));
@@ -9265,6 +9598,11 @@ export function chatApply(state: AppState, previous?: Config): void {
   paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
 
   applyChatChecked($<HTMLInputElement>('autoCompact'), config.compaction.auto, previous?.compaction.auto);
+  applyChatValue(
+    $<HTMLInputElement>('contextWarningTokens'),
+    String(config.sessions.advisoryTokens),
+    previous?.sessions.advisoryTokens
+  );
   applyChatValue(
     $<HTMLInputElement>('autoCompactTokens'),
     String(config.compaction.autoTokens),
@@ -9312,6 +9650,18 @@ export function chatApply(state: AppState, previous?: Config): void {
     config.multiAgent.recoverAgentTabs,
     previous?.multiAgent.recoverAgentTabs
   );
+  // A delay set outside the menu (the file, an earlier version) must survive: with no matching option the
+  // select fell back to its first one and the next save wrote that back (10 minutes became 30, 2026-11-03).
+  const idleSelect = $<HTMLSelectElement>('closeIdleTabsMinutes');
+  const idleWanted = config.ui.closeIdleTabsMinutes === null ? 'never' : String(config.ui.closeIdleTabsMinutes ?? 30);
+  if (![...idleSelect.options].some(option => option.value === idleWanted)) {
+    const option = document.createElement('option');
+    option.value = idleWanted; option.textContent = t('{0} minutes', [idleWanted]);
+    idleSelect.insertBefore(option, idleSelect.options[0] ?? null);
+  }
+  applyChatValue($<HTMLSelectElement>('closeIdleTabsMinutes'),
+    config.ui.closeIdleTabsMinutes === null ? 'never' : String(config.ui.closeIdleTabsMinutes ?? 30),
+    previous ? (previous.ui.closeIdleTabsMinutes === null ? 'never' : String(previous.ui.closeIdleTabsMinutes ?? 30)) : undefined);
   applyChatChecked(
     $<HTMLInputElement>('waitForSubAgents'),
     config.multiAgent.waitForSubAgents === true,
@@ -9421,6 +9771,7 @@ function scheduleApprovalRead(): void {
         const list = await run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
         if (!list || visible) return;
         approvalChats = new Set(list.approval);
+        approvalNotices = list.approvalNotice ?? [];
         // A waiting chat the window has not listed yet still needs its row to be named.
         const known = new Set(sessions.map(row => row.id));
         const missing = list.sessions.filter(row => !known.has(row.id) && !!row.conversationId && approvalChats.has(row.conversationId));
@@ -9625,6 +9976,7 @@ function paintPendingInputs(): void {
 }
 /** How a schedule repeats, in the chosen language: "every weekday at 09:00". */
 function repeatText(repeat: ScheduleRepeat): string {
+  if (repeat.kind === 'minutes') return tn('every {0} minute', 'every {0} minutes', repeat.every);
   if (repeat.kind === 'hours') return repeat.every === 1 ? t('every hour') : tn('every {0} hour', 'every {0} hours', repeat.every);
   // The stored wall-clock time, written the way the next time beside it is (09:00 or 9:00 AM).
   const [hour, minute] = repeat.at.split(':').map(Number) as [number, number];
@@ -10169,7 +10521,6 @@ function selectSession(id: string): void {
   // An edit belongs to its chat: leaving it gives the composer back the draft it held before.
   if (editingQuestion) endEditing(true);
   const ownerChanged = id !== selectedId;
-  if (selectedCatalogFallback?.id !== id) selectedCatalogFallback = null;
   rememberDraft();
   selectionGeneration++; chatFind?.selectionChanged(); replaceComposerDraft();
   inputQueueGeneration++;
@@ -10205,6 +10556,7 @@ function selectSession(id: string): void {
     handoffLoadGeneration++;
   }
   paintSessions();
+  paintApprovalNotice();
   if (ownerChanged) {
     paintDetail(false);
     paintHandoff();
@@ -10216,23 +10568,8 @@ function selectSession(id: string): void {
 }
 
 /** Open a chat from the global Scheduled list using the same selection path as the sidebar. */
-export async function openScheduledChat(sessionId: string): Promise<void> {
-  const opening = ++scheduledOpenGeneration;
-  const selection = selectionGeneration;
-  // showTab('chat') starts a catalog read before calling here. Let the read current at this moment
-  // settle before deciding the target is off-page; a later refresh is fenced by the fallback below.
-  await awaitCurrentSessionsLoad();
-  if (opening !== scheduledOpenGeneration || selection !== selectionGeneration) return;
-  let summary = sessions.find(row => row.id === sessionId);
-  if (!summary) {
-    const detail = await run(api.getSession(sessionId, { limit: 1 }));
-    if (opening !== scheduledOpenGeneration || selection !== selectionGeneration || !detail?.summary) return;
-    summary = detail.summary;
-    selectedCatalogFallback = summary;
-    mergeSessionRows([summary]);
-  }
-  if (opening !== scheduledOpenGeneration || selection !== selectionGeneration) return;
-  selectSession(summary.id);
+export function openScheduledChat(sessionId: string): void {
+  selectSession(sessionId);
 }
 
 function selectNewChat(projectId: string | null = null, branch: typeof newChatBranch = null): void {
@@ -10243,7 +10580,6 @@ function selectNewChat(projectId: string | null = null, branch: typeof newChatBr
   rememberDraft(); selectionGeneration++; chatFind?.selectionChanged(); replaceComposerDraft(); pendingNewInput = null;
   inputQueueGeneration++;
   $('finishQueue').replaceChildren(); $('finishQueue').hidden = true;
-  selectedCatalogFallback = null;
   newChatSelected = true; selectedId = null; selectedProjectId = projectId; detailFor = null; detailCursor = null;
   window.dispatchEvent(new window.Event('jarvis:selection'));
   requestSelectedTabFollow(null);
@@ -10267,6 +10603,10 @@ export function initChat(next: Deps): void {
   if (initialized) { deps = next; return; }
   document.addEventListener('marks:temporary-chat', () => selectTemporaryChat());
   initialized = true;
+  window.addEventListener('jarvis:listen-state', event => {
+    listeningAnswerIdentity = (event as CustomEvent<{ identity: string | null }>).detail?.identity ?? null;
+    document.querySelectorAll<HTMLButtonElement>('.answer-listen').forEach(syncListenButton);
+  });
   selectedTabFollow = createSelectedTabFollow(id => api.followSessionTab?.(id));
   sidebarCompletion = createSidebarCompletionState();
   sidebarPins = createSidebarPins();
@@ -10390,6 +10730,16 @@ export function initChat(next: Deps): void {
     select.dispatchEvent(new Event('change'));
     $<HTMLDetailsElement>('composerSettings').open = false;
     $('composerSettings').querySelector<HTMLElement>('summary')!.focus();
+  });
+  $('chatAutomationStop').addEventListener('click', async () => {
+    const button = $<HTMLButtonElement>('chatAutomationStop');
+    const id = button.dataset.sessionId;
+    if (!id || id !== selectedId || button.disabled) return;
+    button.disabled = true;
+    const summary = sessions.find(row => row.id === id);
+    const stopped = summary ? await stopAutomationForChat(summary) : false;
+    if (stopped) { await loadSessions('changed'); void refreshSessionControls(); }
+    else button.disabled = false;
   });
   $('chatAutomation').addEventListener('change', async () => {
     goalIntentGeneration++;
@@ -10522,7 +10872,9 @@ export function initChat(next: Deps): void {
     summaryActions.set(id, selection);
     button.disabled = true;
     try {
-      const resumed = await run(api.resumeFromHandoff(id, handoffId));
+      let ticket: { token: string; openedAt: number; from: string } | undefined;
+      try { ticket = button.dataset.ticket ? JSON.parse(button.dataset.ticket) : undefined; } catch { ticket = undefined; }
+      const resumed = await run(api.resumeFromHandoff(id, handoffId, ticket));
       if (resumed && selectedId === id && selectionGeneration === selection) toast(t("Opening a new chat with the saved summary"));
     } finally {
       if (summaryActions.get(id) === selection) summaryActions.delete(id);
@@ -10616,6 +10968,108 @@ export function initChat(next: Deps): void {
     const owner = composerDraftOwner();
     appendImages(owner, await run(api.chooseFiles()));
   });
+  const pasteButton = $<HTMLButtonElement>('pasteImage');
+  const captureButton = $<HTMLButtonElement>('captureScreen');
+  let captureReason: 'unsupported' | 'wayland' | 'x11-unavailable' | null = 'x11-unavailable';
+  const captureReasonLabel = () => captureReason === 'wayland' ? t('Screen capture requires Linux X11; Wayland is unsupported.') :
+    captureReason === 'unsupported' ? t('Screen capture is available only on Linux X11.') :
+    t('Linux X11 capture is unavailable. Check XTest, xwd, ffmpeg and DISPLAY.');
+  ui($('captureScreenLabel'), 'textContent', () => t('Capture screen'));
+  ui(captureButton, 'aria-label', () => t('Capture screen'));
+  let captureSupportCheck = 0;
+  const refreshCaptureSupport = async () => {
+    const check = ++captureSupportCheck;
+    const support = await api.composerCaptureSupport().catch(() => null);
+    if (check !== captureSupportCheck) return;
+    // Fail closed if a partial/older bridge answers ok without a capability payload.
+    const capability = support?.ok ? support.data : null;
+    captureReason = capability?.reason ?? 'x11-unavailable';
+    captureButton.disabled = capability?.enabled !== true || capability.reason !== null;
+    captureButton.title = captureButton.disabled ? captureReasonLabel() : t('Capture screen');
+  };
+  ui($('pasteImageLabel'), 'textContent', () => t('Paste image'));
+  ui(pasteButton, 'title', () => t('Paste image'));
+  ui(pasteButton, 'aria-label', () => t('Paste image'));
+  const hasPasteImage = async (): Promise<boolean> => {
+    const result = await api.hasClipboardImage();
+    return result.ok && result.data;
+  };
+  let pasteCheck = 0;
+  const refreshPasteImage = async (): Promise<boolean> => {
+    const check = ++pasteCheck;
+    const available = await hasPasteImage().catch(() => false);
+    if (check === pasteCheck) pasteButton.disabled = false;
+    return available;
+  };
+  $('attachmentMenu').addEventListener('toggle', () => {
+    if (($('attachmentMenu') as HTMLDetailsElement).open) {
+      void refreshPasteImage();
+      void refreshCaptureSupport();
+    }
+  });
+  pasteButton.disabled = false;
+  const importImageFiles = async (files: File[], owner: ComposerDraftOwner): Promise<void> => {
+    if (!files.length) return;
+    if (files.length + (imageDrafts.get(owner.key)?.length ?? 0) > 20) {
+      toast(t('Attach up to 20 files per message')); return;
+    }
+    appendImages(owner, await run(api.dropFiles(files)));
+  };
+  const pasteElectronImage = async (owner: ComposerDraftOwner): Promise<void> => {
+    if ((imageDrafts.get(owner.key)?.length ?? 0) >= 20) {
+      toast(t('Attach up to 20 files per message')); return;
+    }
+    const result = await run(api.readClipboardImage());
+    if (!result) {
+      toast(t('No image in the clipboard. On Linux, copied screenshots disappear when the capture app closes; use Capture screen or a clipboard manager such as Clipman.'));
+      return;
+    }
+    const bytes = result.bytes;
+    if (bytes.byteLength === 0 || bytes.byteLength > 12 * 1024 * 1024) {
+      toast(t('Pasted images must be 12 MB or smaller')); return;
+    }
+    await importImageFiles([new File([new Uint8Array(bytes)], result.name, { type: result.mime })], owner);
+  };
+  pasteButton.addEventListener('click', () => {
+    if (!pasteButton.disabled) void pasteElectronImage(composerDraftOwner());
+  });
+  captureButton.addEventListener('click', async () => {
+    if (captureButton.disabled) { toast(captureReasonLabel()); return; }
+    const owner = composerDraftOwner();
+    if ((imageDrafts.get(owner.key)?.length ?? 0) >= 20) {
+      toast(t('Attach up to 20 files per message')); return;
+    }
+    captureButton.disabled = true;
+    try {
+      const result = await run(api.captureComposerScreen());
+      if (result) await importImageFiles([new File([new Uint8Array(result.bytes)], result.name, { type: result.mime })], owner);
+    } finally {
+      void refreshCaptureSupport();
+    }
+  });
+  $<HTMLTextAreaElement>('chatInput').addEventListener('contextmenu', async event => {
+    event.preventDefault();
+    const owner = composerDraftOwner();
+    await refreshPasteImage();
+    if (!ownsComposerDraft(owner)) return;
+    openRowMenu({
+      owner: 'composer:paste', at: { x: event.clientX, y: event.clientY },
+      anchor: () => $<HTMLTextAreaElement>('chatInput'), label: () => t('Message ChatGPT'),
+      items: () => [
+        { action: 'paste-image', icon: 'i-image', label: () => t('Paste image'),
+          run: () => { void pasteElectronImage(owner); } },
+        { action: 'paste-text', icon: 'i-clipboard', label: () => t('Paste text'), run: () => {
+          void run(api.readClipboard()).then(text => {
+            if (!text || !ownsComposerDraft(owner)) return;
+            const input = $<HTMLTextAreaElement>('chatInput');
+            input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+            input.dispatchEvent(new window.Event('input', { bubbles: true }));
+            input.focus();
+          });
+        } }
+      ]
+    });
+  });
   skillPicker = initSkills({ input: $<HTMLTextAreaElement>('chatInput'), host: $('skillPicker'),
     openButton: $('composerSkills'), addButton: $('composerAddSkill'),
     selectedHost: $('composerSelectedSkills'), owner: () => `${draftKey()}:${composerDraftGeneration}`,
@@ -10657,12 +11111,37 @@ export function initChat(next: Deps): void {
     if (text) { const file = await run(api.attachText(text)); if (file) appendImages(owner, [file]); }
   });
   window.addEventListener('paste', async event => {
-    const files = Array.from(event.clipboardData?.files ?? []).filter(file => file.type.startsWith('image/'));
-    if (!files.length) return;
+    const input = $<HTMLTextAreaElement>('chatInput');
+    // Clipboard contents belong exclusively to the focused, visible chat
+    // composer. Other inputs, editors and hidden chat panels own their paste.
+    // Fence before examining files/items OR consulting Electron's clipboard.
+    if (event.target !== input || document.activeElement !== input ||
+        !input.isConnected || !input.closest('.panel.is-active') ||
+        input.closest('[hidden], [inert]')) return;
+    const data = event.clipboardData;
+    const attached = Array.from(data?.files ?? []).filter(file => file.type.startsWith('image/'));
+    const files = attached.length ? attached : Array.from(data?.items ?? [])
+      .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+      .map(item => item.getAsFile()).filter((file): file is File => file !== null);
+    const text = data?.getData?.('text/plain') ?? '';
+    if (!files.length) {
+      // Native paste owns plain text; without an image File and without text,
+      // Electron may expose an image unavailable to Chromium's DataTransfer.
+      if (text || data?.types?.includes?.('text/plain')) return;
+      event.preventDefault();
+      await pasteElectronImage(composerDraftOwner());
+      return;
+    }
     event.preventDefault();
     const owner = composerDraftOwner();
-    if (files.length + (imageDrafts.get(owner.key)?.length ?? 0) > 20) { toast(t('Attach up to 20 files per message')); return; }
-    appendImages(owner, await run(api.dropFiles(files)));
+    // A mixed clipboard payload is one paste, not a choice between its text
+    // and image. We have cancelled native insertion, so insert the text once
+    // at the current caret/selection and let the normal draft listener run.
+    if (text) {
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    }
+    await importImageFiles(files, owner);
   });
   // #1884 (Haz): files dragged over the window go to the message being written, so the composer says
   // so while they are over it: the existing composer outlined, and its own placeholder as the one-line

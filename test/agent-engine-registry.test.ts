@@ -14,11 +14,13 @@ vi.mock('../src/main/cli-modules.js', () => ({
 vi.mock('../src/main/secrets.js', () => ({
   getSecret: async () => null, hasSecret: async () => false, setSecret: async () => undefined, secretsRevision: () => 1
 }));
+vi.mock('../src/main/codex-company-fence.js', () => ({ isCompanyOwnedCodexChat: vi.fn(async () => false) }));
 
 const ledger = await import('../src/main/agent-engine/ledger.js');
 const registry = await import('../src/main/agent-engine/registry.js');
 const { chatAction, parseApiChatRequest } = await import('../src/main/api-chat/ipc.js');
 const settings = await import('../src/main/api-chat/settings.js');
+const companyFence = await import('../src/main/codex-company-fence.js');
 import type { AgentEngine } from '../src/main/agent-engine/types.js';
 import type { AgentEngineId } from '../src/shared/agent-engine.js';
 
@@ -50,10 +52,35 @@ beforeEach(() => {
   registry.resetAgentEnginesForTests();
   settings.resetApiChatSettingsForTests();
   modules.enabled.clear();
+  vi.mocked(companyFence.isCompanyOwnedCodexChat).mockResolvedValue(false);
   registry.setAgentEngineModulesForTests(async id => modules.enabled.has(id));
 });
 
 describe('agent engine registry', () => {
+  it('denies a Mixed Mode authorization without an independently confirmed native-window decision', async () => {
+    await expect(request({ action: 'mixedAuthorize', sessionId: SESSION })).rejects.toThrow(/native.*consent/i);
+  });
+  it('requires a native CEO confirmation token before a Codex chat can receive Full Access', async () => {
+    const codex = fakeEngine('codex');
+    registry.registerAgentEngine(codex);
+    modules.enabled.add('codex');
+    durable.set(ledger.API_CHAT_SESSIONS_STATE, { [SESSION]: { engine: 'codex', model: null, effort: null } });
+    const fullAccess = parseApiChatRequest({ action: 'setChatSettings', sessionId: SESSION, codexPermissions: 'full-access' });
+    await expect(chatAction(fullAccess)).rejects.toThrow(/native ceo confirmation/i);
+    await chatAction(fullAccess, undefined, SESSION);
+    expect(codex.setChatSettings).toHaveBeenCalledWith(SESSION, { codexPermissions: 'full-access' });
+    expect(() => parseApiChatRequest({ action: 'setChatSettings', sessionId: SESSION, codexPermissions: 'danger-full-access' })).toThrow();
+  });
+  it('does not persist Full Access when a Company binding appears during native consent', async () => {
+    const codex = fakeEngine('codex');
+    registry.registerAgentEngine(codex);
+    modules.enabled.add('codex');
+    durable.set(ledger.API_CHAT_SESSIONS_STATE, { [SESSION]: { engine: 'codex', model: null, effort: null } });
+    const fullAccess = parseApiChatRequest({ action: 'setChatSettings', sessionId: SESSION, codexPermissions: 'full-access' });
+    vi.mocked(companyFence.isCompanyOwnedCodexChat).mockResolvedValue(true); // binding lands while the native dialog is open
+    await expect(chatAction(fullAccess, undefined, SESSION)).rejects.toThrow(/Company-owned/i);
+    expect(codex.setChatSettings).not.toHaveBeenCalled();
+  });
   it('lists every engine in order; OpenCode, Codex and Claude are unavailable while their modules are off, MarksCode is retired and hidden', async () => {
     const engines = await request({ action: 'engines' }) as Array<{ id: string; available: boolean; enabled: boolean; hidden: boolean; terminal: string | null }>;
     expect(engines.map(engine => `${engine.id}:${engine.available}:${engine.enabled}:${engine.hidden}:${engine.terminal}`)).toEqual([

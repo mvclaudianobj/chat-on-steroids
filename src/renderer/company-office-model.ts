@@ -24,15 +24,24 @@ export function companyOfficeEmployees(snapshot:CompanySnapshot, observations:Co
     const live=companyLiveSeatState(observations,seat,snapshot.demo,now);
     const rest=companySeatView(snapshot,seat,now);
     const state=live.state;
-    const location=state==='meeting-present'?'meeting':
-      state==='working'||state==='approval-wait'||state==='shell-wait'||state==='needs-ceo'||state==='review'?'desk':
-      (rest.state==='rest-free'||rest.state==='rest-confirmed')?'rest':'desk';
     const observed=observations?.seats.find(item=>item.seat===seat);
+    const chatBound=!snapshot.demo&&observed?.source==='session'&&!!observed.sessionId;
+    // A linked chat with no *verified* current activity may be shown resting;
+    // its operational state remains unverified and grants no broker authority.
+    const visualIdle=chatBound && state==='unverified';
+    const group=ticket?.live?.batchId;
+    const coordinating=!!group && now-ticket.createdAt<=300_000 &&
+      snapshot.requests.filter(row=>row.live?.batchId===group && row.seat &&
+        row.seat!==seat && row.status!=='done').length>0;
+    const location=state==='meeting-present'||state==='review'||
+      (coordinating && (state==='working'||state==='unverified'))?'meeting':
+      state==='working'||state==='approval-wait'||state==='shell-wait'||state==='needs-ceo'?'desk':
+      (visualIdle||rest.state==='rest-free'||rest.state==='rest-confirmed')?'rest':'desk';
     const bound=!!ticket?.execution && !snapshot.demo && live.state!=='unverified' && observed?.ticketId===ticket.id &&
       observed.ownerId===ticket.id && observed.runId===ticket.execution.runId && observed.workerId===ticket.execution.workerId &&
       !!observed.sessionId && !observed.error;
     return {seat,role:ticket?.owner??COMPANY_ROLES[index%COMPANY_ROLES.length]!,ticket,
       state,source:live.source,location,restKind:location==='rest'?(rest.state==='rest-confirmed'?'rest-confirmed':'rest-free'):null,
-      sessionId:bound?observed!.sessionId??null:null};
+      sessionId:chatBound?observed!.sessionId??null:bound?observed!.sessionId??null:null};
   });
 }

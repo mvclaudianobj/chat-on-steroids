@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+const auth = vi.hoisted(() => ({ blocked: false }));
+vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelAccessBlocked: () => auth.blocked }));
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,11 +34,28 @@ function fixture(){
   return {backend,workers,messages,sent,acked,spawns:()=>spawns};
 }
 
-beforeEach(async()=>{directory=await mkdtemp(path.join(tmpdir(),'company-orchestrator-'));initCompanyStore(directory);});
+beforeEach(async()=>{auth.blocked=false;directory=await mkdtemp(path.join(tmpdir(),'company-orchestrator-'));initCompanyStore(directory);});
 afterEach(async()=>{resetCompanyStoreForTests();await rm(directory,{recursive:true,force:true});});
 
-describe('CEO -> COO -> two verified workers -> COO review',()=>{
-  it('persists a planning meeting, delegates two real broker tickets, resumes and completes only with distinct COO receipts',async()=>{
+describe('CEO -> COO -> two verified workers -> independent CTO review',()=>{
+  it('does not spawn planner after proof loss during broker status preflight', async()=>{
+    const state=fixture();
+    let release!:()=>void;
+    let entered!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const reached=new Promise<void>(resolve=>{entered=resolve;});
+    const backend:CompanyWorkerBackend={...state.backend,
+      status:async (...args)=>{entered();await gate;return state.backend.status(...args);}};
+    const id=(await mutateCompany('create',create)).requests[0]!.id;
+    const operation=createCompanyOrchestrator(backend).start(id);
+    await reached;
+    auth.blocked=true;
+    release();
+    await expect(operation).rejects.toThrow(/MarksPanel.*blocked/);
+    expect(state.spawns()).toBe(0);
+    expect((await getCompany()).requests.find(row => row.id === id)?.workflow?.planner).toBeFalsy();
+  });
+  it('persists a planning meeting, delegates two real broker tickets, resumes and completes only with distinct CTO receipts',async()=>{
     const state=fixture();
     const broker=createCompanyOrchestrator(state.backend);
     const id=(await mutateCompany('create',create)).requests[0]!.id;
@@ -67,17 +86,20 @@ describe('CEO -> COO -> two verified workers -> COO review',()=>{
     expect(parent.workflow?.handoffs.every(row=>row.state==='sent')).toBe(true);
     expect(parent.status).not.toBe('done');
     expect(state.sent).toHaveLength(2);
-    const reports=parent.workflow!.children.map((childId,index)=>({id:`coo-approval-${index}`,
-      from:chief.id,runId:chief.runId,time:Date.now(),origin:'authenticated-worker-message' as const,
+    const reviewer=parent.workflow!.reviewer!;
+    const reviewerWorker=state.workers.get(reviewer.ownerId)!;
+    expect(reviewer.role).toBe('marks-cto');
+    const reports=parent.workflow!.children.map((childId,index)=>({id:`cto-approval-${index}`,
+      from:reviewerWorker.id,runId:reviewerWorker.runId,time:Date.now(),origin:'authenticated-worker-message' as const,
       text:`COMPANY_REVIEW:${childId}:approved`}));
-    state.messages.set(id,reports);
+    state.messages.set(reviewer.ownerId,reports);
     await broker.advance(id);
     snapshot=await getCompany();parent=snapshot.requests.find(row=>row.id===id)!;
     expect(parent.status).toBe('done');
     expect(parent.workflow?.phase).toBe('done');
-    expect(parent.workflow?.children.every(childId=>snapshot.requests.find(row=>row.id===childId)?.cooConfirmation?.actor==='marks-coo')).toBe(true);
+    expect(parent.workflow?.children.every(childId=>snapshot.requests.find(row=>row.id===childId)?.cooConfirmation?.evidence.startsWith('cto:marks-cto:'))).toBe(true);
     await createCompanyOrchestrator(state.backend).advance(id); // restart-style reinitialization
-    expect(state.spawns()).toBe(3);
+    expect(state.spawns()).toBe(4);
     expect(state.sent).toHaveLength(2);
     expect(state.acked).toContain('plan-receipt');
   });

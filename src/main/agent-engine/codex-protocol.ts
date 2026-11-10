@@ -4,18 +4,20 @@
  * translation of server notifications and approval requests into engine-neutral `EngineEvent`s.
  * Pure functions only, so the shapes are tested without a Codex binary.
  *
- * Safety: no argv or parameter here ever asks for a bypass. The approval policy is `untrusted`
- * (Ask) or `on-request` (Auto), never `never`; the sandbox is `workspace-write` rooted at the
- * chat's canonical project folder, never `danger-full-access`; approvals go to the user
- * (`approvalsReviewer: "user"`), never to Codex's own auto reviewer. The server is also started
+ * Safety: no argv or parameter here asks for `approval_policy = "never"` or a CLI bypass. The
+ * approval policy is `untrusted` (Ask) or `on-request` (Auto/explicit Full Access); approvals go
+ * to the user (`approvalsReviewer: "user"`), never Codex's own auto reviewer. The server is also started
  * with safe `-c` overrides, so a user `config.toml` (or profile) that sets
  * `approval_policy = "never"`, a dangerous `sandbox_mode` or an automatic reviewer cannot apply to
  * anything this app runs, even a request that would fall back to the config defaults. Codex
  * 0.163 refuses `approval_policy = "untrusted"` as configuration ("no longer supported") and
  * exits, while each thread and turn still accepts and keeps `approvalPolicy: "untrusted"`; the
- * server's fallback is therefore `on-request`, the strictest value it still starts with.
+ * server's fallback is therefore `on-request`, the strictest value it still starts with. A chat's
+ * Full Access mode is set only by the native CEO-confirmed per-chat setting; it grants filesystem
+ * writes across the filesystem while keeping network disabled, on-request approvals, and Chat Marks' risk review.
  */
-import type { ApiChatApprovalMode, ApiChatEffort, ApiChatModel } from '../../shared/api-chat.js';
+import path from 'node:path';
+import type { ApiChatApprovalMode, ApiChatEffort, ApiChatModel, CodexPermissionMode } from '../../shared/api-chat.js';
 import type { TurnOutcome } from '../../shared/session.js';
 import type { EngineEvent, EngineFileChange, EngineToolKind } from './types.js';
 
@@ -96,30 +98,37 @@ export function codexInitializeParams(version: string): Record<string, unknown> 
   return { clientInfo: { ...CODEX_CLIENT_INFO, version }, capabilities: { experimentalApi: false, requestAttestation: false } };
 }
 
-export function codexThreadStartParams(input: { model: string | null; cwd: string; approval: ApiChatApprovalMode }): Record<string, unknown> {
+export function codexSandboxMode(mode: CodexPermissionMode | undefined): 'read-only' | 'workspace-write' {
+  return mode === 'read-only' ? 'read-only' : 'workspace-write';
+}
+
+export function codexThreadStartParams(input: { model: string | null; cwd: string; approval: ApiChatApprovalMode; permissions?: CodexPermissionMode }): Record<string, unknown> {
   return {
     ...(input.model ? { model: input.model } : {}),
     cwd: input.cwd,
     approvalPolicy: codexApprovalPolicy(input.approval),
     approvalsReviewer: 'user',
-    sandbox: 'workspace-write',
+    sandbox: codexSandboxMode(input.permissions),
     ephemeral: false
   };
 }
 
-export function codexThreadResumeParams(input: { threadId: string; cwd: string; approval: ApiChatApprovalMode }): Record<string, unknown> {
+export function codexThreadResumeParams(input: { threadId: string; cwd: string; approval: ApiChatApprovalMode; permissions?: CodexPermissionMode }): Record<string, unknown> {
   return {
     threadId: input.threadId, cwd: input.cwd, approvalPolicy: codexApprovalPolicy(input.approval),
-    approvalsReviewer: 'user', sandbox: 'workspace-write'
+    approvalsReviewer: 'user', sandbox: codexSandboxMode(input.permissions)
   };
 }
 
-export function codexSandboxPolicy(cwd: string): Record<string, unknown> {
-  return { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+export function codexSandboxPolicy(cwd: string, extraRoots: readonly string[] = [], networkAccess = false, permissions?: CodexPermissionMode): Record<string, unknown> {
+  if (permissions === 'read-only') return { type: 'readOnly', networkAccess: false };
+  const writableRoots = permissions === 'full-access' ? [path.parse(cwd).root] : [cwd, ...extraRoots];
+  return { type: 'workspaceWrite', writableRoots, networkAccess: permissions === 'full-access' ? false : networkAccess, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
 }
 
 export function codexTurnStartParams(input: {
   threadId: string; text: string; model: string | null; effort: string | null; cwd: string; approval: ApiChatApprovalMode;
+  extraWritableRoots?: string[]; allowNetwork?: boolean; permissions?: CodexPermissionMode;
 }): Record<string, unknown> {
   return {
     threadId: input.threadId,
@@ -129,7 +138,7 @@ export function codexTurnStartParams(input: {
     cwd: input.cwd,
     approvalPolicy: codexApprovalPolicy(input.approval),
     approvalsReviewer: 'user',
-    sandboxPolicy: codexSandboxPolicy(input.cwd)
+    sandboxPolicy: codexSandboxPolicy(input.cwd, input.extraWritableRoots, input.allowNetwork, input.permissions)
   };
 }
 
@@ -298,12 +307,17 @@ export function codexApprovalBinding(
   const approvalId = str(value.approvalId) ?? null;
   const reason = str(value.reason)?.slice(0, 300);
   if (method === 'item/commandExecution/requestApproval') {
-    const command = str(value.command) ?? '';
+    // Native clients may report either a shell command string or exact argv;
+    // preserve its original shape for action hashing and safe classifier checks.
+    const command = typeof value.command === 'string' ? value.command :
+      Array.isArray(value.command) && value.command.length <= 3 &&
+      value.command.every(word => typeof word === 'string' && word.length <= 2048)
+        ? [...value.command] as string[] : '';
     const cwd = str(value.cwd) ?? '';
     const action = { method, rpcId, threadId, turnId, itemId, approvalId, kind: str(value.kind) ?? 'command', command, cwd };
     return {
       rpcId, method, threadId, turnId, itemId, approvalId, action, tool: 'exec_command', kind: 'command',
-      summary: `${command || 'Run a command'}${cwd ? `\nin ${cwd}` : ''}${reason ? `\n${reason}` : ''}`, files: []
+      summary: `${Array.isArray(command) ? command.join(' ') : command || 'Run a command'}${cwd ? `\nin ${cwd}` : ''}${reason ? `\n${reason}` : ''}`, files: []
     };
   }
   const changes = (knownChanges ?? []).map(change => ({ path: change.path, kind: change.kind, movePath: change.movePath ?? null, diff: change.diff ?? null }));

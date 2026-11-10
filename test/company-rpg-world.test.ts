@@ -34,7 +34,7 @@ it('keeps six distinct worker actors and moves the SAME node through broker-conf
   expect(mark.closest('.company-rpg-offline')).not.toBeNull();
   actor.update(seats, [{ seat: 'marks1', state: 'working', source: 'broker', error: false, taskTitle:'Review the product roadmap' }], false,layout);
   expect(scene.querySelector('[data-seat="marks1"]')).toBe(mark);
-  expect(mark.closest('[data-room-key="project:website"]')).not.toBeNull();
+  expect(mark.closest('[data-room-key="common:desks"]')).not.toBeNull();
   expect(mark.querySelector('.company-rpg-task')?.textContent).toBe('Review the product roadmap');
   expect(mark.querySelector('button')?.getAttribute('aria-label')).toContain('Review the product roadmap');
   actor.update(seats, [{ seat: 'marks1', state: 'meeting-present', source: 'meeting', error: false }], false,layout);
@@ -69,6 +69,36 @@ it('retains actor identity for 30 observations and does not animate an unchanged
   expect(scene.querySelectorAll('.company-rpg-actor')).toHaveLength(1);
   expect(animate).toHaveBeenCalled();
 });
+it('renders a small native helper near its verified parent and removes it on archive',()=>{
+  const scene=host();
+  const world=createCompanyRpgWorld(scene,key=>key,()=>true);
+  const layout={projects:[{id:'tasks',title:'Tasks'}],assignments:{marks1:'tasks'},seatRoles:{marks1:'marks-coo'},areas:[],
+    helpersBySeat:{marks1:[{id:'run:worker-1',name:'Research',level:'intern' as const,state:'active'}]}};
+  const state=[{seat:'marks1',state:'working',source:'session',error:false}];
+  world.setVisible(true);world.update(['marks1'],state,false,layout);
+  const original=scene.querySelector('[data-seat="marks1"]');
+  const helperOriginal=original?.querySelector('.company-rpg-helper');
+  expect(original?.querySelectorAll('.company-rpg-helper')).toHaveLength(1);
+  expect(original?.querySelector('.company-rpg-helper')?.getAttribute('data-level')).toBe('intern');
+  expect(original?.querySelector('.company-rpg-helper')?.getAttribute('title')).toContain('Research');
+  world.update(['marks1'],state,false,layout);
+  expect(scene.querySelector('[data-seat="marks1"]')).toBe(original);
+  expect(original?.querySelector('.company-rpg-helper')).toBe(helperOriginal);
+  expect(original?.getAttribute('data-pose')).toBe('typing');
+  world.update(['marks1'],state,false,{...layout,helpersBySeat:{marks1:[{id:'run:worker-1',name:'Research',level:'intern',state:'finished',archived:true}]}});
+  expect(scene.querySelector('[data-seat="marks1"]')).toBe(original);
+  expect(original?.querySelectorAll('.company-rpg-helper')).toHaveLength(0);
+});
+it('visualizes idle linked chats at rest without manufacturing authenticated availability',()=>{
+  const scene=host();const world=createCompanyRpgWorld(scene,s=>s,()=>true);
+  world.update(['marks1'],[{seat:'marks1',state:'unverified',source:'session',error:true,visualRoom:'rest'}],false);
+  const actor=scene.querySelector('[data-seat="marks1"]')!;
+  expect(actor.closest('.company-rpg-rest')).not.toBeNull();
+  expect(actor.getAttribute('data-state')).toBe('unverified');
+  world.update(['marks1'],[{seat:'marks1',state:'review',source:'session',error:false,visualRoom:'meeting'}],false);
+  expect(scene.querySelector('[data-seat="marks1"]')).toBe(actor);
+  expect(actor.closest('.company-rpg-meeting')).not.toBeNull();
+});
 it('renders project rooms and department managers independently of worker presence, with keyboard buttons and pause', () => {
   const scene=host();
   const inspector=vi.fn(), manager=vi.fn();
@@ -76,9 +106,9 @@ it('renders project rooms and department managers independently of worker presen
   const layout={projects:[{id:'p1',title:'Project One'},{id:'p2',title:'Project Two'}],
     assignments:{marks1:'p1',marks2:'p2'},areas:[{role:'marks-coo',name:'Operations'}],seatRoles:{marks1:'marks-coo'}};
   world.update(['marks1','marks2'],[],false,layout);
-  expect(scene.querySelectorAll('.company-rpg-project')).toHaveLength(2);
+  expect(scene.querySelectorAll('[data-room-key^="project:"]')).toHaveLength(2);
   expect(scene.querySelectorAll('.company-rpg-department')).toHaveLength(1);
-  expect(scene.querySelectorAll('.company-pixel-floor')).toHaveLength(8);
+  expect(scene.querySelectorAll('.company-pixel-floor')).toHaveLength(9);
   const button=scene.querySelector<HTMLButtonElement>('.company-pixel-manager')!;
   button.click();expect(manager).toHaveBeenCalledWith('marks-coo');
   scene.querySelector<HTMLButtonElement>('[data-seat="marks1"] button')!.click();
@@ -89,3 +119,35 @@ it('renders project rooms and department managers independently of worker presen
   expect(scene.querySelector('[data-seat="marks1"]')?.getAttribute('data-state')).toBe('unverified');
   expect(scene.querySelectorAll('[data-seat="marks1"]')).toHaveLength(1);
 });
+for(const count of [10,20]){
+  it(`reserves ${count} distinct desks and stable meeting/rest slots without moving unchanged states`,()=>{
+    const scene=host();
+    const motion=vi.fn();
+    const world=createCompanyRpgWorld(scene,s=>s,()=>false,motion);
+    const seats=Array.from({length:count},(_,i)=>`marks${i+1}`);
+    const rows=seats.map(seat=>({seat,state:'working',source:'broker',error:false}));
+    world.setVisible(true);
+    world.update(seats,rows,false);
+    const desks=scene.querySelector('[data-room-key="common:desks"]')!;
+    expect(desks.querySelectorAll('.company-rpg-slot')).toHaveLength(count);
+    for(const name of ['meeting','rest','attention','offline'])
+      expect(scene.querySelector(`[data-room-key="common:${name}"]`)?.querySelectorAll('.company-rpg-slot')).toHaveLength(count);
+    const actors=new Map(seats.map(seat=>[seat,scene.querySelector(`.company-rpg-actor[data-seat="${seat}"]`)]));
+    const destinations=new Map(seats.map(seat=>[seat,actors.get(seat)?.parentElement]));
+    const previous=motion.mock.calls.length;
+    for(let i=0;i<3;i++)world.update(seats,rows,false);
+    expect(motion).toHaveBeenCalledTimes(previous);
+    for(const seat of seats){
+      expect(scene.querySelector(`.company-rpg-actor[data-seat="${seat}"]`)).toBe(actors.get(seat));
+      expect(actors.get(seat)?.parentElement).toBe(destinations.get(seat));
+    }
+    const meeting=rows.map(row=>row.seat==='marks1'?{...row,state:'review',source:'session'}:row);
+    world.update(seats,meeting,false);
+    expect(actors.get('marks1')?.closest('[data-room-key="common:meeting"]')).not.toBeNull();
+    world.update(seats,meeting,false);
+    expect(actors.get('marks1')?.closest('[data-room-key="common:meeting"]')).not.toBeNull();
+    world.update(seats,meeting.map(row=>row.seat==='marks1'?{...row,visualRoom:'rest' as const}:row),false);
+    expect(actors.get('marks1')?.closest('[data-room-key="common:meeting"]')).not.toBeNull();
+    expect(scene.querySelectorAll('.company-rpg-actor')).toHaveLength(count);
+  });
+}

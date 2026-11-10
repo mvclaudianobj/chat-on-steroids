@@ -31,7 +31,8 @@ export function paintContextMeter(session: SessionSummary | null, config: Config
   // automatic compaction acts on it, else the size the app warns about. Neither is the model's
   // own context limit, which no provider reports (#1806).
   const auto = config.compaction.auto && config.compaction.autoTokens > 0;
-  const limit = auto ? config.compaction.autoTokens : config.sessions.limitTokens;
+  const warning = config.sessions.advisoryTokens;
+  const limit = auto ? config.compaction.autoTokens : warning;
   const percent = limit > 0 ? Math.min(100, Math.round(used / limit * 100)) : 0;
   arc.setAttribute('stroke-dasharray', `${pro ? 0 : percent * 0.377} 37.7`);
   const tokens = () => new Intl.NumberFormat(currentLanguage()).format(used);
@@ -48,19 +49,19 @@ export function paintContextMeter(session: SessionSummary | null, config: Config
     : auto
       ? tn('{0} / {1} token · {2}% of the compaction point', '{0} / {1} tokens · {2}% of the compaction point', limit, [tokens(), new Intl.NumberFormat(currentLanguage()).format(limit), percent])
       : tn('{0} / {1} token · {2}% of the large-chat warning', '{0} / {1} tokens · {2}% of the large-chat warning', limit, [tokens(), new Intl.NumberFormat(currentLanguage()).format(limit), percent]),
+    !pro ? t('Large-chat warning at {0} tokens', [new Intl.NumberFormat(currentLanguage()).format(warning)]) : '',
     pro ? t('Auto-compaction off for Pro') : config.compaction.auto
       ? t('Auto-compaction at {0} tokens', [new Intl.NumberFormat(currentLanguage()).format(config.compaction.autoTokens)])
       : t('Auto-compaction off')].join('\n');
   // One fact per row: the estimate, the limit from Settings, the share, and when compaction starts.
   ui(document.getElementById('contextTokens')!, 'textContent', () => short(used));
-  // The warning size gets its own row only while it is what the ring measures; with automatic
-  // compaction on, the compaction point below already is that number.
+  // Keep the warning visible alongside the separate automatic compaction threshold.
   const limitRow = document.getElementById('contextLimit');
   const limitLabel = document.getElementById('contextLimitLabel');
   if (limitRow) {
-    limitRow.hidden = pro || auto;
+    limitRow.hidden = pro;
     if (limitLabel) limitLabel.hidden = limitRow.hidden;
-    ui(limitRow, 'textContent', () => short(limit));
+    ui(limitRow, 'textContent', () => short(warning));
   }
   ui(document.getElementById('contextPercent')!, 'textContent', () => pro ? '—' : `${percent}%`);
   ui(document.getElementById('contextThreshold')!, 'textContent', () => pro ? t('Auto-compaction off for Pro') : config.compaction.auto ? short(config.compaction.autoTokens) : t('Off'));

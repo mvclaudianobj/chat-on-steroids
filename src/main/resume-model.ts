@@ -8,6 +8,7 @@
  * Until the catalog has loaded, nothing is known yet and the source model is carried over as is.
  */
 import { getChatModels } from './chat-models.js';
+import { accountMigrationSelection } from './session/account-migration.js';
 import { logInfo } from './logger.js';
 import { resolveChatModel } from '../shared/chat-models.js';
 import type { ReasoningEffort } from '../shared/session.js';
@@ -46,6 +47,11 @@ export function wakeModelSelection(requested: { model: string | null; reasoningE
 function offeredSelection(requested: { model: string; reasoningEffort: ReasoningEffort | null } | null | undefined, which: string, what: string, target: string): Selection {
   key = which;
   if (!requested) return { model: null, reasoningEffort: null };
+  // A chat moved from another ChatGPT account takes the closest model this account offers
+  // instead of failing on one it lacks (session/account-migration.ts). A resume whose opening
+  // already fell back (no request) stays on ChatGPT's current selection above.
+  const migrated = accountMigrationSelection(which);
+  if (migrated) return { model: migrated.model, reasoningEffort: migrated.reasoningEffort };
   const catalog = getChatModels();
   if (!catalog.models.length) {
     if (catalog.state !== 'unavailable') return { model: requested.model, reasoningEffort: requested.reasoningEffort };

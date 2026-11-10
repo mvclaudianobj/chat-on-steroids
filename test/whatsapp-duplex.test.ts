@@ -325,6 +325,14 @@ describe('WhatsApp approval straight from the approval-pending notice', () => {
     expect(app.sendText.mock.calls.at(-1)![1]).toContain('Projeto Beta');
     expect(JSON.stringify(app.getState())).not.toContain('Projeto Beta');
   });
+  it('FAIL-FIRST: accepts aprovar 1 as an alias for the only currently notified pending card', async () => {
+    const app = direct();
+    const code = await app.duplex.approvalCode(sender, 'chat-beta', 'card-beta-1');
+    expect(code).toMatch(/^\d{4}$/);
+    await app.duplex.incoming(sender, 'reply-with-index', 'aprovar 1');
+    expect(app.answer).toHaveBeenCalledExactlyOnceWith('chat-beta', 'card-beta-1', 'allow');
+    expect(app.sendText.mock.calls.at(-1)![1]).toMatch(/encaminhada|Aprovado:/i);
+  });
   it('accepts commands case- and accent-insensitively, with or without the slash', async () => {
     const app = direct();
     const code = await app.duplex.approvalCode(sender, 'chat-beta', 'card-beta-1');
@@ -403,7 +411,7 @@ describe('WhatsApp approval straight from the approval-pending notice', () => {
     await app.duplex.pollApprovals();
     await app.duplex.pollApprovals();
     expect(app.sendText).toHaveBeenCalledTimes(1);
-    expect(app.sendText.mock.calls[0]![1]).toMatch(/^Aprovado no chat Projeto Beta/);
+    expect(app.sendText.mock.calls[0]![1]).toMatch(/^Aprovado: cartão no chat Projeto Beta/);
     const failed = direct({ phase: () => 'not_confirmed' });
     const again = await failed.duplex.approvalCode(sender, 'chat-beta', 'card-beta-1');
     await failed.duplex.incoming(sender, 'try', `aprovar ${again}`);

@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import path from 'node:path';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
 const secrets = new Map<string, string>();
@@ -21,6 +20,7 @@ const executor = await import('../src/main/api-chat/executor.js');
 const settings = await import('../src/main/api-chat/settings.js');
 const { enqueueInput } = await import('../src/main/session/input.js');
 const { setGoalObjectiveNow, setGoalSwitchNow } = await import('../src/main/goal.js');
+const { meshLlm } = await import('../src/main/mesh-llm.js');
 
 const encoder = new TextEncoder();
 const delta = (content: string) => ({ choices: [{ index: 0, delta: { content }, finish_reason: null }] });
@@ -75,8 +75,6 @@ afterAll(async () => {
   resetRecorderForTests();
   store.resetSessionStoreForTests();
   resetDurableForTests();
-  const brain = await import('../src/main/brain/store.js');
-  brain.configureBrainForTests(path.join(directory, 'brain-closed.sqlite'));
   await removeTempDir(directory);
 });
 
@@ -128,6 +126,8 @@ describe('API chat executor', () => {
     const brain = await import('../src/main/brain/store.js');
     const brainSettings = await import('../src/main/brain/settings.js');
     const { default: nodePath } = await import('node:path');
+    brainSettings.initBrainSettings(directory);
+    await brainSettings.loadBrainSettings();
     brain.configureBrainForTests(nodePath.join(directory, `brain-${randomUUID()}.sqlite`));
     await brain.brainSave({ content: 'The billing service is written in Go', title: 'billing' });
     const chat = await executor.createApiChat();
@@ -208,6 +208,68 @@ describe('API chat executor', () => {
     expect((await settings.apiChatStatus()).keyRequired).toBe(true);
     expect((await settings.modelAvailability('http://127.0.0.1:18081/v1')).get('claude-opus-5-5')).toMatchObject({ ok: false, error: 'HTTP 401: Missing API key' });
     expect((await settings.apiChatStatus()).recents).toEqual([]);
+  });
+
+  it('fails closed before fetch for Mesh without a token on canonical, loopback and IPv6 aliases', async () => {
+    const token = vi.spyOn(meshLlm, 'apiToken').mockReturnValue(null);
+    const fetchImpl = vi.fn(async () => sse([delta('MUST NOT BE REACHED')]));
+    secrets.set(settings.API_CHAT_KEY, 'cli-proxy-only-key');
+    try {
+      for (const endpoint of [
+        'http://127.0.0.1:9337/v1', 'http://localhost:9337/v1',
+        'http://127.1:9337/v1', 'http://2130706433:9337/v1',
+        'http://[::1]:9337/v1', 'http://[::ffff:127.0.0.1]:9337/v1',
+        'http://mesh.localhost:9337/v1'
+      ]) {
+        await settings.updateApiChatSettings({ endpoint });
+        const chat = await executor.createApiChat();
+        const { turnId, done } = await executor.sendApiChat(chat.sessionId, `No Mesh token for ${endpoint}`, fetchImpl as unknown as typeof fetch);
+        expect(await done, endpoint).toBe('failed');
+        expect(fetchImpl, endpoint).not.toHaveBeenCalled();
+        const events = await transcript(chat.sessionId);
+        expect(events.map(event => event.kind), endpoint).toEqual(['user_message', 'turn_start', 'chat_error', 'turn_end']);
+        expect(events[2], endpoint).toMatchObject({ turnId, kind: 'chat_error', message: { text: expect.stringContaining('Local Mesh-LLM is not running') } });
+        expect(events[3], endpoint).toMatchObject({ turnId, kind: 'turn_end', outcome: 'failed' });
+        expect((await executor.apiChatView(chat.sessionId)).running, endpoint).toBe(false);
+        expect((await store.getSession(chat.sessionId))?.activeTurnId, endpoint).toBeNull();
+      }
+    } finally { token.mockRestore(); }
+  });
+
+  it('does not turn a rejected Mesh credential lookup into an anonymous fetch', async () => {
+    const token = vi.spyOn(meshLlm, 'apiToken').mockImplementation(() => { throw new Error('Mesh credential unavailable'); });
+    const fetchImpl = vi.fn(async () => sse([delta('MUST NOT BE REACHED')]));
+    try {
+      await settings.updateApiChatSettings({ endpoint: 'http://[::1]:9337/v1' });
+      const chat = await executor.createApiChat();
+      const { done } = await executor.sendApiChat(chat.sessionId, 'Do not send without a Mesh token', fetchImpl as unknown as typeof fetch);
+      expect(await done).toBe('failed');
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect((await transcript(chat.sessionId)).map(event => event.kind)).toEqual(['user_message', 'turn_start', 'chat_error', 'turn_end']);
+      expect((await transcript(chat.sessionId))[2]).toMatchObject({ message: { text: expect.stringContaining('Mesh credential unavailable') } });
+    } finally { token.mockRestore(); }
+  });
+
+  it('sends only the Mesh bearer to port 9337 and only the CLIProxy key to port 8317', async () => {
+    const token = vi.spyOn(meshLlm, 'apiToken').mockReturnValue('isolated-mesh-token');
+    const fetchImpl = vi.fn(async () => sse([delta('ok')]));
+    secrets.set(settings.API_CHAT_KEY, 'isolated-cliproxy-key');
+    try {
+      for (const [endpoint, expectedKey] of [
+        ['http://[::1]:9337/v1', 'isolated-mesh-token'],
+        ['http://127.0.0.1:8317/v1', 'isolated-cliproxy-key']
+      ]) {
+        await settings.updateApiChatSettings({ endpoint });
+        const chat = await executor.createApiChat();
+        const { done } = await executor.sendApiChat(chat.sessionId, `Answer using ${endpoint}`, fetchImpl as unknown as typeof fetch);
+        expect(await done).toBe('completed');
+        const [url, init] = fetchImpl.mock.lastCall as unknown as [string, RequestInit];
+        expect(url).toBe(`${new URL((await settings.apiChatSettings()).endpoint).toString().replace(/\/$/, '')}/chat/completions`);
+        expect(new Headers(init.headers).get('authorization')).toBe(`Bearer ${expectedKey}`);
+        expect((await transcript(chat.sessionId)).at(-1)).toMatchObject({ kind: 'turn_end', outcome: 'completed' });
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally { token.mockRestore(); }
   });
 
   it('fails on an error inside the stream, keeping what was written', async () => {

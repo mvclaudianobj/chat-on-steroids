@@ -11,13 +11,26 @@ import { parseRemote, sshArgs, sshProgram, sshFailure } from './ssh.js';
 import { redactVaultText } from '../marks-vault-redaction.js';
 import { useVault, vaultStatus } from '../marks-vault.js';
 import { putVaultLocal } from '../marks-vault.js';
+import { isReservedCompanyHostName, RESERVED_HOST_NAME_MESSAGE } from '../../shared/remote-host-names.js';
+import { requireMarkspanelAccess } from '../markspanel-ipc-guard.js';
 
 export type HostType = 'ssh' | 'winrm' | 'powershell' | 'whm' | 'custom';
 export interface HostProfile { id: string; name: string; type: HostType; host: string; port: number; user: string; credential?: string }
 const TYPES: HostType[] = ['ssh', 'winrm', 'powershell', 'whm', 'custom'];
 const execFileAsync = promisify(execFile);
+const activeRemoteCommands = new Set<() => void>();
+/** Cancels SSH commands and PTYs on auth loss. Any in-flight operation makes in-process
+ * recovery uncertain: remote effects/children cannot be rolled back or attested. */
+export function abortRemoteHostCommands(): boolean {
+  const pending = activeRemoteCommands.size > 0;
+  for (const stop of activeRemoteCommands) stop();
+  return pending;
+}
 let filename = '';
 let serial: Promise<unknown> = Promise.resolve();
+export const REMOVED_HOST_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export interface RemovedHost { profile: HostProfile; removedAt: number }
+function trashFile(): string { return path.join(path.dirname(filename), 'remote-hosts.trash.json'); }
 export function initRemoteHosts(userData: string): void { filename = path.join(userData, 'remote-hosts.json'); }
 export function remoteHostsFileForTests(file: string): void { filename = file; serial = Promise.resolve(); }
 export function normalizeHost(input: unknown): HostProfile {
@@ -50,18 +63,89 @@ async function write(rows: HostProfile[]): Promise<void> {
   try { await fs.writeFile(temp, JSON.stringify(rows), { mode: 0o600, flag: 'wx' }); await fs.rename(temp, filename); }
   finally { await fs.rm(temp, { force: true }).catch(() => undefined); }
 }
+async function readTrash(): Promise<RemovedHost[]> {
+  let handle: import('node:fs/promises').FileHandle;
+  try { handle = await fs.open(trashFile(), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Invalid removed host catalog');
+    const data: unknown = JSON.parse(await handle.readFile('utf8'));
+    if (!Array.isArray(data) || data.length > 200) throw new Error('Invalid removed host catalog');
+    return data.map(value => {
+      const entry = value as RemovedHost;
+      if (!entry || !Number.isSafeInteger(entry.removedAt) || entry.removedAt < 0 ||
+        !entry.profile || !/^[0-9a-f-]{36}$/.test(entry.profile.id)) throw new Error('Invalid removed host');
+      return { profile: normalizeHost(entry.profile), removedAt: entry.removedAt };
+    });
+  } finally { await handle.close(); }
+}
+async function writeTrash(rows: RemovedHost[]): Promise<void> {
+  await fs.mkdir(path.dirname(filename), { recursive: true, mode: 0o700 });
+  const target = trashFile(), temp = `${target}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temp, JSON.stringify(rows), { mode: 0o600, flag: 'wx' });
+    await fs.rename(temp, target);
+  } finally { await fs.rm(temp, { force: true }).catch(() => undefined); }
+}
+const retained = (entry: RemovedHost, now: number): boolean =>
+  entry.removedAt <= now && now - entry.removedAt < REMOVED_HOST_RETENTION_MS;
+const sameEndpoint = (a: HostProfile, b: HostProfile): boolean =>
+  a.type === b.type && a.host.toLowerCase() === b.host.toLowerCase() &&
+  a.user === b.user && a.port === b.port;
+export function listRemovedHosts(now = Date.now()): Promise<RemovedHost[]> {
+  return serial.then(async () => {
+    const active = new Set((await read()).map(row => row.id));
+    return (await readTrash()).filter(entry => retained(entry, now) && !active.has(entry.profile.id));
+  });
+}
 export function listRemoteHosts(): Promise<HostProfile[]> { return serial.then(() => read()); }
 export function saveRemoteHost(input: unknown): Promise<HostProfile> {
   const operation = serial.then(async () => {
-    const host = normalizeHost(input), rows = await read();
+    const host = normalizeHost(input), rows = await read(), trash = await readTrash();
+    // Only the same active profile ID with the exact existing legacy name can
+    // retain a reserved label. Never resurrect a deleted ID or claim a new one.
+    const existing = rows.find(row => row.id === host.id);
+    if (isReservedCompanyHostName(host.name) &&
+      (!existing || existing.name !== host.name)) throw new Error(RESERVED_HOST_NAME_MESSAGE);
+    const removed = trash.find(entry => entry.profile.id === host.id && retained(entry, Date.now()));
+    if (!removed && !rows.some(row => row.id === host.id) &&
+      trash.some(entry => retained(entry, Date.now()) && sameEndpoint(entry.profile, host)))
+      throw new Error('Restore the removed host identity before creating this endpoint');
+    if (removed && !sameEndpoint(removed.profile, host)) throw new Error('Restored host identity must match its original address');
     if (rows.some(row => row.name.toLowerCase() === host.name.toLowerCase() && row.id !== host.id)) throw new Error('Host name already exists');
     const next = rows.filter(row => row.id !== host.id);
     if (next.length >= 200) throw new Error('Host limit reached');
-    await write([...next, host]); return host;
+    await write([...next, host]);
+    if (removed) await writeTrash(trash.filter(entry => entry.profile.id !== host.id && retained(entry, Date.now())));
+    return host;
   }); serial = operation.catch(() => undefined); return operation;
 }
-export function deleteRemoteHost(id: string): Promise<void> {
-  const operation = serial.then(async () => { const rows = await read(); await write(rows.filter(row => row.id !== id)); });
+export function deleteRemoteHost(id: string): Promise<RemovedHost> {
+  const operation = serial.then(async () => {
+    const rows = await read(), host = rows.find(row => row.id === id);
+    if (!host) throw new Error('Remote host not found');
+    const trash = (await readTrash()).filter(entry => entry.profile.id !== id && retained(entry, Date.now()));
+    const removed = { profile: host, removedAt: Date.now() };
+    // Publish the recovery copy BEFORE changing active hosts; failed writes must not lose an identity.
+    await writeTrash([...trash, removed]);
+    await write(rows.filter(row => row.id !== id));
+    return removed;
+  });
+  serial = operation.catch(() => undefined); return operation;
+}
+export function restoreRemoteHost(id: string, now = Date.now()): Promise<HostProfile> {
+  const operation = serial.then(async () => {
+    const rows = await read(), trash = await readTrash();
+    const removed = trash.find(entry => entry.profile.id === id && retained(entry, now));
+    if (!removed) throw new Error('Removed host is no longer available for recovery');
+    if (rows.some(row => row.id === id || row.name.toLowerCase() === removed.profile.name.toLowerCase()))
+      throw new Error('Host name or identity already exists');
+    if (rows.length >= 200) throw new Error('Host limit reached');
+    await write([...rows, removed.profile]);
+    await writeTrash(trash.filter(entry => entry.profile.id !== id && retained(entry, now)));
+    return removed.profile;
+  });
   serial = operation.catch(() => undefined); return operation;
 }
 /** Store SSH passwords only in the encrypted Cofre K, addressed by stable profile ID. */
@@ -77,6 +161,7 @@ export async function saveRemoteHostWithPassword(input: unknown, password?: stri
 
 export async function installMasterKeyFromVault(profile: HostProfile): Promise<void> {
   await useVault(`ssh/${profile.id}/password`, async entry => {
+    requireMarkspanelAccess();
     await installMasterKeyWithPassword(profile, entry.value);
     return 'installed';
   });
@@ -85,9 +170,13 @@ export async function installMasterKeyFromVault(profile: HostProfile): Promise<v
 export function importRemoteHosts(input: readonly HostProfile[]): Promise<HostProfile[]> {
   const operation = serial.then(async () => {
     const incoming = input.map(normalizeHost), rows = await read();
+    if (incoming.some(row => isReservedCompanyHostName(row.name))) throw new Error(RESERVED_HOST_NAME_MESSAGE);
+    const removed = (await readTrash()).filter(entry => retained(entry, Date.now()));
     if (rows.length + incoming.length > 200) throw new Error('Host limit reached');
     const names = new Set(rows.map(row => row.name.toLowerCase()));
     for (const row of incoming) {
+      if (removed.some(entry => sameEndpoint(entry.profile, row)))
+        throw new Error('Restore the removed host identity before importing this endpoint');
       if (names.has(row.name.toLowerCase())) throw new Error('Host name already exists');
       names.add(row.name.toLowerCase());
       row.id = randomUUID();
@@ -98,8 +187,9 @@ export function importRemoteHosts(input: readonly HostProfile[]): Promise<HostPr
   serial = operation.catch(() => undefined); return operation;
 }
 export async function remoteHostByName(name: string): Promise<HostProfile> {
-  const found = (await listRemoteHosts()).find(row => row.name.toLowerCase() === name.toLowerCase());
-  if (!found) throw new Error('Unknown remote host'); return found;
+  const matches = (await listRemoteHosts()).filter(row => row.name.toLowerCase() === name.toLowerCase());
+  if (matches.length > 1) throw new Error('Ambiguous remote host name');
+  if (!matches[0]) throw new Error('Unknown remote host'); return matches[0];
 }
 /** Import only the non-secret metadata. A preview never returns encrypted_password or metadata. */
 export function parseRemoteTargets(text: string): HostProfile[] {
@@ -181,6 +271,7 @@ export async function installMasterKeyWithPassword(profile: HostProfile, passwor
   if (profile.type !== 'ssh') throw new Error('SSH only');
   if (!password || password.length > 4096 || /[\r\n\0]/.test(password)) throw new Error('Invalid server password');
   const command = installKeyCommand(await (deps.publicKey ?? masterPublicKey)());
+  requireMarkspanelAccess();
   const args = [
     '-tt', '-p', String(profile.port), '-o', 'BatchMode=no', '-o', 'ConnectTimeout=15',
     '-o', 'StrictHostKeyChecking=yes', '-o', 'PubkeyAuthentication=no',
@@ -190,71 +281,97 @@ export async function installMasterKeyWithPassword(profile: HostProfile, passwor
   await new Promise<void>((resolve, reject) => {
     const pty = (deps.spawn ?? spawnPty)(sshProgram(), args, { name: 'xterm', cols: 80, rows: 24, cwd: os.homedir(), env: { ...process.env, TERM: 'xterm' } });
     let seenPrompt = false, finished = false, tail = '';
+    let revoked = false;
+    const stop = (): void => { revoked = true; try { pty.kill(); } catch { /* fail closed */ } };
+    activeRemoteCommands.add(stop);
     const timer = setTimeout(() => end(new Error('SSH password installation timed out')), 30_000);
     const end = (error?: Error): void => {
       if (finished) return;
       finished = true; clearTimeout(timer);
-      if (error) { try { pty.kill(); } catch { /* exited */ } reject(error); }
-      else resolve();
+      if (error) { stop(); reject(error); }
+      else { try { requireMarkspanelAccess(); if (revoked) throw new Error('revoked'); resolve(); }
+        catch { reject(new Error('MarksPanel session revoked during SSH key installation')); } }
     };
     pty.onData(chunk => {
+      try { requireMarkspanelAccess(); }
+      catch { end(new Error('MarksPanel session revoked during SSH key installation')); return; }
       tail = (tail + chunk).slice(-1024);
       if (!seenPrompt && /(?:password|passwort|senha|contrase(?:ñ|n)a)\s*:\s*$/i.test(tail.replace(/\x1b\[[0-9;]*[a-z]/gi, ''))) {
         seenPrompt = true;
-        pty.write(password + '\r');
+        try { requireMarkspanelAccess(); pty.write(password + '\r'); }
+        catch { end(new Error('MarksPanel session revoked before SSH password admission')); }
       }
     });
-    pty.onExit(({ exitCode }) => end(exitCode === 0 && seenPrompt ? undefined : new Error('SSH refused the server password or key installation failed')));
+    pty.onExit(({ exitCode }) => { activeRemoteCommands.delete(stop);
+      end(revoked ? new Error('MarksPanel session revoked during SSH key installation') :
+        exitCode === 0 && seenPrompt ? undefined : new Error('SSH refused the server password or key installation failed')); });
   });
 }
 /** The secret stays in the main process; ssh-add receives it through a private PTY. */
 export async function unlockMasterKeyFromVault(): Promise<void> {
   await useVault('ssh/marks-key-mestra', async entry => {
+    requireMarkspanelAccess();
     const key = path.join(os.homedir(), '.ssh', 'marks-key-mestra');
     const stat = await fs.stat(key);
     if (!stat.isFile()) throw new Error('SSH master key unavailable');
+    requireMarkspanelAccess();
     await new Promise<void>((resolve, reject) => {
       const executable = process.platform === 'win32' ? path.join(path.dirname(sshProgram()), 'ssh-add.exe') : 'ssh-add';
       const pty = spawnPty(executable, ['-t', '1h', key], {
         name: 'xterm', cols: 80, rows: 24, cwd: os.homedir(), env: { ...process.env, TERM: 'xterm' }
       });
       let prompted = false, finished = false, tail = '';
+      let revoked = false;
+      const stop = (): void => { revoked = true; try { pty.kill(); } catch { /* fail closed */ } };
+      activeRemoteCommands.add(stop);
       const timer = setTimeout(() => end(new Error('SSH agent unlock timed out')), 20_000);
       const end = (error?: Error): void => {
         if (finished) return;
         finished = true; clearTimeout(timer);
-        if (error) { try { pty.kill(); } catch { /* already exited */ } reject(error); }
-        else resolve();
+        if (error) { stop(); reject(error); }
+        else { try { requireMarkspanelAccess(); if (revoked) throw new Error('revoked'); resolve(); }
+          catch { reject(new Error('MarksPanel revoked during SSH agent unlock')); } }
       };
       pty.onData(chunk => {
+        try { requireMarkspanelAccess(); }
+        catch { end(new Error('MarksPanel revoked during SSH agent unlock')); return; }
         tail = (tail + chunk).slice(-256);
         if (!prompted && /passphrase[^:\r\n]*:\s*$/i.test(tail.replace(/\x1b\[[0-9;]*[a-z]/gi, ''))) {
           prompted = true;
-          pty.write(entry.value + '\r');
+          try { requireMarkspanelAccess(); pty.write(entry.value + '\r'); }
+          catch { end(new Error('MarksPanel revoked before SSH agent passphrase')); }
         }
       });
-      pty.onExit(({ exitCode }) => end(exitCode === 0 ? undefined : new Error('SSH agent refused the master key')));
+      pty.onExit(({ exitCode }) => { activeRemoteCommands.delete(stop);
+        end(revoked ? new Error('MarksPanel revoked during SSH agent unlock') : exitCode === 0 ? undefined : new Error('SSH agent refused the master key')); });
     });
     return 'unlocked';
   });
 }
 /** Bounded process: output is redacted before any result or error reaches the caller. */
 export async function executeRemoteHost(profile: HostProfile, command: string): Promise<string> {
+  requireMarkspanelAccess();
   if (!command || command.length > 8192) throw new Error('Invalid remote command');
   if (profile.type !== 'ssh') throw new Error('This remote type is not available yet');
   const args = buildSshHostArgs(profile, command);
   return new Promise((resolve, reject) => {
+    requireMarkspanelAccess();
     const child = spawn(sshProgram(), args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let output = '', error = '', size = 0, stopped = false;
-    const timer = setTimeout(() => { stopped = true; child.kill(); }, 30_000);
+    const stop = (): void => { stopped = true; try { child.kill(); } catch { /* fail closed */ } };
+    activeRemoteCommands.add(stop);
+    const timer = setTimeout(stop, 30_000);
     const collect = (chunk: Buffer, stderr: boolean) => {
       size += chunk.length; if (size > 65536) { stopped = true; child.kill(); return; }
       if (stderr) error += chunk.toString('utf8'); else output += chunk.toString('utf8');
     };
     child.stdout.on('data', (chunk: Buffer) => collect(chunk, false));
     child.stderr.on('data', (chunk: Buffer) => collect(chunk, true));
+    // An error notification does not prove process exit. Keep custody until
+    // `close` so auth recovery remains terminal if a child may still be live.
     child.once('error', () => { clearTimeout(timer); reject(new Error('System SSH unavailable')); });
     child.once('close', code => { clearTimeout(timer);
+      activeRemoteCommands.delete(stop);
       if (stopped) reject(new Error('Remote command exceeded its time or output limit'));
       else if (code !== 0) reject(new Error(redactVaultText(sshFailure(error))));
       else resolve(redactVaultText(output + error));

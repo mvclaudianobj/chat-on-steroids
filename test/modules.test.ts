@@ -27,6 +27,8 @@ vi.mock('node:child_process', () => ({
   }
 }));
 vi.mock('node:fs/promises', () => ({
+  // VoiceStudio is absent in this isolated CLIProxy fixture. Never inspect real userData.
+  lstat: async () => { throw new Error('ENOENT'); },
   access: async () => { if (!fixture.installed) throw Error('missing binary'); },
   readFile: async () => {
     if (!fixture.configReadable) throw Error('EACCES: config is root-only');
@@ -34,6 +36,7 @@ vi.mock('node:fs/promises', () => ({
   }
 }));
 vi.mock('electron', () => ({
+  app: { getPath: () => '/tmp/chat-marks-modules-test-profile' },
   shell: { openExternal: (url: string) => { fixture.opened.push(url); return Promise.resolve(); } },
   BrowserWindow: class {
     handlers: Record<string, (event: any) => void> = {};

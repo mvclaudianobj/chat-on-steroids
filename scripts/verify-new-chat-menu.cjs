@@ -53,8 +53,10 @@ app.whenReady().then(async () => {
     assert.ok(menuEntries.some(item=>item.action===action && item.label===label), `${action} must be offered`);
   }
   assert.ok(!menuEntries.some(item=>item.action==='new-terminal-markscode'||item.action==='new-terminal-marksclaw'||item.action==='new-terminal-zeroclaw'), 'Retired or non-terminal modules must not be offered as terminals');
+  assert.ok(menuEntries.some(item=>item.action==='temporary-chat'), 'Temporary ChatGPT must remain available');
+  assert.ok(menuEntries.some(item=>item.action==='temporary-chat-no-recording'), 'Unrecorded temporary ChatGPT must remain available');
   assert.equal(new Set(menuEntries.map(item=>item.action)).size, menuEntries.length, 'No duplicate menu actions');
-  assert.ok(menuEntries.every(item=>item.action==='new-chat-chatgpt'||item.action.startsWith('new-terminal-')||item.action.startsWith('new-chat-engine-')), 'Only supported chat and terminal actions');
+  assert.ok(menuEntries.every(item=>['new-chat-chatgpt','temporary-chat','temporary-chat-no-recording'].includes(item.action)||item.action.startsWith('new-terminal-')||item.action.startsWith('new-chat-engine-')), 'Only supported chat and terminal actions');
   await capture('menu.png');
   // The Inbox layout's compose button opens the same menu.
   await js(`document.querySelector('.row-menu')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);

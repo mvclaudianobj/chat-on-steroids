@@ -2357,6 +2357,7 @@
             appendGeneratedImage(step);
             continue;
           }
+
           if (step?.type === 'assistant-message' && item !== step) {
             // Interim prose whatever phase it carries: only a top-level answer can end the turn.
             const id = str(step.messageId), text = shellItemText(step);

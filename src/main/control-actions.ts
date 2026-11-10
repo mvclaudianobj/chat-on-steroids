@@ -8,6 +8,8 @@ import { getChatModels } from './chat-models.js';
 import { stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
+import { goalArmedFor } from './goal.js';
+import { listSchedules } from './scheduled-runs.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
 import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
@@ -16,6 +18,13 @@ import { getProject } from './projects.js';
 import { readSession } from './session/read-model.js';
 import { cancelDesktopInput, sendDesktopInput } from './session/start-input.js';
 import { archiveSessionLocally } from './session/local-archive.js';
+import { queueWorkerArchives } from './worker-archive.js';
+import { getCompany, recordLiveDelegation, updateLiveDelegation } from './company-store.js';
+import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { companySeatSchema, companyStateNameSchema } from '../shared/company.js';
+import { getSession } from './session/store.js';
+import { AGENT_ENGINE_IDS } from '../shared/agent-engine.js';
+import { apiChatEffort, apiChatSendKnown, createApiChatAndSend, isApiChat, sendToApiChat, stopApiChatTurn } from './control-api-chats.js';
 
 /**
  * The action routes of the local control API: send a message to an existing chat or start a new
@@ -23,7 +32,9 @@ import { archiveSessionLocally } from './session/local-archive.js';
  * delegate to the existing worker broker.
  *
  * There is no new send path. A message goes through `sendDesktopInput`, the same entry the
- * composer uses, and is cancelled through `cancelDesktopInput`. Stop goes through
+ * composer uses, and is cancelled through `cancelDesktopInput`. An API chat (`cosapi-*`) has
+ * no outbox: its message, its creation (`engine`) and its Stop go through the agent-engine
+ * registry, as its own composer's do (control-api-chats.ts). Stop goes through
  * `stopSessionTurn`, the same entry as the app's Stop button. The outbox stays the only owner
  * of what was admitted, what was delivered and what is unknown. The caller's UUID is the outbox
  * id, so repeating it returns the row that already exists instead of sending again. What a row
@@ -57,14 +68,24 @@ const sendBody = z
     text: z.string().max(MAX_TEXT).refine((value) => value.trim().length > 0, 'text is empty'),
     // Consent to a send that would stop the answer ChatGPT is writing right now.
     interrupt: z.boolean().optional(),
+    /** Queue until a safe boundary; the default for busy Goal/Loop/scheduled chats. */
+    delivery: z.enum(['queue', 'immediate']).optional(),
     // A model and one of its thinking levels from GET /v1/models, always together, as the composer sends them.
     model: z.string().min(1).max(80).optional(),
-    reasoningEffort: z.enum(REASONING_EFFORTS).optional()
+    reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
+    // A new API chat on this engine instead of a ChatGPT chat; `model` is then the engine's own id.
+    engine: z.enum(AGENT_ENGINE_IDS).optional(),
+    // A new API chat's title; a ChatGPT chat names itself.
+    title: z.string().trim().min(1).max(160).optional()
   })
   .strict()
+  .refine((body) => body.engine === undefined || body.sessionId === undefined, { path: ['engine'], message: 'an engine belongs to a new chat' })
+  .refine((body) => body.engine !== undefined || body.title === undefined, { path: ['title'], message: 'a title belongs to a new API chat' })
+  .refine((body) => body.engine === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'an API chat cannot be temporary' })
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
   .refine((body) => body.sessionId === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'a temporary chat must be new' })
-  .refine((body) => (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
+  .refine((body) => body.engine !== undefined || (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' })
+  .refine((body) => !(body.interrupt && body.delivery === 'queue'), { path: ['delivery'], message: 'queue and interrupt are mutually exclusive' });
 
 const cancelBody = z.object({}).strict();
 
@@ -74,11 +95,19 @@ const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 const ARCHIVE_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/archive$/;
+const COMPANY_TICKET_ROUTE = /^\/v1\/company\/requests\/([0-9a-f-]{36})$/;
+const companyCreateBody=z.object({ id:lowerUuid, seat:companySeatSchema,
+  title:z.string().trim().min(1).max(160), sessionId:z.string().regex(/^[0-9a-z-]{8,64}$/).nullable().optional(),
+  batchId:z.string().trim().min(1).max(80).optional() }).strict();
+const companyUpdateBody=z.object({status:companyStateNameSchema,
+  branch:z.string().trim().min(1).max(160).optional(),sha:z.string().regex(/^[0-9a-f]{7,40}$/).optional()}).strict();
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
-  return route === '/v1/inputs' || /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack|archive-all)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/(stop|archive)$/.test(route);
+  return route === '/v1/inputs' || route === '/v1/session-import/send' || route === '/v1/session-export/opencode' ||
+    /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack|archive-all)$/.test(route) ||
+    /^\/v1\/sessions\/[^/]+\/(stop|archive)$/.test(route) || route==='/v1/company/requests' ||
+    /^\/v1\/company\/requests\/[^/]+$/.test(route);
 }
 
 export interface ActionReply {
@@ -86,7 +115,8 @@ export interface ActionReply {
   body: unknown;
 }
 
-const find = async (id: string): Promise<InputEntry | undefined> => (await listInputs()).find((row) => row.id === id);
+const find = async (id: string): Promise<InputEntry | undefined> => (await listInputs()).find((row) =>
+  row.id === id || row.controlQueueParts?.some(part => part.id === id));
 
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const parsed = schema.safeParse(body ?? {});
@@ -138,24 +168,55 @@ function chosenModel(model: string | undefined, effort: ReasoningEffort | undefi
 async function send(rawBody: unknown): Promise<ActionReply> {
   const body = parse(sendBody, rawBody);
   const text = body.text.trim();
+  const allowed = (): void => {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  };
+  if (body.engine !== undefined) {
+    if (await find(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
+    if (body.projectId !== undefined && !(await getProject(body.projectId))) throw new RequestError(404, 'project_not_found');
+    const effort = apiChatEffort(body.reasoningEffort);
+    return createApiChatAndSend({
+      id: body.id, engine: body.engine, text, ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
+      ...(body.model !== undefined ? { model: body.model } : {}), ...(effort ? { effort } : {}), ...(body.title !== undefined ? { title: body.title } : {})
+    }, allowed);
+  }
+  if (body.sessionId !== undefined) {
+    const target = await readSession(body.sessionId);
+    if (target && isApiChat(target)) {
+      if (body.delivery === 'queue') throw new RequestError(409, 'queue_unavailable', 'CLI chat queue is owned by its engine driver');
+      await controllable(body.sessionId);
+      if (body.model !== undefined || body.reasoningEffort !== undefined) {
+        throw new RequestError(400, 'invalid_body', 'an API chat keeps its own model; change it in the app');
+      }
+      if (await find(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
+      return sendToApiChat({ id: body.id, sessionId: body.sessionId, text }, target, allowed);
+    }
+  }
+  // An id an API chat send or creation already holds is not reused for a ChatGPT message.
+  if (apiChatSendKnown(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
   const selection = chosenModel(body.model, body.reasoningEffort);
 
   // A repeated id names the row that already exists. It is answered here because the outbox
   // compares the whole request, `dueAt` included, and a retry a moment later would not match.
   const existing = await find(body.id);
   if (existing) {
+    const queuedPart = existing.controlQueueParts?.find(part => part.id === body.id);
     // A new chat's first message is filed under its own id.
-    if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) || existing.text !== text ||
+    if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) ||
+        (queuedPart ? queuedPart.text !== text : existing.text !== text) ||
         existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort ||
         (existing.temporaryChat === true) !== (body.temporaryChat === true)) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
-    const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true };
+    const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true, ...(queuedPart ? { requestId: body.id } : {}) };
     return { status: 200, body: replay };
   }
 
+  let queued = false;
   if (body.sessionId === undefined) {
     if (body.projectId !== undefined && !(await getProject(body.projectId))) throw new RequestError(404, 'project_not_found');
+    // The new chat is filed under the message id; a chat already there (an API chat this id created) is not reopened.
+    if (await readSession(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');
   } else {
     const session = await readSession(body.sessionId);
     if (!session) throw new RequestError(404, 'session_not_found');
@@ -164,8 +225,18 @@ async function send(rawBody: unknown): Promise<ActionReply> {
 
     // A send into an answer being written ends that part of the turn: ChatGPT continues with the
     // message. That is a decision for the caller, not a default.
-    const interrupting = !!(await sessionInputPolicy(body.sessionId)).directTurn;
-    if (interrupting && body.interrupt !== true) {
+    const policy = await sessionInputPolicy(body.sessionId);
+    const busy = !!session.activeTurnId || !!policy.directTurn || policy.canInject;
+    const pending = (await listInputs()).filter(row => row.sessionId === session.id &&
+      ['queued', 'browser', 'tool'].includes(row.state));
+    const automation = goalArmedFor(session.conversationId) ||
+      (await listSchedules()).some(row => row.sessionId === session.id && !row.paused && (row.until === null || row.until > Date.now())) ||
+      pending.some(row => !!row.scheduled);
+    queued = body.interrupt !== true && (body.delivery === 'queue' || (busy && automation && body.delivery !== 'immediate'));
+    // An idle chat with no outstanding delivery is a safe boundary. With a claimed
+    // send, the next request must remain queued until its own safe boundary.
+    if (!busy && pending.length === 0 && queued) queued = false;
+    if (policy.directTurn && body.interrupt !== true && !queued) {
       throw new RequestError(409, 'would_interrupt', 'the chat is answering; pass interrupt:true to send into that answer');
     }
   }
@@ -177,8 +248,9 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
     ...(body.temporaryChat === true ? { temporaryChat: true as const } : {}),
     text,
-    mode: 'auto',
+    mode: queued ? 'after-turn' : 'auto',
     dueAt: Date.now(),
+    ...(queued || body.delivery === 'queue' ? { controlQueued: true as const } : {}),
     ...selection,
     authoredSource: 'text'
   };
@@ -198,7 +270,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   }
   logInfo('control API: message ' + row.id + (body.sessionId === undefined ? ' admitted as a new chat' : ' admitted for session ' + body.sessionId));
   // Admitted, not delivered: the row is durable, and delivery is read from GET /v1/inputs.
-  const reply: ControlApiSendResult = { input: projectInput(row), replayed: false };
+  const reply: ControlApiSendResult = { input: projectInput(row), replayed: false,
+    ...(row.controlQueueParts ? { requestId: body.id } : {}) };
   return { status: 202, body: reply };
 }
 
@@ -229,8 +302,10 @@ async function cancel(id: string, rawBody: unknown): Promise<ActionReply> {
     return notCancellable(row, 'it is paired with another message; cancel it in the app');
   }
 
-  await cancelDesktopInput(id);
-  const after = await find(id);
+  // A merged queue has one delivery receipt; cancelling any constituent id cancels that
+  // whole unsent batch, through its owning outbox row.
+  await cancelDesktopInput(row.id);
+  const after = await find(row.id);
   if (!after) throw new RequestError(409, 'not_cancellable', 'the message left the outbox while it was being cancelled');
   if (after.state !== 'cancelled') return notCancellable(after);
   const proof = deliveryProof(after);
@@ -249,6 +324,13 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
   const session = await readSession(sessionId);
   if (!session) throw new RequestError(404, 'session_not_found');
   await controllable(sessionId);
+  if (isApiChat(session)) {
+    const live = await stopApiChatTurn(session, body.turnId, () => {
+      if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    });
+    const reply: ControlApiStopResult = { live };
+    return { status: 202, body: reply };
+  }
   if (!session.conversationId) throw new RequestError(409, 'no_chat', 'this session has no ChatGPT chat to stop');
   if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
   let controls: SessionControlsView;
@@ -268,7 +350,48 @@ async function stop(sessionId: string, rawBody: unknown): Promise<ActionReply> {
 
 /** Undefined when the method and path are not an action. */
 export async function serveAction(method: string, route: string, body: unknown): Promise<ActionReply | undefined> {
+  if (method==='POST' && route==='/v1/company/requests') {
+    const data=parse(companyCreateBody,body);
+    const company=await getCompany();
+    if(company.demo)throw new RequestError(409,'company_demo');
+    if(!company.company.seats.includes(data.seat))throw new RequestError(400,'invalid_body','seat is not configured');
+    if(data.sessionId && !await getSession(data.sessionId))throw new RequestError(404,'session_not_found');
+    if(!actionsAllowed())throw new RequestError(403,'actions_disabled');
+    const id=data.id;
+    const result=await recordLiveDelegation({id,sourceKey:`api:${id}`,
+      seat:data.seat,title:data.title,sessionId:data.sessionId??null,delegatedBy:'api',
+      at:Date.now(),...(data.batchId?{batchId:data.batchId}:{})}, requireMarkspanelAccess);
+    return {status:201,body:{request:result.requests.find(row=>row.id===id)!}};
+  }
+  const companyPatch=method==='PATCH'?COMPANY_TICKET_ROUTE.exec(route):null;
+  if(companyPatch){
+    const data=parse(companyUpdateBody,body);
+    if(!actionsAllowed())throw new RequestError(403,'actions_disabled');
+    try {
+      const result=await updateLiveDelegation(companyPatch[1]!,data.status,data.branch,data.sha,requireMarkspanelAccess);
+      return {status:200,body:{request:result.requests.find(row=>row.id===companyPatch[1])}};
+    }catch(error){if((error as Error).message.includes('not found'))throw new RequestError(404,'company_request_not_found');throw error;}
+  }
   if (method !== 'POST') return undefined;
+  if (route === '/v1/session-import/send' || route === '/v1/session-export/opencode') {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    const { importActionSchema } = await import('../shared/session-import.js');
+    const input = parse(importActionSchema, body);
+    if (input.action !== (route.endsWith('/send') ? 'send' : 'exportOpenCode'))
+      throw new RequestError(400, 'invalid_body');
+    const { runHumanApprovedSessionImport } = await import('./session-import/ipc.js');
+    try {
+      // The listener's initial gate does not survive an asynchronous human dialog.
+      // The action owner also rechecks this guard at the actual dispatch boundary.
+      return {status:200,body:await runHumanApprovedSessionImport(input, () => {
+        if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+      })};
+    } catch (error) {
+      if (error instanceof RequestError) throw error;
+      throw new RequestError(409, 'import_confirmation_or_source_unavailable',
+        error instanceof Error ? error.message.slice(0, 160) : undefined);
+    }
+  }
   const worker = await serveWorkerAction(method, route, body, () => {
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
   });
@@ -284,6 +407,7 @@ export async function serveAction(method: string, route: string, body: unknown):
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
     if (!await readSession(archiveMatch[1]!)) throw new RequestError(404, 'session_not_found');
     const summary = await archiveSessionLocally(archiveMatch[1]!, true);
+    if (summary.conversationId) queueWorkerArchives([summary.conversationId], Date.now(), 0, true);
     return { status: 200, body: { sessionId: summary.id, archived: Boolean(summary.archivedAt) } };
   }
   return undefined;

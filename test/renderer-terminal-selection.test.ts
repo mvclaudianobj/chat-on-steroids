@@ -208,9 +208,10 @@ it('shows URL and device code from fake login output, copies both and pastes a c
   expect(term.pasted).toContain('pasted-secret');
   expect(field.value).toBe('');
   expect(card.textContent).not.toContain('pasted-secret');
-});
 
 // CodeRabbit on #2052: the read-only Agent tab needs the app to offer agent output.
+});
+
 it('opens no Agent tab without agent output, and a rejected open says so in its tab', async () => {
   setup();
   const terminal = createWorkspaceTerminal(() => {}, document.getElementById('dock')!, {});

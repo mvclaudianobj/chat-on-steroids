@@ -589,6 +589,30 @@ describe('MAIN-world usage projection', () => {
     ]);
   });
 
+  describe('a chat of another ChatGPT account', () => {
+    const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const at = Date.parse('2026-09-05T12:00:00Z');
+    it('reports a not-found or forbidden history answer with only its signal and the exact id, and replays it', async () => {
+      const h = harness();
+      await h.feed({ detail: 'Conversation not found' }, `https://chatgpt.com/backend-api/conversation/${id}`, {}, { status: 404 });
+      expect(h.posts).toEqual([{ type: 'cos-conversation-inaccessible', conversationId: id, signal: 'not_found', observedAt: at }]);
+      h.request();
+      expect(h.posts).toEqual([h.posts[0], h.posts[0]]);
+      const other = harness();
+      await other.feed({ detail: { code: 'workspace_access_denied', message: 'No access' } }, `https://chatgpt.com/backend-api/conversation/${id}`, {}, { status: 403 });
+      expect(other.posts).toEqual([{ type: 'cos-conversation-inaccessible', conversationId: id, signal: 'forbidden', observedAt: at }]);
+    });
+    it('stays silent for a send, a deleted chat, other wording or another chat named', async () => {
+      const h = harness();
+      await h.feed({ detail: 'Conversation not found' }, 'https://chatgpt.com/backend-api/f/conversation',
+        { method: 'POST', body: JSON.stringify({ conversation_id: id, messages: [] }) }, { status: 404 }, 'https://chatgpt.com/backend-api/f/conversation');
+      await h.feed({ detail: { code: 'conversation_deleted' } }, `https://chatgpt.com/backend-api/conversation/${id}`, {}, { status: 404 });
+      await h.feed({ detail: 'Something else' }, `https://chatgpt.com/backend-api/conversation/${id}`, {}, { status: 404 });
+      await h.feed({ detail: { code: 'conversation_not_found', conversation_id: 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee' } }, `https://chatgpt.com/backend-api/conversation/${id}`, {}, { status: 404 });
+      expect(h.posts.filter(post => post.type === 'cos-conversation-inaccessible')).toEqual([]);
+    });
+  });
+
   describe('a chat deleted in ChatGPT', () => {
     const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     const deleted = (conversation?: string) => ({ detail: { message: 'A conversa foi excluída. Inicie um novo chat.', code: 'conversation_deleted',

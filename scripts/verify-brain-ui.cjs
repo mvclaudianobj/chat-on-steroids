@@ -81,7 +81,9 @@ app.whenReady().then(async () => {
   await until("document.querySelectorAll('#brainPending .brain-pending-row').length===1 && !document.querySelector('.brain-approval-banner').hidden");
   await js("document.querySelector('.brain-approval-banner .brain-pending-row button').click()");
   await until("!document.querySelector('#brainPending .brain-pending-row') && document.querySelector('.brain-approval-banner').hidden");
-  await js("window.confirm=()=>true;document.getElementById('brainDelete').click()");
+  await js("document.getElementById('brainDelete').click()");
+  await until("!!document.querySelector('dialog[open] .pet-delete-actions .btn-solid')");
+  await js("document.querySelector('dialog[open] .pet-delete-actions .btn-solid').click()");
   await until("document.querySelectorAll('.brain-memory-row').length===1");
   assert.deepEqual(errors,[]);
   console.log('PASS: Brain Settings renders, searches, saves and deletes synthetic memories, diagnoses FTS5, toggles model tools and approves a save.');

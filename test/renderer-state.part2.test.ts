@@ -581,7 +581,7 @@ it('asks what ChatGPT can do in Setup, and read-only keeps it open with the reas
 
   // An unpublished Desktop card leads to the same step, not to Settings.
   const noDesktop = structuredClone(mounted.state);
-  noDesktop.status.surfaces = [{ id: 'desktop', connectorName: 'Chat Marks Desktop', state: 'off', available: false, optional: true,
+  noDesktop.status.surfaces = [{ id: 'desktop', connectorName: 'Chat On Steroids Desktop', state: 'off', available: false, optional: true,
     detail: 'Turn on a Desktop permission.', cardSummary: 'Browser and desktop apps.', tools: [], lastRequestAt: null, lastToolCallAt: null }];
   mounted.push(noDesktop);
   [...doc.querySelectorAll<HTMLButtonElement>('#connectorCards .btn')].find(button => button.textContent === 'Change access')!.click();

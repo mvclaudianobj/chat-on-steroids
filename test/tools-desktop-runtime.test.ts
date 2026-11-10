@@ -1,5 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Capabilities } from '../src/shared/types.js';
+
+// This suite exercises the macOS registrar, even when CI itself runs on Linux.
+// Simulate the macOS platform instead of disabling Linux's mandatory consent gate.
+const nativePlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+beforeEach(() => Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true }));
+afterEach(() => Object.defineProperty(process, 'platform', nativePlatform));
 
 const desktop = vi.hoisted(() => {
   class TestComputerError extends Error {}

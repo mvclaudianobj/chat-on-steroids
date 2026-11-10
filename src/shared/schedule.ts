@@ -10,6 +10,7 @@
  */
 
 export type ScheduleRepeat =
+  | { kind: 'minutes'; every: number }
   | { kind: 'hours'; every: number }
   | { kind: 'daily'; at: string }
   | { kind: 'weekdays'; at: string }
@@ -37,13 +38,7 @@ export interface ScheduledRunListItem {
   paused: boolean;
   createdAt: number;
   lastDueAt: number | null;
-  /** Most recent run missed while the app was closed or asleep; shown until a later run goes out. */
-  missedDueAt?: number;
-  /** An exact occurrence retained for retry after a transient outbox failure. */
-  retryDueAt?: number;
   catchUp?: boolean;
-  /** A prior scheduled send still blocks another send until the outbox records a definitive receipt. */
-  deliveryBlock?: 'pending' | 'unconfirmed';
   /** Next future run from the time the list was read; null while paused or after the end. */
   nextRunAt: number | null;
 }
@@ -60,6 +55,7 @@ export function sameLocalDay(a: number, b: number): boolean {
 }
 
 export function validSchedule(repeat: ScheduleRepeat): boolean {
+  if (repeat.kind === 'minutes') return Number.isInteger(repeat.every) && repeat.every >= 1 && repeat.every <= 60;
   if (repeat.kind === 'hours') return Number.isInteger(repeat.every) && repeat.every >= 1 && repeat.every <= 24;
   if (!TIME.test(repeat.at)) return false;
   return repeat.kind !== 'weekly' || (Number.isInteger(repeat.day) && repeat.day >= 0 && repeat.day <= 6);
@@ -81,7 +77,10 @@ export function nextRunAfter(schedule: Schedule, after: number): number | null {
   if (schedule.paused) return null;
   const { repeat } = schedule;
   let next: number | null = null;
-  if (repeat.kind === 'hours') {
+  if (repeat.kind === 'minutes') {
+    const step = repeat.every * 60_000;
+    next = schedule.createdAt + (Math.floor(Math.max(0, after - schedule.createdAt) / step) + 1) * step;
+  } else if (repeat.kind === 'hours') {
     const step = repeat.every * HOUR_MS;
     next = schedule.createdAt + (Math.floor(Math.max(0, after - schedule.createdAt) / step) + 1) * step;
   } else {

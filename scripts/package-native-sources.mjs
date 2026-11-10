@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fetchFirst } from './fetch-retry.mjs';
+import { fetchBytesFirst } from './fetch-retry.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const noticeDirectory = path.join(root, 'docs', 'licenses', 'native');
@@ -69,16 +69,12 @@ await Promise.all(Array.from({ length: 8 }, async () => {
     }
     if (!bytes) {
       // Byte-identical copies only: the checksum below decides, whichever address answered.
-      const response = await fetchFirst([source.url, ...(source.mirrors ?? [])], { timeoutMs: 180_000 });
-      if (!response.ok) throw new Error(`Native source download failed: ${source.file}: HTTP ${response.status}`);
-      const chunks = [];
-      let size = 0;
-      for await (const chunk of response.body) {
-        size += chunk.length;
-        if (size > source.bytes) throw new Error(`Native source exceeds reviewed size: ${source.file}`);
-        chunks.push(chunk);
+      // Mirrors (Debian's .orig archives) go first; `url` stays the canonical upstream address.
+      try {
+        bytes = await fetchBytesFirst([...(source.mirrors ?? []), source.url], { timeoutMs: 180_000, maxBytes: source.bytes });
+      } catch (error) {
+        throw new Error(`Native source download failed: ${source.file}: ${error?.message ?? error}`);
       }
-      bytes = Buffer.concat(chunks);
     }
     if (bytes.length !== source.bytes || createHash('sha256').update(bytes).digest('hex') !== source.sha256) {
       throw new Error(`Native source checksum mismatch: ${source.file}`);
@@ -91,7 +87,7 @@ for (const name of ['sources.json', 'README.md', 'SOURCE-BUILD.md', 'COMPONENT-N
   await fs.copyFile(path.join(noticeDirectory, name), path.join(output, name));
 }
 await fs.writeFile(path.join(output, 'SHA256SUMS.txt'), inventory.sources.map(source => `${source.sha256}  archives/${source.file}`).join('\n') + '\n');
-const destination = path.join(root, 'release', 'Chat-Marks-Native-Sources.tar.gz');
+const destination = path.join(root, 'release', 'ChatMarks-Native-Sources.tar.gz');
 // List the reviewed files explicitly: stale files from an older local build cannot enter the release.
 const files = ['sources.json', 'README.md', 'SOURCE-BUILD.md', 'COMPONENT-NOTICES.txt', 'LGPL-3.0.txt', 'GPL-3.0.txt', 'MPL-2.0.txt', 'SHA256SUMS.txt',
   ...inventory.sources.map(source => `archives/${source.file}`)];

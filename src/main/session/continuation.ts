@@ -53,6 +53,11 @@
 import { randomBytes } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
 import { continuationMarkerOf, isReasoningEffort, type Handoff, type ReasoningEffort } from '../../shared/session.js';
+import {
+  isAccountMigrationCorrelation,
+  sameAccountMigrationCorrelation,
+  type AccountMigrationCorrelation
+} from '../../shared/account-migration.js';
 import { logInfo, logWarn } from '../logger.js';
 import {
   PRIME_ID,
@@ -66,8 +71,9 @@ import {
 import { clearChatWorkspace, moveChatWorkspace, workspaceForChat } from '../workspace.js';
 import { clearGoalObjective, clearGoalSwitch, goalObjectiveFor, goalSwitchFor, moveGoalObjective, moveGoalSwitch, retireGoalDraftsFor } from '../goal.js';
 import { writeDurableNow, writeDurableSoon } from '../durable.js';
+import { accountMigrationPrincipalBlocked } from './account-migration.js';
 import { handoffContinuationId, handoffMatchesContinuation, prepareHandoff, resumeBootstrapMatches } from './handoff.js';
-import { ensureHandoffRecorded, recordHandoff, recordNote, rebindConversation } from './recorder.js';
+import { ensureHandoffRecorded, liveConversations, recordHandoff, recordNote, rebindConversation } from './recorder.js';
 import { endResumeClaim, noteResumeClaim, noteResumeDispatch, resetResumeGate } from './resume-gate.js';
 import {
   ensureCommittedResumeHandoff,
@@ -215,6 +221,10 @@ interface Continuation {
   sessionId: string;
   /** Chat A: where the session is attached until the commit lands. */
   from: string;
+  /** Exact migration intent, absent for ordinary/manual Compact & Resume operations. */
+  migrationCorrelation: AccountMigrationCorrelation | null;
+  /** Sticky quarantine for legacy migration WALs with erased or invalid correlation. */
+  principalHold: boolean;
   openedAt: number;
   /**
    * Last sign that this handoff is still being worked, which is what the manual deadline runs on.
@@ -240,6 +250,8 @@ interface Continuation {
   openingFailures: number;
   openingRetryAt: number | null;
   openingFallbackModel: boolean;
+  /** One automatic rescue of a failed browser pickup; never recursively recreate B. */
+  recreatedFrom: string | null;
   /** When the brief request first went on its way; the automatic clock starts here. */
   askedAt: number | null;
   state: ContinuationState;
@@ -286,6 +298,63 @@ const checkpointLocks = new Map<string, Promise<unknown>>();
 export const CONTINUATIONS_STATE = 'continuations';
 const RESUME_SHADOW_COLLISION = 'the replacement chat already belongs to another local session';
 
+/**
+ * Structural port of marks2's SessionAdmissionFence (db738e65). The coordinating
+ * integration must bind the real singleton after combining the branches. This
+ * owner does NOT create a second SQLite fence or import files from another
+ * worktree. Until binding, Stage1 migration is still fail-closed while ordinary
+ * explicitly untagged manual continuations keep their existing behavior.
+ */
+export interface ContinuationAdmissionLease {
+  sessionId: string;
+  sourceConversationId: string | null;
+  attemptId: string;
+  kind: 'work' | 'transition';
+  purpose: string;
+  epoch: number;
+  leaseId: string;
+  ownerPid: number;
+  ownerStartToken: string;
+  acquiredAt: number;
+}
+export interface ContinuationAdmissionFence {
+  acquire(request: { sessionId: string; sourceConversationId: string | null; attemptId: string;
+    kind: 'work' | 'transition'; purpose: string }): Promise<ContinuationAdmissionLease>;
+  assertCurrent(lease: ContinuationAdmissionLease): Promise<void>;
+  release(lease: ContinuationAdmissionLease, outcome: 'committed' | 'aborted' | 'ambiguous'): Promise<void>;
+}
+let continuationAdmissionFence: ContinuationAdmissionFence | null = null;
+
+/** Integration hook for the real marks2 SessionAdmissionFence, not an identity grant. */
+export function configureContinuationAdmissionFence(fence: ContinuationAdmissionFence): void {
+  continuationAdmissionFence = fence;
+}
+
+/** A single short-lived HTTP checkpoint under marks2's real work admission. */
+export async function withContinuationCheckpointAdmission<T>(
+  token: string, purpose: string, effect: () => Promise<T>
+): Promise<T> {
+  const entry = byToken.get(token);
+  if (!entry || principalUnknown(entry)) throw new Error('principal_unknown');
+  const fence = continuationAdmissionFence;
+  if (!fence) return effect(); // Stage1 ordinary/manual until coordinator binds marks2's singleton.
+  const lease = await fence.acquire({ sessionId: entry.sessionId, sourceConversationId: entry.from,
+    attemptId: `${token}:${purpose}`, kind: 'work', purpose });
+  let outcome: 'committed' | 'aborted' | 'ambiguous' = 'aborted';
+  try {
+    await fence.assertCurrent(lease);
+    if (principalUnknown(entry)) throw new Error('principal_unknown');
+    outcome = 'ambiguous';
+    const result = await effect();
+    await fence.assertCurrent(lease);
+    if (principalUnknown(entry)) throw new Error('principal_unknown');
+    outcome = 'committed';
+    return result;
+  } finally {
+    await fence.release(lease, outcome);
+  }
+}
+
 interface ContinuationRecord {
   /** Absent in legacy WALs; never reconstruct from a later session selection. */
   requestedModel?: RequestedModel | null;
@@ -293,6 +362,9 @@ interface ContinuationRecord {
   token: string;
   sessionId: string;
   from: string;
+  /** Absent in legacy snapshots; an uncorrelated entry is never adopted by account migration. */
+  migrationCorrelation?: AccountMigrationCorrelation | null;
+  principalHold?: boolean;
   to: string | null;
   openedAt: number;
   /** Absent in snapshots written before the manual deadline counted from activity. */
@@ -304,6 +376,7 @@ interface ContinuationRecord {
   openingFailures?: number;
   openingRetryAt?: number | null;
   openingFallbackModel?: boolean;
+  recreatedFrom?: string | null;
   /** Absent in records written before automatic handovers had a deadline. */
   askedAt?: number | null;
   /** Absent in records written before Project affinity was carried; null means the site root. */
@@ -333,6 +406,8 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     token: entry.token,
     sessionId: entry.sessionId,
     from: entry.from,
+    migrationCorrelation: entry.migrationCorrelation,
+    principalHold: entry.principalHold,
     to: entry.to,
     openedAt: entry.openedAt,
     touchedAt: entry.touchedAt,
@@ -342,6 +417,7 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     openingFailures: entry.openingFailures,
     openingRetryAt: entry.openingRetryAt,
     openingFallbackModel: entry.openingFallbackModel,
+    recreatedFrom: entry.recreatedFrom,
     askedAt: entry.askedAt,
     project: entry.project,
     state: entry.state,
@@ -375,6 +451,17 @@ export function snapshotContinuations(): ContinuationSnapshot {
   return snapshotWith();
 }
 
+/** Correlated legacy WAL entries are pending; no authenticated principal authority exists. */
+function principalUnknown(entry: Continuation): boolean {
+  return entry.principalHold || !!entry.migrationCorrelation ||
+    accountMigrationPrincipalBlocked(entry.sessionId, entry.from);
+}
+
+export function migrationPrincipalUnknown(token: string): boolean {
+  const entry = byToken.get(token);
+  return !!entry && principalUnknown(entry);
+}
+
 function changed(): void {
   writeDurableSoon(CONTINUATIONS_STATE, snapshotContinuations());
 }
@@ -389,6 +476,13 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   // waiting out a window that is already over.
   if (record.state === 'committed' || record.state === 'aborted') endResumeClaim(entry.token);
   entry.to = record.to;
+  entry.migrationCorrelation = isAccountMigrationCorrelation(record.migrationCorrelation) &&
+    record.migrationCorrelation.owner === entry.sessionId && record.migrationCorrelation.origin === entry.from
+    ? { ...record.migrationCorrelation }
+    : null;
+  // A damaged correlation must not turn the same WAL into an untagged manual operation.
+  entry.principalHold ||= record.principalHold === true ||
+    (record.migrationCorrelation !== null && record.migrationCorrelation !== undefined && !entry.migrationCorrelation);
   entry.project = normalizeProjectId(record.project);
   entry.requestedModel = requestedModel(record.requestedModel);
   // Never let a durable read move the deadline backwards: a snapshot written before this field
@@ -401,6 +495,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.openingFailures = record.openingFailures ?? 0;
   entry.openingRetryAt = record.openingRetryAt ?? null;
   entry.openingFallbackModel = record.openingFallbackModel === true;
+  entry.recreatedFrom = typeof record.recreatedFrom === 'string' ? record.recreatedFrom : null;
   entry.state = record.state;
   entry.summary = record.summary;
   entry.handoffId = record.handoffId;
@@ -484,6 +579,7 @@ export interface ContinuationView {
   openingFailures: number;
   openingRetryAt: number | null;
   openingFallbackModel: boolean;
+  recreatedFrom: string | null;
   /** When the brief request first went on its way, or null while it has not. */
   askedAt: number | null;
   /** The Project the replacement chat belongs in, or null for the site root. */
@@ -508,6 +604,7 @@ const view = (entry: Continuation): ContinuationView => ({
   openingFailures: entry.openingFailures,
   openingRetryAt: entry.openingRetryAt,
   openingFallbackModel: entry.openingFallbackModel,
+  recreatedFrom: entry.recreatedFrom,
   askedAt: entry.askedAt,
   project: entry.project,
   sourceSend: { ...entry.sourceSend },
@@ -576,6 +673,77 @@ export function continuationForSession(sessionId: string): ContinuationView | nu
   sweep();
   for (const entry of byToken.values()) {
     if (entry.sessionId === sessionId && isOpen(entry)) return view(entry);
+  }
+  return null;
+}
+
+/** A failed pre-Send handoff remains recoverable after restart, even when no command survives. */
+export function failedResumeForSession(sessionId: string): ContinuationView | null {
+  sweep();
+  if ([...byToken.values()].some(entry => entry.sessionId === sessionId && isOpen(entry))) return null;
+  const failed = [...byToken.values()].reverse().find(entry =>
+    entry.sessionId === sessionId && entry.state === 'aborted' &&
+    entry.openingFailures >= 3 && !!entry.handoffId &&
+    entry.destinationSend.state === 'not-attempted' && !principalUnknown(entry));
+  return failed ? view(failed) : null;
+}
+
+/** Startup retries an interrupted automatic recreation only once per original handoff. */
+export function failedResumesAwaitingRecreation(): ContinuationView[] {
+  sweep();
+  return [...byToken.values()].filter(entry =>
+    entry.state === 'aborted' && !entry.recreatedFrom &&
+    entry.openingFailures >= 3 && !!entry.handoffId &&
+    entry.destinationSend.state === 'not-attempted' &&
+    entry.error?.includes('browser never picked up the saved handoff') &&
+    !principalUnknown(entry) &&
+    ![...byToken.values()].some(other => other.sessionId === entry.sessionId &&
+      (isOpen(other) || other.recreatedFrom === entry.token))).map(view);
+}
+
+/** Narrow internal projection used only to reconcile an account-migration intent with its WAL. */
+export interface AccountMigrationContinuationRef {
+  token: string;
+  sessionId: string;
+  from: string;
+  to: string | null;
+  state: ContinuationState;
+  sourceSend: ContinuationSendCheckpoint;
+  migrationCorrelation: AccountMigrationCorrelation | null;
+}
+
+function accountMigrationRef(entry: Continuation): AccountMigrationContinuationRef {
+  return {
+    token: entry.token,
+    sessionId: entry.sessionId,
+    from: entry.from,
+    to: entry.to,
+    state: entry.state,
+    sourceSend: { ...entry.sourceSend },
+    migrationCorrelation: entry.migrationCorrelation ? { ...entry.migrationCorrelation } : null
+  };
+}
+
+/** Any open continuation, including its correlation, so migration can refuse unrelated work. */
+export function accountMigrationContinuationForSession(sessionId: string): AccountMigrationContinuationRef | null {
+  sweep();
+  for (const entry of byToken.values()) {
+    if (entry.sessionId === sessionId && isOpen(entry)) return accountMigrationRef(entry);
+  }
+  return null;
+}
+
+/** Exact migration lookup, including a recently committed/aborted WAL entry for crash recovery. */
+export function accountMigrationContinuationForCorrelation(
+  correlation: AccountMigrationCorrelation
+): AccountMigrationContinuationRef | null {
+  if (!isAccountMigrationCorrelation(correlation)) return null;
+  sweep();
+  for (const entry of byToken.values()) {
+    if (entry.sessionId === correlation.owner && entry.from === correlation.origin &&
+        sameAccountMigrationCorrelation(entry.migrationCorrelation, correlation)) {
+      return accountMigrationRef(entry);
+    }
   }
   return null;
 }
@@ -800,13 +968,22 @@ export async function repairPrimeFromResumeShadow(conversationId: string): Promi
  * one already running. That is deliberate — the previous design let each press become its
  * own handoff and its own fresh tab.
  */
-function makeContinuation(sessionId: string, fromConversationId: string, automatic: boolean, project: string | null): Continuation {
+function makeContinuation(
+  sessionId: string,
+  fromConversationId: string,
+  automatic: boolean,
+  project: string | null,
+  migrationCorrelation: AccountMigrationCorrelation | null = null,
+  recreatedFrom: string | null = null
+): Continuation {
   return {
     requestedModel: null,
     sourceTurnId: null,
     token: randomBytes(16).toString('base64url'),
     sessionId,
     from: fromConversationId,
+    migrationCorrelation,
+    principalHold: false,
     project,
     openedAt: Date.now(),
     touchedAt: Date.now(),
@@ -816,6 +993,7 @@ function makeContinuation(sessionId: string, fromConversationId: string, automat
     openingFailures: 0,
     openingRetryAt: null,
     openingFallbackModel: false,
+    recreatedFrom,
     askedAt: null,
     state: 'awaiting-summary',
     summary: '',
@@ -835,19 +1013,54 @@ export async function openContinuationNow(
   sessionId: string,
   fromConversationId: string,
   automatic = false,
-  project: string | null = null
+  project: string | null = null,
+  migrationCorrelation: AccountMigrationCorrelation | null = null,
+  recreatedFrom: string | null = null
 ): Promise<ContinuationView> {
+  if (migrationCorrelation || accountMigrationPrincipalBlocked(sessionId, fromConversationId)) throw new Error('principal_unknown');
   sweep();
+  // A terminal legacy migration WAL is still an audit/fence, not a grant to make
+  // a fresh untagged continuation while the account ledger is unavailable.
+  if ([...byToken.values()].some(entry => entry.sessionId === sessionId && entry.from === fromConversationId &&
+      principalUnknown(entry))) throw new Error('principal_unknown');
   const existing = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
-  if (existing) return view(existing);
+  if (existing) {
+    if (principalUnknown(existing)) throw new Error('principal_unknown');
+    if (migrationCorrelation && !sameAccountMigrationCorrelation(existing.migrationCorrelation, migrationCorrelation)) {
+      throw new Error('another continuation owns this session; migration correlation does not match');
+    }
+    return view(existing);
+  }
   const opening = openingBySession.get(sessionId);
-  if (opening) return opening;
+  if (opening) {
+    const opened = await opening;
+    const entry = byToken.get(opened.token);
+    if (entry && principalUnknown(entry)) throw new Error('principal_unknown');
+    if (migrationCorrelation && !sameAccountMigrationCorrelation(entry?.migrationCorrelation, migrationCorrelation)) {
+      throw new Error('another continuation owns this session; migration correlation does not match');
+    }
+    return opened;
+  }
 
   const work = (async (): Promise<ContinuationView> => {
     const again = [...byToken.values()].find((entry) => entry.sessionId === sessionId && isOpen(entry));
-    if (again) return view(again);
-    const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project));
+    if (again) {
+      if (principalUnknown(again)) throw new Error('principal_unknown');
+      if (migrationCorrelation && !sameAccountMigrationCorrelation(again.migrationCorrelation, migrationCorrelation)) {
+        throw new Error('another continuation owns this session; migration correlation does not match');
+      }
+      return view(again);
+    }
+    const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project), migrationCorrelation, recreatedFrom);
     const source = await getSession(sessionId);
+    if (recreatedFrom) {
+      const previous = byToken.get(recreatedFrom);
+      if (!previous?.handoffId || source?.activeTurnId ||
+          !await recreationSourceQuiet(sessionId, fromConversationId, previous.handoffId)) {
+        throw new Error('source activity changed during saved-briefing recreation');
+      }
+    }
+    if (accountMigrationPrincipalBlocked(sessionId, fromConversationId)) throw new Error('principal_unknown');
     entry.sourceTurnId = source?.activeTurnId ?? null;
     if (source?.conversationId === fromConversationId && source.selectedModel?.conversationId === fromConversationId) {
       entry.requestedModel = requestedModel(source.selectedModel);
@@ -887,6 +1100,7 @@ export async function retryIncompleteHandoffNow(
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry) return null;
+    if (principalUnknown(entry)) return null;
     if (entry.state === 'aborted') {
       const successor = [...byToken.values()].find(other => other.sessionId === entry.sessionId &&
         other.from === entry.from && isOpen(other) && other.briefRetries === entry.briefRetries + 1);
@@ -946,7 +1160,7 @@ export async function beginContinuationSourceSendNow(
 ): Promise<{ allowed: boolean; checkpoint: ContinuationSendCheckpoint } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary') return null;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-summary') return null;
     if (entry.sourceSend.state === 'attempted-unresolved') {
       return { allowed: true, checkpoint: { ...entry.sourceSend } };
     }
@@ -971,7 +1185,7 @@ export async function beginContinuationSourceSendNow(
 export async function dispatchContinuationSourceSendNow(token: string, before?: string | null): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
     if (entry.sourceSend.state !== 'attempted-unresolved') return false;
     await transitionNow(entry, (current) => ({
       ...current,
@@ -1001,7 +1215,7 @@ export async function releaseUndeliveredSourceDispatchNow(
 ): Promise<ContinuationSendCheckpoint | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary') return null;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-summary') return null;
     const send = entry.sourceSend;
     if (send.state !== 'dispatched-unresolved' || typeof send.before !== 'string' || !send.before ||
         typeof send.dispatchedAt !== 'number' || newestUserMessage !== send.before ||
@@ -1027,7 +1241,8 @@ export async function releaseUndeliveredSourceDispatchNow(
 export async function abortContinuationSourceBeforeSendNow(token: string, reason: string): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend)) {
+    if (!entry || principalUnknown(entry) || !isOpen(entry) ||
+        entry.state !== 'awaiting-summary' || !sendUnattempted(entry.sourceSend)) {
       return false;
     }
     if (entry.automatic) await refuseAutomaticCompactionNow(entry.sessionId, entry.from, entry.sourceTurnId);
@@ -1044,7 +1259,7 @@ export async function bindContinuationSourceMessageNow(token: string, messageId:
   if (!messageId || messageId.length > 200) return false;
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
     if (entry.sourceSend.state === 'sent') {
       if (entry.sourceSend.messageId !== messageId) return false;
       // Only growth of this exact marked response renews the manual waiting deadline.
@@ -1077,7 +1292,7 @@ export async function beginContinuationDestinationSendNow(
 ): Promise<{ allowed: boolean; checkpoint: ContinuationDestinationCheckpoint } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return null;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return null;
     if (entry.destinationSend.state === 'attempted-unresolved') {
       return { allowed: true, checkpoint: { ...entry.destinationSend } };
     }
@@ -1099,7 +1314,7 @@ export async function beginContinuationDestinationSendNow(
 export async function dispatchContinuationDestinationSendNow(token: string): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return false;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return false;
     if (entry.destinationSend.state !== 'attempted-unresolved') return false;
     await transitionNow(entry, (current) => ({
       ...current,
@@ -1124,7 +1339,7 @@ export function continuationClaimedBy(token: string, claimant: string): boolean 
 export async function releaseContinuationDestinationSendNow(token: string, unattemptedClaimant?: string): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return false;
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary') return false;
     // Command retirement has no page proof of loss. It can release only its own
     // still-unattempted claim, rechecked inside the same Send checkpoint lock.
     if (unattemptedClaimant !== undefined &&
@@ -1150,7 +1365,7 @@ export async function failResumeOpeningNow(token: string, claimant: string, reas
   failedModel: boolean, maxAttempts: number, backoffMs: readonly number[]): Promise<{ failures: number; retryAt: number | null } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || !['claimed', 'awaiting-chat'].includes(entry.state) ||
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || !['claimed', 'awaiting-chat'].includes(entry.state) ||
         (entry.claimedBy !== claimant && entry.claimedBy !== null) ||
         entry.destinationSend.state !== 'not-attempted') return null;
     const failures = entry.openingFailures + 1;
@@ -1171,7 +1386,7 @@ export async function failResumeOpeningNow(token: string, claimant: string, reas
 export async function retryResumeOpeningNow(token: string, maxAttempts: number): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry) || entry.state !== 'awaiting-chat' || entry.claimedBy !== null ||
+    if (!entry || principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-chat' || entry.claimedBy !== null ||
         entry.destinationSend.state !== 'not-attempted' || entry.openingFailures < maxAttempts) return false;
     await transitionNow(entry, current => ({ ...current, openingFailures: 0, openingRetryAt: null,
       openingFallbackModel: true, error: null }));
@@ -1188,7 +1403,7 @@ export async function bindContinuationDestinationMessageNow(
   if (!conversationId || !messageId || conversationId.length > 256 || messageId.length > 200) return false;
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !entry.handoffId || conversationId === entry.from) return false;
+    if (!entry || principalUnknown(entry) || !entry.handoffId || conversationId === entry.from) return false;
     // Exact destination identity remains a proof after the transaction commits. A content
     // script can reload after B was durably attached but before it correlated the first tool
     // request; making `isOpen()` the first gate turned that harmless reload into an identity
@@ -1256,6 +1471,7 @@ export async function attachDurableFallback(token: string, text: string): Promis
     notes: ['App-generated fallback from the durable session history; model brief incomplete']
   }));
 }
+
 /** Leads a summary written in an earlier chat of the session, so the new chat checks what changed since. */
 export function earlierSummaryNote(createdAt: number): string {
   return `This summary was written in an earlier chat of this conversation (${new Date(createdAt).toISOString().slice(0, 16).replace('T', ' ')} UTC). ` +
@@ -1302,19 +1518,104 @@ export async function savedSummaryUsable(sessionId: string, handoffId: string): 
   return (await usableSummary(sessionId, handoffId)) !== null;
 }
 
-export async function reopenWithHandoffNow(sessionId: string, handoffId: string): Promise<ContinuationView | null> {
+/**
+ * A captured brief is only a safe source for automatic recreation while A has
+ * produced no new work since that exact handoff. Notes and failed browser
+ * attempts are administrative; new turns, content and tool calls are not.
+ * Read failures or missing source evidence refuse the operation.
+ */
+export async function recreationSourceQuiet(
+  sessionId: string, sourceConversationId: string, handoffId: string,
+  afterRebind = false, currentHandoffId = handoffId, destinationMessageId: string | null = null
+): Promise<boolean> {
+  const sourceLive = (): boolean => liveConversations().some(row =>
+    row.conversationId === sourceConversationId && (row.generating || !!row.activeTurnId));
+  const eligible = (session: Awaited<ReturnType<typeof getSession>>): boolean =>
+    !!session && !session.archivedAt && !sourceLive() &&
+    (afterRebind
+      ? session.conversationId !== sourceConversationId &&
+        session.chatIds.includes(sourceConversationId) &&
+        typeof session.retiredChatAt?.[sourceConversationId] === 'number'
+      : session.conversationId === sourceConversationId &&
+        session.lastHandoffId === currentHandoffId && !session.activeTurnId);
+  try {
+    const before = await getSession(sessionId);
+    if (!eligible(before)) return false;
+    const saved = await readHandoff(sessionId, handoffId);
+    if (!saved || saved.provenance?.sourceConversationId !== sourceConversationId) return false;
+    const handoffs = await readEvents(sessionId, { kinds: ['handoff'] });
+    const marker = handoffs.find(event => event.kind === 'handoff' && event.handoffId === handoffId);
+    if (!marker) return false;
+    const options = {
+      from: marker.seq + 1,
+      kinds: ['turn_start', 'user_message', 'assistant_message', 'tool_call'] as const
+    };
+    let changes = await readEvents(sessionId, options);
+    const after = await getSession(sessionId);
+    let final = after;
+    if (before?.events !== after?.events) {
+      // An administrative note may land while the journal is being read.
+      // Rescan once to include any concurrent source evidence, then require
+      // the session event watermark to stay fixed across that second read.
+      changes = await readEvents(sessionId, options);
+      final = await getSession(sessionId);
+      if (final?.events !== after?.events) return false;
+    }
+    // A and B share the journal. Once rebind commits, B's turns and replies
+    // are legitimate even before asynchronous cleanup runs. Every event
+    // beyond the exact bootstrap must prove B ownership; a late A event or
+    // unknown origin refuses to archive A. Never infer ownership from time.
+    return eligible(final) && changes.every(event => {
+      if (!afterRebind) return false;
+      if (event.kind === 'user_message' && !!destinationMessageId &&
+          event.messageId === destinationMessageId &&
+          (!event.conversationId || event.conversationId === final?.conversationId)) return true;
+      const origin = event.kind === 'tool_call' ? event.call.conversationId : event.conversationId;
+      return !!final?.conversationId && origin === final.conversationId;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function reopenWithHandoffNow(sessionId: string, handoffId: string,
+  options: { recreatedFrom?: string; heading?: string } = {}): Promise<ContinuationView | null> {
   sweep();
   const session = await getSession(sessionId);
-  if (!session?.conversationId) return null;
-  if ([...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
+  if (!session?.conversationId || session.lastHandoffId !== handoffId) return null;
+  const from = session.conversationId;
+  if (accountMigrationPrincipalBlocked(sessionId, from)) return null;
+  if (openingBySession.has(sessionId) || [...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
   const usable = await usableSummary(sessionId, handoffId);
   if (!usable) return null;
   const { saved, brief } = usable;
+  // Reading a handoff yields: a different ticket (including an account migration) or an
+  // A -> B rebind may have won meanwhile. Never treat openContinuationNow's existing-token
+  // return as permission to attach this summary to that other operation.
+  const current = await getSession(sessionId);
+  if (current?.conversationId !== from || current.lastHandoffId !== handoffId ||
+      accountMigrationPrincipalBlocked(sessionId, from) ||
+      saved.notes?.some(note => /account migration brief|account migration/i.test(note)) ||
+      /^ACCOUNT MIGRATION BRIEF\b/i.test(saved.text.trim())) return null;
   // Chat B belongs beside chat A: reuse the Project the abandoned run carried, when it is still known.
   const prior = saved.provenance?.continuationId
     ? [...byToken.values()].find((entry) => handoffContinuationId(entry.token) === saved.provenance?.continuationId)
     : undefined;
-  const opened = await openContinuationNow(sessionId, session.conversationId, false, prior?.project ?? null);
+  // This check and openContinuationNow's synchronous openingBySession reservation have no
+  // await between them. A concurrent owner can no longer be adopted as this reopen's token.
+  if (prior && principalUnknown(prior)) return null;
+  if (options.recreatedFrom) {
+    const failed = byToken.get(options.recreatedFrom);
+    if (!failed || failed.sessionId !== sessionId || failed.from !== from ||
+        failed.state !== 'aborted' || failed.handoffId !== handoffId ||
+        failed.openingFailures < 3 || failed.recreatedFrom ||
+        failed.destinationSend.state !== 'not-attempted' ||
+        [...byToken.values()].some(other => other.recreatedFrom === failed.token)) return null;
+  }
+  if (options.recreatedFrom && !await recreationSourceQuiet(sessionId, from, handoffId)) return null;
+  if (openingBySession.has(sessionId) || [...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
+  const opened = await openContinuationNow(sessionId, from, false,
+    prior?.project ?? normalizeProjectId(session.projectId), null, options.recreatedFrom ?? null);
   const entry = byToken.get(opened.token);
   if (!entry || opened.state !== 'awaiting-summary') return null;
   const marked = await withCheckpointLock(entry.token, async () => {
@@ -1323,12 +1624,158 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string)
     return true;
   });
   if (!marked) return null;
-  const handoff = await attachSummary(entry.token, brief);
+  const handoff = await attachSummary(entry.token,
+    options.heading ? `${options.heading}\n\n${brief}` : brief);
   if (!handoff) {
     await abortContinuationNow(entry.token, 'the saved summary could not be stored again');
     return null;
   }
+  if (options.recreatedFrom &&
+      !await recreationSourceQuiet(sessionId, from, handoffId, false, handoff.id)) {
+    await abortContinuationNow(entry.token, 'source became active while recreating its saved handoff');
+    return null;
+  }
   logInfo(`continuation ${entry.token.slice(0, 8)} reopened from handoff ${handoffId} as ${handoff.id}`);
+  return view(entry);
+}
+
+/**
+ * Continue in a NEW chat from a brief the app wrote itself, without asking chat A for anything
+ * (HISTORY-THROTTLE fast path, and a Compact & Resume whose model brief never arrived).
+ *
+ * Same fences as {@link reopenWithHandoffNow}: A must still be the session's current chat, no
+ * continuation of any kind (Compact & Resume, saved-summary reopen, account migration) may be
+ * open for the session, and an account migration's blocked principal refuses it. The source
+ * send is recorded as `sent` (A was deliberately not asked), the brief goes through the durable
+ * fallback gate, and claim, commit and restart recovery are the ordinary ones: one local
+ * session, A -> B, one logical entry.
+ */
+export async function openLocalBriefContinuationNow(
+  sessionId: string,
+  fromConversationId: string,
+  brief: string,
+  project: string | null = null
+): Promise<ContinuationView | null> {
+  sweep();
+  const text = brief.trim();
+  if (!text) return null;
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== fromConversationId) return null;
+  if (accountMigrationPrincipalBlocked(sessionId, fromConversationId)) return null;
+  if (openingBySession.has(sessionId) || [...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
+  let opened: ContinuationView;
+  try { opened = await openContinuationNow(sessionId, fromConversationId, false, project); }
+  catch { return null; }
+  const entry = byToken.get(opened.token);
+  if (!entry || opened.state !== 'awaiting-summary' || entry.migrationCorrelation) return null;
+  const marked = await withCheckpointLock(entry.token, async () => {
+    if (!isOpen(entry) || entry.state !== 'awaiting-summary' || entry.sourceSend.state !== 'not-attempted') return false;
+    await transitionNow(entry, (current) => ({ ...current, sourceSend: { state: 'sent', messageId: null } }));
+    return true;
+  });
+  if (!marked) return null;
+  const handoff = await attachDurableFallback(entry.token, text);
+  if (!handoff) {
+    await abortContinuationNow(entry.token, 'the app-written brief could not be stored');
+    return null;
+  }
+  logInfo(`continuation ${entry.token.slice(0, 8)} opened from an app-written brief for session ${sessionId} as ${handoff.id}`);
+  return view(entry);
+}
+
+/**
+ * A Compact & Resume still waiting for the model's brief takes the app's own brief instead
+ * (the model's brief timed out). Only for the exact open ticket of the session that waits for a
+ * summary, that no handoff has answered, whose source prompt was sent or never attempted. If the
+ * model's brief lands first, or lands after, the first stored handoff wins (capture is idempotent).
+ */
+export async function adoptLocalBriefForOpenTicketNow(sessionId: string, token: string, brief: string): Promise<ContinuationView | null> {
+  sweep();
+  const text = brief.trim();
+  const entry = byToken.get(token);
+  if (!text || !entry || entry.sessionId !== sessionId || !isOpen(entry) || entry.migrationCorrelation || principalUnknown(entry)) return null;
+  if (entry.state !== 'awaiting-summary' || entry.handoffId) return null;
+  if (entry.sourceSend.state !== 'sent' && entry.sourceSend.state !== 'not-attempted') return null;
+  const marked = await withCheckpointLock(entry.token, async () => {
+    if (!isOpen(entry) || entry.state !== 'awaiting-summary' || entry.handoffId) return false;
+    if (entry.sourceSend.state === 'sent') return true;
+    if (entry.sourceSend.state !== 'not-attempted') return false;
+    await transitionNow(entry, (current) => ({ ...current, sourceSend: { state: 'sent', messageId: null } }));
+    return true;
+  });
+  if (!marked) return null;
+  const handoff = await attachDurableFallback(entry.token, text);
+  if (!handoff) return null;
+  logInfo(`continuation ${entry.token.slice(0, 8)} took the app-written brief ${handoff.id}: the model's brief did not arrive`);
+  return view(entry);
+}
+
+/**
+ * Opens a Compact & Resume whose source chat A belongs to another ChatGPT account.
+ *
+ * A cannot be asked for a brief: the signed-in account no longer finds it. The app's own brief,
+ * assembled from the durable session history, takes the model brief's place through the same
+ * fallback gate as {@link attachDurableFallback}; nothing is sent to A (the source send is
+ * recorded as sent, exactly as when reopening from a saved summary). Claim, commit, restart
+ * recovery and the single local session S: A → B are then the ordinary ones. Refused (null)
+ * unless A is still S's current chat and no continuation is open for S.
+ */
+export async function openAccountMigrationNow(
+  sessionId: string,
+  fromConversationId: string,
+  brief: string,
+  correlation: AccountMigrationCorrelation,
+  project: string | null = null
+): Promise<ContinuationView | null> {
+  // No authenticated historical source principal or destination binding exists. This
+  // owner refuses direct callers as well as the ordinary migration coordinator.
+  if (correlation.type === 'account-migration') return null;
+  sweep();
+  const text = brief.trim();
+  if (!text || !isAccountMigrationCorrelation(correlation) ||
+      correlation.owner !== sessionId || correlation.origin !== fromConversationId) return null;
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== fromConversationId) return null;
+  if (openingBySession.has(sessionId)) return null;
+  const exact = accountMigrationContinuationForCorrelation(correlation);
+  if (exact && exact.state !== 'awaiting-summary') return null;
+  // `sent` here means the app-owned migration prompt was deliberately bypassed because A
+  // belongs to another account. A crash may occur after that durable checkpoint but before
+  // capture() stores the app brief. Re-enter capture with the same tuple; capture() is
+  // idempotent and returns an already-written handoff instead of creating another.
+  if (exact && exact.sourceSend.state !== 'not-attempted' && exact.sourceSend.state !== 'sent') return null;
+  const open = accountMigrationContinuationForSession(sessionId);
+  if (open && !sameAccountMigrationCorrelation(open.migrationCorrelation, correlation)) return null;
+  // Not `automatic`: Auto compaction Off, a Pro selection or the automatic pickup policy own
+  // threshold tickets only, and must never cancel or gate a chat that cannot continue at all.
+  let opened: ContinuationView;
+  try { opened = await openContinuationNow(sessionId, fromConversationId, false, project, correlation); }
+  catch { return null; }
+  const entry = byToken.get(opened.token);
+  if (!entry || opened.state !== 'awaiting-summary' ||
+      !sameAccountMigrationCorrelation(entry.migrationCorrelation, correlation)) return null;
+  const marked = await withCheckpointLock(entry.token, async () => {
+    if (!isOpen(entry) || entry.state !== 'awaiting-summary') return false;
+    if (entry.sourceSend.state === 'sent') return true;
+    if (entry.sourceSend.state !== 'not-attempted') return false;
+    await transitionNow(entry, (current) => ({ ...current, sourceSend: { state: 'sent', messageId: null } }));
+    return true;
+  });
+  if (!marked) return null;
+  const handoff = await capture(entry.token, text, async (current) => prepareHandoff({
+    sessionId: current.sessionId,
+    text,
+    continuationToken: current.token,
+    sourceConversationId: current.from,
+    sourceTurnId: current.sourceTurnId,
+    durableFallback: true,
+    notes: ['App-generated account migration brief: the source chat belongs to another ChatGPT account']
+  }));
+  if (!handoff) {
+    await abortContinuationNow(entry.token, 'the account migration brief could not be stored');
+    return null;
+  }
+  logInfo(`continuation ${entry.token.slice(0, 8)} opened for an account migration of session ${sessionId} as ${handoff.id}`);
   return view(entry);
 }
 
@@ -1348,7 +1795,7 @@ async function capture(
 ): Promise<Handoff | null> {
   sweep();
   const entry = byToken.get(token);
-  if (!entry) return null;
+  if (!entry || principalUnknown(entry)) return null;
   // Deliberately ahead of the liveness check: a handoff that was written stays answerable
   // even once the transaction it belonged to has expired or been abandoned. The brief is on
   // disk either way, and telling a retry "no such thing" would be a lie about durable state.
@@ -1379,7 +1826,7 @@ async function capture(
   entry.capture = (async () => {
     const handoff = await produce(entry);
     const accepted = await withCheckpointLock(token, async () => {
-      if (!isOpen(entry) || entry.state !== 'awaiting-summary') return false;
+      if (principalUnknown(entry) || !isOpen(entry) || entry.state !== 'awaiting-summary') return false;
       await transitionNow(entry, (current) => ({
         ...current,
         summary: handoff.text,
@@ -1454,12 +1901,12 @@ export async function claimContinuationNow(token: string, claimant: string): Pro
   sweep();
   // A retry by the current claimant is read-only while its commit owns the write.
   const committing = byToken.get(token);
-  if (committing && commitLocks.has(token) && isOpen(committing) && committing.claimedBy === claimant) {
+  if (committing && !principalUnknown(committing) && commitLocks.has(token) && isOpen(committing) && committing.claimedBy === claimant) {
     return { summary: committing.summary };
   }
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || !isOpen(entry)) return null;
+    if (!entry || principalUnknown(entry) || !isOpen(entry)) return null;
     if (entry.state === 'awaiting-summary') return null;
     if (entry.claimedBy !== null && entry.claimedBy !== claimant) {
       if (!recoveredPreSendClaims.has(token) || entry.state !== 'claimed' ||
@@ -1562,6 +2009,7 @@ async function finishCommittedRecord(entry: Continuation, toConversationId: stri
 }
 
 async function reconcileCommitting(entry: Continuation, toConversationId: string): Promise<ContinuationCommitResult> {
+  if (principalUnknown(entry)) return { status: 'rejected', reason: 'principal_unknown' };
   let session;
   try {
     session = await getSession(entry.sessionId);
@@ -1598,6 +2046,8 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     return { status: 'rejected', reason };
   }
 
+  if (principalUnknown(entry)) return { status: 'rejected', reason: 'principal_unknown' };
+
   if (/^[0-9a-f-]{8,64}$/i.test(toConversationId)) {
     let target;
     try {
@@ -1612,6 +2062,21 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     }
   }
 
+  let sourceFence: { events: number; handoffId: string } | undefined;
+  if (entry.recreatedFrom) {
+    const prior = byToken.get(entry.recreatedFrom);
+    // Freeze the event watermark BEFORE the final async proof. A new source
+    // event in the gap to rebind must fail the session writer's atomic fence.
+    const sourceBefore = await getSession(entry.sessionId).catch(() => null);
+    if (!sourceBefore || !prior?.handoffId || !entry.handoffId ||
+        !await recreationSourceQuiet(entry.sessionId, entry.from, prior.handoffId, false, entry.handoffId)) {
+      const reason = 'source chat became active or changed since its saved briefing; refusing replacement commit';
+      const rolledBack = await rollbackCommitting(entry, reason);
+      return rolledBack ? { status: 'rejected', reason } : { status: 'retryable', reason };
+    }
+    sourceFence = { events: sourceBefore.events, handoffId: entry.handoffId };
+  }
+
   const swarm = freezePrimeTransfer(entry.from);
   if (swarm === 'unavailable') {
     const reason = 'no swarm handover is open for this chat, so the session stayed in the current chat';
@@ -1623,9 +2088,16 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
     return { status: 'retryable', reason };
   }
 
+  // Re-check after ownership awaits and before the irreversible session rebind.
+  if (principalUnknown(entry)) {
+    if (swarm === 'frozen') thawPrimeTransfer(entry.from);
+    return { status: 'rejected', reason: 'principal_unknown' };
+  }
+
   let moved = false;
   try {
-    moved = await rebindSession(entry.sessionId, entry.from, toConversationId, entry.handoffId ?? undefined);
+    moved = await rebindSession(entry.sessionId, entry.from, toConversationId,
+      entry.handoffId ?? undefined, sourceFence);
   } catch (err) {
     logWarn(`continuation ${entry.token.slice(0, 8)} rebind threw: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1688,6 +2160,9 @@ async function commitContinuationUnlocked(
   entry: Continuation,
   toConversationId: string
 ): Promise<ContinuationCommitResult> {
+  if (principalUnknown(entry)) {
+    return { status: 'rejected', reason: 'principal_unknown' };
+  }
   if (!toConversationId || toConversationId === entry.from) {
     return { status: 'rejected', reason: 'the replacement chat is not a distinct conversation' };
   }
@@ -1754,10 +2229,38 @@ export async function commitContinuationResult(
   // Ephemeral single-flight lock, separate from the durable record. Staged WAL persistence
   // deliberately does not publish `committing` before its write succeeds, so this lock is what
   // closes the tiny concurrent-ACK window without reintroducing mutation-before-await.
-  const work = withCheckpointLock(token, () => commitContinuationUnlocked(entry, toConversationId));
+  const work = withCheckpointLock<ContinuationCommitResult>(token, async (): Promise<ContinuationCommitResult> => {
+    if (principalUnknown(entry)) return { status: 'rejected', reason: 'principal_unknown' };
+    const fence = continuationAdmissionFence;
+    if (!fence) return commitContinuationUnlocked(entry, toConversationId);
+    // The durable admission belongs to the entire transition (including awaits), not
+    // to a short-lived HTTP ACK. A retryable outcome may have crossed a rebind WAL
+    // boundary, so only the owning ledger may later reconcile an ambiguous lease.
+    const lease = await fence.acquire({ sessionId: entry.sessionId, sourceConversationId: entry.from,
+      attemptId: token, kind: 'transition', purpose: 'continuation-rebind' });
+    let outcome: 'committed' | 'aborted' | 'ambiguous' = 'aborted';
+    try {
+      await fence.assertCurrent(lease);
+      if (principalUnknown(entry)) return { status: 'rejected', reason: 'principal_unknown' };
+      outcome = 'ambiguous';
+      const result = await commitContinuationUnlocked(entry, toConversationId);
+      await fence.assertCurrent(lease);
+      outcome = result.status === 'committed' || result.status === 'already-committed'
+        ? 'committed' : result.status === 'rejected' ? 'aborted' : 'ambiguous';
+      return result;
+    } finally {
+      await fence.release(lease, outcome);
+    }
+  });
   commitLocks.set(token, { to: toConversationId, promise: work });
   try {
     return await work;
+  } catch (error) {
+    // A denied, stale or ambiguous admission is never proof that a destination
+    // committed. Keep the original WAL as the owner of recovery; never infer
+    // success from a failed lease release or reattempt an uncertain Send.
+    logWarn(`continuation ${token.slice(0, 8)} admission refused: ${error instanceof Error ? error.name : 'unknown'}`);
+    return { status: 'retryable', reason: 'session admission is not settled; continuation remains pending' };
   } finally {
     if (commitLocks.get(token)?.promise === work) commitLocks.delete(token);
   }
@@ -1783,7 +2286,7 @@ export async function recoverContinuationFromRecordedBootstrap(
   if (marker?.kind !== 'RESUME') return null;
   sweep();
   const entry = byToken.get(marker.token);
-  if (!entry || !entry.handoffId || !entry.claimedBy || toConversationId === entry.from ||
+  if (!entry || principalUnknown(entry) || !entry.handoffId || !entry.claimedBy || toConversationId === entry.from ||
       !resumeBootstrapMatches(recorded, entry.summary)) return null;
   if (entry.state !== 'claimed' && entry.state !== 'committing' && entry.state !== 'committed') return null;
   if (entry.destinationSend.state !== 'dispatched-unresolved' && entry.destinationSend.state !== 'sent') return null;
@@ -1837,11 +2340,23 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string): Promise<boolean> {
+export async function abortContinuationNow(
+  token: string,
+  reason: string,
+  expectedPreSend?: { sessionId: string; from: string }
+): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
     if (entry.state === 'committed' || entry.state === 'aborted') return false;
+    // A saved-summary override may retire only the exact unsent source ticket. The
+    // source Send can start while the caller is reading the saved summary or awaiting
+    // this checkpoint lock; once it starts, this override no longer owns cancellation.
+    if (expectedPreSend && (entry.sessionId !== expectedPreSend.sessionId ||
+        entry.from !== expectedPreSend.from || entry.state !== 'awaiting-summary' ||
+        entry.handoffId !== null || entry.sourceSend.state !== 'not-attempted' ||
+        !isOpen(entry) || [...byToken.values()].some(other =>
+          other.token !== token && other.sessionId === entry.sessionId && isOpen(other)))) return false;
     if (entry.automatic) {
       const source = await getSession(entry.sessionId);
       // The dispatched handoff may already be a new turn. Refuse that current
@@ -1912,6 +2427,18 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       token: raw.token,
       sessionId: raw.sessionId,
       from: raw.from,
+      migrationCorrelation: isAccountMigrationCorrelation(raw.migrationCorrelation) &&
+        raw.migrationCorrelation.owner === raw.sessionId && raw.migrationCorrelation.origin === raw.from
+        ? { ...raw.migrationCorrelation }
+        : null,
+      principalHold: raw.principalHold === true ||
+        (raw.migrationCorrelation != null && (!isAccountMigrationCorrelation(raw.migrationCorrelation) ||
+          raw.migrationCorrelation.owner !== raw.sessionId || raw.migrationCorrelation.origin !== raw.from)) ||
+        // Before migrationCorrelation existed, the app supplied a source brief without
+        // any authored ChatGPT message. An awaiting-summary app-sent source is ambiguous,
+        // never authorization to promote it into a normal source prompt after ledger loss.
+        (raw.state === 'awaiting-summary' && raw.sourceSend?.state === 'sent' && !raw.sourceSend.messageId) ||
+        (typeof raw.summary === 'string' && /^ACCOUNT MIGRATION BRIEF\b/i.test(raw.summary.trim())),
       to: typeof raw.to === 'string' && raw.to ? raw.to : null,
       openedAt: raw.openedAt,
       project: normalizeProjectId(raw.project),
@@ -1923,6 +2450,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       openingFailures: Number.isSafeInteger(raw.openingFailures) && raw.openingFailures! >= 0 && raw.openingFailures! <= 50 ? raw.openingFailures! : 0,
       openingRetryAt: Number.isFinite(raw.openingRetryAt) && raw.openingRetryAt! > 0 ? raw.openingRetryAt! : null,
       openingFallbackModel: raw.openingFallbackModel === true,
+      recreatedFrom: typeof raw.recreatedFrom === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(raw.recreatedFrom) ? raw.recreatedFrom : null,
       askedAt: null,
       state: raw.state,
       summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 512 * 1024) : '',
@@ -1973,6 +2501,13 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     if (entry.handoffId) {
       try {
         entry.handoff = await readHandoff(entry.sessionId, entry.handoffId);
+        if (entry.handoff && (entry.handoff.notes?.some(note => /account migration brief|account migration/i.test(note)) ||
+            /^ACCOUNT MIGRATION BRIEF\b/i.test(entry.handoff.text.trim()))) {
+          // The handoff file is independent of both migration and continuation WALs.
+          // If the migration ledger/correlation was lost, this surviving forensic
+          // marker must still quarantine the original transaction across restarts.
+          entry.principalHold = true;
+        }
         if (entry.handoff && !handoffMatchesContinuation(entry.handoff, entry.token, entry.from, entry.sourceTurnId)) {
           handoffProvenanceConflict = true;
           logWarn(
@@ -2003,7 +2538,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       }
     }
 
-    if (entry.state === 'committing' || entry.state === 'committed') {
+    if (principalUnknown(entry)) {
+      // Keep every ambiguous checkpoint and correlation intact for the audit, but do
+      // not thaw a prime, re-arm delivery or invent a retry after restart.
+      entry.error = 'principal_unknown';
+    } else if (entry.state === 'committing' || entry.state === 'committed') {
       let session = null;
       try {
         session = await getSession(entry.sessionId);
@@ -2086,7 +2625,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     // collision it exists to prevent would be wide open for exactly the restart that is most
     // likely to hit it. Re-armed from now rather than from the original claim, because what
     // matters is how long from *here* that chat still has to appear.
-    if (entry.state === 'claimed') {
+    if (entry.state === 'claimed' && !principalUnknown(entry)) {
       if (entry.destinationSend.state === 'dispatched-unresolved' || entry.destinationSend.state === 'sent') {
         noteResumeDispatch(entry.token, entry.sessionId);
       } else {
@@ -2113,6 +2652,7 @@ export function resetContinuationsForTests(): void {
   commitLocks.clear();
   checkpointLocks.clear();
   recoveryHooks = {};
+  continuationAdmissionFence = null;
   // The gate is part of this module's state even though it lives next door, and a claim
   // outlives a cleared transaction by RESUME_CLAIM_WINDOW_MS. Left behind, it makes the
   // *next* test's unrelated new chat wait for a replacement that will never come.

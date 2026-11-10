@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 import type { AppApi } from '../preload/index.js';
 import type { AppState } from '../shared/types.js';
 import { toast } from './dom.js';
@@ -22,7 +23,7 @@ export function paintCredentialsNotice(
   button.disabled = busy;
   button.onclick = async () => {
     if (busy) return;
-    if (!window.confirm(t('Set the unreadable file aside and start with no saved keys? Your API keys and plugin secrets have to be entered again, and the browser extension may have to be connected again. The old file is kept as a backup.'))) return;
+    if (!await askConfirm(t('Confirm'), t('Set the unreadable file aside and start with no saved keys? Your API keys and plugin secrets have to be entered again, and the browser extension may have to be connected again. The old file is kept as a backup.'))) return;
     busy = true;
     button.disabled = true;
     try {

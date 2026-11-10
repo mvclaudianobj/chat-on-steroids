@@ -1,12 +1,14 @@
 /** Outbound notification channels. The renderer never reads credentials or message excerpts. */
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { readDurable, writeDurableNow } from './durable.js';
 import { notificationCredentialPresence, storeNotificationCredential, withNotificationCredential, requireNotificationReauthorization } from './notification-credentials.js';
-import { CERTIFICATE_FINGERPRINT, NOTIFICATION_CHANNELS, NOTIFICATION_EVENTS, type NotificationChannel, type NotificationEvent, type NotificationCenterSettings, type NotificationCenterView, type NotificationFailureCode } from '../shared/notification-center.js';
+import { CERTIFICATE_FINGERPRINT, NOTIFICATION_CHANNELS, NOTIFICATION_EVENTS, type ApprovalNoticePolicy, type NotificationChannel, type NotificationEvent, type NotificationCenterSettings, type NotificationCenterView, type NotificationFailureCode } from '../shared/notification-center.js';
 import { sendWhatsAppWeb } from './notification-whatsapp-web.js';
 import { sendSmtp } from './notification-smtp.js';
 import { deliveryFailure, describeFailure, failureOf, networkFailureCode, NotificationDeliveryError } from './notification-failure.js';
 import { logInfo, logWarn } from './logger.js';
+import { approvalNoticeRetryDelay, reserveApprovalNotice } from './approval-notice-cooldown.js';
 
 const STATE = 'marks-notification-center';
 const DEFAULT_EVENTS = Object.fromEntries(NOTIFICATION_EVENTS.map(e => [e, false])) as Record<NotificationEvent, boolean>;
@@ -17,14 +19,24 @@ const channelSchema = z.object({
   titleTemplate: z.string().max(300), bodyTemplate: z.string().max(1000),
   includeExcerpt: z.boolean(), config: z.record(z.string().max(64), z.string().max(700)).refine(v => Object.keys(v).length <= 16)
 }).strict();
+const approvalNoticeSchema = z.object({
+  enabled: z.boolean(), windowSeconds: z.number().int().min(60).max(600),
+  perDestinationMinutes: z.number().int().min(10).max(1440), dailyCap: z.number().int().min(1).max(24),
+  suppressWhenVisible: z.boolean(), quietMode: z.boolean()
+}).strict();
 const schema = z.object({
   channels: z.object(Object.fromEntries(NOTIFICATION_CHANNELS.map(c => [c, channelSchema])) as Record<NotificationChannel, typeof channelSchema>).strict(),
-  throttleMinutes: z.number().int().min(0).max(1440), batchWindowSeconds: z.number().int().min(0).max(300)
+  throttleMinutes: z.number().int().min(0).max(1440), batchWindowSeconds: z.number().int().min(0).max(300),
+  approvalNotices: approvalNoticeSchema
 }).strict();
 const defaultChannel = () => ({ enabled: false, events: { ...DEFAULT_EVENTS }, destinations: [], titleTemplate: '{title}', bodyTemplate: '{project} — {event}', includeExcerpt: false, config: {} });
+const defaultApprovalNoticePolicy = (): ApprovalNoticePolicy => ({
+  enabled: true, windowSeconds: 300, perDestinationMinutes: 10, dailyCap: 12,
+  suppressWhenVisible: true, quietMode: false
+});
 const defaults = (): NotificationCenterSettings => ({ channels: {
   smtp: defaultChannel(), telegram: defaultChannel(), 'whatsapp-web': defaultChannel(), 'whatsapp-cloud': defaultChannel(), 'whatsapp-evolution': defaultChannel()
-}, throttleMinutes: 1, batchWindowSeconds: 10 });
+}, throttleMinutes: 1, batchWindowSeconds: 10, approvalNotices: defaultApprovalNoticePolicy() });
 let saved: NotificationCenterSettings | null = null;
 let loadInFlight: Promise<NotificationCenterSettings> | null = null;
 let queue: Promise<void> = Promise.resolve();
@@ -48,7 +60,12 @@ function checkSettings(value: unknown): NotificationCenterSettings {
   // Existing 2.1.45 files predate local WhatsApp. Add the disabled channel without losing saved preferences.
   const input = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const channels = input.channels && typeof input.channels === 'object' && !Array.isArray(input.channels) ? input.channels as Record<string, unknown> : {};
-  const migrated = Object.hasOwn(channels, 'whatsapp-web') ? value : { ...input, channels: { ...channels, 'whatsapp-web': defaultChannel() } };
+  const migrated = {
+    ...input,
+    channels: Object.hasOwn(channels, 'whatsapp-web') ? channels : { ...channels, 'whatsapp-web': defaultChannel() },
+    // A new opt-in policy must not rewrite any existing channel, event or delivery preference.
+    approvalNotices: input.approvalNotices ?? defaultApprovalNoticePolicy()
+  };
   const settings = schema.parse(migrated);
   for (const channel of NOTIFICATION_CHANNELS) {
     const { config, destinations } = settings.channels[channel];
@@ -113,10 +130,214 @@ async function approvalReplyLines(number: string, approvals: readonly NoticeAppr
 const lastSent = new Map<string, number>();
 const counts = new Map<string, { at: number; count: number }>();
 const inFlight = new Set<string>();
+/** A bounded, content-free at-most-once receipt for approval delivery across app restarts. */
+const APPROVAL_DELIVERY_STATE = 'marks-approval-delivery';
+const APPROVAL_DIGEST_STATE = 'marks-approval-digest';
+const APPROVAL_LIMIT_STATE = 'marks-approval-digest-limits';
+const APPROVAL_DELIVERY_TTL_MS = 48 * 60 * 60_000;
+let approvalDeliveryQueue: Promise<void> = Promise.resolve();
+let approvalAppVisible = false;
+let approvalDigest: { notices: OutboundNotice[]; timer: ReturnType<typeof setTimeout> | null } | null = null;
+let approvalDigestQueue: Promise<void> = Promise.resolve();
+type ApprovalLimitRow = { sentAt: number; day: string; count: number };
+export function setApprovalNoticeAppVisible(visible: boolean): void { approvalAppVisible = visible; }
+export function resetNotificationStateForTests(): void {
+  approvalAppVisible = false; lastSent.clear(); counts.clear(); inFlight.clear();
+  saved = null; loadInFlight = null;
+  if (approvalDigest?.timer) clearTimeout(approvalDigest.timer);
+  approvalDigest = null;
+}
+export async function restoreApprovalDigest(): Promise<void> {
+  const settings = await notificationSettings();
+  if (!settings.approvalNotices.enabled) return;
+  const raw = await readDurable<unknown>(APPROVAL_DIGEST_STATE, { strict: true }).catch(() => null);
+  const parsed = z.array(z.object({ event: z.literal('approval-pending'), title: z.string(), project: z.string(), dedupeKey: z.string().optional(), approvals: z.array(z.object({ conversationId: z.string(), cardId: z.string(), allow: z.boolean() })).max(100).optional() }).strict()).max(500).safeParse(raw ?? []);
+  if (!parsed.success || !parsed.data.length) return;
+  approvalDigest = { notices: parsed.data, timer: null };
+  approvalDigest.timer = setTimeout(() => { void flushApprovalDigest().catch(error => logWarn(`Approval digest failed (${describeFailure(failureOf(error))})`)); }, settings.approvalNotices.windowSeconds * 1000);
+  approvalDigest.timer.unref();
+}
+function utcDay(now: number): string { return new Date(now).toISOString().slice(0, 10); }
+function approvalSummary(notices: readonly OutboundNotice[]): OutboundNotice {
+  const cards = new Map<string, NoticeApproval>();
+  const chats = new Set<string>();
+  for (const notice of notices) for (const approval of notice.approvals ?? []) {
+    const key = `${approval.conversationId}\0${approval.cardId}`;
+    cards.set(key, approval); chats.add(approval.conversationId);
+  }
+  const seats = [...chats].slice(0, 7).map(id => id.slice(0, 24));
+  return { event: 'approval-pending', title: `${cards.size || notices.length} approvals waiting`, project: `${chats.size} chat(s): ${seats.join(', ')}${chats.size > seats.length ? ', …' : ''}`,
+    excerpt: `${chats.size} chat(s) waiting`,
+    dedupeKey: `approval-digest:${utcDay(Date.now())}:${[...cards.keys()].sort().join('|').slice(0, 500)}`,
+    approvals: [...cards.values()].slice(0, 5) };
+}
+type ApprovalStillPending = (conversationId: string, cardId: string) => boolean;
+let approvalStillPending: ApprovalStillPending | null = null;
+/** Optional liveness probe: a deferred card that was answered meanwhile is dropped, never announced. */
+export function setApprovalStillPendingProbe(probe: ApprovalStillPending | null): void { approvalStillPending = probe; }
+const DIGEST_RETRY_MAX_MS = 70 * 60_000;
+function durableDigestRows(notices: readonly OutboundNotice[]) {
+  return notices.map(item => ({
+    event: item.event, title: 'Approval pending', project: 'Chat Marks', dedupeKey: item.dedupeKey,
+    approvals: item.approvals?.map(card => ({ conversationId: card.conversationId, cardId: card.cardId, allow: card.allow })) ?? []
+  }));
+}
+function armApprovalDigest(batch: NonNullable<typeof approvalDigest>, delayMs: number): void {
+  if (batch.timer) return;
+  batch.timer = setTimeout(() => { void flushApprovalDigest().catch(error => logWarn(`Approval digest failed (${describeFailure(failureOf(error))})`)); }, delayMs);
+  batch.timer.unref();
+}
+/** Keep notices whose push was coalesced: they stay durable and are announced after the cooldown. */
+async function deferApprovalNotices(notices: readonly OutboundNotice[], delayMs: number): Promise<void> {
+  const current = approvalDigest;
+  if (current) {
+    for (const notice of notices) {
+      const key = notice.dedupeKey ?? '';
+      if (!current.notices.some(item => (item.dedupeKey ?? '') === key)) current.notices.unshift(notice);
+    }
+    await writeDurableNow(APPROVAL_DIGEST_STATE, durableDigestRows(current.notices));
+    return;
+  }
+  if (!notices.length) { await writeDurableNow(APPROVAL_DIGEST_STATE, []); return; }
+  approvalDigest = { notices: [...notices], timer: null };
+  await writeDurableNow(APPROVAL_DIGEST_STATE, durableDigestRows(approvalDigest.notices));
+  armApprovalDigest(approvalDigest, Math.min(DIGEST_RETRY_MAX_MS, Math.max(1000, delayMs)));
+}
+async function flushApprovalDigest(now = Date.now()): Promise<void> {
+  const batch = approvalDigest;
+  if (!batch?.notices.length) return;
+  if (batch.timer) clearTimeout(batch.timer);
+  approvalDigest = null;
+  const settings = await notificationSettings();
+  const policy = settings.approvalNotices;
+  if (!policy.enabled || policy.quietMode || (policy.suppressWhenVisible && approvalAppVisible)) {
+    await writeDurableNow(APPROVAL_DIGEST_STATE, []);
+    return;
+  }
+  const windowMs = policy.windowSeconds * 1000;
+  // Fail closed on the limits ledger: unreadable or corrupt state must not mean "no caps".
+  const rawLimits = await readDurable<unknown>(APPROVAL_LIMIT_STATE, { strict: true }).then(value => ({ ok: true as const, value }), () => ({ ok: false as const, value: null }));
+  const parsedLimits = rawLimits.ok ? z.record(z.string().max(400), z.object({ sentAt: z.number().finite(), day: z.string(), count: z.number().int().nonnegative() })).safeParse(rawLimits.value ?? {}) : null;
+  if (!parsedLimits?.success) {
+    logWarn('Approval digest limits ledger unreadable; keeping the batch for a later attempt');
+    await deferApprovalNotices(batch.notices, windowMs);
+    return;
+  }
+  // Notices about cards that are no longer waiting are not announced.
+  const live = batch.notices.map(notice => ({ ...notice, approvals: (notice.approvals ?? []).filter(card => !approvalStillPending || approvalStillPending(card.conversationId, card.cardId)) }))
+    .filter(notice => notice.approvals.length);
+  // One durable reservation per chat across all outbound channels. A different card in
+  // a chat that was already announced is coalesced as a push but is never dropped.
+  const chats = new Map<string, string>();
+  const observed = new Map<string, Set<string>>();
+  for (const notice of live) {
+    for (const card of notice.approvals ?? []) {
+      if (!chats.has(card.conversationId)) chats.set(card.conversationId, card.cardId);
+      const group = observed.get(card.conversationId) ?? new Set<string>();
+      group.add(card.cardId);
+      observed.set(card.conversationId, group);
+    }
+  }
+  const allowed = new Set<string>();
+  for (const [conversationId, cardId] of chats) {
+    if (await reserveApprovalNotice('outbound', conversationId, cardId, now)) allowed.add(conversationId);
+  }
+  for (const [conversationId, cards] of observed)
+    for (const cardId of cards)
+      if (cardId !== chats.get(conversationId))
+        await reserveApprovalNotice('outbound', conversationId, cardId, now);
+  const held = live.map(notice => ({ ...notice, approvals: (notice.approvals ?? []).filter(card => !allowed.has(card.conversationId)) }))
+    .filter(notice => notice.approvals.length);
+  let retry = windowMs;
+  if (held.length) {
+    const delays = await Promise.all([...new Set(held.flatMap(notice => notice.approvals.map(card => card.conversationId)))]
+      .map(conversationId => approvalNoticeRetryDelay('outbound', conversationId, now)));
+    retry = Math.max(windowMs, Math.min(...delays));
+  }
+  // Persist what is still owed BEFORE any dispatch (at-most-once for what is sent now).
+  await deferApprovalNotices(held, retry);
+  if (!allowed.size) return;
+  const digest = approvalSummary(live.map(notice => ({
+    ...notice, approvals: notice.approvals.filter(card => allowed.has(card.conversationId))
+  })).filter(notice => notice.approvals.length));
+  const operation = approvalDigestQueue.then(async () => {
+    const rows: Record<string, ApprovalLimitRow> = { ...parsedLimits.data };
+    for (const channel of NOTIFICATION_CHANNELS) {
+      const choice = settings.channels[channel];
+      if (!choice.enabled || !choice.events['approval-pending']) continue;
+      const allowed = choice.destinations.filter(destination => {
+        const key = `${channel}:${destination}`;
+        const row = rows[key];
+        return !row || (now >= row.sentAt && now - row.sentAt >= policy.perDestinationMinutes * 60_000 &&
+          (row.day !== utcDay(now) || row.count < policy.dailyCap));
+      });
+      if (!allowed.length) continue;
+      // Reserve per destination durably before contacting the provider. An ambiguous
+      // transport failure may lose this digest, but a restart can never flood by replaying it.
+      for (const destination of allowed) {
+        const key = `${channel}:${destination}`; const previous = rows[key];
+        rows[key] = { sentAt: now, day: utcDay(now), count: previous?.day === utcDay(now) ? previous.count + 1 : 1 };
+      }
+      const trimmed = Object.fromEntries(Object.entries(rows).filter(([, row]) => now - row.sentAt < 48 * 60 * 60_000).slice(-500));
+      await writeDurableNow(APPROVAL_LIMIT_STATE, trimmed);
+      // Dispatch through the same provider owner, with the selected channel and destination subset.
+      await dispatchNotice(digest, { channel, now, destinations: allowed });
+    }
+  });
+  approvalDigestQueue = operation.catch(() => undefined);
+  await operation;
+}
+export async function flushApprovalDigestForTests(now = Date.now()): Promise<void> { await flushApprovalDigest(now); }
+async function queueApprovalDigest(notice: OutboundNotice): Promise<void> {
+  const settings = await notificationSettings();
+  const policy = settings.approvalNotices;
+  if (!policy.enabled) {
+    const chat = notice.approvals?.[0];
+    if (chat && await reserveApprovalNotice('outbound', chat.conversationId, chat.cardId)) await dispatchNotice(notice);
+    return;
+  }
+  if (policy.quietMode || (policy.suppressWhenVisible && approvalAppVisible)) return;
+  if (!approvalDigest) approvalDigest = { notices: [], timer: null };
+  const batch = approvalDigest;
+  const fingerprint = notice.dedupeKey ?? `${notice.approvals?.[0]?.conversationId ?? ''}:${notice.approvals?.[0]?.cardId ?? ''}`;
+  if (!batch.notices.some(item => (item.dedupeKey ?? '') === fingerprint)) batch.notices.push(notice);
+  await writeDurableNow(APPROVAL_DIGEST_STATE, batch.notices.map(item => ({
+    event: item.event, title: 'Approval pending', project: 'Chat Marks', dedupeKey: item.dedupeKey,
+    approvals: item.approvals?.map(card => ({ conversationId: card.conversationId, cardId: card.cardId, allow: card.allow })) ?? []
+  })));
+  if (!batch.timer) { batch.timer = setTimeout(() => { void flushApprovalDigest().catch(error => logWarn(`Approval digest failed (${describeFailure(failureOf(error))})`)); }, policy.windowSeconds * 1000); batch.timer.unref(); }
+}
+function reserveApprovalDelivery(fingerprint: string, now: number): Promise<boolean> {
+  const receiptId = createHash('sha256').update(fingerprint).digest('hex');
+  const operation = approvalDeliveryQueue.then(async () => {
+    // Strict read: an unreadable ledger must not be treated as an empty one
+    // and accidentally replay previously sent external notifications.
+    const previous = await readDurable<unknown>(APPROVAL_DELIVERY_STATE, { strict: true });
+    const parsed = z.record(z.string().regex(/^[a-f0-9]{64}$/), z.number().finite()).safeParse(previous ?? {});
+    if (!parsed.success) return false;
+    // A persisted receipt can be ahead of the wall clock after NTP/manual
+    // rollback. Preserve its ORIGINAL anchor: rebasing to the earlier clock
+    // would shorten the 48h deadline once the clock recovers. A slow but
+    // advancing clock eventually reaches the original finite deadline.
+    // No wall-clock-only algorithm can measure elapsed time if the clock is
+    // frozen forever across restarts. Keep storage bounded to 500 receipts.
+    const entries = Object.entries(parsed.data)
+      .filter(([, at]) => at > now || now - at < APPROVAL_DELIVERY_TTL_MS)
+    if (entries.some(([key]) => key === receiptId)) return false;
+    // Reserve BEFORE contacting a provider. Ambiguous provider failures can
+    // lose a notice, but never resend an action/reply code after a restart.
+    const retained = Object.fromEntries([...entries.slice(-499), [receiptId, now]]);
+    await writeDurableNow(APPROVAL_DELIVERY_STATE, retained);
+    return true;
+  });
+  approvalDeliveryQueue = operation.then(() => undefined, () => undefined);
+  return operation;
+}
 const LIMIT_PER_HOUR = 30;
 /** Single bounded aggregation owner for bursts of many simultaneous turn completions. */
 const batches = new Map<NotificationEvent, { notices: OutboundNotice[]; timer: ReturnType<typeof setTimeout> }>();
 export async function queueOutboundNotice(notice: OutboundNotice): Promise<void> {
+  if (notice.event === 'approval-pending') { await queueApprovalDigest(notice); return; }
   const windowSeconds = (await notificationSettings()).batchWindowSeconds;
   if (!windowSeconds) { await dispatchNotice(notice); return; }
   const current = batches.get(notice.event);
@@ -183,7 +404,7 @@ function secureBase(base: string, fallback: string): URL {
   if (url.username || url.password || url.search || url.hash) throw deliveryFailure('config_incomplete');
   return url;
 }
-export async function dispatchNotice(notice: OutboundNotice, options: { channel?: NotificationChannel; fetcher?: typeof fetch; now?: number; test?: boolean } = {}): Promise<number> {
+export async function dispatchNotice(notice: OutboundNotice, options: { channel?: NotificationChannel; fetcher?: typeof fetch; now?: number; test?: boolean; destinations?: string[] } = {}): Promise<number> {
   const settings = await notificationSettings();
   const now = options.now ?? Date.now();
   const fetcher = options.fetcher ?? fetch;
@@ -193,17 +414,21 @@ export async function dispatchNotice(notice: OutboundNotice, options: { channel?
     const choice = settings.channels[channel];
     if (!options.test && !choice.enabled) { logInfo(`Notification ${channel}: skipped ${notice.event} (channel disabled)`); continue; }
     if (!options.test && !choice.events[notice.event]) { logInfo(`Notification ${channel}: skipped ${notice.event} (event unsubscribed)`); continue; }
-    if (!choice.destinations.length) { logInfo(`Notification ${channel}: skipped ${notice.event} (no destinations)`); continue; }
+    const destinations = options.destinations ?? choice.destinations;
+    if (!destinations.length) { logInfo(`Notification ${channel}: skipped ${notice.event} (no destinations)`); continue; }
     // Do not suppress another conversation's completion merely because the
     // first delivery has the same event type. Never log the conversation key.
     const fingerprint = `${channel}:${notice.event}:${notice.dedupeKey ?? ''}`;
     if (!options.test && inFlight.has(fingerprint)) continue;
+    if (!options.test && notice.event === 'approval-pending' && notice.dedupeKey) {
+      if (!await reserveApprovalDelivery(fingerprint, now)) continue;
+    }
     const bucket = counts.get(channel);
-    if (!options.test && bucket && now - bucket.at < 3600000 && bucket.count + choice.destinations.length > LIMIT_PER_HOUR) {
+    if (!options.test && notice.event !== 'approval-pending' && bucket && now - bucket.at < 3600000 && bucket.count + choice.destinations.length > LIMIT_PER_HOUR) {
       logInfo(`Notification ${channel}: skipped ${notice.event} (hourly limit)`);
       continue;
     }
-    if (!options.test && now - (lastSent.get(fingerprint) ?? -Infinity) < settings.throttleMinutes * 60000) {
+    if (!options.test && notice.event !== 'approval-pending' && now - (lastSent.get(fingerprint) ?? -Infinity) < settings.throttleMinutes * 60000) {
       logInfo(`Notification ${channel}: skipped ${notice.event} (throttled)`);
       continue;
     }
@@ -220,18 +445,18 @@ export async function dispatchNotice(notice: OutboundNotice, options: { channel?
     reachedProvider = true;
     if (channel === 'smtp') {
       if (!cfg.host || !cfg.from) throw deliveryFailure('config_incomplete');
-      for (const to of choice.destinations) {
+      for (const to of destinations) {
         await sendSmtp({ host: cfg.host, port: Number(cfg.port || (cfg.security === 'tls' ? 465 : 587)), security: cfg.security === 'tls' ? 'tls' : 'starttls', username: cfg.username ?? '', password: secret, from: cfg.from, to, subject: title, body, ...(cfg.tlsFingerprint ? { pinnedFingerprint: cfg.tlsFingerprint } : {}) });
         delivered++;
       }
     } else if (channel === 'telegram') {
       const base = secureBase(cfg.apiBase ?? '', 'https://api.telegram.org');
-      for (const chat_id of choice.destinations) {
+      for (const chat_id of destinations) {
         const url = new URL(`/bot${encodeURIComponent(secret)}/sendMessage`, base);
         await postJson(channel, url.toString(), {}, { chat_id, text: `${title}\n${body}` }, fetcher); delivered++;
       }
     } else if (channel === 'whatsapp-web') {
-      for (const number of choice.destinations) {
+      for (const number of destinations) {
         const replies = await approvalReplyLines(number, notice.approvals);
         try { await sendWhatsAppWeb(number, `${title}\n${body}${replies}`); }
         catch { throw deliveryFailure('whatsapp_disconnected'); }
@@ -246,7 +471,7 @@ export async function dispatchNotice(notice: OutboundNotice, options: { channel?
         language: { code: cfg.language || 'pt_BR' },
         ...(parameters.length ? { components: [{ type: 'body', parameters: parameters.map(name => ({ type: 'text', text: ({ ...values, body } as Record<string, string>)[name] ?? '' })) }] } : {})
       };
-      for (const to of choice.destinations) {
+      for (const to of destinations) {
         const version = /^\/v\d+\.\d+\/?$/.test(base.pathname) ? base.pathname.replace(/\/$/, '') : '/v22.0';
         if (base.pathname !== '/' && !/^\/v\d+\.\d+\/?$/.test(base.pathname)) throw deliveryFailure('config_incomplete');
         const url = new URL(`${version}/${cfg.phoneId}/messages`, base.origin);
@@ -255,7 +480,7 @@ export async function dispatchNotice(notice: OutboundNotice, options: { channel?
     } else {
       if (!cfg.baseUrl || !cfg.instance) throw deliveryFailure('config_incomplete');
       const base = secureBase(cfg.baseUrl, 'https://localhost');
-      for (const number of choice.destinations) {
+      for (const number of destinations) {
         const url = new URL(`message/sendText/${encodeURIComponent(cfg.instance)}`, base.toString().replace(/\/?$/, '/'));
         await postJson(channel, url.toString(), { apikey: secret }, { number, text: `${title}\n${body}` }, fetcher); delivered++;
       }
@@ -270,9 +495,9 @@ export async function dispatchNotice(notice: OutboundNotice, options: { channel?
     }
     if (!options.test && delivered) {
       lastSent.set(fingerprint, now);
-      counts.set(channel, { at: bucket && now - bucket.at < 3600000 ? bucket.at : now, count: (bucket && now - bucket.at < 3600000 ? bucket.count : 0) + choice.destinations.length });
+      counts.set(channel, { at: bucket && now - bucket.at < 3600000 ? bucket.at : now, count: (bucket && now - bucket.at < 3600000 ? bucket.count : 0) + destinations.length });
     }
-    logInfo(`Notification ${channel}: ${options.test ? 'test' : notice.event} sent to ${choice.destinations.length} destination(s)`);
+    logInfo(`Notification ${channel}: ${options.test ? 'test' : notice.event} sent to ${destinations.length} destination(s)`);
     } finally {
       if (!options.test) inFlight.delete(fingerprint);
     }

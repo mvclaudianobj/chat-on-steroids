@@ -79,6 +79,9 @@ export async function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
   const controller = new AbortController(); starting.set(input.id, controller);
   try {
     const entry = await enqueueInput(input);
+    // A later control request may have joined this still-unclaimed durable row.
+    // Only the original row owns browser startup; the new request needs no second wake.
+    if (entry.id !== input.id) { starting.delete(input.id); return entry; }
     if (controller.signal.aborted) { await cancelInput(input.id); controller.signal.throwIfAborted(); }
     if (entry.state !== 'queued' || entry.transportIntent === 'tool' || entry.attachmentDelivery === 'tool') {
       starting.delete(input.id); return entry;

@@ -33,12 +33,25 @@ const projectSchema = z.object({
   chatgpt: chatgptSchema.optional(),
   remoteProfile: z.object({ profileId: z.string().uuid(), folder: z.string().min(1).max(4096) }).strict().optional(),
   remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096) }).optional(),
-  // A damaged list is read as none rather than failing the whole catalog (#1689).
   relatedFolders: z.array(z.string().min(1).max(32768)).max(MAX_RELATED_FOLDERS).optional().catch(undefined)
 });
 const catalogSchema = z.array(projectSchema).max(200);
 let mutations: Promise<unknown> = Promise.resolve();
 const samePath = (a: string, b: string) => nativePathIdentity(a) === nativePathIdentity(b);
+
+/** The mirror hash belongs only to the cache path, never the user's project label. */
+function remoteProjectName(profileName: string, folder: string, hasSibling: boolean): string {
+  const name = profileName.trim() || 'SSH profile';
+  return (hasSibling ? `${name} · ${folder}` : name).slice(0, 160);
+}
+function isLegacyMirrorName(project: LocalProject): boolean {
+  const profile = project.remoteProfile;
+  if (!profile) return false;
+  const hash = path.basename(project.path);
+  return /^[a-f0-9]{24}$/i.test(hash) && project.name === hash &&
+    path.basename(path.dirname(project.path)) === profile.profileId &&
+    path.basename(path.dirname(path.dirname(project.path))) === 'remote-mirrors';
+}
 
 export async function listProjects(): Promise<LocalProject[]> {
   const raw = await readDurable<unknown>('projects');
@@ -97,10 +110,52 @@ export function addRemoteProfileProject(folderPath: string, profileId: string, r
     if (existing && (existing.remoteProfile?.profileId !== profileId || existing.remoteProfile.folder !== checked.path)) throw new Error('This mirror belongs to another remote profile or folder');
     if (existing) return existing;
     if (projects.length >= 200) throw new Error('Project catalog limit reached');
-    const project: LocalProject = { id: randomUUID(), name: (path.basename(resolved.real) || resolved.real).slice(0, 160), path: resolved.real,
+    const name = remoteProjectName(host.name, checked.path, projects.some(row => row.remoteProfile?.profileId === profileId));
+    const project: LocalProject = { id: randomUUID(), name, path: resolved.real,
       remoteProfile: { profileId, folder: checked.path }, createdAt: Date.now() };
     await writeDurableNow('projects', [...projects, project]);
     return project;
+  });
+  mutations = operation.catch(() => undefined);
+  return operation;
+}
+
+/** One-time conservative startup migration: only untouched, verified automatic mirror hashes. */
+export function migrateRemoteProjectNames(): Promise<number> {
+  const operation = mutations.then(async () => {
+    const projects = await listProjects();
+    const eligible = projects.filter(isLegacyMirrorName);
+    if (!eligible.length) return 0;
+    const { listRemoteHosts } = await import('./remote/hosts.js');
+    const profiles = await listRemoteHosts();
+    let count = 0;
+    const migrated = projects.map(project => {
+      if (!isLegacyMirrorName(project)) return project;
+      const profile = profiles.find(host => host.id === project.remoteProfile?.profileId && host.type === 'ssh');
+      if (!profile) return project; // Never guess for a deleted or inaccessible profile.
+      count++;
+      const sibling = projects.some(row => row.id !== project.id && row.remoteProfile?.profileId === profile.id);
+      return { ...project, name: remoteProjectName(profile.name, project.remoteProfile!.folder, sibling) };
+    });
+    if (count) await writeDurableNow('projects', migrated);
+    return count;
+  });
+  mutations = operation.catch(() => undefined);
+  return operation;
+}
+
+export function renameProject(id: string, name: string): Promise<LocalProject> {
+  const operation = mutations.then(async () => {
+    z.string().uuid().parse(id);
+    const cleaned = z.string().trim().min(1).max(160).parse(name);
+    if (/[\u0000-\u001f\u007f]/.test(cleaned)) throw new Error('Invalid project name');
+    const projects = await listProjects();
+    const project = projects.find(row => row.id === id && !row.ungrouped);
+    if (!project) throw new Error('Project not found');
+    if (project.name === cleaned) return project;
+    const renamed = { ...project, name: cleaned };
+    await writeDurableNow('projects', projects.map(row => row.id === id ? renamed : row));
+    return renamed;
   });
   mutations = operation.catch(() => undefined);
   return operation;

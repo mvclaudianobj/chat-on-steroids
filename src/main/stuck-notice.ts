@@ -14,6 +14,7 @@ import { isStopNoticeText, type StopNoticeText } from '../shared/stop-notice.js'
 
 /** `browser` opens the chat's ChatGPT page on click instead of the chat in the app. */
 let notify: ((title: string, body: string, sessionId: string, open?: 'app' | 'browser') => boolean | void) | null = null;
+let approvalNotify: ((sessionId: string, conversationId: string, lines: readonly string[]) => void) | null = null;
 
 /** The renderer's current translations of the notice texts; English until it publishes them. */
 let translations = new Map<StopNoticeText, string>();
@@ -21,6 +22,10 @@ let translations = new Map<StopNoticeText, string>();
 /** Registered by the main process, which owns the platform's notification surface. */
 export function setStuckNotifier(listener: typeof notify): void {
   notify = listener;
+}
+/** Approval notices have their own durable cooldown; stopped-chat notices stay independent. */
+export function setApprovalWaitingNotifier(listener: typeof approvalNotify): void {
+  approvalNotify = listener;
 }
 
 /**
@@ -43,10 +48,14 @@ export function noticeChatStopped(title: StopNoticeText, body: StopNoticeText, s
  * The caller notices once per card, once a notice was shown; the click opens the chat in the app, where the card can be
  * answered since 2.1.38 (its row offers Deny and Allow once), or opened in the browser.
  */
-export function noticeApprovalWaiting(sessionId: string): boolean {
+export function noticeApprovalWaiting(sessionId: string, conversationId = '', lines: readonly string[] = []): boolean {
   const title = 'ChatGPT is waiting for your approval';
   const body = 'A chat is paused until you allow or deny a tool call in ChatGPT. Click to answer it in the app.';
   try {
+    if (approvalNotify && conversationId) {
+      approvalNotify(sessionId, conversationId, lines);
+      return true;
+    }
     // `false`: the window had focus, so nothing was shown; the caller tries again later.
     return notify?.(translations.get(title) ?? title, translations.get(body) ?? body, sessionId) !== false;
   } catch {

@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 /**
  * Chat Marks: the Claude Code Router card in Settings > Modules (main/ccr/). Versions (Chat Marks'
  * own copy, or the one the user installed), the latest npm release with its update badge and one
@@ -192,7 +193,7 @@ export function createCcrManageUi(api: AppApi, parent: Element, onChanged: () =>
       : mode === 'update'
         ? t('Update {0} to {1}? The official release is downloaded from {2} and checked against its published checksum. Running chats keep working; the router restarts with it when no routed chat is answering.', [NAME, s.latest, t('the npm registry')])
         : t('Install {0} {1} for your user? The official release is downloaded from {2} and checked against its published checksum; npm installs its dependencies without running their scripts.', [NAME, s.latest, t('the npm registry')]);
-    if (!window.confirm(question)) return;
+    if (!await askConfirm(t('Confirm'), question)) return;
     busy = true;
     message = '';
     paint();
@@ -212,7 +213,7 @@ export function createCcrManageUi(api: AppApi, parent: Element, onChanged: () =>
   for (const [op, button] of service) button.addEventListener('click', () => void (async () => {
     if (busy) return;
     const routed = status?.service.routedTurns;
-    if (op !== 'start' && !window.confirm(op === 'stop'
+    if (op !== 'start' && !await askConfirm(t('Confirm'), op === 'stop'
       ? (routed ? t('Stop Claude Code Router? Chats answering through it now are interrupted.') : t('Stop Claude Code Router? Chats on "Via Claude Code Router" cannot answer until it runs again.'))
       : (routed ? t('Restart Claude Code Router? Chats answering through it now are interrupted.') : t('Restart Claude Code Router?')))) return;
     busy = true;

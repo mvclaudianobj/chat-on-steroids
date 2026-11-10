@@ -43,6 +43,8 @@ vi.mock('../src/main/session/recorder.js', async original => {
     return real.recordChatObservations(...args);
   } };
 });
+// Bridge lifecycle tests do not exercise the optional WhatsApp transport.
+vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn(async () => undefined) }));
 
 async function recordFinalForTest(conversationId: string, turnId: string): Promise<void> {
   await request('POST', '/events', { body: { conversationId, events: [{ kind: 'assistant_message', time: Date.now(),
@@ -64,6 +66,9 @@ vi.mock('electron', () => ({
 const { safeStorage } = await import('electron');
 
 const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
+const goalModuleForApprovalFence = await import('../src/main/goal.js');
+const { cooHostApprover } = await import('../src/main/company-coo-approval.js');
+const { requestApprovalAnswer, withdrawApprovalAnswer } = await import('../src/main/approval-wait.js');
 const { cancelStepReview, startStepReview } = await import('../src/main/goal-reviewer.js');
 const { queueWorkerArchives, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
 const { initSecretsPath, resetSecretsCacheForTests, setSecret } = await import('../src/main/secrets.js');
@@ -78,6 +83,7 @@ const {
   onBridgeChange,
   compactSession,
   resumeFromSavedSummary,
+  cancelResumeNow,
   setSessionAutomation,
   STUCK_SUMMARY_MS,
   setSessionObjective,
@@ -90,7 +96,6 @@ const {
   unattributedIncidentsSettledForTests,
   restoreCommands,
   resumeJobFor,
-  retrySessionResume,
   setBrowserOpener,
   shutdownBridge,
   STALE_SWARM_MS,
@@ -148,6 +153,10 @@ const { resetBlockedChatsForTests, setChatBlocked } = await import('../src/main/
 const {
   CONTINUATIONS_STATE,
   abortContinuation,
+  abortContinuationNow,
+  snapshotContinuations,
+  resetContinuationsForTests,
+  beginContinuationSourceSendNow,
   attachSummary,
   beginContinuationDestinationSendNow,
   claimContinuationNow,
@@ -168,6 +177,7 @@ const {
   bindConversation,
   cancelPrimeTransfer,
   finishAgent,
+  noteWorkerEndedRejection,
   currentRunId,
   markStagedWorkerWorktree,
   managedWorkerRecoveryIdentities,
@@ -184,6 +194,7 @@ const {
   REVIEW_MAX_MS,
   stageSpawn,
   stageMessages,
+  stageQueuedWorkerRevivals,
   pendingWorkerSpawns,
   releaseQuiescentRun,
   onSwarmPersistNow,
@@ -196,7 +207,8 @@ const {
   swarmState,
   swarmStateForCaller,
   WORKER_CONTEXT_CEILING_TOKENS,
-  workerConversationGone
+  workerConversationGone,
+  sleepSilentWorkers
 } = await import(
   '../src/main/agents.js'
 );
@@ -265,7 +277,7 @@ async function automaticCompactedSession(from: string, brief: string): Promise<{
     }
   });
   const sessionId = reply.body.sessionId as string;
-  expect(sessionId, 'the chat was not recorded, so there is no session to compact').toBeTruthy();
+  expect(sessionId, `the chat was not recorded: HTTP ${reply.status} ${JSON.stringify(reply.body)}`).toBeTruthy();
   const ticket = await openContinuationNow(sessionId, from, true);
   const stored = await attachSummary(ticket.token, `${brief}
 
@@ -1393,7 +1405,302 @@ describe('provisioning', () => {
 });
 
 describe('active agent tab discard projection', () => {
-  it('reuses sleeping workers after two minutes and releases their pages after five without retiring them', async () => {
+  it('rejects stale and duplicate automatic-close receipts across reopen and restart', async () => {
+    await pair();
+    const { getSession, advanceSessionTabCloseEpoch, setSessionTabAutoClosed, setSessionOrigin } = await import('../src/main/session/store.js');
+    const id = 'a2c30000-0000-4000-8000-000000000090';
+    const session = await createSession({ conversationId: id, title: 'Causal receipt fixture' });
+    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Causal receipt fixture');
+    await recordFinalForTest(id, 'receipt-done');
+    const status = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+    const epoch = status.tabCloseEpochs?.[id];
+    expect(epoch).toBe(0);
+    const receipt = { conversationId: id, reason: 'idle', epoch, removalId: randomUUID(),
+      observationGeneration: status.tabObservationGeneration, observationSequence: status.tabObservationSequence,
+      tabId: 89, documentId: 'doc-fixture', navigationEpoch: 1 };
+    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).body).toMatchObject({ ok: true, duplicate: false });
+    const first = (await getSession(session.id))?.tabAutoClosedAt;
+    expect(first).toBeGreaterThan(0);
+    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).body).toMatchObject({ ok: true, duplicate: true });
+    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
+    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, removalId: randomUUID() } })).status).toBe(409);
+    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
+    await stopBridge();
+    const started = await startBridge();
+    expect(started).not.toBeNull();
+    base = `http://127.0.0.1:${started}`;
+    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
+    await advanceSessionTabCloseEpoch(session.id);
+    await setSessionTabAutoClosed(session.id, null);
+    const reopened = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+    expect(reopened.tabCloseEpochs[id]).toBe(epoch + 2);
+    const stale = await request('POST', '/tabs/closed-automatically', { body: receipt });
+    expect(stale.status).toBe(409);
+    expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
+    const nextEpoch = (await request('POST', '/status', { body: { openConversations: [id] } })).body.tabCloseEpochs[id];
+    expect(nextEpoch).toBe(epoch + 2);
+    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, epoch: nextEpoch, removalId: randomUUID() } })).status).toBe(409);
+    await request('POST', '/status', { body: { openConversations: [] } });
+    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, epoch: nextEpoch, removalId: randomUUID() } })).body)
+      .toMatchObject({ ok: true, duplicate: false });
+  });
+  it('rejects unverified or mismatched document removal receipts', async () => {
+    await pair();
+    const id = 'a2c30000-0000-4000-8000-000000000091';
+    const session = await createSession({ conversationId: id, title: 'Receipt negative fixture' });
+    const body = { conversationId: id, reason: 'idle', epoch: 0, removalId: randomUUID(), removedAt: Date.now(),
+      tabId: 77, documentId: 'doc-a', navigationEpoch: 2 };
+    for (const invalid of [{ ...body, documentId: '' }, { ...body, removalId: '' },
+      { ...body, epoch: -1 }, { ...body, navigationEpoch: -1 }]) {
+      expect((await request('POST', '/tabs/closed-automatically', { body: invalid })).status).toBe(400);
+    }
+    expect((await (await import('../src/main/session/store.js')).getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
+  });
+  it('invalidates an in-flight close receipt when a new input arrives before POST without an open tab', async () => {
+    await pair();
+    const id = 'a2c30000-0000-4000-8000-000000000092';
+    const session = await createSession({ conversationId: id, title: 'New work before close ACK' });
+    const { setSessionOrigin } = await import('../src/main/session/store.js');
+    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Task');
+    await recordFinalForTest(id, 'before-close-new-input');
+    const first = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+    const receipt = { conversationId: id, reason: 'idle', epoch: first.tabCloseEpochs[id], removalId: randomUUID(),
+      tabId: 85, documentId: 'doc-old', navigationEpoch: 1,
+      observationGeneration: first.tabObservationGeneration, observationSequence: first.tabObservationSequence };
+    // The close removed the tab; no later /status poll is guaranteed before the POST.
+    await request('POST', '/status', { body: { openConversations: [] } });
+    const input = await import('../src/main/session/input.js');
+    await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Work arrived after remove',
+      mode: 'after-turn', dueAt: Date.now(), model: null, reasoningEffort: null });
+    expect((await getSession(session.id))?.tabCloseEpoch).toBeGreaterThan(receipt.epoch);
+    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(409);
+    expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
+  });
+  it('durably fences old close receipts before both direct and queued worker wakes without another status poll', async () => {
+    await pair();
+    const previous = getConfig();
+    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, recoverAgentTabs: false } });
+    try {
+      const firstId = 'a2c30000-0000-4000-8000-000000000093';
+      const secondId = 'a2c30000-0000-4000-8000-000000000094';
+      spawn({ workers: [{ task: 'first worker' }, { task: 'second worker' }], caller: { conversationId: PRIME_CHAT } });
+      expect(bindConversation('worker-1', firstId)).toBe(true);
+      expect(bindConversation('worker-2', secondId)).toBe(true);
+      const firstSession = await createSession({ conversationId: firstId, origin: {
+        kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'first worker'
+      } });
+      const secondSession = await createSession({ conversationId: secondId, origin: {
+        kind: 'worker', fromSessionId: null, agentId: 'worker-2', task: 'second worker'
+      } });
+      finishAgent({ conversationId: firstId }, 'first assignment completed');
+      const observed = (await request('POST', '/status', { body: { openConversations: [firstId, secondId] } })).body;
+      const receipt = (conversationId: string, epoch: number, tabId: number) => ({
+        conversationId, reason: 'idle', epoch, removalId: randomUUID(), tabId,
+        documentId: `old-${tabId}`, navigationEpoch: 1,
+        observationGeneration: observed.tabObservationGeneration,
+        observationSequence: observed.tabObservationSequence
+      });
+      const oldFirst = receipt(firstId, observed.tabCloseEpochs[firstId], 91);
+      const oldSecond = receipt(secondId, observed.tabCloseEpochs[secondId], 92);
+      const { acceptAgentMutation, acceptWorkerRevival } = await import('../src/main/agent-admission.js');
+
+      const directWake = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'new direct assignment' }]);
+      expect(directWake.wakeConversations).toEqual([firstId]);
+      await acceptAgentMutation(directWake, 'direct worker wake failed');
+      requestWorkerRevivals(directWake.waking, directWake.runId);
+
+      // Worker 2 was detached when its message was accepted, so the broker queues it first.
+      expect(workerConversationGone(secondId)).toBe(true);
+      const queuedMessage = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-2', text: 'queued after stop' }]);
+      expect(queuedMessage.waking).toEqual([]);
+      await acceptAgentMutation(queuedMessage, 'queued worker message failed');
+      sleepSilentWorkers(Date.now() + WORKER_SILENCE_MS + 1_000);
+      const queuedWake = stageQueuedWorkerRevivals(['worker-2']);
+      expect(queuedWake.waking).toEqual(['worker-2']);
+      expect(queuedWake.wakeConversations).toEqual([secondId]);
+      await acceptWorkerRevival(queuedWake, 'queued worker wake failed');
+      requestWorkerRevivals(queuedWake.waking, currentRunId(PRIME_CHAT) ?? undefined);
+
+      expect((await getSession(firstSession.id))?.tabCloseEpoch).toBe(oldFirst.epoch + 1);
+      expect((await getSession(secondSession.id))?.tabCloseEpoch).toBe(oldSecond.epoch + 1);
+      expect(getConfig().multiAgent.recoverAgentTabs).toBe(false);
+      // Deliberately no /status between either accepted wake and these delayed POSTs.
+      expect((await request('POST', '/tabs/closed-automatically', { body: oldFirst })).status).toBe(409);
+      expect((await request('POST', '/tabs/closed-automatically', { body: oldSecond })).status).toBe(409);
+      expect((await getSession(firstSession.id))?.tabAutoClosedAt).toBeUndefined();
+      expect((await getSession(secondSession.id))?.tabAutoClosedAt).toBeUndefined();
+    } finally {
+      await saveConfig(previous);
+    }
+  });
+  it('keeps the close epoch advanced when a broker wake is rejected and rolled back', async () => {
+    await pair();
+    const previous = getConfig();
+    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, recoverAgentTabs: false } });
+    const id = 'a2c30000-0000-4000-8000-000000000095';
+    const standardPersist = (snapshot: SwarmSnapshot | null) => writeDurableNow('swarm', snapshot);
+    try {
+      spawn({ workers: [{ task: 'first worker' }], caller: { conversationId: PRIME_CHAT } });
+      expect(bindConversation('worker-1', id)).toBe(true);
+      const session = await createSession({ conversationId: id, origin: {
+        kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'first worker'
+      } });
+      finishAgent({ conversationId: id }, 'completed assignment');
+      const observed = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+      const oldReceipt = { conversationId: id, reason: 'idle', epoch: observed.tabCloseEpochs[id],
+        removalId: randomUUID(), tabId: 93, documentId: 'old-worker-document', navigationEpoch: 1,
+        observationGeneration: observed.tabObservationGeneration, observationSequence: observed.tabObservationSequence };
+      const staged = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'wake that may fail' }]);
+      let writes = 0;
+      onSwarmPersistNow(async snapshot => {
+        writes++;
+        if (writes === 1) throw Error('injected broker wake persistence rejection');
+        await standardPersist(snapshot);
+      });
+      const { acceptAgentMutation } = await import('../src/main/agent-admission.js');
+      await expect(acceptAgentMutation(staged, 'worker wake admission failed'))
+        .rejects.toThrow('injected broker wake persistence rejection');
+      expect(writes).toBeGreaterThanOrEqual(2); // compensating rollback was persisted
+      expect(swarmState().agents.find(info => info.id === 'worker-1')?.state).toBe('sleeping');
+      expect((await getSession(session.id))?.tabCloseEpoch).toBe(oldReceipt.epoch + 1);
+      // No /status: the old receipt is rejected solely by the durable wake-intent epoch.
+      expect((await request('POST', '/tabs/closed-automatically', { body: oldReceipt })).status).toBe(409);
+      expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
+    } finally {
+      onSwarmPersistNow(standardPersist);
+      await saveConfig(previous);
+    }
+  });
+  it('requires the real provider archive ACK, not local archive, queued request or failed attempt', async () => {
+    await pair();
+    const { setSessionOrigin, setSessionArchived } = await import('../src/main/session/store.js');
+    const { settleWorkerArchive, providerArchiveConfirmed } = await import('../src/main/worker-archive.js');
+    const id = 'a2c30000-0000-4000-8000-000000000001';
+    const session = await createSession({ conversationId: id, title: 'Manual archive' });
+    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Manual archive');
+    try {
+      await setSessionArchived(session.id, true, async () => null);
+      const policy = () => request('POST', '/status', { body: { openConversations: [id] } });
+      const localOnly = (await policy()).body;
+      expect(localOnly.closableConversations).not.toContain(id);
+      const unconfirmed = { conversationId: id, reason: 'archived', epoch: localOnly.tabCloseEpochs[id],
+        removalId: randomUUID(), tabId: 90, documentId: 'not-provider-confirmed', navigationEpoch: 1,
+        observationGeneration: localOnly.tabObservationGeneration, observationSequence: localOnly.tabObservationSequence };
+      expect((await request('POST', '/tabs/closed-automatically', { body: unconfirmed })).status).toBe(409);
+      queueWorkerArchives([id], Date.now(), 0, true);
+      expect((await policy()).body.closableConversations).not.toContain(id);
+      expect(providerArchiveConfirmed(id)).toBe(false);
+      settleWorkerArchive(id, 'failed');
+      expect((await policy()).body.closableConversations).not.toContain(id);
+      settleWorkerArchive(id, 'archived');
+      expect(providerArchiveConfirmed(id)).toBe(true);
+      const ready = (await policy()).body;
+      expect(ready.closableConversations).toContain(id);
+      const receipt = { conversationId: id, reason: 'archived', epoch: ready.tabCloseEpochs[id],
+        removalId: randomUUID(), tabId: 91, documentId: 'provider-archived-document', navigationEpoch: 1,
+        observationGeneration: ready.tabObservationGeneration, observationSequence: ready.tabObservationSequence };
+      expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(200);
+      await setSessionArchived(session.id, false, async () => null);
+      expect((await policy()).body.closableConversations).not.toContain(id);
+      expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(409);
+    } finally { resetWorkerArchiveForTests(); }
+  });
+  it('releases the tab of a chat the wait manager holds, and a message queued behind it does not reopen it', async () => {
+    await pair();
+    const { setSessionOrigin } = await import('../src/main/session/store.js');
+    const { waitManager } = await import('../src/main/wait-manager.js');
+    const id = 'a2c30000-0000-4000-8000-000000000077';
+    const session = await createSession({ conversationId: id, title: 'Limited chat' });
+    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Limited chat');
+    waitManager.configure({
+      current: async () => true, closeTab: async () => undefined, openBackground: async () => true,
+      probe: async () => 'ok', resume: async () => undefined, fastPath: async () => true, notice: async () => undefined
+    });
+    try {
+      const policy = () => request('POST', '/status', { body: { openConversations: [id] } });
+      expect((await policy()).body.closableConversations).not.toContain(id);
+      await waitManager.enterWait({ sessionId: session.id, conversationId: id, retryAfter: Date.now() + 5 * 60_000, reason: 'history-limit', priority: 'employee' });
+      const input = await import('../src/main/session/input.js');
+      await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'queued while limited',
+        mode: 'after-turn', dueAt: Date.now(), model: null, reasoningEffort: null });
+      const held = (await policy()).body;
+      expect(held.closableConversations).toContain(id);
+      expect(held.retiredConversations).toContain(id);
+      expect(held.closureReasons[id]).toBe('idle');
+      expect(held.nonDiscardableConversations).not.toContain(id);
+      const receipt = { conversationId: id, reason: 'idle', epoch: held.tabCloseEpochs[id], removalId: randomUUID(), tabId: 77,
+        documentId: 'limited-document', navigationEpoch: 1,
+        observationGeneration: held.tabObservationGeneration, observationSequence: held.tabObservationSequence };
+      expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(200);
+      // The queued message waits for the wake; it is not an order to reopen the tab.
+      expect(waitManager.heldUntil(id)).toBeGreaterThan(Date.now());
+      expect((await request('POST', '/status', { body: { openConversations: [] } })).body.closableConversations).not.toContain(id);
+    } finally { waitManager.resetForTests(); }
+  });
+  it('uses thirty minutes for an app-created completed chat and never excludes only ordinary idle closing', async () => {
+    await pair();
+    const { setSessionOrigin } = await import('../src/main/session/store.js');
+    const id = 'a2c30000-0000-4000-8000-000000000002';
+    const session = await createSession({ conversationId: id, title: 'Completed ordinary chat' });
+    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Completed ordinary chat');
+    await recordFinalForTest(id, 'finished-ordinary');
+    const previous = getConfig();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(now + 29 * 60_000);
+      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).not.toContain(id);
+      clock.mockReturnValue(now + 31 * 60_000);
+      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).toContain(id);
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: null } });
+      const never = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
+      expect(never.idleCloseAfterMs).toBe(0);
+      expect(never.closableConversations).not.toContain(id);
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: 15 } });
+      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).toContain(id);
+    } finally { clock.mockRestore(); await saveConfig(previous); }
+  });
+  it('releases one quiet chat early on the Performance panel request without widening any protection', async () => {
+    await pair();
+    const { setSessionOrigin } = await import('../src/main/session/store.js');
+    const { requestIdleTabClose, tabReleaseView } = await import('../src/main/bridge.js');
+    const quiet = 'a2c30000-0000-4000-8000-000000000041';
+    const running = 'a2c30000-0000-4000-8000-000000000042';
+    for (const [id, title] of [[quiet, 'Quiet chat'], [running, 'Running chat']] as const) {
+      const session = await createSession({ conversationId: id, title });
+      await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, title);
+    }
+    await recordFinalForTest(quiet, 'quiet-final');
+    await recordFinalForTest(running, 'running-final');
+    await request('POST', '/events', { body: { conversationId: running, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'still-working' }] } });
+    const previous = getConfig();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: null } });
+      const now = Date.now();
+      // No policy read yet: nothing is eligible, so the request is refused.
+      expect(requestIdleTabClose(quiet)).toBe(false);
+      clock.mockReturnValue(now + 5 * 60_000);
+      const before = (await request('POST', '/status', { body: { openConversations: [quiet, running] } })).body;
+      expect(before.closableConversations).not.toContain(quiet);
+      expect(tabReleaseView().reusable.has(quiet)).toBe(true);
+      expect(requestIdleTabClose(running)).toBe(false); // an open turn is never released
+      expect(requestIdleTabClose(quiet)).toBe(true);
+      const after = (await request('POST', '/status', { body: { openConversations: [quiet, running] } })).body;
+      expect(after.closableConversations).toContain(quiet);
+      expect(after.closableConversations).not.toContain(running);
+      expect(after.closureReasons[quiet]).toBe('idle');
+      // A stale policy (no browser poll for a minute) offers nothing.
+      clock.mockReturnValue(now + 7 * 60_000);
+      expect(tabReleaseView().reusable.size).toBe(0);
+      expect(requestIdleTabClose(quiet)).toBe(false);
+    } finally {
+      clock.mockRestore(); await saveConfig(previous);
+      // The open turn must not outlive this test: later tests read the whole non-discardable set.
+      await request('POST', '/events', { body: { conversationId: running, events: [{ kind: 'turn_end', time: Date.now(), turnId: 'still-working', outcome: 'completed' }] } });
+    }
+  });
+  it('keeps two-minute reuse and closes verified completed worker pages at two minutes, independent of ordinary thirty-minute idle', async () => {
     const previous = getConfig();
     await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, maxWorkers: 3 }, ui: { ...previous.ui, tabsToKeepOpen: 1 } });
     try {
@@ -1403,9 +1710,13 @@ describe('active agent tab discard projection', () => {
       chats.forEach((id, index) => expect(bindConversation(`worker-${index + 1}`, id)).toBe(true));
       finishAgent({ conversationId: chats[0]! }, 'first sleeping');
       finishAgent({ conversationId: chats[1]! }, 'second sleeping');
+      offerMessages(PRIME_ID);
+      acknowledgeOffers(PRIME_ID); // Parent has received both completion reports.
+      // Close eligibility requires the explicit durable parent ACK, not just inbox delivery.
+      expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
       const status = (await request('POST', '/status', { body: { openConversations: chats } })).body;
       expect(status.idleReuseAfterMs).toBe(120000);
-      expect(status.idleCloseAfterMs).toBe(300000);
+      expect(status.idleCloseAfterMs).toBe(1800000);
       expect(status.reusableConversations).toEqual([]);
       expect(status.sleepingWorkerConversations).toBeUndefined();
       expect(status.managedConversations).toEqual(expect.arrayContaining(chats));
@@ -1416,8 +1727,8 @@ describe('active agent tab discard projection', () => {
       try {
         noteAgentAlive(chats[0], 'page'); // periodic page presence must not renew idle work
         const quiet = (await request('POST', '/status', { body: { openConversations: chats } })).body;
-        expect(quiet.closableConversations).toEqual([]);
-        expect(quiet.retiredConversations).toEqual([]);
+        expect(quiet.closableConversations).toEqual(chats.slice(0, 2));
+        expect(quiet.retiredConversations).toEqual(chats.slice(0, 2));
         expect(quiet.reusableConversations).toEqual(chats.slice(0, 2));
         setChatBlocked(chats[2]!, true);
         const newlyBlocked = (await request('POST', '/status', { body: { openConversations: chats } })).body;
@@ -1432,7 +1743,7 @@ describe('active agent tab discard projection', () => {
         noteAgentAlive(chats[0], 'page');
         const expired = (await request('POST', '/status', { body: { openConversations: chats } })).body;
         expect(expired.closableConversations).toEqual(chats.slice(0, 2));
-        expect(expired.retiredConversations).toEqual([]);
+        expect(expired.retiredConversations).toEqual(chats.slice(0, 2));
         expect(agentInfoForOwnedConversation(chats[0]!)?.state).toBe('sleeping');
         workerConversationGone(chats[0]!);
         expect(agentInfoForOwnedConversation(chats[0]!)?.state).toBe('sleeping');
@@ -2935,11 +3246,37 @@ describe('activity feed', () => {
  * over the configured threshold — and the bridge knows the thing only an open connection can
  * know: whether ChatGPT is answering right now. Both must be true, and the second is the one
  * that keeps an old, enormous chat silent when it is merely opened and read. The decision is
- * the app's: it files the durable ticket on the evidence that the chat is working, and the
- * page resumes the ticket — so a page that has frozen mid-turn is still compacted.
+ * the app's: it files the durable ticket at a completed turn boundary, and the page resumes
+ * the ticket before another turn begins.
  */
 describe('automatic compaction', () => {
   const settled = () => new Promise((resolve) => setTimeout(resolve, 25));
+
+  it('waits for the completed turn boundary before filing proactive compaction', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac20';
+    await withThreshold(10_000, async () => {
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: 'long task', messageId: 'before-compact-q' },
+        { kind: 'turn_start', time: Date.now() + 1, turnId: 'before-compact-turn' },
+        ...over()
+      ] } });
+      await settled();
+      const activity = await request('GET', `/activity?conversationId=${conversationId}`);
+      const sessionId = activity.body.sessionId as string;
+      expect(activity.body.tokens as number).toBeGreaterThan(10_000);
+      expect(continuationForSession(sessionId)).toBeNull();
+
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'turn_end', time: Date.now(), turnId: 'before-compact-turn', outcome: 'completed' }
+      ] } });
+      const latest = await getSession(sessionId);
+      expect(latest?.activeTurnId).toBeNull();
+      expect(latest?.contextTokens).toBeGreaterThan(10_000);
+      await vi.waitFor(() => expect(continuationForSession(sessionId))
+        .toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
+    });
+  });
 
   /**
    * A repair nobody ever claims.
@@ -3273,9 +3610,11 @@ describe('automatic compaction', () => {
       vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
       expect((await sessionControlsFor(session.id)).lastSummary).toMatchObject({ handoffId: saved, earlierChat: true });
       // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
-      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary')).rejects.toThrow('This summary can no longer be used');
+      const offer = (await sessionControlsFor(session.id)).lastSummary!;
+      expect(offer.ticket).toMatchObject({ token: stuck.token, from: stuck.from });
+      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary', offer.ticket)).rejects.toThrow('This summary can no longer be used');
       expect(continuationForSession(session.id)?.token).toBe(stuck.token);
-      await resumeFromSavedSummary(session.id, saved);
+      await resumeFromSavedSummary(session.id, saved, offer.ticket);
       const now = continuationForSession(session.id)!;
       expect(now.token).not.toBe(stuck.token);
       expect(now.state).toBe('awaiting-chat');
@@ -3283,6 +3622,202 @@ describe('automatic compaction', () => {
       // The new run has its summary already: nothing is offered any more.
       expect((await sessionControlsFor(session.id)).lastSummary).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  // CTO P1 (2.1.50 merge): a saved-summary resume only ever ends the exact ticket it was made for.
+  describe('saved-summary resume ticket fence', () => {
+    async function stuckTicket() {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      const saved = (await findSessionByConversation(chatB))!.lastHandoffId!;
+      await compactSession(session.id);
+      const stale = continuationForSession(session.id)!;
+      vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
+      const ticket = { token: stale.token, openedAt: stale.openedAt, from: stale.from };
+      return { session, chatB, saved, stale, ticket };
+    }
+    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+    afterEach(() => { vi.useRealTimers(); });
+    it('refuses an old offer whose ticket was replaced BEFORE the call, and leaves the successor alone', async () => {
+      const { session, chatB, saved, stale, ticket } = await stuckTicket();
+      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
+      const legit = await openContinuationNow(session.id, chatB);
+      await expect(resumeFromSavedSummary(session.id, saved, ticket)).rejects.toThrow('conversation_changed');
+      expect(continuationForSession(session.id)).toMatchObject({ token: legit.token, state: 'awaiting-summary' });
+    });
+    it('refuses a same-millisecond successor: identity is the token, not the clock', async () => {
+      const { session, chatB, saved, stale, ticket } = await stuckTicket();
+      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
+      const legit = await openContinuationNow(session.id, chatB);
+      await expect(resumeFromSavedSummary(session.id, saved, { ...ticket, openedAt: legit.openedAt })).rejects.toThrow('conversation_changed');
+      expect(continuationForSession(session.id)?.token).toBe(legit.token);
+    });
+    it('refuses to end any open ticket when no ticket is named (UI without one, other callers, migrations)', async () => {
+      const { session, saved, stale } = await stuckTicket();
+      await expect(resumeFromSavedSummary(session.id, saved)).rejects.toThrow('conversation_changed');
+      expect(continuationForSession(session.id)?.token).toBe(stale.token);
+    });
+    it('refuses a ticket from another source chat', async () => {
+      const { session, saved, stale, ticket } = await stuckTicket();
+      await expect(resumeFromSavedSummary(session.id, saved, { ...ticket, from: randomUUID() })).rejects.toThrow('conversation_changed');
+      expect(continuationForSession(session.id)?.token).toBe(stale.token);
+    });
+    it('never aborts a newer ticket when the one it named is replaced during its awaits', async () => {
+      const { session, chatB, saved, stale, ticket } = await stuckTicket();
+      const racing = resumeFromSavedSummary(session.id, saved, ticket);
+      const settled = racing.then(() => 'ok', (err: Error) => err.message);
+      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
+      const legit = await openContinuationNow(session.id, chatB);
+      expect(await settled).toBe('conversation_changed');
+      expect(continuationForSession(session.id)).toMatchObject({ token: legit.token, state: 'awaiting-summary' });
+    });
+    it('cancelling by a stale token leaves the successor and its transport alone', async () => {
+      const { session, chatB, stale } = await stuckTicket();
+      await abortContinuationNow(stale.token, 'cancelled elsewhere');
+      const legit = await openContinuationNow(session.id, chatB);
+      await cancelResumeNow(session.id, { token: stale.token, from: stale.from });
+      expect(continuationForSession(session.id)?.token).toBe(legit.token);
+    });
+  });
+
+  describe('saved-summary ticket fencing (merge 2.1.50)', () => {
+    async function withWaitingTicket() {
+      const previous = randomUUID(), current = randomUUID();
+      const session = await createSession({ conversationId: previous });
+      const first = await openContinuationNow(session.id, previous);
+      await attachSummary(first.token, 'TASK\n\nMaintain the same session safely.\n'.repeat(16));
+      expect(await claimContinuationNow(first.token, 'first-page')).not.toBeNull();
+      expect(await commitContinuation(first.token, current)).toBe(true);
+      const saved = (await getSession(session.id))!.lastHandoffId!;
+      await compactSession(session.id);
+      const waiting = continuationForSession(session.id)!;
+      expect(waiting).toMatchObject({ from: current, state: 'awaiting-summary', handoffId: null });
+      return { session, current, saved, waiting };
+    }
+
+    const tk = (w: { token: string; openedAt: number; from: string }) => ({ token: w.token, openedAt: w.openedAt, from: w.from });
+    function holdSavedSummaryRead() {
+      const read = sessionStoreModule.readHandoff;
+      let entered!: () => void;
+      let release!: () => void;
+      const reading = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const spy = vi.spyOn(sessionStoreModule, 'readHandoff').mockImplementationOnce(async (...args) => {
+        entered();
+        await gate;
+        return read(...args);
+      });
+      return { reading, release, spy };
+    }
+
+    it('refuses a stale A after await while preserving the replacement B ticket and its WAL', async () => {
+      const { session, current, saved, waiting } = await withWaitingTicket();
+      const gate = holdSavedSummaryRead();
+      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
+      try {
+        await gate.reading;
+        expect(await abortContinuationNow(waiting.token, 'superseded by current request')).toBe(true);
+        await compactSession(session.id);
+        const replacement = continuationForSession(session.id)!;
+        expect(replacement.token).not.toBe(waiting.token);
+        expect(replacement.from).toBe(current);
+        const persisted = snapshotContinuations();
+        resetContinuationsForTests();
+        await restoreContinuations(persisted);
+        gate.release();
+        await expect(requestSaved).rejects.toThrow('conversation_changed');
+        expect(continuationForSession(session.id)).toMatchObject({
+          token: replacement.token, state: 'awaiting-summary', sourceSend: { state: 'not-attempted' }
+        });
+        expect(snapshotContinuations().entries.find(row => row.token === replacement.token)?.state).toBe('awaiting-summary');
+      } finally { gate.release(); gate.spy.mockRestore(); }
+    });
+
+    it('keeps the source flow when its Send begins during the summary read', async () => {
+      const { session, saved, waiting } = await withWaitingTicket();
+      const gate = holdSavedSummaryRead();
+      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
+      try {
+        await gate.reading;
+        expect((await beginContinuationSourceSendNow(waiting.token))?.allowed).toBe(true);
+        gate.release();
+        await expect(requestSaved).rejects.toThrow('conversation_changed');
+        expect(continuationForSession(session.id)).toMatchObject({
+          token: waiting.token, state: 'awaiting-summary', sourceSend: { state: 'attempted-unresolved' }
+        });
+      } finally { gate.release(); gate.spy.mockRestore(); }
+    });
+
+    it('refuses the old source after navigation/rebind during the summary read', async () => {
+      const { session, current, saved, waiting } = await withWaitingTicket();
+      const gate = holdSavedSummaryRead();
+      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
+      try {
+        await gate.reading;
+        expect(await abortContinuationNow(waiting.token, 'source moved')).toBe(true);
+        const next = randomUUID();
+        expect(await sessionStoreModule.rebindSession(session.id, current, next)).toBe(true);
+        gate.release();
+        await expect(requestSaved).rejects.toThrow('conversation_changed');
+        expect((await getSession(session.id))?.conversationId).toBe(next);
+        expect(continuationForSession(session.id)).toBeNull();
+      } finally { gate.release(); gate.spy.mockRestore(); }
+    });
+
+    it('never replaces a foreign account-migration continuation after the old ticket ends', async () => {
+      const { session, current, saved, waiting } = await withWaitingTicket();
+      const gate = holdSavedSummaryRead();
+      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
+      try {
+        await gate.reading;
+        expect(await abortContinuationNow(waiting.token, 'account changed')).toBe(true);
+        const migration = await openContinuationNow(session.id, current, false);
+        expect(migration?.state).toBe('awaiting-summary');
+        gate.release();
+        await expect(requestSaved).rejects.toThrow('conversation_changed');
+        expect(continuationForSession(session.id)).toMatchObject({
+          token: migration!.token, state: 'awaiting-summary'
+        });
+      } finally { gate.release(); gate.spy.mockRestore(); }
+    });
+
+    it('refuses when a third ticket appears right after the cancel and before the reopen', async () => {
+      const { session, current, saved, waiting } = await withWaitingTicket();
+      const real = sessionStoreModule.getSession;
+      let third: string | null = null, fired = false;
+      // The first session read made once the named ticket is gone is the post-cancel re-check: a foreign owner wins right there.
+      const spy = vi.spyOn(sessionStoreModule, 'getSession').mockImplementation(async (...args) => {
+        const row = await real(...args);
+        if (!fired && continuationForSession(session.id) === null) { fired = true;
+          third = (await openContinuationNow(session.id, current, false))?.token ?? null; }
+        return row;
+      });
+      try {
+        await expect(resumeFromSavedSummary(session.id, saved, tk(waiting))).rejects.toThrow('conversation_changed');
+        expect(third).not.toBeNull();
+        expect(continuationForSession(session.id)).toMatchObject({ token: third, state: 'awaiting-summary' });
+      } finally { spy.mockRestore(); }
+    });
+    it('refuses a ticket whose source Send already started even when named by its offer', async () => {
+      const { session, saved, waiting } = await withWaitingTicket();
+      expect((await beginContinuationSourceSendNow(waiting.token))?.allowed).toBe(true);
+      await expect(resumeFromSavedSummary(session.id, saved, tk(waiting))).rejects.toThrow('conversation_changed');
+      expect(continuationForSession(session.id)).toMatchObject({ token: waiting.token, sourceSend: { state: 'attempted-unresolved' } });
+    });
+    it('keeps an in-transit resume command of the successor across restart and a stale cancel', async () => {
+      const { session, waiting } = await withWaitingTicket();
+      await abortContinuationNow(waiting.token, 'replaced');
+      await compactSession(session.id);
+      const successor = continuationForSession(session.id)!;
+      const persisted = snapshotContinuations(); resetContinuationsForTests(); await restoreContinuations(persisted);
+      expect(await cancelResumeNow(session.id, { token: waiting.token, from: waiting.from })).toBe(false);
+      expect(continuationForSession(session.id)).toMatchObject({ token: successor.token, state: 'awaiting-summary' });
+    });
   });
 
   // The unattended case (2026-11-01): a Loop chat ran on with nobody watching, and its automatic
@@ -3581,7 +4116,7 @@ describe('automatic compaction', () => {
           { kind: 'page_tool', time: Date.now(), turnId: 'deliberate-turn', label: 'Checked the dashboards' }
         ] } });
         const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId as string;
-        await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
+        expect(continuationForSession(sessionId)).toBeNull();
         vi.useFakeTimers();
         // The turn keeps working past the ticket's first pickup interval: nothing to ask yet.
         await vi.advanceTimersByTimeAsync(3 * 60_000);
@@ -3591,25 +4126,30 @@ describe('automatic compaction', () => {
         await sweepStaleSwarm(Date.now());
         const offered = async () => ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string }>)
           .filter(row => row.conversationId === conversationId);
-        expect(await offered()).toEqual([]);
+        expect((await offered()).some(row => row.reason === 'compaction')).toBe(false);
         // The page reports the answer's stream gone: the handoff is due on the next pass.
         await request('POST', '/events', { body: { conversationId, events: [
+          { kind: 'turn_end', time: Date.now(), turnId: 'deliberate-turn', outcome: 'failed' },
           { kind: 'chat_error', time: Date.now(), turnId: 'deliberate-turn', recoverable: true,
             text: 'Connection interrupted. Waiting for the complete answer' }
         ] } });
         await vi.advanceTimersByTimeAsync(30_000);
         await sweepStaleSwarm(Date.now());
         const [pickup] = await offered() as Array<{ conversationId: string; reason: string; token: string }>;
-        expect(pickup).toMatchObject({ reason: 'compaction' });
-        // One pickup per reported loss: once reloaded, a turn that works again is left alone.
+        expect(pickup).toMatchObject({ conversationId });
+        expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' });
+        // A recovered stream may need another handoff while still over threshold. Once the
+        // replacement turn starts, its ticket must not be rotated again during that turn.
         expect((await request('POST', '/repairs/claim', { body: { token: pickup!.token } })).body.allowed).toBe(true);
         await request('GET', `/status?repaired=${encodeURIComponent(pickup!.token)}&repairAction=reloaded`);
-        await vi.advanceTimersByTimeAsync(2 * 60_000);
         await request('POST', '/events', { body: { conversationId, events: [
-          { kind: 'page_tool', time: Date.now(), turnId: 'deliberate-turn', label: 'Back at work' }
+          { kind: 'turn_start', time: Date.now(), turnId: 'recovered-turn' },
+          { kind: 'page_tool', time: Date.now(), turnId: 'recovered-turn', label: 'Back at work' }
         ] } });
+        const replacementTicket = continuationForSession(sessionId)?.token;
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
         await sweepStaleSwarm(Date.now());
-        expect(await offered()).toEqual([]);
+        expect(continuationForSession(sessionId)?.token).toBe(replacementTicket);
       });
     } finally { vi.useRealTimers(); }
   });
@@ -3752,7 +4292,8 @@ describe('automatic compaction', () => {
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac91';
     await withThreshold(10_000, async () => {
       await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_start', time: Date.now(), turnId: 'before-astra' }, ...over()
+        { kind: 'turn_start', time: Date.now(), turnId: 'before-astra' }, ...over(),
+        { kind: 'turn_end', time: Date.now(), turnId: 'before-astra', outcome: 'completed' }
       ] } });
       const activity = await request('GET', `/activity?conversationId=${conversationId}`);
       // Ticket persistence runs after event ingestion; wait for that fact rather
@@ -3852,9 +4393,7 @@ describe('automatic compaction', () => {
           expect((await getSession(sessionId))?.contextTokens).toBeGreaterThan(10_000);
           if (scenario === 'finished') expect(await sessionStoreModule.readCompletedFinal(sessionId, conversationId))
             .toMatchObject({ messageId: 'guarded-native-final' });
-          if (scenario === 'stopped') await vi.waitFor(() =>
-            expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, from: conversationId }));
-          else expect(continuationForSession(sessionId)).toBeNull();
+          expect(continuationForSession(sessionId)).toBeNull();
         } finally {
           clock.mockRestore();
           if (scenario === 'blocked') setChatBlocked(conversationId, false);
@@ -3946,7 +4485,7 @@ describe('automatic compaction', () => {
       });
     });
 
-  it('files the ticket itself for a working chat over the line, once, and never for a finished one', async () => {
+  it('files the ticket for an over-limit chat only between completed turns', async () => {
     await pair();
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac01';
     await withThreshold(10_000, async () => {
@@ -3956,6 +4495,12 @@ describe('automatic compaction', () => {
           events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-live' }, ...over()]
         }
       });
+      const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId as string;
+      expect(continuationForSession(sessionId)).toBeNull();
+      // The response keeps running until a durable turn boundary.
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'turn_end', time: Date.now(), turnId: 'turn-live', outcome: 'completed' }
+      ] } });
       // Ticket creation and its durable job publication are asynchronous. Observe the
       // published job instead of assuming a fixed sleep covers filesystem contention.
       let working!: Reply;
@@ -3963,30 +4508,14 @@ describe('automatic compaction', () => {
         working = await request('GET', `/activity?conversationId=${conversationId}`);
         expect(working.body.job).toMatchObject({ stage: 'handoff-pending', automatic: true });
       }, { timeout: 3000 });
-      const sessionId = working.body.sessionId as string;
       const ticket = continuationForSession(sessionId);
       expect(ticket).toMatchObject({ automatic: true, state: 'awaiting-summary', from: conversationId });
       // The page reads the ticket back as its job and resumes it; nothing else is asked of it.
       expect(working.body.job).toMatchObject({ stage: 'handoff-pending', automatic: true });
 
-      // More work in the same turn is the same ticket.
-      await request('POST', '/events', {
-        body: { conversationId, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-live' }] }
-      });
-      await settled();
-      expect(continuationForSession(sessionId)?.token).toBe(ticket!.token);
-
-      // Auto Off cancels it; the chat finishing its answer does not earn another one. Still
-      // far over the line, and deliberately untouched: there is nothing left to carry into a
-      // fresh chat once the answer has been written.
+      // Auto Off cancels it; turning it back on does not reopen this already completed turn.
       expect((await request('POST', '/settings', { body: { conversationId, autoCompact: false } })).status).toBe(200);
       expect((await request('POST', '/settings', { body: { conversationId, autoCompact: true } })).status).toBe(200);
-      await request('POST', '/events', {
-        body: {
-          conversationId,
-          events: [{ kind: 'turn_end', time: Date.now(), turnId: 'turn-live', outcome: 'completed' }]
-        }
-      });
       await settled();
       const finished = await request('GET', `/activity?conversationId=${conversationId}`);
       expect(finished.body.tokens).toBeGreaterThan(10_000);
@@ -4207,9 +4736,13 @@ describe('automatic compaction', () => {
       await new Promise(resolve => setTimeout(resolve, 200));
       expect(continuationForSession(sessionId)).toBeNull();
 
-      // A turn that really runs now still compacts.
+      // A current turn is left alone; the same durable size is considered at its end.
       await request('POST', '/events', { body: { conversationId, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-now' }, ...over()] } });
       await settled();
+      expect(continuationForSession(sessionId)).toBeNull();
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'turn_end', time: Date.now(), turnId: 'turn-now', outcome: 'completed' }
+      ] } });
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true }), { timeout: 3000 });
     });
   });
@@ -4227,6 +4760,10 @@ describe('automatic compaction', () => {
       await settled();
       const activity = await request('GET', `/activity?conversationId=${conversationId}`);
       const sessionId = activity.body.sessionId as string;
+      expect(continuationForSession(sessionId)).toBeNull();
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'turn_end', time: Date.now(), turnId: 'turn-rejected-compact', outcome: 'completed' }
+      ] } });
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
       const first = continuationForSession(sessionId);
 
@@ -4281,6 +4818,10 @@ describe('automatic compaction', () => {
           ]
         }
       });
+      expect(continuationForSession(sessionId)).toBeNull();
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'turn_end', time: Date.now(), turnId: 'turn-after-rejection', outcome: 'completed' }
+      ] } });
       await settled();
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
     });
@@ -4502,7 +5043,6 @@ describe('automatic compaction', () => {
     ['two attempts cut short', ['results-wait-changed', 'results-wait-changed'], false],
     ['three attempts cut short', ['results-wait-changed', 'results-wait-changed', 'results-wait-changed'], true],
     ['deferrals for other reasons', [null, null, null, null], false],
-    // This machine's own call kept the receipt from being checked: not a receipt miss (CodeRabbit on #2056).
     ['attempts whose local call kept running', ['local-tools-running', 'local-tools-running', 'local-tools-running'], false]
   ] as const)('asks for the handoff without the tool-result receipt after %s', async (_case, codes, waived) => {
     await pair();
@@ -5113,7 +5653,7 @@ describe('delivering a bootstrap', () => {
       const early = (await request('POST', '/status', { body: { openConversations: [settled, personal, working] } })).body;
       expect(early.reusableConversations).toEqual([settled]);
       expect(early.closableConversations).toEqual([]);
-      clock.mockReturnValue(now + 301_000);
+      clock.mockReturnValue(now + 31 * 60_000);
       const expired = (await request('POST', '/status', { body: { openConversations: [settled, personal, working] } })).body;
       expect(expired.closableConversations).toEqual([settled]);
       expect(expired.retiredConversations).toEqual([]);
@@ -5427,8 +5967,97 @@ describe('delivering a bootstrap', () => {
 
     const armed = await request('POST', '/compact', { body: { token, commandId: command.id, client: 'tab-3', destinationDispatch: true } });
     expect(armed.body.armed).toBe(true);
+    expect((await request('POST', '/compact', { body: { token, commandId: command.id,
+      client: 'tab-2', destinationPreClick: true } })).status).toBe(409);
+    expect((await request('POST', '/compact', { body: { token, commandId: command.id,
+      client: 'tab-3', destinationPreClick: true } })).body.allowed).toBe(true);
     expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-3' } })).status).toBe(409);
     expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-4' } })).status).toBe(409);
+  });
+
+  it('blocks an already-queued migration WAL before redeem, attempt, dispatch or native pre-click', async () => {
+    await pair();
+    const source = 'b4b4b4b4-2222-4333-8444-555555555555';
+    const destination = 'c4c4c4c4-2222-4333-8444-555555555555';
+    const { sessionId, token } = await compactedSession(source, 'historical sensitive migration brief');
+    const command = queueResume(sessionId, token)!;
+    // Emulate an older persisted command and continuation created before principal auth was
+    // locked down. Restoring them cannot turn their pre-existing lease into authority.
+    const saved = snapshotContinuations();
+    const entry = saved.entries.find(row => row.token === token)!;
+    entry.migrationCorrelation = {
+      migrationId: randomUUID(), owner: sessionId, type: 'account-migration',
+      origin: source, target: randomUUID(), epoch: 1
+    };
+    entry.state = 'claimed';
+    entry.claimedBy = command.id;
+    entry.destinationSend = { state: 'dispatched-unresolved', conversationId: null, messageId: null };
+    await restoreContinuations(saved);
+    const before = opened.length;
+    expect(queueResume(sessionId, token)).toBeNull();
+    const redeemReply = await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-legacy' } });
+    expect(redeemReply.status).toBe(409);
+    expect(redeemReply.body.error).toBe('principal_unknown');
+    for (const flag of ['destinationAttempt', 'destinationDispatch', 'destinationPreClick', 'destinationLost']) {
+      const response = await request('POST', '/compact', {
+        body: { token, commandId: command.id, client: 'tab-legacy', [flag]: true }
+      });
+      expect(response.status).toBe(409);
+      expect(response.body.error).toBe('principal_unknown');
+    }
+    expect(await commitContinuation(token, destination)).toBe(false);
+    expect((await getSession(sessionId))?.conversationId).toBe(source);
+    expect(continuationByToken(token)?.destinationSend.state).toBe('dispatched-unresolved');
+    expect(opened.length).toBe(before);
+  });
+
+  it('rejects every source-side legacy migration path including an old ACK and brief capture', async () => {
+    await pair();
+    const source = 'b5b5b5b5-2222-4333-8444-555555555555';
+    const session = await createSession({ title: 'old migration source', conversationId: source });
+    const ticket = await request('POST', '/compact', { body: { conversationId: source, ticket: true } });
+    expect(ticket.status).toBe(202);
+    const token = ticket.body.token as string;
+    const saved = snapshotContinuations();
+    const row = saved.entries.find(entry => entry.token === token)!;
+    row.migrationCorrelation = { migrationId: randomUUID(), owner: session.id,
+      type: 'account-migration', origin: source, target: randomUUID(), epoch: 1 };
+    row.sourceSend = { state: 'dispatched-unresolved', messageId: null };
+    await restoreContinuations(saved);
+    const snapshot = snapshotContinuations();
+    const before = opened.length;
+    for (const payload of [
+      { sourceAttempt: true }, { sourceDispatch: true }, { sourceMessageId: 'old-signed-ack' },
+      { sourceUndelivered: true }, { sourceDeferred: true }, { summary: SAMPLE_BRIEF }
+    ]) {
+      const result = await request('POST', '/compact', { body: { conversationId: source, token, ...payload } });
+      expect(result.status).toBe(409);
+      expect(result.body.error).toBe('principal_unknown');
+    }
+    expect(opened.length).toBe(before);
+    expect(snapshotContinuations().entries).toEqual(snapshot.entries);
+    expect((await getSession(session.id))?.conversationId).toBe(source);
+  });
+
+  it('blocks a source retry after a restart lost both its correlation and account migration ledger', async () => {
+    await pair();
+    const source = 'b6b6b6b6-2222-4333-8444-555555555555';
+    const session = await createSession({ title: 'account ledger missing', conversationId: source });
+    const ticket = await request('POST', '/compact', { body: { conversationId: source, ticket: true } });
+    expect(ticket.status).toBe(202);
+    const token = ticket.body.token as string;
+    const snapshot = snapshotContinuations();
+    const row = snapshot.entries.find(entry => entry.token === token)!;
+    delete row.migrationCorrelation;
+    row.sourceSend = { state: 'sent', messageId: null };
+    await restoreContinuations(snapshot);
+    for (const payload of [ { sourceAttempt: true }, { sourceDispatch: true },
+      { sourceMessageId: 'old-ack' }, { summary: SAMPLE_BRIEF } ]) {
+      const response = await request('POST', '/compact', { body: { conversationId: source, token, ...payload } });
+      expect(response.status).toBe(409);
+      expect(response.body.error).toBe('principal_unknown');
+    }
+    expect((await getSession(session.id))?.conversationId).toBe(source);
   });
 
   it('offers the brief to a fresh chat once the page proves it lost the draft before Send', async () => {
@@ -8835,16 +9464,8 @@ describe('targeted open', () => {
     expect(redeemed.body.command.text).not.toContain('the older brief');
   });
 
-  /**
-   * The tab opened and then nothing happened. There is no scheduler waiting to try again.
-   *
-   * This is the whole failure model in one test: the app opens exactly one chat, gives that
-   * page a deadline, and when the deadline passes the attempt is over. Over means the
-   * continuation is aborted and the session is still attached to the chat it was already
-   * in — a state the user can see and act on — rather than a queue entry that reopens a
-   * tab minutes later, on its own, for something they have stopped expecting.
-   */
-  it('ends the continuation when the chat it opened never reports back', async () => {
+  /** A manual handoff with no page pickup gets the same bounded automatic rescue. */
+  it('recreates one new continuation after three unclaimed browser openings', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => {
@@ -8856,13 +9477,21 @@ describe('targeted open', () => {
       await waitForOpened(1);
       expect(opened).toEqual([commandUrl(command.id)]);
 
-      // The page never redeems, never acks, never types.
-      await vi.advanceTimersByTimeAsync(90_000);
+      // Neither the source page nor the OS-opened pages redeem or type anything.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await vi.advanceTimersByTimeAsync(attempt === 3 ? 70_000 : 56_000);
+        if (attempt < 3) {
+          await vi.advanceTimersByTimeAsync(6_001);
+          await sweepStaleSwarm(Date.now());
+          await waitForOpened(attempt + 1);
+        }
+      }
 
-      expect(pendingCommands()).toEqual([]);
+      await vi.waitFor(() => expect(continuationForSession(sessionId)?.recreatedFrom).toBe(token));
       expect(continuationByToken(token)?.state).toBe('aborted');
-      // And no second tab was opened for it on the way out.
-      expect(opened).toEqual([commandUrl(command.id)]);
+      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
+      expect(opened.length).toBeGreaterThanOrEqual(3);
+      expect(new Set(opened).size).toBe(opened.length);
     } finally {
       vi.useRealTimers();
     }
@@ -8978,7 +9607,7 @@ describe('targeted open', () => {
     }
   });
 
-  it('retries three model-stalled resume openings with backoff then offers an explicit retry', async () => {
+  it('opens the saved briefing directly after two missed pickups and releases the owner if B never reports', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async url => { opened.push(url); });
@@ -8986,33 +9615,32 @@ describe('targeted open', () => {
       const { sessionId, token } = await automaticCompactedSession(
         '62626262-7777-8888-9999-aaaaaaaaaaaa', 'durable fallback brief');
       const first = queueResume(sessionId, token)!;
+      await waitForOpened(1);
+      const source = (await getSession(sessionId))!.conversationId;
       for (let attempt = 1; attempt <= 3; attempt++) {
         const active = pendingCommands().find(row => row.what === `resume:${sessionId}`);
         expect(active).toBeDefined();
-        expect((await redeem(active!.id, `model-tab-${attempt}`)).text).toContain('durable fallback brief');
-        if (attempt > 1) {
-          const chosen = await request('POST', '/commands/redeem', { body: { id: active!.id, client: `model-tab-${attempt}` } });
-          expect(chosen.body.command.model).toBeNull();
-        }
-        expect((await request('POST', '/commands/step', { body: { id: active!.id, client: `model-tab-${attempt}`, step: 'model' } })).body).toEqual({ ok: true });
-        await vi.advanceTimersByTimeAsync(3 * 60_000 + 1_000);
+        await waitForOpened(attempt);
+        expect(active!.id).not.toBe(attempt === 1 ? '' : first.id);
+        // The OS opens the URL, but no page with the extension ever redeems it.
+        await vi.advanceTimersByTimeAsync(56_000);
         await vi.waitFor(() => expect(pendingCommands().some(row => row.id === active!.id)).toBe(false));
         expect(continuationByToken(token)?.openingFailures).toBe(attempt);
         if (attempt < 3) {
-          await vi.advanceTimersByTimeAsync(attempt === 1 ? 20_001 : 60_001);
+          await vi.advanceTimersByTimeAsync(1_001);
           await sweepStaleSwarm(Date.now());
           expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
         }
       }
-      expect(resumeJobFor(sessionId)).toMatchObject({ stage: 'failed', canRetry: true, openingAttempts: 3 });
-      expect(continuationByToken(token)?.state).not.toBe('aborted');
-      await vi.advanceTimersByTimeAsync(20 * 60_000);
-      await sweepStaleSwarm(Date.now());
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
-      await retrySessionResume(sessionId);
-      expect(resumeJobFor(sessionId)).toMatchObject({ canRetry: false, openingAttempts: 0 });
+      expect(opened.length).toBeGreaterThanOrEqual(3);
+      expect(getLog().some(row => row.message.includes('fallback: opening replacement directly after two missed attempts'))).toBe(true);
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      expect((await getSession(sessionId))!.conversationId).toBe(source);
+      await vi.waitFor(() => expect(continuationForSession(sessionId)?.recreatedFrom).toBe(token));
       expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
-      expect(first.id).not.toBe(pendingCommands().at(-1)?.id);
+      expect(resumeJobFor(sessionId)).toMatchObject({ stage: 'opening', busy: true });
+      // An old URL cannot redeem the retired command after the fallback.
+      expect((await request('POST', '/commands/redeem', { body: { id: first.id, client: 'late-tab' } })).status).toBe(404);
     } finally { vi.useRealTimers(); }
   });
 
@@ -9054,7 +9682,7 @@ describe('targeted open', () => {
     try {
       setBrowserOpener(async (url) => { opened.push(url); });
       await pair();
-      const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa1', 'the hourly brief');
+      const { sessionId, token } = await automaticCompactedSession('69999999-7777-4888-8999-aaaaaaaaaaa1', 'the hourly brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
       const fail = async () => {
         const [command] = resumes();
@@ -9076,7 +9704,6 @@ describe('targeted open', () => {
       const offeredAt: number[] = [];
       for (let step = 0; step < 36; step++) {
         await vi.advanceTimersByTimeAsync(5 * 60_000);
-        await sweepStaleSwarm(Date.now());
         if (resumes().length) { offeredAt.push(Date.now()); await fail(); }
       }
       expect(offeredAt.length).toBeGreaterThanOrEqual(2);
@@ -10279,7 +10906,8 @@ describe('unattributed activity recovery', () => {
       expect((await request('POST', '/repairs/claim', { body: { token: offered!.token } })).body.allowed).toBe(false);
       const status = await request('POST', '/status', { body: { openConversations: [WORKER] } });
       expect(status.body.repairs).toEqual([]);
-      expect(status.body.nonDiscardableConversations).not.toContain(WORKER);
+      // A still-live grant remains a hard fence even after MCP revokes the old repair token.
+      expect(status.body.nonDiscardableConversations).toContain(WORKER);
       await events(WORKER, [{ kind: 'chat_error', time: Date.now(), turnId: 'silent-worker-source',
         recoverable: true, text: 'Connection interrupted. Waiting for the complete answer' }]);
       expect(await maintenance()).toBeNull();
@@ -10571,6 +11199,58 @@ describe('unattributed activity recovery', () => {
     expect(await latestWaitingApprovalRow(session.id)).toEqual({ progressId: 'approval-wait:approval-rows-chat:2', anchor: second });
     await recordProgress(session.id, 'approval-wait:approval-rows-chat:2', APPROVAL_ANSWERED_TEXT, second!);
     expect(await latestWaitingApprovalRow(session.id)).toBeNull();
+  });
+
+  it.each([false, true])('awaits COO consideration and reads the answer only after the final activity projection (live session: %s)', async live => {
+    await pair();
+    const conversationId = live ? 'a0000000-0000-4000-8000-000000000002' : 'a0000000-0000-4000-8000-000000000001';
+    if (live) await events(conversationId, [{ kind: 'user_message', time: Date.now(), messageId: 'approval-fence-user', text: 'synthetic bridge fence' }]);
+    const card = { id: 'approval-fence-card-0001', lines: ['Tool: exec_command', 'cmd: git status --short'], allow: true };
+    const cardQuery = encodeURIComponent(JSON.stringify(card));
+    const approver = cooHostApprover();
+    let answerToken = '';
+    let releaseConsider!: () => void;
+    const considerGate = new Promise<void>(resolve => { releaseConsider = resolve; });
+    let considerCalls = 0;
+    const considerSpy = vi.spyOn(approver, 'consider').mockImplementation(async id => {
+      considerCalls++;
+      const answer = requestApprovalAnswer(id, card.id, 'allow');
+      if (answer.ok) answerToken = answer.token;
+      await considerGate;
+      return 'coo-auto-approve';
+    });
+
+    let releaseGoal!: () => void;
+    const goalGate = new Promise<void>(resolve => { releaseGoal = resolve; });
+    let goalCalls = 0;
+    const goalKeySpy = vi.spyOn(goalModuleForApprovalFence, 'goalKeyPresent').mockImplementation(async () => {
+      goalCalls++;
+      await goalGate;
+      return false;
+    });
+    try {
+      const pendingReply = request('GET', `/activity?conversationId=${conversationId}&approval=1&approvalCard=${cardQuery}`);
+      await vi.waitFor(() => expect(considerCalls).toBe(1), { timeout: 5_000 });
+      let finished = false;
+      void pendingReply.then(() => { finished = true; });
+      await Promise.resolve();
+      expect(finished).toBe(false);
+      expect(answerToken).toBeTruthy();
+      releaseConsider();
+      await vi.waitFor(() => expect(goalCalls).toBeGreaterThan(0), { timeout: 5_000 });
+      // goalView is still awaiting here. The token must not yet have been exposed
+      // to the response; a synchronous pre-delivery revocation still succeeds.
+      expect(withdrawApprovalAnswer(conversationId, answerToken)).toBe(true);
+      releaseGoal();
+      const reply = await pendingReply;
+      expect(reply.status).toBe(200);
+      expect(reply.body).not.toHaveProperty('approvalAnswer');
+    } finally {
+      considerSpy.mockRestore();
+      goalKeySpy.mockRestore();
+      releaseConsider();
+      releaseGoal();
+    }
   });
 
   it('keeps an earlier chat’s reload notices out of the chat that resumed it', async () => {
@@ -19238,6 +19918,51 @@ describe('a chat\'s Goal or Loop switch', () => {
 
 /** Worker chats of ended runs, archived in ChatGPT by the extension when the setting is on (#1460). */
 describe('archiving worker chats', () => {
+  it('stops exact active child turns when their prime starts a new turn', async () => {
+    await pair();
+    const primeConversation = randomUUID();
+    const workerConversation = randomUUID();
+    spawn({ workers: [{ task: 'previous parent turn task' }], caller: { conversationId: primeConversation } });
+    expect(bindConversation('worker-1', workerConversation)).toBe(true);
+    await createSession({ conversationId: primeConversation, title: 'Prime' });
+    const workerSession = await createSession({ conversationId: workerConversation, origin: {
+      kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'previous parent turn task'
+    } });
+    await recordChatObservations(workerConversation, [{ kind: 'turn_start', time: Date.now(), turnId: 'g-worker-previous-1' }], 'worker-1');
+    const restartedAt = Date.now() + 1;
+    const response = await request('POST', '/events', { body: { conversationId: primeConversation,
+      events: [{ kind: 'turn_start', time: restartedAt, turnId: 'g-prime-restarted-1' }] } });
+    expect(response.status).toBe(200);
+    await vi.waitFor(() => expect(pendingCommands().some(command =>
+      command.what === `stop:${workerSession.id}:g-worker-previous-1`)).toBe(true));
+  });
+
+  it('trips after three exact WORKER_ENDED refusals, exposes Empresa diagnostics, and queues immediate archive/close', async () => {
+    await pair();
+    const workerConversation = randomUUID();
+    spawn({ workers: [{ task: 'single completed assignment' }], caller: { conversationId: PRIME_CHAT } });
+    expect(bindConversation('worker-1', workerConversation)).toBe(true);
+    const workerSession = await createSession({ conversationId: workerConversation, origin: {
+      kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'single completed assignment'
+    } });
+    const workerTurnId = 'g-worker-ended-loop';
+    await recordChatObservations(workerConversation, [{ kind: 'turn_start', time: Date.now(), turnId: workerTurnId }]);
+    noteAgentContextTokens(workerConversation, WORKER_CONTEXT_CEILING_TOKENS);
+    finishAgent({ conversationId: workerConversation }, 'completed');
+    expect(noteWorkerEndedRejection(workerConversation)?.consecutive).toBe(1);
+    expect(noteWorkerEndedRejection(workerConversation)?.consecutive).toBe(2);
+    expect(noteWorkerEndedRejection(workerConversation)?.tripped).toBe(true);
+    await vi.waitFor(() => expect(swarmState().workerLoopDiagnostics).toMatchObject({ total: 3, tripped: 1 }));
+    await vi.waitFor(() => expect(pendingCommands().some(command => command.what === `stop:${workerSession.id}:${workerTurnId}`)).toBe(true));
+    expect((await request('POST', '/status', { body: { openConversations: [workerConversation] } })).body.closableConversations)
+      .not.toContain(workerConversation);
+    await recordChatObservations(workerConversation, [{ kind: 'turn_end', time: Date.now(), turnId: workerTurnId, outcome: 'stopped' }]);
+    const policy = (await request('POST', '/status', { body: { openConversations: [workerConversation] } })).body;
+    expect(policy.closableConversations).toContain(workerConversation);
+    expect(policy.closureReasons[workerConversation]).toBe('worker-loop-breaker');
+    expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: workerConversation });
+  });
+
   it('hands the extension one leased chat at a time and takes its result', async () => {
     await pair();
     const config = await import('../src/main/config.js');
@@ -19259,6 +19984,98 @@ describe('archiving worker chats', () => {
       expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
     } finally {
       await config.saveConfig(before);
+    }
+  });
+
+  it('round-trips a sourced receipt and compensates a late archive ACK after a restore intent', async () => {
+    await pair();
+    const archive = await import('../src/main/worker-archive.js');
+    const chat = randomUUID();
+    const archiveSource = `adapter:${randomUUID()}:archive`;
+    const restoreSource = `adapter:${randomUUID()}:restore`;
+    const now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      archive.resetWorkerArchiveForTests();
+      archive.queueWorkerArchives([chat], now, 0, true, archiveSource);
+      const predecessor = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(predecessor).toMatchObject({
+        conversationId: chat, archive: true, generation: 1, sourceKey: archiveSource, leaseId: expect.any(String)
+      });
+
+      archive.requestWorkerArchiveRestore([chat], now, restoreSource, archiveSource);
+      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
+      clock.mockReturnValue(now + archive.WORKER_ARCHIVE_LEASE_MS);
+      const successor = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(successor).toMatchObject({
+        conversationId: chat, archive: false, generation: 2, sourceKey: restoreSource, leaseId: expect.any(String)
+      });
+
+      // A's PATCH completed after B was issued. Its exact receipt must reach the ledger,
+      // which invalidates B's provisional state and queues a fresh B PATCH.
+      expect((await request('POST', '/worker-archive/result', {
+        body: { ...predecessor, outcome: 'archived' }
+      })).status).toBe(200);
+      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(false);
+      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
+      clock.mockReturnValue(now + 2 * archive.WORKER_ARCHIVE_LEASE_MS);
+      const compensation = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(compensation).toMatchObject({
+        conversationId: chat, archive: false, generation: 2, sourceKey: restoreSource, leaseId: expect.any(String)
+      });
+      expect(compensation.leaseId).not.toBe(successor.leaseId);
+
+      expect((await request('POST', '/worker-archive/result', {
+        body: { ...compensation, leaseId: 'invalid', outcome: 'unarchived' }
+      })).body).toEqual({ error: 'invalid_receipt' });
+      expect((await request('POST', '/worker-archive/result', {
+        body: { ...compensation, outcome: 'archived' }
+      })).body).toEqual({ error: 'receipt_outcome_mismatch' });
+      // A tokenless ACK is still HTTP-valid legacy syntax, but cannot settle this sourced job.
+      expect((await request('POST', '/worker-archive/result', {
+        body: { conversationId: chat, outcome: 'unarchived' }
+      })).status).toBe(200);
+      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(false);
+      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
+
+      expect((await request('POST', '/worker-archive/result', {
+        body: { ...compensation, outcome: 'unarchived' }
+      })).body).toEqual({ ok: true });
+      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(true);
+    } finally {
+      clock.mockRestore();
+      archive.resetWorkerArchiveForTests();
+    }
+  });
+
+  it('preserves sourced receipts across deferred, failed and retried archive attempts', async () => {
+    await pair();
+    const archive = await import('../src/main/worker-archive.js');
+    const chat = randomUUID();
+    const sourceKey = `adapter:${randomUUID()}:archive`;
+    const now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      archive.resetWorkerArchiveForTests();
+      archive.queueWorkerArchives([chat], now, 0, true, sourceKey);
+      const first = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(first).toMatchObject({ archive: true, generation: 1, sourceKey });
+      await request('POST', '/worker-archive/result', { body: { ...first, outcome: 'deferred' } });
+      const second = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(second).toMatchObject({ conversationId: chat, archive: true, generation: 1, sourceKey });
+      expect(second.leaseId).not.toBe(first.leaseId);
+
+      await request('POST', '/worker-archive/result', { body: { ...second, outcome: 'failed' } });
+      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
+      clock.mockReturnValue(now + 5 * 60_000);
+      const retry = (await request('POST', '/worker-archive/next', { body: {} })).body;
+      expect(retry).toMatchObject({ conversationId: chat, archive: true, generation: 1, sourceKey });
+      expect(retry.leaseId).not.toBe(second.leaseId);
+      await request('POST', '/worker-archive/result', { body: { ...retry, outcome: 'archived' } });
+      expect(archive.providerArchiveConfirmed(chat, sourceKey)).toBe(true);
+    } finally {
+      clock.mockRestore();
+      archive.resetWorkerArchiveForTests();
     }
   });
 });

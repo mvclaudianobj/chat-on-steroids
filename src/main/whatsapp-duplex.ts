@@ -36,7 +36,7 @@ export interface WhatsAppDuplexDeps {
   send(sessionId: string, text: string): Promise<{ id: string; state: string }>;
   approvals(): DuplexApproval[];
   /** Page observation only; never proof of an actual host grant. */
-  approvalStatus?(conversationId: string, cardId: string): 'pending' | 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired' | null;
+  approvalStatus?(conversationId: string, cardId: string): 'pending' | 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired' | 'revoked' | null;
   answer(conversationId: string, cardId: string, choice: 'allow' | 'deny'): { ok: true } | { ok: false; error: string };
   latest(sessionId: string): Promise<{ id: string; text: string; seq: number } | null>;
   completedSince?(sessionId: string, afterSeq: number): Promise<Array<{id:string; text:string; seq:number}>>;
@@ -45,6 +45,8 @@ export interface WhatsAppDuplexDeps {
   delivered(sessionId: string, inputId: string): Promise<number | null>;
   load(): Promise<unknown>;
   save(value: State): Promise<void>;
+  /** Redacted diagnostics: fixed words only, never text, codes, ids or numbers. */
+  log?(line: string): void;
 }
 
 const LIMIT = 400;
@@ -140,6 +142,11 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
   let queue: Promise<unknown> = Promise.resolve();
   const get = (): Promise<State> => loading ?? (loading = deps.load().then(validatedState));
   const commit = async (state: State): Promise<void> => { await deps.save(state); };
+  const trace = (line: string): void => { try { deps.log?.(`WhatsApp inbound: ${line}`); } catch { /* diagnostics never block */ } };
+  const decision = (text: string | undefined): 'approve' | 'deny' | null => {
+    const word = commandWord(text?.trim().split(/\s+/u)[0]);
+    return word === 'aprovar' ? 'approve' : word === 'negar' ? 'deny' : null;
+  };
   const serial = (work: () => Promise<void>): Promise<void> => {
     const next = queue.then(work, work); queue = next.catch(() => undefined); return next;
   };
@@ -178,7 +185,8 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
     not_confirmed: 'a página do ChatGPT não confirmou o clique',
     card_changed: 'o cartão mudou antes do clique; nada foi decidido',
     unavailable: 'o botão não estava disponível no cartão',
-    expired: 'o ChatGPT não confirmou a decisão a tempo'
+    expired: 'o ChatGPT não confirmou a decisão a tempo',
+    revoked: 'a autorização foi retirada antes da entrega ao ChatGPT'
   };
   /** Reports the app's observed outcome of this phone's last decision, once. */
   const approvalReceipt = async (sender: string, state: State): Promise<boolean> => {
@@ -193,7 +201,7 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
     const chat = await chatTitle(done.conversationId);
     const verb = done.choice === 'allow' ? 'aprovar' : 'negar';
     const result = outcome === 'clicked'
-      ? `${done.choice === 'allow' ? 'Aprovado' : 'Negado'} no chat ${chat}: o Chat Marks confirmou o clique em ${done.choice === 'allow' ? 'Permitir' : 'Negar'} neste cartão. Não é uma permissão permanente.`
+      ? `${done.choice === 'allow' ? 'Aprovado' : 'Negado'}: cartão no chat ${chat}. O Chat Marks confirmou o clique em ${done.choice === 'allow' ? 'Permitir' : 'Negar'} neste cartão. Não é uma permissão permanente.`
       : outcome === 'dismissed'
         ? `O cartão foi retirado da tela do ChatGPT após o clique para ${verb} (chat ${chat}). Isso não comprova que o host concedeu a permissão; confira a execução da ferramenta.`
         : `Não foi possível ${verb} no chat ${chat}: ${outcome ? failure[outcome] ?? `estado ${outcome}` : 'o Chat Marks não tem mais o registro desta decisão'}. A autorização não foi confirmada; envie aprovacoes para ver os cartões pendentes.`;
@@ -207,6 +215,7 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
   /** The one answer path for every WhatsApp decision: the exact card through the app's own flow. */
   const decide = async (sender: string, state: State, card: DuplexApproval, choice: 'allow' | 'deny'): Promise<boolean> => {
     const answer = deps.answer(card.conversationId, card.cardId, choice);
+    trace(`decision (${choice === 'allow' ? 'approve' : 'deny'}) ${answer.ok ? 'forwarded' : 'refused'}`);
     if (!answer.ok) {
       await respond(sender, refusal[answer.error] ?? 'O cartão mudou ou a decisão não foi aceita. Use /aprovacoes novamente.');
       return false;
@@ -220,10 +229,12 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
   return {
     incoming(sender, messageId, text) {
       return serial(async () => {
-        if (!await authorized(sender) || !messageId || messageId.length > 180 || !text?.trim()) return;
+        const kind = decision(text);
+        if (!await authorized(sender)) { if (kind) trace('ignored (sender-not-allowed)'); return; }
+        if (!messageId || messageId.length > 180 || !text?.trim()) return;
         const state = await get();
         const key = `${sender}:${messageId}`;
-        if (state.receipts.includes(key)) return;
+        if (state.receipts.includes(key)) { if (kind) trace('ignored (duplicate)'); return; }
         // Commit the receipt *before* any remote action. An ambiguous send is never replayed.
         state.receipts.push(key);
         state.receipts = state.receipts.slice(-LIMIT);
@@ -282,17 +293,43 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
           const choice = normalized === '/aprovar' ? 'allow' : 'deny';
           const refs = (state.directRefs[sender] ?? []).filter(ref => Date.now() - ref.at < APPROVAL_REF_MS);
           const ref = refs.find(item => item.code === arg);
-          if (!ref) { await respond(sender, `O código ${arg} não vale: não existe ou passou da validade de 10 minutos. Nada foi decidido. Envie aprovacoes para ver os cartões pendentes.`); return; }
+          if (!ref) { trace(`command (${kind}) code-mismatch`); await respond(sender, `O código ${arg} não vale: não existe ou passou da validade de 10 minutos. Nada foi decidido. Envie aprovacoes para ver os cartões pendentes.`); return; }
           const chat = await chatTitle(ref.conversationId);
           const card = deps.approvals().find(item => item.conversationId === ref.conversationId && item.cardId === ref.cardId);
           if (ref.decided || !card || card.outcome) {
+            trace(`command (${kind}) no-pending`);
             await respond(sender, `O cartão do código ${arg} (chat ${chat}) já foi respondido ou não está mais pendente. Nada foi decidido agora.`);
             return;
           }
-          if (choice === 'allow' && !card.allow) { await respond(sender, `O cartão do código ${arg} (chat ${chat}) não permite aprovar. Responda negar ${arg} ou decida no Chat Marks.`); return; }
+          if (choice === 'allow' && !card.allow) { trace(`command (${kind}) allow-unavailable`); await respond(sender, `O cartão do código ${arg} (chat ${chat}) não permite aprovar. Responda negar ${arg} ou decida no Chat Marks.`); return; }
+          trace(`command (${kind}) matched`);
           if (await decide(sender, state, card, choice)) {
             ref.decided = true;
             state.directRefs[sender] = refs;
+            await commit(state);
+          }
+          return;
+        }
+        if ((normalized === '/aprovar' || normalized === '/negar') && arg === '1' && !state.approvalRefs[sender] && (state.directRefs[sender]?.length ?? 0) > 0) {
+          // Only one live, notified card may be addressed with an ordinal
+          // without first choosing a chat. Ambiguity is never resolved by guess.
+          const refs = (state.directRefs[sender] ?? []).filter(ref => !ref.decided &&
+            Date.now() - ref.at < APPROVAL_REF_MS && deps.approvals().some(card =>
+              card.cardId === ref.cardId && card.conversationId === ref.conversationId && !card.outcome));
+          if (refs.length !== 1) {
+            trace(`command (${kind}) ${refs.length ? 'ambiguous' : 'no-pending'}`);
+            await respond(sender, 'Código não encontrado ou ambíguo. Responda com o código de 4 dígitos do aviso.');
+            return;
+          }
+          const card = deps.approvals().find(item => item.conversationId === refs[0]!.conversationId &&
+            item.cardId === refs[0]!.cardId)!;
+          if (normalized === '/aprovar' && !card.allow) {
+            trace(`command (${kind}) allow-unavailable`);
+            await respond(sender, 'Este cartão não permite aprovar.'); return;
+          }
+          trace(`command (${kind}) matched`);
+          if (await decide(sender, state, card, normalized === '/aprovar' ? 'allow' : 'deny')) {
+            refs[0]!.decided = true;
             await commit(state);
           }
           return;
@@ -306,6 +343,7 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
           return;
         }
         if (normalized === '/aprovar' || normalized === '/negar') {
+          trace(`command (${kind}) selected-chat`);
           if (!selected?.conversationId) { await respond(sender, 'Selecione o chat da aprovação: /chats'); return; }
           const ref = state.approvalRefs[sender];
           const short = /^\d{1,2}$/.test(arg) && Number(arg) >= 1 && Number(arg) <= 12;

@@ -43,21 +43,22 @@ export interface HostInfo {
 
 export interface Runner {
   readonly windows: boolean;
-  run(file: string, args: string[], timeoutMs?: number): Promise<{ stdout: string; stderr: string }>;
+  run(file: string, args: string[], timeoutMs?: number, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }>;
 }
 
 export const localRunner: Runner = {
   windows: false,
-  async run(file, args, timeoutMs = 60_000) {
-    const { stdout, stderr } = await exec(file, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGKILL' });
+  async run(file, args, timeoutMs = 60_000, signal) {
+    const { stdout, stderr } = await exec(file, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGKILL', signal });
     return { stdout: String(stdout), stderr: String(stderr) };
   }
 };
 
 export const wslRunner: Runner = {
   windows: true,
-  async run(file, args, timeoutMs = 60_000) {
-    const { stdout, stderr } = await exec('wsl.exe', ['--exec', file, ...args], { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+  async run(file, args, timeoutMs = 60_000, signal) {
+    // Aborts the owned wsl.exe process; this does not attest guest descendants.
+    const { stdout, stderr } = await exec('wsl.exe', ['--exec', file, ...args], { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, signal });
     return { stdout: String(stdout), stderr: String(stderr) };
   }
 };

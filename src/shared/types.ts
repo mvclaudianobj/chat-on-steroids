@@ -171,6 +171,8 @@ export interface UiPrefs {
   autoSelectSkills?: boolean;
   /** Actual app-owned tabs to retain; active work and drafts stay protected. Omitted uses workers + 2. */
   tabsToKeepOpen?: number;
+  /** Close verified idle app-owned chat pages after this many minutes; null means never. */
+  closeIdleTabsMinutes?: number | null;
   finishTool?: boolean;
   planBackend?: 'chatgpt' | 'api';
   finishAction?: 'notify' | 'goal';
@@ -195,7 +197,7 @@ export interface UiPrefs {
   followOutput?: boolean;
   /** Show each chat message's time above it (the full date on hover). Off unless true (2026-10-30). */
   showMessageTimes?: boolean;
-  /** Add the Chat Marks Core mention to the user's own prompts sent from the app. On unless false. */
+  /** Add the Chat On Steroids Core mention to the user's own prompts sent from the app. On unless false. */
   mentionCore?: boolean;
   /** Prefer the installed Plugins app on regular COS-managed sends; worker/recovery sends still use Core. Off by default. */
   mentionPlugins?: boolean;
@@ -224,6 +226,8 @@ export interface UiPrefs {
   archiveRetentionPinsReady?: boolean;
   /** #1802: a short sound when a chat needs you, something failed or a chat finished in the background. Missing means off. */
   sounds?: boolean;
+  /** Tool approval UI only; never changes the COO/CEO permission policy. */
+  approvalNoticeStyle?: 'discreet' | 'highlighted';
   /**
    * #1402: after this many minutes of one turn, the next tool result starts a fresh turn with an
    * automatic continue (0 = off). Missing means 30.
@@ -239,6 +243,8 @@ export interface UiPrefs {
   rotateStopFallbackAdopted?: boolean;
   /** Usage › Other apps: read Codex's and Claude Code's local logs (numbers only). Missing means on. */
   localAppUsage?: boolean;
+  /** New Claude Code chats may opt into the CLI's own cron /loop. Existing chats keep their own choice; default off. */
+  claudeNativeLoopDefault?: boolean;
   /** Codex's "Follow-up behavior": a message typed during a turn joins it (`steer`, the default) or waits for its end (`queue`). */
   followUp?: 'steer' | 'queue';
   /** Codex's "Enter key behavior": Enter sends (missing or true), or only Cmd/Ctrl+Enter sends (false). */
@@ -371,6 +377,10 @@ export interface GoalProviderSettings {
 export interface GoalSettings {
   /** Optional active-turn Goal impulses; zero disables them. */
   impulseMinutes?: number;
+  /** Delay between completed Loop turns, in minutes; zero preserves the immediate legacy behavior. */
+  loopIntervalMinutes?: number;
+  /** How long an exact pending Goal/Loop reply may be picked up after its source turn (default 12h). */
+  idleReactivationMinutes?: number;
   /** Include tool details in handoff briefs only; Goal/Loop always use authored conversation text. */
   includeToolCalls?: boolean;
   helperModel?: string;
@@ -490,6 +500,13 @@ export interface ControlApiSettings {
    * user turns it on, and never on while `enabled` is off: turning the API off revokes it.
    */
   allowActions: boolean;
+  /** Expose chatmarks_* tools on Core for verified chats in the Empresa project. Requires both switches above. */
+  coreTools?: boolean;
+  /**
+   * Approval mode a Codex chat starts with when the Company's COO creates it in the Empresa project (Core tool or
+   * control API): `auto` (default) or `ask`. It never enables never/--yolo/danger-full-access; the fences stay.
+   */
+  companyChatApproval?: 'ask' | 'auto';
 }
 
 /** How chats treat their Local Project's files. */
@@ -505,7 +522,7 @@ export interface ProjectsSettings {
 export interface Config {
   /**
    * Names this computer's connectors in ChatGPT, for one ChatGPT account used on several
-   * computers: "Windows" makes them "Chat Marks Core (Windows)" and so on. Empty keeps the
+   * computers: "Windows" makes them "Chat On Steroids Core (Windows)" and so on. Empty keeps the
    * plain names. It belongs to the install, not to a setup profile.
    */
   connectorSuffix?: string;
@@ -920,6 +937,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 
 export interface AppState {
   config: Config;
+  /** Successful extension-acknowledged automatic removals during this app run. */
+  closedTabCounts?: { archived: number; workerFinished: number; idle: number };
   status: ConnectionStatus;
   /**
    * Exact declaration fingerprints for connectors currently published by the local MCP server.
@@ -938,6 +957,9 @@ export interface AppState {
   /** True when the saved keys exist but working secure storage could not read them; saves fail until the person starts fresh. */
   credentialsUnreadable?: boolean;
   platform: PlatformInfo;
+  /** Main-process compatibility decision for Marks-owned features. */
+  marksCompatibility?: import('./marks-platform-compat.js').MarksCompatibility;
+  marksHost?: import('./marks-platform-compat.js').MarksHost;
   /** Only packaged Windows builds may change the login item. */
   loginStartupAvailable?: boolean;
   secureStorage: SecureStorageInfo;
@@ -1046,14 +1068,14 @@ const CAPABILITY_TOOLS: Record<Capability, readonly string[]> = {
 };
 
 /** Settings use the same Windows method lists as registration, with explicit host identity. */
-export function capabilityTools(capability: Capability, platform?: PlatformFamily): readonly string[] {
+export function capabilityTools(capability: Capability, platform?: PlatformFamily, nativeDesktopAvailable = false): readonly string[] {
   const browser = capability === 'screen' ? BROWSER_READ_TOOLS : capability === 'control' ? BROWSER_WRITE_TOOLS : [];
   if (!DESKTOP_CAPABILITIES.includes(capability)) return CAPABILITY_TOOLS[capability];
   if (platform === 'macos') return [...browser, ...CAPABILITY_TOOLS[capability]];
   if (platform === 'linux') {
     if (capability === 'clipboardRead') return ['read_clipboard'];
     if (capability === 'clipboardWrite') return ['write_clipboard'];
-    return browser;
+    return [...browser, ...(nativeDesktopAvailable ? capability === 'screen' ? ['observe'] : capability === 'control' ? ['computer'] : [] : [])];
   }
   if (platform !== 'windows') return browser;
   switch (capability) {

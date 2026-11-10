@@ -277,13 +277,15 @@ async function harness(
         // default, but a test that answers one of these shapes itself is answering it on
         // purpose and wins.
         const arming = message.sourceDispatch === true || message.destinationDispatch === true;
-        if (message.type === 'compact' && (arming || message.sourceAttempt === true || message.destinationAttempt === true)) {
+        const preClick = message.destinationPreClick === true;
+        if (message.type === 'compact' && (arming || preClick || message.sourceAttempt === true || message.destinationAttempt === true)) {
           const own: any = await reply.get('compact')?.(message);
           const spoke =
             own &&
             (own.data?.allowed !== undefined ||
               own.data?.armed !== undefined ||
-              (own.ok === false && /^(source|destination)_send_/.test(String(own.error || ''))));
+              (own.ok === false && (preClick ? own.error === 'principal_unknown' :
+                /^(source|destination)_send_/.test(String(own.error || '')))));
           return spoke ? own : { ok: true, data: arming ? { armed: true } : { allowed: true } };
         }
         const answer = reply.get(message.type);
@@ -442,6 +444,7 @@ const startedCompactions = (harness: Harness): any[] =>
       !message.sourceMessageId &&
       !message.destinationAttempt &&
       !message.destinationDispatch &&
+      !message.destinationPreClick &&
       !message.destinationMessageId
   );
 
@@ -20346,7 +20349,7 @@ describe('one live isolated-world recorder per document', () => {
     expect(await live.runtimeMessage({ type: 'clf-recorder-ping' })).toMatchObject({ busy: false });
   });
 
-  it('keeps one reported approval id across a brief React redraw, then retires it after a real absence', async () => {
+  it('keeps the last approval projection while absent but gives a replacement element a new identity', async () => {
     live = await harness();
     const addCard = () => {
       const card = live!.document.createElement('div');
@@ -20370,13 +20373,142 @@ describe('one live isolated-world recorder per document', () => {
     expect(missing?.approval).toBe(true);
     const redrawn = addCard();
     const same = await report();
-    expect(same?.approvalCard?.id).toBe(first!.approvalCard.id);
+    expect(same?.approvalCard?.id).not.toBe(first!.approvalCard.id);
     redrawn.remove();
     live.advance(4_001);
     expect((await report())?.approval).toBe(false);
     addCard();
     const distinct = await report();
     expect(distinct?.approvalCard?.id).not.toBe(first!.approvalCard.id);
+  });
+
+  it('FAIL-FIRST: assigns a new approval id when React mutates the same card node in-place', async () => {
+    live = await harness();
+    const card = live.document.createElement('div');
+    card.setAttribute('data-codex-approval-surface', 'true');
+    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
+    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+    live.document.body.append(card);
+    const report = async () => {
+      await live!.hook.pullActivity();
+      return live!.sent.filter(message => message.type === 'activity').at(-1);
+    };
+    const first = await report();
+    expect(first?.approvalCard?.id).toMatch(/^[0-9a-f-]{36}$/);
+    card.querySelector('p')!.textContent = 'Allow ChatGPT to use a different tool?';
+    const changed = await report();
+    expect(changed?.approvalCard?.id).not.toBe(first!.approvalCard.id);
+    card.querySelectorAll('button')[1]!.textContent = 'Unavailable';
+    const unavailable = await report();
+    expect(unavailable?.approvalCard?.id).not.toBe(changed!.approvalCard.id);
+    expect(unavailable?.approvalCard?.allow).toBe(false);
+  });
+
+  it('P0: an identical replacement card cannot inherit the prior approval id or answer token', async () => {
+    live = await harness();
+    const addCard = (markup: string) => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.setAttribute('data-render', String(Math.random()));
+      card.innerHTML = `${markup}<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    };
+    const report = async () => {
+      await live!.hook.pullActivity();
+      return live!.sent.filter(message => message.type === 'activity').at(-1);
+    };
+    const first = addCard('<p>Allow ChatGPT to use Chat Marks Core?</p><div>echo  hi</div><time>12s</time>');
+    const seen = await report();
+    const id = seen?.approvalCard?.id;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    // A hidden tab polls every 30 s: ChatGPT rebuilds the card between two polls with new
+    // attributes, a ticking timer, extra whitespace, a zero-width char and regrouped markup.
+    first.remove();
+    live.advance(30_000);
+    const second = addCard('<div><p>Allow ChatGPT to use\n  Chat Marks Core?</p></div><span><div>echo​ hi</div></span><span role="timer">41s</span>');
+    const rebuilt = await report();
+    expect(rebuilt?.approvalCard?.id).not.toBe(id);
+    // In-place churn of this continuously mounted node keeps its new identity.
+    second.querySelector('[role="timer"]')!.textContent = '40s';
+    second.setAttribute('data-render', 'again');
+    expect((await report())?.approvalCard?.id).toBe(rebuilt?.approvalCard?.id);
+    const click = vi.fn(async () => 'dismissed');
+    (live.window as any).CLF_DOM.answerApprovalCard = click;
+    const answer = { token: '21111111-2222-4333-8444-555555555555', cardId: id, choice: 'allow' };
+    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
+    await live.hook.pullActivity();
+    await settle();
+    expect(click).not.toHaveBeenCalled();
+    live.reply.delete('activity');
+    await live.hook.pullActivity();
+    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
+      .toEqual({ token: answer.token, outcome: 'card_changed' });
+  });
+
+  it('P0 2.1.49.3: a real content change under a rebuild gets a new id and the old answer is refused', async () => {
+    live = await harness();
+    const addCard = (command: string) => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.innerHTML = `<p>Allow ChatGPT to use Chat Marks Core?</p><div>${command}</div><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    };
+    const report = async () => {
+      await live!.hook.pullActivity();
+      return live!.sent.filter(message => message.type === 'activity').at(-1);
+    };
+    const first = addCard('rm -rf /tmp/1');
+    const id = (await report())?.approvalCard?.id;
+    first.remove();
+    addCard('rm -rf /tmp/2');
+    const replaced = await report();
+    expect(replaced?.approvalCard?.id).not.toBe(id);
+    // An old card still standing beside an identical new one is a separate request too.
+    const standing = addCard('rm -rf /tmp/2');
+    live.document.querySelector('[data-codex-approval-surface]')!.remove();
+    const third = await report();
+    // The old mounted node was removed: identical words on the newly mounted node
+    // cannot preserve consent identity across the replacement request.
+    expect(third?.approvalCard?.id).not.toBe(replaced!.approvalCard.id);
+    void standing;
+    const click = vi.fn(async () => 'clicked');
+    (live.window as any).CLF_DOM.answerApprovalCard = click;
+    const stale = { token: '31111111-2222-4333-8444-555555555555', cardId: id, choice: 'allow' };
+    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: stale, entries: [], stream: [] } }));
+    await live.hook.pullActivity();
+    await settle();
+    expect(click).not.toHaveBeenCalled();
+    live.reply.delete('activity');
+    await live.hook.pullActivity();
+    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
+      .toEqual({ token: stale.token, outcome: 'card_changed' });
+  });
+
+  it.each([false, true])('requires a live Blanket claim before browser Allow once (claim=%s)', async accepted => {
+    live = await harness();
+    const card = live.document.createElement('div');
+    card.setAttribute('data-codex-approval-surface', 'true');
+    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
+    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+    live.document.body.append(card);
+    await live.hook.pullActivity();
+    const observed = live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard;
+    expect(observed?.id).toBeTruthy();
+    const answer = { token: '11111111-2222-4333-8444-555555555555', cardId: observed.id, choice: 'allow', claimRequired: true };
+    const click = vi.fn(async () => 'clicked');
+    (live.window as any).CLF_DOM.answerApprovalCard = click;
+    live.reply.set('approval_claim', () => ({ ok: accepted, accepted }));
+    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
+    await live.hook.pullActivity();
+    await settle();
+    const claims = live.sent.filter(message => message.type === 'approval_claim');
+    expect(claims).toHaveLength(1);
+    expect(claims[0]).toMatchObject({ token: answer.token, card: observed });
+    expect(click).toHaveBeenCalledTimes(accepted ? 1 : 0);
   });
 
   // #1977: ChatGPT's tool approval card hides Stop while the turn waits for a person. Twelve seconds
@@ -21179,6 +21311,55 @@ describe('the goal loop', () => {
     userTurn(live.document, 'own-1', 'my own question instead');
     await settle(400);
     expect(emitted(live.sent, 'user_message').map((entry) => entry.event.text)).toContain('my own question instead');
+  });
+
+  it('refuses the native Resume Send when the pre-click principal check returns unknown', async () => {
+    const commandId = 'cmd-principal-unknown-before-send';
+    const token = '0123456789abcdef0123456789abcdef';
+    let nativeClicks = 0;
+    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
+      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume',
+        text: `[[CLF-RESUME:${token}]]\n\nprivate migration brief`, agent: null } }),
+      compact: (message) => {
+        if (message.destinationAttempt) return { ok: true, data: { allowed: true } };
+        if (message.destinationDispatch) return { ok: true, data: { armed: true } };
+        if (message.destinationPreClick) return { ok: false, error: 'principal_unknown' };
+        return { ok: false, error: 'unexpected_compact_shape' };
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { nativeClicks += 1; });
+    });
+    await settle(600);
+    expect(live.sent.some(message => message.type === 'compact' && message.destinationPreClick)).toBe(true);
+    expect(nativeClicks).toBe(0);
+    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
+  });
+
+  it('refuses the native Send when the destination document changes while pre-click check awaits', async () => {
+    const commandId = 'cmd-principal-navigation-race';
+    const token = '0123456789abcdef0123456789abcdef';
+    let release!: (reply: unknown) => void;
+    let nativeClicks = 0;
+    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
+      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume',
+        text: `[[CLF-RESUME:${token}]]\n\nprivate migration brief`, agent: null } }),
+      compact: (message) => {
+        if (message.destinationAttempt) return { ok: true, data: { allowed: true } };
+        if (message.destinationDispatch) return { ok: true, data: { armed: true } };
+        if (message.destinationPreClick) return new Promise(resolve => { release = resolve; });
+        return { ok: false, error: 'unexpected_compact_shape' };
+      }
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { nativeClicks += 1; });
+    });
+    for (let tries = 0; tries < 100 && !release; tries++) await settle(10);
+    expect(release).toBeTypeOf('function');
+    live.dom.reconfigure({ url: 'https://chatgpt.com/c/another-destination-document' });
+    live.hook.observe();
+    release({ ok: true, data: { allowed: true } });
+    await settle(500);
+    expect(nativeClicks).toBe(0);
+    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
   });
 
   it('retains the dispatched brief when a timeout banner cannot prove non-delivery', async () => {
@@ -22359,6 +22540,32 @@ describe('the goal loop', () => {
     expect(drafts(live)).toHaveLength(2);
     expect(stage(), 'the reason belonged to the attempt that ended').not.toContain('provider_completion_error');
     expect(stage()).toContain('writing the next message');
+  });
+
+  it('honors Loop interval waits longer than the ordinary retry window', async () => {
+    let asked = 0;
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      goal_draft: () => {
+        asked += 1;
+        return { ok: false, status: 429, data: { error: 'loop_interval_wait', retryAfterMs: 2 * 60 * 60_000, retryable: true } };
+      }
+    });
+    await live.hook.pullActivity();
+    const held = live;
+    const timer = held.window.setTimeout;
+    const wakes: number[] = [];
+    held.window.setTimeout = ((fn: () => void, ms?: number) => {
+      if (ms && ms >= held.hook.GOAL_RETRY_MS) { wakes.push(ms); return 0; }
+      return timer(fn, ms);
+    }) as typeof held.window.setTimeout;
+
+    await answerATurn(live, 'an answer to continue later');
+    await settle(800);
+
+    expect(asked).toBe(1);
+    expect(wakes).toContain(2 * 60 * 60_000);
+    expect(live.document.querySelector('.clf-stage')?.textContent).toContain('Retrying Goal in 7200 seconds');
   });
 
   /** A refused key answers the same way however often it is asked; the reason stays on screen. */

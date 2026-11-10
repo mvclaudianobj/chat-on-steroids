@@ -36,6 +36,8 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { logInfo, logWarn } from '../logger.js';
+import { getConfig } from '../config.js';
+import { isCompanyOwnedCodexChat } from '../codex-company-fence.js';
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
 import { redactCredentialText } from '../redaction.js';
 import { codexBrainMcpLaunch, noteBrainEngineToolCall } from '../brain/engine-mcp.js';
@@ -43,10 +45,14 @@ import { notifyChanged } from '../session/recorder.js';
 import { bindSessionProject, createSession, getSession, readEvents } from '../session/store.js';
 import { AGENT_ENGINE_LABELS, AGENT_ENGINE_ROUTES, DEFAULT_AGENT_ENGINE_ROUTE, type AgentEngineRoute } from '../../shared/agent-engine.js';
 import {
-  API_CHAT_APPROVAL_MODES, API_CONVERSATION_PREFIX, isApiConversationId, type ApiChatApprovalDecision, type ApiChatModel, type ApiChatView
+  API_CHAT_APPROVAL_MODES, API_CONVERSATION_PREFIX, CODEX_PERMISSION_MODES, isApiConversationId, type ApiChatApprovalDecision, type ApiChatModel, type ApiChatView, type CodexPermissionMode
 } from '../../shared/api-chat.js';
 import type { TurnOutcome } from '../../shared/session.js';
 import { ApprovalGate, codexApprovalDecision, type ApprovalOutcome } from './approval.js';
+import {
+  CODEX_MCP_ELICITATION_METHOD, createCodexMcpAutoPolicy, parseMcpToolElicitation, type McpAutoEnv, type McpCallItem, durableNudgeStore
+} from './codex-mcp-auto.js';
+import { codexApprovalWhy, codexRoutineApproval, codexSessionCommandPrefix } from './codex-practical-approval.js';
 import {
   checkCodexVersion, CODEX_APPROVAL_METHODS, CODEX_LEGACY_APPROVAL_METHODS, CODEX_LEGACY_DENIAL, codexApprovalBinding,
   codexEffort, codexFileChanges, codexInitializeParams, codexItemCompleted, codexItemStarted, codexModelRow, codexProxyArgv,
@@ -69,6 +75,7 @@ const MAX_INPUT_CHARS = 100_000;
 const STATUS_TTL_MS = 30_000;
 const MODELS_TTL_MS = 5 * 60_000;
 const STOP_CONFIRM_MS = 15_000;
+const COMPACT_CONFIRM_MS = 10 * 60_000;
 const STDERR_TAIL_CHARS = 4_000;
 const modelId = z.string().min(1).max(200);
 
@@ -340,6 +347,11 @@ interface Connection {
 
 interface CodexTurn {
   sessionId: string;
+  approvalMode: 'ask' | 'auto';
+  permissions: CodexPermissionMode;
+  workspace: string;
+  extraWritableRoots: string[];
+  allowNetwork: false;
   /** The turn runs through Claude Code Router (the CCR module restarts the router only when none does). */
   routed: boolean;
   /** The server the turn runs on: its approvals and interrupt go to that peer. */
@@ -352,6 +364,8 @@ interface CodexTurn {
   bindings: Map<string, CodexApprovalBinding>;
   /** File changes each fileChange item announced, for its approval card. */
   files: Map<string, EngineFileChange[]>;
+  /** In-progress MCP tool calls Codex announced (item/started), the structured proof behind an MCP confirmation. */
+  mcpCalls: Map<string, McpCallItem>;
   stopping: boolean;
   stopTimer: NodeJS.Timeout | null;
   sawFatal: boolean;
@@ -360,23 +374,58 @@ interface CodexTurn {
   settle(outcome: TurnOutcome): void;
 }
 
+function codexPermissions(record: ChatRecord): CodexPermissionMode {
+  return record.codexPermissions ?? (record.approval === 'auto' ? 'auto' : 'read-only');
+}
+
+function codexWritableRoots(turn: CodexTurn): string[] {
+  return turn.permissions === 'full-access' ? [path.parse(turn.workspace).root] : [turn.workspace, ...turn.extraWritableRoots];
+}
+
 export interface CodexEngineOptions {
   host?: CodexHost;
   /** Where a turn is written; tests may record. Defaults to the session store. */
   sink?(sessionId: string): ProjectorSink;
   streamWriteMs?: number;
+  /** Company/archive/clock facts for the automatic chatmarks_* MCP answer; defaults to the session store. */
+  mcpAuto?: McpAutoEnv;
+  /** Current durable Company ownership fence; Expanded permissions fail closed. */
+  isCompanyOwned?(sessionId: string, conversationId: string): Promise<boolean>;
 }
 
 export interface CodexEngine extends AgentEngine {
+  compact(sessionId: string): Promise<{ turnId: string }>;
   /** Kills the app-server and our client; running turns fail. */
   shutdown(): void;
   /** A running turn's settled outcome, for tests and callers that wait. */
   turnDone(sessionId: string): Promise<TurnOutcome> | null;
 }
 
+/** The session store's view of the Empresa project, archived chats and the durable nudge ledger. */
+function defaultMcpAutoEnv(): McpAutoEnv {
+  const live = async (sessionId: string) => {
+    const session = await getSession(sessionId);
+    return session && session.endedAt === null && session.archivedAt === undefined ? session : null;
+  };
+  return {
+    async isCompanyChat(sessionId) {
+      const session = await live(sessionId);
+      return !!session?.projectId && (await import('../company-project.js')).isCompanyProjectId(session.projectId);
+    },
+    async isEligibleTarget(targetSessionId) {
+      const session = await live(targetSessionId);
+      return !!session?.projectId && !!session.conversationId && (await import('../company-project.js')).isCompanyProjectId(session.projectId);
+    },
+    async isCompanyProject(projectId) { return (await import('../company-project.js')).isCompanyProjectId(projectId); },
+    now: () => Date.now(),
+    ...durableNudgeStore
+  };
+}
+
 export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine {
   const host = options.host ?? defaultCodexHost();
   const sinkFor = options.sink ?? storeProjectorSink;
+  const isCompanyOwned = options.isCompanyOwned ?? isCompanyOwnedCodexChat;
   /** One shared server per route (router.ts), each with its own models. */
   interface RouteState {
     connecting: Promise<Connection> | null;
@@ -389,6 +438,8 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
   let statusCache: { at: number; value: { available: boolean; detail: string; router: boolean }; unavailable: string | null } | null = null;
   let recovery: Promise<void> | null = null;
   const running = new Map<string, CodexTurn>();
+  // Process-lifetime, per-chat grants. Never restored from saved sessions.
+  const prefixGrants = new Map<string, { sessionId: string; prefixes: Set<string> }>();
   codexRunningProbe = () => running.size > 0;
   const byThread = new Map<string, CodexTurn>();
 
@@ -414,6 +465,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
   registerRoutedTurnProbe(() => [...running.values()].some(turn => turn.routed));
 
   function shutdown(): void {
+    prefixGrants.clear();
     statusCache = null;
     for (const state of routes.values()) {
       const connection = state.current;
@@ -539,6 +591,10 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
         const item = value.item as Record<string, unknown>;
         if (item?.type === 'fileChange' && typeof item.id === 'string') turn.files.set(item.id, codexFileChanges(item.changes));
         // Chat Marks: attributes a Brain save on the shared app-server to this chat.
+        if (item?.type === 'mcpToolCall' && typeof item.id === 'string' && typeof item.server === 'string' && typeof item.tool === 'string' &&
+            (item.status === undefined || item.status === 'inProgress') && turn.mcpCalls.size < 64) {
+          turn.mcpCalls.set(item.id, { server: item.server, tool: item.tool, arguments: item.arguments });
+        }
         if (item?.type === 'mcpToolCall') noteBrainEngineToolCall('codex', turn.sessionId, `${item.server}/${item.tool}`, item.arguments);
         apply(turn, item ? codexItemStarted(item) : []);
         return;
@@ -548,6 +604,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
         return;
       case 'item/completed': {
         const item = value.item as Record<string, unknown>;
+        if (item?.type === 'mcpToolCall' && typeof item.id === 'string') turn.mcpCalls.delete(item.id);
         apply(turn, item ? codexItemCompleted(item) : []);
         return;
       }
@@ -594,7 +651,27 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     }
   }
 
+  const mcpAuto = createCodexMcpAutoPolicy(options.mcpAuto ?? defaultMcpAutoEnv());
+
+  /** Codex's MCP tool confirmation: our own chatmarks_* tools in a Company chat are answered once, here. */
+  function onMcpElicitation(peer: JsonRpcPeer, id: JsonRpcId, params: unknown): void {
+    const refuse = () => safe(() => peer.respondError(id, -32601, `Chat Marks does not handle ${CODEX_MCP_ELICITATION_METHOD}`));
+    const turn = turnFor(params);
+    const request = turn ? parseMcpToolElicitation(params, turn.mcpCalls.values()) : null;
+    // Full identity: this thread AND this exact running Codex turn (turnFor tolerates a missing turnId).
+    if (!request || !turn || turn.threadId !== request.threadId || !turn.codexTurnId || turn.codexTurnId !== request.turnId || turn.stopping) { refuse(); return; }
+    void mcpAuto.decide(turn.sessionId, request).then(decision => {
+      if (decision.action === 'pass') { refuse(); return; }
+      // The turn must be the same live one that asked.
+      if (peer.closed || running.get(turn.sessionId) !== turn || turn.connection?.peer !== peer || turn.stopping) return;
+      if (decision.action === 'accept') logInfo(`Codex chat ${turn.sessionId}: automatic MCP approval ${request.tool}`);
+      else logInfo(`Codex chat ${turn.sessionId}: automatic MCP decline ${request.tool}: ${decision.reason}`);
+      safe(() => peer.respond(id, { action: decision.action, content: null }));
+    }).catch(error => { logWarn(`Codex chat ${turn.sessionId}: MCP approval failed: ${(error as Error).message}`); refuse(); });
+  }
+
   function onRequest(peer: JsonRpcPeer, id: JsonRpcId, method: string, params: unknown): void {
+    if (method === CODEX_MCP_ELICITATION_METHOD) { onMcpElicitation(peer, id, params); return; }
     if ((CODEX_LEGACY_APPROVAL_METHODS as readonly string[]).includes(method)) { safe(() => peer.respond(id, CODEX_LEGACY_DENIAL)); return; }
     if (!(CODEX_APPROVAL_METHODS as readonly string[]).includes(method)) {
       safe(() => peer.respondError(id, -32601, `Chat Marks does not handle ${method.slice(0, 100)}`));
@@ -609,10 +686,36 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     if (turn.stopping) { safe(() => peer.respond(id, { decision: 'cancel' })); return; }
     const key = codexRequestKey(id);
     turn.bindings.set(key, binding);
-    apply(turn, [{
+    void turn.projector.apply({
       type: 'approval_requested', requestId: key, toolId: binding.itemId, kind: binding.kind, tool: binding.tool,
-      summary: binding.summary, files: binding.files, action: binding.action
-    }]);
+      summary: `${binding.summary}\n${codexApprovalWhy(binding, codexWritableRoots(turn), turn.permissions === 'full-access')}`,
+      files: binding.files, action: binding.action
+    }).then(() => {
+    // The projector binds the native request to a single ApprovalGate. Defer
+    // until its pending entry exists, then recheck all identities after the await.
+    const prefix = codexSessionCommandPrefix(binding, codexWritableRoots(turn));
+    const sessionGrant = prefixGrants.get(turn.sessionId);
+    if (((turn.approvalMode === 'auto' && codexRoutineApproval(binding, codexWritableRoots(turn))) ||
+        (prefix && sessionGrant?.sessionId === turn.sessionId && sessionGrant.prefixes.has(prefix))) &&
+        turn.codexTurnId === binding.turnId &&
+        turn.threadId === binding.threadId && turn.connection?.peer === peer &&
+        !turn.stopping) {
+        if (turn.stopping || running.get(turn.sessionId) !== turn ||
+            byThread.get(turn.threadId) !== turn || turn.connection?.peer !== peer ||
+            peer.closed || turn.codexTurnId !== binding.turnId ||
+            turn.bindings.get(key) !== binding) return;
+        const pending = turn.gate.view();
+        if (!pending || pending.toolCallId !== binding.itemId ||
+            turn.gate.engineRequestOf(pending.approvalId) !== key) return;
+        // A revocation that arrived during projection cannot be bypassed.
+        const currentGrant = prefixGrants.get(turn.sessionId);
+        if (turn.approvalMode !== 'auto' &&
+            (!prefix || currentGrant?.sessionId !== turn.sessionId || !currentGrant.prefixes.has(prefix))) return;
+        if (turn.approvalMode !== 'auto') logInfo(`Codex chat ${turn.sessionId}: session-prefix automatic approval ${prefix}`);
+        // The Gate, not the transport, settles the exact pending item once.
+        turn.gate.answer(pending.approvalId, 'approve');
+    }
+    }).catch(error => logWarn(`Codex chat ${turn.sessionId}: approval dispatch failed: ${(error as Error).message}`));
   }
 
   /** The gate's answer for one bound request: exactly that JSON-RPC id, once. */
@@ -654,24 +757,58 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     return { id: session.id, conversationId: session.conversationId, projectId: session.projectId ?? null, record };
   }
 
+  /** The grant pins the original canonical path, not merely a root label that
+   * could be rebound later. Missing, remote, changed or invalid folders fail closed. */
+  async function validatedExtraRoots(roots: NonNullable<ChatRecord['codexExtraWritableRoots']>): Promise<string[]> {
+    const approved = getConfig().roots;
+    const paths: string[] = [];
+    for (const granted of roots) {
+      const root = approved.find(row => row.name === granted.name && !row.remote);
+      if (!root) throw new Error(`Codex writable root ${granted.name} is no longer approved`);
+      const real = await fs.realpath(root.path).catch(() => null);
+      if (!real || real !== granted.path || !(await fs.stat(real).catch(() => null))?.isDirectory())
+        throw new Error(`Codex writable root ${granted.name} changed or is unavailable`);
+      if (!paths.includes(real)) paths.push(real);
+    }
+    return paths;
+  }
+  async function configuredExtraRootGrants(): Promise<NonNullable<ChatRecord['codexExtraWritableRoots']>> {
+    const grants: NonNullable<ChatRecord['codexExtraWritableRoots']> = [];
+    for (const root of getConfig().roots) {
+      if (root.remote) continue;
+      const real = await fs.realpath(root.path).catch(() => null);
+      if (!real || !(await fs.stat(real).catch(() => null))?.isDirectory())
+        throw new Error(`Codex writable root ${root.name} changed or is unavailable`);
+      grants.push({ name: root.name, path: real });
+    }
+    return grants;
+  }
+
   async function view(sessionId: string): Promise<ApiChatView> {
     await refreshRouterAvailability();
     const session = await codexSession(sessionId);
     const turn = running.get(session.id);
+    const pending = turn?.gate.view() ?? null;
+    const pendingBinding = pending ? turn?.bindings.get(turn.gate.engineRequestOf(pending.approvalId) ?? '') : undefined;
+    const pendingPrefix = pendingBinding && turn
+      ? codexSessionCommandPrefix(pendingBinding, codexWritableRoots(turn)) : null;
     const detection = routing();
     const proxy = detection.localProxy;
     const proxyDown = !!proxy && !(await localProxyAnswers(proxy));
     return {
       sessionId: session.id, conversationId: session.conversationId, engine: 'codex', model: session.record.model,
-      effort: session.record.effort, running: !!turn, approval: session.record.approval ?? 'ask', pending: turn?.gate.view() ?? null,
+      effort: session.record.effort, running: !!turn, approval: session.record.approval ?? 'ask', codexPermissions: codexPermissions(session.record),
+      pending: pending && pendingPrefix ? { ...pending, codexPrefix: pendingPrefix } : pending,
+      codexApprovedPrefixes: prefixGrants.get(session.id)?.sessionId === session.id
+        ? [...prefixGrants.get(session.id)!.prefixes] : [],
       route: routeOf(session.record), ...chatRoutes(routeOf(session.record), detection),
       ...(proxy && proxyDown ? { localProxyDown: `${proxy.host.includes(':') ? `[${proxy.host}]` : proxy.host}:${proxy.port}` } : {})
     };
   }
 
-  async function startThread(connection: Connection, input: { model: string | null; cwd: string; approval: ChatRecord['approval'] }): Promise<string> {
+  async function startThread(connection: Connection, input: { model: string | null; cwd: string; approval: ChatRecord['approval']; permissions: CodexPermissionMode }): Promise<string> {
     const started = await connection.peer.request<{ thread?: { id?: unknown } }>('thread/start',
-      codexThreadStartParams({ model: input.model, cwd: input.cwd, approval: input.approval ?? 'ask' }), { timeoutMs: 30_000 });
+      codexThreadStartParams({ model: input.model, cwd: input.cwd, approval: input.approval ?? 'ask', permissions: input.permissions }), { timeoutMs: 30_000 });
     const threadId = started?.thread?.id;
     if (typeof threadId !== 'string' || !threadId || threadId.length > 200) throw new Error('Codex did not start a thread');
     connection.loaded.add(threadId);
@@ -750,10 +887,10 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     let model = input.model ? modelId.parse(input.model) : null;
     // The route's own default: the router's model through the router, the account's directly.
     if (!model) model = (await models({ limit: 200, route }).then(() => stateOf(serverRoute(route)).modelsCache?.rows.find(row => row.isDefault)?.id ?? null).catch(() => null));
-    const threadId = await startThread(connection, { model, cwd, approval: 'ask' });
-    const summary = await createSession({ title: `New ${LABEL} chat`, titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
+    const threadId = await startThread(connection, { model, cwd, approval: 'ask', permissions: 'read-only' });
+    const summary = await createSession({ ...(input.sessionId ? { reservedId: input.sessionId } : {}), title: `New ${LABEL} chat`, titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
     if (input.projectId) await bindSessionProject(summary.id, input.projectId);
-    await updateChatRecord(summary.id, () => ({ engine: 'codex', backendSessionId: threadId, model, effort: null, approval: 'ask', route }));
+    await updateChatRecord(summary.id, () => ({ engine: 'codex', backendSessionId: threadId, model, effort: null, approval: 'ask', codexPermissions: 'read-only', route }));
     notifyChanged(summary.id);
     return view(summary.id);
   }
@@ -761,11 +898,12 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
   /** The chat's thread, loaded in this server: resumed after a restart, started when it never ran. */
   async function threadOf(connection: Connection, session: Awaited<ReturnType<typeof codexSession>>, cwd: string): Promise<string> {
     const approval = session.record.approval ?? 'ask';
+    const permissions = codexPermissions(session.record);
     const known = session.record.backendSessionId;
     if (known && connection.loaded.has(known)) return known;
     if (known) {
       try {
-        await connection.peer.request('thread/resume', codexThreadResumeParams({ threadId: known, cwd, approval }), { timeoutMs: 30_000 });
+        await connection.peer.request('thread/resume', codexThreadResumeParams({ threadId: known, cwd, approval, permissions }), { timeoutMs: 30_000 });
         connection.loaded.add(known);
         return known;
       } catch (error) {
@@ -774,12 +912,12 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
         if (ran) throw new Error(`The Codex thread of this chat could not be resumed: ${(error as Error).message}`);
       }
     }
-    const threadId = await startThread(connection, { model: session.record.model, cwd, approval });
+    const threadId = await startThread(connection, { model: session.record.model, cwd, approval, permissions });
     await updateChatRecord(session.id, current => current ? { ...current, backendSessionId: threadId } : current);
     return threadId;
   }
 
-  async function send(sessionId: string, text: string): Promise<{ turnId: string }> {
+  async function send(sessionId: string, text: string, mode: 'turn' | 'compact' = 'turn'): Promise<{ turnId: string }> {
     await recover();
     if (!text.trim() || text.length > MAX_INPUT_CHARS) throw new Error('Write a message of up to 100,000 characters');
     const session = await codexSession(sessionId);
@@ -808,7 +946,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
       ...(options.streamWriteMs !== undefined ? { streamWriteMs: options.streamWriteMs } : {})
     });
     const placeholder: CodexTurn = {
-      sessionId: session.id, routed: serverRoute(routeOf(session.record)) === 'router', connection: null, threadId: '', appTurnId, codexTurnId: null, projector, gate, bindings: new Map(), files: new Map(),
+      sessionId: session.id, approvalMode: 'ask', permissions: codexPermissions(session.record), workspace: '', extraWritableRoots: [], allowNetwork: false, routed: serverRoute(routeOf(session.record)) === 'router', connection: null, threadId: '', appTurnId, codexTurnId: null, projector, gate, bindings: new Map(), files: new Map(), mcpCalls: new Map(),
       stopping: false, stopTimer: null, sawFatal: false, usageBase: null, done, settle
     };
     holder.turn = placeholder;
@@ -818,15 +956,30 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     try {
       const runtime = await runtimeOrThrow();
       const cwd = await host.workspace(session.projectId, runtime);
+      placeholder.workspace = cwd;
       const connection = await connection_(routeOf(session.record));
       placeholder.connection = connection;
       const threadId = await threadOf(connection, session, cwd);
       placeholder.threadId = threadId;
       if (byThread.has(threadId)) throw new Error('This chat is still answering');
       byThread.set(threadId, placeholder);
-      const record = (await storedChatRecord(session.id)) ?? session.record;
+      let record = (await storedChatRecord(session.id)) ?? session.record;
+      if (codexPermissions(record) === 'full-access' && await isCompanyOwned(session.id, session.conversationId)) {
+        // Revoke persisted expansion before constructing turn/start. Every turn rechecks the
+        // durable Company binding, so a chat that later becomes Company-owned returns to Read Only.
+        await updateChatRecord(session.id, current => current ? { ...current, codexPermissions: 'read-only', approval: 'ask' } : current);
+        record = { ...record, codexPermissions: 'read-only', approval: 'ask' };
+      }
+      placeholder.permissions = codexPermissions(record);
+      placeholder.approvalMode = record.approval ?? 'ask';
+      const initialRootGrants = await configuredExtraRootGrants();
+      placeholder.extraWritableRoots = await validatedExtraRoots(initialRootGrants);
       const model = record.model;
-      const row = stateOf(connection.route).modelsCache?.rows.find(candidate => candidate.id === model);
+      // Load the route's list first: right after a restart the cache is empty, and without the row no effort
+      // is sent, so Codex falls back to config.toml's model_reasoning_effort (e.g. "none", which gpt-6.1-sol rejects).
+      const rows = await models({ limit: 200, route: routeOf(session.record) })
+        .then(() => stateOf(connection.route).modelsCache?.rows ?? [], () => stateOf(connection.route).modelsCache?.rows ?? []);
+      const row = rows.find(candidate => candidate.id === model) ?? (model ? undefined : rows.find(candidate => candidate.isDefault));
       await projector.start(text);
       started = true;
       if (routeOf(session.record) === 'direct') {
@@ -840,7 +993,38 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
       // Codex app-server has no tested per-thread Chat Marks instruction field in this adapter.
       // Include the identity once in the first turn; the displayed question stays user-authored.
       const marks = (await readEvents(session.id, { kinds: ['turn_start'] })).length <= 1 ? currentMarksSystemPrompt('codex') : '';
-      const params = codexTurnStartParams({ threadId, text: marks ? `${marks}\n\n${text}` : text, model, effort: codexEffort(record.effort, row), cwd, approval: record.approval ?? 'ask' });
+      // No config edit may silently retarget an approved named root while
+      // account/model queries were pending.
+      const finalRootGrants = await configuredExtraRootGrants();
+      const finalRoots = await validatedExtraRoots(finalRootGrants);
+      if (JSON.stringify(finalRootGrants) !== JSON.stringify(initialRootGrants) ||
+          finalRoots.length !== placeholder.extraWritableRoots.length ||
+          finalRoots.some((root, index) => root !== placeholder.extraWritableRoots[index]))
+        throw new Error('Codex writable folders changed during turn setup');
+      if (placeholder.stopping) { await finish(placeholder, 'stopped'); return { turnId: appTurnId }; }
+      if (mode === 'compact') {
+        // Slash command /compact: Codex's own `thread/compact/start` (no model prompt, no tools, no
+        // approvals). The thread's notifications end the turn; the timer only closes a silent one.
+        const timer = setTimeout(() => { void finish(placeholder, 'failed', 'Codex did not confirm the compaction in time'); }, COMPACT_CONFIRM_MS);
+        timer.unref?.();
+        void placeholder.done.finally(() => clearTimeout(timer));
+        void connection.peer.request('thread/compact/start', { threadId }, { timeoutMs: 60_000 }).catch(async (error: Error) => {
+          if (projector.ended) return;
+          placeholder.sawFatal = true;
+          await projector.apply({ type: 'error', message: `Codex did not start the compaction: ${error.message.slice(0, 500)}`, fatal: true });
+          await finish(placeholder, 'failed');
+        });
+        return { turnId: appTurnId };
+      }
+      // Company ownership may change while model/account/root checks are awaiting I/O.
+      if (codexPermissions(record) === 'full-access' && await isCompanyOwned(session.id, session.conversationId)) {
+        await updateChatRecord(session.id, current => current ? { ...current, codexPermissions: 'read-only', approval: 'ask' } : current);
+        record = { ...record, codexPermissions: 'read-only', approval: 'ask' };
+        placeholder.permissions = 'read-only';
+        placeholder.approvalMode = 'ask';
+      }
+      const params = codexTurnStartParams({ threadId, text: marks ? `${marks}\n\n${text}` : text, model, effort: codexEffort(record.effort, row), cwd, approval: record.approval ?? 'ask',
+        extraWritableRoots: placeholder.extraWritableRoots, allowNetwork: false, permissions: placeholder.permissions });
       void connection.peer.request<{ turn?: { id?: unknown } }>('turn/start', params, { timeoutMs: 60_000 }).then(response => {
         const id = response?.turn?.id;
         if (!placeholder.codexTurnId && typeof id === 'string') {
@@ -887,8 +1071,20 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
    * provider's items, so it does not move across providers: the chat forgets its thread and the
    * next send starts a new one there (the renderer says so; the chat's own history stays).
    */
-  async function setChatSettings(sessionId: string, patch: { model?: string; effort?: ChatRecord['effort']; approval?: ChatRecord['approval']; route?: AgentEngineRoute }): Promise<ApiChatView> {
+  async function setChatSettings(sessionId: string, patch: { model?: string; effort?: ChatRecord['effort']; approval?: ChatRecord['approval']; codexPermissions?: CodexPermissionMode; route?: AgentEngineRoute;
+    codexRevokePrefixes?: true }): Promise<ApiChatView> {
     const session = await codexSession(sessionId);
+    const codexPermissions = patch.codexPermissions !== undefined
+      ? z.enum(CODEX_PERMISSION_MODES).parse(patch.codexPermissions)
+      : patch.approval !== undefined ? patch.approval === 'auto' ? 'auto' : 'read-only' : undefined;
+    if (codexPermissions === 'full-access' && running.has(session.id)) throw new Error('Wait for the Codex turn to finish before enabling Full Access');
+    if (codexPermissions === 'full-access' && await isCompanyOwned(session.id, session.conversationId))
+      throw new Error('Full Access is unavailable for Company-owned chats');
+    if (patch.codexRevokePrefixes || (patch.route !== undefined && patch.route !== routeOf(session.record))) {
+      prefixGrants.delete(session.id);
+      logInfo(`Codex chat ${session.id}: session-prefix approvals revoked (settings changed)`);
+      if (patch.codexRevokePrefixes && Object.keys(patch).length === 1) return view(session.id);
+    }
     const route = patch.route === undefined ? undefined : z.enum(AGENT_ENGINE_ROUTES).parse(patch.route);
     const moves = route !== undefined && homeRoute(route) !== homeRoute(routeOf(session.record));
     if (route !== undefined && route !== routeOf(session.record) && running.has(session.id)) throw new Error(CODEX_ROUTE_WHILE_RUNNING);
@@ -906,11 +1102,16 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     await updateChatRecord(session.id, record => {
       const base = { ...(record ?? session.record) };
       if (moves) delete base.backendSessionId;
+      // Older ledgers may contain per-chat roots/network choices. They no longer grant access.
+      delete base.codexExtraWritableRoots;
+      delete base.codexAllowNetwork;
       return {
         ...base,
         ...(patch.model !== undefined ? { model: modelId.parse(patch.model) } : model !== undefined ? { model } : {}),
         ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
         ...(patch.approval !== undefined ? { approval: z.enum(API_CHAT_APPROVAL_MODES).parse(patch.approval) } : {}),
+        ...(codexPermissions !== undefined ? { codexPermissions,
+          approval: codexPermissions === 'read-only' ? 'ask' as const : 'auto' as const } : {}),
         ...(route !== undefined ? { route } : {})
       };
     });
@@ -919,13 +1120,32 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
 
   async function approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision): Promise<ApiChatView> {
     const session = await codexSession(sessionId);
+    const turn = running.get(session.id);
     const gate = (): ApprovalGate | null => {
       const approvals = running.get(session.id)?.gate;
       return approvals?.has(approvalId) ? approvals : null;
     };
     if (!gate()) throw new Error('This approval is no longer pending');
-    // As in CLIProxy chats: Always also switches the chat to Auto (`on-request`) from the next turn.
-    if (decision === 'always') await setChatSettings(session.id, { approval: 'auto' });
+    // Codex's native acceptForSession may outlive this exact command family
+    // inside its thread. Both persistent-looking UI choices use our bounded
+    // local prefix grant and answer the native request only once.
+    if (decision === 'prefix' || decision === 'always') {
+      const pending = turn?.gate.view();
+      if (!pending || pending.approvalId !== approvalId || !turn || turn.stopping) throw new Error('This approval is no longer pending');
+      const binding = turn.bindings.get(turn.gate.engineRequestOf(approvalId) ?? '');
+      const prefix = binding && codexSessionCommandPrefix(binding, codexWritableRoots(turn));
+      if (!prefix) throw new Error('This command is not eligible for session-prefix approval');
+      if (turn.codexTurnId !== binding.turnId || turn.threadId !== binding.threadId ||
+          !turn.connection || turn.connection.peer.closed || running.get(session.id) !== turn)
+        throw new Error('Codex request changed');
+      const existing = prefixGrants.get(session.id);
+      const grants = existing?.sessionId === session.id ? existing.prefixes : new Set<string>();
+      if (!turn.gate.answer(approvalId, 'prefix')) throw new Error('This approval is no longer pending');
+      grants.add(prefix);
+      prefixGrants.set(session.id, { sessionId: session.id, prefixes: grants });
+      logInfo(`Codex chat ${session.id}: session-prefix approved ${prefix}`);
+      return view(session.id);
+    }
     if (!gate()?.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
     return view(session.id);
   }
@@ -952,7 +1172,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
             const cwd = await host.workspace(session?.projectId ?? null, runtime);
             const connection = await connection_(routeOf(record));
             const result = await connection.peer.request<{ thread?: { turns?: Array<{ id?: unknown; status?: unknown }> } }>('thread/resume',
-              codexThreadResumeParams({ threadId, cwd, approval: record.approval ?? 'ask' }), { timeoutMs: 30_000 });
+              codexThreadResumeParams({ threadId, cwd, approval: record.approval ?? 'ask', permissions: codexPermissions(record) }), { timeoutMs: 30_000 });
             connection.loaded.add(threadId);
             resumed = true;
             const last = result?.thread?.turns?.at(-1);
@@ -1012,7 +1232,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
 
   return {
     id: 'codex', label: LABEL, terminalMode: 'live',
-    status, models, create, view, send, stop, approve, setChatSettings, recover, terminal, openTerminal, shutdown,
+    status, models, create, view, send: (sessionId: string, text: string) => send(sessionId, text), compact: (sessionId: string) => send(sessionId, '/compact', 'compact'), stop, approve, setChatSettings, recover, terminal, openTerminal, shutdown,
     turnDone: sessionId => running.get(sessionId)?.done ?? null
   };
 }

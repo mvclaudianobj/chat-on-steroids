@@ -5,12 +5,14 @@ const secrets = new Map<string, string>();
 let revision = 1;
 let storageAvailable = true;
 let unreadable = false;
+let credentialGate: Promise<void> | null = null;
+let onCredentialRead: (() => void) | null = null;
 vi.mock('../src/main/durable.js', () => ({
   readDurable: async (name: string) => durable.get(name) ?? null,
   writeDurableNow: async (name: string, value: unknown) => { durable.set(name, structuredClone(value)); }
 }));
 vi.mock('../src/main/secrets.js', () => ({
-  getSecret: async (key: string) => secrets.get(key) ?? null,
+  getSecret: async (key: string) => { onCredentialRead?.(); await credentialGate; return secrets.get(key) ?? null; },
   hasSecret: async (key: string) => secrets.has(key),
   secureStorageStatus: async () => ({ available: storageAvailable, detail: storageAvailable ? null : 'unavailable' }),
   storedSecretsUnreadable: () => unreadable,
@@ -34,6 +36,8 @@ const listing = { object: 'list', data: [
 beforeEach(() => {
   storageAvailable = true;
   unreadable = false;
+  credentialGate = null;
+  onCredentialRead = null;
   durable.clear();
   secrets.clear();
   resetApiChatCatalogForTests();
@@ -61,6 +65,41 @@ describe('API chat catalogue and settings', () => {
     await listApiChatModels({}, fetchImpl);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(((fetchImpl.mock.calls[1] as unknown as [string, RequestInit])[1].headers as Record<string, string>).authorization).toBe('Bearer sk-new');
+  });
+
+  it('keeps the captured catalogue endpoint when settings change while its key is pending', async () => {
+    await setApiChatKey('synthetic-cli');
+    let unblock!: () => void;
+    let reached!: () => void;
+    const reading = new Promise<void>(resolve => { reached = resolve; });
+    onCredentialRead = reached;
+    credentialGate = new Promise<void>(resolve => { unblock = resolve; });
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(listing)));
+    const pending = listApiChatModels({ refresh: true }, fetchImpl);
+    await reading;
+    await updateApiChatSettings({ endpoint: 'http://127.0.0.1:9337/v1' });
+    unblock();
+    await pending;
+    expect(fetchImpl).toHaveBeenCalledWith('http://127.0.0.1:18081/v1/models',
+      expect.objectContaining({ headers: { authorization: 'Bearer synthetic-cli' } }));
+  });
+
+  it('keeps the captured completion endpoint when settings change while its key is pending', async () => {
+    await updateApiChatSettings({ model: 'gpt-6-sol' });
+    await setApiChatKey('synthetic-cli');
+    let unblock!: () => void;
+    let reached!: () => void;
+    const reading = new Promise<void>(resolve => { reached = resolve; });
+    onCredentialRead = reached;
+    credentialGate = new Promise<void>(resolve => { unblock = resolve; });
+    const fetchImpl = vi.fn(async () => new Response('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+    const pending = testApiChat(undefined, fetchImpl);
+    await reading;
+    await updateApiChatSettings({ endpoint: 'http://127.0.0.1:9337/v1' });
+    unblock();
+    await pending;
+    expect(fetchImpl).toHaveBeenCalledWith('http://127.0.0.1:18081/v1/chat/completions',
+      expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer synthetic-cli' }) }));
   });
 
   it('reports whether a key is stored without ever returning it', async () => {

@@ -86,7 +86,7 @@ export class ApprovalGate {
         const index = this.entries.indexOf(entry);
         if (index < 0) return;
         this.entries.splice(index, 1);
-        if (outcome === 'approve' || outcome === 'deny' || outcome === 'always') {
+        if (outcome === 'approve' || outcome === 'deny' || outcome === 'always' || outcome === 'prefix') {
           // An engine's retry of the *same* request gets the explicit answer. Never
           // reuse it for a new toolCallId, turn, or changed action.
           this.decided.delete(identity);
@@ -148,7 +148,10 @@ export class ApprovalGate {
 
 /** Codex app-server: the JSON-RPC result of `item/*\/requestApproval`; null means do not answer. */
 export function codexApprovalDecision(outcome: ApprovalOutcome): 'accept' | 'acceptForSession' | 'decline' | 'cancel' | null {
-  return outcome === 'approve' ? 'accept' : outcome === 'always' ? 'acceptForSession' : outcome === 'deny' ? 'decline' : outcome === 'stop' ? 'cancel' : null;
+  // Codex's native session-wide permission is broader than the verified
+  // command-family grant in Chat Marks. Every consent answers this RPC once.
+  return outcome === 'approve' || outcome === 'prefix' || outcome === 'always' ? 'accept' :
+    outcome === 'deny' ? 'decline' : outcome === 'stop' ? 'cancel' : null;
 }
 
 /** Claude Code `can_use_tool`: the control_response body; allow passes the input that was shown. */

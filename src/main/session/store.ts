@@ -52,6 +52,12 @@ import { sameUserRequest, USER_REQUEST_LIMITS, userRequestSchema, userRequestsFi
 import { getConfig } from '../config.js';
 import { logError, logInfo, logWarn } from '../logger.js';
 
+/** A committed operation must never be reported as failed because a post-commit observer threw. */
+async function committedObserver(listener: () => void | Promise<void>, boundary: string): Promise<void> {
+  try { await listener(); }
+  catch { logWarn(`session ${boundary} observer failed after commit; event and identity remain committed`); }
+}
+
 /**
  * Caps on how much of a value is written *inline*, into the JSONL line itself.
  *
@@ -235,6 +241,10 @@ interface OpenSession {
 }
 
 const open = new Map<string, OpenSession>();
+// Synchronous release fence for host approval tokens. Only identity-changing
+// mutations bump it; ordinary turn/activity writes do not revoke valid Allows.
+let identityRevision = 0;
+export function sessionIdentityRevision(): number { return identityRevision; }
 /** One disk reconstruction per session; direct concurrent callers must share it. */
 const opening = new Map<string, Promise<OpenSession>>();
 interface DurableSessionSnapshot {
@@ -629,6 +639,7 @@ export async function createSession(options: {
     });
     await writeMeta(entry);
     publishAttachmentSummary(entry.summary);
+    identityRevision++;
   } catch (error) {
     if (open.get(id) === entry) open.delete(id);
     throw error;
@@ -1366,6 +1377,10 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
           full.time > entry.summary.archivedAt &&
           (full.kind === 'turn_start' || full.kind === 'tool_call' || full.kind === 'user_message')) {
         entry.summary.archivedAt = undefined;
+        entry.summary.tabAutoClosedAt = undefined;
+        entry.summary.tabAutoClosedReason = undefined;
+        entry.summary.tabCloseEpoch = (entry.summary.tabCloseEpoch ?? 0) + 1;
+        entry.summary.tabCloseRemovalId = undefined;
       }
       applyToSummary(entry.summary, full);
       entry.historySeq = full.seq;
@@ -1378,8 +1393,26 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         logError(`session append failed: ${err.message}`);
       }
     );
-    return write;
+    return write.then(async committed => {
+      // Brain observes only committed terminal boundaries. Callbacks run after this
+      // session's serial write, so reading the authoritative journal cannot deadlock.
+      if (committed.kind === 'turn_end') {
+        const conversationId = entry.summary.conversationId;
+        for (const listener of committedTurnListeners) {
+          await committedObserver(() => listener(sessionId, conversationId, committed), 'turn_end');
+        }
+      }
+      return committed;
+    });
   });
+}
+
+type CommittedTurnEnd = Extract<SessionEvent, { kind: 'turn_end' }>;
+const committedTurnListeners = new Set<(sessionId: string, conversationId: string | null, event: CommittedTurnEnd) => void | Promise<void>>();
+/** A committed, live write only; restore and historical reads never fire these listeners. */
+export function onCommittedTurnEnd(listener: (sessionId: string, conversationId: string | null, event: CommittedTurnEnd) => void | Promise<void>): () => void {
+  committedTurnListeners.add(listener);
+  return () => { committedTurnListeners.delete(listener); };
 }
 
 /**
@@ -1602,6 +1635,10 @@ export function upsertMessageEvent(
       if (entry.summary.origin?.kind === 'worker' && entry.summary.archivedAt &&
           full.kind === 'user_message' && full.time > entry.summary.archivedAt) {
         entry.summary.archivedAt = undefined;
+        entry.summary.tabAutoClosedAt = undefined;
+        entry.summary.tabAutoClosedReason = undefined;
+        entry.summary.tabCloseEpoch = (entry.summary.tabCloseEpoch ?? 0) + 1;
+        entry.summary.tabCloseRemovalId = undefined;
       }
       entry.messages.set(key, full);
       if (full.kind === 'user_message') refreshUserTitle(entry.summary, entry.messages.values());
@@ -2745,12 +2782,17 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
           chat !== publicSummary.conversationId && typeof at === 'number' && Number.isFinite(at) && at >= 0))
         : {};
     }
-    if (publicSummary.titleSource !== undefined && !['fallback', 'provider', 'manual'].includes(publicSummary.titleSource)) delete publicSummary.titleSource;
+    if (publicSummary.titleSource !== undefined && !['fallback', 'provider', 'manual', 'seat'].includes(publicSummary.titleSource)) delete publicSummary.titleSource;
     if (publicSummary.projectChosen !== undefined && publicSummary.projectChosen !== true) delete publicSummary.projectChosen;
     if (publicSummary.projectNotePending !== undefined && publicSummary.projectNotePending !== true) delete publicSummary.projectNotePending;
     const auto = publicSummary.autoTitle;
     if (auto !== undefined && (publicSummary.titleSource !== 'manual' || !auto || typeof auto !== 'object' ||
-        typeof auto.title !== 'string' || !['fallback', 'provider'].includes(auto.source))) delete publicSummary.autoTitle;
+        typeof auto.title !== 'string' || !['fallback', 'provider', 'seat'].includes(auto.source))) delete publicSummary.autoTitle;
+    const prev = publicSummary.seatPrev;
+    if (prev !== undefined && (publicSummary.titleSource === 'seat' || publicSummary.autoTitle?.source === 'seat') &&
+        prev && typeof prev === 'object' && typeof prev.title === 'string' && ['fallback', 'provider'].includes(prev.source)) {
+      publicSummary.seatPrev = { title: prev.title.slice(0, 120), source: prev.source };
+    } else if (prev !== undefined) delete publicSummary.seatPrev;
     const selected = publicSummary.selectedModel;
     if (selected !== undefined && (!selected || typeof selected !== 'object' ||
         typeof selected.conversationId !== 'string' || typeof selected.model !== 'string' ||
@@ -3188,12 +3230,114 @@ export async function setSessionArchived(
       const refused = await guard(current);
       if (refused) throw new Error(refused);
     }
-    const staged: SessionSummary = { ...current, archivedAt: archived ? Date.now() : undefined };
+    const staged: SessionSummary = { ...current, archivedAt: archived ? Date.now() : undefined,
+      tabAutoClosedAt: undefined, tabAutoClosedReason: undefined,
+      tabCloseEpoch: (current.tabCloseEpoch ?? 0) + 1, tabCloseRemovalId: undefined };
+    await writeSummary(staged, entry.historySeq);
+    // Disk I/O is an asynchronous authority boundary. If MarksPanel or the caller's
+    // permission changed while the summary was being written, compensate before publishing
+    // the metadata or reporting success. The caller's guard re-reads its exact live owners.
+    if (archived) {
+      let refused: string | null;
+      try { refused = await guard(current); }
+      catch (error) {
+        await writeSummary(current, entry.historySeq);
+        throw error;
+      }
+      if (refused) {
+        await writeSummary(current, entry.historySeq);
+        throw new Error(refused);
+      }
+    }
+    Object.assign(entry.summary, staged);
+    entry.metaDirty = false;
+    publishCachedSummary(entry.summary, false);
+    return { ...entry.summary };
+  });
+}
+
+/** Compare-and-set used by reversible multi-session archive receipts; never undo a newer archive. */
+export async function compareAndSetSessionArchived(
+  id: string,
+  expectedArchivedAt: number | null,
+  archived: boolean,
+  assertAuthorized?: () => void
+): Promise<SessionSummary | null> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'compare-and-set local archive', async () => {
+    assertAuthorized?.();
+    if ((entry.summary.archivedAt ?? null) !== expectedArchivedAt) return null;
+    if (Boolean(entry.summary.archivedAt) === archived) return { ...entry.summary };
+    const current = entry.summary;
+    const staged: SessionSummary = { ...current, archivedAt: archived ? Date.now() : undefined,
+      tabAutoClosedAt: undefined, tabAutoClosedReason: undefined,
+      tabCloseEpoch: (current.tabCloseEpoch ?? 0) + 1, tabCloseRemovalId: undefined };
+    await writeSummary(staged, entry.historySeq);
+    try { assertAuthorized?.(); }
+    catch (error) {
+      await writeSummary(current, entry.historySeq);
+      throw error;
+    }
+    Object.assign(entry.summary, staged);
+    entry.metaDirty = false;
+    publishCachedSummary(entry.summary, false);
+    return { ...entry.summary };
+  });
+}
+
+/** Persist an extension-confirmed tab close or an explicit reopen intent. */
+export async function setSessionTabAutoClosed(
+  id: string, reason: 'archived' | 'worker-finished' | 'idle' | null
+): Promise<SessionSummary> {
+  if (reason) throw new Error('Automatic close requires a causal removal receipt');
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'tab close receipt', async () => {
+    const staged: SessionSummary = {
+      ...entry.summary,
+      tabAutoClosedAt: undefined,
+      tabAutoClosedReason: undefined,
+      tabCloseEpoch: (entry.summary.tabCloseEpoch ?? 0) + 1,
+      tabCloseRemovalId: undefined
+    };
     await writeSummary(staged, entry.historySeq);
     Object.assign(entry.summary, staged);
     entry.metaDirty = false;
     publishCachedSummary(entry.summary, false);
     return { ...entry.summary };
+  });
+}
+
+/** Advance the close generation before an explicit reopen attempt. */
+export async function advanceSessionTabCloseEpoch(id: string): Promise<SessionSummary> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'tab reopen intent', async () => {
+    const staged: SessionSummary = { ...entry.summary,
+      tabCloseEpoch: (entry.summary.tabCloseEpoch ?? 0) + 1, tabCloseRemovalId: undefined };
+    await writeSummary(staged, entry.historySeq);
+    Object.assign(entry.summary, staged);
+    entry.metaDirty = false;
+    publishCachedSummary(entry.summary, false);
+    return { ...entry.summary };
+  });
+}
+
+/** Atomic generation fence: a late/duplicated removal can never undo a subsequent reopen. */
+export async function acceptSessionTabCloseReceipt(
+  id: string,
+  receipt: { reason: 'archived' | 'worker-finished' | 'idle'; epoch: number; removalId: string }
+): Promise<'accepted' | 'duplicate' | 'stale'> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'causal tab close receipt', async () => {
+    const current = entry.summary;
+    if ((current.tabCloseEpoch ?? 0) !== receipt.epoch) return 'stale';
+    if (current.tabAutoClosedAt) return current.tabCloseRemovalId === receipt.removalId ? 'duplicate' : 'stale';
+    const staged: SessionSummary = { ...current, tabAutoClosedAt: Date.now(),
+      tabAutoClosedReason: receipt.reason, tabCloseRemovalId: receipt.removalId };
+    await writeSummary(staged, entry.historySeq);
+    Object.assign(entry.summary, staged);
+    entry.metaDirty = false;
+    publishCachedSummary(entry.summary, false);
+    return 'accepted';
   });
 }
 
@@ -3468,7 +3612,16 @@ export async function getSession(id: string): Promise<SessionSummary | null> {
   return summary ? { ...summary } : null;
 }
 
-/** Positive absence check for session-owned work; unreadable metadata is never proof of deletion. */
+/** No I/O or await: an approval token's final commit must see the current live owner. */
+export function peekSessionApprovalIdentity(id: string): { conversationId: string | null; turnId: string | null; projectId: string | null; ended: boolean } | null {
+  const entry = open.get(id);
+  if (!entry) return null;
+  return { conversationId: entry.summary.conversationId, turnId: entry.summary.activeTurnId ?? null,
+    projectId: entry.summary.projectId ?? null,
+    ended: entry.summary.endedAt !== null };
+}
+
+/** Positive absence for retiring an exact delivered receipt, never corrupt metadata. */
 export async function sessionDirectoryMissing(id: string): Promise<boolean> {
   assertSessionId(id);
   const dir = sessionDir(id);
@@ -3483,17 +3636,6 @@ export async function sessionDirectoryMissing(id: string): Promise<boolean> {
   try {
     return (await fs.stat(root)).isDirectory() && !open.has(id) && !opening.has(id);
   } catch { return false; }
-}
-
-/**
- * A null summary proves deletion only when the session directory is absent. An existing
- * directory with missing or unreadable metadata must remain recoverable by its owner.
- */
-export async function getSessionOrNullIfMissing(id: string): Promise<SessionSummary | null> {
-  const summary = await getSession(id);
-  if (summary) return summary;
-  if (await sessionDirectoryMissing(id)) return null;
-  throw new Error('The session exists but its metadata could not be read.');
 }
 
 /** A plan is one replaceable session document, not another execution queue. */
@@ -3771,7 +3913,15 @@ export async function endSession(id: string, dismissBrowserRecovery = false, exp
     publishClosedSummary(entry.summary);
     return true;
   });
+  if (ended) for (const listener of sessionEndedListeners) {
+    await committedObserver(() => listener(id, entry.summary.conversationId), 'end');
+  }
   if (ended && open.get(id) === entry) open.delete(id);
+}
+
+const sessionEndedListeners = new Set<(sessionId: string, conversationId: string | null) => void | Promise<void>>();
+export function onSessionEnded(listener: (sessionId: string, conversationId: string | null) => void | Promise<void>): () => void {
+  sessionEndedListeners.add(listener); return () => sessionEndedListeners.delete(listener);
 }
 
 /**
@@ -3788,11 +3938,17 @@ export async function reopenSession(id: string, pageObservedAt?: number): Promis
     const dismissedAt = entry.summary.browserRecoveryDismissedAt;
     const returned = dismissedAt !== undefined && pageObservedAt !== undefined && pageObservedAt > dismissedAt;
     if (entry.summary.endedAt === null && !returned) return;
+    for (const listener of sessionReopeningListeners) await listener(id, entry.summary.conversationId);
     if (returned) delete entry.summary.browserRecoveryDismissedAt;
     entry.summary.endedAt = null;
     entry.summary.updatedAt = Date.now();
     await writeMeta(entry);
   });
+}
+
+const sessionReopeningListeners = new Set<(sessionId: string, conversationId: string | null) => void | Promise<void>>();
+export function onSessionReopening(listener: (sessionId: string, conversationId: string | null) => void | Promise<void>): () => void {
+  sessionReopeningListeners.add(listener); return () => sessionReopeningListeners.delete(listener);
 }
 
 export async function renameSession(id: string, title: string, source: SessionSummary['titleSource'] = 'manual', conversationId?: string): Promise<void> {
@@ -3805,6 +3961,14 @@ export async function renameSession(id: string, title: string, source: SessionSu
       if (source === undefined || (conversationId && entry.summary.conversationId !== conversationId)) return;
       if (entry.summary.origin && entry.summary.origin.kind !== 'desktop') return;
       const auto = entry.summary.autoTitle;
+      if (auto?.source === 'seat') {
+        // The seat title stays; ChatGPT's newer title is what the chat returns to.
+        if (source === 'provider' && !providerTitleIgnored(entry.summary) && !projectPageTitle(title) && (entry.summary.seatPrev?.source !== 'provider' || entry.summary.seatPrev.title !== title.slice(0, 120))) {
+          entry.summary.seatPrev = { title: title.slice(0, 120), source: 'provider' };
+          await writeMeta(entry);
+        }
+        return;
+      }
       if (source === 'fallback' && auto?.source === 'provider') return;
       if (source === 'provider' && (providerTitleIgnored(entry.summary) || projectPageTitle(title))) return;
       const next = { title: title.slice(0, 120), source };
@@ -3814,18 +3978,84 @@ export async function renameSession(id: string, title: string, source: SessionSu
       return;
     }
     if (source === 'manual' && entry.summary.titleSource !== 'manual') {
-      entry.summary.autoTitle = { title: entry.summary.title, source: entry.summary.titleSource === 'provider' ? 'provider' : 'fallback' };
+      entry.summary.autoTitle = { title: entry.summary.title, source: entry.summary.titleSource === 'provider' || entry.summary.titleSource === 'seat' ? entry.summary.titleSource : 'fallback' };
     }
     if (source !== 'manual') {
       if (conversationId && entry.summary.conversationId !== conversationId) return;
+      if (entry.summary.titleSource === 'seat') {
+        if (source === 'provider' && !providerTitleIgnored(entry.summary) && !projectPageTitle(title) && (entry.summary.seatPrev?.source !== 'provider' || entry.summary.seatPrev.title !== title.slice(0, 120))) {
+          entry.summary.seatPrev = { title: title.slice(0, 120), source: 'provider' };
+          await writeMeta(entry);
+        }
+        return;
+      }
       if (!automaticTitle(entry.summary, firstTitleMessage(entry.messages.values(), entry.summary.origin?.branchOf))) return;
       if (source === 'fallback' && entry.summary.titleSource === 'provider') return;
       if (source === 'provider' && (providerTitleIgnored(entry.summary) || projectPageTitle(title))) return;
     }
     if (entry.summary.title === title.slice(0, 120) && entry.summary.titleSource === source) return;
+    identityRevision++;
     entry.summary.title = title.slice(0, 120);
     entry.summary.titleSource = source;
     await writeMeta(entry);
+  });
+}
+
+/**
+ * Gives a Company chat the title of its seat (`[marks2]`, `[*coo]`, or the seat's alias). The user's
+ * own name is never replaced: while it shows, only the title it falls back to is kept current.
+ * Returns whether anything was stored.
+ */
+export async function applySeatTitle(id: string, title: string): Promise<boolean> {
+  const entry = await ensureOpen(id).catch(() => null);
+  if (!entry) return false;
+  const next = title.slice(0, 120);
+  return enqueueSessionOperation(entry, 'rename', async () => {
+    const summary = entry.summary;
+    if (summary.titleSource === 'manual') {
+      if (summary.autoTitle?.title === next && summary.autoTitle.source === 'seat') return false;
+      // What the name falls back to is kept to restore, unless it already is a seat title.
+      if (summary.autoTitle && summary.autoTitle.source !== 'seat') summary.seatPrev = { title: summary.autoTitle.title, source: summary.autoTitle.source };
+      summary.autoTitle = { title: next, source: 'seat' };
+      await writeMeta(entry);
+      return true;
+    }
+    if (summary.title === next && summary.titleSource === 'seat') return false;
+    // Remember the title and source being replaced (ChatGPT's own, or the request's).
+    if (summary.titleSource !== 'seat') summary.seatPrev = { title: summary.title, source: summary.titleSource === 'provider' ? 'provider' : 'fallback' };
+    identityRevision++;
+    summary.title = next;
+    summary.titleSource = 'seat';
+    await writeMeta(entry);
+    return true;
+  });
+}
+
+/** The chat left its seat: it gets back the title it had (ChatGPT's, or its request's), unless the user named it. */
+export async function releaseSeatTitle(id: string): Promise<boolean> {
+  const entry = await ensureOpen(id).catch(() => null);
+  if (!entry) return false;
+  return enqueueSessionOperation(entry, 'rename', async () => {
+    const summary = entry.summary;
+    const restored = (): { title: string; source: 'fallback' | 'provider' } => {
+      if (summary.seatPrev) return summary.seatPrev;
+      const first = firstTitleMessage(entry.messages.values(), summary.origin?.branchOf);
+      return { title: (first ? userTitle(first.message.text, first.authoredText) : '') || 'ChatGPT session', source: 'fallback' };
+    };
+    if (summary.titleSource === 'manual' && summary.autoTitle?.source === 'seat') {
+      summary.autoTitle = restored();
+      delete summary.seatPrev;
+      await writeMeta(entry);
+      return true;
+    }
+    if (summary.titleSource !== 'seat') return false;
+    const back = restored();
+    identityRevision++;
+    summary.title = back.title;
+    summary.titleSource = back.source;
+    delete summary.seatPrev;
+    await writeMeta(entry);
+    return true;
   });
 }
 
@@ -3839,6 +4069,7 @@ export async function clearSessionName(id: string): Promise<void> {
     if (entry.summary.titleSource !== 'manual') return;
     const auto = entry.summary.autoTitle;
     const first = firstTitleMessage(entry.messages.values(), entry.summary.origin?.branchOf);
+    identityRevision++;
     entry.summary.title = auto?.title || (first ? userTitle(first.message.text, first.authoredText) : '') || 'ChatGPT session';
     entry.summary.titleSource = auto?.source ?? 'fallback';
     delete entry.summary.autoTitle;
@@ -4048,7 +4279,8 @@ export async function rebindSession(
   id: string,
   fromConversationId: string | null,
   toConversationId: string,
-  committedResumeHandoffId?: string
+  committedResumeHandoffId?: string,
+  sourceFence?: { events: number; handoffId: string }
 ): Promise<boolean> {
   if (!toConversationId || fromConversationId === toConversationId) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
@@ -4058,6 +4290,11 @@ export async function rebindSession(
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'rebind', async () => {
     if (entry.summary.conversationId !== fromConversationId) return false;
+    // This exact metadata write serializes with incoming source turns/messages.
+    // A preflight alone cannot keep an active source from racing the rebind.
+    if (sourceFence && (entry.summary.activeTurnId ||
+        entry.summary.events !== sourceFence.events ||
+        entry.summary.lastHandoffId !== sourceFence.handoffId)) return false;
     // Browser conversation ids are UUID-like. A handful of store unit tests deliberately
     // use short symbolic ids and reuse them across retained temp sessions; ownership safety
     // applies to the real identity domain rather than manufacturing a test-only collision.
@@ -4103,17 +4340,26 @@ export async function rebindSession(
       return false;
     }
 
-    // Past this point nothing can fail: the durable record already says chat B.
+    // Past this point the durable record already says chat B: observer failures cannot undo it.
+    identityRevision++;
     Object.assign(entry.summary, staged);
     entry.metaDirty = false;
     missingCurrentConversations.delete(toConversationId);
     publishAttachmentSummary(entry.summary);
+    for (const listener of sessionReboundListeners) {
+      await committedObserver(() => listener(id, fromConversationId, toConversationId), 'rebind');
+    }
     // A new chat gets its first id here; "moved from conversation null" read like a fault in Activity.
     logInfo(fromConversationId
       ? `session ${id} moved from ChatGPT conversation ${fromConversationId} to ${toConversationId}`
       : `session ${id} is now ChatGPT conversation ${toConversationId}`);
     return true;
   });
+}
+
+const sessionReboundListeners = new Set<(sessionId: string, fromConversationId: string | null, toConversationId: string) => void | Promise<void>>();
+export function onSessionRebound(listener: (sessionId: string, fromConversationId: string | null, toConversationId: string) => void | Promise<void>): () => void {
+  sessionReboundListeners.add(listener); return () => sessionReboundListeners.delete(listener);
 }
 
 /**
@@ -4816,6 +5062,7 @@ export async function pruneSessions(_retainDays: number): Promise<number> {
 
 export async function deleteSession(id: string): Promise<void> {
   assertSessionId(id);
+  identityRevision++;
   const entry = open.get(id);
   if (entry) {
     if (entry.metaTimer) clearTimeout(entry.metaTimer);
@@ -4830,6 +5077,7 @@ export async function deleteSession(id: string): Promise<void> {
 
 /** Test seam: forgets in-memory state without touching the files. */
 export function resetSessionStoreForTests(): void {
+  identityRevision = 0;
   recentUnreadableWarned.clear();
   latestQuestionCache.clear();
   latestQuestionScans.clear();

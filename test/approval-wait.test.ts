@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import {
-  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardWaiting, approvalWaitingChats, noteApprovalCard,
-  requestApprovalAnswer, approvalDecisionStatus, resetApprovalWaits, settleApprovalAnswer, type ApprovalWaitDeps
+  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, routeApprovalCard, noteApprovalCard,
+  requestApprovalAnswer, requestApprovalBlanketAnswer, approvalDecisionStatus, resetApprovalWaits, settleApprovalAnswer,
+  approvalActionKey, type ApprovalWaitDeps
 } from '../src/main/approval-wait.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_WAITING_TEXT, hostApprovalAttemptFailed, type ApprovalCardView } from '../src/shared/approval-wait.js';
 
@@ -45,7 +47,40 @@ describe('approval card episodes', () => {
     // A hidden tab can take a full poll interval plus scheduling jitter. The
     // original 30s timeout can expire an answer before that poll takes it.
     expect(approvalAnswerFor('hidden-chat', 32_100)).toEqual({ token: answer.token, cardId: card.id, choice: 'allow' });
+    expect(approvalAnswerFor('hidden-chat', 32_101)).toBeNull();
     expect(approvalAnswerFor('hidden-chat', 1_100 + APPROVAL_ANSWER_MS)).toBeNull();
+  });
+  it('does not issue a second automatic token after clicked on the same card episode', async () => {
+    const card = { id: 'card-automatic-1', lines: ['Tool: exec_command', 'cmd: npm test'], allow: true };
+    await noteApprovalCard('auto-chat', true, 'session', deps, 1_000, card);
+    const first = requestApprovalAnswer('auto-chat', card.id, 'allow', 1_001, 'blanket');
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(settleApprovalAnswer('auto-chat', first.token, 'clicked')).toBe(true);
+    await noteApprovalCard('auto-chat', true, 'session', deps, 1_200, card);
+    expect(requestApprovalAnswer('auto-chat', card.id, 'allow', 1_201, 'blanket').ok).toBe(false);
+  });
+  it('never overwrites a host answer already clicked by a person or COO', async () => {
+    const card = { id: 'manual-card-1', lines: ['Tool: exec_command', 'cmd: npm test'], allow: true };
+    const now = Date.now();
+    await noteApprovalCard('manual-chat', true, 'session', deps, now, card);
+    const manual = requestApprovalAnswer('manual-chat', card.id, 'allow', now + 1);
+    expect(manual.ok).toBe(true);
+    if (!manual.ok) return;
+    settleApprovalAnswer('manual-chat', manual.token, 'clicked');
+    expect(requestApprovalBlanketAnswer('manual-chat', card, 'grant-1')).toBe(false);
+  });
+  it('does not reissue Blanket consent on a different DOM id without a proved end of the episode', async () => {
+    const first = { id: 'redraw-card-1', lines: ['Tool: exec_command', 'cmd: npm test'], allow: true };
+    const now = Date.now();
+    await noteApprovalCard('redraw-chat', true, 'session', deps, now, first);
+    const sent = requestApprovalAnswer('redraw-chat', first.id, 'allow', now + 1, 'blanket');
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    expect(settleApprovalAnswer('redraw-chat', sent.token, 'clicked')).toBe(true);
+    const redraw = { ...first, id: 'redraw-card-2' };
+    await noteApprovalCard('redraw-chat', true, 'session', deps, now + 2, redraw);
+    expect(requestApprovalAnswer('redraw-chat', redraw.id, 'allow', now + 3, 'blanket').ok).toBe(false);
   });
 
   it('writes the row at once, notices once after the grace, and rewrites the row when answered', async () => {
@@ -55,11 +90,91 @@ describe('approval card episodes', () => {
     expect(deps.notices).toEqual([]);
     await noteApprovalCard('chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
     await noteApprovalCard('chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS + 10_000);
+    routeApprovalCard('chat', null, 'ceo', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS + 10_000);
     expect(deps.notices).toEqual(['session']);
     expect(deps.rows).toHaveLength(1);
     await noteApprovalCard('chat', false, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS + 20_000);
     expect(approvalCardWaiting('chat', 1_000 + APPROVAL_NOTICE_GRACE_MS + 20_000)).toBe(false);
     expect(deps.rows[1]).toEqual(['session', deps.rows[0]![1], APPROVAL_ANSWERED_TEXT, { seq: 7, time: 1 }]);
+  });
+
+  it('FAIL-FIRST: does not notify before COO/CEO ownership has been resolved', async () => {
+    const card = { id: 'card-routing-first', lines: ['Synthetic tool approval'], allow: true };
+    await noteApprovalCard('routed-chat', true, 'session', deps, 1_000, card);
+    await noteApprovalCard('routed-chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS, card);
+    expect(deps.notices).toEqual([]);
+  });
+
+  it('routes COO-safe cards to the chat indicator only, never to desktop or outbound channels', async () => {
+    const outbound: unknown[] = [];
+    deps.outbound = notice => { outbound.push(notice); };
+    const card = { id: 'coo-safe-card', lines: ['Synthetic safe tool'], allow: true };
+    await noteApprovalCard('coo-chat', true, 'coo-session', deps, 1_000, card);
+    routeApprovalCard('coo-chat', card.id, 'coo-auto-approve', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
+    expect(approvalWaitingChats(31_000)).toContain('coo-chat');
+    expect(approvalNoticeChats(31_000)).toEqual([]);
+    expect(deps.notices).toEqual([]);
+    expect(outbound).toEqual([]);
+  });
+
+  it('fails closed when a new approval poll lacks card facts and rejects the previous identity', async () => {
+    const card = { id: 'verified-card-one', lines: ['Safe synthetic tool'], allow: true };
+    await noteApprovalCard('missing-chat', true, 'missing-session', deps, 1_000, card);
+    routeApprovalCard('missing-chat', card.id, 'coo-auto-approve', deps, 1_001);
+    const answer = requestApprovalAnswer('missing-chat', card.id, 'allow', 1_010);
+    expect(answer.ok).toBe(true);
+    await noteApprovalCard('missing-chat', true, 'missing-session', deps, 1_020, null);
+    expect(approvalCardView('missing-chat', 1_020)).toBeNull();
+    expect(approvalAnswerFor('missing-chat', 1_021)).toBeNull();
+    expect(approvalCardWaiting('missing-chat', 1_022)).toBe(true);
+    routeApprovalCard('missing-chat', card.id, 'coo-auto-approve', deps, 31_000);
+    expect(approvalNoticeChats(31_000)).toEqual([]);
+    routeApprovalCard('missing-chat', null, 'ceo', deps, 31_000);
+    expect(approvalNoticeChats(31_000)).toEqual([{ conversationId: 'missing-chat', sessionId: 'missing-session', cardId: null }]);
+  });
+
+  it('attempts the desktop notifier only once even when it returns false after sending to phone', async () => {
+    const calls: string[] = [];
+    deps.notify = id => { calls.push(id); return false; };
+    const card = { id: 'phone-card-one', lines: ['Review synthetic operation'], allow: true };
+    await noteApprovalCard('phone-chat', true, 'phone-session', deps, 1_000, card);
+    for (const now of [31_000, 32_000, 33_000]) routeApprovalCard('phone-chat', card.id, 'ceo', deps, now);
+    expect(calls).toEqual(['phone-session']);
+  });
+
+  it('routes CEO cards once, groups through the notice projection and does not replay outbound', async () => {
+    const outbound: unknown[] = [];
+    deps.outbound = notice => { outbound.push(notice); };
+    const card = { id: 'ceo-card', lines: ['Synthetic CEO review'], allow: true };
+    await noteApprovalCard('ceo-chat', true, 'ceo-session', deps, 1_000, card);
+    routeApprovalCard('ceo-chat', card.id, 'ceo', deps, 31_000);
+    routeApprovalCard('ceo-chat', card.id, 'ceo', deps, 32_000);
+    expect(approvalNoticeChats(32_000)).toEqual([{ conversationId: 'ceo-chat', sessionId: 'ceo-session', cardId: card.id }]);
+    expect(deps.notices).toEqual(['ceo-session']);
+    expect(outbound).toHaveLength(1);
+    expect(outbound[0]).toMatchObject({ event: 'approval-pending', dedupeKey: expect.stringMatching(/^ceo-chat:ceo-card:[a-f0-9]{16}$/) });
+  });
+
+  it('routes held cards to one desktop cue without duplicating the COO reason-bearing outbound', async () => {
+    const outbound: unknown[] = [];
+    deps.outbound = notice => { outbound.push(notice); };
+    const card = { id: 'held-card', lines: ['Synthetic held risk'], allow: true };
+    await noteApprovalCard('held-chat', true, 'held-session', deps, 1_000, card);
+    routeApprovalCard('held-chat', card.id, 'held', deps, 31_000);
+    expect(approvalNoticeChats(31_000)).toHaveLength(1);
+    expect(deps.notices).toEqual(['held-session']);
+    expect(outbound).toEqual([]);
+    routeApprovalCard('held-chat', card.id, 'held', deps, 32_000);
+    expect(deps.notices).toHaveLength(1);
+  });
+
+  it('keeps answered/none cards out of the CEO notice projection', async () => {
+    const card = { id: 'none-card', lines: ['Synthetic answered card'], allow: true };
+    await noteApprovalCard('none-chat', true, 'none-session', deps, 1_000, card);
+    routeApprovalCard('none-chat', card.id, 'none', deps, 31_000);
+    expect(approvalWaitingChats(31_000)).toContain('none-chat');
+    expect(approvalNoticeChats(31_000)).toEqual([]);
+    expect(deps.notices).toEqual([]);
   });
 
   it('does not close and reopen one unresolved approval on short missing-card polls', async () => {
@@ -110,6 +225,7 @@ describe('approval card episodes', () => {
     const card = { id: 'node-1', lines: ['Allow ChatGPT to use Chat On Steroids Core?', 'Start a worker.'], allow: true };
     await noteApprovalCard('chat', true, 'session', deps, 1_000, card);
     await noteApprovalCard('chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS, card);
+    routeApprovalCard('chat', card.id, 'ceo', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
     expect(deps.notices).toEqual(['session']);
     await noteApprovalCard('chat', false, 'session', deps, 40_000);
     await noteApprovalCard('chat', true, 'session', deps, 40_000 + APPROVAL_GONE_MS - 1, { ...card, id: 'node-2' });
@@ -268,10 +384,10 @@ describe('approval card episodes', () => {
     expect(approvalCardWaiting('worker-chat', end)).toBe(true);
     expect(approvalWaitingChats(end)).toEqual(['worker-chat']);
     expect(approvalCardView('worker-chat', end)?.id).toBe('node-2');
-    // One episode, one row that ends saying waiting, one notice.
+    // One episode and one row. No notification without a routed CEO decision.
     expect(new Set(deps.rows.map(row => row[1])).size).toBe(1);
     expect(deps.rows.at(-1)![2]).toBe(APPROVAL_WAITING_TEXT);
-    expect(deps.notices).toEqual(['worker-session']);
+    expect(deps.notices).toEqual([]);
     expect(logs.filter(line => line.includes('waits for the user'))).toHaveLength(1);
     expect(logs.filter(line => line.includes('redrawn, not answered'))).toHaveLength(0);
   });
@@ -282,6 +398,7 @@ describe('approval card episodes', () => {
     const card = { id: 'node-1', lines: ['Allow ChatGPT to use Chat Marks Core?', 'Write one file.'], allow: true };
     await noteApprovalCard('chat', true, 'session', deps, 1_000, card);
     await noteApprovalCard('chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS, card);
+    routeApprovalCard('chat', card.id, 'ceo', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
     expect(deps.notices).toEqual(['session']);
     let release!: () => void;
     const slow = new Promise<void>(resolve => { release = resolve; });
@@ -297,18 +414,22 @@ describe('approval card episodes', () => {
     expect(deps.notices).toEqual(['session']);
   });
 
-  it('tries the desktop notice again while the window had focus and showed none', async () => {
-    // A focused window showing another chat got no notice, and none ever came after it lost focus.
+  it('does not retry the notifier after the focused window has already sent phone push', async () => {
     let focused = true;
-    deps.notify = sessionId => { if (focused) return false; deps.notices.push(sessionId); return true; };
+    let phoneCalls = 0;
+    deps.notify = sessionId => { phoneCalls++; if (focused) return false; deps.notices.push(sessionId); return true; };
     await noteApprovalCard('chat', true, 'session', deps, 1_000);
     await noteApprovalCard('chat', true, 'session', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
+    routeApprovalCard('chat', null, 'ceo', deps, 1_000 + APPROVAL_NOTICE_GRACE_MS);
     await noteApprovalCard('chat', true, 'session', deps, 3_000 + APPROVAL_NOTICE_GRACE_MS);
+    routeApprovalCard('chat', null, 'ceo', deps, 3_000 + APPROVAL_NOTICE_GRACE_MS);
     expect(deps.notices).toEqual([]);
     focused = false;
     await noteApprovalCard('chat', true, 'session', deps, 5_000 + APPROVAL_NOTICE_GRACE_MS);
     await noteApprovalCard('chat', true, 'session', deps, 7_000 + APPROVAL_NOTICE_GRACE_MS);
-    expect(deps.notices).toEqual(['session']);
+    routeApprovalCard('chat', null, 'ceo', deps, 7_000 + APPROVAL_NOTICE_GRACE_MS);
+    expect(deps.notices).toEqual([]);
+    expect(phoneCalls).toBe(1);
   });
 });
 
@@ -370,6 +491,64 @@ describe('answering the card from the app', () => {
     resetApprovalWaits();
     deps = { record: async () => ({ seq: 1, time: 1 }), notify: () => undefined, log: () => undefined };
   });
+  it('deduplicates repeated CEO clicks across remounted, truncated worker cards', async () => {
+    const now = Date.now();
+    const clipped = { id: 'worker-render-1', allow: true, complete: false,
+      lines: ['Chat Marks Core', 'Permitir usar o conector?', 'Finaliza um worker e envia um relatório ' + 'x'.repeat(255)] };
+    expect(approvalActionKey(clipped)).toBeNull();
+    await noteApprovalCard('worker', true, 'worker-session', deps, now, clipped);
+    const first = requestApprovalAnswer('worker', clipped.id, 'allow', now + 1);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect(settleApprovalAnswer('worker', first.token, 'clicked')).toBe(true);
+    for (let step = 2; step < 12; step++) {
+      const replacement = { ...clipped, id: `worker-render-${step}` };
+      await noteApprovalCard('worker', true, 'worker-session', deps, now + step * 180, replacement);
+      expect(requestApprovalAnswer('worker', replacement.id, 'allow', now + step * 180 + 1))
+        .toEqual({ ok: false, error: 'answer_pending' });
+    }
+    expect(requestApprovalAnswer('worker', 'worker-render-11', 'allow', now + 20_000))
+      .toEqual({ ok: false, error: 'answer_pending' });
+  });
+  it('never matches different actions by prose, and separates verified host dismissals', async () => {
+    const now = Date.now();
+    const c = { id: 'verified-one', allow: true, complete: true,
+      lines: ['Chat Marks Core (marcos)', 'Tool: exec_command', 'cmd: git status'],
+      raw: '{"cmd":"git status","workdir":"/repo/a"}' };
+    expect(approvalActionKey(c)).toBe(approvalActionKey({ ...c, id: 'verified-two' }));
+    expect(approvalActionKey(c)).not.toBe(approvalActionKey({ ...c, lines: [...c.lines, 'Summary changed'] }));
+    expect(approvalActionKey(c)).not.toBe(approvalActionKey({ ...c, raw: '{"cmd":"git status","workdir":"/repo/b"}' }));
+    expect(approvalActionKey({ ...c, raw: undefined })).toBeNull();
+    expect(approvalActionKey({ ...c, lines: ['Chat Marks Core (marcos)', 'Tool: exec_command', 'cmd: rm -rf /'] })).toBeNull();
+    expect(approvalActionKey({ ...c, lines: ['Other Connector', 'Tool: exec_command', 'cmd: git status'] })).toBeNull();
+    const first = { ...c, complete: false };
+    expect(approvalActionKey(first)).toBeNull();
+    await noteApprovalCard('independent', true, 'session', deps, now, c);
+    const answer = requestApprovalAnswer('independent', c.id, 'allow', now + 1);
+    if (!answer.ok) throw new Error('missing initial consent');
+    expect(settleApprovalAnswer('independent', answer.token, 'dismissed')).toBe(true);
+    await noteApprovalCard('independent', false, 'session', deps, now + 2);
+    await noteApprovalCard('independent', true, 'session', deps, now + 3, { ...c, id: 'verified-two' });
+    expect(requestApprovalAnswer('independent', 'verified-two', 'allow', now + 4).ok).toBe(true);
+  });
+
+  it('never retries Allow after a different complete raw payload or workdir with the same command', async () => {
+    const now = Date.now();
+    const first = { id: 'workdir-a', allow: true, complete: true,
+      lines: ['Chat Marks Core (marcos)', 'Tool: exec_command', 'cmd: git status'],
+      raw: '{"cmd":"git status","workdir":"/repo/a"}' };
+    await noteApprovalCard('different-workdir', true, 'session-a', deps, now, first);
+    const answer = requestApprovalAnswer('different-workdir', first.id, 'allow', now + 1);
+    expect(answer.ok).toBe(true);
+    if (!answer.ok) return;
+    expect(approvalAnswerFor('different-workdir', now + 2)?.token).toBe(answer.token);
+    expect(settleApprovalAnswer('different-workdir', answer.token, 'card_changed')).toBe(true);
+    const other = { ...first, id: 'workdir-b', raw: '{"cmd":"git status","workdir":"/repo/b"}' };
+    await noteApprovalCard('different-workdir', true, 'session-a', deps, now + 4_000, other);
+    expect(approvalAnswerFor('different-workdir', now + 4_001)).toBeNull();
+    expect(approvalCardView('different-workdir', now + 4_001)?.answer).toBeNull();
+    expect(requestApprovalAnswer('different-workdir', other.id, 'allow', now + 4_002).ok).toBe(true);
+  });
 
   it('publishes the first card before the initial session-list update, so approval works without opening chat', async () => {
     const snapshots: Array<ReturnType<typeof approvalCardView>> = [];
@@ -396,6 +575,32 @@ describe('answering the card from the app', () => {
     expect(requestApprovalAnswer('chat', 'first-card', 'allow', 1_060)).toEqual({ ok: false, error: 'card_changed' });
   });
 
+  it('FAIL-FIRST: invalidates an answer when the same card id changes words or Allow capability', async () => {
+    const original = card('same-dom-id');
+    await noteApprovalCard('chat', true, 'session', deps, 1_000, original);
+    const answer = requestApprovalAnswer('chat', original.id, 'allow', 1_010);
+    if (!answer.ok) throw new Error('initial answer not filed');
+    await noteApprovalCard('chat', true, 'session', deps, 1_020,
+      { ...original, lines: [...original.lines, 'Different operation'] });
+    expect(approvalAnswerFor('chat', 1_030)).toBeNull();
+    expect(approvalDecisionStatus('chat', original.id, 1_030)).toBe('card_changed');
+    const replacement = { ...original, allow: false };
+    await noteApprovalCard('chat', true, 'session', deps, 1_040, replacement);
+    expect(approvalCardView('chat', 1_040)).toMatchObject({ id: original.id, allow: false, answer: null });
+    expect(requestApprovalAnswer('chat', original.id, 'allow', 1_050).ok).toBe(false);
+  });
+
+  it('FAIL-FIRST: clears the last readable card when the page reports an unreadable waiting card', async () => {
+    const original = card('readable-card');
+    await noteApprovalCard('chat', true, 'worker-session', deps, 1_000, original);
+    const answer = requestApprovalAnswer('chat', original.id, 'allow', 1_010);
+    if (!answer.ok) throw new Error('initial card missing');
+    await noteApprovalCard('chat', true, 'worker-session', deps, 1_050, null);
+    expect(approvalCardView('chat', 1_060)).toBeNull();
+    expect(approvalAnswerFor('chat', 1_060)).toBeNull();
+    expect(approvalDecisionStatus('chat', original.id, 1_060)).toBe('card_changed');
+  });
+
   it('isolates concurrent worker approvals, refusals, reconnection and cancellation', async () => {
     const a = card('worker-a'), b = card('worker-b');
     await Promise.all([
@@ -406,16 +611,17 @@ describe('answering the card from the app', () => {
     const second = requestApprovalAnswer('chat-b', b.id, 'allow', 1_100);
     if (!first.ok || !second.ok) throw new Error('Concurrent requests were not created');
     expect(requestApprovalAnswer('chat-a', a.id, 'allow', 1_150)).toEqual({ ok: false, error: 'answer_pending' });
+    expect(approvalAnswerFor('chat-a', 1_200)?.token).toBe(first.token);
     expect(approvalAnswerFor('chat-b', 1_200)?.token).toBe(second.token);
     expect(settleApprovalAnswer('chat-a', second.token, 'dismissed')).toBe(false);
     expect(settleApprovalAnswer('chat-a', first.token, 'dismissed')).toBe(true);
     await noteApprovalCard('chat-a', false, 'session-a', deps, 1_300);
     expect(approvalAnswerFor('chat-a', 1_310)).toBeNull();
-    expect(approvalAnswerFor('chat-b', 1_310)?.token).toBe(second.token);
-    // A reconnect sees the same pending request, never an additional consent.
+    expect(approvalAnswerFor('chat-b', 1_310)).toBeNull();
+    // A reconnect sees the same pending request but never receives the already-exposed token again.
     await noteApprovalCard('chat-b', true, 'session-b', deps, 1_400, b);
-    expect(approvalAnswerFor('chat-b', 1_410)?.token).toBe(second.token);
-    // The page disappears before delivery: a later session cannot inherit that answer.
+    expect(approvalAnswerFor('chat-b', 1_410)).toBeNull();
+    // A new page/session cannot inherit the prior delivery after the wait is reset.
     resetApprovalWaits();
     await noteApprovalCard('chat-b', true, 'session-b', deps, 2_000, card('new-session-card'));
     expect(approvalAnswerFor('chat-b', 2_010)).toBeNull();
@@ -430,6 +636,7 @@ describe('answering the card from the app', () => {
     expect(asked).toMatchObject({ ok: true });
     const token = asked.ok ? asked.token : '';
     expect(approvalAnswerFor('chat', 1_200)).toEqual({ token, cardId: 'c1', choice: 'deny' });
+    expect(approvalAnswerFor('chat', 1_201)).toBeNull();
     // A second click while the first is on its way changes nothing.
     expect(requestApprovalAnswer('chat', 'c1', 'allow', 1_300)).toEqual({ ok: false, error: 'answer_pending' });
     expect(settleApprovalAnswer('chat', 'not-the-token', 'clicked')).toBe(false);

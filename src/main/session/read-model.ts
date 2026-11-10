@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { primeForOwnedConversation } from '../agents.js';
-import { approvalWaitingChats } from '../approval-wait.js';
+import { approvalNoticeChats, approvalWaitingChats } from '../approval-wait.js';
 import { recoveryStoppedChats, sessionActivityExpiresAt } from '../bridge.js';
 import { getConfig } from '../config.js';
 import { tokenPressure } from '../../shared/session.js';
@@ -8,7 +8,7 @@ import { listInputs } from './input.js';
 import { activeSessionId } from './recorder.js';
 import { blockedChatIds } from './blocked-chats.js';
 import { trustedChatIds } from './trusted-chats.js';
-import { findSessionByConversation, getSession, getSessionOrNullIfMissing, listSessionPage, readEvents, readRecentEvents } from './store.js';
+import { findSessionByConversation, getSession, listSessionPage, readEvents, readRecentEvents } from './store.js';
 import type { SessionListCursor } from './store.js';
 import type { SessionEventKind, SessionSummary } from '../../shared/session.js';
 
@@ -62,11 +62,13 @@ export async function readSessionList(options: { cursor?: SessionListCursor; lim
     // not belong in any session's meta.json. It rides the list for the same reason
     // `activeId` and `pressure` do — one paint, one round trip.
     blocked: blockedChatIds(),
-    // Two more per-chat states the main process alone holds, keyed the same way. `approval` is
-    // the recovery hold's own freshness rule (approval-wait.ts); `recoveryStopped` is exactly the
+    // Live per-chat states the main process alone holds, keyed the same way. `approval` is
+    // the recovery hold's own freshness rule; `approvalNotice` is only the CEO/held projection,
+    // and `recoveryStopped` is exactly the
     // chats whose recovery countdown reads `pickup-stopped`, asked only of sessions with a durable
     // stop mark, so a list with none costs nothing.
     approval: approvalWaitingChats(),
+    approvalNotice: approvalNoticeChats(),
     recoveryStopped: await recoveryStoppedChats(inputs),
     // Explicit roots only. Renderer projects committed resume lineage from each returned summary;
     // keeping the roots here avoids copying derived trust into a second authority surface.
@@ -86,9 +88,7 @@ export async function readSessionEvents(
   id: string,
   options: { from?: number; before?: number; after?: number; limit?: number; kinds?: readonly SessionEventKind[] }
 ) {
-  // A missing directory is a confirmed deletion. An existing directory whose metadata cannot
-  // be read is an IPC failure, not permission to tell the renderer that the chat disappeared.
-  const summary = await getSessionOrNullIfMissing(id);
+  const summary = await getSession(id);
   if (!summary) return null;
   // The renderer draws a timeline, not the whole log: the tail is what matters and
   // the rest stays one click away rather than being pushed over IPC every refresh.

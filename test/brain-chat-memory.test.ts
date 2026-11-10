@@ -15,6 +15,7 @@ const ledger = vi.hoisted(() => ({ storedChatRecord: vi.fn() }));
 vi.mock('../src/main/agent-engine/ledger.js', () => ledger);
 const settings = vi.hoisted(() => ({ value: { chatgptTools: false, apiChatTools: false, enginesEnabled: false, askBeforeSaving: true } }));
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => settings.value, setBrainSettings: vi.fn() }));
+vi.mock('../src/main/brain/agent-identity.js', () => ({ brainAgentForChat: async () => null, brainAgentKind: () => 'decision' }));
 const brain = vi.hoisted(() => ({ saved: [] as unknown[] }));
 vi.mock('../src/main/brain/store.js', () => ({
   brainSave: vi.fn(async (input: Record<string, unknown>) => { brain.saved.push(input); return { id: '00000000-0000-4000-8000-000000000001', ...input }; }),

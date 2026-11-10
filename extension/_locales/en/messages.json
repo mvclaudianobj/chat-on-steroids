@@ -738,13 +738,13 @@
     "message": "Writing…"
   },
   "extension_action_title": {
-    "message": "Chat Marks"
+    "message": "Chat On Steroids"
   },
   "extension_description": {
-    "message": "Connects ChatGPT to Chat Marks and controls browser tabs in the background with DOM, screenshots and developer tools."
+    "message": "Connects ChatGPT to Chat On Steroids and controls browser tabs in the background with DOM, screenshots and developer tools."
   },
   "extension_name": {
-    "message": "Chat Marks browser extension"
+    "message": "Chat On Steroids browser extension"
   },
   "popup_advanced": {
     "message": "Advanced"
@@ -882,10 +882,10 @@
     "message": "pending"
   },
   "popup_pipeline_call_fallback_many": {
-    "message": "The app could not place $1 calls by request ID: $2"
+    "message": "The app could not place $1 calls by request id. Used instead: $2."
   },
   "popup_pipeline_call_fallback_one": {
-    "message": "The app could not place a call by request ID: $1"
+    "message": "The app could not place a call by request id. Used instead: $1."
   },
   "popup_pipeline_delivery_blocked": {
     "message": "Delivery is blocked until the app is connected and protocol compatibility is confirmed."
@@ -948,7 +948,7 @@
     "message": "Session capture"
   },
   "popup_secure_storage_unavailable": {
-    "message": "Secure credential storage is unavailable. Open Chat Marks for setup instructions."
+    "message": "Secure credential storage is unavailable. Open Chat On Steroids for setup instructions."
   },
   "popup_sent_to_app": {
     "message": "Sent to app"
@@ -1038,7 +1038,7 @@
     "message": "Try again"
   },
   "popup_version_mismatch_help": {
-    "message": "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat Marks and load that folder. Reload ChatGPT tabs when their active work is finished."
+    "message": "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat On Steroids and load that folder. Reload ChatGPT tabs when their active work is finished."
   },
   "popup_yes": {
     "message": "yes"
@@ -1170,7 +1170,7 @@
     "message": "Transfer failed. Start sign-in again from CoS."
   },
   "popup_app_not_running_help": {
-    "message": "Make sure Chat Marks is open on this computer. The extension connects on its own."
+    "message": "Make sure Chat On Steroids is open on this computer. The extension connects on its own."
   },
   "content_bootstrap_composer_never_ready": {
     "message": "ChatGPT never exposed a usable composer for bootstrap"
@@ -1206,7 +1206,7 @@
     "message": "$1 held in page"
   },
   "popup_pipeline_call_fallback_many__one": {
-    "message": "The app could not place $1 calls by request ID: $2"
+    "message": "The app could not place $1 call by request id. Used instead: $2."
   },
   "popup_pipeline_request_id_matched_many__one": {
     "message": "$1 request ID matched to recorded tool activity."
@@ -1268,13 +1268,13 @@
   "content_task_waiting_app": {
     "message": "Waiting for Chat Marks to answer."
   },
+  "content_revival_draft_appeared": {
+    "message": "Something was typed in the chat while the worker's wake was getting ready, so the wake did not replace it."
+  },
   "content_goal_wait_slots": {
     "message": "Waiting for a free slot (Chats working at once)"
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT asked to slow down · waits until it says"
-  },
-  "content_revival_draft_appeared": {
-    "message": "Something was typed in the chat while the worker's wake was getting ready, so the wake did not replace it."
   }
 }

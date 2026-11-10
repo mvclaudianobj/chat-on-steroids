@@ -2,6 +2,15 @@ export const NOTIFICATION_CHANNELS = ['smtp', 'telegram', 'whatsapp-web', 'whats
 export type NotificationChannel = typeof NOTIFICATION_CHANNELS[number];
 export const NOTIFICATION_EVENTS = ['turn-completed', 'turn-failed', 'approval-pending', 'module-update', 'app-release'] as const;
 export type NotificationEvent = typeof NOTIFICATION_EVENTS[number];
+export interface ApprovalNoticePolicy {
+  /** Explicit opt-in: when off, approval notices retain their existing delivery behavior. */
+  enabled: boolean;
+  windowSeconds: number;
+  perDestinationMinutes: number;
+  dailyCap: number;
+  suppressWhenVisible: boolean;
+  quietMode: boolean;
+}
 export interface NotificationChannelSettings {
   enabled: boolean;
   events: Record<NotificationEvent, boolean>;
@@ -15,6 +24,7 @@ export interface NotificationCenterSettings {
   channels: Record<NotificationChannel, NotificationChannelSettings>;
   throttleMinutes: number;
   batchWindowSeconds: number;
+  approvalNotices: ApprovalNoticePolicy;
 }
 export interface NotificationCenterView {
   settings: NotificationCenterSettings;

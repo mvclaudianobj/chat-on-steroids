@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 /**
  * Chat Marks API chats in the normal chat screen. An API chat is an ordinary session: the
  * sidebar lists it and the timeline paints its events. This module owns only what differs:
@@ -11,15 +12,20 @@
  * attached offers "Close the terminal and continue here" instead of only refusing the send.
  */
 import type { AppApi } from '../preload/index.js';
-import { isApiConversationId, type ApiChatApprovalDecision, type ApiChatApprovalMode, type ApiChatEffort, type ApiChatModel, type ApiChatView } from '../shared/api-chat.js';
+import { isApiConversationId, API_CHAT_APPROVAL_MODES, API_CHAT_EFFORTS, CODEX_PERMISSION_MODES, type ApiChatApprovalDecision, type ApiChatApprovalMode, type ApiChatEffort, type ApiChatModel, type ApiChatView, type CodexPermissionMode } from '../shared/api-chat.js';
 import {
-  AGENT_ENGINE_IDS, AGENT_ENGINE_LABELS, DEFAULT_AGENT_ENGINE, DEFAULT_AGENT_ENGINE_ROUTE, ENGINE_TERMINAL_OPEN_ELSEWHERE, ENGINE_TERMINAL_OPEN_IN_APP,
+  AGENT_ENGINE_IDS, AGENT_ENGINE_LABELS, AGENT_ENGINE_ROUTES, DEFAULT_AGENT_ENGINE, DEFAULT_AGENT_ENGINE_ROUTE, ENGINE_TERMINAL_OPEN_ELSEWHERE, ENGINE_TERMINAL_OPEN_IN_APP,
   ROUTED_AGENT_ENGINES, type AgentEngineId, type AgentEngineInfo, type AgentEngineRoute, type AgentEngineTerminalMode
 } from '../shared/agent-engine.js';
 import { setIcon, toast } from './dom.js';
 import { chatTypeIcon, chatTypeMark, chatTypeOf } from './chat-types.js';
 import { t, ui } from './i18n.js';
+import type { MixedRuntimeView, MixedSwitchResult } from '../shared/mixed-runtime.js';
+import { MIXED_DEFAULT_ORDER, type MixedModeChat, type MixedModeEngine, type MixedModeStep } from '../shared/mixed-mode.js';
 import type { RowMenuItem } from './row-menu.js';
+import { createSlashMenu } from './slash-menu.js';
+import { isSlashCommandText } from '../shared/slash-commands.js';
+import type { AutomationView } from '../shared/cli-automation.js';
 
 export interface ApiChatUiHooks {
   showTab(name: string): void;
@@ -70,7 +76,7 @@ const routeLong = (route: AgentEngineRoute): string => route === 'router' ? t('V
 /** New chat's engine item ids: their own namespace, never a terminal module's (`new-terminal-<id>`). */
 export const engineMenuAction = (id: AgentEngineId): string => `new-chat-engine-${id}`;
 
-export interface OfferedEngine { id: AgentEngineId; available: boolean; detail: string }
+export interface OfferedEngine { id: AgentEngineId; available: boolean; detail: string; router?: boolean }
 
 /**
  * The engines New chat lists, in the registry's fixed order: every one whose module is enabled
@@ -83,7 +89,7 @@ export function offeredEngines(list: unknown): OfferedEngine[] {
     if (!item || typeof item.id !== 'string' || !AGENT_ENGINE_IDS.includes(item.id) || item.hidden === true) continue;
     const available = item.available === true;
     if (!available && item.enabled !== true) continue;
-    byId.set(item.id, { id: item.id, available, detail: typeof item.detail === 'string' ? item.detail.slice(0, 200) : '' });
+    byId.set(item.id, { id: item.id, available, detail: typeof item.detail === 'string' ? item.detail.slice(0, 200) : '', ...(item.router === true ? { router: true } : {}) });
   }
   return AGENT_ENGINE_IDS.flatMap(id => byId.get(id) ?? []);
 }
@@ -141,6 +147,13 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     ui(option, 'textContent', text);
     approval.append(option);
   }
+  const claudeNativeLoop = document.createElement('button');
+  claudeNativeLoop.id = 'apiChatClaudeNativeLoop';
+  claudeNativeLoop.type = 'button';
+  claudeNativeLoop.className = 'btn';
+  claudeNativeLoop.hidden = true;
+  claudeNativeLoop.setAttribute('aria-pressed', 'false');
+  ui(claudeNativeLoop, 'title', () => t('Claude native /loop runs scheduled tasks only while Chat Marks remains open. It can consume usage. This is separate from Chat Marks Goal/Loop.'));
   // Engines with a terminal: Codex and OpenCode attach their TUI live to the same session,
   // Claude Code hands its session over. One button; its wording and whether it waits for the turn follow the mode.
   const terminal = document.createElement('button');
@@ -207,7 +220,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   ui(directLogout, 'textContent', () => t('Sign out'));
   directLogout.addEventListener('click', () => void (async () => {
     const engine = engineOf();
-    if ((engine !== 'claude' && engine !== 'codex') || !window.confirm(t('Sign out of the direct CLI account?'))) return;
+    if ((engine !== 'claude' && engine !== 'codex') || !await askConfirm(t('Confirm'), t('Sign out of the direct CLI account?'))) return;
     const result = await api.cliCreateSession(engine, null, engine === 'claude' ? 'claude-logout' : 'codex-logout');
     if (result.ok) await hooks.openCliSession?.(result.data.id); else toast(t(result.error));
   })());
@@ -219,7 +232,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   routeNotice.className = 'api-chat-route-notice';
   routeNotice.setAttribute('role', 'status');
   routeNotice.hidden = true;
-  controls.append(route, model, effort, approval, terminal, claudeLogin, directAccountStatus, directLoginAgain, directLogout);
+  controls.append(route, model, effort, approval, claudeNativeLoop, terminal, claudeLogin, directAccountStatus, directLoginAgain, directLogout);
 
   // The paused call of the running turn: tool, readable arguments and the three answers.
   const card = document.createElement('section');
@@ -246,7 +259,17 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     button.addEventListener('click', () => void decide(decision));
     return button;
   };
-  actions.append(answer('approve', () => t('Approve'), true), answer('deny', () => t('Deny')), answer('always', () => t('Approve and don\'t ask again in this chat')));
+  const alwaysAnswer = answer('always', () => t('Approve and don\'t ask again in this chat'));
+  const prefixAnswer = answer('prefix', () => t('Approve this command family for the session'));
+  alwaysAnswer.addEventListener('click', event => { if (engineOf() === 'claude') { event.stopImmediatePropagation(); event.preventDefault(); } }, { capture: true });
+  actions.append(answer('approve', () => t('Approve'), true), answer('deny', () => t('Deny')), alwaysAnswer, prefixAnswer);
+  const revokePrefixes = document.createElement('button');
+  revokePrefixes.id = 'apiChatRevokeCodexPrefixes';
+  revokePrefixes.type = 'button';
+  revokePrefixes.className = 'btn';
+  ui(revokePrefixes, 'textContent', () => t('Revoke command permissions for this session'));
+  revokePrefixes.hidden = true;
+  controls.append(revokePrefixes);
   // A send refused because the chat's hand-over terminal is attached: the explicit way back.
   const takeBack = document.createElement('section');
   takeBack.className = 'api-chat-approval api-chat-take-back';
@@ -273,6 +296,54 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   head.append(cardTitle, cardTool);
   card.append(head, cardSummary, cardFiles, actions);
   ui(cardTitle, 'textContent', () => t('Approve this action?'));
+  // Goal / Loop / Schedule of this chat (main/api-chat/automation.ts): kind and progress, state, next run, pause/resume and stop.
+  const automationBar = document.createElement('div');
+  automationBar.id = 'apiChatAutomation';
+  automationBar.className = 'api-chat-automation';
+  automationBar.hidden = true;
+  const automationText = document.createElement('span');
+  automationText.className = 'api-chat-automation-text';
+  const automationToggle = document.createElement('button');
+  automationToggle.type = 'button';
+  automationToggle.className = 'btn';
+  const automationStop = document.createElement('button');
+  automationStop.type = 'button';
+  automationStop.className = 'btn';
+  ui(automationStop, 'textContent', () => t('Stop'));
+  automationBar.append(automationText, automationToggle, automationStop);
+  const automationHead = document.querySelector('.is-session .chat-head');
+  if (automationHead) automationHead.append(automationBar);
+  else if (composer) composer.before(automationBar);
+
+  const AUTOMATION_KIND = { goal: () => t('Goal'), loop: () => t('Loop'), schedule: () => t('Schedule') } as const;
+  const AUTOMATION_STATE = { active: () => t('Running'), paused: () => t('Paused'), done: () => t('Done'), stopped: () => t('Stopped') } as const;
+  function paintAutomation(): void {
+    const current = shownFor ? automation : null;
+    automationBar.hidden = !current;
+    if (!current) return;
+    const live = current.status === 'active' || current.status === 'paused';
+    const parts = [`${AUTOMATION_KIND[current.kind]()} ${Math.min(current.turns, current.maxTurns)}/${current.maxTurns}`, AUTOMATION_STATE[current.status]()];
+    if (live && current.nextRunAt) parts.push(t('Next: {0}', [new Date(current.nextRunAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })]));
+    if (current.queued) parts.push(t('{0} queued', [String(current.queued)]));
+    if (!live && current.reason) parts.push(t(current.reason));
+    else if (current.status === 'paused' && current.reason) parts.push(t(current.reason));
+    automationText.textContent = parts.join(' · ');
+    automationText.title = current.preview;
+    automationToggle.hidden = !live;
+    automationStop.hidden = !live;
+    ui(automationToggle, 'textContent', () => current.status === 'paused' ? t('Resume') : t('Pause'));
+  }
+  async function automationOp(op: 'pause' | 'resume' | 'stop'): Promise<void> {
+    const id = shownFor;
+    if (!id) return;
+    const reply = await api.apiChatAutomation(id, op).catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+    if (!reply.ok) { toast(t(reply.error)); return; }
+    automation = reply.data;
+    paintAutomation();
+  }
+  automationToggle.addEventListener('click', () => void automationOp(automation?.status === 'paused' ? 'resume' : 'pause'));
+  automationStop.addEventListener('click', () => void automationOp('stop'));
+
   // A row of the composer dock, like the queue and plan rows: directly above the composer.
   const dockBody = document.querySelector('#composerDock .composer-dock-body');
   if (dockBody) dockBody.append(card, takeBack, routeNotice);
@@ -309,9 +380,12 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   let terminalEngines = new Map<AgentEngineId, AgentEngineTerminalMode>();
   let shownFor: string | null = null;
   let view: ApiChatView | null = null;
-  /** Each engine's chat models, loaded once per engine and route (`codex:direct`, `cliproxy`). */
+  let slashList: ReturnType<typeof createSlashMenu> | null = null;
+  let automation: AutomationView | null = null;
+  /** Chat catalogs loaded once per engine and route (`codex:direct`, `cliproxy`), for owner and mixed steps. */
   const modelsBy = new Map<string, ApiChatModel[]>();
   const modelsLoading = new Set<string>();
+  const modelsUnavailable = new Set<string>();
   // Before the chat's view answers, the engine the chat list projected for it.
   const engineOf = (): AgentEngineId => view?.engine ?? (shownFor ? hooks.selectedChat?.()?.engine : undefined) ?? DEFAULT_AGENT_ENGINE;
   /** The chat's route; null for an engine without routes. */
@@ -319,6 +393,294 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   const modelsKey = (engine: AgentEngineId, chosen: AgentEngineRoute | null): string => chosen ? `${engine}:${chosen}` : engine;
   let busy = false;
   let answering = false;
+  // Mixed mode (2.1.49.3): every chat's header offers one compact button, and the configuration
+  // opens in a modal — a scrolling list of compact, collapsible steps between a sticky header and
+  // a sticky footer — instead of growing inside the chat screen. The header keeps only the
+  // indicator of the engine that answers this chat now. A ChatGPT web chat holds a list too.
+  const chatHeadBar = document.querySelector('.is-session .chat-head');
+  const mixedIndicator = document.createElement('span');
+  mixedIndicator.className = 'chat-mixed-indicator';
+  mixedIndicator.id = 'chatMixedIndicator';
+  mixedIndicator.setAttribute('role', 'status');
+  mixedIndicator.setAttribute('translate', 'no');
+  mixedIndicator.hidden = true;
+  const mixedButton = document.createElement('button');
+  mixedButton.type = 'button';
+  mixedButton.className = 'btn chat-mixed-button';
+  mixedButton.id = 'chatMixedMode';
+  mixedButton.setAttribute('aria-haspopup', 'dialog');
+  mixedButton.hidden = true;
+  chatHeadBar?.querySelector('#chatTitle')?.after(mixedIndicator, mixedButton);
+  if (!mixedIndicator.isConnected) chatHeadBar?.append(mixedIndicator, mixedButton);
+  /** The chat whose list the header shows: any chat, a ChatGPT web chat included. */
+  let mixedFor: string | null = null;
+  let mixedValue: MixedModeChat | null = null;
+  let mixedRuntime: MixedRuntimeView | null = null;
+  const refreshMixedRuntime = (chat: string): void => {
+    void (api.apiChatMixedRuntime?.(chat) ?? Promise.resolve({ ok: true as const, data: null })).then(reply => {
+      if (mixedFor === chat && reply.ok) { mixedRuntime = reply.data ?? null; renderMixed(); }
+    }).catch(() => undefined);
+  };
+  let mixedDialog: { dialog: HTMLDialogElement; render(): void } | null = null;
+  const mixedOwnerEngine = (): MixedModeEngine => shownFor ? engineOf() : 'chatgpt';
+  const mixedEngineLabel = (engine: MixedModeEngine): string => engine === 'chatgpt' ? t('ChatGPT web') : AGENT_ENGINE_LABELS[engine];
+  const mixedSwitchNotice = (runtime: MixedRuntimeView | null): string => runtime?.lastSwitch
+    ? `${t('Mixed mode switched from {0} to {1}.', [
+      mixedEngineLabel(runtime.lastSwitch.fromEngine as MixedModeEngine),
+      mixedEngineLabel(runtime.lastSwitch.toEngine as MixedModeEngine)
+    ])}${runtime.lastSwitch.trigger === 'failover' ? ` ${t('Mixed mode switched after an engine failure.')}` : ''}`
+    : runtime?.lastNotice ?? '';
+  const mixedCatalog = (engine: AgentEngineId, chosen: AgentEngineRoute | null): ApiChatModel[] => modelsBy.get(modelsKey(engine, chosen)) ?? [];
+  const mixedSelectable = (engine: AgentEngineId, chosen: AgentEngineRoute | null): ApiChatModel[] =>
+    mixedCatalog(engine, chosen).filter(item => item.modality === 'chat' && item.id.trim().toLowerCase() !== 'default');
+  const stepRoute = (step: MixedModeStep): AgentEngineRoute | null => step.engine !== 'chatgpt' && ROUTED_AGENT_ENGINES.has(step.engine) ? step.route ?? DEFAULT_AGENT_ENGINE_ROUTE : null;
+  const engineAvailable = (engine: MixedModeEngine): boolean => engine === 'chatgpt' || engines.some(item => item.id === engine && item.available);
+  const mixedStepRouterAvailable = (step: MixedModeStep): boolean =>
+    engines.some(item => item.id === step.engine && item.available && item.router === true);
+  const mixedStepHasCatalogModel = (step: MixedModeStep): boolean => {
+    if (step.engine === 'chatgpt') return true;
+    const chosen = stepRoute(step);
+    return engineAvailable(step.engine) && (chosen !== 'router' || mixedStepRouterAvailable(step)) &&
+      !!step.model && step.model.trim().toLowerCase() !== 'default' && mixedSelectable(step.engine, chosen).some(item => item.id === step.model);
+  };
+  /** Why the list cannot be turned on yet, in words; empty when it can. */
+  const mixedBlockReason = (value: MixedModeChat | null): string => {
+    if (!value?.steps.length) return t('Add at least one engine to the plan.');
+    for (const step of value.steps) {
+      if (step.engine === 'chatgpt') continue;
+      if (!engineAvailable(step.engine)) return `${mixedEngineLabel(step.engine)}: ${engines.find(item => item.id === step.engine)?.detail || t('Not installed or not enabled')}`;
+      if (!mixedStepHasCatalogModel(step)) return `${mixedEngineLabel(step.engine)}: ${t('Choose a model from each observed engine catalog before enabling mixed mode.')}`;
+    }
+    return '';
+  };
+  const mixedCanEnable = (value: MixedModeChat | null): boolean => mixedBlockReason(value) === '';
+  /** The default model of a step: the observed catalog's favorite, then its recent, then its first chat model. */
+  const defaultModelFor = (step: MixedModeStep): string | null => {
+    if (step.engine === 'chatgpt') return null;
+    const models = mixedSelectable(step.engine, stepRoute(step));
+    return (models.find(item => item.favorite) ?? models.find(item => item.recent) ?? models[0])?.id ?? null;
+  };
+  const newStep = (engine: MixedModeEngine): MixedModeStep =>
+    ({ id: crypto.randomUUID(), engine, model: null, effort: null, approval: 'ask', limits: { maxTurnsPerHour: null, maxTokensPerDay: null } }) as MixedModeStep;
+  /** Three default steps: the other main engines in a fixed order, never the chat's own, only those available now. */
+  const defaultMixed = (): MixedModeChat => {
+    const owner = mixedOwnerEngine();
+    const steps = MIXED_DEFAULT_ORDER.filter(engine => engine !== owner && engineAvailable(engine)).slice(0, 3).map(newStep);
+    return { enabled: false, steps: steps.length ? steps : [newStep(owner === 'chatgpt' ? 'chatgpt' : owner)] };
+  };
+  const paintMixedHead = (): void => {
+    const visible = !!mixedFor;
+    mixedButton.hidden = !visible;
+    mixedIndicator.hidden = !visible;
+    if (!visible) return;
+    const owner = mixedOwnerEngine();
+    const activeEngine = (mixedRuntime?.activeEngine ?? owner) as MixedModeEngine;
+    mixedIndicator.textContent = `${t('Active engine')}: ${mixedEngineLabel(activeEngine)}`;
+    mixedIndicator.title = mixedRuntime?.held ? t('A switch is held and needs your decision.') : mixedSwitchNotice(mixedRuntime);
+    const on = !!mixedValue?.enabled;
+    mixedButton.textContent = on ? t('Mixed mode on') : t('Enable mixed mode');
+    mixedButton.classList.toggle('is-on', on);
+    mixedButton.title = t('Mixed mode configuration');
+  };
+  const renderMixed = (): void => { paintMixedHead(); mixedDialog?.render(); };
+  function openMixedDialog(): void {
+    const chat = mixedFor;
+    if (!chat || mixedDialog) return;
+    const draft: MixedModeChat = mixedValue ? JSON.parse(JSON.stringify(mixedValue)) as MixedModeChat : defaultMixed();
+    /** Steps whose model is still the engine's default: filled in once that engine's catalog is observed. */
+    const auto = new Set(mixedValue ? [] : draft.steps.map(step => step.id));
+    const expanded = new Set<string>();
+    const target: string = chat;
+    refreshMixedRuntime(target);
+    const dialog = document.createElement('dialog');
+    dialog.className = 'plugin-dialog mixed-mode-dialog';
+    dialog.setAttribute('aria-labelledby', 'mixedModeTitle');
+    const head = document.createElement('div'); head.className = 'plugin-dialog-head mixed-mode-head';
+    const heading = document.createElement('h2'); heading.id = 'mixedModeTitle'; heading.textContent = t('Mixed mode configuration');
+    const owner = document.createElement('p'); owner.className = 'mixed-mode-owner'; owner.setAttribute('role', 'status');
+    const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.id = 'mixedModeEnabled';
+    const enabledLabel = document.createElement('label'); enabledLabel.className = 'mixed-mode-enable';
+    enabledLabel.append(enabled, document.createTextNode(` ${t('Enable mixed mode')}`));
+    head.append(heading, owner, enabledLabel);
+    const body = document.createElement('div'); body.className = 'plugin-dialog-body mixed-mode-body';
+    const notice = document.createElement('p'); notice.className = 'mixed-mode-notice'; notice.setAttribute('role', 'status'); notice.setAttribute('aria-live', 'polite');
+    const unavailable = document.createElement('p'); unavailable.className = 'mixed-mode-unavailable';
+    const list = document.createElement('ol'); list.className = 'mixed-mode-steps';
+    // Runtime: the CEO authorizes the saved plan once, then a switch hands the chat over with the app's brief.
+    const runtimeBox = document.createElement('div'); runtimeBox.className = 'mixed-mode-runtime';
+    const runtimeStatus = document.createElement('p'); runtimeStatus.className = 'mixed-mode-runtime-status'; runtimeStatus.setAttribute('role', 'status'); runtimeStatus.setAttribute('aria-live', 'polite');
+    const runtimeActions = document.createElement('div'); runtimeActions.className = 'mixed-mode-runtime-actions';
+    runtimeBox.append(runtimeStatus, runtimeActions);
+    let runtimeResult = '';
+    const runtimeCall = async (action: () => Promise<{ ok: true; data: unknown } | { ok: false; error: string }> | undefined): Promise<void> => {
+      const reply = await (action() ?? Promise.resolve({ ok: false as const, error: 'Mixed mode is unavailable' })).catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      if (!reply.ok) { runtimeResult = t(reply.error); render(); return; }
+      const data = reply.data as { result?: MixedSwitchResult; view?: MixedRuntimeView | null } | MixedRuntimeView | null;
+      if (data && 'result' in data && data.result) {
+        mixedRuntime = data.view ?? null;
+        runtimeResult = data.result.ok ? mixedSwitchNotice(mixedRuntime) : t(data.result.reason);
+      } else mixedRuntime = (data as MixedRuntimeView | null) ?? null;
+      renderMixed();
+    };
+    body.append(notice, unavailable, runtimeBox, list);
+    const foot = document.createElement('div'); foot.className = 'mixed-mode-foot';
+    const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn'; cancel.textContent = t('Cancel');
+    const add = document.createElement('button'); add.type = 'button'; add.className = 'btn mixed-mode-add'; add.textContent = t('Add step');
+    const save = document.createElement('button'); save.type = 'button'; save.className = 'btn btn-solid mixed-mode-save'; save.textContent = t('Save');
+    foot.append(cancel, add, save);
+    dialog.append(head, body, foot);
+    const changed = (): void => { draft.enabled = false; render(); };
+    function render(): void {
+      const ownerEngine = mixedOwnerEngine();
+      owner.textContent = `${t('Current engine owner')}: ${mixedEngineLabel(ownerEngine)}`;
+      for (const step of draft.steps) if (auto.has(step.id) && !step.model) step.model = defaultModelFor(step);
+      const can = mixedCanEnable(draft);
+      if (draft.enabled && !can) draft.enabled = false;
+      enabled.checked = draft.enabled;
+      enabled.disabled = !draft.enabled && !can;
+      notice.textContent = can ? '' : mixedBlockReason(draft);
+      const missing = MIXED_DEFAULT_ORDER.filter(engine => engine !== ownerEngine && !engineAvailable(engine));
+      unavailable.hidden = missing.length === 0;
+      unavailable.textContent = missing.map(engine => {
+        const detail = engines.find(item => item.id === engine)?.detail;
+        return `${mixedEngineLabel(engine)}: ${detail || t('Not installed or not enabled')}`;
+      }).join(' · ');
+      if (missing.length) unavailable.prepend(`${t('Unavailable')} — `);
+      add.disabled = draft.steps.length >= 8;
+      const saved = !!mixedValue?.enabled && JSON.stringify(mixedValue) === JSON.stringify(draft);
+      const rt = mixedRuntime;
+      runtimeStatus.textContent = rt?.held ? `${t('A switch is held and needs your decision.')} ${rt.held.error ?? ''}`.trim()
+        : runtimeResult || (!saved ? t('Save an enabled plan to authorize and switch engines.')
+          : rt?.authorized ? `${t('Authorized')} · ${t('Active engine')}: ${mixedEngineLabel((rt.activeEngine ?? ownerEngine) as MixedModeEngine)}${rt.lastSwitch ? ` · ${mixedSwitchNotice(rt)}` : ''}`
+            : t('The plan is not authorized: authorize it before switching engines.'));
+      const action = (text: string, run: () => Promise<void>, disabled = false): HTMLButtonElement => {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn'; button.textContent = text; button.disabled = disabled;
+        button.addEventListener('click', () => { button.disabled = true; void run(); }); return button;
+      };
+      runtimeActions.replaceChildren(...(rt?.held ? [
+        action(t('Keep the new engine'), () => runtimeCall(() => api.apiChatMixedResolve?.(target, 'delivered'))),
+        action(t('Go back to the previous engine'), () => runtimeCall(() => api.apiChatMixedResolve?.(target, 'abandon')))
+      ] : [
+        rt?.authorized ? action(t('Revoke authorization'), () => runtimeCall(() => api.apiChatMixedRevoke?.(target)), !saved)
+          : action(t('Authorize plan'), () => runtimeCall(() => api.apiChatMixedAuthorize?.(target)), !saved),
+        action(t('Switch engine now'), () => runtimeCall(() => api.apiChatMixedSwitch?.(target, undefined, 'manual')), !saved || !rt?.authorized),
+        action(t('Return to the first engine'), () => runtimeCall(() => api.apiChatMixedSwitch?.(target, 0, 'return')), !saved || !rt?.authorized || rt.activeEngine === ownerEngine)
+      ]));
+      list.replaceChildren(...draft.steps.map((step, index) => stepRow(step, index)));
+    }
+    function stepRow(step: MixedModeStep, index: number): HTMLLIElement {
+      const row = document.createElement('li'); row.className = 'mixed-step'; row.dataset.stepId = step.id;
+      const chosen = stepRoute(step);
+      const modelKey = step.engine === 'chatgpt' ? '' : modelsKey(step.engine, chosen);
+      const engineInfo = step.engine === 'chatgpt' ? null : engines.find(item => item.id === step.engine);
+      if (step.engine !== 'chatgpt' && engineInfo?.available && (chosen !== 'router' || engineInfo.router === true)) void loadModels(step.engine, chosen);
+      const isOpen = expanded.has(step.id);
+      const summary = document.createElement('div'); summary.className = 'mixed-step-summary';
+      const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'mixed-step-toggle';
+      toggle.setAttribute('aria-expanded', String(isOpen));
+      toggle.textContent = `${index + 1}. ${mixedEngineLabel(step.engine)} · ${step.engine === 'chatgpt' ? t('Account default') : step.model ?? t('Select a model')}`;
+      toggle.title = isOpen ? t('Collapse step') : t('Expand step');
+      toggle.addEventListener('click', () => { if (expanded.has(step.id)) expanded.delete(step.id); else expanded.add(step.id); render(); });
+      const move = (to: number): void => { const [item] = draft.steps.splice(index, 1); draft.steps.splice(to, 0, item!); changed(); };
+      const iconButton = (text: string, label: string, disabled: boolean, onClick: () => void): HTMLButtonElement => {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn mixed-step-action'; button.textContent = text;
+        button.setAttribute('aria-label', t(label)); button.title = t(label); button.disabled = disabled; button.addEventListener('click', onClick); return button;
+      };
+      summary.append(toggle,
+        iconButton('↑', 'Move step up', index === 0, () => move(index - 1)),
+        iconButton('↓', 'Move step down', index === draft.steps.length - 1, () => move(index + 1)),
+        iconButton('×', 'Remove step', draft.steps.length === 1, () => { draft.steps.splice(index, 1); changed(); }));
+      row.append(summary);
+      const fields = document.createElement('div'); fields.className = 'mixed-step-fields'; fields.hidden = !isOpen;
+      row.append(fields);
+      const field = (label: string, value: string, values: readonly string[], onChange: (value: string) => void): HTMLLabelElement => {
+        const wrapper = document.createElement('label'); wrapper.append(document.createTextNode(`${t(label)} `));
+        const select = document.createElement('select'); select.setAttribute('aria-label', t(label));
+        for (const choice of values) { const option = document.createElement('option'); option.value = choice; option.textContent = choice || t('Default'); select.append(option); }
+        select.value = value; select.addEventListener('change', () => onChange(select.value)); wrapper.append(select); return wrapper;
+      };
+      const numberField = (label: string, value: number | null, max: number, onChange: (value: number | null) => void): HTMLLabelElement => {
+        const wrapper = document.createElement('label'); wrapper.append(document.createTextNode(`${t(label)} `));
+        const input = document.createElement('input'); input.type = 'number'; input.min = '1'; input.max = String(max); input.value = value === null ? '' : String(value); input.setAttribute('aria-label', t(label));
+        input.addEventListener('change', () => { if (input.value === '') onChange(null); else if (input.validity.valid) onChange(Number(input.value)); else { input.setCustomValidity(t('Enter a value in the allowed range')); input.reportValidity(); } }); wrapper.append(input); return wrapper;
+      };
+      const choices: MixedModeEngine[] = ['chatgpt', ...AGENT_ENGINE_IDS.filter(id => engines.some(item => item.id === id))];
+      if (!choices.includes(step.engine)) choices.push(step.engine);
+      const engineField = field('Engine', step.engine, choices, value => {
+        if (!engineAvailable(value as MixedModeEngine)) return;
+        const next = newStep(value as MixedModeEngine);
+        next.id = step.id; draft.steps[index] = next; auto.add(next.id); next.model = defaultModelFor(next); changed();
+      });
+      for (const option of [...engineField.querySelector('select')!.options]) {
+        const id = option.value as MixedModeEngine;
+        const ok = engineAvailable(id);
+        option.textContent = ok ? mixedEngineLabel(id) : `${mixedEngineLabel(id)} — ${engines.find(item => item.id === id)?.detail || t('Unavailable')}`;
+        option.disabled = !ok;
+      }
+      fields.append(engineField);
+      if (step.engine === 'chatgpt') {
+        fields.append(numberField('Maximum turns per hour', step.limits.maxTurnsPerHour, 1000, value => { step.limits.maxTurnsPerHour = value; render(); }));
+        return row;
+      }
+      if (ROUTED_AGENT_ENGINES.has(step.engine)) {
+        const routeField = field('Route', step.route ?? DEFAULT_AGENT_ENGINE_ROUTE, engineInfo?.router ? AGENT_ENGINE_ROUTES : step.route === 'router' ? ['direct', 'router'] : ['direct'], value => {
+          if (value === 'router' && engineInfo?.router !== true) return;
+          (step as { route?: AgentEngineRoute }).route = value as AgentEngineRoute; step.model = null; changed();
+        });
+        if (step.route === 'router' && engineInfo?.router !== true) {
+          const routerOption = routeField.querySelector<HTMLOptionElement>('option[value="router"]');
+          if (routerOption) routerOption.disabled = true;
+        }
+        fields.append(routeField);
+      }
+      const modelField = document.createElement('label'); modelField.append(document.createTextNode(`${t('Model')} `));
+      const modelSelect = document.createElement('select'); modelSelect.setAttribute('aria-label', t('Model')); modelSelect.title = t('Model');
+      const selectableModels = mixedSelectable(step.engine, chosen);
+      const placeholder = document.createElement('option'); placeholder.value = ''; placeholder.textContent = modelsLoading.has(modelKey) || selectableModels.length ? t('Select a model') : t('No observed models available'); modelSelect.append(placeholder);
+      for (const item of selectableModels) { const option = document.createElement('option'); option.value = item.id; option.textContent = modelText(item); modelSelect.append(option); }
+      if (step.model && !selectableModels.some(item => item.id === step.model)) { const option = document.createElement('option'); option.value = step.model; option.textContent = t('Model is not in the observed catalog'); option.disabled = true; modelSelect.append(option); }
+      modelSelect.value = step.model ?? ''; modelSelect.disabled = modelsLoading.has(modelKey) || selectableModels.length === 0;
+      modelSelect.addEventListener('change', () => { auto.delete(step.id); step.model = modelSelect.value || null; changed(); });
+      modelField.append(modelSelect);
+      fields.append(modelField,
+        field('Effort', step.effort ?? '', ['', ...API_CHAT_EFFORTS], value => { step.effort = (value || null) as typeof step.effort; render(); }),
+        field('Approval', step.approval, API_CHAT_APPROVAL_MODES, value => { step.approval = value as typeof step.approval; render(); }),
+        numberField('Maximum turns per hour', step.limits.maxTurnsPerHour, 1000, value => { step.limits.maxTurnsPerHour = value; render(); }),
+        numberField('Maximum tokens per day', step.limits.maxTokensPerDay, 100_000_000, value => { step.limits.maxTokensPerDay = value; render(); }));
+      return row;
+    }
+    enabled.addEventListener('change', () => { draft.enabled = enabled.checked && mixedCanEnable(draft); render(); });
+    add.addEventListener('click', () => {
+      if (draft.steps.length >= 8) return;
+      const ownerEngine = mixedOwnerEngine();
+      const engine = MIXED_DEFAULT_ORDER.find(item => item !== ownerEngine && engineAvailable(item) && !draft.steps.some(step => step.engine === item)) ??
+        MIXED_DEFAULT_ORDER.find(item => item !== ownerEngine && engineAvailable(item)) ?? 'chatgpt';
+      const step = newStep(engine);
+      step.model = defaultModelFor(step);
+      draft.steps.push(step);
+      auto.add(step.id);
+      expanded.add(step.id);
+      changed();
+      list.lastElementChild?.scrollIntoView?.({ block: 'nearest' });
+    });
+    cancel.addEventListener('click', () => dialog.close());
+    save.addEventListener('click', async () => {
+      if (draft.enabled && !mixedCanEnable(draft)) { draft.enabled = false; render(); toast(t('Choose a model from each observed engine catalog before enabling mixed mode.')); return; }
+      save.disabled = true;
+      const reply = await (api.apiChatMixedSet?.(chat, draft) ?? Promise.resolve({ ok: false as const, error: 'Mixed mode is unavailable' })).catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      save.disabled = false;
+      if (!reply.ok) { toast(t(reply.error)); return; }
+      if (mixedFor === chat) mixedValue = reply.data;
+      dialog.close();
+    });
+    dialog.addEventListener('close', () => { dialog.remove(); mixedDialog = null; paintMixedHead(); mixedButton.focus(); }, { once: true });
+    mixedDialog = { dialog, render };
+    document.body.append(dialog);
+    render();
+    dialog.showModal();
+    enabled.disabled ? (list.querySelector<HTMLButtonElement>('.mixed-step-toggle') ?? cancel).focus() : enabled.focus();
+  }
+  mixedButton.addEventListener('click', () => openMixedDialog());
 
   const selectedApiChat = (): string | null => {
     const selected = hooks.selectedChat?.() ?? null;
@@ -327,8 +689,20 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
 
   function paint(): void {
     const id = shownFor;
+    slashList?.repaint();
+    paintAutomation();
+    alwaysAnswer.hidden = engineOf() === 'claude' ||
+      (engineOf() === 'codex' && !view?.pending?.codexPrefix);
+    prefixAnswer.hidden = engineOf() !== 'codex' || !view?.pending?.codexPrefix;
+    revokePrefixes.hidden = engineOf() !== 'codex' || !(view?.codexApprovedPrefixes?.length);
     host.classList.toggle('is-api-chat', !!id);
     controls.hidden = !id;
+    const nativeLoopVisible = !!id && engineOf() === 'claude';
+    claudeNativeLoop.hidden = !nativeLoopVisible;
+    const nativeLoopOn = view?.claudeNativeLoop === true;
+    claudeNativeLoop.setAttribute('aria-pressed', String(nativeLoopOn));
+    claudeNativeLoop.textContent = nativeLoopOn ? t('Claude /loop: On') : t('Claude /loop: Off');
+    claudeNativeLoop.disabled = !view || busy || view.running;
     label.hidden = !id;
     const selected = id ? null : hooks.selectedChat?.() ?? null;
     const nativeType = selected ? chatTypeOf(selected) : null;
@@ -363,7 +737,27 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     } else model.replaceChildren(...options, ...listed);
     model.value = current;
     effort.value = view?.effort ?? '';
-    approval.value = view?.approval ?? 'ask';
+    const codexPermissions = engineOf() === 'codex';
+    if (codexPermissions) {
+      approval.replaceChildren(
+        Object.assign(document.createElement('option'), { value: 'read-only', textContent: t('Read-only') }),
+        Object.assign(document.createElement('option'), { value: 'auto', textContent: t('Auto') }),
+        Object.assign(document.createElement('option'), { value: 'full-access', textContent: t('Full access') })
+      );
+      approval.value = view?.codexPermissions ?? (view?.approval === 'auto' ? 'auto' : 'read-only');
+      approval.disabled = !view || busy || view.running || !!view.pending;
+      ui(approval, 'aria-label', () => t('Codex permissions'));
+      ui(approval, 'title', () => t('Codex permissions'));
+    } else {
+      approval.replaceChildren(
+        Object.assign(document.createElement('option'), { value: 'ask', textContent: t('Ask before edits and commands') }),
+        Object.assign(document.createElement('option'), { value: 'auto', textContent: t('Run edits and commands automatically') })
+      );
+      approval.value = view?.approval ?? 'ask';
+      approval.disabled = !view || busy || view.running;
+      ui(approval, 'aria-label', () => t('Edits and commands'));
+      ui(approval, 'title', () => t('Edits and commands'));
+    }
     // Both routes while the router is usable; a chat stored on the router while it is unavailable
     // may still move to direct (its router choice stays visible, disabled).
     route.hidden = !chosenRoute || !(routes.length > 1 || (routes.length === 1 && !routes.includes(chosenRoute)));
@@ -464,8 +858,10 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     cardSummary.textContent = pending.summary;
     cardFiles.replaceChildren(...pending.files.map(file => Object.assign(document.createElement('li'), { textContent: file })));
     cardFiles.hidden = !pending.files.length;
+    prefixAnswer.title = pending.codexPrefix ? `Somente nesta sessão: ${pending.codexPrefix}` : '';
     for (const button of actions.querySelectorAll('button')) button.disabled = answering;
   }
+  revokePrefixes.addEventListener('click', () => void change({ codexRevokePrefixes: true }));
 
   /** Answers exactly the call the card shows; main refuses a stale id. */
   async function decide(decision: ApiChatApprovalDecision): Promise<void> {
@@ -488,6 +884,9 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     const reply = await api.apiChatChatSettings(id).catch(() => null);
     if (shownFor !== id) return;
     if (reply?.ok) view = reply.data;
+    const state = await api.apiChatAutomation?.(id).catch(() => null);
+    if (shownFor !== id) return;
+    automation = state?.ok ? state.data : null;
     void loadModels(engineOf(), routeOfChat());
     paint();
   }
@@ -495,25 +894,39 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   /** The chat's own engine (and route) decides which list its model select shows. */
   async function loadModels(engine: AgentEngineId, chosen: AgentEngineRoute | null = null): Promise<void> {
     const key = modelsKey(engine, chosen);
-    if (modelsBy.has(key) || modelsLoading.has(key)) return;
+    if (modelsBy.has(key) || modelsUnavailable.has(key) || modelsLoading.has(key)) return;
     modelsLoading.add(key);
     const reply = await (chosen ? api.apiChatModels('', 0, 200, false, engine, chosen) : api.apiChatModels('', 0, 200, false, engine)).catch(() => null);
     modelsLoading.delete(key);
     if (reply?.ok && Array.isArray(reply.data?.models)) modelsBy.set(key, reply.data.models.filter(item => item.modality === 'chat'));
+    else modelsUnavailable.add(key);
     paint();
+    renderMixed();
   }
 
   function sync(): void {
     const id = selectedApiChat();
     if (id !== shownFor) {
       shownFor = id;
+      modelsUnavailable.clear();
       view = null;
       if (id) void loadView(id);
     }
+    const chat = hooks.selectedChat?.()?.id ?? null;
+    if (chat !== mixedFor) {
+      mixedFor = chat;
+      mixedValue = null;
+      mixedRuntime = null;
+      if (mixedDialog) mixedDialog.dialog.close();
+      if (chat) void (api.apiChatMixedGet?.(chat) ?? Promise.resolve({ ok: true as const, data: null })).then(reply => {
+        if (mixedFor === chat && reply.ok) { mixedValue = reply.data ?? null; renderMixed(); refreshMixedRuntime(chat); }
+      }).catch(error => toast(t(error instanceof Error ? error.message : String(error))));
+    }
     paint();
+    renderMixed();
   }
 
-  async function change(settings: { model?: string; effort?: ApiChatEffort | null; approval?: ApiChatApprovalMode; route?: AgentEngineRoute }): Promise<void> {
+  async function change(settings: { model?: string; effort?: ApiChatEffort | null; approval?: ApiChatApprovalMode; codexPermissions?: CodexPermissionMode; route?: AgentEngineRoute; codexRevokePrefixes?: true; claudeNativeLoop?: boolean }): Promise<void> {
     const id = shownFor;
     if (!id) return;
     const before = view?.route;
@@ -538,7 +951,17 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   route.addEventListener('change', () => void change({ route: route.value === 'router' ? 'router' : 'direct' }));
   model.addEventListener('change', () => { if (model.value) void change({ model: model.value }); });
   effort.addEventListener('change', () => void change({ effort: (effort.value || null) as ApiChatEffort | null }));
-  approval.addEventListener('change', () => void change({ approval: approval.value === 'auto' ? 'auto' : 'ask' }));
+  approval.addEventListener('change', () => {
+    if (engineOf() === 'codex') {
+      if ((CODEX_PERMISSION_MODES as readonly string[]).includes(approval.value)) void change({ codexPermissions: approval.value as CodexPermissionMode });
+    } else void change({ approval: approval.value === 'auto' ? 'auto' : 'ask' });
+  });
+  claudeNativeLoop.addEventListener('click', () => void (async () => {
+    if (view?.running || busy || engineOf() !== 'claude') return;
+    const enable = view?.claudeNativeLoop !== true;
+    if (enable && !await askConfirm(t('Confirm'), t('Enable Claude native /loop? Scheduled work may consume usage and runs only while Chat Marks remains open. Existing scheduled tasks require review after restart.'))) return;
+    await change({ claudeNativeLoop: enable });
+  })());
 
   function openSettings(message: string): void {
     toast(message);
@@ -569,6 +992,23 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     return reply.data.sessionId;
   }
 
+  // Slash commands: the menu follows the chat's engine; a typed command runs through main's registry
+  // (one timeline entry, the engine's own mechanism) and is never sent to the model as text.
+  slashList = composer && input ? createSlashMenu({
+    composer, input, engine: () => selectedApiChat() ? engineOf() : null, running: () => !!view?.running || !!view?.pending
+  }) : null;
+  async function runCommand(id: string, text: string): Promise<void> {
+    const reply = await api.apiChatSlash(id, text).catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+    if (!reply.ok) { toast(t(reply.error)); return; }
+    if (input && selectedApiChat() === id && input.value.trim() === text) {
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    slashList?.close();
+    if (reply.data.openSessionId) { await hooks.selectChat?.(reply.data.openSessionId); shownFor = reply.data.openSessionId; void loadView(reply.data.openSessionId); }
+    paint();
+  }
+
   // The composer belongs to the selected chat: an API chat sends and stops through its executor,
   // never the ChatGPT outbox (which refuses it). This listens before the composer's own handler.
   document.addEventListener('submit', event => {
@@ -582,6 +1022,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     const text = input?.value.trim() ?? '';
     if (!text) return;
     if (document.querySelector('#composerImages > *')) { toast(t('Attachments are not available in CLIProxy chats yet.')); return; }
+    if (isSlashCommandText(text)) { void runCommand(id, text); return; }
     void sendText(id, text);
   }, { capture: true });
 
@@ -615,6 +1056,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     terminalEngines = new Map(reply?.ok && Array.isArray(reply.data) ? reply.data.filter(item => item?.terminal).map(item => [item.id, item.terminal!] as const) : []);
     if (JSON.stringify(next) !== JSON.stringify(engines)) { engines = next; onAvailability(); }
     paint();
+    renderMixed();
   }
   void refresh();
 

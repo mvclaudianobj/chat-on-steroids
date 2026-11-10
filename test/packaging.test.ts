@@ -187,8 +187,8 @@ describe('cross-platform packaging targets', () => {
   it('builds canaries only for the targets most installs use, and releases for all of them', () => {
     // Chat Marks ships no macOS build for now: its targets stay declared but disabled.
     expect(releaseTargets('common').include.map((target: { name: string }) => target.name)).toEqual(['Windows x64', 'Linux x64']);
-    expect(releaseTargets('common').files).toEqual(['Chat-Marks-Setup-x64.exe', 'Chat-Marks-Linux-x64.AppImage', 'Chat-Marks-Linux-x64.deb',
-      'Chat-Marks-Extension.zip', 'Chat-Marks-Native-Sources.tar.gz']);
+    expect(releaseTargets('common').files).toEqual(['ChatMarks-Setup-x64.exe', 'ChatMarks-Linux-x64.AppImage', 'ChatMarks-Linux-x64.deb',
+      'ChatMarks-Extension.zip', 'ChatMarks-Native-Sources.tar.gz']);
     expect(() => releaseTargets('some')).toThrow();
     const canary = yamlFile('.github/workflows/canary.yml');
     expect(canary.jobs.candidate.with).toEqual({ platforms: 'common' });
@@ -211,7 +211,7 @@ describe('cross-platform packaging targets', () => {
 
     expect(reverify?.run).toContain('sha256sum -c SHA256SUMS.txt');
     expect(narrow?.['working-directory']).toBe('publish');
-    expect(narrow?.run).toContain('Chat-Marks-Native-Sources.tar.gz');
+    expect(narrow?.run).toContain('ChatMarks-Native-Sources.tar.gz');
     expect(narrow?.run).toContain('SHA256SUMS.txt');
     expect(narrow?.run).toContain('SHA256SUMS.canary.txt');
     expect(publish?.run).toContain("! -name '*Native-Sources*'");
@@ -337,28 +337,28 @@ describe('cross-platform packaging targets', () => {
     expect(matrix).toEqual([
       {
         name: 'Windows x64', platform: 'win32', arch: 'x64', runner: 'windows-2025',
-        script: 'dist:x64', artifact: 'package-windows-x64', files: 'release/Chat-Marks-Setup-x64.exe'
+        script: 'dist:x64', artifact: 'package-windows-x64', files: 'release/ChatMarks-Setup-x64.exe'
       },
       {
         name: 'Windows arm64', platform: 'win32', arch: 'arm64', runner: 'windows-11-arm',
-        script: 'dist:arm64', artifact: 'package-windows-arm64', files: 'release/Chat-Marks-Setup-arm64.exe'
+        script: 'dist:arm64', artifact: 'package-windows-arm64', files: 'release/ChatMarks-Setup-arm64.exe'
       },
       {
         name: 'Linux x64', platform: 'linux', arch: 'x64', runner: 'ubuntu-24.04',
         script: 'dist:linux:x64', artifact: 'package-linux-x64',
-        files: 'release/Chat-Marks-Linux-x64.AppImage\nrelease/Chat-Marks-Linux-x64.deb'
+        files: 'release/ChatMarks-Linux-x64.AppImage\nrelease/ChatMarks-Linux-x64.deb'
       },
       {
         name: 'Linux arm64', platform: 'linux', arch: 'arm64', runner: 'ubuntu-24.04-arm',
         script: 'dist:linux:arm64', artifact: 'package-linux-arm64',
-        files: 'release/Chat-Marks-Linux-arm64.AppImage\nrelease/Chat-Marks-Linux-arm64.deb'
+        files: 'release/ChatMarks-Linux-arm64.AppImage\nrelease/ChatMarks-Linux-arm64.deb'
       }
     ]);
     expect(parsed.jobs.package['runs-on']).toBe('${{ matrix.runner }}');
     expect(workflow).toContain('name: chat-on-steroids-candidate-${{ github.run_id }}');
     expect(workflow).not.toContain('Package Firefox extension groundwork');
     expect(workflow).not.toContain('npm run extension:firefox:stage');
-    expect(workflow).not.toContain('Chat-Marks-Firefox.zip');
+    expect(workflow).not.toContain('ChatMarks-Firefox.zip');
     expect(workflow).toContain('Install generated DEB on target distro');
     expect(workflow).toContain('Launch installed DEB normally under Xvfb');
     expect(workflow).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a /usr/bin/chat-marks');
@@ -532,11 +532,11 @@ describe('cross-platform packaging targets', () => {
     const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
     const iconScript = readFileSync(path.join(root, 'scripts', 'make-icon.mjs'), 'utf8');
     expect(builder.toolsets.appimage).toBe('1.0.3');
-    expect(builder.linux.artifactName).toBe('Chat-Marks-Linux-${env.COS_PACKAGE_ARCH}.${ext}');
+    expect(builder.linux.artifactName).toBe('ChatMarks-Linux-${env.COS_PACKAGE_ARCH}.${ext}');
     expect(builder.deb.depends).toContain('libgtk-3-0 | libgtk-3-0t64');
     expect(builder.deb.depends).toContain('libatspi2.0-0 | libatspi2.0-0t64');
     expect(builder.linux.syncDesktopName).toBe(true);
-    expect(builder.linux.maintainer).toMatch(/^Chat Marks <[^>]+@users\.noreply\.github\.com>$/);
+    expect(builder.linux.maintainer).toMatch(/^ChatMarks <[^>]+@users\.noreply\.github\.com>$/);
     expect(pkg.desktopName).toBe('com.chatonsteroids.app.desktop');
     expect(pkg.homepage).toBe('https://github.com/mvclaudianobj/chat-on-steroids');
     expect(iconScript).toContain("build', 'icon.png'), pngFor(1024)");
@@ -555,7 +555,7 @@ describe('cross-platform packaging targets', () => {
     expect(releaseWorkflow).toContain('CLF_DEBUG=1 timeout --signal=TERM --kill-after=5s 12s xvfb-run -a /usr/bin/chat-marks');
     expect(releaseWorkflow).toContain("grep -Fq '[info] app started' \"$log\"");
     expect(releaseWorkflow).toContain("grep -Fq '[info] window loaded' \"$log\"");
-    expect(releaseWorkflow).toContain("test \"$(dpkg-deb --field \"$deb\" Package)\" = chat-on-steroids");
+    expect(releaseWorkflow).toContain("test \"$(dpkg-deb --field \"$deb\" Package)\" = chat-marks");
     expect(releaseWorkflow).toContain('test "$(dpkg-deb --field "$deb" Version)" = "$(node scripts/release-version.mjs --deb)"');
     expect(releaseWorkflow).toContain('expected_deb_arch=amd64');
     expect(releaseWorkflow).toContain('test -L /usr/bin/chat-marks');
@@ -603,7 +603,7 @@ describe('cross-platform packaging targets', () => {
     expect(builder.mac.notarize).toBe(false);
     expect(builder.mac.category).toBe('public.app-category.developer-tools');
     expect(builder.mac.minimumSystemVersion).toBe('13.0');
-    expect(builder.mac.artifactName).toBe('Chat-Marks-macOS-${arch}.${ext}');
+    expect(builder.mac.artifactName).toBe('ChatMarks-macOS-${arch}.${ext}');
     expect(builder.mac.extendInfo.NSUserNotificationAlertStyle).toBe('alert');
     const nativePrep = readFileSync(path.join(root, 'scripts', 'prepare-packaging-native.mjs'), 'utf8');
     expect(nativePrep).toContain("await chmod(path.join(payloadRoot, 'node-pty', 'prebuilds', prebuildDir, 'spawn-helper'), 0o755)");
@@ -793,60 +793,45 @@ Load command 11
     })).rejects.toThrow(/refusing to assume the release is absent/);
   });
 
-  it('rejects invalid publishes before allocating the reusable six-runner build', () => {
+  it('keeps GitHub tag verification separate from the local release preflight', () => {
     const workflow = readFileSync(path.join(root, '.github', 'workflows', 'publish.yml'), 'utf8');
-    const preflight = workflow.indexOf('  preflight:');
-    const candidate = workflow.indexOf('  candidate:');
-    const publish = workflow.indexOf('  publish:');
-    expect(preflight).toBeGreaterThan(-1);
-    expect(candidate).toBeGreaterThan(preflight);
-    expect(publish).toBeGreaterThan(candidate);
-    expect(workflow.slice(preflight, candidate)).toContain('node scripts/check-release-absent.mjs');
-    expect(workflow.slice(preflight, candidate)).toContain('npm run verify:tunnel-current');
-    expect(workflow.slice(preflight, candidate)).toContain('Verify tag and release metadata agree');
-    expect(workflow.slice(preflight, candidate)).toContain('node scripts/verify-release-version.mjs');
+    const publish = yamlFile('.github/workflows/publish.yml');
+    expect(Object.keys(publish.jobs)).toEqual(['preflight']);
+    expect(publish.permissions).toEqual({ contents: 'read' });
+    const steps = publish.jobs.preflight.steps as Array<Record<string, any>>;
+    expect(steps.map(step => String(step.run ?? ''))).toContain('node scripts/verify-release-version.mjs');
+    expect(steps.map(step => String(step.run ?? ''))).toContain('npm run verify:privacy');
+    expect(steps.map(step => String(step.run ?? ''))).toContain('npm run verify:tunnel-current');
+    expect(workflow).not.toMatch(/web-ext sign|gh release create|actions\/upload-artifact/);
+    const local = readFileSync(path.join(root, 'scripts', 'release-local.mjs'), 'utf8');
+    expect(local).toContain('verifyReleaseVersion({ root: ROOT, tag })');
+    expect(local).toContain('checkReleaseAbsent(tag)');
+    expect(local).toContain("run('npm', ['run', 'verify:tunnel-current'])");
+    expect(local).toContain('verifyPublicReleaseTarget');
+    expect(local).toContain('if (!dryRun) verifiedTarget = recordedReleaseTarget(tag)');
+    expect(local).toContain('const commit = recordedReleaseTarget(tag)');
     expect(readFileSync(path.join(root, 'scripts/verify-release-version.mjs'), 'utf8')).toContain("APP_VERSION = '([^']+)'");
     expect(readFileSync(path.join(root, 'scripts/verify-release-version.mjs'), 'utf8')).toContain('Missing reviewed release notes');
-    expect(workflow.slice(candidate, publish)).toContain('needs: preflight');
-    expect(workflow.slice(publish)).toContain('node scripts/check-release-absent.mjs');
-    expect(workflow.slice(publish).match(/npm run verify:tunnel-current/g)).toHaveLength(1);
-    expect(workflow).toContain('name: chat-on-steroids-candidate-${{ github.run_id }}');
   });
 
-  // The Firefox add-on is signed by Mozilla only when a tag is published: AMO signs each version
-  // once, so canary builds cannot. Signing needs the AMO_JWT_* repository secrets.
-  it('signs the Firefox add-on once per published tag and attaches it with its update manifest', () => {
+  // AMO signs each version once: the local runner must build and verify first,
+  // with credentials passed only to its child process.
+  it('signs Firefox locally after all packages pass and publishes the validated add-on', () => {
     const publish = yamlFile('.github/workflows/publish.yml');
-    const sign = publish.jobs['firefox-addon'];
-    expect(sign?.needs).toBe('preflight');
-    const steps = sign.steps as Array<Record<string, any>>;
-    const script = steps.map(step => String(step.run ?? '')).join('\n');
-    const env = JSON.stringify(steps.map(step => step.env ?? {}));
-    expect(script).toContain('node scripts/write-extension-stamp.mjs');
-    expect(script).toContain('node scripts/stage-firefox-extension.mjs');
-    // Self-hosted: the add-on names its own update_url, which the default (AMO-listed) lint refuses.
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ lint --source-dir \S+ --self-hosted/);
-    expect(script).toMatch(/npx --yes web-ext@\d+\.\d+\.\d+ sign --channel=unlisted/);
-    expect(script).toContain('node scripts/firefox-update-manifest.mjs');
-    expect(script).toContain('node scripts/firefox-update-manifest.mjs --verify-signed');
-    expect(env).toContain('${{ secrets.AMO_JWT_ISSUER }}');
-    expect(env).toContain('${{ secrets.AMO_JWT_SECRET }}');
-    // Secrets reach web-ext through the environment, never the command line.
+    expect(publish.jobs['firefox-addon']).toBeUndefined();
+    const script = readFileSync(path.join(root, 'scripts', 'release-local.mjs'), 'utf8');
+    const built = script.indexOf('await checksums(ASSETS)');
+    const signed = script.indexOf("'sign', '--channel=unlisted'");
+    const verified = script.indexOf("'--verify-signed'");
+    const uploaded = script.indexOf("['release', 'create', tag");
+    expect(built).toBeGreaterThan(0);
+    expect(signed).toBeGreaterThan(built);
+    expect(verified).toBeGreaterThan(signed);
+    expect(uploaded).toBeGreaterThan(verified);
+    expect(script).toContain('firefox-updates.json');
+    expect(script).toContain('WEB_EXT_API_SECRET');
+    expect(script).toContain('env: { ...process.env, ...creds }');
     expect(script).not.toMatch(/--api-(key|secret)/);
-    expect(publish.jobs.publish.needs).toEqual(['candidate', 'firefox-addon']);
-    const publishSteps = publish.jobs.publish.steps as Array<Record<string, any>>;
-    for (const job of [publish.jobs.preflight, publish.jobs.publish]) {
-      const node = (job.steps as Array<Record<string, any>>).find(step => String(step.uses ?? '').startsWith('actions/setup-node@'));
-      expect(node?.with?.['node-version']).toBe(22);
-    }
-    const names = publishSteps.map(step => step.name);
-    expect(names.indexOf('Add the signed Firefox add-on')).toBeGreaterThan(names.indexOf('Re-verify the checksums'));
-    expect(names.indexOf('Add the signed Firefox add-on')).toBeLessThan(names.indexOf('Publish the release'));
-    expect(String(publishSteps.find(step => step.name === 'Add the signed Firefox add-on')?.run))
-      .toContain('node ../scripts/firefox-update-manifest.mjs --verify-signed');
-    const release = String(publishSteps.find(step => step.name === 'Publish the release')?.run);
-    expect(release).toContain('publish/Chat-Marks-Firefox.xpi');
-    expect(release).toContain('publish/firefox-updates.json');
   });
 
   // Proves the AMO credentials and Mozilla's validation before a release depends on them, without
@@ -895,13 +880,13 @@ Load command 11
     expect(notes).toMatch(/^## .+$/m);
 
     const artifacts = [
-      'Chat-Marks-Setup-x64.exe',
-      'Chat-Marks-Setup-arm64.exe',
-      'Chat-Marks-Linux-x64.AppImage',
-      'Chat-Marks-Linux-x64.deb',
-      'Chat-Marks-Linux-arm64.AppImage',
-      'Chat-Marks-Linux-arm64.deb',
-      'Chat-Marks-Extension.zip',
+      'ChatMarks-Setup-x64.exe',
+      'ChatMarks-Setup-arm64.exe',
+      'ChatMarks-Linux-x64.AppImage',
+      'ChatMarks-Linux-x64.deb',
+      'ChatMarks-Linux-arm64.AppImage',
+      'ChatMarks-Linux-arm64.deb',
+      'ChatMarks-Extension.zip',
       'SHA256SUMS.txt'
     ];
     const checksumStep = release.slice(
@@ -909,20 +894,22 @@ Load command 11
       release.indexOf('      - name: Upload release candidate')
     );
     const candidateUpload = release.slice(release.indexOf('      - name: Upload release candidate'));
-    const publishStep = publish.slice(publish.indexOf('      - name: Publish the release'));
+    const local = readFileSync(path.join(root, 'scripts', 'release-local.mjs'), 'utf8');
     // A release packages every target: the plan for `all` names each artifact, and the checksum step
     // and the candidate upload take exactly that plan.
     expect(checksumStep).toContain('FILES: ${{ needs.plan.outputs.files }}');
-    expect(candidateUpload).toContain('release/Chat-Marks-*');
+    expect(candidateUpload).toContain('release/ChatMarks-*');
     expect(candidateUpload).toContain('release/SHA256SUMS.txt');
     const planned = releaseTargets('all').files;
-    expect(planned).not.toContain('Chat-Marks-Firefox.zip');
-    expect(checksumStep).not.toContain('Chat-Marks-Firefox.zip');
-    expect(candidateUpload).not.toContain('Chat-Marks-Firefox.zip');
-    expect(publishStep).not.toContain('Chat-Marks-Firefox.zip');
+    expect(planned).not.toContain('ChatMarks-Firefox.zip');
+    expect(checksumStep).not.toContain('ChatMarks-Firefox.zip');
+    expect(candidateUpload).not.toContain('ChatMarks-Firefox.zip');
+    expect(publish).not.toContain('gh release create');
+    expect(local).not.toContain('ChatMarks-Firefox.zip');
     for (const artifact of artifacts) {
-      expect(publishStep).toContain(artifact);
+      expect(artifact === 'SHA256SUMS.txt' ? local : JSON.stringify(releaseTargets('all').files)).toContain(artifact);
       if (artifact !== 'SHA256SUMS.txt') expect(planned).toContain(artifact);
     }
+    expect(local).toContain('...RELEASE_FILES.map(name => path.join(RELEASE, name))');
   });
 });

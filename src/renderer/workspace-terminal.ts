@@ -10,10 +10,7 @@ import { isMac, primaryShiftShortcut } from './shortcuts.js';
 import type { LocalProject } from '../shared/projects.js';
 
 type Tab = { id: string; projectId: string | null; cwd: string; title: string; node: HTMLElement; term: Terminal; fit: FitAddon;
-  ready: boolean; exited: boolean; previous: boolean; queued: number; writes: Promise<void>;
-  /** An agent's running command, shown read-only (#1920): never a shell of the person's. */
-  agent?: AgentCommand };
-/** A command an agent started, as the running-command row knows it. */
+  ready: boolean; exited: boolean; previous: boolean; queued: number; writes: Promise<void>; agent?: AgentCommand };
 export type AgentCommand = { sessionId: string; processId: number; incarnation: number; command: string };
 export type WorkspaceTerminalTab = { id: string; title: string; exited: boolean; previous: boolean };
 export type TerminalTransport = {
@@ -59,6 +56,14 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
   if (!options.dockedTabs) panel.append(bar);
   panel.append(body); initialMount.append(panel);
   const tabs = new Map<string, Tab>();
+  /** The person's own shells, which the eight-tab limit counts; agents' tabs have their own eight. */
+  const shells = (): number => [...tabs.values()].filter(tab => !tab.agent).length;
+  /** Agents' tabs after the person's own, so the two never mix (#1920). */
+  const agentsLast = (): void => {
+    const order = [...tabs.values()].sort((a, b) => Number(!!a.agent) - Number(!!b.agent));
+    tabs.clear(); for (const entry of order) tabs.set(entry.id, entry);
+  };
+
   const loginCard = el('section', 'terminal-login-card');
   loginCard.hidden = true;
   const loginLink = el('a') as HTMLAnchorElement;
@@ -108,13 +113,6 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     close: id => window.api.terminalClose(id),
     onEvent: listener => window.api.onTerminalEvent(listener)
   };
-  /** The person's own shells, which the eight-tab limit counts; agents' tabs have their own eight. */
-  const shells = (): number => [...tabs.values()].filter(tab => !tab.agent).length;
-  /** Agents' tabs after the person's own, so the two never mix (#1920). */
-  const agentsLast = (): void => {
-    const order = [...tabs.values()].sort((a, b) => Number(!!a.agent) - Number(!!b.agent));
-    tabs.clear(); for (const entry of order) tabs.set(entry.id, entry);
-  };
   // Over the selected shell while it has a selection: adds that text to the composer, never sends.
   const send = el('button', 'btn terminal-send') as HTMLButtonElement; send.type = 'button'; send.hidden = true;
   send.append(icon('i-chat'), el('span', '', () => t('Send to chat')));
@@ -157,7 +155,7 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     const tab = selected ? tabs.get(selected) : null;
     if (!tab || !open || !tab.node.getBoundingClientRect().height) return;
     tab.fit.fit();
-    if (tab.ready && !tab.exited) void transport.resize(tab.id, ...size(tab.term));
+    if (tab.ready && !tab.exited && !tab.agent) void transport.resize(tab.id, ...size(tab.term));
   };
   // xterm keeps Tab as shell input, so a previous-session tab focuses its Start button instead.
   const focusTab = (tab: Tab | undefined): void => {
@@ -167,16 +165,13 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     open = value; panel.hidden = !value;
     if (value) requestAnimationFrame(() => { fit(); if (selected) focusTab(tabs.get(selected)); });
   };
-  // Started and previous-session tabs come back after a restart; an exited or failed shell does not,
-  // and neither does an agent's command, which does not outlive the app.
+  // Started and previous-session tabs come back after a restart; an exited or failed shell does not.
   const remember = (): void => rememberTerminals(panel.id, [...tabs.values()]
-    .filter(tab => !tab.agent && (tab.previous || (tab.ready && !tab.exited)))
+    .filter(tab => tab.previous || (tab.ready && !tab.exited))
     .map(tab => ({ projectId: tab.projectId, title: tab.title, cwd: tab.cwd })));
   const closeTab = (id: string): void => {
     const tab = tabs.get(id); if (!tab) return;
     tabs.delete(id); tab.term.dispose(); tab.node.remove();
-    // Closing an agent's tab only stops watching; the command goes on (Stop is its own button).
-    // An older preload may not offer agent output; closing its tab must still work (CodeRabbit on #2052).
     if (tab.agent) void window.api.agentOutputClose?.(id)?.catch(() => undefined); else void transport.close(id);
     if (selected === id) selected = [...tabs.keys()].at(-1) ?? null;
     remember(); paint(); fit();
@@ -367,7 +362,7 @@ export function createWorkspaceTerminal(onToggleBottom: () => void, initialMount
     paint(); options.onTabsChanged?.();
   }) ?? (() => undefined);
   const stopEvents = transport.onEvent(event => {
-    const tab = tabs.get(event.id); if (!tab) return;
+    const tab = tabs.get(event.id); if (!tab || tab.agent) return;
     if (event.data !== undefined) {
       watchLoginOutput(event.data);
       tab.term.write(event.data, () => { void transport.ack(event.id, event.data!.length); });

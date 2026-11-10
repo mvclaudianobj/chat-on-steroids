@@ -3,8 +3,9 @@
  * selection.ts: this module installs app hooks as it loads, and the default path never loads it.
  */
 import { app, ipcMain, Notification } from 'electron';
+import { markspanelAccessBlocked } from '../markspanel-auth.js';
 import path from 'node:path';
-import { bridgeStatus, onBridgeChange } from '../bridge.js';
+import { bridgeStatus, onBridgeChange, tabEvictable } from '../bridge.js';
 import { getConfig, updateConfig } from '../config.js';
 import { logWarn } from '../logger.js';
 import { mainText } from '../main-texts.js';
@@ -22,6 +23,8 @@ export const cosBrowser = new CosBrowser({
   onUserHide: showTrayHint,
   minimizeTo: () => getConfig().ui.cosBrowserMinimize === 'tray' ? 'tray' : 'taskbar'
 });
+
+cosBrowser.setTabPolicy({ max: () => getConfig().ui.tabsToKeepOpen ?? 16, evictable: tabEvictable });
 
 /**
  * The first time the user closes or minimizes the CoS browser, says where it went: it hides to the
@@ -56,9 +59,11 @@ function paintGenerating(): void {
 onBridgeChange(() => { if (cosBrowser.running()) paintCompanion(); });
 onSessionChange(() => { if (cosBrowser.running()) paintGenerating(); });
 ipcMain.on('cos-browser:toolbar', (event, action: unknown, tabId: unknown) => {
+  if (markspanelAccessBlocked()) return;
   if (cosBrowser.running() && typeof action === 'string') cosBrowser.toolbarAction(event.sender, action, tabId);
 });
 ipcMain.on('cos-browser:sign-in', (event, action: unknown, value: unknown) => {
+  if (markspanelAccessBlocked()) return;
   if (cosBrowser.running() && (action === 'choose' || action === 'reopen' || action === 'back' || action === 'cancel')) {
     cosBrowser.signInAction(event.sender, action, value);
   }
@@ -66,6 +71,7 @@ ipcMain.on('cos-browser:sign-in', (event, action: unknown, value: unknown) => {
 
 /** Starts the CoS browser when it is the selected browser and stops it when it no longer is. */
 export function syncCosBrowser(): void {
+  if (markspanelAccessBlocked()) return;
   if (getConfig().ui.chatBrowser === 'cos') {
     // Started with what is already true, not with what changes next: ready the moment it shows.
     void cosBrowser.start().then(() => { paintCompanion(); paintGenerating(); })

@@ -46,6 +46,7 @@ class FakeOpenCode {
   messages = new Map<string, any[]>();
   sessions = new Map<string, { id: string; outcome?: string; time: { created: number; updated: number; idle?: number }; permissions: any[] }>();
   onPrompt: (sessionId: string, text: string) => void = () => undefined;
+  onCompact: (sessionId: string, id: string) => void = () => undefined;
   next = 0;
 
   async start(): Promise<void> {
@@ -125,6 +126,15 @@ class FakeOpenCode {
       this.active.add(session.id);
       json(200, { data: { id, sessionID: session.id, type: 'user', payload: { text: body.text }, delivery: 'steer', time: { created: Date.now() } } });
       setTimeout(() => this.onPrompt(session.id, body.text), 5);
+      return;
+    }
+    if (sub === 'compact') {
+      const id = body?.id;
+      if (typeof id !== 'string' || !id.startsWith('msg_')) return json(400, { message: 'Compaction needs a stable message id' });
+      this.messages.get(session.id)!.push({ id, type: 'compaction', status: 'pending', time: { created: Date.now() } });
+      this.active.add(session.id);
+      json(200, { data: { id, sessionID: session.id, type: 'compaction', time: { created: Date.now() } } });
+      setTimeout(() => this.onCompact(session.id, id), 5);
       return;
     }
     if (sub === 'interrupt') {
@@ -231,6 +241,7 @@ describe('OpenCode 2.x agent engine (fake HTTP+SSE service)', () => {
     fake.messages.clear();
     fake.version = '2.1.2';
     fake.onPrompt = () => undefined;
+    fake.onCompact = () => undefined;
     Object.assign(state, { registration: fake.registration(), exe: BINARY, binaryVersion: '2.1.2', actions: [] });
     serviceHost(fake, state);
     module = { enabled: true, command: true, binary: BINARY, managed: true };
@@ -370,6 +381,62 @@ describe('OpenCode 2.x agent engine (fake HTTP+SSE service)', () => {
     const auto = fake.calls('PATCH', '/api/session/ses_0001AbC').at(-1)!.body.permissions;
     expect(auto.slice(0, 2).map((rule: any) => rule.effect)).toEqual(['allow', 'allow']);
     expect(auto.slice(2).every((rule: any) => rule.effect === 'deny')).toBe(true);
+  });
+
+  it('compacts through the native endpoint in the same backend session without an ordinary prompt or replay', async () => {
+    const chat = await create();
+    const backendId = 'ses_0001AbC';
+    fake.onCompact = (sessionID, id) => {
+      fake.emit('session.compaction.started', { sessionID, inputID: id, reason: 'manual' });
+      fake.emit('session.compaction.ended', { sessionID, reason: 'manual', text: 'bounded summary' });
+      fake.finish(sessionID, 'succeeded');
+    };
+    const first = await engine.openCodeEngine.send(chat.sessionId, '  /compact  ');
+    await until(async () => (await events(chat.sessionId)).some(event => event.kind === 'turn_end' && event.turnId === first.turnId));
+    const compact = fake.calls('POST', `/api/session/${backendId}/compact`);
+    expect(compact).toHaveLength(1);
+    expect(compact[0]!.body.id).toMatch(/^msg_[a-f0-9]{32}$/);
+    expect(fake.calls('POST', `/api/session/${backendId}/prompt`)).toHaveLength(0);
+    expect(fake.calls('POST', '/api/session')).toHaveLength(1);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.backendSessionId).toBe(backendId);
+    expect((await events(chat.sessionId)).filter(event => event.kind === 'turn_end')).toMatchObject([{ outcome: 'completed', turnId: first.turnId }]);
+    expect((await engine.openCodeEngine.view(chat.sessionId)).conversationId).toBe(chat.conversationId);
+    expect((await events(chat.sessionId)).some(event => event.kind === 'tool_call')).toBe(false);
+  });
+
+  it('fails a reasoning-only compaction at the output-token limit without replay or a new chat, then sends the next input once', async () => {
+    const chat = await create();
+    const backendId = 'ses_0001AbC';
+    fake.onCompact = (sessionID, id) => {
+      fake.emit('session.compaction.started', { sessionID, inputID: id, reason: 'manual' });
+      fake.emit('session.compaction.failed', {
+        sessionID, inputID: id, reason: 'manual',
+        error: { type: 'compaction.failed', message: 'Compaction summary reached the output token limit' },
+        tokens: { input: 100, output: 0, reasoning: 2048 }
+      });
+      fake.finish(sessionID, 'failed');
+    };
+    const turn = await engine.openCodeEngine.send(chat.sessionId, '/compact');
+    await until(async () => (await events(chat.sessionId)).some(event => event.kind === 'turn_end' && event.turnId === turn.turnId));
+    const first = await events(chat.sessionId);
+    expect(outline(first)).toEqual([
+      'user /compact', 'turn_start',
+      'error OpenCode compaction failed: Compaction summary reached the output token limit', 'turn_end failed'
+    ]);
+    expect(fake.calls('POST', `/api/session/${backendId}/compact`)).toHaveLength(1);
+    expect(fake.calls('POST', `/api/session/${backendId}/prompt`)).toHaveLength(0);
+    expect(fake.calls('POST', '/api/session')).toHaveLength(1);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.backendSessionId).toBe(backendId);
+    fake.onPrompt = sessionID => fake.finish(sessionID, 'succeeded');
+    await engine.openCodeEngine.send(chat.sessionId, 'Continue with the original project');
+    await until(async () => (await events(chat.sessionId)).filter(event => event.kind === 'turn_end').length === 2);
+    expect(fake.calls('POST', `/api/session/${backendId}/compact`)).toHaveLength(1);
+    const prompts = fake.calls('POST', `/api/session/${backendId}/prompt`);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]!.body.text).toContain('Continue with the original project');
+    expect(prompts[0]!.body.text).not.toContain('/compact');
+    expect((await ledger.storedChatRecord(chat.sessionId))?.backendSessionId).toBe(backendId);
+    expect((await engine.openCodeEngine.view(chat.sessionId)).conversationId).toBe(chat.conversationId);
   });
 
   it('streams a full turn: answer text, a shell row and a write row with the diff its permission showed; usage is summed per step', async () => {

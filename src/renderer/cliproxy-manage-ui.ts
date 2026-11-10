@@ -1,3 +1,4 @@
+import { askConfirm } from './ask-dialog.js';
 /**
  * Chat Marks CLIProxyAPI management inside Modules > CLIProxyAPI: versions with a verified
  * install/update, the write-only management password and the API keys (masked) with
@@ -194,7 +195,7 @@ export function createCliProxyManageUi(api: AppApi, card: HTMLElement, moduleSta
   }
 
   async function revokeKey(id: string, last4: string): Promise<void> {
-    if (!window.confirm(t('Revoke the key ending in {0}? Programs using it lose access to CLIProxyAPI.', [last4]))) return;
+    if (!await askConfirm(t('Confirm'), t('Revoke the key ending in {0}? Programs using it lose access to CLIProxyAPI.', [last4]))) return;
     await act(async () => afterWrite(accept(await api.cliProxyRevokeKey(id))) && (say(t('Key revoked.')), true));
   }
 
@@ -205,16 +206,16 @@ export function createCliProxyManageUi(api: AppApi, card: HTMLElement, moduleSta
     void act(async () => accept(await api.cliProxySetManagementKey(value)) &&
       (say(value.trim() ? t('Password saved.') : t('Password removed.')), true));
   });
-  removePassword.addEventListener('click', () => {
-    if (!status?.hasManagementKey || !window.confirm(t('Remove the saved management password?'))) return;
+  removePassword.addEventListener('click', async () => {
+    if (!status?.hasManagementKey || !await askConfirm(t('Confirm'), t('Remove the saved management password?'))) return;
     password.value = '';
     void act(async () => accept(await api.cliProxySetManagementKey('')) && (say(t('Password removed.')), true));
   });
   password.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); savePassword.click(); } });
   createKey.addEventListener('click', () => void act(async () =>
     afterWrite(accept(await api.cliProxyCreateKey())) && (say(t('API key created and saved for Chat with CLIProxy.')), true)));
-  repair.addEventListener('click', () => {
-    if (!window.confirm(t('Allow CLIProxyAPI to save its settings? After administrator authorization, a systemd drop-in lets the service write /etc/cli-proxy-api, the folder and its config file are given to the service user, and a running service restarts. The service unit itself is not changed.'))) return;
+  repair.addEventListener('click', async () => {
+    if (!await askConfirm(t('Confirm'), t('Allow CLIProxyAPI to save its settings? After administrator authorization, a systemd drop-in lets the service write /etc/cli-proxy-api, the folder and its config file are given to the service user, and a running service restarts. The service unit itself is not changed.'))) return;
     void act(async () => accept(await api.cliProxyRepairConfig()) && (say(t('CLIProxyAPI can now save its settings.')), true));
   });
   api.onCliProxyProgress?.(next => { progress = next; repaint(); });
@@ -234,7 +235,7 @@ export function createCliProxyManageUi(api: AppApi, card: HTMLElement, moduleSta
         : t('Update CLIProxyAPI to {0}? The official release is downloaded from GitHub, checked against its published checksum and installed after administrator authorization. A running service restarts.', [v.latest]);
       const local = action === 'update' && v.installed && !v.installedOfficial
         ? `\n\n${t('The installed program ({0}) is a local build; updating replaces it.', [v.installed])}` : '';
-      if (!window.confirm(question + local)) return true;
+      if (!await askConfirm(t('Confirm'), question + local)) return true;
       progress = null;
       await act(async () => {
         const ok = accept(await api.cliProxyInstall(action, v.latest!));

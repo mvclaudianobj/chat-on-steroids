@@ -34,12 +34,15 @@ export async function masterKeyPresence(deps: { run?: KeyRunner; local?: string 
 export async function prepareMasterKeyPair(options: {
   confirmed: boolean; passphrase?: string; local?: string; run?: KeyRunner;
   generate?: (file: string, passphrase?: string) => Promise<void>;
+  assertAuthorized?: () => void;
 }): Promise<'created' | 'copied-to-user' | 'copied-to-root' | 'ready'> {
+  options.assertAuthorized?.();
   if (!options.confirmed) throw new Error('Master key operation requires approval');
   if (options.passphrase && /[\r\n\0]/.test(options.passphrase)) throw new Error('Invalid passphrase');
   const key = options.local ?? userKey();
-  const runner = options.run ?? run;
+  const runner: KeyRunner = async (program,args) => { options.assertAuthorized?.(); return (options.run ?? run)(program,args); };
   const presence = await masterKeyPresence({ local: key, run: runner });
+  options.assertAuthorized?.();
   if (presence.user && presence.root) {
     const localPublic = (await fs.readFile(`${key}.pub`, 'utf8')).trim();
     const rootPublic = (await runner('pkexec', ['/bin/cat', `${rootKey}.pub`])).stdout.trim();
@@ -48,9 +51,11 @@ export async function prepareMasterKeyPair(options: {
   }
   const directory = path.dirname(key);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  options.assertAuthorized?.();
   if (presence.root && !presence.user) {
     for (const [from, to, mode] of [[rootKey, key, 0o600], [`${rootKey}.pub`, `${key}.pub`, 0o644]] as const) {
       const { stdout } = await runner('pkexec', ['/bin/cat', from]);
+      options.assertAuthorized?.();
       if (!stdout || stdout.length > 16384 || (mode === 0o600 && !stdout.startsWith('-----BEGIN OPENSSH PRIVATE KEY-----'))) throw new Error('Invalid root master key');
       const handle = await fs.open(to, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, mode);
       try { await handle.writeFile(stdout, 'utf8'); } finally { await handle.close(); }
@@ -58,10 +63,11 @@ export async function prepareMasterKeyPair(options: {
     return 'copied-to-user';
   }
   if (!presence.user) {
-    if (options.generate) await options.generate(key, options.passphrase);
+    if (options.generate) { options.assertAuthorized?.(); await options.generate(key, options.passphrase); }
     else {
     // Run ssh-keygen in a private PTY so an optional passphrase never enters argv or logs.
     await new Promise<void>((resolve, reject) => {
+      options.assertAuthorized?.();
       const pty = spawnPty('ssh-keygen', ['-q', '-t', 'ed25519', '-f', key], { name: 'xterm', cols: 80, rows: 24, cwd: directory, env: { ...process.env, TERM: 'xterm' } });
       let entered = 0, ended = false, tail = '';
       const timer = setTimeout(() => finish(new Error('Master key generation timed out')), 30000);
@@ -70,17 +76,24 @@ export async function prepareMasterKeyPair(options: {
         if (error) { try { pty.kill(); } catch { /* exited */ } reject(error); } else resolve();
       };
       pty.onData(chunk => {
+        try { options.assertAuthorized?.(); }
+        catch { finish(new Error('MarksPanel revoked during key generation')); return; }
         tail = (tail + chunk).slice(-200);
         if (entered < 2 && /(?:Enter passphrase|Enter same passphrase again)[^:\r\n]*:\s*$/i.test(tail)) {
-          entered++; pty.write((options.passphrase ?? '') + '\r'); tail = '';
+          entered++;
+          try { options.assertAuthorized?.(); pty.write((options.passphrase ?? '') + '\r'); }
+          catch { finish(new Error('MarksPanel revoked before key generation input')); }
+          tail = '';
         }
       });
       pty.onExit(({ exitCode }) => finish(exitCode === 0 && entered === 2 ? undefined : new Error('Master key generation failed')));
     });
     }
+    options.assertAuthorized?.();
     if (options.passphrase) await putVaultLocal({ name: 'ssh/marks-key-mestra', value: options.passphrase, origin: '', header: 'Authorization' });
   }
   if (!(await fileExists(key)) || !(await fileExists(`${key}.pub`))) throw new Error('Master key missing after generation');
+  options.assertAuthorized?.();
   // Install is made with two exact paths only, no shell and no private key in arguments.
   await runner('pkexec', ['/usr/bin/install', '-d', '-m', '700', '/root/.ssh']);
   await runner('pkexec', ['/usr/bin/install', '-m', '600', key, rootKey]);

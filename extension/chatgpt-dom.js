@@ -965,8 +965,10 @@ var CLF_DOM = (() => {
       const node = waitingApprovalCard();
       if (!node) return null;
       const clone = node.cloneNode(true);
-      for (const drop of clone.querySelectorAll('button, kbd, svg, script, style, [aria-hidden="true"]')) drop.remove();
+      // Timers and progress counters tick while the card stands; they are not what is consented to.
+      for (const drop of clone.querySelectorAll('button, kbd, svg, script, style, [aria-hidden="true"], time, progress, [role="timer"], [role="progressbar"]')) drop.remove();
       const lines = [];
+      let complete = true;
       // The shared data is a <dl> (2026-10-25): a label and its value share one grid row, so each
       // term and definition is a block of its own, and a value follows its label as "label: value".
       // A term or value keeps what it wraps (a div inside a dd), so it is chosen before a plain block.
@@ -984,12 +986,19 @@ var CLF_DOM = (() => {
         wrapper.set(owner, part);
         groups.set(owner, (groups.get(owner) || '') + gap + node.textContent);
       }
-      const push = line => { if (line && lines.at(-1) !== line && lines.length < 8) lines.push(line); };
+      const push = line => {
+        if (line && lines.at(-1) !== line) {
+          if (lines.length < 8) lines.push(line);
+          else complete = false;
+        }
+      };
       // A label waits for the value of its own row; a second label, another row or any other block
       // shows it alone. A pair longer than a line keeps label and value on lines of their own.
       let term = null;
       for (const [owner, text] of groups) {
-        const line = text.replace(/\s+/g, ' ').trim().slice(0, 300);
+        const fullLine = text.replace(/\s+/g, ' ').trim();
+        if (fullLine.length > 300) complete = false;
+        const line = fullLine.slice(0, 300);
         if (!line) continue;
         const pairs = owner.tagName === 'DD' && term && term.row === owner.parentElement;
         if (term && !pairs) push(term.line);
@@ -999,7 +1008,13 @@ var CLF_DOM = (() => {
         term = null;
       }
       if (term) push(term.line);
-      return { node, lines, allow: approvalButton(node, 'allow') !== null };
+      // Card content is descriptive, never identity or consent. Preserve completeness for
+      // fail-closed policy, while replacement nodes still receive a fresh request id.
+      const raw = [...groups.values()].join(' ').normalize('NFKC').replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
+        .replace(/\s+/g, ' ').trim();
+      if (raw.length > 4000 || lines.length === 0) complete = false;
+      const text = raw.slice(0, 4000);
+      return { node, lines, text, complete, allow: approvalButton(node, 'allow') !== null };
     }, null);
   }
 
@@ -2009,75 +2024,26 @@ var CLF_DOM = (() => {
 
   /**
    * How every Compact & Resume brief begins (src/main/session/handoff.ts resumeBootstrapText),
-   * compared without whitespace: its marker, then the fixed first sentence.
+   * compared without whitespace: its marker, then either product's fixed first sentence.
    */
-  const RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\]ContinuingaChatMarkssessionthatwascompacted\./;
+  const RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\]Continuinga(?:ChatMarks|ChatOnSteroids)sessionthatwascompacted\./i;
 
   /**
    * Empties a Project home editor that holds only an earlier Compact & Resume brief (#2068).
-   *
-   * Within one tab ChatGPT keeps the Project home's editor text after it was sent and the page moved
-   * to the new chat. The next Compact & Resume in that Project found the brief already there,
-   * waited for an empty editor and gave up ("could not open the source Project"), every time,
-   * until the person cleared or sent it by hand. Only a brief this page typed itself, unchanged, is
-   * taken (a page reloaded since has none of its own); an attachment or a busy page keeps it.
+   * Only a brief this page typed itself, word for word, is reclaimed; attachments and edits stay.
    */
   function clearResumeResidue() {
-    // Only a brief the app typed itself, word for word, here or on an earlier page of this tab: one a person
-    // added to stays (CodeRabbit on #2069). The page that typed it may be gone (#2115), so the record is stored.
-    return clearOwnResidue(RESUME_RESIDUE, text => ownBrief(text));
+    return clearOwnResidue(RESUME_RESIDUE, text => typedBriefs.includes(text));
   }
 
-  /**
-   * The Compact & Resume briefs the app typed, as short fingerprints of their compacted text. They are kept in
-   * the page's storage, not only in memory: ChatGPT keeps the text across a reload, an app restart and other
-   * tabs, and a page that reloaded since no longer remembered typing it, so every later Compact & Resume in the
-   * Project waited for an empty editor until it gave up (#2115). A fingerprint, not the text: a brief is tens
-   * of thousands of characters.
-   */
-  const TYPED_BRIEFS_KEY = 'clf-typed-briefs-v1';
-  const MAX_TYPED_BRIEFS = 12;
   const typedBriefs = [];
-  function briefFingerprint(text) {
-    // cyrb53: a fast 53-bit hash. Identity, not security; two briefs sharing one is not a concern.
-    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text.charCodeAt(i);
-      h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-    return `${text.length}:${(4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)}`;
-  }
-  function storedBriefs() {
-    try {
-      const raw = JSON.parse(localStorage.getItem(TYPED_BRIEFS_KEY) || '[]');
-      return Array.isArray(raw) ? raw.filter(value => typeof value === 'string').slice(-MAX_TYPED_BRIEFS) : [];
-    } catch { return []; }
-  }
-  function ownBrief(text) {
-    const fingerprint = briefFingerprint(text);
-    return typedBriefs.includes(fingerprint) || storedBriefs().includes(fingerprint);
-  }
   function rememberTypedBrief(value) {
     const text = compactDraft(value);
-    if (!RESUME_RESIDUE.test(text)) return;
-    const fingerprint = briefFingerprint(text);
-    if (!typedBriefs.includes(fingerprint)) {
-      typedBriefs.push(fingerprint);
-      if (typedBriefs.length > MAX_TYPED_BRIEFS) typedBriefs.shift();
-    }
-    try {
-      const stored = storedBriefs().filter(value => value !== fingerprint);
-      stored.push(fingerprint);
-      localStorage.setItem(TYPED_BRIEFS_KEY, JSON.stringify(stored.slice(-MAX_TYPED_BRIEFS)));
-    } catch { /* Storage can be unavailable or full: this page's own memory still works. */ }
+    if (!RESUME_RESIDUE.test(text) || typedBriefs.includes(text)) return;
+    typedBriefs.push(text);
+    if (typedBriefs.length > 4) typedBriefs.shift();
   }
 
-  /**
-   * Editor text as residue is compared: without the escapes ChatGPT adds to stored text (a hard
-   * line break's backslash too, CodeRabbit on #2069) and without whitespace.
-   */
   function compactDraft(value) {
     return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/\s+/g, '');
   }
@@ -2988,9 +2954,7 @@ var CLF_DOM = (() => {
   /** This install's three names, or the plain ones while the app has not said. */
   const connectorNames = () => [...(ownConnectors || PLAIN_CONNECTORS)];
   /** The Plugins connector of any computer: it only selects that connector's larger action limits. */
-  const pluginsConnectorName = (name) => name === PLAIN_CONNECTORS[2] || name === 'Chat On Steroids Plugins' ||
-    SUFFIXED_CONNECTOR.exec(typeof name === 'string' ? name : '')?.[1] === 'Plugins' ||
-    /^Chat On Steroids Plugins \([\p{L}\p{N} ._-]{1,32}\)$/u.test(typeof name === 'string' ? name : '');
+  const pluginsConnectorName = (name) => name === PLAIN_CONNECTORS[2] || SUFFIXED_CONNECTOR.exec(typeof name === 'string' ? name : '')?.[1] === 'Plugins';
   /** Multi-app Core enrollment: undefined means one/no proven ID; null means ambiguous. */
   function firstEnrollmentAppId(proven, connectorName) {
     if (proven.length <= 1) return undefined;
@@ -3007,7 +2971,8 @@ var CLF_DOM = (() => {
     const proven = identified.length ? identified : provenAppsFor(connectorName);
     const surfaceAt = ['core', 'desktop', 'plugins'].indexOf(expectedSurface);
     const nativeRoute = !location.hash && /^\/settings\/plugins-settings\/plugin_(asdk_app_[a-zA-Z0-9_-]+)$/.exec(location.pathname);
-    const nativeInspection = surfaceAt >= 0 && !!nativeRoute;
+    const nativeInspection = surfaceAt >= 0 && !!nativeRoute &&
+      (expectedAppId !== null || connectorNames()[surfaceAt] === connectorName);
     if (proven === null && !expectedAppId && !nativeInspection) return null;
     const snapshot = await new Promise(resolve => {
       const nonce = crypto.randomUUID();
@@ -3059,7 +3024,8 @@ var CLF_DOM = (() => {
     if (expectedAppId !== null && (typeof expectedAppId !== 'string' || !/^asdk_app_[A-Za-z0-9_-]{1,160}$/.test(expectedAppId))) return null;
     let proven = provenAppsFor(connectorName);
     const nativeInspection = inspectTunnel && ['core', 'desktop', 'plugins'].includes(expectedSurface) &&
-      location.pathname === '/settings/plugins-settings' && !location.hash;
+      location.pathname === '/settings/plugins-settings' && !location.hash &&
+      (expectedAppId !== null || connectorNames()[['core', 'desktop', 'plugins'].indexOf(expectedSurface)] === connectorName);
     // Keep unambiguous proven-ID discovery through a provider rename. When aliases collide,
     // inspect only the configured-name row or durable exact ID instead. The destination's
     // tunnel still needs main's validation; none of these navigation choices grants Refresh.
@@ -3751,7 +3717,7 @@ var CLF_DOM = (() => {
       new URL(link.href, location.href).origin === location.origin &&
       projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
     return new Promise(resolve => {
-      let clicked = false, done = false, lastObservation = 'source-not-ready', residueClears = 0;
+      let clicked = false, done = false, lastObservation = 'source-not-ready', residueCleared = false;
       // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
       let clickedPath = '', reclicks = 0;
@@ -3772,10 +3738,11 @@ var CLF_DOM = (() => {
         // an empty, writable editor is; the caller still refuses to send while a chat id remains.
         // Turns of the earlier pages ChatGPT keeps mounted, undisplayed, are not on this page.
         if (clicked && projectHomeId() === entry.id) {
+          // Clear only a verified app-owned predecessor before checking that the editor is empty.
+          if (!residueCleared && clearResumeResidue()) { residueCleared = true; return check(); }
           if (!composer()?.isConnected || !composerSubmitReady()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
-            // ChatGPT can restore the draft after it was emptied, so this may happen again, a few times only.
-            if (residueClears < 3 && clearResumeResidue()) { residueClears++; return check(); }
+            if (!residueCleared && clearResumeResidue()) { residueCleared = true; return check(); }
             lastObservation = 'composer-not-ready';
             return;
           }

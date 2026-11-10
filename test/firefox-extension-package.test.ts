@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 // @ts-expect-error Packaging scripts are plain ESM JavaScript.
 import { firefoxManifest, stageFirefoxExtension } from '../scripts/stage-firefox-extension.mjs';
@@ -12,8 +12,25 @@ const extensionRoot = path.join(root, 'extension');
 const releaseRoot = path.join(root, 'release');
 const staged: string[] = [];
 
+// Fixtures stage under release/ and outputs/. Remove those parents again when this file created
+// them: the local release runner refuses to package into a release/ that already holds files and a
+// leftover directory would otherwise outlive the suite run that precedes packaging.
+const fixtureParents = [releaseRoot, path.join(root, 'outputs')];
+const createdParents: string[] = [];
+
+beforeAll(async () => {
+  for (const parent of fixtureParents) {
+    if (!await fs.stat(parent).catch(() => null)) createdParents.push(parent);
+  }
+});
+
 afterEach(async () => {
   await Promise.all(staged.splice(0).map(target => fs.rm(target, { recursive: true, force: true })));
+});
+
+afterAll(async () => {
+  // Non-recursive: anything another writer left there is preserved.
+  await Promise.all(createdParents.map(parent => fs.rmdir(parent).catch(() => undefined)));
 });
 
 describe('Firefox companion packaging groundwork', () => {

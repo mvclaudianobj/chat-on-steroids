@@ -60,6 +60,17 @@ it('pins the two source SHAs, records a nonoverwriting preflight snapshot and re
   expect(() => preflight({ repo: worktree, marks, upstream, ref })).toThrow(/changes or untracked/);
 });
 
+it('accepts private Marks origin and an exact reviewed integration ref without trusting stale marks/main', () => {
+  const { repo, worktree, marks, upstream, ref } = fixture();
+  git(repo, 'remote', 'set-url', 'marks', 'https://github.com/mvclaudianobj/chatmarks.git');
+  const marksRef = 'refs/heads/integration/marks-2.1.48.4';
+  git(repo, 'update-ref', marksRef, marks);
+  git(repo, 'update-ref', 'refs/remotes/marks/main', upstream);
+  expect(preflight({ repo: worktree, marks, upstream, ref, marksRef })).toMatchObject({ marks, marksRef, upstream });
+  expect(() => preflight({ repo: worktree, marks, upstream, ref })).toThrow(/baseline SHA changed/);
+  expect(() => preflight({ repo: worktree, marks, upstream, ref, marksRef: 'refs/heads/main' })).toThrow(/baseline ref/);
+});
+
 it('recovers in a fresh worktree from the reviewed baseline without removing failed merge files', () => {
   const { parent, repo, worktree, marks, upstream, ref } = fixture();
   const record = path.join(parent, 'baseline.json');

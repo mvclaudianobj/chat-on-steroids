@@ -473,7 +473,9 @@ const goalReplies = new Map<string, GoalReplyObligation>();
  * every final assistant reply this app records, each one fsynced before its HTTP 200, so an
  * unbounded ledger would make every reply in every chat pay for every chat that came before.
  */
-const GOAL_REPLY_TTL_MS = 12 * 60 * 60_000;
+function goalReplyTtlMs(): number {
+  return (getConfig().goal.idleReactivationMinutes ?? 720) * 60_000;
+}
 const MAX_GOAL_REPLIES = 200;
 
 /** Retires expired pickups and caps the stable-final ledger to its newest conversations. */
@@ -482,7 +484,7 @@ function boundGoalReplies(now: number): void {
     // Expiry revokes automatic pickup authority; it does not erase the exact final assistant
     // identity. A later deliberate On may re-arm that tombstone, while leaving it handled here
     // prevents a stale page or watchdog from collecting it on its own.
-    if (reply.state === 'pending' && now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) reply.state = 'handled';
+    if (reply.state === 'pending' && now - reply.acceptedAt >= goalReplyTtlMs()) reply.state = 'handled';
   }
   if (goalReplies.size <= MAX_GOAL_REPLIES) return;
   const oldestFirst = [...goalReplies.values()].sort((a, b) => a.acceptedAt - b.acceptedAt);
@@ -586,7 +588,7 @@ export function goalPendingReplyFor(
   // Expiry is read here as well as pruned on write, because the ledger is only pruned when
   // something writes to it. A chat reopened after the window must not be offered work the
   // next prune would have thrown away.
-  if (reply && Date.now() - reply.acceptedAt >= GOAL_REPLY_TTL_MS) return null;
+  if (reply && Date.now() - reply.acceptedAt >= goalReplyTtlMs()) return null;
   return reply?.state === 'pending'
     ? { replyId: reply.replyId, turnId: reply.turnId, eventSeq: reply.eventSeq, acceptedAt: reply.acceptedAt,
       ...(reply.explicitActivation ? { explicitActivation: true as const } : {}),
@@ -612,7 +614,7 @@ export function pendingGoalReplies(
 ): Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> {
   const owed: Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> = [];
   for (const reply of goalReplies.values()) {
-    if (reply.state !== 'pending' || now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) continue;
+    if (reply.state !== 'pending' || now - reply.acceptedAt >= goalReplyTtlMs()) continue;
     owed.push({
       conversationId: reply.conversationId,
       sessionId: reply.sessionId,

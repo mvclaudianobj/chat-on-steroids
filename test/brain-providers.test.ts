@@ -1,13 +1,17 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { removeTempDir } from './helpers.js';
 import { brainSettingsSchema, type BrainSettings } from '../src/shared/brain.js';
 
 let settings: BrainSettings = brainSettingsSchema.parse({});
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => settings }));
 vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelBrainSession: async () => ({ access: 'panel-bearer-value', id: 'panel-user-1' }) }));
+// These provider transport fixtures test remote API behavior, not the separate
+// MarksPanel authorization boundary. Keep that boundary explicit and synthetic.
+vi.mock('../src/main/markspanel-ipc-guard.js', () => ({ requireMarkspanelAccess: () => undefined }));
 
 const { configureVaultForTests, createVault, putVault, listVault } = await import('../src/main/marks-vault.js');
 const { configureBrainForTests, brainSave, brainGet } = await import('../src/main/brain/store.js');
@@ -76,8 +80,10 @@ let localKey: string | null = null;
 afterEach(() => { for (const list of Object.values(seen)) list.length = 0; aiWrites.length = 0; marksHang = false; });
 afterAll(async () => {
   for (const server of servers) await new Promise(resolve => server.close(resolve));
-  configureBrainForTests(path.join(tmpdir(), 'marks-brain-providers-closed.sqlite'));
-  for (const dir of folders) rmSync(dir, { recursive: true, force: true });
+  // Releasing the SQLite connection is essential on Windows; unlinking an
+  // open database fails with EBUSY there even though POSIX permits it.
+  configureBrainForTests(path.join(tmpdir(), 'brain-providers-unused.sqlite'));
+  for (const dir of folders) await removeTempDir(dir);
 });
 function configure(overrides: { remoteRecall?: boolean; remoteSync?: boolean; ai?: object; ov?: object; marks?: object } = {}): void {
   settings = brainSettingsSchema.parse({

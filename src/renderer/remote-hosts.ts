@@ -2,9 +2,13 @@ import type { AppApi } from '../preload/index.js';
 import { t, onLanguageChange, ui } from './i18n.js';
 import { createWorkspaceTerminal } from './workspace-terminal.js';
 import type { LocalProject } from '../shared/projects.js';
-import { askFields } from './ask-dialog.js';
+import { isReservedCompanyHostName, RESERVED_HOST_NAME_MESSAGE, LEGACY_HOST_NAME_MESSAGE } from '../shared/remote-host-names.js';
+import { askConfirm, askFields } from './ask-dialog.js';
+import { createDecisionModal, presentDecisionModal } from './decision-modal.js';
 
 interface Host { id: string; name: string; type: string; host: string; port: number; user: string }
+interface RemovedHost { profile: Host; removedAt: number }
+interface HostImpact { profile: Host; projects: number; passwordSaved: boolean | null }
 interface Reply { ok: boolean; data?: unknown; error?: string }
 export function initRemoteHostsUi(api: AppApi): void {
   const root = document.getElementById('remoteHosts'); if (!root) return;
@@ -26,7 +30,7 @@ export function initRemoteHostsUi(api: AppApi): void {
       : { id: request.id, cancel: true });
   })());
   const offMasterKey = api.onRemoteMasterKeyNeeded(request => void (async () => {
-    if (!window.confirm(t('Prepare or synchronize the master key for this user and root?'))) {
+    if (!await askConfirm(t('Create master key'), t('Prepare or synchronize the master key for this user and root?'))) {
       await call('masterKeyAnswer', { id: request.id, confirmed: false }); return;
     }
     const answer = await askFields(t('Create master key'), [
@@ -37,29 +41,43 @@ export function initRemoteHostsUi(api: AppApi): void {
   })());
   const message = root.querySelector<HTMLElement>('#remoteMessage')!;
   const rows = root.querySelector<HTMLElement>('#remoteRows')!;
+  const trashRows = root.querySelector<HTMLElement>('#remoteTrashRows')!;
   const previewRows = root.querySelector<HTMLElement>('#remotePreviewRows')!;
   const pending = root.querySelector<HTMLElement>('#remotePending')!;
   const terminalMount = root.querySelector<HTMLElement>('#remoteTerminalMount')!;
   let editingHostId: string | null = null;
+  let editingHost: Host | null = null;
+  let busy = false;
+  const formTitle = root.querySelector<HTMLElement>('#remoteFormTitle')!;
+  const newHost = root.querySelector<HTMLButtonElement>('#remoteNew')!;
+  function paintFormMode(): void {
+    formTitle.textContent = editingHost ? t('Editing {0}', [editingHost.name]) : t('New host');
+    newHost.hidden = !editingHost;
+    newHost.textContent = t('Cancel editing / New host');
+  }
+  function resetForm(): void {
+    editingHostId = null; editingHost = null;
+    for (const field of ['remoteName', 'remoteAddress', 'remoteUser', 'remotePassword']) input(field).value = '';
+    input('remoteType').value = 'ssh'; input('remotePort').value = '22';
+    paintFormMode();
+  }
+  newHost.addEventListener('click', () => { resetForm(); input('remoteName').focus(); });
   let terminal: ReturnType<typeof createWorkspaceTerminal> | null = null;
-  const floating = document.createElement('aside');
-  floating.id = 'remoteApprovalBanner'; floating.setAttribute('role', 'alert'); floating.hidden = true;
-  floating.style.cssText = 'position:fixed;z-index:1201;right:16px;top:64px;max-width:min(640px,90vw);max-height:70vh;overflow:auto;padding:16px;border:1px solid var(--border);border-radius:12px;background:var(--page);color:var(--ink);box-shadow:0 4px 24px #0005;';
-  document.body.append(floating);
+  const floating = createDecisionModal('remoteApprovalBanner', t('Remote command approvals'));
   const action = async (fn: () => Promise<Reply>): Promise<void> => {
-    try { const result = await fn(); message.textContent = result.ok ? t('Remote operation completed.') : t('Remote operation failed. Check SSH trust and key.'); await refresh(); }
+    try { const result = await fn(); message.textContent = result.ok ? t('Remote operation completed.') : t(result.error ?? 'Remote operation failed. Check SSH trust and key.'); await refresh(); }
     catch { message.textContent = t('Remote operation failed. Check SSH trust and key.'); }
   };
   const button = (label: string, callback: () => void): HTMLButtonElement => {
     const node = document.createElement('button'); node.type = 'button'; node.className = 'btn'; node.textContent = t(label); node.addEventListener('click', callback); return node;
   };
   const installFlow = async (host: Host): Promise<boolean> => {
-    if (!window.confirm(t('Install the master public key on this SSH host?'))) return false;
+    if (!await askConfirm(t('Confirm'), t('Install the master public key on this SSH host?'))) return false;
     let result = await call('install', { name: host.name });
     if (result.ok) return true;
     // Polkit always obtains its own independent OS approval; this confirmation is
     // not permission to bypass the root authenticator.
-    if (window.confirm(t('Prepare or synchronize the master key for this user and root?'))) {
+    if (await askConfirm(t('Create master key'), t('Prepare or synchronize the master key for this user and root?'))) {
       const answer = await askFields(t('Create master key'), [
         { label: t('Optional master key passphrase'), type: 'password', optional: true }
       ]);
@@ -79,14 +97,23 @@ export function initRemoteHostsUi(api: AppApi): void {
   };
   async function refresh(): Promise<void> {
     const list = await call('list'); rows.replaceChildren();
-    if (list.ok && Array.isArray(list.data)) for (const host of list.data as Host[]) {
+    const hosts = list.ok && Array.isArray(list.data) ? list.data as Host[] : [];
+    const counts = new Map<string,number>();
+    for (const host of hosts) counts.set(host.name.toLocaleLowerCase(),(counts.get(host.name.toLocaleLowerCase())??0)+1);
+    if ([...counts.values()].some(count=>count>1)) message.textContent = t('Duplicate host names detected. Rename profiles before using name-based actions.');
+    for (const host of hosts) {
       const row = document.createElement('div'); row.className = 'setting';
       const label = document.createElement('span'); label.className = 'setting-text';
       label.textContent = `${host.name} · ${host.type.toUpperCase()} · ${host.user}@${host.host}:${host.port}`;
+      if (isReservedCompanyHostName(host.name)) {
+        const notice = document.createElement('small');
+        notice.setAttribute('role', 'status');
+        notice.textContent = t(LEGACY_HOST_NAME_MESSAGE);
+        label.append(document.createElement('span'), notice);
+      }
       row.append(label);
-      if (host.type === 'ssh') {
-        row.append(button('Edit host', () => {
-          editingHostId = host.id;
+      row.append(button('Edit host', () => {
+          editingHostId = host.id; editingHost = {...host}; paintFormMode();
           input('remoteName').value = host.name;
           input('remoteType').value = host.type;
           input('remoteAddress').value = host.host;
@@ -94,7 +121,8 @@ export function initRemoteHostsUi(api: AppApi): void {
           input('remoteUser').value = host.user;
           input('remotePassword').value = '';
           input('remoteName').focus();
-        }));
+      }));
+      if (host.type === 'ssh') {
         row.append(button('Test connection', () => void (async () => {
           let result = await call('test', { name: host.name });
           if (!result.ok && await installFlow(host)) result = await call('test', { name: host.name });
@@ -106,7 +134,7 @@ export function initRemoteHostsUi(api: AppApi): void {
           if (!result.ok) { message.textContent = t('Could not read the server fingerprint.'); return; }
           const candidate = result.data as { known: boolean; fingerprint: string };
           if (candidate.known) { message.textContent = t('This host is already trusted.'); return; }
-          if (!window.confirm(t('Confirm the host fingerprint for {0}?\n{1}', [`${host.host}:${host.port}`, candidate.fingerprint]))) return;
+          if (!await askConfirm(t('Confirm'), t('Confirm the host fingerprint for {0}?\n{1}', [`${host.host}:${host.port}`, candidate.fingerprint]))) return;
           await action(() => call('trust', { name: host.name, fingerprint: candidate.fingerprint }));
         })()));
         row.append(button('Install master key on this host', () => void (async () => {
@@ -125,17 +153,52 @@ export function initRemoteHostsUi(api: AppApi): void {
           if (!terminal.newTab()) message.textContent = t('Close a terminal before opening another (maximum 8)');
         })()));
       }
-      row.append(button('Remove host', () => void action(() => call('delete', { id: host.id })))); rows.append(row);
+      const remove = button('Remove host', () => void (async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const impact = await call('impact',{id:host.id});
+          if (!impact.ok || !impact.data) { message.textContent = t(impact.error ?? 'Could not inspect host dependencies. Nothing was removed.'); return; }
+          const details = impact.data as HostImpact;
+          const password = details.passwordSaved===true?t('A password is saved in the vault.')
+            :details.passwordSaved===false?t('No saved password was found in the vault.')
+              :t('Vault is locked; password presence cannot be checked.');
+          const question = t('Remove host {0} ({1}@{2}:{3})?\n{4} linked project(s) will lose access until you restore it.\n{5}\nThe vault password, mirror files and project references will be kept. Undo is available for 7 days.',
+            [details.profile.name,details.profile.user,details.profile.host,details.profile.port,details.projects,password]);
+          if (!await askConfirm(t('Remove host'),question,t('Remove host'),{danger:true,initialFocus:'cancel'})) return;
+          const result = await call('delete',{id:host.id});
+          message.textContent = result.ok ? t('Host removed. You can undo for 7 days.') : t(result.error??'Remote operation failed. Check SSH trust and key.');
+          if (result.ok && editingHostId===host.id) resetForm();
+          await refresh();
+        } catch { message.textContent = t('Remote operation failed. Check SSH trust and key.'); }
+        finally { busy = false; }
+      })());
+      remove.classList.add('file-dialog-danger');
+      row.append(remove); rows.append(row);
     }
+    trashRows.replaceChildren();
+    const deleted = await call('trash');
+    if (deleted.ok && Array.isArray(deleted.data)) for (const entry of deleted.data as RemovedHost[]) {
+      const row = document.createElement('div');row.className = 'setting';
+      row.append(document.createTextNode(`${entry.profile.name} · ${entry.profile.user}@${entry.profile.host}:${entry.profile.port}`));
+      row.append(button('Undo removal',()=>void action(()=>call('restore',{id:entry.profile.id}))));
+      trashRows.append(row);
+    }
+    if (!trashRows.childNodes.length) trashRows.textContent = t('No recently removed hosts.');
     await refreshPending();
   }
   async function refreshPending(): Promise<void> {
     const approvals = await call('pending');
     if (!approvals.ok || !Array.isArray(approvals.data)) return;
     const signature = JSON.stringify(approvals.data);
-    if (pending.dataset.signature === signature) return;
+    // Escape dismisses only the presentation, not the pending remote approval.
+    // With identical data, present it again without rebuilding or duplicating rows.
+    if (pending.dataset.signature === signature) {
+      presentDecisionModal(floating, approvals.data.length > 0);
+      return;
+    }
     pending.dataset.signature = signature;
-    pending.replaceChildren(); floating.replaceChildren(); floating.hidden = approvals.data.length === 0;
+    pending.replaceChildren(); floating.replaceChildren();
     if (approvals.ok && Array.isArray(approvals.data)) for (const request of approvals.data as Array<{ id: string; chat: string; host: string; command: string }>) {
       const row = document.createElement('div'); row.className = 'settings-surface pane';
       const label = document.createElement('span'); label.className = 'setting-text';
@@ -147,23 +210,59 @@ export function initRemoteHostsUi(api: AppApi): void {
       floating.append(row);
     }
     pending.textContent = approvals.data.length ? t('Remote command approvals') : '';
+    presentDecisionModal(floating, approvals.data.length > 0);
   }
   root.querySelector('#remoteSave')!.addEventListener('click', () => void (async () => {
+    if (busy) return;
+    busy = true;
+    try {
+    const name=input('remoteName').value.trim(), type=input('remoteType').value;
+    if (isReservedCompanyHostName(name)) { message.textContent=t(RESERVED_HOST_NAME_MESSAGE); return; }
+    const address=input('remoteAddress').value, port=Number(input('remotePort').value), user=input('remoteUser').value;
+    const list=await call('list');
+    if (!list.ok || !Array.isArray(list.data)) { message.textContent=t('Could not check host names. Nothing was saved.'); return; }
+    if ((list.data as Host[]).some(row=>row.name.toLocaleLowerCase()===name.toLocaleLowerCase() && row.id!==editingHostId)) {
+      message.textContent=t('Host name already exists'); return;
+    }
+    if (editingHost && (editingHost.host!==address || editingHost.port!==port || editingHost.user!==user || editingHost.type!==type)) {
+      const question=t('You are changing the address of {0} from {1}@{2}:{3} to {4}@{5}:{6}. Existing projects and saved credentials will use the new destination. Continue?',
+        [editingHost.name,editingHost.user,editingHost.host,editingHost.port,user,address,port]);
+      if(!await askConfirm(t('Confirm address change'),question,t('Save host'),{danger:true,initialFocus:'cancel'}))return;
+    }
+    let restoreId: string | null = null;
+    if (!editingHostId) {
+      const deleted = await call('trash');
+      if (!deleted.ok || !Array.isArray(deleted.data)) {message.textContent=t('Could not check removed hosts. Nothing was saved.');return;}
+      const found=(deleted.data as RemovedHost[]).find(row=>row.profile.type===type &&
+        row.profile.host.toLocaleLowerCase()===address.toLocaleLowerCase() && row.profile.user===user && row.profile.port===port);
+      if (found) {
+        const question=t('A removed host {0} used this same address. Reuse its original identity to restore linked projects, mirror and vault password?',
+          [found.profile.name]);
+        if(!await askConfirm(t('Restore host identity'),question,t('Reuse original ID'),{initialFocus:'cancel'})) return;
+        restoreId=found.profile.id;
+      }
+    }
     const password = input('remotePassword').value;
     input('remotePassword').value = '';
-    await action(() => call('save', {
-      name: input('remoteName').value, type: input('remoteType').value, host: input('remoteAddress').value,
-      port: Number(input('remotePort').value), user: input('remoteUser').value,
-      ...(editingHostId ? { id: editingHostId } : {}),
+    const result=await call('save', {
+      name, type, host: address, port, user,
+      ...(editingHostId || restoreId ? { id: editingHostId ?? restoreId } : {}),
       ...(password ? { password } : {})
-    }));
-    editingHostId = null;
+    });
+    message.textContent=result.ok?t('Remote operation completed.'):t(result.error??'Remote operation failed. Check SSH trust and key.');
+    if(result.ok)resetForm();
+    await refresh();
+    } catch { message.textContent=t('Remote operation failed. Check SSH trust and key.'); }
+    finally { busy = false; }
   })());
   root.querySelector('#remoteUnlock')!.addEventListener('click', () => void action(() => call('unlock')));
   root.querySelector('#remotePreview')!.addEventListener('click', () => void (async () => {
     const response = await call('preview'); previewRows.replaceChildren();
-    input('remoteImport').disabled = !response.ok || !Array.isArray(response.data) || response.data.length === 0;
+    const preview = response.ok && Array.isArray(response.data) ? response.data as Host[] : [];
+    const reserved = preview.some(host => isReservedCompanyHostName(host.name));
+    input('remoteImport').disabled = !response.ok || preview.length === 0 || reserved;
     if (!response.ok) { message.textContent = t('Cannot read the original catalog. Copy remote-targets.json to a readable location and select the copy.'); return; }
+    if (reserved) message.textContent = t(RESERVED_HOST_NAME_MESSAGE);
     for (const host of response.data as Host[]) {
       const row = document.createElement('p'); row.textContent = `${host.name} · ${host.type} · ${host.user}@${host.host}:${host.port}`; previewRows.append(row);
     }
@@ -174,8 +273,13 @@ export function initRemoteHostsUi(api: AppApi): void {
   root.querySelector('#remoteTerminalClose')!.addEventListener('click', () => {
     terminal?.hide(); terminalMount.hidden = true;
   });
-  onLanguageChange(() => { delete pending.dataset.signature; void refresh(); });
+  onLanguageChange(() => { paintFormMode(); delete pending.dataset.signature; void refresh(); });
+  document.addEventListener('chatmarks:tab-shown',(event)=>{
+    const tab=(event as CustomEvent<string>).detail;
+    if(tab!=='remote-hosts')resetForm();
+    else { resetForm(); void refresh(); }
+  });
   const unsubscribe = api.onRemoteApprovalsChanged(() => { void refreshPending(); });
   window.addEventListener('beforeunload', () => { unsubscribe(); offCredentials(); offMasterKey(); }, { once: true });
-  void refresh();
+  paintFormMode();void refresh();
 }

@@ -200,6 +200,10 @@ const journalPreferences = new Set();
 let delivery = { at: 0, ok: null, events: 0, total: 0, conversationId: null, status: 0, error: null };
 /** Idempotent conversation-close deliveries awaiting an app ACK. */
 let closeOutbox = [];
+/** Causal removal receipts (no chat content); local storage survives MV3 and browser restarts. */
+let automaticCloseOutbox = [];
+let automaticCloseFlight = null;
+let automaticCloseMutationQueue = Promise.resolve();
 /** Last autonomous close decision, without chat IDs, for the existing /diagnostics report. */
 let closeOutboxDecision = null;
 /** Successful managed removals awaiting onRemoved; exact document receipts survive MV3 sleep. */
@@ -223,6 +227,10 @@ let closing = false;
  */
 let commandAckOutbox = [];
 let ackingCommands = false;
+/** One causal worker-archive PATCH/result in durable custody across MV3 and browser restarts. */
+let workerArchivePending = null;
+let workerArchivePendingInvalid = false;
+let workerArchiveDrain = null;
 
 /**
  * Which ChatGPT conversation each browser tab currently represents.
@@ -367,7 +375,7 @@ function load() {
 }
 
 async function loadOnce() {
-  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'deferredRevivals', 'commandAckOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement']);
+  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
   port = typeof stored.port === 'number' ? stored.port : null;
   connectorNames = cleanConnectorNames(stored.connectorNames);
   setBackgroundPlacement(stored.backgroundPlacement);
@@ -431,6 +439,17 @@ async function loadOnce() {
   terminalDocuments =
     live.terminalDocuments && typeof live.terminalDocuments === 'object' ? { ...live.terminalDocuments } : {};
   closeOutbox = Array.isArray(live.closeOutbox) ? live.closeOutbox.slice(-200) : [];
+  automaticCloseOutbox = Array.isArray(stored.automaticCloseOutbox)
+    ? stored.automaticCloseOutbox.filter(row => row && cleanConversationId(row.conversationId) &&
+      ['archived', 'worker-finished', 'idle'].includes(row.reason) &&
+      Number.isSafeInteger(row.epoch) && row.epoch >= 0 &&
+      typeof row.removalId === 'string' && /^[0-9a-f-]{36}$/i.test(row.removalId) &&
+      Number.isInteger(row.tabId) && row.tabId >= 0 &&
+      typeof row.documentId === 'string' && row.documentId.length > 0 && row.documentId.length <= 160 &&
+      Number.isSafeInteger(row.navigationEpoch) && row.navigationEpoch >= 0 &&
+      typeof row.observationGeneration === 'string' && /^[0-9a-f-]{36}$/i.test(row.observationGeneration) &&
+      Number.isSafeInteger(row.observationSequence) && row.observationSequence > 0).slice(-200)
+    : [];
   tabRemovals = Object.fromEntries(Object.entries(
     live.tabRemovals && typeof live.tabRemovals === 'object' && !Array.isArray(live.tabRemovals) ? live.tabRemovals : {}
   ).filter(([key, row]) => row && String(row.tab) === key && Number.isInteger(row.tab) &&
@@ -449,6 +468,9 @@ async function loadOnce() {
     : Array.isArray(live.commandAckOutbox)
       ? live.commandAckOutbox.slice(-200)
       : [];
+  workerArchivePending = cleanWorkerArchivePending(stored.workerArchivePending);
+  workerArchivePendingInvalid = stored.workerArchivePending !== undefined && workerArchivePending === null;
+  if (workerArchivePendingInvalid) console.warn('Worker archive receipt outbox is malformed; provider archive drain is paused.');
   recoveryMonitoring = live.recoveryMonitoring === true;
   const savedDiscardProtection =
     live.discardProtectedTabs && typeof live.discardProtectedTabs === 'object' && !Array.isArray(live.discardProtectedTabs)
@@ -1087,7 +1109,9 @@ function retryWanted() {
     !disconnected ||
     journal.length > 0 ||
     closeOutbox.length > 0 ||
+    automaticCloseOutbox.length > 0 ||
     commandAckOutbox.length > 0 ||
+    workerArchivePending !== null ||
     deferredRevivals.length > 0 ||
     Object.keys(tabConversations).length > 0 ||
     Object.keys(discardProtectedTabs).length > 0 ||
@@ -1970,6 +1994,50 @@ async function markTerminal(id) {
 function cleanConversationId(value) {
   const id = typeof value === 'string' ? value.trim() : '';
   return /^[0-9a-f-]{8,64}$/i.test(id) ? id : null;
+}
+
+function cleanWorkerArchiveReceipt(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const conversationId = cleanConversationId(value.conversationId);
+  if (!conversationId || conversationId !== value.conversationId ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(conversationId) ||
+      typeof value.archive !== 'boolean' || !Number.isSafeInteger(value.generation) || value.generation < 1 ||
+      typeof value.sourceKey !== 'string' || !/^[A-Za-z0-9:_-]{1,160}$/.test(value.sourceKey) ||
+      typeof value.leaseId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.leaseId)) return null;
+  return {
+    conversationId, archive: value.archive, generation: value.generation,
+    sourceKey: value.sourceKey, leaseId: value.leaseId
+  };
+}
+
+function cleanWorkerArchivePending(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const receipt = cleanWorkerArchiveReceipt(value.receipt);
+  if (!receipt) return null;
+  if (value.stage === 'dispatching') return { receipt, stage: 'dispatching' };
+  const outcome = value.outcome;
+  if (value.stage !== 'settling' ||
+      !['archived', 'unarchived', 'failed', 'deferred'].includes(outcome) ||
+      (receipt.archive && outcome === 'unarchived') || (!receipt.archive && outcome === 'archived')) return null;
+  return { receipt, stage: 'settling', outcome };
+}
+
+function hasWorkerArchiveReceiptFields(value) {
+  return !!value && typeof value === 'object' &&
+    ['archive', 'generation', 'sourceKey', 'leaseId'].some(key => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+async function storeWorkerArchivePending(value) {
+  try {
+    if (value) await chrome.storage.local.set({ workerArchivePending: value });
+    else await chrome.storage.local.remove('workerArchivePending');
+    workerArchivePending = value;
+    workerArchivePendingInvalid = false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -3129,6 +3197,95 @@ async function closeLeftoverOpenings(tabs, listed, handed, liveCommands = null) 
 
 /** Retire idle app-owned documents and redundant copies, preserving exact unsent drafts. */
 
+/** A closure gets its own durable ID, unrelated to a later document in the same Chrome tab. */
+function automaticCloseId() {
+  return globalThis.crypto?.randomUUID?.() || null;
+}
+
+async function stageAutomaticTabClose(conversationId, reason, epoch, source, policy) {
+  if (!['archived', 'worker-finished', 'idle'].includes(reason) ||
+      !Number.isSafeInteger(epoch) || epoch < 0 ||
+      !Number.isInteger(source.tab) || source.tab < 0 ||
+      typeof source.documentId !== 'string' || !source.documentId ||
+      !Number.isSafeInteger(source.navigationEpoch) || source.navigationEpoch < 0 ||
+      typeof policy?.tabObservationGeneration !== 'string' || !Number.isSafeInteger(policy?.tabObservationSequence) ||
+      automaticCloseOutbox.length >= 200) return null; // Never evict an unacknowledged close.
+  const removalId = automaticCloseId();
+  if (!removalId) return null;
+  const entry = { conversationId, reason, epoch, removalId, tabId: source.tab,
+    documentId: source.documentId, navigationEpoch: source.navigationEpoch, removed: false,
+    observationGeneration: policy.tabObservationGeneration, observationSequence: policy.tabObservationSequence };
+  try {
+    // Before chrome.tabs.remove: if this fails, do not close a tab without custody.
+    await mutateAutomaticCloseOutbox(rows => [...rows, entry]);
+    return entry;
+  } catch { return null; }
+}
+
+/** Serialize each local-storage transition; a failed write never advances in-memory custody. */
+function mutateAutomaticCloseOutbox(update) {
+  const operation = automaticCloseMutationQueue.then(async () => {
+    const next = update(automaticCloseOutbox);
+    if (next === automaticCloseOutbox) return;
+    await chrome.storage.local.set({ automaticCloseOutbox: next });
+    automaticCloseOutbox = next;
+  });
+  automaticCloseMutationQueue = operation.then(() => undefined, () => undefined);
+  return operation;
+}
+
+async function finishAutomaticTabClose(entry, removed) {
+  if (!entry) return;
+  try {
+    await mutateAutomaticCloseOutbox(rows => removed
+      ? rows.map(row => row.removalId === entry.removalId ? { ...row, removed: true, removedAt: Date.now() } : row)
+      : rows.filter(row => row.removalId !== entry.removalId));
+  } catch { scheduleRetry(); return; }
+  if (removed) scheduleRetry();
+}
+
+async function drainAutomaticTabCloses() {
+  await load();
+  if (automaticCloseFlight || !token || !automaticCloseOutbox.length) return;
+  automaticCloseFlight = (async () => {
+    for (const entry of [...automaticCloseOutbox]) {
+      // A prepared entry is NOT removal evidence. An absent or navigated tab may
+      // have been closed manually after MV3 died, even after Chrome rejected remove.
+      // Only the successful tabs.remove() continuation can promote `removed`.
+      if (!entry.removed) {
+        // Keep unresolved custody for diagnostics and fail closed; never emit POST.
+        // A later user action cannot turn prepared-only custody into automatic proof.
+        continue;
+      }
+      // A second visible copy (or explicit re-open in the browser) wins over
+      // a delayed ACK. Old tab ownership must not suppress that visible copy.
+      let open = false;
+      try {
+        const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+        open = tabs.some(tab => conversationForTab(tab) === entry.conversationId);
+      } catch { break; } // Unknown visibility cannot authorize an old fence.
+      if (open) {
+        await mutateAutomaticCloseOutbox(rows => rows.filter(row => row.removalId !== entry.removalId)).catch(() => undefined);
+        continue;
+      }
+      const result = await call('/tabs/closed-automatically', { method: 'POST',
+        body: JSON.stringify({ conversationId: entry.conversationId, reason: entry.reason,
+          epoch: entry.epoch, removalId: entry.removalId, tabId: entry.tabId,
+          documentId: entry.documentId, navigationEpoch: entry.navigationEpoch,
+          observationGeneration: entry.observationGeneration, observationSequence: entry.observationSequence }) });
+      if (result.ok || result.status === 409) {
+        try { await mutateAutomaticCloseOutbox(rows => rows.filter(row => row.removalId !== entry.removalId)); }
+        catch { scheduleRetry(); break; }
+      } else {
+        scheduleRetry();
+        break;
+      }
+    }
+    if (automaticCloseOutbox.length) scheduleRetry();
+  })();
+  try { await automaticCloseFlight; } finally { automaticCloseFlight = null; }
+}
+
 async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   const retired = new Set((Array.isArray(policy.retiredConversations) ? policy.retiredConversations : []).map(cleanConversationId).filter(Boolean));
   const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
@@ -3153,7 +3310,9 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
   let remaining = [...tabs];
   for (const tab of candidates) {
     const conversationId = conversationForTab(tab);
-    if (!Number.isInteger(tab.id) || tab.pinned) continue;
+    const reason = policy.closureReasons?.[conversationId];
+    const breakerClose = reason === 'worker-loop-breaker';
+    if (!Number.isInteger(tab.id) || (tab.pinned && !breakerClose) || (tab.active && !breakerClose)) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
     if (protectedChats.has(conversationId)) continue;
     // App policy can release an idle page without retiring its durable worker/chat.
@@ -3170,7 +3329,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     if (cancelledClaims.length && !cancelledDecisions.length) continue;
     try {
       const current = await chrome.tabs.get(tab.id);
-      if (current.pinned || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
+      if ((current.pinned && !breakerClose) || (current.active && !breakerClose) || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
 
       const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId,
         ...(cancelledDecisions.length ? { cancelledDecisions } : {}) }, { documentId: source.documentId });
@@ -3181,16 +3340,26 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       // automatic restart for good).
       // Queue onRemoved behind the actual API result (the Internal host may emit it
       // before remove resolves). An attempted/rejected removal is not origin proof.
+      const epoch = policy.tabCloseEpochs?.[conversationId];
+      // No unversioned receipt is permitted to set a durable recovery fence.
+      if (reason && (!Number.isSafeInteger(epoch) || epoch < 0)) continue;
       const removed = await serializeTab(tab.id, async () => {
         const latest = await chrome.tabs.get(tab.id);
-        if (latest.pinned || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
-        await chrome.tabs.remove(tab.id);
+        if ((latest.pinned && !breakerClose) || (latest.active && !breakerClose) || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        const receipt = reason ? await stageAutomaticTabClose(conversationId, reason, epoch, source, policy) : null;
+        if (reason && !receipt) return false;
+        try { await chrome.tabs.remove(tab.id); }
+        catch (error) { await finishAutomaticTabClose(receipt, false); throw error; }
+        await finishAutomaticTabClose(receipt, true);
         tabRemovals[String(tab.id)] = { ...source, conversationId };
         tabRemovals = Object.fromEntries(Object.entries(tabRemovals).slice(-1000));
         await persistLive();
         return true;
       });
-      if (removed) remaining = remaining.filter(other => other.id !== tab.id);
+      if (removed) {
+        remaining = remaining.filter(other => other.id !== tab.id);
+        if (reason) void drainAutomaticTabCloses().catch(() => undefined);
+      }
     } catch { /* Missing document, navigation or unreadable draft state is not close permission. */ }
   }
   return remaining;
@@ -3616,6 +3785,7 @@ async function maintainOnce() {
     await renderingLeases(() => activeTabs?.revoke());
     if (!(await ensurePaired().catch(() => false)) || token === null) return;
   }
+  await drainAutomaticTabCloses().catch(() => undefined);
   const intent = connectionEpoch;
   let observedTabs = [];
   try { observedTabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS }); } catch { /* Status/recovery still runs; no unobserved tab is pruned. */ }
@@ -4380,7 +4550,9 @@ function approvalQuery(message) {
   const card = message.approvalCard;
   if (card && typeof card === 'object' && typeof card.id === 'string' && Array.isArray(card.lines)) {
     const lines = card.lines.filter(line => typeof line === 'string').slice(0, 8).map(line => line.slice(0, 300));
-    query += `&approvalCard=${encodeURIComponent(JSON.stringify({ id: card.id.slice(0, 64), lines, allow: card.allow === true }))}`;
+    query += `&approvalCard=${encodeURIComponent(JSON.stringify({ id: card.id.slice(0, 64), lines,
+      raw: typeof card.raw === 'string' ? card.raw.slice(0, 4000) : '',
+      complete: card.complete === true, allow: card.allow === true }))}`;
   }
   const result = message.approvalResult;
   if (result && typeof result === 'object' && typeof result.token === 'string' && typeof result.outcome === 'string')
@@ -4494,6 +4666,15 @@ const HANDLERS = {
     const conversationId = String(message.conversationId || '').toLowerCase();
     if (!ownsDocument(source) || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(conversationId)) return { ok: false };
     return call('/conversation-deleted', { method: 'POST', body: JSON.stringify({ conversationId }) });
+  },
+  // A page read ChatGPT's not-found/forbidden answer for this chat's history (usage.js): a chat of
+  // another ChatGPT account. The app decides whether to move its work (account-migration.ts).
+  async conversation_inaccessible(message, _sender, source) {
+    const conversationId = String(message.conversationId || '').toLowerCase();
+    const signal = message.signal === 'forbidden' ? 'forbidden' : message.signal === 'not_found' ? 'not_found' : null;
+    const account = typeof message.account === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(message.account) ? message.account : null;
+    if (!ownsDocument(source) || !signal || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(conversationId)) return { ok: false };
+    return call('/conversation-inaccessible', { method: 'POST', body: JSON.stringify({ conversationId, signal, account }) });
   },
   async usage_observation(message, _sender, source) {
     if (!ownsDocument(source) || !Array.isArray(message.rows) || message.rows.length > 80) return { ok: false };
@@ -4916,6 +5097,23 @@ const HANDLERS = {
     return binding.projectBound && result.data && typeof result.data === 'object'
       ? { ...result, data: { ...result.data, projectBound: binding.projectBound } }
       : result;
+  },
+  async approval_claim(message, _sender, source) {
+    const conversationId = cleanConversationId(message.conversationId);
+    if (!conversationId || typeof message.token !== 'string' || !/^[0-9a-f-]{36}$/i.test(message.token) ||
+        !message.card || typeof message.card !== 'object' ||
+        !(await currentConversationDocument(source, conversationId))) return { ok: false, accepted: false };
+    const card = message.card;
+    if (typeof card.id !== 'string' || card.id.length > 64 || !Array.isArray(card.lines) ||
+        card.lines.length > 8 || card.lines.some(line => typeof line !== 'string' || line.length > 300) ||
+        typeof card.allow !== 'boolean' || typeof card.raw !== 'string' ||
+        card.raw.length > 4000 || card.complete !== true) return { ok: false, accepted: false };
+    const result = await call('/approval/claim', { method: 'POST', body: JSON.stringify({
+      conversationId, token: message.token, card: { id: card.id, lines: card.lines,
+        raw: card.raw, complete: card.complete, allow: card.allow }
+    }) });
+    if (!(await currentConversationDocument(source, conversationId))) return { ok: false, accepted: false };
+    return { ok: result.ok, accepted: result.ok && result.data?.accepted === true };
   },
   async activity(message, _sender, source) {
     await load();
@@ -5465,11 +5663,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'core_plugin',
     'load_failure',
     'conversation_deleted',
+    'conversation_inaccessible',
     'project_unavailable',
     'usage_observation',
     'events',
     'bind',
     'activity',
+    'approval_claim',
     'activity_detail',
     'correlate',
     'closed',
@@ -6248,6 +6448,7 @@ if (chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 
       .then(() => drainCommandAcks())
       .then(() => drain())
       .then(() => drainCloses())
+      .then(() => drainAutomaticTabCloses())
       .then(() => recoverDeferredRevivals())
       // The browser just came back; the app may have been waiting the whole time it was gone.
       .then(() => maintain())
@@ -6262,16 +6463,13 @@ if (chrome.runtime.onStartup && typeof chrome.runtime.onStartup.addListener === 
  * no tab of that chat. At most one per pass. Without such a page the app hears `deferred`, which
  * costs no attempt.
  */
-async function drainWorkerArchive() {
-  await load();
-  const next = await call('/worker-archive/next', { method: 'POST', body: '{}' });
-  const unarchive = next.ok ? cleanConversationId(next.data?.unarchive) : null;
-  const conversationId = unarchive || (next.ok ? cleanConversationId(next.data?.conversationId) : null);
-  if (!conversationId) return;
-  const archive = !unarchive;
+async function performWorkerArchive(conversationId, archive) {
   const done = archive ? 'archived' : 'unarchived';
+  let tabs;
+  try { tabs = await chrome.tabs.query({ url: ['https://chatgpt.com/*'] }); }
+  catch { return 'failed'; }
   let outcome = 'deferred';
-  for (const tab of await chrome.tabs.query({ url: ['https://chatgpt.com/*'] })) {
+  for (const tab of tabs) {
     const documentId = tab.id === undefined ? null : tabDocuments[String(tab.id)];
     if (!documentId) continue;
     let reply;
@@ -6280,7 +6478,67 @@ async function drainWorkerArchive() {
     outcome = reply?.outcome === done ? done : 'failed';
     break;
   }
-  await call('/worker-archive/result', { method: 'POST', body: JSON.stringify({ conversationId, outcome }) });
+  return outcome;
+}
+
+async function postWorkerArchiveResult(receipt, outcome) {
+  const settled = await call('/worker-archive/result', {
+    method: 'POST', body: JSON.stringify({ ...receipt, outcome })
+  });
+  if (!settled.ok) { scheduleRetry(); return false; }
+  if (!(await storeWorkerArchivePending(null))) { scheduleRetry(); return false; }
+  return true;
+}
+
+/**
+ * A sourced receipt is written before PATCH, then its result is written before ACK. If MV3 or
+ * the browser restarts between those barriers, dispatching repeats the idempotent PATCH with
+ * the same lease; settling repeats only the result POST. A newer intent can therefore identify
+ * and compensate a late predecessor ACK instead of losing its causal receipt.
+ */
+async function processWorkerArchivePending() {
+  let pending = workerArchivePending;
+  if (!pending || workerArchivePendingInvalid) return;
+  if (pending.stage === 'dispatching') {
+    const outcome = await performWorkerArchive(pending.receipt.conversationId, pending.receipt.archive);
+    const settling = { receipt: pending.receipt, stage: 'settling', outcome };
+    if (!(await storeWorkerArchivePending(settling))) { scheduleRetry(); return; }
+    pending = settling;
+  }
+  await postWorkerArchiveResult(pending.receipt, pending.outcome);
+}
+
+async function drainWorkerArchiveOnce() {
+  await load();
+  if (workerArchivePendingInvalid) return;
+  if (workerArchivePending) {
+    await processWorkerArchivePending();
+    return;
+  }
+  const next = await call('/worker-archive/next', { method: 'POST', body: '{}' });
+  if (!next.ok) { scheduleRetry(); return; }
+  if (hasWorkerArchiveReceiptFields(next.data)) {
+    const receipt = cleanWorkerArchiveReceipt(next.data);
+    if (!receipt) { scheduleRetry(); return; }
+    if (!(await storeWorkerArchivePending({ receipt, stage: 'dispatching' }))) { scheduleRetry(); return; }
+    await processWorkerArchivePending();
+    return;
+  }
+  const unarchive = cleanConversationId(next.data?.unarchive);
+  const conversationId = unarchive || cleanConversationId(next.data?.conversationId);
+  if (!conversationId) return;
+  const archive = !unarchive;
+  const outcome = await performWorkerArchive(conversationId, archive);
+  const settled = await call('/worker-archive/result', {
+    method: 'POST', body: JSON.stringify({ conversationId, outcome })
+  });
+  if (!settled.ok) scheduleRetry();
+}
+
+function drainWorkerArchive() {
+  if (workerArchiveDrain) return workerArchiveDrain;
+  workerArchiveDrain = drainWorkerArchiveOnce().finally(() => { workerArchiveDrain = null; });
+  return workerArchiveDrain;
 }
 
 if (chrome.alarms && chrome.alarms.onAlarm && typeof chrome.alarms.onAlarm.addListener === 'function') {
@@ -6291,6 +6549,7 @@ if (chrome.alarms && chrome.alarms.onAlarm && typeof chrome.alarms.onAlarm.addLi
     void drainCommandAcks()
       .then(() => drain())
       .then(() => drainCloses())
+      .then(() => drainAutomaticTabCloses())
       .then(() => maintain())
       .catch(() => undefined)
       .then(() => {

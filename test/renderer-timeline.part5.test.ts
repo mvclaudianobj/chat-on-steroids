@@ -909,7 +909,7 @@ describe('branch in new chat (#482)', () => {
   const chat = '6ad337fe-47a4-83ed-a21f-c2e24d5829a4';
   const replyId = '2b06482d-0dc6-4847-bf7a-2e1a0f671e89';
   const ask: SessionEvent = { kind: 'user_message', seq: 1, origin: 1, time: T0, source: 'extension', turnId: 'done-turn', messageId: 'ask', message: text('Plan the release') };
-  const reply = (messageId = replyId): SessionEvent => ({ kind: 'assistant_message', seq: 2, time: T0 + 1_000, source: 'extension', turnId: 'done-turn', messageId, message: text('Tag first, then build.'), final: true, state: 'final' });
+  const reply = (messageId = replyId): SessionEvent => ({ kind: 'assistant_message', seq: 2, time: T0 + 1_000, source: 'extension', turnId: 'done-turn', conversationId: chat, messageId, message: text('Tag first, then build.'), final: true, state: 'final' });
   const end: SessionEvent = { seq: 3, time: T0 + 2_000, source: 'extension', kind: 'turn_end', turnId: 'done-turn', outcome: 'completed' };
   const branchButton = (w: { document: Document }) => w.document.querySelector<HTMLButtonElement>('.answer-actions .answer-branch');
   const submit = async (w: Window & typeof globalThis, value: string) => {
@@ -955,7 +955,7 @@ describe('branch in new chat (#482)', () => {
     for (let n = 0; n < 40; n += 1) {
       const seq = 4 + n * 3, turnId = `later-turn-${n}`;
       filler.push({ kind: 'user_message', seq, origin: seq, time: T0 + seq * 1_000, source: 'extension', turnId, messageId: `later-ask-${n}`, message: text(`Later question ${n}`) },
-        { kind: 'assistant_message', seq: seq + 1, time: T0 + (seq + 1) * 1_000, source: 'extension', turnId,
+        { kind: 'assistant_message', seq: seq + 1, time: T0 + (seq + 1) * 1_000, source: 'extension', turnId, conversationId: chat,
           messageId: `0000000${String(n).padStart(1, '0')}-0dc6-4847-bf7a-2e1a0f671e89`.slice(-36), message: text(`Later answer ${n}`), final: true, state: 'final' },
         { seq: seq + 2, time: T0 + (seq + 2) * 1_000, source: 'extension', kind: 'turn_end', turnId, outcome: 'completed' });
     }
@@ -1005,7 +1005,7 @@ describe('branch in new chat (#482)', () => {
   // without a turn: before, they had no actions at all, so nothing could branch from or copy them.
   it('offers copy, export and branch on an answer recorded without a turn', async () => {
     const earlierId = '6ad3a59b-0000-83eb-8bc4-8c84e68dd911';
-    const loose: SessionEvent = { kind: 'assistant_message', seq: 4, time: T0 + 3_000, source: 'extension', messageId: earlierId,
+    const loose: SessionEvent = { kind: 'assistant_message', seq: 4, time: T0 + 3_000, source: 'extension', conversationId: chat, messageId: earlierId,
       message: text('An earlier answer.'), final: true, state: 'final' };
     const { w, live } = await boot([loose, ask, reply(), end], true, [], [], { summary: { conversationId: chat } });
     const api = (w as any).api;
@@ -1640,7 +1640,7 @@ describe('prompt recall in the composer', () => {
   });
 
   it.each([
-    ['a fresh-turn continue', 'Continue the task from where you are. (Chat Marks starts a fresh turn so the reply is not cut off.)'],
+    ['a fresh-turn continue', 'Continue the task from where you are. (Chat On Steroids starts a fresh turn so the reply is not cut off.)'],
     ['a Goal continue', 'Continue with the next step of the Goal.']
   ])('skips %s whose row the outbox no longer keeps', async (_, value) => {
     // The recorder keeps the input id and the sent text on the message, whoever wrote it.

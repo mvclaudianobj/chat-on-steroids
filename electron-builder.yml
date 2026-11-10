@@ -1,11 +1,11 @@
 appId: com.chatonsteroids.app
-productName: Chat Marks
+productName: ChatMarks
 copyright: MIT licensed
-# Product revision 2.1.51.2; npm uses SemVer build metadata +2.
-buildVersion: 2.1.51.2
-buildNumber: '2'
+# Product revision 2.1.51.8 (test build); npm uses SemVer build metadata +7.
+buildVersion: 2.1.51.8
+buildNumber: '8'
 extraMetadata:
-  version: 2.1.51.2
+  version: 2.1.51.8
 
 directories:
   output: release
@@ -110,8 +110,8 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: Chat Marks
-  artifactName: Chat-Marks-Setup-${arch}.${ext}
+  shortcutName: ChatMarks
+  artifactName: ChatMarks-Setup-${arch}.${ext}
   uninstallDisplayName: Chat Marks
   deleteAppDataOnUninstall: false
 
@@ -137,7 +137,7 @@ mac:
   # nothing Gatekeeper will vouch for — and verifies the result.
   identity: null
   notarize: false
-  artifactName: Chat-Marks-macOS-${arch}.${ext}
+  artifactName: ChatMarks-macOS-${arch}.${ext}
   files:
     - from: resources/packaging/native/darwin/${arch}/node_modules
       to: node_modules
@@ -164,11 +164,11 @@ linux:
   icon: build/icons
   category: Development
   executableName: chat-marks
-  maintainer: Chat Marks <mvclaudianobj@users.noreply.github.com>
+  maintainer: ChatMarks <mvclaudianobj@users.noreply.github.com>
   syncDesktopName: true
   # electron-builder rewrites x64 to x86_64 for AppImage and amd64 for DEB when ${arch}
   # is used. Keep one stable public architecture label across formats/releases instead.
-  artifactName: Chat-Marks-Linux-${env.COS_PACKAGE_ARCH}.${ext}
+  artifactName: ChatMarks-Linux-${env.COS_PACKAGE_ARCH}.${ext}
   files:
     - from: resources/packaging/native/linux/${arch}/node_modules
       to: node_modules
@@ -186,6 +186,14 @@ linux:
       filter: ['**/*']
 
 deb:
+  packageName: chat-marks
+  synopsis: ChatMarks — desktop workspace for ChatGPT
+  description: ChatMarks — desktop workspace for ChatGPT with local tools, projects, and session history.
+  fpm:
+    # Migrate installations whose Debian package identity is still chat-on-steroids.
+    - --conflicts=chat-on-steroids
+    - --replaces=chat-on-steroids
+    - --provides=chat-on-steroids
   depends:
     # Ubuntu 24.04 renamed GTK 3's runtime package for the time64 transition. Keep the old
     # package as an alternative so the same .deb remains installable on Ubuntu 22.04/Debian.

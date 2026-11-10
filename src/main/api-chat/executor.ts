@@ -37,7 +37,7 @@ import { closeInterruptedTurn, recoversOwnTurns } from '../agent-engine/recovery
 import { ApiChatHttpError, streamCompletion, type ApiChatMessage, type ApiCompletion, type ApiToolCall } from './client.js';
 import { apiChatTools, approvalSummary, argsHash, needsApproval, parseToolCall, runApiChatTool, toolDefinitions } from './tools.js';
 import { getBrainSettings } from '../brain/settings.js';
-import { apiChatKey, apiChatSettings, noteKeyRequired, noteModelAvailability, noteRecentModel } from './settings.js';
+import { apiChatCredential, apiChatSettings, noteKeyRequired, noteModelAvailability, noteRecentModel } from './settings.js';
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
 
 export { API_CHAT_SESSIONS_STATE } from '../agent-engine/ledger.js';
@@ -86,11 +86,11 @@ async function chatRecord(sessionId: string): Promise<ChatRecord> {
   return { model: settings.model, effort: settings.effort };
 }
 
-export async function createApiChat(options: { projectId?: string | null; model?: string } = {}): Promise<ApiChatView> {
+export async function createApiChat(options: { projectId?: string | null; model?: string; sessionId?: string } = {}): Promise<ApiChatView> {
   await recoverApiChats();
   if (options.projectId) await projectWorkspace(options.projectId);
   const settings = await apiChatSettings();
-  const summary = await createSession({ title: 'New API chat', titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
+  const summary = await createSession({ ...(options.sessionId ? { reservedId: options.sessionId } : {}), title: 'New API chat', titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
   if (options.projectId) await bindSessionProject(summary.id, options.projectId);
   const record: ChatRecord = { model: options.model ?? settings.model, effort: settings.effort };
   await updateChatRecord(summary.id, () => record);
@@ -157,6 +157,8 @@ export async function apiChatContext(sessionId: string): Promise<ApiChatMessage[
   const events = await readEvents(sessionId, { kinds: ['user_message', 'assistant_message'] });
   const order = (event: SessionEvent): number => ('origin' in event ? event.origin : undefined) ?? event.seq;
   const rows = events
+    // Slash command entries (`slash-` turns, api-chat/slash-commands.ts) are the app's own notes, never model context.
+    .filter(event => !('messageId' in event && typeof event.messageId === 'string' && event.messageId.includes(':slash-')))
     .filter(event => event.kind === 'user_message' || (event.kind === 'assistant_message' && (event.final === true || event.state === 'final')))
     .sort((left, right) => order(left) - order(right));
   const kept: ApiChatMessage[] = [];
@@ -352,8 +354,13 @@ async function runTurn(session: { id: string; conversationId: string }, turn: Ru
   let failure: string | null = null;
   let capped = false;
   let noted = false;
-  const key = await apiChatKey().catch(() => null);
+  // The turn's endpoint was frozen before execution. Never select a credential
+  // from mutable global settings after the request has already captured it.
+  let key: string | null = null;
   try {
+    // Mesh requires its own live bearer. A rejected lookup must settle the turn
+    // before any completion HTTP request; CLIProxy alone permits an absent key.
+    key = await apiChatCredential(request.endpoint);
     for (let step = 0; ; step++) {
       if (step >= MAX_TOOL_STEPS) { capped = true; break; }
       const completion = await streamStep(sessionId, turn, step, { ...request, messages }, key, fetchImpl);

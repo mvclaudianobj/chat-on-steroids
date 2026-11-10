@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { configureBrainForTests, brainSave, brainSearch, brainUpdate, brainDelete, brainList, brainStatus, brainDoctor } from '../src/main/brain/store.js';
+import { expectPrivateMode } from './helpers.js';
+import { configureBrainForTests, brainSave, brainSearch, brainUpdate, brainDelete, brainList, brainStatus, brainDoctor,
+  brainAgentScope, brainSaveAgent, brainSaveAgentWithStatus, brainSearchAgent, brainListAgent,
+  brainUndoableDeleteAuto, brainUndoAgentSupersede } from '../src/main/brain/store.js';
 
 const folders: string[] = [];
 function fixture(): string {
@@ -14,16 +17,71 @@ function fixture(): string {
 }
 afterEach(() => {
   configureBrainForTests(path.join(tmpdir(), 'marks-brain-unused.sqlite'));
-  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 describe('H1a local Brain store', () => {
+  it('isolates equal agent facts by stable scope, and rejects ambiguous identities', async () => {
+    const file = fixture();
+    expect(brainAgentScope(' Marks1 ')).toBe('agent:marks1');
+    expect(() => brainAgentScope('marks1/../../marks2')).toThrow();
+    const first = await brainSaveAgent('marks1','profile','Works on the Brain capture subsystem');
+    const second = await brainSaveAgent('marks2','profile','Works on the Brain capture subsystem');
+    expect(first.id).not.toBe(second.id);
+    expect((await brainSearchAgent('marks1','capture')).map(row => row.id)).toEqual([first.id]);
+    expect((await brainSearchAgent('marks2','capture')).map(row => row.id)).toEqual([second.id]);
+    expect((await brainListAgent('marks1')).map(row => row.scope)).toEqual(['agent:marks1']);
+    expect(await brainSearch('capture')).toEqual([]);
+    configureBrainForTests(file);
+    expect((await brainSearchAgent('marks2','capture')).map(row => row.id)).toEqual([second.id]);
+  });
+  it('atomically supersedes an agent handoff and allows exact undo across restarts', async () => {
+    const file = fixture();
+    const original = await brainSaveAgent('marks1','next-step','Investigate automatic Brain receipts');
+    const replacement = await brainSaveAgent('marks1','next-step','Verify Brain receipt recovery and privacy', { supersedes: original.id });
+    expect(replacement.tags).toContain(`supersedes:${original.id}`);
+    expect((await brainListAgent('marks1')).map(row => row.id)).toEqual([replacement.id]);
+    await expect(brainSaveAgent('marks2','next-step','Cannot replace another agent', {supersedes: replacement.id})).rejects.toThrow();
+    expect((await brainListAgent('marks1')).map(row => row.id)).toEqual([replacement.id]);
+    configureBrainForTests(file);
+    expect(await brainUndoAgentSupersede('marks2',replacement.id)).toBe(false);
+    expect(await brainUndoAgentSupersede('marks1',replacement.id)).toBe(true);
+    expect((await brainListAgent('marks1')).map(row => row.id)).toEqual([original.id]);
+    expect(await brainUndoAgentSupersede('marks1',replacement.id)).toBe(false);
+  });
+  it('enforces the agent limit without consuming another employee quota', async () => {
+    fixture();
+    for (let i = 0; i < 100; i++) await brainSaveAgent('marks1', 'decision', `Decision number ${i}: keep versioned changes locally`);
+    await expect(brainSaveAgent('marks1','decision','Another decision after the limit')).rejects.toThrow(/limit/);
+    expect(await brainListAgent('marks1')).toHaveLength(100);
+    expect(await brainListAgent('marks2')).toEqual([]);
+    expect((await brainSaveAgent('marks2','decision','Independent decision at next sprint')).scope).toBe('agent:marks2');
+  });
+  it('does not silently resurrect an employee auto-memory removed by the user', async () => {
+    fixture();
+    const first = await brainSaveAgentWithStatus('marks1','profile','Prefiro manter todas as mudanças locais.',
+      { automatic: true, sessionId: 'local-session', conversationId: 'chat-one' });
+    expect(first.created).toBe(true);
+    expect(await brainUndoableDeleteAuto(first.memory.id)).toBe(true);
+    const again = await brainSaveAgentWithStatus('marks1','profile','Prefiro manter todas as mudanças locais.',
+      { automatic: true, sessionId: 'local-session', conversationId: 'chat-two' });
+    expect(again).toMatchObject({ created: false, memory: { id: first.memory.id } });
+    expect(await brainListAgent('marks1')).toEqual([]);
+  });
+  it('refuses a serialized write after MarksPanel proof is revoked, without inserting local memory', async () => {
+    fixture();
+    let blocked = false;
+    const assertAuthorized = () => { if (blocked) throw Error('MarksPanel blocked'); };
+    blocked = true;
+    await expect(brainSave({ content: 'Do not persist during revoked session' }, assertAuthorized)).rejects.toThrow(/MarksPanel blocked/);
+    expect(await brainList()).toEqual([]);
+  });
   it('creates a private database, deduplicates and searches accented text', async () => {
     const file = fixture();
     const first = await brainSave({ content: 'Discussão técnica sobre integração e memória', tags: ['Projeto'] });
     const again = await brainSave({ content: '  DISCUSSÃO  técnica sobre integração e memória  ' });
     expect(again.id).toBe(first.id);
-    if (process.platform !== 'win32') expect(statSync(file).mode & 0o777).toBe(0o600);
+    expectPrivateMode(statSync(file), 0o600);
     expect((await brainSearch('integracao')).map(x => x.id)).toContain(first.id);
     expect((await brainStatus()).count).toBe(1);
     expect(await brainDoctor()).toEqual({ available: true, quickCheck: true, fts: true });

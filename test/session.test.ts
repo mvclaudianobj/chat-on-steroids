@@ -44,7 +44,6 @@ import {
   flushSessions,
   findSessionByConversation,
   getSession,
-  getSessionOrNullIfMissing,
   initSessionStore,
   latestHandoff,
   listSessions,
@@ -62,6 +61,8 @@ import {
   rebindSession,
   renameSession,
   clearSessionName,
+  applySeatTitle,
+  releaseSeatTitle,
   reopenSession,
   resetSessionStoreForTests,
   rewriteUnattributedToolCalls,
@@ -752,23 +753,6 @@ describe('session store', () => {
     } finally {
       spy.mockRestore();
     }
-  });
-
-  it('does not mistake damaged metadata in an existing session folder for a deleted chat', async () => {
-    const session = await createSession({ title: 'metadata unavailable', conversationId: 'metadata-unavailable' });
-    await flushSessions();
-    const folder = path.join(sessionsRoot(), session.id);
-    await fs.writeFile(path.join(folder, 'meta.json'), '{"id":"damaged');
-    await fs.rm(path.join(folder, 'meta.backup.json'), { force: true });
-    resetRecorderForTests();
-    resetSessionStoreForTests();
-
-    expect(await getSession(session.id)).toBeNull();
-    await expect(getSessionOrNullIfMissing(session.id)).rejects.toThrow('The session exists but its metadata could not be read.');
-
-    await fs.rm(folder, { recursive: true, force: true });
-    resetSessionStoreForTests();
-    expect(await getSessionOrNullIfMissing(session.id)).toBeNull();
   });
 
   /**
@@ -3685,6 +3669,36 @@ describe('naming the chats this app opened', () => {
     // ChatGPT names it again from here on.
     await recordChatObservations(conversationId, [{ kind: 'conversation_title', time: Date.now(), text: 'Latest provider title' }]);
     expect((await getSession(opened.sessionId!))?.title).toBe('Latest provider title');
+  });
+
+  it('titles a seat chat by its seat, keeps it against later titles and never replaces the user\'s own name', async () => {
+    const conversationId = 'seat-titled';
+    const opened = await recordChatObservations(conversationId, [
+      { kind: 'user_message', time: Date.now(), text: 'Você é marks2, funcionário', messageId: 'seat-1' }
+    ]);
+    const id = opened.sessionId!;
+    expect(await applySeatTitle(id, '[marks2]')).toBe(true);
+    expect(await applySeatTitle(id, '[marks2]')).toBe(false);
+    expect(await getSession(id)).toMatchObject({ title: '[marks2]', titleSource: 'seat' });
+    // ChatGPT's own title and the first request no longer rename it.
+    await recordChatObservations(conversationId, [{ kind: 'conversation_title', time: Date.now(), text: 'Provider title' }]);
+    expect((await getSession(id))?.title).toBe('[marks2]');
+    // A new alias retitles it.
+    await applySeatTitle(id, '[Ana]');
+    expect((await getSession(id))?.title).toBe('[Ana]');
+    // The user's name wins; the seat title is kept ready behind it.
+    await renameSession(id, 'My own name');
+    expect(await applySeatTitle(id, '[Bia]')).toBe(true);
+    expect(await getSession(id)).toMatchObject({ title: 'My own name', titleSource: 'manual', autoTitle: { title: '[Bia]', source: 'seat' } });
+    await recordChatObservations(conversationId, [{ kind: 'conversation_title', time: Date.now(), text: 'Newer provider title' }]);
+    expect((await getSession(id))?.autoTitle).toMatchObject({ title: '[Bia]', source: 'seat' });
+    await clearSessionName(id);
+    expect(await getSession(id)).toMatchObject({ title: '[Bia]', titleSource: 'seat' });
+    // Leaving the seat names it by its request again.
+    expect(await releaseSeatTitle(id)).toBe(true);
+    // ...with the newest title ChatGPT gave it meanwhile, not the prompt.
+    expect(await getSession(id)).toMatchObject({ title: 'Newer provider title', titleSource: 'provider' });
+    expect(await releaseSeatTitle(id)).toBe(false);
   });
 
   it('clears a name to the title the chat had by its own rules: request, first message or worker task (#1107)', async () => {

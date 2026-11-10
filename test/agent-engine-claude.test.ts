@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -76,6 +77,20 @@ async function waitFor<T>(probe: () => Promise<T | null | undefined | false> | T
 const pending = (sessionId: string) => waitFor(async () => (await engine.view(sessionId)).pending);
 const finished = async (sessionId: string) => { await engine.turnDone(sessionId); return store.readEvents(sessionId); };
 
+/** Fail only the durable Claude chat-ledger rename; session events and unrelated state still write. */
+function failNextConsentWrite(code: 'ENOSPC' | 'EIO') {
+  let injected = false;
+  const rename = fsPromises.rename.bind(fsPromises);
+  const spy = vi.spyOn(fsPromises, 'rename').mockImplementation(async (source, target) => {
+    if (!injected && String(target).endsWith('/marks-api-chat-sessions.json')) {
+      injected = true;
+      throw Object.assign(new Error(`synthetic ${code} at consent revocation`), { code });
+    }
+    return rename(source, target);
+  });
+  return { restore: () => spy.mockRestore(), injected: () => injected };
+}
+
 beforeAll(async () => {
   directory = await makeTempDir('cos-claude-engine-');
   project = path.join(directory, 'project');
@@ -113,6 +128,305 @@ afterAll(async () => {
 });
 
 describe('Claude Code engine: argv and pure mapping', () => {
+  it.each(['tool_use_id', 'request_id', 'args_hash', 'card_hash'] as const)(
+    'RED stale consent: %s changes while fs.rename is suspended', async mutation => {
+      const chat = await engine.create({ projectId: null });
+      await engine.send(chat.sessionId, 'hang');
+      const card = await pending(chat.sessionId);
+      const internal = engine as any;
+      const turn = internal.turns.get(chat.sessionId);
+      const initial = turn.requests.get('req-h');
+      const originalRename = fsPromises.rename.bind(fsPromises);
+      let release!: () => void;
+      let entered!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      const atRename = new Promise<void>(resolve => { entered = resolve; });
+      let intercepted = false;
+      const spy = vi.spyOn(fsPromises, 'rename').mockImplementation(async (src, dest) => {
+        if (!intercepted && String(dest).endsWith('/marks-api-chat-sessions.json')) {
+          intercepted = true;
+          entered();
+          await blocked;
+        }
+        return originalRename(src, dest);
+      });
+      try {
+        const submitted = engine.approve(chat.sessionId, card.approvalId, 'always');
+        await atRename;
+        if (mutation === 'tool_use_id') turn.requests.set('req-h', { ...initial, toolUseId: 'toolu_other' });
+        if (mutation === 'request_id') {
+          turn.requests.delete('req-h');
+          turn.requests.set('req-new', { ...initial });
+        }
+        if (mutation === 'args_hash') turn.requests.set('req-h', { ...initial, hash: 'f'.repeat(64), input: { command: 'echo new' } });
+        if (mutation === 'card_hash') {
+          const gateEntry = (turn.gate as any).entries.find((entry: any) => entry.view.approvalId === card.approvalId);
+          gateEntry.hash = 'f'.repeat(64);
+        }
+        release();
+        await expect(submitted).rejects.toThrow('no longer pending');
+        ledger.resetChatLedgerForTests();
+        expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject({
+          stage: 'revoked', hostAcknowledged: false, effectObserved: false
+        });
+      } finally {
+        release();
+        spy.mockRestore();
+      }
+    }
+  );
+  it('RED stale consent: stop during the held rename settles waiter and leaves no active receipt after reload', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'hang');
+    const card = await pending(chat.sessionId);
+    const done = engine.turnDone(chat.sessionId)!;
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const host = turn.host;
+    const rename = fsPromises.rename.bind(fsPromises);
+    let resume!: () => void;
+    let reached!: () => void;
+    const hold = new Promise<void>(resolve => { resume = resolve; });
+    const entered = new Promise<void>(resolve => { reached = resolve; });
+    let once = false;
+    const spy = vi.spyOn(fsPromises, 'rename').mockImplementation(async (src, dest) => {
+      if (!once && String(dest).endsWith('/marks-api-chat-sessions.json')) { once = true; reached(); await hold; }
+      return rename(src, dest);
+    });
+    try {
+      const approval = engine.approve(chat.sessionId, card.approvalId, 'always');
+      await entered;
+      const stopping = engine.stop(chat.sessionId);
+      await waitFor(() => turn.stopped);
+      resume();
+      await expect(approval).rejects.toThrow('no longer pending');
+      await expect(stopping).resolves.toBe(true);
+      await expect(done).resolves.toBe('stopped');
+      expect(host.turn).toBeNull();
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect(internal.turnWaiters.has(turn)).toBe(false);
+      ledger.resetChatLedgerForTests(); // reload the actual durable JSON after the write
+      expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject({
+        stage: 'revoked', hostAcknowledged: false, effectObserved: false
+      });
+      expect(controlResponses().some(row => row.response.response?.behavior === 'allow')).toBe(false);
+    } finally { resume(); spy.mockRestore(); }
+  });
+  it.each(['EIO', 'ENOSPC'])('RED stale consent: fs.rename %s fails closed, no receipt or allow', async code => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'hang');
+    const card = await pending(chat.sessionId);
+    const rename = fsPromises.rename.bind(fsPromises);
+    let once = false;
+    const spy = vi.spyOn(fsPromises, 'rename').mockImplementation(async (src, dest) => {
+      if (!once && String(dest).endsWith('/marks-api-chat-sessions.json')) {
+        once = true;
+        throw Object.assign(new Error('simulated durable rename failure'), { code });
+      }
+      return rename(src, dest);
+    });
+    try {
+      await expect(engine.approve(chat.sessionId, card.approvalId, 'always')).rejects.toThrow('simulated durable rename failure');
+      ledger.resetChatLedgerForTests();
+      expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent?.stage).not.toBe('consent_only');
+      expect(controlResponses().some(row => row.response.response?.behavior === 'allow')).toBe(false);
+    } finally { spy.mockRestore(); }
+    await engine.stop(chat.sessionId);
+  });
+  it('restart after rejected legacy consent does not replay approval or skip the new card', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'hang');
+    const first = await pending(chat.sessionId);
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const old = turn.requests.get('req-h');
+    turn.requests.set('req-h', { ...old, toolUseId: 'toolu_recycled' });
+    await expect(engine.approve(chat.sessionId, first.approvalId, 'always')).rejects.toThrow('no longer pending');
+    await engine.stop(chat.sessionId);
+    ledger.resetChatLedgerForTests();
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent?.stage).not.toBe('consent_only');
+    await engine.send(chat.sessionId, 'hang');
+    const next = await pending(chat.sessionId);
+    expect(next.approvalId).not.toBe(first.approvalId);
+    expect(controlResponses().some(row => row.response.response?.behavior === 'allow')).toBe(false);
+    await engine.stop(chat.sessionId);
+  });
+  it.each(['approve', 'deny', 'always'] as const)('MCP raw/display name preserves original card identity for %s', async decision => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'mcp-permission');
+    const card = await pending(chat.sessionId);
+    expect(card.tool).toBe('docs/search');
+    await engine.approve(chat.sessionId, card.approvalId, decision);
+    await finished(chat.sessionId);
+    expect(controlResponses().filter(row => row.response.request_id === 'req-mcp').map(row => row.response.response.behavior))
+      .toEqual([decision === 'deny' ? 'deny' : 'allow']);
+    expect(controlResponses().some(row => row.response.response.updatedPermissions)).toBe(false);
+  });
+  it('concurrent reuse before storage await cannot leave two cards or send stale allow', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'reuse-immediate');
+    await waitFor(() => controlResponses().some(row => row.response.request_id === 'req-fast'));
+    const current = await engine.view(chat.sessionId);
+    expect(current.pending).toBeNull();
+    expect(controlResponses().filter(row => row.response.request_id === 'req-fast').every(row => row.response.response.behavior === 'deny')).toBe(true);
+    await engine.stop(chat.sessionId);
+  });
+  it.each(['EIO', 'ENOSPC'])('revoke persistence %s cannot strand stop, host or turn waiter', async code => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'hang');
+    await pending(chat.sessionId);
+    const done = engine.turnDone(chat.sessionId)!;
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const host = turn.host;
+    const failure = Object.assign(new Error('simulated persistence failure'), { code });
+    const original = internal.revokeConsent.bind(engine);
+    internal.revokeConsent = async () => { throw failure; };
+    try {
+      await expect(engine.stop(chat.sessionId)).resolves.toBe(true);
+      await expect(Promise.race([done, new Promise(resolve => setTimeout(() => resolve('timeout'), 700))])).resolves.toBe('stopped');
+      expect(host.turn).toBeNull();
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect(internal.turnWaiters.has(turn)).toBe(false);
+    } finally { internal.revokeConsent = original; }
+  });
+
+  it.each(['fail', 'crash'])('failed %s turn settles even if consent revocation fails', async scenario => {
+    const internal = engine as any;
+    const original = internal.revokeConsent.bind(engine);
+    internal.revokeConsent = async () => { throw Object.assign(new Error('disk write failed'), { code: 'EIO' }); };
+    try {
+      const chat = await engine.create({ projectId: null });
+      await engine.send(chat.sessionId, scenario);
+      await waitFor(async () => !(await engine.view(chat.sessionId)).running);
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect([...internal.turnWaiters.keys()].filter((turn: any) => turn.sessionId === chat.sessionId)).toHaveLength(0);
+      const events = await store.readEvents(chat.sessionId);
+      expect(events.at(-1)).toMatchObject({ kind: 'turn_end', outcome: 'failed' });
+    } finally { internal.revokeConsent = original; }
+  });
+
+  it('rejects legacy Always when original approval card and reused request id point to different action', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'hang');
+    const card = await pending(chat.sessionId);
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const prior = turn.requests.get('req-h');
+    turn.requests.set('req-h', { ...prior, toolUseId: 'toolu_replaced', input: { command: 'different command' }, hash: argsHash('Bash', { tool_use_id: 'toolu_replaced', input: { command: 'different command' } }) });
+    await expect(engine.approve(chat.sessionId, card.approvalId, 'always')).rejects.toThrow('no longer pending');
+    expect(controlResponses()).toEqual([]);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toBeUndefined();
+  });
+
+  it('denies an on-wire reused request_id without allowing either stale card or replacement', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'reuse-request');
+    const old = await pending(chat.sessionId);
+    const turn = (engine as any).turns.get(chat.sessionId);
+    const originalHash = argsHash('Bash', { tool_use_id: 'toolu_original', input: { command: 'echo original' } });
+    const replacementHash = argsHash('Bash', { tool_use_id: 'toolu_replacement', input: { command: 'echo replacement' } });
+    expect(originalHash).not.toBe(replacementHash);
+    expect(turn.gate.hashOf(old.approvalId)).toBe(originalHash);
+    await waitFor(() => controlResponses().some(message => message.response.request_id === 'req-reused'));
+    expect(controlResponses().filter(message => message.response.request_id === 'req-reused').map(message => message.response.response.behavior)).toEqual(['deny']);
+    await expect(engine.approve(chat.sessionId, old.approvalId, 'always')).rejects.toThrow('no longer pending');
+    expect((await engine.view(chat.sessionId)).pending).toBeNull();
+    expect(turn.gate.hashOf(old.approvalId)).toBeNull();
+    expect(turn.requests.has('req-reused')).toBe(false);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toBeUndefined();
+    await engine.stop(chat.sessionId);
+  });
+
+  it('cross-gate RED: stop with ENOSPC during revoke releases host, turn and waiter', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'full');
+    const first = await pending(chat.sessionId);
+    await engine.approve(chat.sessionId, first.approvalId, 'always');
+    await waitFor(async () => (await engine.view(chat.sessionId)).pending?.toolCallId === 'toolu_edit');
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const host = turn.host;
+    const done = engine.turnDone(chat.sessionId)!;
+    const failure = failNextConsentWrite('ENOSPC');
+    try {
+      await expect(engine.stop(chat.sessionId)).resolves.toBe(true);
+      expect(failure.injected()).toBe(true);
+      await expect(done).resolves.toBe('stopped');
+      expect(host.turn).toBeNull();
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect(internal.turnWaiters.has(turn)).toBe(false);
+      expect(controlResponses().every(row => row.response?.response?.updatedPermissions === undefined)).toBe(true);
+    } finally { failure.restore(); }
+  });
+
+  it('cross-gate RED: failed result with EIO during revoke settles host and waiter', async () => {
+    extraEnv.FAKE_CLAUDE_TERMINAL_DELAY_MS = '700';
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'fail-after-consent');
+    const card = await pending(chat.sessionId);
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const host = turn.host;
+    const done = engine.turnDone(chat.sessionId)!;
+    await engine.approve(chat.sessionId, card.approvalId, 'always');
+    const failure = failNextConsentWrite('EIO');
+    try {
+      await expect(done).resolves.toBe('failed');
+      expect(failure.injected()).toBe(true);
+      expect(host.turn).toBeNull();
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect(internal.turnWaiters.has(turn)).toBe(false);
+      expect(controlResponses().every(row => row.response?.response?.updatedPermissions === undefined)).toBe(true);
+      expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject({
+        stage: 'revoked', hostAcknowledged: false, effectObserved: false
+      });
+    } finally { failure.restore(); }
+  });
+
+  it('cross-gate RED: onExit with ENOSPC during revoke settles host and waiter', async () => {
+    extraEnv.FAKE_CLAUDE_TERMINAL_DELAY_MS = '700';
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'exit-after-consent');
+    const card = await pending(chat.sessionId);
+    const internal = engine as any;
+    const turn = internal.turns.get(chat.sessionId);
+    const host = turn.host;
+    const done = engine.turnDone(chat.sessionId)!;
+    await engine.approve(chat.sessionId, card.approvalId, 'always');
+    const failure = failNextConsentWrite('ENOSPC');
+    try {
+      await expect(done).resolves.toBe('failed');
+      expect(failure.injected()).toBe(true);
+      expect(host.turn).toBeNull();
+      expect(internal.turns.has(chat.sessionId)).toBe(false);
+      expect(internal.turnWaiters.has(turn)).toBe(false);
+      expect(controlResponses().every(row => row.response?.response?.updatedPermissions === undefined)).toBe(true);
+    } finally { failure.restore(); }
+  });
+
+  it('cross-gate RED: cancel with EIO attempts durable revoke but never grants or answers the withdrawn request', async () => {
+    extraEnv.FAKE_CLAUDE_CANCEL_MS = '700';
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'cancel');
+    const card = await pending(chat.sessionId);
+    const done = engine.turnDone(chat.sessionId)!;
+    await ledger.updateChatRecord(chat.sessionId, current => current ? { ...current, claudeConsent: {
+      turnId: card.turnId, requestId: 'req-c', toolUseId: 'toolu_c',
+      fingerprint: argsHash('Bash', { tool_use_id: 'toolu_c', input: { command: 'ls' } }),
+      choice: 'always', stage: 'consent_only', hostAcknowledged: false, effectObserved: false
+    } } : current);
+    const failure = failNextConsentWrite('EIO');
+    try {
+      await waitFor(() => failure.injected() ? true : null);
+      await expect(done).resolves.toBe('completed');
+      expect(controlResponses()).toHaveLength(0);
+      // Failed persistence is not reported as a durable revoke; consent_only is not a host grant.
+      expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject({
+        stage: 'consent_only', hostAcknowledged: false, effectObserved: false
+      });
+    } finally { failure.restore(); }
+  });
   it('builds the headless argv without any bypass flag, with the stdio permission prompt and the session flag', () => {
     const id = '3f2b8c1e-0d4a-4c3b-9e2f-1a2b3c4d5e6f';
     const start = claude.claudeArgs({ sessionId: id, mode: 'start', permissionMode: 'default', model: 'opus', effort: 'high' });
@@ -187,6 +501,42 @@ describe('Claude Code engine: argv and pure mapping', () => {
 });
 
 describe('Claude Code engine against a fake CLI', () => {
+  it('keeps native /loop off for older chats, persists per-chat opt-in and starts Claude with Cron only when enabled', async () => {
+    const chat = await engine.create({ projectId: null });
+    expect((await engine.view(chat.sessionId)).claudeNativeLoop).toBe(false);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeNativeLoop).toBe(false);
+    const enabled = await engine.setChatSettings(chat.sessionId, { claudeNativeLoop: true });
+    expect(enabled.claudeNativeLoop).toBe(true);
+    ledger.resetChatLedgerForTests();
+    expect((await engine.view(chat.sessionId)).claudeNativeLoop).toBe(true);
+    await engine.send(chat.sessionId, 'hi');
+    await finished(chat.sessionId);
+    const first = launches().at(-1)!;
+    expect(first).toMatchObject({ background: '1', cron: '0' });
+    expect(first.argv).toEqual(claude.claudeArgs({
+      sessionId: (await ledger.storedChatRecord(chat.sessionId))!.backendSessionId!,
+      mode: 'start', permissionMode: 'default', nativeLoop: true,
+      systemPrompt: currentMarksSystemPrompt('claude')
+    }));
+    expect(first.argv?.join(' ')).not.toMatch(/CronCreate|CronDelete|CronList/);
+    const disabled = await engine.setChatSettings(chat.sessionId, { claudeNativeLoop: false });
+    expect(disabled.claudeNativeLoop).toBe(false);
+    await engine.send(chat.sessionId, 'hi again');
+    await finished(chat.sessionId);
+    expect(launches().at(-1)).toMatchObject({ background: '1', cron: '1' });
+    expect(launches().at(-1)?.argv).toContain('ScheduleWakeup,Monitor,CronCreate,CronDelete,CronList');
+  });
+
+  it('refuses to switch native /loop while Claude is answering', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'full');
+    await pending(chat.sessionId);
+    await expect(engine.setChatSettings(chat.sessionId, { claudeNativeLoop: true }))
+      .rejects.toThrow('Wait for the Claude Code turn');
+    expect((await engine.view(chat.sessionId)).claudeNativeLoop).toBe(false);
+    await engine.stop(chat.sessionId);
+  });
+
   it('runs a full turn: argv, cwd, text, Bash/Edit/Read rows, exact allow/always answers, usage and turn end', async () => {
     const chat = await engine.create({ projectId: null });
     const record = await ledger.storedChatRecord(chat.sessionId);
@@ -198,12 +548,20 @@ describe('Claude Code engine against a fake CLI', () => {
     const first = await pending(chat.sessionId);
     expect(first).toMatchObject({ tool: 'Bash', summary: 'npm test\n# Run the tests', toolCallId: 'toolu_bash' });
     await engine.approve(chat.sessionId, first.approvalId, 'always');
+    const savedConsent = (await ledger.storedChatRecord(chat.sessionId))?.claudeConsent;
+    expect(savedConsent).toMatchObject({
+      turnId: expect.stringMatching(/^api-/), requestId: 'req-bash', toolUseId: 'toolu_bash',
+      fingerprint: argsHash('Bash', { tool_use_id: 'toolu_bash', input: { command: 'npm test', description: 'Run the tests' } }),
+      choice: 'always', stage: 'revoked', hostAcknowledged: false, effectObserved: false
+    });
     const second = await waitFor(async () => { const view = (await engine.view(chat.sessionId)).pending; return view && view.approvalId !== first.approvalId ? view : null; });
     expect(second).toMatchObject({ tool: 'Edit', files: [`${project}/src/sum.ts`] });
     // A stale id is refused, the current one answered.
     await expect(engine.approve(chat.sessionId, first.approvalId, 'approve')).rejects.toThrow('This approval is no longer pending');
     await engine.approve(chat.sessionId, second.approvalId, 'approve');
     const events = await finished(chat.sessionId);
+    ledger.resetChatLedgerForTests();
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject(savedConsent!);
 
     const [launch] = launches();
     expect(launch!.cwd).toBe(project);
@@ -219,7 +577,7 @@ describe('Claude Code engine against a fake CLI', () => {
     expect(responses).toEqual([
       { type: 'control_response', response: { subtype: 'success', request_id: 'req-bash', response: {
         behavior: 'allow', updatedInput: { command: 'npm test', description: 'Run the tests' },
-        updatedPermissions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm test' }], behavior: 'allow', destination: 'session' }]
+        // No durable/session grant until an ACK correlated to this request is proven.
       } } },
       { type: 'control_response', response: { subtype: 'success', request_id: 'req-edit', response: {
         behavior: 'allow', updatedInput: { file_path: `${project}/src/sum.ts`, old_string: 'a - b', new_string: 'a + b' }
@@ -246,6 +604,39 @@ describe('Claude Code engine against a fake CLI', () => {
     await engine.send(chat.sessionId, 'plain');
     await finished(chat.sessionId);
     expect(launches()).toHaveLength(1);
+  });
+
+  it('cross consent/restart: Always is only durable consent, never host ACK or grant', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'full');
+    const first = await pending(chat.sessionId);
+    await engine.approve(chat.sessionId, first.approvalId, 'always');
+    const saved = (await ledger.storedChatRecord(chat.sessionId))?.claudeConsent;
+    expect(saved).toMatchObject({ requestId: 'req-bash', toolUseId: 'toolu_bash', choice: 'always',
+      stage: 'revoked', hostAcknowledged: false, effectObserved: false });
+    const second = await waitFor(async () => { const v = (await engine.view(chat.sessionId)).pending; return v && v.approvalId !== first.approvalId ? v : null; });
+    await engine.approve(chat.sessionId, second.approvalId, 'approve');
+    await finished(chat.sessionId);
+    expect(controlResponses()[0]?.response.response.updatedPermissions).toBeUndefined();
+    ledger.resetChatLedgerForTests();
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toEqual(saved);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent?.hostAcknowledged).toBe(false);
+  });
+
+  it('cross stop/consent: stopping after Always revokes only the exact turn and sends no host grant', async () => {
+    const chat = await engine.create({ projectId: null });
+    await engine.send(chat.sessionId, 'full');
+    const first = await pending(chat.sessionId);
+    await engine.approve(chat.sessionId, first.approvalId, 'always');
+    await waitFor(async () => { const v = (await engine.view(chat.sessionId)).pending; return v && v.approvalId !== first.approvalId ? v : null; });
+    expect(await engine.stop(chat.sessionId)).toBe(true);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent).toMatchObject({
+      requestId: 'req-bash', stage: 'revoked', hostAcknowledged: false, effectObserved: false
+    });
+    expect(controlResponses()[0]?.response.response.updatedPermissions).toBeUndefined();
+    await engine.send(chat.sessionId, 'plain');
+    await finished(chat.sessionId);
+    expect((await ledger.storedChatRecord(chat.sessionId))?.claudeConsent?.stage).toBe('revoked');
   });
 
   it('records an Agent row with the sub-agent report alone, by Claude Code in this chat', async () => {

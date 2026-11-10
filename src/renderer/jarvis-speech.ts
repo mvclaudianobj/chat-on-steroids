@@ -54,17 +54,26 @@ export class JarvisStreamingSplitter {
 
 export interface SpeechBackend<T> {
   /** Turn a sentence into something playable (provider audio, or text for system speech). */
-  synthesize(text: string, signal: AbortSignal): Promise<T>;
+  synthesize(text: string, signal: AbortSignal, groupId?: string): Promise<T>;
   /** Resolve when playback ends or the signal aborts. */
   play(item: T, signal: AbortSignal): Promise<void>;
+  /** Suspend/resume only playback, never the underlying turn or synthesis receipt. */
+  pause?(): void;
+  resume?(): void;
 }
 
 export interface SpeechQueueEvents {
   speaking?(active: boolean): void;
   /** Every queued sentence was spoken (not called after `stop`). */
   drained?(): void;
-  error?(error: unknown, text: string): void;
+  /** One failed attempt, including failures that will be retried. */
+  error?(error: unknown, text: string, detail: {
+    stage: 'synthesize' | 'play'; segment: number; attempt: number; retrying: boolean;
+  }): void;
 }
+
+type SpeechSegment = { text: string; segment: number; groupId?: string };
+type Synthesis<T> = { ok: true; audio: T } | { ok: false; error: unknown };
 
 /**
  * Speaks sentences in order while up to two following sentences are synthesized early.
@@ -74,51 +83,98 @@ export interface SpeechQueueEvents {
  */
 export class JarvisSpeechQueue<T> {
   private generation = 0;
-  private pending: string[] = [];
-  private prefetched: { text: string; audio: Promise<T | null> }[] = [];
+  private nextSegment = 0;
+  private pending: SpeechSegment[] = [];
+  private prefetched: (SpeechSegment & { audio: Promise<Synthesis<T>> })[] = [];
   private controller = new AbortController();
   private active = false;
+  private suspended = false;
+  private readonly resumeWaiters = new Set<() => void>();
 
   constructor(private readonly backend: SpeechBackend<T>, private readonly events: SpeechQueueEvents = {}) {}
 
   get speaking(): boolean { return this.active; }
   get queued(): number { return this.pending.length + this.prefetched.length; }
+  get paused(): boolean { return this.suspended; }
 
-  enqueue(sentences: readonly string[]): void {
+  pause(): void {
+    if (this.suspended || !this.active) return;
+    this.suspended = true;
+    this.backend.pause?.();
+  }
+
+  resume(): void {
+    if (!this.suspended) return;
+    this.suspended = false;
+    this.backend.resume?.();
+    this.wake();
+  }
+
+  private wake(): void {
+    for (const resolve of this.resumeWaiters) resolve();
+    this.resumeWaiters.clear();
+  }
+
+  private async waitUntilResumed(signal: AbortSignal): Promise<void> {
+    if (!this.suspended || signal.aborted) return;
+    await new Promise<void>(resolve => {
+      const done = (): void => {
+        this.resumeWaiters.delete(done);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      this.resumeWaiters.add(done);
+      signal.addEventListener('abort', done, { once: true });
+      if (!this.suspended || signal.aborted) done();
+    });
+  }
+
+  enqueue(sentences: readonly string[], groupId?: string): void {
     const clean = sentences.map(sentence => sentence.trim()).filter(Boolean);
     if (!clean.length) return;
-    this.pending.push(...clean);
+    this.pending.push(...clean.map(text => ({ text, segment: ++this.nextSegment, groupId })));
     if (this.active) this.topUp(); else void this.run();
   }
 
   /** Barge-in: silence now, drop the queue and abort synthesis and playback in flight. */
   stop(): void {
     this.generation++;
+    this.suspended = false;
+    this.nextSegment = 0;
     this.pending = [];
     this.prefetched = [];
     this.controller.abort();
+    this.wake();
     this.controller = new AbortController();
     if (this.active) { this.active = false; this.events.speaking?.(false); }
   }
 
-  private synth(text: string, generation: number, signal: AbortSignal): Promise<T | null> {
-    const fail = (error: unknown): null => {
-      if (generation === this.generation && !signal.aborted) this.events.error?.(error, text);
-      return null;
-    };
+  private synth(text: string, generation: number, signal: AbortSignal, groupId?: string): Promise<Synthesis<T>> {
     try {
-      if (signal.aborted || generation !== this.generation) return Promise.resolve(null);
-      return Promise.resolve(this.backend.synthesize(text, signal)).catch(fail);
+      if (signal.aborted || generation !== this.generation) return Promise.resolve({ ok: false, error: 'aborted' });
+      // Prefetch errors are converted to values immediately so a later item cannot
+      // raise an unhandled rejection while the current segment is still speaking.
+      return Promise.resolve(this.backend.synthesize(text, signal, groupId))
+        .then(audio => ({ ok: true as const, audio }), error => ({ ok: false as const, error }));
     } catch (error) {
-      return Promise.resolve(fail(error));
+      return Promise.resolve({ ok: false, error });
     }
   }
 
   private topUp(): void {
     while (this.prefetched.length < 2 && this.pending.length) {
-      const text = this.pending.shift()!;
-      this.prefetched.push({ text, audio: this.synth(text, this.generation, this.controller.signal) });
+      const segment = this.pending.shift()!;
+      this.prefetched.push({ ...segment, audio: this.synth(segment.text, this.generation, this.controller.signal, segment.groupId) });
     }
+  }
+
+  private waitForRetry(signal: AbortSignal, ms: number): Promise<void> {
+    return new Promise(resolve => {
+      if (signal.aborted) { resolve(); return; }
+      const done = (): void => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, ms);
+      signal.addEventListener('abort', done, { once: true });
+    });
   }
 
   private async run(): Promise<void> {
@@ -130,14 +186,32 @@ export class JarvisSpeechQueue<T> {
       if (!this.prefetched.length) this.topUp();
       const item = this.prefetched.shift();
       if (!item) break;
-      const audio = await item.audio;
-      if (generation !== this.generation) return;
-      this.topUp();
-      if (audio === null) continue;
-      try { await this.backend.play(audio, signal); }
-      catch (error) { if (generation === this.generation && !signal.aborted) this.events.error?.(error, item.text); }
+      // An isolated segment failure must never discard the following prefetched
+      // speech. Retry this one at most twice, then advance in original order.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const result = attempt === 1 ? await item.audio : await this.synth(item.text, generation, signal, item.groupId);
+        if (generation !== this.generation || signal.aborted) return;
+        if (attempt === 1) this.topUp();
+        let failed: { stage: 'synthesize' | 'play'; error: unknown } | null = null;
+        if (!result.ok) failed = { stage: 'synthesize', error: result.error };
+        else {
+          try {
+            await this.waitUntilResumed(signal);
+            if (generation !== this.generation || signal.aborted) return;
+            await this.backend.play(result.audio, signal);
+          }
+          catch (error) { failed = { stage: 'play', error }; }
+        }
+        if (generation !== this.generation || signal.aborted) return;
+        if (!failed) break;
+        const retrying = attempt < 3;
+        this.events.error?.(failed.error, item.text, { stage: failed.stage, segment: item.segment, attempt, retrying });
+        if (retrying) await this.waitForRetry(signal, 120 * attempt);
+      }
     }
     if (generation !== this.generation) return;
+    await this.waitUntilResumed(signal);
+    if (generation !== this.generation || signal.aborted) return;
     this.active = false;
     this.events.speaking?.(false);
     this.events.drained?.();

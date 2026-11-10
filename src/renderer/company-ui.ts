@@ -1,12 +1,16 @@
 import type { AppApi } from '../preload/index.js';
-import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
+import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, companyDisplayLabel, defaultCompanyRoleAssignments, resolveCompanyRole, companyChangePrincipals, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
 import type { CompanyObservabilityView } from '../main/company-observability.js';
-import { t, onLanguageChange } from './i18n.js';
+import type { AgentInfo, SwarmState } from '../shared/session.js';
+import { t, tn, onLanguageChange } from './i18n.js';
 import { mountCompanyLocalGrants } from './company-local-grants-ui.js';
 import { mountCooHostApproval } from './company-coo-approval-ui.js';
 import { createCompanyRpgWorld } from './company-rpg-world.js';
-import { companyLiveSeatState } from './company-live-presentation.js';
+import { companyLiveSeatState, companyPendingChatBindings, companySeatBindingStatus } from './company-live-presentation.js';
 import { companyOfficeEmployees } from './company-office-model.js';
+import { reconcileCompanyOffice } from './company-office-dom.js';
+import { createCompanyRefreshCycle } from './company-refresh-cycle.js';
+import { nativeCompanySeatSession } from './company-native-agents.js';
 
 const names: Record<string, string> = { inbox: 'Inbox', assigned: 'Assigned', working: 'Working', review: 'Review', 'needs-ceo': 'Needs CEO', done: 'Done' };
 const roleNames = ['Operations', 'Engineering', 'Infrastructure', 'Product', 'Knowledge', 'Quality', 'Communications'];
@@ -27,12 +31,31 @@ const seatStateLabels: Record<CompanySeatState, string> = {
   'needs-ceo': 'Waiting for CEO', unverified: 'Completion not verified'
 };
 
-export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>void = () => undefined): { refresh: () => Promise<void> } {
+export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>void = () => undefined,
+  openNativeAgents: (sessionId:string)=>void = () => undefined): { refresh: () => Promise<void> } {
   let snapshot: CompanySnapshot | null = null;
   let observed: CompanyObservabilityView | null = null;
+  let nativeHelpers:AgentInfo[]=[];
+  let workerLoopDiagnostics:SwarmState['workerLoopDiagnostics'];
+  const helpersFor=(seat:string)=>{
+    const confirmed=snapshot?.confirmedChatBindings?.[seat];
+    if(!confirmed||snapshot?.demo)return [];
+    return nativeHelpers.filter(agent=>agent.role==='worker'&&agent.primeConversationId===confirmed.conversationId&&
+      agent.id.startsWith('worker-')&&!!agent.runId&&agent.state!=='finished'&&agent.state!=='failed');
+  };
+  const helperTier=(agent:AgentInfo):'intern'|'junior'|'mid'|'helper'=>{
+    const name=(agent.jobTitle??agent.label??'').toLowerCase();
+    if(/estagi|intern/.test(name)||/mini|nano|flash/.test(agent.model??''))return 'intern';
+    if(/junior|júnior/.test(name)||agent.reasoningEffort==='medium')return 'junior';
+    if(/pleno|mid/.test(name)||agent.reasoningEffort==='high'||agent.reasoningEffort==='xhigh')return 'mid';
+    return 'helper';
+  };
   let view: 'board' | 'office' | 'rpg' = (() => { try { const stored=localStorage.getItem('company:view'); return stored==='rpg'||stored==='office'?stored:'board'; } catch { return 'board'; } })();
   let loading = false;
   let livePolling = false;
+  const allowedIntervals=[10,30,60] as const;
+  let refreshSeconds=(()=>{try{const n=Number(localStorage.getItem('company:refresh-seconds'));return allowedIntervals.includes(n as 10|30|60)?n:30;}catch{return 30;}})();
+  let renderedSignature='';
   let snapshotGeneration = 0;
   let observationGeneration = 0;
   let rpgWorld: ReturnType<typeof createCompanyRpgWorld> | null = null;
@@ -43,17 +66,26 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   function close(): void { dialog.close(); }
   $('companyClose').addEventListener('click', close);
   function open(heading: string): void { title.textContent = t(heading); content.replaceChildren(); actions.replaceChildren(); dialog.showModal(); }
+  /**
+   * Only `get` and the link confirmations project the chat catalog; other replies are the stored
+   * Company alone. Keep the last projection for them, or every seat card read "No chat" until the
+   * next refresh. Display only: the main process decides ownership from its own catalog read.
+   */
+  function withChatProjection(next: CompanySnapshot): CompanySnapshot {
+    if (next.suggestedChatBindings || !snapshot) return next;
+    return { ...next, suggestedChatBindings: snapshot.suggestedChatBindings, chatCandidates: snapshot.chatCandidates };
+  }
   async function send(request: Parameters<AppApi['company']>[0]): Promise<void> {
     // Pending read-only refreshes must not restore a snapshot from before a mutation.
     ++snapshotGeneration;
     ++observationGeneration;
     const reply = await api.company(request);
     if (!reply.ok) throw new Error(reply.error);
-    snapshot = reply.data; observed = null; paint();
+    snapshot = withChatProjection(reply.data); observed = null; paint();
     if(request.action==='create') {
       const created=snapshot.requests.find(row=>row.workflow?.phase==='planning'&&!row.workflow.planner);
       if(created){const next=await api.company({action:'startCompanyWork',payload:{id:created.id}});
-        if(next.ok){snapshot=next.data;paint();}else throw Error(next.error);}
+        if(next.ok){snapshot=withChatProjection(next.data);paint();}else throw Error(next.error);}
     }
   }
   async function change(request: Parameters<AppApi['company']>[0]): Promise<void> {
@@ -106,6 +138,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       el('p','company-dialog-hint',`${t('Demo backup ID')}: ${snapshot.demoRecovery.backupId}`));
     actions.append(button('Restore saved demonstration',()=>void change({action:'restoreDemo',consent:true}),'btn btn-solid'));
   }
+  const display = (principal:string) => snapshot ? companyDisplayLabel(snapshot,principal) : principal;
   function settings(): void {
     if (!snapshot) return;
     open('Company settings');
@@ -113,6 +146,75 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     const count = input(String(snapshot.company.seatCount), 'number'); count.min = '1'; count.max = String(Math.max(10, snapshot.company.seatCount));
     content.append(field('Company name', name), field('Employee seats', count), el('p', 'company-dialog-hint', t('Management roles stay fixed. Employee seats are named marks1 through marksN.')));
     actions.append(button('Save settings', () => void change({ action: 'configure', payload: { name: name.value.trim(), seatCount: Number(count.value) } }), 'btn btn-solid'));
+    const aliases = el('section', 'company-roles');
+    aliases.id='companyDisplayAliases';
+    aliases.append(el('h3','',t('Employee aliases')),el('p','company-dialog-hint',t('Aliases affect display only. Technical IDs and permissions never change.')));
+    for(const [heading,principals] of [['Employee aliases',snapshot.company.seats],['Role aliases',COMPANY_ROLES]] as const){
+      aliases.append(el('h4','',t(heading)));
+      for(const principal of principals){
+        const line=el('div','company-role-row');line.dataset.principal=principal;
+        const value=input((snapshot.company.seatAliases[principal]??snapshot.company.roleAliases[principal])??'');value.maxLength=60;
+        line.append(el('strong','',principal),field('Display alias',value),
+          button('Save alias',()=>void change({action:'displayAlias',payload:{principal,alias:value.value.trim()||null}})),
+          button('Clear alias',()=>void change({action:'displayAlias',payload:{principal,alias:null}})));
+        aliases.append(line);
+      }
+    }
+    content.append(aliases);
+    const roles = el('section', 'company-roles');
+    roles.id = 'companyRoleSettings';
+    roles.append(el('h3', '', t('Role assignments')), el('p', 'company-dialog-hint', t('During an absence, the substitute takes over automatically. End date is exclusive.')));
+    const holders = [...COMPANY_ROLES, ...snapshot.company.seats];
+    for (const role of COMPANY_ROLES) {
+      const assignments = snapshot.company.roleAssignments ?? defaultCompanyRoleAssignments();
+      const assignment = assignments[role];
+      const item = el('section', 'company-role-row');
+      item.dataset.role = role;
+      item.append(el('h4', '', display(role)));
+      const primary = select(holders, assignment.primary, display);
+      const substitute = select(holders, assignment.substitute, display);
+      const day = (value: number | null) => value === null ? '' : new Date(value).toISOString().slice(0, 10);
+      const from = input(day(assignment.awayFrom), 'date');
+      const until = input(day(assignment.awayUntil), 'date');
+      item.append(field('Role holder', primary), field('Substitute', substitute),
+        field('Away from', from), field('Away until (exclusive)', until));
+      const effective = el('p', 'company-dialog-hint');
+      const refreshEffective = () => {
+        const selected = { primary: primary.value as typeof assignment.primary, substitute: substitute.value as typeof assignment.substitute,
+          awayFrom: from.value ? Date.parse(from.value + 'T00:00:00') : null,
+          awayUntil: until.value ? Date.parse(until.value + 'T00:00:00') : null };
+        effective.textContent = `${t('Effective holder')}: ${resolveCompanyRole({ ...assignments, [role]: selected }, role)}`;
+      };
+      for (const control of [primary, substitute, from, until]) control.addEventListener('change', refreshEffective);
+      refreshEffective();
+      item.append(effective, button('Save role', () => {
+        const awayFrom = from.value ? Date.parse(from.value + 'T00:00:00') : null;
+        const awayUntil = until.value ? Date.parse(until.value + 'T00:00:00') : null;
+        if (primary.value === substitute.value || (awayFrom === null) !== (awayUntil === null) ||
+          (awayFrom !== null && awayUntil! <= awayFrom)) {
+          const notice = el('p', 'company-error', t('Choose different holders and a valid absence period.'));
+          notice.setAttribute('role', 'alert'); item.append(notice); return;
+        }
+        void change({ action: 'roleAssignment', payload: { role, assignment: {
+          primary: primary.value as typeof COMPANY_ROLES[number], substitute: substitute.value as typeof COMPANY_ROLES[number],
+          awayFrom, awayUntil } } });
+      }, 'btn'));
+      roles.append(item);
+    }
+    content.append(roles);
+    const bindings=el('section','company-roles');bindings.id='companyChatBindings';
+    bindings.append(el('h3','',t('Linked work chats')));
+    for(const principal of [...snapshot.company.seats,...COMPANY_ROLES]){
+      const line=el('div','company-role-row');line.dataset.principal=principal;
+      const current=snapshot.chatBindings?.[principal]??'';
+      const chat=input(current);chat.placeholder=t('Session ID (blank for automatic)');
+      line.append(el('h4','',display(principal)),field('Session ID (blank for automatic)',chat),
+        button('Save chat binding',()=>void change({action:'bindChat',payload:{principal:principal as typeof COMPANY_ROLES[number],
+          sessionId:chat.value.trim()||null}})));
+      bindings.append(line);
+    }
+    content.append(bindings);
+    if(!snapshot.demo)content.append(chatBindingConfirmation(snapshot));
     content.append(el('h3','',t('Operational approvals')),el('p','company-dialog-hint',
       snapshot.delegation?.mode !== 'delegated' ? t('Manual approval is active by default.') :
       `${t('Selected operations chief')}: ${snapshot.delegation.delegate} · ${snapshot.delegation.chiefTitle ?? 'operations'} · ${snapshot.delegation.scopes.join(', ')}${snapshot.delegation.binding ? ` · ${t('Expires at')}: ${new Date(snapshot.delegation.binding.expiresAt).toLocaleTimeString()}` : ''}`));
@@ -134,6 +236,95 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     coo.id = 'companyCooHost';
     content.append(coo);
     mountCooHostApproval(coo, snapshot, request => void change(request));
+    if (!snapshot.demo) {
+      const blanket = el('section', 'company-coo-host');
+      blanket.id = 'companyBlanket';
+      blanket.append(el('h4', '', 'Aprovações temporárias da Empresa'),
+        el('p', 'company-dialog-hint', 'Apenas cadeiras com chat confirmado pelo CEO. Validade de 4 horas, com verificação de cada cartão; riscos máximos continuam manuais.'));
+      const status = el('p', 'company-dialog-hint', 'Conferindo concessões…');
+      const grantList = el('div', 'company-blanket-list');
+      blanket.append(status, grantList);
+      const load = async (): Promise<void> => {
+        const reply = await api.companyBlanketStatus();
+        if (!blanket.isConnected) return;
+        if (!reply.ok) { status.textContent = reply.error; return; }
+        const targetNames = new Set(reply.data.targets.map(row => row.seat));
+        const active = reply.data.grants.filter(row => row.scope === 'project' ||
+          (!!row.seat && targetNames.has(row.seat)));
+        status.textContent = `${reply.data.targets.length} cadeiras confirmadas · ${active.length} concessões ativas de 4h · `+
+          `${reply.data.waitingWithGrant} cartões ainda pedindo apesar de concessão ativa`;
+        const details = Object.entries(reply.data.reasons).filter(([, count]) => count > 0)
+          .map(([reason, count]) => `${reason}: ${count}`).join(' · ');
+        if (details) status.textContent += ` (${details})`;
+        grantList.replaceChildren();
+        for (const row of reply.data.grants) {
+          const item = el('div', 'company-role-row');
+          item.append(el('span', 'company-dialog-hint',
+            `${row.scope === 'project' ? `Projeto ${row.projectId?.slice(0, 8)}` : row.seat ?? '?'} · vence ${new Date(row.expiresAt ?? 0).toLocaleString()}${row.seat && !targetNames.has(row.seat) ? ' · cadeira sem confirmação atual' : ''}`),
+          button('Revogar', () => void (async () => {
+            const revoked = await api.companyBlanketRevoke(row.id);
+            if (!revoked.ok || !revoked.data) status.textContent = revoked.ok ? 'Concessão já revogada' : revoked.error;
+            await load();
+          })()));
+          grantList.append(item);
+        }
+      };
+      blanket.append(button('Aprovar tudo da Empresa (4h)', () => void (async () => {
+        const granted = await api.companyBlanketGrant();
+        if (!granted.ok) status.textContent = granted.error;
+        await load();
+      })(), 'btn btn-solid'));
+      blanket.append(button('Aprovar tudo no projeto da Empresa (4h)', () => void (async () => {
+        const granted = await api.companyProjectBlanketGrant();
+        if (!granted.ok) status.textContent = granted.error;
+        await load();
+      })(), 'btn btn-solid'));
+      blanket.append(button('Copiar últimos cartões', () => void (async () => {
+        const reply = await api.companyApprovalCardsCopy();
+        if (!reply.ok) { status.textContent = reply.error; return; }
+        const copied = await api.writeClipboard(reply.data);
+        status.textContent = copied.ok && copied.data
+          ? 'Últimos cartões redigidos copiados.' : copied.ok ? 'Não foi possível copiar.' : copied.error;
+      })()));
+      const noticeStatus = el('p', 'company-dialog-hint', 'Consultando avisos...');
+      blanket.append(noticeStatus);
+      const updateNoticeStatus = async (): Promise<void> => {
+        const result = await api.companyApprovalNoticeStatus();
+        if (!result.ok) { noticeStatus.textContent = result.error; return; }
+        const { quietUntil, distinctDuringCooldown } = result.data;
+        noticeStatus.textContent = `Avisos: ${quietUntil > Date.now() ? 'silenciados até ' + new Date(quietUntil).toLocaleString() : 'ativos'} · ${distinctDuringCooldown} cartões adicionais no resumo`;
+      };
+      const decisionLine = el('p', 'company-dialog-hint', '');
+      const decisionList = el('ul', 'company-dialog-hint company-decision-list');
+      blanket.append(decisionLine, el('h5', '', t('Latest decisions')), decisionList);
+      const routeLabel = (route: string, decision: string): string => route === 'blanket-project' ? t('Project grant') :
+        route === 'blanket-seat' ? t('Seat grant') : route === 'blanket-chat' ? t('Chat grant') : route === 'coo' ? t('COO approval') :
+        route === 'retry' ? t('Re-applied approval') : route === 'ceo-click' ? (decision === 'declined' ? t('Your click (declined)') : t('Your click')) : t('Held for you');
+      const reasonLabel = (reason: string): string => ({ routine: t('routine intent'), secrets: t('secrets'), disaster: t('dangerous or destructive action'),
+        card_truncated: t('card cut off'), unrecognized_command: t('unrecognized action'), ceo_policy: t('Company policy'),
+        outside_workspace: t('outside the approved folder'), classifier_influence: t('attempt to influence the reviewer'),
+        interpreter: t('interpreter or shell wrapper'), no_session: t('no chat session'), unverified_read: t('unverified file read'),
+        allow_disabled: t('approval not allowed'), awaiting_host: t('waiting for the host'), ceo: t('your decision') } as Record<string, string>)[reason] ?? reason;
+      const updateDecisions = async (): Promise<void> => {
+        const result = await api.companyApprovalDecisionSummary();
+        if (!result.ok) { decisionLine.textContent = result.error; return; }
+        const { auto, ceo, held, recent } = result.data;
+        decisionLine.textContent = t('Approved automatically {0} / by you {1} / held {2} (last hour)', [auto, ceo, held]);
+        decisionList.replaceChildren();
+        if (!recent.length) decisionList.append(el('li', '', t('No decisions recorded yet')));
+        for (const row of recent) decisionList.append(el('li', '',
+          `${new Date(row.at).toLocaleTimeString()} · ${routeLabel(row.route, row.decision)} · ${reasonLabel(row.reason)}`));
+      };
+      void updateDecisions();
+      blanket.append(button('Reativar avisos agora', () => void (async () => {
+        const result = await api.companyApprovalNoticeUnsilence();
+        if (!result.ok) { noticeStatus.textContent = result.error; return; }
+        await updateNoticeStatus(); await updateDecisions();
+      })()));
+      void updateNoticeStatus();
+      content.append(blanket);
+      void load();
+    }
     const local = el('section', 'company-local-grants');
     local.id = 'companyLocalGrants';
     content.append(local);
@@ -145,11 +336,41 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     content.append(el('h3', 'company-detail-title', request.title), el('p', 'company-dialog-hint', `${request.project} · ${roleLabel(request.owner)} · ${request.engine}/${request.model}`));
     const state = select(COMPANY_STATES, request.status, state => t(names[state]!));
     const seat = select(['', ...snapshot.company.seats], request.seat ?? '', name => name || t('Unassigned'));
+    // Older/synthetic snapshots may omit assignments. Never invent principals
+    // or offer a separation exception without the persisted authorization map.
+    if(request.seat && !snapshot.demo && snapshot.company.roleAssignments) {
+      const three=companyChangePrincipals(snapshot.company.roleAssignments,request.seat);
+      const colliding=new Set(Object.values(three)).size!==3;
+      content.append(el('p','company-dialog-hint',
+        `Implementer: ${three.implementer} · CTO: ${three.reviewer} · CIO: ${three.launcher}`));
+      if(request.separationException){
+        content.append(el('p','company-dialog-hint',
+          `CEO exception: ${request.separationException.reason} · ${new Date(request.separationException.at).toLocaleString()}`));
+        actions.append(button('Revoke CEO exception',()=>void change({action:'separationExceptionRevoke',
+          payload:{id,consent:true}})));
+      } else if(colliding && request.status!=='done'){
+        const reason=input();reason.placeholder='CEO reason for this specific change';
+        content.append(field('CEO exception reason',reason));
+        actions.append(button('Authorize CEO exception',()=>{
+          if(reason.value.trim().length<3){reason.reportValidity();return;}
+          void change({action:'separationException',payload:{id,reason:reason.value.trim(),consent:true}});
+        }));
+      }
+    }
     content.append(field('Status', state), field('Employee seat', seat));
     content.append(el('h4', '', t('Acceptance criteria')), el('p', '', request.acceptance));
     content.append(el('p', 'company-dialog-hint', `${t('Token budget')}: ${fmt(request.tokensUsed)} / ${fmt(request.tokenBudget)} · ${t('Time budget (minutes)')}: ${request.minutesUsed} / ${request.timeBudgetMinutes}`));
     content.append(el('h4', '', 'RACI'), el('p', 'company-dialog-hint', `R: ${request.raci.responsible} · A: ${request.raci.accountable} · C: ${request.raci.consulted.join(', ')} · I: ${request.raci.informed.join(', ')}`));
     if (request.execution) content.append(el('p','company-dialog-hint',`Execution: ${request.execution.phase} · ${request.execution.workerId ?? 'unbound'} · ${request.execution.evidence ?? 'No verified report'}`));
+    if(request.live){
+      const provenance=request.live.delegatedBy==='unattested'?'Unattested chat message':request.live.delegatedBy==='api'?'Generic control API':request.live.delegatedBy;
+      content.append(el('p','company-dialog-hint',`${t('Delegated by')}: ${provenance} · ${new Date(request.createdAt).toLocaleString()}`));
+      if(request.live.statusSource==='manual')content.append(el('p','company-dialog-hint',
+        `Manual API status: ${request.status}. ${request.status==='done'?'Completion not verified by broker.':'No broker receipt supplied.'}`));
+      if(request.live.branch||request.live.sha)content.append(el('p','company-dialog-hint',
+        `${request.live.branch??''} ${request.live.sha??''}`.trim()));
+      if(request.live.sessionId)actions.append(button('Open full chat',()=>{close();openWorkerChat(request.live!.sessionId!);}));
+    }
     if (request.cooConfirmation) content.append(el('p', 'company-dialog-hint', `${t('COO confirmation')}: ${request.cooConfirmation.reportId} · ${date(request.cooConfirmation.at)}`));
     if(request.workflow){
       content.append(el('p','company-dialog-hint',`COO workflow: ${request.workflow.phase} · ${request.workflow.children.length} delegated tasks`));
@@ -185,6 +406,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     const node = el('button', 'company-ticket'); node.type = 'button'; node.draggable = true; node.dataset.requestId = request.id;
     node.append(el('span', 'company-ticket-project', request.project), el('strong', '', request.title));
     const meta = el('div', 'company-ticket-meta'); meta.append(chip(request.origin.toUpperCase()), chip(request.seat ?? t('Queue'))); node.append(meta);
+    if(request.live?.branch || request.live?.sha) meta.append(chip(`${request.live.branch??''} ${request.live.sha??''}`.trim()));
     if (request.seat && !snapshot?.demo) {
       const live = companyLiveSeatState(observed, request.seat, false);
       if (live.state === 'working' && live.source === 'broker' && observed?.seats.some(row => row.seat === request.seat && row.ticketId === request.id)) {
@@ -239,39 +461,44 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     actions.append(button('Save minutes',()=>void change({action:'minutes',payload:{id,minutes:notes.value,decisions:decisions.value.split('\n').map(x=>x.trim()).filter(Boolean)}}),'btn btn-solid'));
   }
   function paintOffice(): void {
-    const office = $('companyOffice'); office.replaceChildren(); if (!snapshot) return;
+    if(!snapshot)return;
     const current = Date.now();
     const employees=companyOfficeEmployees(snapshot,observed,current);
+    const nextOffice=el('div');
     // A delayed local completion must never put a broker-observed active worker
     // in the lounge while the same seat appears at the RPG work desks.
     const resting = employees.filter(entry=>entry.location==='rest').map(entry=>({seat:entry.seat,state:entry.restKind!,completedRequestId:entry.ticket?.status==='done'?entry.ticket.id:null}));
     COMPANY_ROLES.forEach((role, index) => {
       const room = el('section', 'company-room');
       const heading = el('div', 'company-room-head'); heading.append(el('span', 'company-room-icon', String.fromCharCode(65 + index)), el('div'));
-      heading.lastElementChild!.append(el('h2', '', t(COMPANY_AREAS[index]!)), el('p', '', `${role} · ${t('Manager')}`)); room.append(heading);
+      heading.lastElementChild!.append(el('h2', '', t(COMPANY_AREAS[index]!)), el('p', '', `${display(role)} · ${t('Manager')}`)); room.append(heading);
       const desks = el('div', 'company-desks');
       const managed = snapshot!.requests.filter(r => r.owner === role && r.status !== 'done');
-      const manager = button(role, () => roleInspector(role), 'company-desk manager');
+      const manager = button(display(role), () => roleInspector(role), 'company-desk manager');
       manager.prepend(el('span', 'company-desk-avatar', role.slice(-3).toUpperCase()));
+      if(observed?.roles?.[role])manager.dataset.state=observed.roles[role]!.state;
       manager.append(chip(managed.some(r => r.status === 'needs-ceo') ? t('Waiting for CEO') : `${t('Open requests')}: ${managed.length}`));
       desks.append(manager);
       for (const employee of employees.filter(item=>item.location==='desk'&&item.role===role)) {
         const {seat}=employee;
-        const desk = button(seat, () => workerInspector(seat), 'company-desk');
+        const desk = button(display(seat), () => openSeatAgents(seat), 'company-desk');
         const projection = employee;
         const label = snapshot!.demo ? t('Synthetic example · not live worker status') :
           projection.state === 'unverified' ? t('Configured seat · no authenticated worker') :
           `${t(projection.state)} · ${t('Source')}: ${projection.source}`;
         desk.dataset.seat = seat; desk.dataset.state = projection.state; desk.dataset.source = projection.source;
-        desk.setAttribute('aria-label', `${seat}: ${label}`);
+        desk.setAttribute('aria-label', `${display(seat)}: ${label}`);
         desk.prepend(el('span', 'company-desk-avatar', seat.slice(5)));desk.append(el('span','company-desk-task',employee.ticket?.title??t('Unassigned')),chip(label));
+        if(!snapshot!.demo){desk.append(bindingChip(seat));desk.dataset.binding=companySeatBindingStatus(snapshot!,seat);}
         desk.addEventListener('dragover', event => event.preventDefault());
         desk.addEventListener('drop', event => { event.preventDefault(); const id = event.dataTransfer?.getData('text/plain'); if (id) void change({ action: 'seat', payload: { id, seat } }); });
         desks.append(desk);
       }
-      room.append(desks); office.append(room);
+      room.dataset.roomKey=`role:${role}`;
+      room.append(desks); nextOffice.append(room);
     });
     const lounge = el('section', 'company-room company-rest-room');
+    lounge.dataset.roomKey='rest';
     lounge.id = 'companyRestRoom';
     lounge.setAttribute('role', 'region');
     lounge.setAttribute('aria-labelledby', 'companyRestTitle');
@@ -279,16 +506,17 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     const restSymbol = el('span', 'company-room-icon', '☕'); restSymbol.setAttribute('aria-hidden', 'true');
     const restHeadText = el('div');
     const restTitle = el('h2', '', t('Rest room')); restTitle.id = 'companyRestTitle';
-    restHeadText.append(restTitle, el('p', '', t('Available employees with no pending work or meeting')));
+    restHeadText.append(restTitle, el('p', '', t('Configured seats do not prove a connected worker.')));
     restHeader.append(restSymbol, restHeadText); lounge.append(restHeader);
     const restList = el('ul', 'company-rest-list'); restList.setAttribute('aria-label', t('Resting employees'));
     for (const entry of resting) {
-      const label = !snapshot.demo && entry.state === 'rest-free' ? t('Configured seat · no authenticated worker') : t(seatStateLabels[entry.state]);
+      const label = !snapshot.demo && observed?.seats.find(row=>row.seat===entry.seat)?.state==='unverified' ? t('Configured seat · no authenticated worker') : t(seatStateLabels[entry.state]);
       const li = el('li', 'company-rest-worker'); li.dataset.seat = entry.seat; li.dataset.restKind = entry.state;
-      li.setAttribute('aria-label', `${entry.seat}: ${label}`);
+      li.setAttribute('aria-label', `${display(entry.seat)}: ${label}`);
       const avatar = el('span', 'company-desk-avatar', entry.seat.slice(5)); avatar.setAttribute('aria-hidden','true');
-      const details = el('div', 'company-rest-worker-body'); details.append(el('strong', '', entry.seat), el('span', 'company-rest-worker-state', label));
-      const inspect=button(entry.seat,()=>workerInspector(entry.seat),'company-rest-worker-open');
+      const details = el('div', 'company-rest-worker-body'); details.append(el('strong', '', display(entry.seat)), el('span', 'company-rest-worker-state', label));
+      if (!snapshot.demo) { details.append(bindingChip(entry.seat)); li.dataset.binding = companySeatBindingStatus(snapshot, entry.seat); }
+      const inspect=button(display(entry.seat),()=>openSeatAgents(entry.seat),'company-rest-worker-open');
       inspect.replaceChildren(avatar,details);
       li.append(inspect);
       if (entry.completedRequestId) {
@@ -300,17 +528,33 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     if (!resting.length) lounge.append(el('p', 'company-rest-empty', t('No employees are eligible for rest right now.')));
     if (!snapshot.demo) lounge.append(el('p','company-rest-demo',t('Configured seats do not prove a connected worker.')));
     if (snapshot.demo) lounge.append(el('p', 'company-rest-demo', t('Synthetic example · not live worker status')));
-    office.append(lounge);
-    if (snapshot.meetings.length || employees.some(e=>e.location==='meeting')) {const meeting=el('section','company-room company-meeting');meeting.append(el('h2','',t('Meeting room')));
-      for(const employee of employees.filter(e=>e.location==='meeting'))meeting.append(button(employee.seat,()=>workerInspector(employee.seat),'company-desk'));
+    nextOffice.append(lounge);
+    if (snapshot.meetings.length || employees.some(e=>e.location==='meeting')) {const meeting=el('section','company-room company-meeting');meeting.dataset.roomKey='meeting';meeting.append(el('h2','',t('Meeting room')));
+      for(const employee of employees.filter(e=>e.location==='meeting')){
+        const seatButton=button(display(employee.seat),()=>openSeatAgents(employee.seat),'company-desk');
+        seatButton.dataset.seat=employee.seat;
+        meeting.append(seatButton);
+      }
       for(const row of snapshot.meetings){meeting.append(button(row.title,()=>meetingDetail(row.id),'company-ceo-action'),el('p','',`${row.participants.join(' · ')} · ${row.durationMinutes} min`),el('p','',row.minutes));for(const decision of row.decisions)meeting.append(el('p','company-dialog-hint',`• ${decision}`));}
-      office.append(meeting);}
+      nextOffice.append(meeting);}
+    reconcileCompanyOffice($('companyOffice'),nextOffice);
   }
   function roleInspector(role:typeof COMPANY_ROLES[number]):void {
-    if(!snapshot)return;open('Worker inspector');content.append(el('h3','',role));
+    if(!snapshot)return;open('Worker inspector');content.append(el('h3','',display(role)));
     const items=snapshot.requests.filter(row=>row.owner===role&&row.status!=='done');
     content.append(el('p','company-dialog-hint',`${t('Open requests')}: ${items.length}`));
     for(const item of items)actions.append(button(item.title,()=>detail(item.id)));
+    const linked=observed?.roles?.[role];
+    if(linked){
+      content.append(el('p','company-dialog-hint',`${t('Observed state')}: ${t(linked.state)} · ${linked.observedAt===null?t('Unavailable'):new Date(linked.observedAt).toLocaleTimeString()}`));
+      actions.append(button('Open full chat',()=>{close();openWorkerChat(linked.sessionId);},'btn btn-solid'));
+    }
+  }
+  function openSeatAgents(seat:string):void {
+    // Suggestions and titles can never select a privileged worker's chat.
+    const nativeSession=nativeCompanySeatSession(snapshot,seat);
+    if(nativeSession) { openNativeAgents(nativeSession); return; }
+    workerInspector(seat);
   }
   function workerInspector(seat:string):void {
     if(!snapshot)return;
@@ -326,7 +570,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     for(const item of approvals)content.append(el('p','company-dialog-hint',`${new Date(item.at).toLocaleString()} · ${item.decision} · ${item.tool}`));
     if(!approvals.length)content.append(el('p','company-dialog-hint',t('No approvals recorded')));
     if(!data){content.append(el('p','company-dialog-hint',t('Observation unavailable')));if(task)actions.append(button('Request details',()=>detail(task.id)));return;}
-    content.append(el('h3','',seat),el('p','company-dialog-hint',`${t('Observed state')}: ${t(data.state)} · ${t('Source')}: ${data.source}`),
+    content.append(el('h3','',display(seat)),el('p','company-dialog-hint',`${t('Observed state')}: ${t(data.state)} · ${t('Source')}: ${data.source}`),
       el('p','company-dialog-hint',`${t('Status since')}: ${new Date(data.statusSince).toLocaleString()}`),
       el('p','company-dialog-hint',`${t('Last verified')}: ${data.observedAt?new Date(data.observedAt).toLocaleString():t('Unavailable')}`),
       el('p','company-dialog-hint',`${t('Provenance')}: ${data.provenance}`),
@@ -345,7 +589,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     panel.append(el('p','company-muted',observed.demo?t('Synthetic example · not live worker status'):
       `${observed.seats.length} ${t('Configured seats')} · ${observed.attention} ${t('Needs CEO')}`));
     const list=el('ul','company-observe-list');list.setAttribute('aria-label',t('Observed worker states'));
-    for(const row of observed.seats){const item=el('li');const label=t(row.state);item.append(button(`${row.seat} · ${label} · ${row.source}`,()=>workerInspector(row.seat),'company-observe-worker'));list.append(item);}
+    for(const row of observed.seats){const item=el('li');const label=t(row.state);item.append(button(`${display(row.seat)} · ${label} · ${row.source}`,()=>workerInspector(row.seat),'company-observe-worker'));list.append(item);}
     panel.append(list);
     // Same read-only observation feed drives the other views and this relationship
     // graph. No arrow implies a delegation or that an external worker is attested.
@@ -356,7 +600,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       const request=snapshot?.requests.find(item=>item.id===row.ticketId);
       const edge=el('div','company-live-edge');
       edge.setAttribute('role','listitem'); edge.dataset.seat=row.seat;edge.dataset.state=safe.state;
-      edge.append(el('strong','',row.seat),el('span','', '→'),el('span','',request?.title??t('Unassigned')),
+      edge.append(el('strong','',display(row.seat)),el('span','', '→'),el('span','',request?.title??t('Unassigned')),
         chip(`${t(safe.state)} · ${t('Source')}: ${safe.source}`));
       graph.append(edge);
     }
@@ -367,28 +611,33 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   }
   function paintRpg():void {
     if(!snapshot||view!=='rpg'){rpgWorld?.setVisible(false);return;}
-    rpgWorld??=createCompanyRpgWorld($('companyRpg'),t,undefined,undefined,workerInspector,
+    rpgWorld??=createCompanyRpgWorld($('companyRpg'),t,undefined,undefined,openSeatAgents,
       role=>roleInspector(role as typeof COMPANY_ROLES[number]));
+    const employees=companyOfficeEmployees(snapshot,observed);
+    const locations=new Map(employees.map(employee=>[employee.seat,employee.location]));
     const safeRows=(observed?.seats??[]).map(row=>{
       const safe=companyLiveSeatState(observed,row.seat,snapshot!.demo);
       const ticket=snapshot!.requests.find(item=>item.id===row.ticketId && item.seat===row.seat &&
         item.execution?.runId===row.runId && item.execution?.workerId===row.workerId);
       return {...row,state:safe.state,source:safe.source,error:safe.state==='unverified',
+        visualRoom:(locations.get(row.seat)==='rest'?'rest':locations.get(row.seat)==='meeting'?'meeting':undefined) as 'rest'|'meeting'|undefined,
         taskTitle:safe.state==='working'&&safe.source==='broker'?ticket?.title:null};
     });
-    const employees=companyOfficeEmployees(snapshot,observed);
     const active=snapshot.requests.filter(item=>item.status!=='done');
     const projects=[...new Set(active.map(row=>row.project))].map(title=>({id:title,title}));
     const assignments:Record<string,string>={};
     const seatRoles:Record<string,string>={};
+    const helpersBySeat:Record<string,Array<{id:string;name:string;level:'intern'|'junior'|'mid'|'helper';state:string}>>={};
     for(const employee of employees){
       seatRoles[employee.seat]=employee.role;
+      helpersBySeat[employee.seat]=helpersFor(employee.seat).map(agent=>({id:`${agent.runId}:${agent.id}`,
+        name:agent.jobTitle||agent.label||agent.id,level:helperTier(agent),state:agent.state}));
       if(employee.ticket && active.some(item=>item.id===employee.ticket!.id))
         assignments[employee.seat]=employee.ticket.project;
     }
     rpgWorld.update(snapshot.company.seats,safeRows,snapshot.demo || observed?.demo===true,{
-      projects,assignments,seatRoles,
-      areas:COMPANY_ROLES.map((role,index)=>({role,name:t(COMPANY_AREAS[index]!)}))
+      projects,assignments,seatRoles,helpersBySeat,seatNames:Object.fromEntries(snapshot.company.seats.map(seat=>[seat,display(seat)])),
+      areas:COMPANY_ROLES.map((role,index)=>({role,name:t(COMPANY_AREAS[index]!),displayName:display(role)}))
     });
     rpgWorld.setVisible(view==='rpg' && document.visibilityState!=='hidden');
   }
@@ -402,9 +651,70 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     // Do not update only RPG; all three views must reflect the same observation.
     if(snapshot)paint();
   }
+  /**
+   * The CEO's review of every seat's suggested chat with its exact pair, shared by Settings and the
+   * main-screen notice. Confirming still goes through the native dialog in the main process.
+   */
+  function chatBindingConfirmation(current:CompanySnapshot):HTMLElement{
+    const confirmation=el('section','company-roles');confirmation.id='companyConfirmChatBindings';
+    confirmation.append(el('h3','',t('Confirm chat links')),el('p','company-dialog-hint',
+      t("Chats suggested by their title do not authorize the COO. Only the CEO's explicit confirmation establishes ownership for low-risk approvals.")));
+    for(const seat of current.company.seats){
+      const suggested=current.suggestedChatBindings?.[seat];
+      const confirmed=current.confirmedChatBindings?.[seat];
+      const status=companySeatBindingStatus(current,seat);
+      const line=el('div','company-role-row');line.dataset.seat=seat;line.dataset.binding=status;
+      const compacted=status==='confirmed' && suggested!.conversationId!==confirmed!.conversationId;
+      line.append(el('strong','',seat),el('p','company-dialog-hint',status==='confirmed'?
+        t(compacted?'Confirmed by the CEO · same compacted session':'Confirmed by the CEO'):
+        t(suggested?(confirmed?'Earlier confirmation suspended; the current chat differs':'Suggestion without authorization'):
+          (confirmed?'Earlier confirmation; no current chat detected':'No chat detected'))));
+      if(suggested)line.append(el('p','company-dialog-hint',describeChat(suggested)));
+      if(suggested&&status==='pending'){
+        const row={seat,sessionId:suggested.sessionId,conversationId:suggested.conversationId};
+        line.append(button('Confirm link',()=>void change({action:'confirmChatBindings',payload:{entries:[row]}})));
+      }
+      if(confirmed)line.append(button('Revoke link',()=>void change({action:'revokeConfirmedChatBinding',payload:{seat:seat as `marks${number}`}})));
+      // Another chat titled for this seat: the CEO can link the seat to it instead, with the same native confirmation.
+      const others=(current.chatCandidates?.[seat]??[]).filter(row=>row.sessionId!==suggested?.sessionId);
+      if(others.length){
+        const list=el('ul','company-binding-candidates');list.setAttribute('aria-label',t('Other chats for this seat'));
+        for(const other of others){
+          const item=el('li');item.dataset.sessionId=other.sessionId;
+          item.append(el('span','company-dialog-hint',describeChat(other)),
+            button('Link this chat instead',()=>void change({action:'confirmChatBindings',
+              payload:{entries:[{seat,sessionId:other.sessionId,conversationId:other.conversationId}]}})));
+          list.append(item);
+        }
+        line.append(el('p','company-dialog-hint',t('Other chats for this seat')),list);
+      }
+      confirmation.append(line);
+    }
+    const pending=companyPendingChatBindings(current);
+    if(pending.length)confirmation.append(button('Confirm chat links',()=>void change({action:'confirmChatBindings',payload:{entries:pending}}),'btn btn-solid'));
+    return confirmation;
+  }
+  function describeChat(chat:{title?:string;updatedAt?:number;sessionId:string;conversationId:string}):string{
+    return t('{0} · last activity: {1} · session {2} · conversation {3}',[chat.title||t('(untitled)'),
+      chat.updatedAt?new Date(chat.updatedAt).toLocaleString():t('unknown'),chat.sessionId.slice(0,8),chat.conversationId.slice(0,8)]);
+  }
+  function confirmChatBindings():void{
+    if(!snapshot||snapshot.demo)return;
+    open('Confirm chat links');
+    content.append(chatBindingConfirmation(snapshot));
+  }
+  function bindingChip(seat:string):HTMLElement{
+    const status=companySeatBindingStatus(snapshot!,seat);
+    const node=chip(t(status==='confirmed'?'Link confirmed':status==='pending'?'Link to confirm':'No chat'));
+    node.classList.add('company-binding-chip');node.dataset.binding=status;
+    return node;
+  }
   function switchView(next:'board'|'office'|'rpg'):void{view=next;try{localStorage.setItem('company:view',view);}catch{}paint();}
   function paint(): void {
     if (!snapshot) return;
+    const signature=JSON.stringify([view,snapshot,observed,nativeHelpers,workerLoopDiagnostics]);
+    if(signature===renderedSignature)return;
+    renderedSignature=signature;
     $('companyTitle').textContent = snapshot.company.name;
     const mode = $('companyModeBanner'), explanation=$('companyModeExplanation'), modeActions=$('companyModeActions');
     mode.dataset.mode=snapshot.demo?'demo':'real'; explanation.replaceChildren(); modeActions.replaceChildren();
@@ -419,6 +729,16 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     else {
       modeActions.append(button('Create real ticket',newRequest,'btn btn-solid'),button('Refresh observations',()=>void loadObservation()));
       if(snapshot.demoRecovery) modeActions.append(button('Restore saved demonstration',restoreDemoDialog));
+    }
+    const notice=$('companyBindingNotice');notice.replaceChildren();
+    const unconfirmed=companyPendingChatBindings(snapshot).length;
+    notice.hidden=!unconfirmed;
+    if(unconfirmed){
+      const text=el('div');
+      text.append(el('strong','',tn('{0} seat without a confirmed chat link — the COO does not approve its requests',
+        '{0} seats without a confirmed chat link — the COO does not approve their requests',unconfirmed)),
+        el('p','',t('Review each seat with its suggested chat, last activity and id, then confirm it as CEO.')));
+      notice.append(text,button('Confirm chat links',confirmChatBindings,'btn btn-solid'));
     }
     const preview=document.querySelector('.company-preview');
     if(preview)preview.textContent=t(modeTitle);
@@ -437,9 +757,25 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     }
     paintBoard(); paintOffice(); paintRpg(); paintObservation();
     const ceo = $('companyCeo'); ceo.replaceChildren();
+    if (!snapshot.demo && workerLoopDiagnostics && workerLoopDiagnostics.total > 0) {
+      const alert = el('section', 'company-error');
+      alert.setAttribute('role', workerLoopDiagnostics.tripped ? 'alert' : 'status');
+      alert.append(el('strong', '', `${workerLoopDiagnostics.tripped} ${t('worker loop breaker(s) tripped')}`),
+        el('p', '', `${workerLoopDiagnostics.total} ${t('WORKER_ENDED/tool_rejected calls recorded this app session')}`));
+      for (const row of workerLoopDiagnostics.workers.filter(item => item.tripped))
+        alert.append(el('p', '', `${row.workerId} · ${row.consecutive} ${t('consecutive rejected calls')} (${row.total} ${t('total')}) · ${row.conversationId}`));
+      ceo.append(alert);
+    }
     ceo.append(el('p','company-muted',snapshot.delegation?.mode !== 'delegated' ? t('Manual approval is active by default.') :
       `${t('Selected operations chief')}: ${snapshot.delegation.delegate} · ${snapshot.delegation.scopes.join(', ')}`));
     ceo.append(button('Operational approvals',settings,'company-ceo-action'));
+    if (!snapshot.demo) ceo.append(button('Arquivar workers terminados', () => {
+      if (!window.confirm('Arquivar somente workers concluídos e ociosos? Workers ativos permanecerão intactos.')) return;
+      void api.archiveFinishedWorkers().then(reply => {
+        if (!reply.ok) throw new Error(reply.error);
+        window.alert(`${reply.data.archived} workers arquivados; ${reply.data.pending} pendentes.`);
+      }).catch(error => window.alert(String(error)));
+    }, 'company-ceo-action'));
     if(!snapshot.demo)ceo.append(button('Convene all workers',newMeeting,'company-ceo-action'));
     const requests = snapshot.requests.filter(r => r.status === 'needs-ceo');
     if (!requests.length) ceo.append(el('p', 'company-muted', t('All clear. Nothing needs your decision.')));
@@ -465,13 +801,16 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       const reply = await api.company({ action: 'get' }); if (!reply.ok) throw new Error(reply.error);
       if(generation!==snapshotGeneration)return;
       snapshot = reply.data;
+      try { const swarm=await api.getSwarm();nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined; }
+      catch {nativeHelpers=[];workerLoopDiagnostics=undefined;}
+      if(generation!==snapshotGeneration)return;
       // After an explicit CEO grant, consume trusted internal triage receipts at a normal
       // UI refresh boundary. No independent polling timer or service permission bypass.
       if (snapshot.delegation?.mode === 'delegated' && snapshot.delegation.binding &&
           snapshot.delegation.binding.expiresAt > Date.now()) {
         const synced = await api.company({ action: 'syncDelegatedTriage' });
         if(generation!==snapshotGeneration)return;
-        if (synced.ok) snapshot = synced.data;
+        if (synced.ok) snapshot = withChatProjection(synced.data);
       }
       ++observationGeneration;observed=null;
       paint(); await loadObservation();
@@ -490,14 +829,15 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       const result=await api.company({action:'get'});
       if(!result.ok)throw Error(result.error);
       if(generation!==snapshotGeneration||!panel.classList.contains('is-active'))return;
-      ++observationGeneration;observed=null;
       snapshot=result.data;
+      try { const swarm=await api.getSwarm(); if(generation!==snapshotGeneration)return;
+        nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined;
+      }catch{nativeHelpers=[];workerLoopDiagnostics=undefined;}
       for(const workflow of snapshot.requests.filter(row=>row.workflow &&
         row.workflow.phase!=='done'&&row.workflow.phase!=='needs-ceo').slice(0,2)){
         const next=await api.company({action:'advanceCompanyWork',payload:{id:workflow.id}});
-        if(next.ok)snapshot=next.data;
+        if(next.ok)snapshot=withChatProjection(next.data);
       }
-      paint();
       await loadObservation();
     }catch{
       if(generation!==snapshotGeneration)return;
@@ -505,17 +845,37 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       ++observationGeneration;observed=null;paint();
     }finally{livePolling=false;}
   };
-  // Changes are already published by the Company store and the broker's swarm channel.
-  // Coalesce bursts and never run a hidden-panel refresh.
-  let refreshTimer:number|null=null;
-  function scheduleCompanyRefresh():void{
-    if(refreshTimer!==null)return;
-    refreshTimer=window.setTimeout(()=>{refreshTimer=null;void liveTick();},300);
-  }
+  const companyPanel=document.querySelector<HTMLElement>('.company-panel')!;
+  const visibleCompany=()=>document.visibilityState==='visible'&&companyPanel.classList.contains('is-active');
+  const refreshCycle=createCompanyRefreshCycle(visibleCompany,liveTick,refreshSeconds as 10|30|60);
+  const scheduleCompanyRefresh=()=>refreshCycle.arm();
+  const cadence=el('div','company-refresh-cadence');
+  const cadenceLabel=el('label','', 'Atualizar a cada ');
+  const cadenceSelect=el('select','company-refresh-select');
+  cadenceSelect.setAttribute('aria-label','Intervalo de atualização da Empresa');
+  for(const seconds of allowedIntervals){const option=el('option','',`${seconds} s`);option.value=String(seconds);cadenceSelect.append(option);}
+  cadenceSelect.value=String(refreshSeconds);
+  cadenceSelect.addEventListener('change',()=>{
+    const next=Number(cadenceSelect.value);
+    if(!allowedIntervals.includes(next as 10|30|60))return;
+    refreshSeconds=next;try{localStorage.setItem('company:refresh-seconds',String(next));}catch{}
+    refreshCycle.configure(next as 10|30|60);
+  });
+  cadenceLabel.append(cadenceSelect);cadence.append(cadenceLabel,
+    button('Atualizar agora',()=>refreshCycle.immediately(),'btn'));
+  document.querySelector('.company-toolbar')?.append(cadence);
   api.onCompanyChanged(scheduleCompanyRefresh);
   api.onSwarmChanged(scheduleCompanyRefresh);
   api.onSessionChanged(scheduleCompanyRefresh);
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')scheduleCompanyRefresh();});
+  const updateVisibility=()=>{
+    if(visibleCompany())scheduleCompanyRefresh();
+    else refreshCycle.stop();
+    rpgWorld?.setVisible(view==='rpg'&&visibleCompany());
+  };
+  document.addEventListener('visibilitychange',updateVisibility);
+  // showTab() changes the panel's class without a document visibilitychange.
+  const Observer = companyPanel.ownerDocument.defaultView?.MutationObserver;
+  if (Observer) new Observer(updateVisibility).observe(companyPanel,{attributes:true,attributeFilter:['class']});
   $('companyNewRequest').addEventListener('click', newRequest);
   $('companyMeetingCreate').addEventListener('click', newMeeting);
   $('companySettings').addEventListener('click', settings);
@@ -523,7 +883,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   $('companyBoardTab').addEventListener('click', () => switchView('board'));
   $('companyOfficeTab').addEventListener('click', () => switchView('office'));
   $('companyRpgTab').addEventListener('click', () => switchView('rpg'));
-  document.addEventListener('visibilitychange',()=>rpgWorld?.setVisible(view==='rpg'&&document.visibilityState!=='hidden'));
-  onLanguageChange(() => { if (snapshot) paint(); });
+  onLanguageChange(() => { renderedSignature='';if (snapshot) paint(); });
+  updateVisibility();
   return { refresh };
 }

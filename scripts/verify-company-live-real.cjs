@@ -1,0 +1,184 @@
+// COMPANY-LIVE3: real copied sessions, isolated Electron, synthetic MarksPanel login.
+// No production writes, no real provider/worker connections, private screenshots only.
+const {app,BrowserWindow,safeStorage}=require('electron');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const assert=require('node:assert/strict');
+const {buildSync}=require('esbuild');
+const root=path.resolve(__dirname,'..');
+const output=path.resolve(root,'../.private/evidence-company-live3');
+const source=path.join(os.homedir(),'.config/chat-on-steroids');
+const profile=fs.mkdtempSync(path.join(os.tmpdir(),'marks-company-live3-'));
+const {fixtureConfigSource}=require('./fixtures/app-defaults.cjs');
+const {installPetMarkspanelLogin}=require('./fixtures/pet-markspanel-login.cjs');
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+// Sustained measurement of this isolated Electron app (all child processes).
+// No interaction or IPC refresh is injected during the 25-second idle window.
+async function idleCpuSample(){
+  const samples=[];const started=Date.now();
+  for(let i=0;i<25;i++){
+    await pause(1000);
+    const metrics=app.getAppMetrics();
+    samples.push({cpuPercent:metrics.reduce((sum,row)=>sum+Math.max(0,row.cpu.percentCPUUsage||0),0),
+      processCount:metrics.length});
+  }
+  const sorted=samples.map(sample=>sample.cpuPercent).sort((a,b)=>a-b);
+  const round=value=>Math.round(value*100)/100;
+  return {durationSeconds:round((Date.now()-started)/1000),samples:samples.length,
+    cpuMeanPercent:round(sorted.reduce((a,b)=>a+b,0)/sorted.length),
+    cpuP95Percent:round(sorted[Math.ceil(sorted.length*.95)-1]),
+    cpuMaxPercent:round(sorted.at(-1)),maxProcessCount:Math.max(...samples.map(row=>row.processCount)),
+    note:'Whole Electron process family in a dev copy, 25 one-second samples; not production CPU'};
+}
+let server,window;
+fs.chmodSync(profile,0o700);
+for(const name of ['sessions','company','config.json']){
+  const src=path.join(source,name),stat=fs.lstatSync(src);
+  assert.equal(stat.isSymbolicLink(),false,'No source symlinks allowed');
+  fs.cpSync(src,path.join(profile,name),{recursive:stat.isDirectory(),preserveTimestamps:true});
+}
+app.setPath('userData',profile);
+app.setAppPath(root);
+app.disableHardwareAcceleration();
+app.on('window-all-closed',()=>{});
+const loginAssert=installPetMarkspanelLogin({app,BrowserWindow,safeStorage});
+const entry=path.join(root,'.tmp/company-live3-store.cjs');
+fs.mkdirSync(path.dirname(entry),{recursive:true});
+process.once('exit',()=>{
+  if(profile.startsWith(path.join(os.tmpdir(),'marks-company-live3-')))
+    fs.rmSync(profile,{recursive:true,force:true});
+  fs.rmSync(entry,{force:true});
+});
+buildSync({stdin:{contents:[
+  "export {initSessionStore,indexedSessions} from './src/main/session/store.ts';",
+  "export {initCompanyStore} from './src/main/company-store.ts';",
+  "export {companySnapshotSchema} from './src/shared/company.ts';",
+  "export {reconcileCompanyChats,companyLinkedSessions} from './src/main/company-live.ts';",
+  "export {initializeCompanyObservability,createCompanyObserver} from './src/main/company-observability.ts';",
+  "export {initSecretsPath} from './src/main/secrets.ts';",
+  "export {requireMarkspanelLogin} from './src/main/markspanel-auth.ts';"
+].join('\n'),resolveDir:root},outfile:entry,bundle:true,platform:'node',format:'cjs',packages:'external',external:['electron'],logLevel:'error'});
+const logic=require(entry);
+try{
+  const sourceState=JSON.parse(fs.readFileSync(path.join(profile,'company/company.json'),'utf8'));
+  const validation=logic.companySnapshotSchema.safeParse(sourceState);
+  if(!validation.success)console.error('COMPANY_LIVE3_SCHEMA_DIAGNOSTIC',
+    JSON.stringify(validation.error.issues.map(issue=>({path:issue.path.join('.'),code:issue.code,
+      keys:issue.code==='unrecognized_keys'?issue.keys:undefined}))));
+}catch(error){console.error('COMPANY_LIVE3_SCHEMA_DIAGNOSTIC','unavailable: '+(error?.code??'parse'));}
+logic.initSessionStore(profile);
+logic.initCompanyStore(profile);
+logic.initializeCompanyObservability(profile);
+logic.initSecretsPath(profile);
+const loginPreload=path.join(profile,'markspanel-login.cjs');
+buildSync({entryPoints:[path.join(root,'src/preload/markspanel-login.ts')],outfile:loginPreload,bundle:true,platform:'node',format:'cjs',external:['electron'],logLevel:'error'});
+async function main(){
+  const catalog=await logic.indexedSessions(),company=await logic.reconcileCompanyChats();
+  const links=logic.companyLinkedSessions(company,catalog);
+  assert.equal(company.demo,false);
+  assert.equal(company.company.seats.length,10);
+  assert.ok(company.company.seats.every(seat=>links[seat]?.conversationId));
+  assert.ok(company.requests.length>=10);
+  const observation=await logic.createCompanyObserver().snapshot(Date.now(),false);
+  const suggestions=Object.fromEntries(company.company.seats.map(seat=>[seat,{sessionId:links[seat].id,conversationId:links[seat].conversationId}]));
+  const initial={...company,suggestedChatBindings:suggestions};
+  const target='marks5';
+  const fixture=`(() => {
+    localStorage.setItem('cos.ui.language','en');
+    const original=window.api,ok=data=>Promise.resolve({ok:true,data:structuredClone(data)});
+    const initial=${JSON.stringify(initial)},baseline=${JSON.stringify(observation)};
+    let phase='baseline';
+    const states={working:'working',approval:'approval-wait',review:'review',rest:'unverified'};
+    const methods={
+      getState:async()=>{const reply=await original.getState();reply.data.config=fixtureMerge(fixtureDefaults,
+        {readOnly:true,ui:{language:'en',theme:'dark',autoConnect:false},multiAgent:{enabled:false,recoverAgentTabs:false},goal:{enabled:false}});return reply;},
+      company:async request=>request.action==='get'?ok(initial):{ok:false,error:'Read-only real-copy verify'},
+      companyObserve:async()=>{const state=structuredClone(baseline);if(phase!=='baseline'){
+        const seat=state.seats.find(row=>row.seat==='marks5');
+        seat.state=states[phase];seat.source='session';seat.sessionId=${JSON.stringify(links[target].id)};
+        seat.observedAt=phase==='rest'?null:Date.now();seat.statusSince=Date.now();seat.error=false;
+      }return ok(state);},
+      markWhatsNewSeen:()=>ok(null)
+    };
+    window.api=new Proxy(methods,{get:(target,key)=>key in target?target[key]:original[key]});
+    window.live3Verify={setPhase(next){phase=next;window.composerFixture.emit('onSessionChanged',${JSON.stringify(links[target].id)});},get phase(){return phase;}};
+  })();`;
+  const {createServer}=await import('vite');
+  server=await createServer({configFile:false,root:path.join(root,'src/renderer'),cacheDir:path.join(profile,'vite'),logLevel:'error',
+    resolve:{alias:{'@phosphor-icons/web':path.join(root,'node_modules/@phosphor-icons/web/src')}},
+    server:{host:'127.0.0.1',port:0,fs:{allow:[root,fs.realpathSync(path.join(root,'node_modules/@phosphor-icons/web/src'))]}},
+    plugins:[{name:'company-live3-isolated',transformIndexHtml:html=>html.replace('</head>','<script src="/live3-fixture.js"></script></head>'),
+      configureServer(vite){vite.middlewares.use((request,response,next)=>{
+        if(request.url!=='/live3-fixture.js')return next();
+        response.setHeader('Content-Type','text/javascript');
+        response.end(fixtureConfigSource()+fs.readFileSync(path.join(root,'scripts/fixtures/composer-ui.js'),'utf8')+fixture);
+      });}}]});
+  await server.listen();
+  const loginUrl=new URL('/markspanel-login.html',server.resolvedUrls.local[0]).toString();
+  assert.equal(await logic.requireMarkspanelLogin({loginUrl,preload:loginPreload}),true);
+  loginAssert();
+  window=new BrowserWindow({show:false,width:1780,height:1120,webPreferences:{sandbox:true,offscreen:true,backgroundThrottling:false}});
+  const js=expression=>window.webContents.executeJavaScript(expression);
+  const until=async(expression,subject,ms=15000)=>{for(let end=Date.now()+ms;Date.now()<end;){
+    if(await js(expression))return;await pause(70);
+  }throw Error('Timeout in isolated Company verify: '+subject);};
+  const shot=async name=>{await pause(400);fs.writeFileSync(path.join(output,name),(await window.webContents.capturePage()).toPNG(),{mode:0o600});};
+  await window.loadURL(server.resolvedUrls.local[0]);
+  await until('Boolean(document.getElementById("sidebarCompany"))','Company sidebar');
+  window.show();window.focus();window.webContents.focus();
+  await js("document.getElementById('sidebarCompany').click()");
+  await until('document.querySelectorAll(".company-ticket").length>=10','real ticket board');
+  await shot('01-real-board.png');
+  await js("document.getElementById('companyOfficeTab').click()");
+  await until('!document.getElementById("companyOffice").hidden','office');
+  await shot('02-real-office.png');
+  await js("document.getElementById('companySettings').click()");
+  await until('Boolean(document.getElementById("companyConfirmChatBindings"))','CEO confirmation controls');
+  const confirm=await js('document.querySelectorAll("#companyConfirmChatBindings [data-seat]").length');
+  assert.equal(confirm,10);
+  await js("document.querySelector('#companyConfirmChatBindings h3').scrollIntoView({block:'start'})");
+  await shot('03-confirmar-vinculos.png');
+  await js("document.getElementById('companyClose').click()");
+  await js("document.getElementById('companyBoardTab').click()");
+  await until('document.getElementById("companyActivity").children.length>0','real feed');
+  await shot('04-real-feed.png');
+  await js("document.getElementById('companyRpgTab').click()");
+  await until('document.querySelectorAll(".company-rpg-actor").length===10','ten RPG workers');
+  await shot('05-real-rpg.png');
+  const idleCpu=await idleCpuSample();
+  assert.ok(idleCpu.durationSeconds>=20,'CPU measurement did not run for a sustained interval');
+  const phases=[['working','working','06-turn-at-desk.png','company-rpg-project'],
+    ['approval','approval-wait','07-approval-attention.png','company-rpg-attention'],
+    ['review','review','08-ready-meeting.png','company-rpg-meeting'],
+    ['rest','unverified','09-idle-rest.png','company-rpg-rest']];
+  for(const [phase,state,file,room] of phases){
+    await js(`window.live3Verify.setPhase(${JSON.stringify(phase)})`);
+    // The configured 30s cadence intentionally coalesces events; a test that
+    // asserts each state transition may request one explicit immediate update.
+    await js("document.querySelector('.company-refresh-cadence button').click()");
+    // The explicit observation control avoids waiting for a second polling
+    // cycle when the first is already in flight at the transition boundary.
+    await js("document.querySelector('#companyObservePanel button').click()");
+    await until(`document.querySelector('.company-rpg-actor[data-seat="marks5"]')?.dataset.state===${JSON.stringify(state)}`,
+      'synthetic '+phase,20000);
+    await until(`document.querySelector('.company-rpg-actor[data-seat="marks5"]')?.closest('.company-rpg-room')?.classList.contains(${JSON.stringify(room)})`,
+      'movement '+phase,20000);
+    await js("document.querySelector('.company-rpg-actor[data-seat=marks5]').scrollIntoView({block:'center'})");
+    await shot(file);
+  }
+  console.log('COMPANY_LIVE3_ELECTRON_PASS',JSON.stringify({catalog:catalog.length,chairs:10,tickets:company.requests.length,
+    confirmationRows:confirm,motion:phases.length,screenshots:9,login:'synthetic',idleCpu,profile:'temporary removed'}));
+}
+async function finalize(code){
+  try{if(window&&!window.isDestroyed())window.destroy();}catch{}
+  try{await server?.close();}catch{}
+  assert.ok(profile.startsWith(path.join(os.tmpdir(),'marks-company-live3-')));
+  fs.rmSync(profile,{recursive:true,force:true});
+  app.exit(code);
+}
+fs.mkdirSync(output,{recursive:true,mode:0o700});
+app.whenReady().then(main).then(()=>finalize(0)).catch(async error=>{
+  console.error('COMPANY_LIVE3_VERIFY_ERROR',error instanceof Error?error.message:'unknown error');
+  await finalize(1);
+});

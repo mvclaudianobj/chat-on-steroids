@@ -1,4 +1,8 @@
+import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { modulesStatus, moduleAction } from './modules.js';
+import { localLlmPreflight } from './local-llm.js';
+import { voiceStudio } from './voice-studio.js';
+import { meshLlm } from './mesh-llm.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
@@ -11,12 +15,15 @@ import { registerCcrIpc } from './ccr/ipc.js';
 import { registerVmsIpc } from './vms.js';
 import { registerCliChatIpc } from './cli-chat.js';
 import { registerNotificationCenterIpc } from './notification-ipc.js';
-import { logoutMarkspanel, markspanelAccessBlocked } from './markspanel-auth.js';
+import { logoutMarkspanel } from './markspanel-auth.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { isApiConversationId } from '../shared/api-chat.js';
 import { approvalCardView, approvalCardWaiting, requestApprovalAnswer } from './approval-wait.js';
-import { queueWorkerArchives, workerArchiveFinishDelayMs } from './worker-archive.js';
+import { recordApprovalDecision } from './approval-card-diagnostics.js';
+import { approvalBlanketFor, approvalBlanketsFor, approvalBlanketDiagnosis, grantApprovalBlanket, revokeApprovalBlanket, type ApprovalBlanketScope } from './approval-blanket.js';
+import { currentRunId } from './agents.js';
+import { queueWorkerArchives, workerArchiveFinishDelayMs, readyForWake } from './worker-archive.js';
 import { registerDictationIpc } from './dictation.js';
 import { registerRemoteHostsIpc } from './remote/hosts-ipc.js';
 import { revokeRemoteChat } from './remote/approval.js';
@@ -26,6 +33,7 @@ import { prependUserPrompt } from '../shared/user-prompt.js';
 import { registerJarvisAudioIpc } from './jarvis-audio.js';
 import { registerVaultIpc } from './marks-vault-ipc.js';
 import { registerBrainIpc } from './brain/ipc.js';
+import { registerSessionImportIpc } from './session-import/ipc.js';
 import { registerCompanyIpc } from './company-ipc.js';
 import { initializeCompanyObservability } from './company-observability.js';
 import { initCompanyStore } from './company-store.js';
@@ -66,7 +74,7 @@ import { paintWindowTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
-import { inputArgs, deliveryProof, enqueueInput, listInputs, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, type InputEntry } from './session/input.js';
+import { inputArgs, enqueueInput, listInputs, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, type InputEntry } from './session/input.js';
 import { draftOpeningMessage, onGoalChange, nativeGoalFailure } from './goal.js';
 import { cancelTaskRequest, runTaskRequest } from './task-request.js';
 import { randomUUID } from 'node:crypto';
@@ -80,6 +88,7 @@ import { retryGoalBrowserHelper } from './goal.js';
 import { requestBrowserPreferences } from './browser-preferences.js';
 import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser } from './session/start-input.js';
 import { wakeBrowserUrl } from './browser-startup.js';
+import { continueWaitingChatNow } from './recovery-coordinator.js';
 import { registerPluginIpc } from './plugins-ipc.js';
 import { deletePet, importPet, loadPetAsset, petLibraryState, setPetEnabled, setPetFavorite } from './pet-library.js';
 import { assignChatGroup, chatGroupsState, createChatGroup, deleteChatGroup, forgetChatGroupMember, renameChatGroup } from './chat-groups.js';
@@ -128,7 +137,7 @@ import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from '.
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
 import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts } from './diagnostics-report.js';
-import { answerUserRequest, clearProjectNote, getSessionOrNullIfMissing, listSessions, readTurnTraces } from './session/store.js';
+import { answerUserRequest, clearProjectNote, listSessions, readTurnTraces } from './session/store.js';
 import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
 import { markStartup } from './startup-timing.js';
@@ -138,7 +147,7 @@ import type { WorkerWorktreeCleanupOffer } from '../shared/session.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { inFlightToolCalls } from './mcp/call-context.js';
 import { RESERVED_ROOT_NAMES, uniqueRootName, validateNewRoot, SandboxError, resolvePath } from './sandbox.js';
-import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, relatedFolderViews, removeProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, setRelatedFolders } from './projects.js';
+import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, removeProject, renameProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, relatedFolderViews, setRelatedFolders } from './projects.js';
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
@@ -154,7 +163,8 @@ import {
   companionDiagnostics,
   sessionInputActivity,
   recoveryHeldByCalls, recoveryInputAllowed,
-  sessionControlsFor, userRequestViews, cancelAssistantRecovery, pickupNow, stopSessionTurn, endOwnWorkAfterStop, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, cancelSessionCompaction, retrySessionResume,
+  sessionControlsFor, cancelAssistantRecovery, pickupNow, stopSessionTurn, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, migrateSessionAccount, cancelSessionCompaction, retrySessionResume,
+  userRequestViews, endOwnWorkAfterStop,
   cancelWorkerCommands,
   chatUrl,
   revealChatInBrowser,
@@ -167,6 +177,11 @@ import {
   followChatInBackground,
   browserPickupContext
 } from './bridge.js';
+import { automaticClosedTabCounts } from './bridge.js';
+import { closeHeaviestIdleTab, collectPerfSnapshot } from './perf-panel.js';
+import { throttleLeadingTrailing } from './push-throttle.js';
+import { automaticallyClosedConversation, releaseAutomaticallyClosedConversation } from './bridge.js';
+import { advanceSessionTabCloseEpoch, setSessionTabAutoClosed } from './session/store.js';
 import { extensionDir } from './extension-path.js';
 import { APP_VERSION, extensionDownloadUrl } from './version.js';
 import {
@@ -189,10 +204,15 @@ import { archiveSessionLocally } from './session/local-archive.js';
 import { archiveAllOwnedWorkers } from './worker-cleanup.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type EditAt } from './session/turn-changes.js';
 import { forgetSession, notifyChanged, onSessionChange } from './session/recorder.js';
+import { startSeatTitleSync } from './seat-title-sync.js';
 import { findInSession, locateMessage, locateSearchMatch, searchSessions } from './session/search.js';
 import { listBookmarks, setBookmark } from './session/bookmarks.js';
 import { readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
+import { automationDriver } from './api-chat/automation.js';
+import { attachAutomationSummary, automationStatusIndex } from './automation-status.js';
 import { withChatEngines, forgetChatRecord, storedChatRecord } from './agent-engine/ledger.js'; // Chat Marks: chat type icons and deletion
+import { projectMixedSidebar } from './mixed-mode/runtime.js';
+import { unfinishedAtStartup, unfinishedTabSlots, resumeUnfinishedOne, resumeAllUnfinished } from './resume-unfinished.js';
 import { agentEngine } from './agent-engine/registry.js';
 import { exportSessionMarkdown } from './session/markdown-export.js';
 import { commitProjectChanges, createPullRequest, pushProject, readCommitState } from './project-commit.js';
@@ -212,7 +232,8 @@ import {
   swarmState
 } from './agents.js';
 import { forgetWorkspaceRoot, renameWorkspaceRoot } from './workspace.js';
-import { hostPlatformInfo } from './platform.js';
+import { hostMarksCompatibility, hostMarksEnvironment, hostPlatformInfo, requireMarksFeature } from './platform.js';
+import { captureComposerScreen, composerCaptureSupport } from './computer/composer-screenshot.js';
 import {
   MAX_COMMAND_ALLOWLIST_RULES,
   MAX_COMMAND_ALLOWLIST_RULE_CHARS,
@@ -329,6 +350,7 @@ const settingsPatch = z.object({
     autoRefreshPluginsAsked: z.boolean().optional(),
     autoSelectSkills: z.boolean().optional(),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
+    closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable().optional(),
     minimizeToTray: z.boolean(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional(),
@@ -340,6 +362,7 @@ const settingsPatch = z.object({
     rotateTurnMinutes: z.number().int().min(0).max(120).optional(),
     rotateStopFallback: z.boolean().optional(),
     localAppUsage: z.boolean().optional(),
+    claudeNativeLoopDefault: z.boolean().optional(),
     keepAwake: z.boolean().optional(),
     keepScreenAwake: z.boolean().optional(),
     privacyScreenshots: z.boolean(),
@@ -387,10 +410,12 @@ const settingsPatch = z.object({
     archiveWorkerChats: z.boolean().optional()
   }),
   mcp: z.object({ instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS), persistentUrls: z.boolean().optional() }).strict().optional(),
-  controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional() }).strict().optional(),
+  controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional(), coreTools: z.boolean().optional(), companyChatApproval: z.enum(['ask', 'auto']).optional() }).strict().optional(),
   projects: z.object({ codeCheckpoints: z.boolean() }).strict().optional(),
   goal: z.object({
     impulseMinutes: z.number().int().min(0).max(60).optional(),
+    loopIntervalMinutes: z.number().int().min(0).max(1440).optional(),
+    idleReactivationMinutes: z.number().int().min(60).max(10_080).optional(),
     includeToolCalls: z.boolean().optional(),
       backend: z.enum(['api', 'chatgpt', 'templates']).optional(),
       loopBackend: z.enum(['api', 'chatgpt']).optional(),
@@ -476,15 +501,20 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       pick(current.capabilities[capability], base.capabilities[capability], wanted.capabilities[capability])
     ])
   ) as Config['capabilities'];
-  // The two switches merge independently, and actions never outlive the API. A form that omits
-  // `allowActions` leaves it as it is.
+  // These switches merge independently, and each grant depends on the switches before it. A
+  // form that omits a field leaves its live value alone.
   let controlApi = current.controlApi;
   if (wanted.controlApi) {
     const enabled = pick(current.controlApi.enabled, base.controlApi?.enabled ?? false, wanted.controlApi.enabled);
     const allowActions = wanted.controlApi.allowActions === undefined
       ? current.controlApi.allowActions
       : pick(current.controlApi.allowActions, base.controlApi?.allowActions ?? false, wanted.controlApi.allowActions);
-    controlApi = { enabled, allowActions: enabled && allowActions === true };
+    const coreTools = wanted.controlApi.coreTools === undefined
+      ? current.controlApi.coreTools
+      : pick(current.controlApi.coreTools, base.controlApi?.coreTools ?? false, wanted.controlApi.coreTools);
+    controlApi = { enabled, allowActions: enabled && allowActions === true,
+      coreTools: enabled && allowActions === true && coreTools === true,
+      companyChatApproval: wanted.controlApi.companyChatApproval ?? current.controlApi.companyChatApproval ?? 'auto' };
   }
   // A form that omits the section leaves the live value alone.
   const projects: Config['projects'] = wanted.projects
@@ -577,6 +607,7 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       autoRefreshPluginsAsked: current.ui.autoRefreshPluginsAsked === true || wanted.ui.autoRefreshPluginsAsked === true,
       autoSelectSkills: pick(current.ui.autoSelectSkills, base.ui.autoSelectSkills, wanted.ui.autoSelectSkills),
       tabsToKeepOpen: pick(current.ui.tabsToKeepOpen, base.ui.tabsToKeepOpen, wanted.ui.tabsToKeepOpen),
+      closeIdleTabsMinutes: pick(current.ui.closeIdleTabsMinutes ?? null, base.ui.closeIdleTabsMinutes ?? null, wanted.ui.closeIdleTabsMinutes ?? null),
       minimizeToTray: pick(current.ui.minimizeToTray, base.ui.minimizeToTray, wanted.ui.minimizeToTray),
       autoConnect: pick(current.ui.autoConnect, base.ui.autoConnect, wanted.ui.autoConnect),
       startAtLogin: pick(current.ui.startAtLogin, base.ui.startAtLogin, wanted.ui.startAtLogin),
@@ -590,6 +621,7 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       // On unless false (2.1.49): a missing value is the default, on.
       rotateStopFallback: pick(current.ui.rotateStopFallback !== false, base.ui.rotateStopFallback !== false, wanted.ui.rotateStopFallback ?? current.ui.rotateStopFallback !== false),
       localAppUsage: pick(current.ui.localAppUsage, base.ui.localAppUsage, wanted.ui.localAppUsage),
+      claudeNativeLoopDefault: pick(current.ui.claudeNativeLoopDefault === true, base.ui.claudeNativeLoopDefault === true, wanted.ui.claudeNativeLoopDefault === true),
       keepAwake: pick(current.ui.keepAwake, base.ui.keepAwake, wanted.ui.keepAwake),
       keepScreenAwake: pick(current.ui.keepScreenAwake, base.ui.keepScreenAwake, wanted.ui.keepScreenAwake),
       privacyScreenshots: pick(
@@ -676,6 +708,8 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
     },
     goal: {
       impulseMinutes: pick(current.goal.impulseMinutes, base.goal.impulseMinutes, wanted.goal.impulseMinutes),
+      loopIntervalMinutes: pick(current.goal.loopIntervalMinutes ?? 0, base.goal.loopIntervalMinutes ?? 0, wanted.goal.loopIntervalMinutes ?? 0),
+      idleReactivationMinutes: pick(current.goal.idleReactivationMinutes ?? 720, base.goal.idleReactivationMinutes ?? 720, wanted.goal.idleReactivationMinutes ?? 720),
       includeToolCalls: pick(current.goal.includeToolCalls, base.goal.includeToolCalls, wanted.goal.includeToolCalls),
       backend: pick(current.goal.backend, base.goal.backend, wanted.goal.backend),
       loopBackend: pick(current.goal.loopBackend, base.goal.loopBackend, wanted.goal.loopBackend),
@@ -729,6 +763,7 @@ async function buildState(): Promise<AppState> {
   const config = getConfig();
   return {
     config,
+    closedTabCounts: automaticClosedTabCounts(),
     status: getStatus(),
     connectorSchemas: Object.fromEntries(
       pluginRefreshPublications().map(({ surface, schemaId }) => [surface, schemaId])
@@ -738,6 +773,8 @@ async function buildState(): Promise<AppState> {
     pluginRefreshUnreadable: await pluginRefreshUnreadable(),
     recordingStorageFull: recordingStorageFull(),
     platform: hostPlatformInfo(),
+    marksCompatibility: hostMarksCompatibility(),
+    marksHost: hostMarksEnvironment(),
     loginStartupAvailable: supportsLoginStartup(process.platform, app.isPackaged),
     secureStorage: await secureStorageStatus(),
     hasApiKey: await hasSecret(setupApiKeySlot(config.tunnel.profileId)),
@@ -757,38 +794,13 @@ async function buildState(): Promise<AppState> {
   };
 }
 
-const SCHEDULE_SAFE_ERRORS = new Set([
-  'The session exists but its metadata could not be read.',
-  'Could not read scheduled-runs state',
-  'The saved manual run id belongs to a different scheduled message.',
-  'These schedules were saved by a newer version of Chat Marks. Update the app to change them.',
-  'This chat is not connected to a ChatGPT conversation yet.',
-  'Write the message to send.',
-  'Choose a schedule that runs at least once an hour apart.',
-  'Choose an end date in the future.',
-  'There are too many scheduled chats. Remove one first.',
-  'This chat is not connected to a ChatGPT conversation yet.',
-  'This chat no longer exists.'
-]);
-
-/** Schedule IPC must not expose native filesystem errors or user-data paths to the renderer. */
-function scheduleIpcError(err: unknown): string {
-  if (err instanceof z.ZodError) return err.issues[0]?.message ?? 'Invalid input';
-  return err instanceof Error && SCHEDULE_SAFE_ERRORS.has(err.message)
-    ? err.message
-    : 'The schedule operation failed. Check the local app logs for details.';
-}
-
 /** Wraps a handler so a thrown error becomes a message the UI can show. */
 function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeEvent) => Promise<T>): void {
   ipcMain.handle(channel, async (event, payload: unknown) => {
     try {
-      if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out; local actions are blocked');
       return { ok: true as const, data: await fn(payload, event) };
     } catch (err) {
-      const message = channel.startsWith('schedules:')
-        ? scheduleIpcError(err)
-        :
+      const message =
         err instanceof SandboxError || err instanceof z.ZodError
           ? err instanceof z.ZodError
             ? (err.issues[0]?.message ?? 'Invalid input')
@@ -828,12 +840,10 @@ export async function deleteRecordedSession(id: string): Promise<boolean> {
   deletingSessionIds.add(id);
   try {
     const summary = await getSession(id);
+    await cancelSessionInputs(id);
     if (summary?.conversationId) {
       await setChatsTrusted([summary.conversationId, ...committedResumeAncestorsFromSummary(summary, summary.conversationId)], false);
     }
-    await cancelSessionInputs(id);
-    if (summary) await forgetOwnSent([...new Set([...(summary.conversationId ? [summary.conversationId] : []), ...(summary.chatIds ?? [])])])
-      .catch((error: Error) => logWarn(`session ${id}: its own-sent record could not be removed (${error.message})`));
     // Stop engine work while the session is still addressable: a deleted Codex chat must not keep
     // a live turn or be picked up by the next startup recovery sweep.
     if (summary && isApiConversationId(summary.conversationId)) {
@@ -844,10 +854,15 @@ export async function deleteRecordedSession(id: string): Promise<boolean> {
     if (summary?.conversationId) {
       setChatsBlocked([summary.conversationId, ...committedResumeAncestorsFromSummary(summary, summary.conversationId)], false);
     }
+    // A chat's last automatic message can contain the person's original words. Retire its
+    // durable receipt before deleting the only session that names those conversations.
+    if (summary) await forgetOwnSent([...new Set([
+      ...(summary.conversationId ? [summary.conversationId] : []), ...(summary.chatIds ?? [])
+    ])]);
     await deleteSession(id);
     // The ledger goes only after the session did; serialized updates keep a queued turn write
     // from restoring a stale entry.
-    if (summary && isApiConversationId(summary.conversationId)) await forgetChatRecord(id);
+    if (summary && isApiConversationId(summary.conversationId)) { await forgetChatRecord(id); await automationDriver().forget(id).catch(() => undefined); }
     if (summary?.conversationId) {
       for (const conversationId of [summary.conversationId, ...committedResumeAncestorsFromSummary(summary, summary.conversationId)]) {
         revokeVaultChat(conversationId);
@@ -873,11 +888,23 @@ export function personsMessage(entry: InputEntry): boolean {
 }
 
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+  // Pure read-only preflight. Unlike the other module actions, this channel has
+  // no install/start path; only the authenticated app main frame may query it.
+  registerMarkspanelProtectedIpc('localLlm:preflight', async (event, payload: unknown) => {
+    const target = getWindow();
+    if (!target || target.isDestroyed() || event.sender !== target.webContents ||
+        event.senderFrame !== target.webContents.mainFrame || payload !== undefined) {
+      return { ok: false, error: 'Window not authorized' };
+    }
+    try { return { ok: true, data: await localLlmPreflight() }; }
+    catch { return { ok: false, error: 'Local hardware information unavailable' }; }
+  });
   registerVmsIpc(getWindow);
   initCompanyStore(app.getPath('userData'));
   initCompanyLocalGrants(app.getPath('userData'));
   initializeCompanyObservability(app.getPath('userData'));
   registerCompanyIpc(getWindow);
+  startSeatTitleSync(id => notifyChanged(id));
   registerNotificationCenterIpc(getWindow);
   registerWorkspaceTerminalIpc(getWindow);
   registerCliModuleIpc(getWindow);
@@ -888,7 +915,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerCliChatIpc(getWindow);
   // Sign out is an application admission transition. End this process after
   // clearing its secure session so the next startup must authenticate again.
-  ipcMain.handle('markspanel:logout', async event => {
+  registerMarkspanelProtectedIpc('markspanel:logout', async event => {
     const target = getWindow();
     if (!target || target.isDestroyed() || event.sender !== target.webContents || event.senderFrame !== target.webContents.mainFrame) {
       return { ok: false, error: 'Window not authorized' };
@@ -905,6 +932,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerVaultIpc(getWindow);
   // Chat Marks: Brain has one fixed, frame-checked, validated IPC surface.
   registerBrainIpc(getWindow);
+  registerSessionImportIpc(getWindow);
   registerRemoteHostsIpc(getWindow);
   // A session row remains visible until its delete IPC resolves. Fence Trust while deletion is
   // in flight so a second click cannot recreate permission after the row's durable revoke.
@@ -1015,6 +1043,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         throw new Error('Browser bridge port is controlled by CLF_BRIDGE_PORTS.');
       }
       const proposed = { ...config, ...mergeSettings(config, request.base, request.patch) };
+      if (!config.multiAgent.enabled && proposed.multiAgent.enabled) requireMarksFeature('workers');
       // Checked as it will be saved: the form may be stale, and the merge keeps fields another
       // window changed meanwhile (a cleared topic stays cleared while this save turns it on).
       if (phoneChanged && proposed.ui.phonePush) {
@@ -1154,6 +1183,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // The listener reads this switch on every request, so a flip needs no restart; it is logged.
     if (before.controlApi.allowActions !== next.controlApi.allowActions) {
       logInfo('control API: actions ' + (next.controlApi.allowActions ? 'allowed' : 'refused'));
+    }
+    if (before.controlApi.coreTools !== next.controlApi.coreTools) {
+      logInfo('control API: Core chat tools ' + (next.controlApi.coreTools ? 'enabled' : 'disabled'));
+      if (before.controlApi.coreTools && !next.controlApi.coreTools) forgetExposedSurface();
     }
     if (before.projects.codeCheckpoints !== next.projects.codeCheckpoints) {
       logInfo('code checkpoints: ' + (next.projects.codeCheckpoints ? 'on' : 'off'));
@@ -1345,6 +1378,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
 
   handle('projects:list', () => listProjects());
+  handle('projects:rename', async payload => {
+    const { id, name } = z.object({ id: z.string().uuid(), name: z.string().trim().min(1).max(160) }).strict().parse(payload);
+    const renamed = await renameProject(id, name);
+    push('session:changed');
+    return renamed;
+  });
   handle('ui:language', async payload => {
     // The renderer owns the choice; the main process keeps it for the browser extension.
     const language = z.enum(UI_LANGUAGES).parse(payload);
@@ -1583,62 +1622,34 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
     return (await listSchedules()).find(row => row.sessionId === sessionId) ?? null;
   });
-  handle('schedules:list', async () => listScheduleItems(Date.now(), {
-    session: async id => {
-      const summary = await getSessionOrNullIfMissing(id);
-      return summary ? { id: summary.id, title: summary.title } : null;
-    },
-    inputs: async () => (await listInputs()).map(row => ({
-      id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
-      sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row)
-    })),
-    log: logInfo
-  }));
+  handle('schedules:list', async () => listScheduleItems(Date.now(), async id => { const row = await getSession(id); return row ? { id: row.id, title: row.title } : null; }));
+  handle('schedules:runNow', async payload => {
+    const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
+    return runScheduleNow(sessionId, Date.now(), { session: async id => { const row = await getSession(id); return row ? { id: row.id, conversationId: row.conversationId ?? null, activeTurnId: row.activeTurnId ?? null } : null; }, enqueue: input => enqueueInput(input), log: logInfo });
+  });
   handle('schedules:save', async payload => {
     const request = z.object({ sessionId: scheduleSession, text: z.string().max(200_000), repeat: z.unknown(), until: z.number().int().nonnegative().nullable(),
       catchUp: z.boolean().optional() }).strict().parse(payload);
     const repeat = scheduleRepeatSchema.parse(request.repeat);
-    const session = await getSessionOrNullIfMissing(request.sessionId);
-    if (!session) throw new Error('This chat no longer exists.');
-    if (!session.conversationId) throw new Error('This chat is not connected to a ChatGPT conversation yet.');
+    if (!(await getSession(request.sessionId))) throw new Error('This chat no longer exists.');
     const saved = await saveSchedule({ sessionId: request.sessionId, text: request.text, repeat, until: request.until, catchUp: request.catchUp === true });
-    logInfo(`scheduled run: schedule saved (${repeat.kind})`);
+    logInfo(`scheduled run: schedule saved (${repeat.kind}) for ${request.sessionId}`);
     push('session:changed');
     return saved;
   });
   handle('schedules:pause', async payload => {
     const { sessionId, paused } = z.object({ sessionId: scheduleSession, paused: z.boolean() }).strict().parse(payload);
     const updated = await setSchedulePaused(sessionId, paused);
-    if (updated) logInfo(`scheduled run: ${paused ? 'paused' : 'resumed'}`);
+    if (updated) logInfo(`scheduled run: ${paused ? 'paused' : 'resumed'} for ${sessionId}`);
     push('session:changed');
     return updated;
   });
   handle('schedules:delete', async payload => {
     const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
     const removed = await deleteSchedule(sessionId);
-    if (removed) logInfo('scheduled run: schedule removed');
+    if (removed) logInfo(`scheduled run: schedule removed for ${sessionId}`);
     push('session:changed');
     return removed;
-  });
-  handle('schedules:runNow', async payload => {
-    const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
-    const session = await getSessionOrNullIfMissing(sessionId);
-    if (session && !session.conversationId) throw new Error('This chat is not connected to a ChatGPT conversation yet.');
-    const changed = () => push('session:changed');
-    const queued = await runScheduleNow(sessionId, Date.now(), {
-      session: async id => {
-        const summary = await getSessionOrNullIfMissing(id);
-        return summary ? { id: summary.id, conversationId: summary.conversationId ?? null, activeTurnId: summary.activeTurnId ?? null } : null;
-      },
-      enqueue: (input, options) => enqueueInput(input, undefined, options),
-      inputs: async () => (await listInputs()).map(row => ({
-        id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
-        sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row)
-      })),
-      log: logInfo,
-      changed
-    });
-    return queued;
   });
   // Linking a project to a ChatGPT Project the account already has (#1756).
   handle('projects:chatgpt-choices', async () => chatgptProjectChoices());
@@ -2099,6 +2110,23 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const read = clipboard.readText as (type?: string) => Promise<string>;
     return (await read(primary && process.platform === 'linux' ? 'selection' : 'clipboard')).slice(0, 262_144);
   });
+  // Clipboard images are a local, user-initiated attachment source. Only return
+  // bounded PNG bytes; never expose an arbitrary clipboard format or a path.
+  // Electron 44 uses async ClipboardItem (not the removed readImage API).
+  handle('clipboard:hasImage', async () => (await clipboard.read()).some(item => item.types.some(type => type.startsWith('image/'))));
+  handle('clipboard:readImage', async () => {
+    const item = (await clipboard.read()).find(entry => entry.types.some(type => type.startsWith('image/')));
+    if (!item) return null;
+    const mime = item.types.includes('image/png') ? 'image/png' : item.types.find(type => type.startsWith('image/'))!;
+    const blob = await item.getType(mime) as Blob;
+    if (blob.size > 12 * 1024 * 1024) throw new Error('Pasted images must be 12 MB or smaller');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (!bytes.length || bytes.byteLength > 12 * 1024 * 1024)
+      throw new Error('Pasted images must be 12 MB or smaller');
+    return { name: mime === 'image/png' ? 'clipboard.png' : 'clipboard-image', mime, bytes };
+  });
+  handle('composer:captureSupport', async () => composerCaptureSupport());
+  handle('composer:captureScreen', async () => captureComposerScreen(getWindow()));
   // A code block's Save: a bare `name.ext` suggestion only, so no renderer value can point outside the dialog's choice.
   handle('code:save', async (payload) => {
     const { text, name } = z.object({
@@ -2156,7 +2184,35 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // reaches the window through the ordinary state push; this returns before the check does.
   handle('modules:status', async () => modulesStatus());
   handle('modules:action', async payload => {
-    const request = z.object({ id: z.enum(['cli-proxy-api', 'firefox-vpn', 'twindesk']), action: z.enum(['install', 'update', 'start', 'stop', 'restart', 'enable', 'disable', 'open']), managementUrl: z.string().max(256).optional() }).strict().parse(payload);
+    const request = z.object({ id: z.enum(['cli-proxy-api', 'firefox-vpn', 'twindesk', 'voice-studio', 'mesh-llm']), action: z.enum(['install', 'update', 'start', 'stop', 'restart', 'enable', 'disable', 'open', 'uninstall', 'configure']), managementUrl: z.string().max(2048).optional() }).strict().parse(payload);
+    if (request.id === 'voice-studio') {
+      if (request.managementUrl !== undefined) throw new Error('VoiceStudio does not accept an external URL.');
+      if (request.action === 'configure') throw new Error('Unsupported VoiceStudio operation.');
+      await voiceStudio.action(request.action);
+      return modulesStatus();
+    }
+    if (request.id === 'mesh-llm') {
+      if (!['install', 'update', 'configure', 'start', 'stop', 'restart'].includes(request.action)) throw new Error('Unsupported Mesh-LLM action.');
+      if (request.managementUrl !== undefined) throw new Error('Mesh-LLM accepts no renderer-supplied path or external URL.');
+      if (request.action === 'configure') {
+        const root = path.join(app.getPath('userData'), 'modules', 'mesh-llm', 'models');
+        await fs.mkdir(root, { recursive: true, mode: 0o700 });
+        const owner = getWindow();
+        const options: Electron.OpenDialogOptions = { ...dialogLabel('Select a GGUF model for the local Mesh profile'),
+          defaultPath: root, properties: ['openFile'], filters: [{ name: mainText('GGUF models'), extensions: ['gguf'] }] };
+        const selected = owner && !owner.isDestroyed() ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+        if (selected.canceled || !selected.filePaths[0]) return modulesStatus();
+        const chosen = selected.filePaths[0];
+        if (path.dirname(chosen) !== root) throw new Error('Choose a GGUF stored in the approved Mesh profile folder.');
+        await meshLlm.action('configure', chosen);
+      } else {
+        if (request.managementUrl !== undefined) throw new Error('Mesh-LLM does not accept renderer-supplied paths or URLs.');
+        await meshLlm.action(request.action as import('./mesh-llm.js').MeshCommand);
+      }
+      return modulesStatus();
+    }
+    if (request.managementUrl !== undefined && request.managementUrl.length > 256)
+      throw new Error('External module address is too long.');
     if (request.id !== 'cli-proxy-api') {
       if (request.managementUrl !== undefined) throw new Error('External modules do not accept arbitrary management URLs.');
       await externalModuleAction(request.id, request.action);
@@ -2218,6 +2274,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return true;
   });
 
+  // Performance panel: read-only process metrics, and one request to release the heaviest quiet tab.
+  handle('perf:snapshot', async () => collectPerfSnapshot());
+  handle('perf:closeHeaviestIdle', async () => closeHeaviestIdleTab());
+
   // Setup's first step: the CoS browser on screen, on ChatGPT's login when signed out.
   handle('cosBrowser:show', async () => {
     if (getConfig().ui.chatBrowser !== 'cos') throw new Error('The CoS browser is not the selected ChatGPT browser');
@@ -2240,9 +2300,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       })
       .parse(payload ?? {});
     const list = await readSessionList({ cursor, limit: limit ?? 60, archived, search, ...(projectId ? { projectId } : {}) });
+    const automationIndex = await automationStatusIndex(new Set(list.sessions.map(session => session.id)));
     // Chat Marks: each API chat names its engine, for the sidebar's chat type icon.
-    return { ...list, sessions: await withChatEngines(list.sessions) };
+    return { ...list, automationCount: automationIndex.total,
+      sessions: await projectMixedSidebar(await withChatEngines(list.sessions.map(session => attachAutomationSummary(session, automationIndex)))) };
   });
+  // Recovery of interrupted task chats is always person-initiated; no startup auto-open.
+  // The main process derives identities from the durable store and enforces the tab cap.
+  handle('sessions:unfinished', async () => ({ rows: await unfinishedAtStartup(), slots: unfinishedTabSlots() }));
+  handle('sessions:resumeUnfinishedOne', async payload => {
+    const { id, mode } = sessionIdArg.extend({mode:z.enum(['resume','retry','recreate'])}).strict().parse(payload);
+    return resumeUnfinishedOne(id,mode,openSessionChat);
+  });
+  handle('sessions:resumeAllUnfinished', async () => resumeAllUnfinished(openSessionChat));
 
   handle('sessions:image', async (payload) => {
     const { id, assetId } = z.object({ id: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i), assetId: z.string().max(100).regex(/^[a-f0-9]{8,64}\.(?:bin|png|jpg)$/) }).parse(payload);
@@ -2370,9 +2440,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
   handle('sessions:compact', async (payload) => compactSession(sessionIdArg.parse(payload).id));
   handle('sessions:resumeFromHandoff', async (payload) => {
-    const input = sessionIdArg.extend({ handoffId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i) }).strict().parse(payload);
-    return resumeFromSavedSummary(input.id, input.handoffId);
+    const input = sessionIdArg.extend({
+      handoffId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i),
+      ticket: z.object({ token: z.string().min(1).max(200), openedAt: z.number().finite(), from: z.string().min(1).max(200) }).strict().optional()
+    }).strict().parse(payload);
+    return resumeFromSavedSummary(input.id, input.handoffId, input.ticket);
   });
+  handle('sessions:continueWaiting', async (payload) => {
+    const id = sessionIdArg.strict().parse(payload).id;
+    if (!await continueWaitingChatNow(id)) throw new Error('This chat is not waiting for a history limit.');
+    return sessionControlsFor(id);
+  });
+  handle('sessions:migrateAccount', async (payload) => migrateSessionAccount(sessionIdArg.strict().parse(payload).id));
   handle('sessions:cancelCompaction', async (payload) => cancelSessionCompaction(sessionIdArg.parse(payload).id));
   handle('sessions:retryResume', async (payload) => retrySessionResume(sessionIdArg.parse(payload).id));
   handle('sessions:plan', async (payload) => {
@@ -2465,7 +2544,78 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:approvalCard', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
     const conversationId = (await getSession(id))?.conversationId;
-    return conversationId ? approvalCardView(conversationId) : null;
+    const card = conversationId ? approvalCardView(conversationId) : null;
+    if (!card) return null;
+    // Raw words serve only the main-process authorization veto. Renderer gets
+    // the existing bounded display fields, never the unredacted raw payload.
+    return { id: card.id, lines: card.lines, allow: card.allow, answer: card.answer };
+  });
+  handle('sessions:approvalBlanket', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const summary = await getSession(id);
+    if (!summary?.conversationId || summary.endedAt !== null) return null;
+    return approvalBlanketFor({ sessionId: id, conversationId: summary.conversationId,
+      turnId: summary.activeTurnId ?? '', runId: currentRunId(summary.conversationId) });
+  });
+  handle('sessions:approvalBlanketDiagnosis', async (payload) => {
+    const { id, cardId } = sessionIdArg.extend({ cardId: z.string().min(1).max(100) }).strict().parse(payload);
+    const summary = await getSession(id);
+    if (!summary?.conversationId || summary.endedAt !== null) return null;
+    const observed = approvalCardView(summary.conversationId);
+    if (!observed || observed.id !== cardId) return null;
+    const diagnosis = await approvalBlanketDiagnosis(observed.lines, observed.allow, {
+      sessionId: id, conversationId: summary.conversationId,
+      turnId: summary.activeTurnId ?? '', runId: currentRunId(summary.conversationId)
+    });
+    const fresh = await getSession(id), card = approvalCardView(summary.conversationId);
+    if (!fresh || fresh.endedAt !== null || fresh.conversationId !== summary.conversationId ||
+        card?.id !== cardId || JSON.stringify(card.lines) !== JSON.stringify(observed.lines)) return null;
+    return diagnosis;
+  });
+  handle('sessions:approvalBlankets', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const summary = await getSession(id);
+    if (!summary?.conversationId || summary.endedAt !== null) return [];
+    return approvalBlanketsFor({ sessionId: id, conversationId: summary.conversationId });
+  });
+  handle('sessions:grantApprovalBlanket', async (payload) => {
+    const { id, scope, persistent = false } = sessionIdArg.extend({
+      scope: z.enum(['chat', 'task', 'four-hours', 'seat']), persistent: z.boolean().optional()
+    }).strict().parse(payload);
+    try {
+      if (persistent) {
+        if (scope !== 'four-hours' && scope !== 'seat') return { ok: false as const, error: 'invalid_persistence' };
+        const window = getWindow(), original = await getSession(id);
+        if (!window || window.isDestroyed() || !original?.conversationId || original.endedAt !== null)
+          return { ok: false as const, error: 'no_active_chat' };
+        const consent = await dialog.showMessageBox(window, {
+          type: 'warning', title: mainText('Authorize'),
+          message: mainText('Allow this four-hour approval to survive a Chat Marks restart?'),
+          detail: `${scope === 'seat' ? 'Confirmed Company seat' : 'This exact chat'} · session ${id.slice(0, 8)} · conversation ${original.conversationId.slice(0, 8)}\n`+
+            'Each new tool card is checked again. Secrets, destructive actions and disaster risks still require the CEO.',
+          buttons: [mainText('Cancel'), mainText('Confirm')], defaultId: 0, cancelId: 0, noLink: true
+        });
+        if (consent.response !== 1 || window.isDestroyed()) return { ok: false as const, error: 'consent_denied' };
+        const current = await getSession(id);
+        if (!current || current.conversationId !== original.conversationId || current.endedAt !== null)
+          return { ok: false as const, error: 'context_changed' };
+      }
+      return await withSessionMutationFence(id, async summary => {
+        if (!summary.conversationId || summary.endedAt !== null) return { ok: false as const, error: 'no_active_chat' };
+        if (scope === 'task' && !summary.activeTurnId) return { ok: false as const, error: 'no_active_task' };
+        const conversationId = summary.conversationId, turnId = summary.activeTurnId ?? '', runId = currentRunId(conversationId);
+        const grant = await grantApprovalBlanket(scope as ApprovalBlanketScope, { sessionId: id, conversationId, turnId, runId },
+          () => summary.conversationId === conversationId && summary.endedAt === null &&
+            (summary.activeTurnId ?? '') === turnId && currentRunId(conversationId) === runId, persistent);
+        return { ok: true as const, grant };
+      });
+    } catch { return { ok: false as const, error: 'storage_unavailable' }; }
+  });
+  handle('sessions:revokeApprovalBlanket', async (payload) => {
+    const { id, grantId } = sessionIdArg.extend({ grantId: z.string().uuid() }).strict().parse(payload);
+    const summary = await getSession(id);
+    if (!summary?.conversationId) return false;
+    return revokeApprovalBlanket(grantId, { sessionId: id, conversationId: summary.conversationId });
   });
   handle('sessions:answerApproval', async (payload) => {
     const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
@@ -2475,6 +2625,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const answer = requestApprovalAnswer(conversationId, cardId, choice);
     if (answer.ok) {
       logInfo(`approval card: the user chose ${choice} in the app for ${conversationId}`);
+      void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'ceo-click',
+        decision: choice === 'allow' ? 'approved' : 'declined', reason: 'ceo', by: 'ceo' }).catch(() => undefined);
       wakeApprovalConversation(conversationId);
       return { ok: true as const };
     }
@@ -2493,6 +2645,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const session = await getSession(id);
     const conversationId = session?.conversationId;
     if (selection !== followSelection) return true;
+    if (conversationId && automaticallyClosedConversation(conversationId)) {
+      try {
+        await advanceSessionTabCloseEpoch(id);
+        await openSessionChat(id); // Explicit selection, never background recovery.
+        await setSessionTabAutoClosed(id, null);
+        releaseAutomaticallyClosedConversation(conversationId);
+      } catch { /* Keep the auto-close fence; explicit Open in browser remains available. */ }
+    }
     if (!session) return true;
     if (!conversationId) {
       logInfo('browser follow: selected chat has no conversation binding; follow stays pending for retry');
@@ -2636,7 +2796,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
   handle('sessions:archive', async (payload) => {
     const { id, archived } = sessionIdArg.extend({ archived: z.boolean() }).parse(payload);
-    const summary = await archiveSessionLocally(id, archived);
+    requireMarkspanelAccess();
+    const summary = await archiveSessionLocally(id, archived, requireMarkspanelAccess);
+    requireMarkspanelAccess();
+    if (summary.conversationId && archived) queueWorkerArchives([summary.conversationId], Date.now(), 0, true);
+    if (summary.conversationId && !archived) readyForWake(summary.conversationId);
     notifyChanged(id);
     return summary;
   });
@@ -2704,6 +2868,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // ----------------------------------------------------------------- swarm
 
   handle('swarm:get', async () => swarmState());
+  handle('swarm:archiveFinished', async () => {
+    const { runCompletedWorkerArchiveSweep } = await import('./worker-auto-archive.js');
+    return runCompletedWorkerArchiveSweep(true);
+  });
   handle('swarm:archiveAll', async (payload) => {
     const { sessionId } = z.object({ sessionId: z.string().min(8).max(64) }).strict().parse(payload);
     const session = await getSession(sessionId);
@@ -2968,13 +3136,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
 
   let statePushGeneration = 0;
-  const pushState = (): void => {
+  const pushStateNow = (): void => {
     const generation = ++statePushGeneration;
     void buildState().then((state) => {
       if (generation !== statePushGeneration) return;
       push('state:changed', state);
     });
   };
+  // A busy bridge reports a change on every tool call and tab poll; the window repaints the whole
+  // state for each push. One a second at most, the first one at once (push-throttle.ts).
+  const pushState = throttleLeadingTrailing(pushStateNow, 1_000);
   onStatusChange(pushState);
   onChatsAtOnceChange(pushState);
   onRecordingStorageFullChange(pushState);

@@ -452,6 +452,12 @@ it('shows Loop settling, its real waiting deadline, and generated text in the sa
     const row = w.document.getElementById('goalLifecycle')!;
     expect(row.hidden).toBe(false);
     expect(row.textContent).toContain('Loop · Waiting for tool inactivity');
+    const headerBadge = w.document.getElementById('chatAutomationBadge')!;
+    expect(headerBadge.hidden).toBe(false);
+    expect(headerBadge.textContent).toContain('Loop');
+    expect(headerBadge.textContent).toContain('Waiting');
+    expect(headerBadge.textContent).toContain('Next');
+    expect((w.document.getElementById('chatAutomationStop') as HTMLButtonElement).hidden).toBe(false);
     expect(row.querySelector('[role="timer"]')?.textContent).toContain('2:05');
     expect(row.getAttribute('aria-busy')).toBe('true');
     controls.goalDraft = { stage: 'answering', model: 'fixture', text: 'Continue with the remaining checks', error: null };
@@ -464,6 +470,17 @@ it('shows Loop settling, its real waiting deadline, and generated text in the sa
     expect(row.hidden).toBe(true);
     expect(row.textContent).toBe('');
   } finally { vi.useRealTimers(); }
+});
+
+it('shows an API chat automation in the sidebar badge', async () => {
+  const { w } = await boot([], true, [], [], { summary: { automation: {
+    sessionId: 'session-1', kind: 'schedule', status: 'active', nextRunAt: Date.now() + 60_000,
+    turns: 0, maxTurns: 1, running: false
+  } } });
+  const tag = w.document.querySelector<HTMLElement>('.sess-automation-badge');
+  expect(tag?.textContent).toContain('Schedule');
+  expect(tag?.textContent).toContain('Waiting');
+  expect(tag?.title).toContain('Next');
 });
 
 it('names the wait for this chat’s own sub-agents without inventing a countdown', async () => {

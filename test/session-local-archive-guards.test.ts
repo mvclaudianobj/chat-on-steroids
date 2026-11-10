@@ -11,7 +11,13 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/main/agents.js', () => ({
-  agentInfoForOwnedConversation: () => fixture.agent
+  agentInfoForOwnedConversation: () => fixture.agent,
+  hasPrimeWorkerFamily: () => false,
+  isOwnedWorkerArchiveReserved: () => false,
+  completedIdleWorkerAssignments: () => [{ conversationId: 'normal-chat' }],
+  workerPrimeOwner: () => fixture.agent?.role === 'worker'
+    ? { owned: true, primeConversationId: 'prime-chat', runId: 'run-1' }
+    : { owned: false, primeConversationId: null, runId: null }
 }));
 vi.mock('../src/main/approval-wait.js', () => ({
   approvalWaitingChats: () => fixture.waiting
@@ -27,6 +33,7 @@ vi.mock('../src/main/session/input.js', () => ({
   listInputs: async () => fixture.inputs
 }));
 vi.mock('../src/main/session/store.js', () => ({
+  getSession: async (id: string) => id === fixture.summary.id ? { ...fixture.summary } : null,
   setSessionArchived: async (_id: string, archived: boolean, guard: (s: Record<string, unknown>) => Promise<string | null>) => {
     if (archived) {
       const refusal = await guard(fixture.summary);
@@ -57,27 +64,27 @@ describe('local archive permission boundary', () => {
   });
   it('rejects owners/COO and an active selected turn', async () => {
     fixture.agent = { role: 'prime' };
-    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('owner chat');
+    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('complete family operation');
     fixture.agent = null;
     fixture.summary.activeTurnId = 'active-turn';
-    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('still active');
+    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('active or unresolved turn/tool');
     fixture.summary.activeTurnId = null;
     fixture.active = true;
-    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('still active');
+    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('active or unresolved turn/tool');
   });
   it('rejects a waiting host approval and unsent or unacknowledged input', async () => {
     fixture.waiting = ['normal-chat'];
     await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('approval');
     fixture.waiting = [];
     fixture.inputs = [{ id: 'pending', sessionId: 'local-session', state: 'queued' }];
-    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('pending messages');
+    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('pending outbox messages');
     fixture.inputs = [{ id: 'pending', sessionId: 'local-session', state: 'sent' }];
-    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('pending messages');
+    await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('pending outbox messages');
   });
   it('rejects worker lacking a verified finished assignment or one with unacknowledged work', async () => {
-    fixture.summary.origin = { kind: 'worker', fromSessionId: 'prime', agentId: 'worker-1' };
+    fixture.summary.origin = { kind: 'worker', fromSessionId: 'prime-chat', agentId: 'worker-1' };
     fixture.summary.lastFinishReportAt = 200;
-    fixture.agent = { role: 'worker', state: 'running', activatedAt: 100, result: 'ok', pending: 0, awaitingAck: 0 };
+    fixture.agent = { id: 'worker-1', role: 'worker', runId: 'run-1', state: 'running', activatedAt: 100, result: 'ok', pending: 0, awaitingAck: 0 };
     await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('verified completed');
     fixture.agent.state = 'sleeping';
     fixture.agent.pending = 1;

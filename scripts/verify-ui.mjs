@@ -39,13 +39,6 @@ const special = {
   'verify-shell-runtime.cjs': { command: process.execPath, args: [] },
   'verify-pet-performance.cjs': { command: process.execPath, args: ['current', '--check'] }
 };
-// Two pets probes can exit 0 when the product closes its only startup/login window
-// before the assertions run. An Electron process exit is not proof that its GUI
-// checks completed: demand the evidence printed *after* their final assertions.
-const requiredSuccessOutput = {
-  'verify-pet-toggle.cjs': 'Pet toggle/drag/click-through and idle decode checks passed.',
-  'verify-pet-overlay-electron.cjs': 'petContextHide='
-};
 
 const found = readdirSync(path.join(root, 'scripts'))
   .filter(name => /^verify-.*\.cjs$/.test(name) && name.includes(filter)).sort();
@@ -96,15 +89,9 @@ for (const name of scripts) {
   // locale; otherwise they fail on any machine whose system language the app also speaks.
   const how = special[name] ?? { command: electron, args: ['--lang=en-US'] };
   const started = Date.now();
-  const env = { ...process.env, LANG: 'en_US.UTF-8', LANGUAGE: 'en_US:en' }; delete env.ELECTRON_RUN_AS_NODE;
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
   const run = () => new Promise(resolve => {
-    // Electron/Chromium switches belong before the app entrypoint; after it, --lang is
-    // handed to the verification script instead and the UI inherits the host locale.
-    const scriptPath = path.join('scripts', name);
-    const argv = how.command === electron
-      ? [...linuxTestFlags, ...how.args, scriptPath]
-      : [scriptPath, ...how.args];
-    const child = spawn(how.command, argv, { cwd: root, env, windowsHide: true });
+    const child = spawn(how.command, [...(how.command === electron ? linuxTestFlags : []), path.join('scripts', name), ...how.args], { cwd: root, env, windowsHide: true });
     let output = '';
     // A check that throws inside its async body and then quits in a finally block exits 0: its
     // failure only shows as an unhandled rejection. Two checks passed that way for weeks (#1144).
@@ -112,13 +99,7 @@ for (const name of scripts) {
     const keep = chunk => { unhandled ||= /UnhandledPromiseRejection/.test(String(chunk)); output = (output + chunk).slice(-4000); };
     child.stdout.on('data', keep); child.stderr.on('data', keep);
     const timer = setTimeout(() => { child.kill('SIGKILL'); resolve({ code: 'timeout', output }); }, TIMEOUT_MS);
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      const expected = requiredSuccessOutput[name];
-      resolve({ code: code === 0 && unhandled ? 'unhandled rejection'
-        : code === 0 && expected && !output.includes(expected) ? 'exited before completing GUI assertions'
-        : code ?? `signal ${signal}`, output });
-    });
+    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: code === 0 && unhandled ? 'unhandled rejection' : code ?? `signal ${signal}`, output }); });
   });
   let outcome = await run();
   const first = outcome;

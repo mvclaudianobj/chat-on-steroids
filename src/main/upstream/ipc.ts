@@ -1,10 +1,11 @@
+import { registerMarkspanelProtectedIpc } from '../markspanel-ipc-guard.js';
 /**
  * Renderer access to the upstream OpenCode and ZeroClaw modules (Chat Marks, Settings > Modules):
  * versions (installed, unmanaged on PATH, latest), install/update of the release the user
  * confirmed, and OpenCode's background service (state, Start/Stop/Restart). No path, binary or
  * secret crosses to the renderer.
  */
-import { ipcMain, type BrowserWindow } from 'electron';
+import { type BrowserWindow } from 'electron';
 import { z } from 'zod';
 import { markspanelAccessBlocked } from '../markspanel-auth.js';
 import { logWarn } from '../logger.js';
@@ -133,7 +134,7 @@ export function registerUpstreamIpc(getWindow: () => BrowserWindow | null): void
     const target = getWindow();
     if (target && !target.isDestroyed()) target.webContents.send('marksUpstream:progress', next);
   };
-  ipcMain.handle('marksUpstream:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('marksUpstream:request', async (event, payload: unknown) => {
     try {
       if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out');
       const target = getWindow();

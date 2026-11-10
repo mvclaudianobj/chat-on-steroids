@@ -75,6 +75,13 @@ it('offers every repeat with only its own fields, and an end date at the end of 
   $<HTMLInputElement>('scheduleCatchUp').checked = true;
   await submit();
   expect(calls.saveSchedule).toHaveBeenLastCalledWith({ sessionId: SESSION, text: 'Hourly check', repeat: { kind: 'hours', every: 2 }, until: new Date(2099, 0, 31, 23, 59, 59, 999).getTime(), catchUp: true });
+  await opened.open(SESSION, 'Minute loop');
+  change('scheduleRepeat', 'minutes');
+  expect($('scheduleEveryField').hidden).toBe(false);
+  expect([...$<HTMLSelectElement>('scheduleEvery').options].map(option => option.value)).toEqual(Array.from({ length: 60 }, (_, i) => String(i + 1)));
+  change('scheduleEvery', '1');
+  await submit();
+  expect(calls.saveSchedule).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Minute loop', repeat: { kind: 'minutes', every: 1 } }));
   await opened.open(SESSION, 'Weekly');
   change('scheduleRepeat', 'weekly');
   expect($('scheduleDayField').hidden).toBe(false);

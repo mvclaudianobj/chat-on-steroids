@@ -1,5 +1,55 @@
 import os from 'node:os';
+import { readFileSync } from 'node:fs';
+import { linuxNativeAvailable } from './computer/linux-availability.js';
 import { DESKTOP_CAPABILITIES, type Capabilities, type PlatformInfo } from '../shared/types.js';
+import { parseOsRelease, resolveMarksCompatibility, type MarksCompatibility, type MarksFeature, type MarksHost } from '../shared/marks-platform-compat.js';
+
+export function hostMarksEnvironment(
+  platform: string = process.platform,
+  osRelease?: string,
+  session?: string,
+  display: { wayland?: string; x11?: string } = {
+    wayland: process.env.WAYLAND_DISPLAY,
+    x11: process.env.DISPLAY
+  }
+): MarksHost {
+  let release = osRelease;
+  if (platform === 'linux' && release === undefined) {
+    try { release = readFileSync('/etc/os-release', 'utf8'); }
+    catch { release = ''; }
+  }
+  const distro = platform === 'linux' ? parseOsRelease(release ?? '') : { distroId: null, distroVersion: null };
+  const rawSession = (session ?? process.env.XDG_SESSION_TYPE ?? '').toLowerCase();
+  const graphicalSession = rawSession === 'x11' || rawSession === 'wayland' ? rawSession
+    : display.wayland ? 'wayland'
+    : display.x11 ? 'x11'
+    : rawSession ? 'other' : null;
+  return { os: platform, ...distro, session: graphicalSession };
+}
+
+export function hostMarksCompatibility(): MarksCompatibility {
+  const host = hostMarksEnvironment();
+  const compatibility = resolveMarksCompatibility(host);
+  // Report the actual backend state, not merely the distribution/session name.
+  // Wayland keeps its more specific portal explanation from the shared policy.
+  if (host.os === 'linux' && host.session === 'x11' && !linuxNativeAvailable()) {
+    compatibility['linux-screen-input'] = {
+      ...compatibility['linux-screen-input'], status: 'unavailable',
+      reason: 'Linux X11 screen and input are unavailable: an accessible XTest display, python3, xwd and ffmpeg are required.'
+    };
+  }
+  return compatibility;
+}
+
+/** Main-process guard. A stale renderer, imported setting or IPC caller cannot enable unsupported features. */
+export function assertMarksFeature(feature: MarksFeature, compat: MarksCompatibility): void {
+  const support = compat[feature];
+  if (support.status === 'unavailable') throw new Error(`unsupported_platform: ${support.name}: ${support.reason}`);
+}
+
+export function requireMarksFeature(feature: MarksFeature): void {
+  assertMarksFeature(feature, hostMarksCompatibility());
+}
 
 /** ScreenCaptureKit is present from macOS 12.3 (Darwin 21.4). */
 export function macOSDesktopAutomationSupported(release: string): boolean {
@@ -12,6 +62,7 @@ export function desktopAutomationSupported(
   release?: string
 ): boolean {
   if (platform === 'win32') return true;
+  if (platform === 'linux') return linuxNativeAvailable();
   if (platform !== 'darwin') return false;
   // An explicit cross-platform projection models a supported Mac. The real host uses its actual
   // Darwin release so Core remains available on macOS 12.0-12.2 while Desktop stays hidden.
@@ -28,7 +79,7 @@ export function hostPlatformInfo(
   if (platform === 'darwin') {
     return { family: 'macos', name: 'macOS', desktopAutomation: desktopAutomationSupported(platform, release) };
   }
-  if (platform === 'linux') return { family: 'linux', name: 'Linux', desktopAutomation: false };
+  if (platform === 'linux') return { family: 'linux', name: 'Linux', desktopAutomation: desktopAutomationSupported(platform, release) };
   return { family: 'other', name: platform, desktopAutomation: false };
 }
 

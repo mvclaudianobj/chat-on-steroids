@@ -196,7 +196,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Roots | None. | Root-requiring capabilities cannot be published usefully until a root is approved. |
 | Tool capabilities | Current `defaultConfig()` starts all Core capability flags on; read-only off. | Omitted legacy flags use conservative `DEFAULT_CAPABILITIES`. Malformed existing config is conservative recovery, not fresh consent. A `ui` preference holding a value this version does not know (a newer app's choice, e.g. Firefox before 2.1.38) is dropped alone and uses its default; the original file is still kept as `config.json.unreadable-*`. |
 | Recording | Always on; history is kept until a chat is deleted. | Config load normalizes the legacy `sessions.record`/`retainDays` to `true`/`0` (`config.ts`); `pruneSessions` is a no-op. Only an explicit chat delete or confirmed image-storage cleanup removes history. |
-| Context / compaction | Advisory 400,000; limit rounded from advisory × 4/3; auto-compaction on at advisory. | Estimated local units. Automatic execution additionally requires live work, current ownership and eligible model/role. |
+| Context / compaction | Unknown model window defaults to 400,000; advisory/auto 240,000 (60%); limit 320,000 (advisory × 4/3). | Estimated local units. Exact app defaults migrate without raising a lower threshold. Model-specific windows are not currently observed by the catalog. Automatic execution additionally requires live work, current ownership and eligible model/role. |
 | Multi-agent | On, 2 simultaneous slot-holding workers **per family**, configured hard max 8; global worker admission cap Off (`0`, configurable through 64). | Legacy absent enabled/allow-unattributed fields remain false; an absent global cap remains Off. Existing choices stay exact. |
 | Automatic worker worktrees | Off. | `multiAgent.autoWorktrees` requires explicit opt-in on fresh and migrated configs. Existing isolated worker leases retain their own workspace when the setting is disabled. |
 | Wait for sub-agents | Off. | When on, a Goal/Loop chat's next automatic step waits for the workers that exact chat started. A chat with no run, or a run with no workers, waits either way. See §16. |
@@ -789,11 +789,12 @@ and stopped before asking); the dock shows it without a clock. An automatic atte
 before asking keeps its ticket and posts `/compact` `sourceDeferred` with `sourceError`, its reason:
 the app logs it and shows `held` until its next pickup. Only the chat's open, still unsent automatic
 ticket accepts it. A deferral at the tool-result receipt also carries `sourceErrorCode`
+(`results-unconfirmed` after the whole wait, `results-wait-changed` when the chat changed during it);
 (`results-unconfirmed` after the whole wait with nothing running here, `results-wait-changed` when
 the chat changed during it on the same route (a tab that moved to another chat reports nothing, so
 the relay never rebinds it), `local-tools-running` when this
 machine's own calls or a missing activity answer kept the receipt from being checked, never counted;
-the code lives with its attempt, never shared);
+the code lives with its attempt, never shared);>>>>>>> refs/remotes/upstream/releases/v2.1.51
 the bridge counts them per ticket (`compactionReceiptMisses`, in memory). After one
 `results-unconfirmed`, or three such deferrals in all, the next automatic `ticket` answer carries
 `waiveReceipt: true` and logs why: the page then still waits for this machine's running calls
@@ -1352,9 +1353,7 @@ Bookmarked answers (#1719): `sessions:bookmarks { id }` → `SessionBookmark[]` 
 and `sessions:bookmark { id, messageId, excerpt, messageTime, on }` → the chat's new list, in
 `src/main/session/bookmarks.ts`, kept in `bookmarks.json` in the session's folder and written serially per
 session; at most `MAX_BOOKMARKS` (200) per chat, excerpts one line of at most 160 characters. A
-missing or damaged file reads as no bookmarks; damaged entries are dropped alone. Null, scalars and
-arrays are rejected before property access and counted in one log line, without rewriting on read.
-Valid marks remain usable for listing and toggling, and an explicit edit saves the normalized list. Nothing is sent to
+missing or damaged file reads as no bookmarks; damaged entries are dropped. Nothing is sent to
 ChatGPT. The header list jumps through `sessions:locate-message`; a reply no longer in the chat
 shows a notice instead of scrolling. Long row menus scroll inside the window (`row-menu.ts`). A file holding more than the limit keeps the ones bookmarked first. Tests: `test/session-bookmarks.test.ts` (storage, limit, damaged files), the "bookmarked answers" cases in `test/renderer-timeline.part6.test.ts` (answer action, header list, jump), and `scripts/verify-bookmark-list.cjs` (200 bookmarks in a short window, real Electron).
 
@@ -1639,6 +1638,9 @@ Windows project path with `wslpath`. A session persists when the renderer detach
 closes; explicit Stop or Disable ends matching tmux sessions. This differs deliberately from
 the ordinary human workspace terminal above, whose PTYs end with the app. IPC requests use
 strict schemas, sender/frame checks, project revalidation before input and output flow control.
+The CLI module root, durable activation ledger and tmux socket all use Electron `userData`; a
+packaged product rename must keep selecting the existing profile so installed binaries and
+their persisted session identities remain reachable together.
 `renderer/cli-modules-ui.ts` owns the four independent sidebar destinations and xterm views.
 `main/cli-chat.ts` and `cli-chat-protocol.ts` separately own headless Codex and Claude chat
 adapters (the MarksCode backend id remains for stored threads but resolves no binary and is not
@@ -1893,7 +1895,12 @@ same chat screen, so coding CLIs (upstream OpenCode, Codex, Claude Code) run an 
   proxy exit or socket close closes the peer; stderr kept as a redacted 4 KB tail, never logged). Both die on
   `will-quit`, on Codex module Stop/Disable, or when either exits (running turns fail). The `-c`
   overrides keep a user `config.toml`/profile from turning approvals off; no bypass/`never`/
-  `danger-full-access` flag is ever passed (argv snapshot test). Windows: same argv through
+  `danger-full-access` flag is ever passed (argv snapshot test). Each new Codex chat is Read Only;
+  its per-chat selector and `/permissions` command can choose Auto, while Full Access requires
+  native confirmation for that exact idle top-level chat. It grants filesystem writes through
+  `workspaceWrite` rooted at the filesystem root; network stays disabled, on-request approvals
+  remain, and Chat Marks' risk gate keeps secrets and destructive actions out of automatic
+  approval. Agents, helpers and Company-owned chats cannot receive Full Access. Windows: same argv through
   `wsl.exe --exec`, socket under the WSL home, folders `wslpath -a` (untested).
   - `status()`: cli-modules gates (`cliEngineRuntime`: command capability, module enabled, binary
     from userData/modules, node_modules/.bin, `which`), `codex --version` gate (other major or
@@ -1906,12 +1913,16 @@ same chat screen, so coding CLIs (upstream OpenCode, Codex, Claude Code) run an 
     the renderer disables the efforts a model lacks; an unsupported chat effort is omitted from
     `turn/start`. `create` takes the route's default model.
   - `create`: `thread/start {model, cwd, approvalPolicy, approvalsReviewer:"user",
-    sandbox:"workspace-write", ephemeral:false}` first (cwd = canonical local project root, else
+    sandbox:"read-only" by default (`workspace-write` for Auto/confirmed Full Access), ephemeral:false}` first (cwd = canonical local project root, else
     home; a server project is refused), then the `cosapi-` session and the ledger record
     (`backendSessionId` = thread id). `send`: thread resumed if this server has not loaded it
     (a chat that never ran starts a new thread instead), then `turn/start {threadId,
     input:[text], model, effort?, cwd, approvalPolicy (Ask `untrusted`, Auto `on-request`),
-    approvalsReviewer:"user", sandboxPolicy: workspaceWrite [cwd], network off}`.
+    approvalsReviewer:"user", sandboxPolicy: readOnly by default, or workspaceWrite [cwd, all
+    currently approved local `config.roots`] for Auto; confirmed Full Access uses the filesystem root
+    with network off. Each configured root is canonicalized and validated again before the turn starts;
+    remote or unavailable roots are refused, and legacy per-chat folder/network values no longer grant
+    access. The chat workspace (`cwd`) is writable in Auto by default.`
   - Events: `item/agentMessage/delta` → text_delta, `item/completed agentMessage` → text_final;
     commandExecution → command row (outputDelta chunks, `aggregatedOutput`, exit code);
     fileChange → patch row (changes, diff counts); mcpToolCall → `mcp:<server>/<tool>`;
@@ -2792,13 +2803,20 @@ the page carries each token out once and reports `approvalResult` (`clicked`, `c
 
 Chat Marks (2026-10-29): the one other filer of that same answer is marks-coo, under the CEO's
 opt-in, revocable authority in Company settings (`cooHostApproval` in company.json: `enabled`,
-`epoch`, `riskTerms`, `audit`; off by default; enabling asks a native confirmation, IPC
+`epoch`, `riskTerms`, `categories`, `audit`; off by default; enabling asks a native confirmation, IPC
 `marksCompany:request { action: 'cooHostPolicy' }`). After each `/activity` poll's
 `noteApprovalCard`, `cooHostApprover().consider(conversationId)` (`src/main/company-coo-approval.ts`)
 files Allow once through `requestApprovalAnswer` and `wakeApprovalConversation` only when
 `companyApprovalOwner` finds the conversation id on exactly one live admitted/running ticket (or the
-verified delegated chief binding), no CEO risk term matches the card's words, the card is not at the
-8-line/300-character bound, Allow once is enabled and no person's answer is pending. A chat no
+verified delegated chief binding), the complete command is recognized by the finite allowlist, its
+category is enabled (for risk operations), no CEO risk term matches the card's words, the card is not at the
+8-line/300-character bound, Allow once is enabled and no person's answer is pending. Unknown commands,
+shell syntax, scripts, wrappers and any deletion, data loss or machine-stop operation always require CEO.
+Every `read_file` card goes to the CEO. Shell reads (`cat`/`head`/`tail`/`wc`/`grep`) are approved only when
+no path component is a symlink (`lstat` per component), the target stays inside the chat's local
+workspace and does not match the sensitive-file filter; the residual race of the agent swapping a
+regular file during the approval window is accepted.
+Historical projectDelete grants are ignored and removed on migration. A chat no
 Company record names is left alone; ambiguous, risky or Allow-disabled cards are audited as
 `held-*` and the CEO is told through the notification center (`approval-pending`). Every policy
 change bumps the epoch and first calls `revoke`, which withdraws unsent answers
@@ -3090,63 +3108,21 @@ No periodic generated-input daemon is part of this design; old periodic rows are
 ### Scheduled runs (#1826)
 
 A chat's own message sent into that same chat at set times; one schedule per chat, durable
-`scheduled-runs` (`main/scheduled-runs.ts`, rules in `shared/schedule.ts`). Kinds: every n hours
-(1–24, real hours from when it was saved), daily, weekdays and weekly at a local `HH:MM`. A time
+`scheduled-runs` (`main/scheduled-runs.ts`, rules in `shared/schedule.ts`). Kinds: every n minutes
+(1–60, real minutes from when it was saved), every n hours (1–24, real hours from when it was saved),
+daily, weekdays and weekly at a local `HH:MM`. The global runner admits at most three queued
+scheduled runs at once; archived chats are never sent a scheduled message. A time
 the spring clock change skips runs at the first minute after it; a repeated autumn hour runs once.
 Checked every 30 s and on `powerMonitor` resume. A due run is one `enqueueInput` row with
-`scheduled { scheduleId, dueAt, late }`. The outbox chooses `after-turn` only for a
-recorded active turn with a durable completion boundary; browser-only activity without such a
-boundary remains an `auto` browser send that waits for the live idle policy. Scheduled rows never
-join the active model turn through the tool or direct-composer path; browser claim and Send
-authorization recheck eligibility. Read-only mode, the "slow down" hold and a missing browser hold
+`scheduled { scheduleId, dueAt, late }`, mode `after-turn` while the chat has an active turn
+(never joining it), else `auto`, so read-only mode, the "slow down" hold and a missing browser hold
 it like any automatic send. Exactly once: the row id is derived from the schedule id and `dueAt`, so
 a crash before the schedule is saved queues the same id and the queue keeps one row. Missed runs
 (app closed, asleep) send one run, `late` when more than 2 min after its time; a time whose previous
-run still waits in the queue is skipped; a deterministic admission refusal skips that time once,
-while a transient outbox read/write failure durably retains `retryDueAt` and retries the exact
-same occurrence id after restart instead of silently losing it. A pending retry also blocks a
-new random-id Run now until reconciled, avoiding duplicates. Saving or resuming starts at the
-next time; an ended schedule sends nothing; a deleted chat's
+run still waits in the queue is skipped; a refused queueing skips that time once (no 30 s retry
+loop); saving or resuming starts at the next time; an ended schedule sends nothing; a deleted chat's
 schedule is removed. IPC `schedules:get|save|pause|delete`; errors are sentences the renderer
 translates. Queue rows and pending messages say "Scheduled" (late: "Scheduled · late, was due …").
-The global Scheduled page projects these same per-chat records with `schedules:list`, resolving
-current chat titles and bounded message previews rather than full stored prompts, without
-creating a second task store. It opens the existing chat and
-calls the existing pause/resume/delete actions. Only a chat already bound to a ChatGPT
-conversation can create or manually run a schedule. `schedules:runNow` queues a manual run through
-the same input outbox (waiting for the active turn if necessary) without advancing the
-recurrence cursor; it durably records a recoverable manual-run intent (the exact input id, text and
-time) before enqueue. Run now first checks the same outbox and returns `false` (already waiting)
-instead of queueing another identical message while any row for that schedule remains pending;
-the due runner checks every pending outbox row for the schedule id, not only the latest
-`lastInputId`, so a newer manual run cannot hide an older queued run. An interrupted manual intent
-is reconciled against its exact outbox row or replayed with the same id only after no different
-scheduled message is still pending. An unconfirmed authorized/cancelled browser Send also blocks
-another manual id until a definitive delivery/no-send receipt is available. If enqueue rejects,
-it re-reads the outbox:
-keep the intent when the row exists or the read fails, but drop it after a successful read proves
-the row is absent, so a pre-commit refusal does not retry forever. The intent is cleared only after
-that reconciliation is saved. If saving a new intent fails, the prior schedule snapshot supersedes
-that failed durable generation before returning; a refused click cannot become a hidden enqueue on
-retry or shutdown. Failure logs use safe error codes only, never raw error messages, local paths or
-chat ids. All schedule outcome logs omit local session ids. Schedule IPC returns only allowlisted,
-translated domain errors; unexpected persistence/queue failures become one generic translated
-message, never a native filesystem error or local path. A successful manual Run now clears an old
-`missedDueAt` marker just like a newly queued recurring run, but does not advance the recurrence
-cursor. A failed/absent manual enqueue leaves the missed marker intact. A failed session read is
-logged and retains the schedule. A deleted chat cannot be targeted, and a
-confirmed orphan record is removed and logged. A chat whose session directory is still present
-but whose metadata cannot be read is retained; only a positively absent session directory is
-treated as a deleted chat. A chat that cannot be read during the global list refresh is kept and
-omitted from that refresh while the other schedules continue loading. A missing schedules file
-is the only empty first-run state; invalid JSON, schema errors and a file from a newer version
-fail closed and remain on disk rather than being overwritten by the next edit. The runner
-notifies the renderer after each persisted schedule change, including recovered manual intents
-and missed/ended/blocked outcomes that do
-not enqueue a message. The global list projects `missedDueAt` until a later run is sent, so a run
-missed while the app was closed or asleep remains visible outside the chat. Its recurrence times
-use the selected locale's 12/24-hour clock, and keyboard focus is restored when a background
-refresh or language change rebuilds the rows.
 The delivered `user_message` records `scheduled { dueAt, late }` (copied from the input in
 `recordDeliveredInput`, kept when a later page echo lacks it), so the sent message keeps the same
 line in the chat after the outbox row is pruned.
@@ -3383,6 +3359,24 @@ history for the user only; no model tool reads it.
 
 ### Chat Marks Brain (H1a)
 
+Opt-in automatic capture (`brainSettings.autoCapture`, Off on new and migrated
+profiles) subscribes to the session store's freshly committed `turn_end` events.
+`main/brain/auto-capture.ts` selects only the exact user-authored question of a
+completed, non-continuing generation, rejects ambiguous/sensitive/third-party
+content with intentionally conservative offline rules, and creates at most six
+durable local claims per session per 24 hours. SQLite's
+`auto_capture_receipts` is the idempotency owner across app restarts, replay
+and approval timeouts. `autoCaptureAskBefore` controls automatic proposals
+independently (Off by default); `askBeforeSaving` protects model saves.
+A rejected proposal never enters memory search. The durable state
+`marks-brain-auto-health` stores only a timestamp and bounded reason code
+for the most recent attempted capture, without prompt text or chat identity.
+The Brain Settings page displays the result.
+Project/session/turn ownership and current settings are checked again after
+approval. The save goes only to SQLite and its FTS index and never invokes
+remote synchronization, including when remoteSync is independently enabled.
+It does not scan earlier conversation history when enabled.
+
 `src/main/brain/store.ts` owns `<userData>/brain/brain.sqlite` with SQLite WAL and FTS5;
 `src/main/brain/settings.ts` owns `state/marks-brain-settings.json`. Neither owns Chat Marks
 session history, MarksCode/MarksClaw data or a remote synchronization stream. Memory writes
@@ -3390,6 +3384,18 @@ are serialized, deduplicated by normalized content hash, and redact credential s
 values loaded from the K vault before storage. A damaged existing database fails closed and
 is retained for deliberate recovery; its default file mode is 0600. The database is local
 even when no model-facing Brain tools have been enabled.
+
+Company employee memories reuse `memories.scope=agent:<marksN|marks-role>`.
+`brain/agent-identity.ts` resolves only a CEO-confirmed employee seat or an
+explicitly selected leadership chat by exact current session and conversation;
+chat titles and suggested seats grant nothing. Existing fields represent profile,
+front, decision, SHA, next step and chat identity (`type`, `mode`, `tags`,
+`subject`, `provenance.sessionId`). The store hashes employee content with its
+scope, limits each employee to 100 active records, provides scoped search
+(max six) and transactional supersession/undo with `supersedes:<uuid>` tags.
+General model recall excludes employee-scoped memories and scoped reads stay
+within the owning employee. Optional context injection uses this scope, and
+employee writes remain local only.
 
 Brain tools default Off separately for native ChatGPT Core and CLIProxy API chats.
 `memory_search` returns bounded, untrusted background context, never instructions;
@@ -5085,6 +5091,25 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    its browser document only with fresh safe-close proof. B's first answer belongs to the
    exact resumed input, not to an old final from A.
 
+**Account migration (ACCOUNT-SWITCH-CONTEXT-MIGRATION, 2.1.49.3).** ChatGPT chats never move between
+accounts. When the browser signs in to another account, `usage.js` reads ChatGPT's 404 not-found or
+403 forbidden answer to chat A's *history* request and posts only that signal and id
+(`cos-conversation-inaccessible`); `content.js` forwards it once per chat of its own document with the
+`_account` workspace id, and the bridge's `/conversation-inaccessible` hands it to
+`session/account-migration.ts`. Only a session whose *current* chat is A is affected. One durable
+record per (session, A) makes it idempotent; broker workers are left to their prime, every other chat
+moves automatically (an `offer` role remains for callers that want to ask first). Never while
+`accountMigrationBusy` (running turn, local tool, approval card) or another continuation of the session
+is open: the record waits and rechecks every 30 s. The app assembles the brief itself
+(`durableRecoveryBrief` with objective, Company seat/tasks, queued inputs and changed files) because A
+cannot be asked; `openAccountMigrationNow` records the source send as sent and stores it through the
+durable-fallback gate, so B is claimed and committed by the ordinary transaction: one logical session,
+A kept as linked history. The resume asks for the closest model the account's catalog offers
+(`closestOfferedModel`, never refusing) and a 32k-character brief when the account is not known to offer
+the source model. Only that app-performed commit (store `onSessionRebound`, same session and source)
+moves CEO-confirmed seat bindings A→B (`accountMigrationRebind`, confirmation kept). The account id is
+kept only as a fingerprint. Timeline rows use progress ids `account-migration:<record>`.
+
 **Reopening from a saved summary (#1215).** A run abandoned after step 3 keeps its handoff on
 disk. `sessions:resumeFromHandoff` (preload `resumeFromHandoff(id, handoffId)`, bridge
 `resumeFromSavedSummary`) starts a new run from it through `reopenWithHandoffNow`: only when that
@@ -5481,7 +5506,7 @@ Legacy plain-text briefs with multiple `Your task:` boundaries remain intact rat
 which authored section to discard. The panel shows tool activity only when its recorded timestamp
 is newer than the last finish report and turn end, and belongs at or after the current turn start.
 
-After a worker reaches its own 400k estimated-context ceiling, its next stop becomes terminal
+After a worker reaches its own 250k estimated-context ceiling, its next stop becomes terminal
 and it is no longer reusable. Do not interrupt its current useful work merely for that ceiling.
 Open-turn silence is not itself such a stop: after the bounded recovery attempt, a ceiling worker
 with an unresolved turn may park with its slot free but no new-task wake authority. When durable
@@ -5762,7 +5787,7 @@ with a timestamp. They must not remain beneath every newer message as though sti
 Keep manual failed-send notices and genuinely pending instructions in their existing controls.
 Creation time does not establish when the renderer first displayed a card or when it was cancelled.
 
-Reply obligations are durable and bounded (12 hours / 200 rows) with handled tombstones so old
+Reply obligations are durable and bounded (Settings > Goal/Loop, default 12 hours / 200 rows) with handled tombstones so old
 browser observations do not rearm discharged work. A provisional exact `turn:<id>` observation
 with `eventSeq=0` survives restart and can later gain durable event-sequence evidence without
 rearming an already handled decision. Settings/key replacement cancels and removes stale attempts
@@ -5983,11 +6008,6 @@ evicted. Historical browsing leaves committed inputs with history. Never infer m
 the minimum event timestamp: old observations and tool start times can occur on newer pages.
 Pushes and async loads are scoped to selection/draft generation; a late load must not overwrite
 focused edits or a newer A → B → A view.
-The Scheduled list coalesces overlapping refreshes, but a mutation waits for only one read requested
-after the mutation; a continuing `session:changed` stream must not keep its controls disabled.
-The Refresh button remains enabled and keyboard-focusable during reads and exposes the read state
-through `aria-busy`; only an active mutation disables it. A successful background read clears a
-load error, never an action error.
 `session:changed` carries a `SessionChange`: the recorder coalesces the exact local ids it
 wrote in one 400 ms burst (`sessionIds`; input-history offered → confirmed revisions publish
 their owner there too), and a mutation without enumerable owners, such as image-storage
@@ -6319,17 +6339,8 @@ own title is never changed.
 Chat search (#1107) is IPC `sessions:search { query ≤200 }` → `SessionSearchReply { results ≤50,
 indexed, total }`. `session/search.ts` never reads a journal per query: each chat gets
 `<session>/search.txt` (first line the stamp `version:updatedAt:events`, then the user's authored
-words and ChatGPT's answers, overflow text included), built in the background newest first,
-reused while the stamp matches, deleted with the chat. Version 2 indexes cover the full transcript;
-version 1's potentially truncated indexes are rebuilt from the recording. Index construction writes
-one message at a time through a fixed `search.txt.tmp`, truncating an interrupted build on restart
-before atomic publication; failed publication removes that temporary. Queries stream 64 KiB UTF-8
-windows with overlap for words and snippets.
-Only indexes of at most 1M characters are cached, within the existing 24M-character cache budget;
-this is a memory bound, not a searchable-history cutoff. An unreadable index is rebuilt from the
-recording when its directory allows replacement. A missing/stale index discovered during a query
-clears only its own current stamp so polling can recover; this skip and a streamed result superseded
-by a newer stamp each log their reason. Helper chats are
+words and ChatGPT's answers, overflow text included, capped at 1M characters), built in the
+background newest first, reused while the stamp matches, deleted with the chat. Helper chats are
 left out, as in the sidebar. Every query word must match (title or text, any order, case- and
 accent-folded with `foldCase`, which keeps UTF-16 lengths so ranges index the original; `ß` stays). Title matches rank
 first, then text matches, each newest first. `titleMatches` and `snippet.matches` are UTF-16
@@ -7152,6 +7163,25 @@ already cancelled), `not_sent` only for a terminal row whose Send was never auth
 out. Time, text, turn ids on the row and recorder sequence ranges are never evidence, and an
 unconfirmed row is never resent by this API.
 
+API chats (`cosapi-*`: CLIProxy, OpenCode, Codex, Claude Code) have no outbox, browser or queue,
+and `control-api-chats.ts` drives them through the agent-engine registry exactly as their own
+composer does (IPC `marksApiChat:request`). `POST /v1/inputs` with an API chat's `sessionId` calls
+that chat's engine `send` (202 `{ chat, turnId, created:false, replayed }`, no outbox row; a
+`model`/`reasoningEffort` there is a 400, the chat keeps its own). Like the composer it refuses a
+message while a turn runs (409 `busy`, `interrupt` changes nothing: the engine cannot take one into
+a running turn), and an engine refusal is a 409 `send_refused` or `engine_unavailable` with the
+engine's short reason, never a 500. With `engine` and no `sessionId` it creates a chat on that
+engine as the New chat menu does (`createAgentChat`: route `direct`, approval `ask`; optional
+engine-native `model`, `reasoningEffort` `low|medium|high`, `projectId`, `title`), filed under the
+request's `id` as its session id, then sends the first message (202, `created:true`). The created
+session proves a repeated creation, across restarts; a message to an existing API chat is
+remembered by id only for the life of the process. `POST /v1/sessions/{id}/stop` on an API chat
+calls its engine's Stop when `turnId` is the recorded open turn. Reads name `engine` and the
+ledger's `model` on API chat sessions; `?live=1` adds `apiChat` (engine, model, effort, approval,
+running, pending approval) and a `live` whose only fact is `activeTurnId`. Approvals keep the
+chat's mode from the app: under `ask` a turn waits for the app window, never for this API. Worker
+and helper chats stay refused.
+
 Direct worker control uses protocol 1 and the `/v1/workers/{ownerId}` routes
 advertised by health. `control-workers.ts` accepts a lowercase UUID as `ownerId`.
 It identifies a local caller under the existing filesystem token grant. It grants no
@@ -7434,7 +7464,7 @@ remain semantically targetable; they never receive image coordinates or supply d
 Operational Desktop errors expose their original code, nullable completion evidence and a concrete
 recovery step. Recovery never dispatches another input or treats a target failure as global
 read-only mode. Preserve exact identity, generation, geometry, clipboard and browser policy checks.
-See `docs/archive/worklog-2026-09-19-computer-use-audit.md` for the forty-chat audit and regression coverage.
+See `docs/worklog-2026-09-19-computer-use-audit.md` for the forty-chat audit and regression coverage.
 
 For Chromium browser windows, `BrowserRootView` owns the current accessibility tree, including
 the address bar and displayed document. Legacy renderer HWNDs can expose old tabs with plausible
@@ -7557,14 +7587,6 @@ the whole run replaying one long workflow; avoid optimizing speculative edge cas
 | Plugins/auth/native Desktop | manager/exposure/OAuth or computer frame owner | `plugins-*`, `computer*`, `tools-desktop-*`, `macos-*` |
 | Startup/connection/shipping | lifecycle/config/connection or packaging script | `config`, `window-*`, `shutdown`, `tunnel*`, `control-api`, `packaging`, `update`, `third-party-notices` |
 
-The process-lifetime regression in `test/exec.test.ts` waits for a newline-terminated child-PID
-receipt on stdout (`test/process-ready.ts`), not a polled PID file. Startup errors, premature exits
-and timeout include bounded stdout/stderr, drained through close within the original deadline.
-Failed startup attempts cleanup of the fixture's process tree; the POSIX parent owns a detached
-process group so an unreported child can be reclaimed even after the parent exits.
-Windows retains its PowerShell parent so the assertion still tests parent-only termination rather
-than Node's Windows job-object behavior. Helper tests use fake time, not real startup sleeps.
-
 Discover current suites with `rg --files test`; do not maintain a stale suite count. Vitest runs files in
 parallel but the tests of one file in sequence, so a file that boots the renderer per test is split
 into parts sharing one harness (`renderer-timeline.part*.test.ts` with `renderer-timeline.harness.ts`,
@@ -7632,6 +7654,11 @@ commit or publish merely because a source/documentation task was requested.
 
 Runtime data is under Electron userData: `%APPDATA%/chat-on-steroids` on Windows,
 `~/Library/Application Support/chat-on-steroids` on macOS and the XDG config location on Linux.
+`dev-profile.ts` preserves the existing packaged profile across the ChatMarks rename: it prefers
+an existing `chat-on-steroids` profile, then an existing `chatmarks` profile, while respecting an
+explicit `--user-data-dir` and any non-default path. This keeps config, Company, Brain memories,
+secrets, sessions and installed modules under their original owner; do not repair a rename by
+copying live authority files or starting parallel profiles.
 Inspect exact session/state files (§4), never edit live ledgers as a repair shortcut. `logger.ts`
 keeps a redacted 500-entry ring and bounded async `app.log` batches with rotation, explicit
 overload omissions, a two-second final flush and separate `.crash` snapshot. Logs are human
@@ -7815,8 +7842,11 @@ shared-tree change may already have addressed them.
 - **OpenCode service shared with the user:** the background service is per user. When the user's
   own OpenCode (another binary) runs it, OpenCode chats are unavailable until the user restarts it
   from the module card; a Restart interrupts that service's running sessions.
-- **MarksCode history import:** MarksCode's databases share the OpenCode 2.x schema; no import
-  exists (see the data-preservation rule).
+- **MarksCode session import discovery:** The read-only catalog in `session-import/catalog.ts`
+  scans the default MarksCode/OpenCode data directories and explicitly configured extra roots
+  (`CHAT_MARKS_SESSION_IMPORT_DIRS`, `MARKSCODE_DATA_DIR`, `OPENCODE_DATA_DIR`). Other
+  locations are not discovered automatically. The user selects individual sessions; source
+  databases remain unchanged. Brain H2 has a separate selective history-import workflow.
 
 Do not restore obsolete claims while investigating: two MCP surfaces, one global prime run,
 three browser command kinds, fixed 60s Unattributed repair, tab-query

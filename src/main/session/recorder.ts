@@ -1903,6 +1903,7 @@ async function reopenFalselyEndedTurn(
   if (await readCompletedFinal(sessionId, conversationId, ended.turnId) || !current()) return null;
   await appendEvent(sessionId, {
     time: startedAt,
+    conversationId,
     source: 'app',
     kind: 'turn_start',
     turnId: ended.turnId,
@@ -2524,6 +2525,7 @@ async function supersededLineage(conversationId: string): Promise<string | null>
  */
 async function recordSupersededMessages(
   sessionId: string,
+  conversationId: string,
   observations: readonly ChatObservation[]
 ): Promise<number> {
   let stored = 0;
@@ -2531,6 +2533,7 @@ async function recordSupersededMessages(
     if (!item.messageId) continue;
     const base = {
       time: item.time,
+      conversationId,
       ...(item.authoredAt !== undefined ? { authoredAt: item.authoredAt } : {}),
       source: 'extension' as const,
       ...(item.turnId ? { turnId: item.turnId } : {})
@@ -2595,7 +2598,7 @@ async function recordChatObservationsNow(
   if (!conversations.has(conversationId)) {
     const lineage = await supersededLineage(conversationId);
     if (lineage) {
-      const stored = await recordSupersededMessages(lineage, observations);
+      const stored = await recordSupersededMessages(lineage, conversationId, observations);
       return { sessionId: lineage, stored, activity, goalCandidates: [] };
     }
   }
@@ -2638,6 +2641,7 @@ async function recordChatObservationsNow(
   for (const item of observations) {
     const base = {
       time: item.time,
+      conversationId,
       source: 'extension' as const,
       ...(item.authoredAt !== undefined ? { authoredAt: item.authoredAt } : {}),
       ...(item.turnId ? { turnId: item.turnId } : {}),

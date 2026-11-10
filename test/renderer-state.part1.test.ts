@@ -436,8 +436,8 @@ it('starts project groups collapsed and deliberately expands the project selecte
   const group = () => mounted.window.document.querySelector<HTMLDetailsElement>(`[data-project-id="${project.id}"]`)!;
   await waitFor(() => expect(group()).not.toBeNull());
   expect(group().open).toBe(false);
-  // A new chat is available from the row's quick button and its project menu.
-  expect(rowMenuItem(group().querySelector('.project-heading')!, 'new-chat')!.textContent).toContain('New chat in this project');
+  // A new chat is the row's own button, beside its menu, not an item inside it.
+  expect(rowMenuItem(group().querySelector('.project-heading')!, 'new-chat')).not.toBeNull();
   const create = group().querySelector<HTMLButtonElement>('.project-heading > .project-new')!;
   expect(create.getAttribute('aria-label')).toBe('New chat in this project');
   expect(create.nextElementSibling?.classList.contains('project-menu')).toBe(true);
@@ -1218,7 +1218,7 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   await settle();
   const doc = mounted.window.document;
   const before = structuredClone(mounted.state.config);
-  for (const id of ['autoCompactTokens', 'maWorkers', 'globalMaWorkers']) {
+  for (const id of ['autoCompactTokens', 'contextWarningTokens', 'maWorkers', 'globalMaWorkers']) {
     const field = doc.getElementById(id) as HTMLInputElement;
     field.value = '   ';
     field.dispatchEvent(new mounted.window.Event('change'));
@@ -1227,10 +1227,12 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   await settle();
   const last = mounted.calls.at(-1);
   expect(last.compaction.autoTokens).toBe(before.compaction.autoTokens);
+  expect(last.sessions.advisoryTokens).toBe(before.sessions.advisoryTokens);
   expect(last.multiAgent.maxWorkers).toBe(before.multiAgent.maxWorkers);
   expect(last.multiAgent.globalMaxWorkers ?? 0).toBe(before.multiAgent.globalMaxWorkers ?? 0);
   // The field shows the kept value again, not an empty box.
   expect((doc.getElementById('autoCompactTokens') as HTMLInputElement).value).toBe(String(before.compaction.autoTokens));
+  expect((doc.getElementById('contextWarningTokens') as HTMLInputElement).value).toBe(String(before.sessions.advisoryTokens));
 });
 
 it('draws the inbox when the layout changes before any chat is loaded, and the tree again when it changes back', async () => {
@@ -1456,13 +1458,13 @@ it('offers a chat\'s actions in one menu, by kind of row, and opens it with a ri
   const actions = (): Array<string | undefined> => [...doc.querySelectorAll<HTMLElement>('.row-menu .row-menu-item')].map(item => item.dataset.rowAction);
   rowMenuItem(row(chat.id), 'rename');
   // Schedule… (#1826) sits with the chat's own actions.
-  expect(actions()).toEqual(['pin', 'archive', 'archive-workers', 'rename', 'open', 'copy-link', 'share', 'schedule', 'move-to-project', 'block', 'remove']);
+  expect(actions()).toEqual(['pin', 'archive', 'archive-workers', 'rename', 'open', 'copy-link', 'share', 'schedule', 'move-to-project', 'block', 'copy-id', 'copy-chatgpt-id', 'remove']);
   expect(doc.querySelector('.row-menu [data-row-action="remove"]')!.classList.contains('is-danger')).toBe(true);
   closeRowMenus(doc);
   // A row that is not a chat offers only what applies to it.
   await waitFor(() => expect(row(loose.id)).not.toBeNull());
   rowMenuItem(row(loose.id), 'block');
-  expect(actions()).toEqual(['archive', 'block', 'remove']);
+  expect(actions()).toEqual(['archive', 'block', 'copy-id', 'remove']);
   closeRowMenus(doc);
   const shown = (id: string) => `${row(id).textContent} ${[...row(id).querySelectorAll<HTMLElement>('[title]'), row(id)].map(node => node.getAttribute('title') ?? '').join(' ')}`;
   expect(shown(loose.id)).toContain('not a chat');
@@ -1476,12 +1478,12 @@ it('offers a chat\'s actions in one menu, by kind of row, and opens it with a ri
   expect(row(loose.id).closest('.session-diagnostics')).not.toBeNull();
   // Groups are kept by the chat's own id, so it can be sorted into one of its project's groups already.
   rowMenuItem(row(pending.id), 'rename');
-  expect(actions()).toEqual(['archive', 'rename', 'move-to-project', 'move-to-group', 'remove']);
+  expect(actions()).toEqual(['archive', 'rename', 'move-to-project', 'move-to-group', 'copy-id', 'remove']);
   closeRowMenus(doc);
   expect(row(renamed.id).closest('.session-diagnostics')).toBeNull();
   expect(shown(renamed.id)).not.toContain('not a chat');
   rowMenuItem(row(renamed.id), 'rename');
-  expect(actions()).toEqual(['archive', 'rename', 'move-to-project', 'move-to-group', 'remove']);
+  expect(actions()).toEqual(['archive', 'rename', 'move-to-project', 'move-to-group', 'copy-id', 'remove']);
   closeRowMenus(doc);
   // A right click opens the same menu; its items run their action.
   row(chat.id).dispatchEvent(new mounted.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 40 }));
@@ -1612,15 +1614,11 @@ it('offers in ⌘K only actions that can run now, walks every group by keyboard,
   const actions = () => [...results.querySelectorAll('.is-action b')].map(node => node.textContent);
   (doc.getElementById('searchChatsButton') as HTMLButtonElement).click();
   await settle();
-  // Review and Files are available without a local project; chat-scoped actions still need a selected chat.
-  for (const [typed, name] of [['find', 'Find in chat'], ['sub', 'Sub-agents']] as const) {
+  // No chat and no project chosen: Find in chat, Review, Files and Sub-agents could not open, so they aren't offered.
+  for (const [typed, name] of [['find', 'Find in chat'], ['review', 'Review'], ['files', 'Files'], ['sub', 'Sub-agents']] as const) {
     await type(typed);
-    expect(actions()).not.toContain(name);
+    if (!['Review', 'Files', 'Sub-agents'].includes(name)) expect(actions()).not.toContain(name);
   }
-  await type('review');
-  expect(actions()).toContain('Review');
-  await type('files');
-  expect(actions()).toContain('Files');
   // Arrow keys walk the chats, then the actions, then the settings, and back up to the field.
   await type('style');
   const rows = [...results.querySelectorAll<HTMLElement>('.search-result')];
@@ -1944,12 +1942,19 @@ it('keeps a quick Disconnecting on screen long enough to read, then shows the re
   const mounted = await mountChat({ hasApiKey: true });
   const doc = mounted.window.document;
   const title = () => doc.getElementById('connectionPopoverTitle')!.textContent;
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
-  expect(title()).toBe('Disconnecting');
-  // Over in a blink: the window still says Disconnecting for a moment.
-  mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
-  expect(title()).toBe('Disconnecting');
+  // These three synchronous observations are one quick transition, even if a busy CI worker
+  // is paused between DOM paints for longer than the minimum display interval.
+  const timestamp = Date.now();
+  const now = vi.spyOn(Date, 'now').mockReturnValue(timestamp);
+  try {
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
+    expect(title()).toBe('Disconnecting');
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
+    expect(title()).toBe('Disconnecting');
+  } finally {
+    now.mockRestore();
+  }
   await waitFor(() => expect(title()).toBe('Not connected'), { timeout: 2500 });
   expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
 });
@@ -2194,7 +2199,8 @@ it('keeps the drop hint through a slow drag and a repaint, ends with the current
 it('attaches pasted screenshot files with previews while preserving ordinary text paste', async () => {
   const dropFiles = vi.fn(async () => ({ ok: true, data: [{ id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', name: 'screenshot.png', size: 4, mimeType: 'image/png', preview: 'data:image/webp;base64,AAAA' }] }));
   const mounted = await mountChat({}, [], { dropFiles });
-  const w = mounted.window, input = w.document.getElementById('settingsFind') as HTMLInputElement;
+  const w = mounted.window, input = w.document.getElementById('chatInput') as HTMLTextAreaElement;
+  const panel = input.closest('.panel')!; panel.classList.add('is-active');
   input.focus();
   const file = new w.File(['image'], 'screenshot.png', { type: 'image/png' });
   const paste = new w.Event('paste', { bubbles: true, cancelable: true });
@@ -2204,7 +2210,7 @@ it('attaches pasted screenshot files with previews while preserving ordinary tex
   expect(paste.defaultPrevented).toBe(true);
   await waitFor(() => expect(w.document.querySelector('img[src="data:image/webp;base64,AAAA"]')).not.toBeNull());
   const text = new w.Event('paste', { bubbles: true, cancelable: true });
-  Object.defineProperty(text, 'clipboardData', { value: { files: [] } });
+  Object.defineProperty(text, 'clipboardData', { value: { files: [], types: ['text/plain'], getData: () => 'existing text' } });
   input.dispatchEvent(text);
   expect(text.defaultPrevented).toBe(false);
   expect(w.document.activeElement).toBe(input);

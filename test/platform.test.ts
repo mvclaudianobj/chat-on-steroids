@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { defaultConfig, effectiveCapabilities } from '../src/main/config.js';
+import { describe, expect, it, vi } from 'vitest';
+const availability = vi.hoisted(() => ({ available: false }));
+vi.mock('../src/main/computer/linux-availability.js', () => ({ linuxNativeAvailable: () => availability.available }));
+import { defaultConfig, effectiveCapabilities, getConfig } from '../src/main/config.js';
 import {
   capabilitiesForPlatform,
   desktopAutomationSupported,
   hostPlatformInfo,
+  hostMarksCompatibility,
   macOSDesktopAutomationSupported
 } from '../src/main/platform.js';
 import { surfaceIsUseful } from '../src/main/mcp/surfaces.js';
@@ -43,7 +46,7 @@ describe('cross-platform product surface', () => {
     expect(surfaceIsUseful('desktop', switchedOn.capabilities, 'darwin', '21.4.0')).toBe(true);
   });
 
-  it('keeps Core and extension browser control usable on Linux without native desktop input', () => {
+  it('keeps Core and extension browser control usable alongside native Linux desktop input', () => {
     const config = defaultConfig('linux');
     expect(config.capabilities).toMatchObject({
       browse: true,
@@ -64,7 +67,7 @@ describe('cross-platform product surface', () => {
     expect(surfaceIsUseful('desktop', allCapabilities(), 'linux')).toBe(true);
   });
 
-  it('keeps Linux clipboard grants and browser capabilities without native desktop automation', () => {
+  it('keeps Linux clipboard grants and browser capabilities alongside native desktop tools', () => {
     const stored = allCapabilities();
     const config = { ...defaultConfig('linux'), capabilities: stored };
     const live = effectiveCapabilities(config, 'linux');
@@ -93,6 +96,47 @@ describe('cross-platform product surface', () => {
     expect(hostPlatformInfo('linux')).toEqual({ family: 'linux', name: 'Linux', desktopAutomation: false });
     expect(desktopAutomationSupported('freebsd')).toBe(false);
     expect(capabilitiesForPlatform(allCapabilities(), 'win32')).toEqual(allCapabilities());
+  });
+
+  it('projects native Linux tools only when X11 backend is reachable, preserving browser and clipboard', () => {
+    const ui = getConfig().ui, prior = ui.linuxDesktopEnabled;
+    const caps = allCapabilities();
+    try {
+      ui.linuxDesktopEnabled = false;
+      availability.available = false;
+      expect(desktopAutomationSupported('linux')).toBe(false);
+      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_observe');
+      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_act');
+      expect(desktopToolNames(caps, 'linux')).toContain('browser_tabs');
+      expect(desktopToolNames(caps, 'linux')).toContain('read_clipboard');
+      availability.available = true;
+      expect(hostPlatformInfo('linux').desktopAutomation).toBe(true);
+      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_observe');
+      ui.linuxDesktopEnabled = true;
+      expect(desktopToolNames(caps, 'linux')).toContain('linux_observe');
+      expect(desktopToolNames(caps, 'linux')).toContain('linux_act');
+    } finally { availability.available = false; ui.linuxDesktopEnabled = prior; }
+  });
+
+  it('reports X11 unavailable in Settings when the actual XTest backend is absent', () => {
+    if (process.platform !== 'linux') return;
+    vi.stubEnv('XDG_SESSION_TYPE', 'x11');
+    vi.stubEnv('WAYLAND_DISPLAY', '');
+    vi.stubEnv('DISPLAY', ':77');
+    availability.available = false;
+    try {
+      const missing = hostMarksCompatibility()['linux-screen-input'];
+      expect(missing.status).toBe('unavailable');
+      expect(missing.reason).toMatch(/XTest.*python3.*xwd.*ffmpeg/);
+      availability.available = true;
+      expect(hostMarksCompatibility()['linux-screen-input'].status).not.toBe('unavailable');
+      vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
+      availability.available = false;
+      expect(hostMarksCompatibility()['linux-screen-input'].reason).toMatch(/Wayland.*portal/);
+    } finally {
+      availability.available = false;
+      vi.unstubAllEnvs();
+    }
   });
 
   it('keeps the macOS 12.3 native-helper floor separate from the Core app floor', () => {

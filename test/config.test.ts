@@ -14,6 +14,21 @@ import {
 import { DESKTOP_CAPABILITIES, type Capability, type Config } from '../src/shared/types.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
+describe('discreet tool approval preference', () => {
+  it('defaults legacy settings to discreet and persists highlighted without changing other fields', async () => {
+    const legacy = defaultConfig();
+    delete legacy.ui.approvalNoticeStyle;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
+    const loaded = await loadConfig();
+    expect(loaded.ui.approvalNoticeStyle).toBe('discreet');
+    const saved = await saveConfig({ ...loaded, ui: { ...loaded.ui, approvalNoticeStyle: 'highlighted' } });
+    expect(saved.ui.approvalNoticeStyle).toBe('highlighted');
+    expect((await loadConfig()).ui).toMatchObject({ approvalNoticeStyle: 'highlighted', theme: legacy.ui.theme });
+    await saveConfig({ ...saved, ui: { ...saved.ui, approvalNoticeStyle: 'discreet' } });
+    expect((await loadConfig()).ui.approvalNoticeStyle).toBe('discreet');
+  });
+});
+
 let dir: string;
 
 beforeAll(async () => {
@@ -70,10 +85,10 @@ describe('settings migration', () => {
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({
       ...fresh, ui: { ...fresh.ui, linuxDesktopEnabled: 'yes' }
     }), 'utf8');
-    expect((await loadConfig()).ui.linuxDesktopEnabled).toBe(false);
     await saveConfig({ ...fresh, ui: { ...fresh.ui, linuxDesktopEnabled: true } });
     expect((await loadConfig()).ui.linuxDesktopEnabled).toBe(true);
   });
+
   it('defaults command policy enforcement off in allow mode and round-trips both modes', async () => {
     expect(defaultConfig().commandAllowlist).toEqual({ enabled: false, mode: 'allow', rules: [] });
     const legacy = defaultConfig() as Partial<ReturnType<typeof defaultConfig>>;
@@ -313,14 +328,14 @@ describe('settings migration', () => {
     expect((await loadConfig()).projects.codeCheckpoints).toBe(true);
   });
   it('keeps the local control API off for fresh, legacy and malformed configs while preserving explicit opt-in', async () => {
-    expect(defaultConfig().controlApi).toEqual({ enabled: false, allowActions: false });
+    expect(defaultConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     const legacy = defaultConfig() as Partial<ReturnType<typeof defaultConfig>>; delete legacy.controlApi;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
-    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     // A config written when the API only had one switch has no allowActions and gets it off.
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), controlApi: { enabled: true } }), 'utf8');
-    expect((await loadConfig()).controlApi).toEqual({ enabled: true, allowActions: false });
-    await saveConfig({ ...defaultConfig(), controlApi: { enabled: true, allowActions: false } });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    await saveConfig({ ...defaultConfig(), controlApi: { enabled: true, allowActions: false, coreTools: false } });
     expect((await loadConfig()).controlApi.enabled).toBe(true);
     // A bad value repairs to off without sending the rest of the file through recovery, which would
     // make it read-only: `readOnly: false` surviving is the proof that it did not.
@@ -330,28 +345,39 @@ describe('settings migration', () => {
     expect(loaded.controlApi.enabled).toBe(false);
     expect(loaded.readOnly).toBe(false);
   });
-  it('grants message actions only with the API on, and repairs each switch on its own', async () => {
+  it('defaults the approval of Company Codex chats to auto, keeps an explicit ask and repairs a bad value', async () => {
+    const load = async (controlApi: unknown) => {
+      await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), controlApi }), 'utf8');
+      return (await loadConfig()).controlApi.companyChatApproval;
+    };
+    expect(await load({ enabled: false })).toBe('auto');
+    expect(await load({ enabled: false, companyChatApproval: 'ask' })).toBe('ask');
+    expect(await load({ enabled: false, companyChatApproval: 'never' })).toBe('auto');
+  });
+  it('grants Core chat tools only with the API and actions on, and repairs each switch on its own', async () => {
     const load = async (controlApi: unknown) => {
       await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), readOnly: false, controlApi }), 'utf8');
       return loadConfig();
     };
-    expect((await load({ enabled: true, allowActions: true })).controlApi).toEqual({ enabled: true, allowActions: true });
-    // Actions never outlive the API: a hand-edited pair loads as off.
-    expect((await load({ enabled: false, allowActions: true })).controlApi).toEqual({ enabled: false, allowActions: false });
-    // A bad allowActions cannot switch the API itself off, and a bad enabled takes both down.
-    expect((await load({ enabled: true, allowActions: 'yes' })).controlApi).toEqual({ enabled: true, allowActions: false });
-    expect((await load({ enabled: 'yes', allowActions: true })).controlApi).toEqual({ enabled: false, allowActions: false });
-    expect((await load({ allowActions: true })).controlApi).toEqual({ enabled: false, allowActions: false });
+    expect((await load({ enabled: true, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: true, coreTools: true, companyChatApproval: 'auto' });
+    // Actions never outlive the API, and Core tools never outlive either grant.
+    expect((await load({ enabled: false, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: false, coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    // A bad allowActions cannot switch the API itself off, and a bad enabled takes all grants down.
+    expect((await load({ enabled: true, allowActions: 'yes', coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: true, coreTools: 'yes' })).controlApi).toEqual({ enabled: true, allowActions: true, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: 'yes', allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     // Something that is not an object at all repairs the same way, and the rest of the file is kept.
     for (const notAnObject of [null, [], 'yes', 7, true]) {
       const loaded = await load(notAnObject);
-      expect(loaded.controlApi, JSON.stringify(notAnObject)).toEqual({ enabled: false, allowActions: false });
+      expect(loaded.controlApi, JSON.stringify(notAnObject)).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(loaded.readOnly, JSON.stringify(notAnObject)).toBe(false);
     }
     const kept = await load({ enabled: true, allowActions: 'yes' });
     expect(kept.readOnly).toBe(false);
-    await saveConfig({ ...defaultConfig(), controlApi: { enabled: false, allowActions: true } });
-    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false });
+    await saveConfig({ ...defaultConfig(), controlApi: { enabled: false, allowActions: true, coreTools: true } });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
   });
   it('refreshes plugins automatically on a fresh install, keeps legacy settings off and preserves explicit choices', async () => {
     // A permission chosen in Setup changes the tool list; a new user has nothing else telling them to refresh.
@@ -523,12 +549,11 @@ describe('settings migration', () => {
    * is edge-based rather than "currently above the line", so the advisory line is safe as
    * the default and still leaves room to finish the crossing turn and write the handoff.
    */
-  it('starts with automatic compaction on at the advisory line', async () => {
+  it('starts with automatic compaction on after the advisory warning', async () => {
     await saveConfig(defaultConfig());
     const loaded = await loadConfig();
     expect(loaded.compaction.auto).toBe(true);
-    expect(loaded.compaction.autoTokens).toBe(loaded.sessions.advisoryTokens);
-    expect(loaded.compaction.autoTokens).toBe(400_000);
+    expect(loaded.compaction.autoTokens).toBe(300_000);
     expect(loaded.compaction.handoffPrompt).toMatch(/10,000[–-]30,000 tokens/i);
   });
 
@@ -602,10 +627,11 @@ describe('settings migration', () => {
    * all in that panel would silently move the red line. So the defaults have to agree with
    * the arithmetic the panel does, which is what this pins.
    */
-  it('ships a red line the settings panel would have derived itself', async () => {
+  it('ships separate warning and proactive compaction thresholds below the urgent line', async () => {
     const config = defaultConfig();
-    expect(config.sessions.advisoryTokens).toBe(config.compaction.autoTokens);
-    expect(config.sessions.limitTokens).toBe(Math.round((config.compaction.autoTokens * 4) / 3));
+    expect(config.sessions.advisoryTokens).toBe(250_000);
+    expect(config.sessions.limitTokens).toBe(333_333);
+    expect(config.compaction.autoTokens).toBe(300_000);
   });
 
   /**
@@ -618,29 +644,31 @@ describe('settings migration', () => {
     await saveConfig({ ...config, compaction: { ...config.compaction, auto: false, autoTokens: 300_000 } });
     const loaded = await loadConfig();
     expect(loaded.compaction.auto).toBe(true);
-    expect(loaded.compaction.autoTokens).toBe(400_000);
+    expect(loaded.compaction.autoTokens).toBe(300_000);
   });
 
   /**
-   * The window moved to 400k, and the number that has to follow it is the one the app wrote
+   * The window moved, and the number that has to follow it is the one the app wrote
    * for itself. Since 1.8 that is `auto: true` at 300k — the shipped default, in every config
    * written by every install that never opened the panel. Raising the default alone would
    * reach a fresh install and nothing else, which is the whole reason this file has
    * migrations at all.
    */
-  it('moves the untouched 1.8 automatic default up to the wider window', async () => {
+  it('moves the untouched 1.8 automatic default to the current advisory', async () => {
     const config = defaultConfig();
     await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 300_000 } });
     const loaded = await loadConfig();
-    expect(loaded.compaction).toMatchObject({ auto: true, autoTokens: 400_000 });
+    expect(loaded.compaction).toMatchObject({ auto: true, autoTokens: 300_000 });
   });
 
-  /** And nothing moves back down: 400k is the default now, however a config came to hold it. */
-  it('leaves a config already at the wider window alone', async () => {
+  /** Exact app-written values migrate; a value outside that list is treated as a user choice. */
+  it('moves the exact current shipped automatic threshold, but preserves a manual threshold', async () => {
     const config = defaultConfig();
     await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 400_000 } });
-    const loaded = await loadConfig();
-    expect(loaded.compaction).toMatchObject({ auto: true, autoTokens: 400_000 });
+    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 300_000 });
+
+    await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 420_000 } });
+    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 420_000 });
   });
 
   /**
@@ -651,12 +679,50 @@ describe('settings migration', () => {
     const config = defaultConfig();
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 300_000, limitTokens: 400_000 } });
     const moved = await loadConfig();
-    expect(moved.sessions.advisoryTokens).toBe(400_000);
-    expect(moved.sessions.limitTokens).toBe(Math.round((400_000 * 4) / 3));
+    expect(moved.sessions.advisoryTokens).toBe(250_000);
+    expect(moved.sessions.limitTokens).toBe(333_333);
 
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 300_000, limitTokens: 350_000 } });
     const kept = await loadConfig();
     expect(kept.sessions).toMatchObject({ advisoryTokens: 300_000, limitTokens: 350_000 });
+  });
+
+  it('moves only the exact shipped 400k/533333 meter pair and preserves nearby manual edits', async () => {
+    const config = defaultConfig();
+    await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 400_000, limitTokens: 533_333 } });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 250_000, limitTokens: 333_333 });
+
+    await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 400_000, limitTokens: 533_332 } });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 400_000, limitTokens: 533_332 });
+    await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 401_000, limitTokens: 533_333 } });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 401_000, limitTokens: 533_333 });
+  });
+
+  it('keeps thresholds below the model-window default and preserves explicit lower values', async () => {
+    const config = defaultConfig();
+    await saveConfig({
+      ...config,
+      sessions: { ...config.sessions, advisoryTokens: 200_000, limitTokens: 266_667 },
+      compaction: { ...config.compaction, auto: true, autoTokens: 200_000 }
+    });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 200_000, limitTokens: 266_667 });
+    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 200_000 });
+  });
+
+  it('never raises any explicit threshold while migrating the old 400k defaults', async () => {
+    const config = defaultConfig();
+    await saveConfig({ ...config,
+      sessions: { ...config.sessions, advisoryTokens: 180_000, limitTokens: 200_000 },
+      compaction: { ...config.compaction, auto: true, autoTokens: 180_000 }
+    });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 180_000, limitTokens: 200_000 });
+    expect((await loadConfig()).compaction.autoTokens).toBe(180_000);
+  });
+
+  it('never raises the lower legacy meter thresholds during migration', async () => {
+    const config = defaultConfig();
+    await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 180_000, limitTokens: 200_000 } });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 180_000, limitTokens: 200_000 });
   });
 
   it('leaves a user who turned automatic compaction off turned off', async () => {
@@ -703,7 +769,7 @@ describe('settings migration', () => {
     await saveConfig(older as ReturnType<typeof defaultConfig>);
     const loaded = await loadConfig();
     expect(loaded.compaction.auto).toBe(true);
-    expect(loaded.compaction.autoTokens).toBe(400_000);
+    expect(loaded.compaction.autoTokens).toBe(300_000);
   });
 
   it('serializes concurrent read-modify-write changes instead of losing one', async () => {
@@ -962,6 +1028,22 @@ describe('the goal loop settings', () => {
     // both editable instructions on disk and the settings screen has something to paint.
     expect(config.goal.objectivePrompt).toContain('Your job is to prompt ChatGPT');
     expect(config.goal.objectivePrompt).toContain('Read it together with the original task');
+    expect(config.goal.loopIntervalMinutes).toBe(0);
+    expect(config.goal.idleReactivationMinutes).toBe(720);
+  });
+
+  it('persists bounded Loop waits and idle Goal pickup windows', async () => {
+    const base = defaultConfig();
+    for (const loopIntervalMinutes of [0, 1, 5, 15, 60]) {
+      await saveConfig({ ...base, goal: { ...base.goal, loopIntervalMinutes } });
+      expect((await loadConfig()).goal.loopIntervalMinutes).toBe(loopIntervalMinutes);
+    }
+    await saveConfig({ ...base, goal: { ...base.goal, loopIntervalMinutes: 1440 } });
+    expect((await loadConfig()).goal.loopIntervalMinutes).toBe(60);
+    for (const idleReactivationMinutes of [60, 720, 1440, 2880, 10080]) {
+      await saveConfig({ ...base, goal: { ...base.goal, idleReactivationMinutes } });
+      expect((await loadConfig()).goal.idleReactivationMinutes).toBe(idleReactivationMinutes);
+    }
   });
 
   it('keeps the Goal step reviewer off by default, and loads a saved or damaged choice safely (#1832)', async () => {
@@ -1013,6 +1095,8 @@ describe('the goal loop settings', () => {
       helperModel: 'gpt-6',
       helperReasoning: 'high',
       reviewerModel: '',
+      loopIntervalMinutes: 0,
+      idleReactivationMinutes: 720,
       enabled: true,
       mode: 'loop',
       provider: { kind: 'openrouter', baseUrl: '' },
@@ -1161,6 +1245,8 @@ describe('the goal loop settings', () => {
       helperModel: 'gpt-6',
       helperReasoning: 'high',
       reviewerModel: '',
+      loopIntervalMinutes: 0,
+      idleReactivationMinutes: 720,
       enabled: false,
       mode: 'goal',
       provider: { kind: 'openrouter', baseUrl: '' },

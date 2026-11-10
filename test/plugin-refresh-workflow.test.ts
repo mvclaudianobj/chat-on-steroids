@@ -285,6 +285,7 @@ function nativeInstalledWorkflow(appId: string | null = null, observeOnly = true
   const context = vm.createContext({ URL, setTimeout, clearTimeout, setInterval, clearInterval, pageViewChecks: checks,
     MutationObserver: dom.window.MutationObserver, document: dom.window.document,
     alive: true, generating: false, epoch: 1, ask, location, history: { replaceState: replace },
+    connectorNames: () => ['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins'],
     t: (_key: string, fallback: string) => fallback,
     CLF_DOM: { generating: () => false, pluginManagementIdle: () => true, pluginInstalledButtons: installed, pluginRefreshView: view } });
   vm.runInContext(`${section}\n${realWait ? '' : 'waitPageView = async (read, current) => current() ? read() : null;'} globalThis.run = refreshManagedPlugin;`, context);

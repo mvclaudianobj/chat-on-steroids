@@ -21,8 +21,18 @@ export interface ApprovalCardView {
   id: string;
   lines: string[];
   allow: boolean;
+  /** Page-supplied complete, bounded raw words; never render or persist without redaction. */
+  raw?: string;
+  complete?: boolean;
+  /** Human Allow already filed for this unresolved consent episode. */
+  awaitingConfirmation?: boolean;
   answer: { choice: 'allow' | 'deny'; outcome: 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired' | null } | null;
+  /** Approve-until-confirmed progress: the same approval is being re-applied to an identical card. */
+  retry?: { attempt: number; max: number; state: 'retrying' | 'confirmed' | 'failed' };
 }
+
+/** A CEO/held notice target projected from the existing approval wait ledger. */
+export interface ApprovalNoticeChat { conversationId: string; sessionId: string; cardId: string | null }
 
 /** A click acknowledgement is not a host acceptance receipt. Keep watching that card. */
 export function hostApprovalAttemptFailed(view: ApprovalCardView | null): boolean {

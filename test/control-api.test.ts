@@ -145,7 +145,7 @@ describe('local control API listener', () => {
     const health = await request(port, '/v1/health', { headers: auth });
     expect(health.body).toMatchObject({
       protocol: 1,
-      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models']
+      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview']
     });
   });
 
@@ -157,7 +157,8 @@ describe('local control API listener', () => {
     expect(status.body).toMatchObject({
       connection: { state: 'disconnected' },
       bridge: { running: false },
-      toolCalls: { running: 0, inFlightMcpRequests: 0 }
+      toolCalls: { running: 0, inFlightMcpRequests: 0 },
+      automations: { activeCount: 0, total: 0 }
     });
     expect(JSON.stringify(status.body)).not.toContain(token);
   });
@@ -237,7 +238,8 @@ describe('status projection', () => {
       bridge,
       plugins,
       update,
-      toolCalls: { running: 1, settling: 0, inFlight: 1, inFlightMcpRequests: 2 }
+      toolCalls: { running: 1, settling: 0, inFlight: 1, inFlightMcpRequests: 2 },
+      automations: { activeCount: 2, total: 3 }
     });
     const text = JSON.stringify(projected);
     for (const secret of [secretPath, 'plugin-secret-value', pluginConfigSecret, 'C:\\\\private', `sk-${'a'.repeat(24)}`]) {
@@ -252,5 +254,6 @@ describe('status projection', () => {
     ]);
     expect(projected.update).toEqual(update);
     expect(projected.toolCalls).toEqual({ running: 1, settling: 0, inFlight: 1, inFlightMcpRequests: 2 });
+    expect(projected.automations).toEqual({ activeCount: 2, total: 3 });
   });
 });

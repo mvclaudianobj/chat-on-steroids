@@ -33,7 +33,7 @@
 .brain-diagnostic + .brain-diagnostic, .brain-pending-row + .brain-pending-row { border-top: 1px solid var(--line); }
 .brain-pending-row > p { white-space: pre-wrap; overflow-wrap: anywhere; flex: 1 1 240px; margin: 0; }
 .brain-pending-row > div { display: flex; gap: 8px; }
-.brain-approval-banner { position: fixed; z-index: 1200; right: 24px; bottom: 24px; width: min(440px, calc(100vw - 48px)); max-height: 60vh; overflow: auto; padding: 18px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--card); color: var(--ink); box-shadow: 0 16px 60px #0008; }
+.brain-approval-banner { padding: 18px; }
 .brain-approval-banner[hidden] { display: none; }
 .brain-approval-banner > strong { display: block; margin-bottom: 12px; }
 .brain-approval-banner .brain-pending-row > p { max-height: 150px; overflow: auto; }

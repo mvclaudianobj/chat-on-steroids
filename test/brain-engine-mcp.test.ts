@@ -2,9 +2,11 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { expectPrivateMode } from './helpers.js';
 
 const settings = vi.hoisted(() => ({ enginesEnabled: true, askBeforeSaving: true, autoInject: false, chatgptTools: false, apiChatTools: false }));
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => ({ ...settings }) }));
+vi.mock('../src/main/brain/agent-identity.js', () => ({ brainAgentForChat: async () => null, brainAgentKind: () => 'decision' }));
 
 import { configureBrainForTests, brainList, brainSave } from '../src/main/brain/store.js';
 import { brainPendingApprovals, decideBrainSaveApproval, revokeBrainApprovals } from '../src/main/brain/approval.js';
@@ -59,7 +61,7 @@ afterEach(async () => {
 });
 afterAll(() => {
   configureBrainForTests(path.join(tmpdir(), 'marks-brain-unused.sqlite'));
-  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 describe('Brain engine MCP wiring (H1c)', () => {
@@ -69,10 +71,8 @@ describe('Brain engine MCP wiring (H1c)', () => {
     expect(argv).toEqual(['--mcp-config', file, '--allowedTools', 'mcp__chat-marks-brain__memory_search,mcp__chat-marks-brain__memory_save']);
     expect(argv).not.toContain('--strict-mcp-config');
     expect(path.dirname(file)).toBe(path.join(userData, 'brain', 'engine-mcp'));
-    if (process.platform !== 'win32') {
-      expect(statSync(file).mode & 0o777).toBe(0o600);
-      expect(statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
-    }
+    expectPrivateMode(statSync(file), 0o600);
+    expectPrivateMode(statSync(path.dirname(file)), 0o700);
     const config = JSON.parse(readFileSync(file, 'utf8'));
     const server = config.mcpServers['chat-marks-brain'];
     expect(server).toMatchObject({ type: 'http', url: brainMcpTesting.url() });
@@ -210,12 +210,14 @@ describe('Brain engine MCP wiring (H1c)', () => {
     };
     await wireOpenCodeBrain(client, '/work/a');
     await wireOpenCodeBrain(client, '/work/a');
-    expect(calls).toEqual(process.platform === 'win32' ? [] : ['add chat-marks-brain /work/a remote true']);
+    // OpenCode's native MCP wiring is deliberately not offered on Windows.
+    const supported = process.platform !== 'win32';
+    expect(calls).toEqual(supported ? ['add chat-marks-brain /work/a remote true'] : []);
     await stopBrainEngineMcp();
-    expect(calls).toEqual(process.platform === 'win32' ? [] : ['add chat-marks-brain /work/a remote true', 'remove chat-marks-brain /work/a']);
+    expect(calls).toEqual(supported ? ['add chat-marks-brain /work/a remote true', 'remove chat-marks-brain /work/a'] : []);
     settings.enginesEnabled = false;
     await wireOpenCodeBrain(client, '/work/b');
-    expect(calls).toHaveLength(process.platform === 'win32' ? 0 : 2);
+    expect(calls).toHaveLength(supported ? 2 : 0);
   });
 
   it('shows Brain tool rows under one name whichever engine spelled them', () => {

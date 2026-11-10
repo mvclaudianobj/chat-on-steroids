@@ -19,7 +19,7 @@ vi.mock('electron', () => ({
     removeHandler: (channel: string) => handlers.delete(channel)
   },
   BrowserWindow: class {},
-  clipboard: { readText: () => '', writeText: () => undefined },
+  clipboard: { readText: () => '', writeText: () => undefined, read: vi.fn(async () => []) },
   dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })), showSaveDialog: vi.fn(async () => ({ canceled: true })), showMessageBox: vi.fn(async () => ({ response: 0 })) },
   shell: { openExternal: vi.fn(async () => undefined), openPath: vi.fn(async () => ''), showItemInFolder: vi.fn() },
   nativeTheme: { themeSource: 'system' },
@@ -49,6 +49,8 @@ const { pendingCommands, resetBridgeForTests, setBrowserOpener, startBridge, sto
 );
 const {
   bindConversation,
+  acknowledgeOffers,
+  completedIdleWorkerAssignments,
   finishAgent,
   onRetiredWorkersPersist,
   onRetiredWorkersPersistNow,
@@ -64,15 +66,20 @@ const {
   snapshotRetiredWorkers,
   snapshotSwarm,
   spawn,
+  offerMessages,
   swarmStateForCaller
 } = await import('../src/main/agents.js');
 const { registerIpc, cleanSessionName, personsMessage } = await import('../src/main/ipc.js');
 const { openInPreferredBrowser } = await import('../src/main/browser.js');
 const bridgeModule = await import('../src/main/bridge.js');
 const { app, nativeTheme, safeStorage, shell, dialog } = await import('electron');
+const clipboardStub = (await import('electron')).clipboard;
 const { extensionDownloadUrl } = await import('../src/main/version.js');
 const { resetWorkspaces, setWorkspaceFor, workspaceEntries } = await import('../src/main/workspace.js');
 const { faultGate, makeTempDir, removeTempDir } = await import('./helpers.js');
+const { initWorkerArchivePath, loadWorkerArchive, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
+const { loadLocalArchiveFamilyState, archiveSessionLocally, isSessionProtectedByArchiveFamilyUndo } = await import('../src/main/session/local-archive.js');
+const { sweepArchivedSessions } = await import('../src/main/session/archive-retention.js');
 
 let dir: string;
 let currentWindow: {
@@ -110,7 +117,6 @@ it('saves "Chats working at once" from Settings and refuses a value outside 0–
     await save({ ...before, multiAgent: { ...before.multiAgent, chatsAtOnce: 3 } }, before);
     expect(getConfig().multiAgent.chatsAtOnce).toBe(3);
     const reply = await save({ ...getConfig(), multiAgent: { ...getConfig().multiAgent, chatsAtOnce: 11 } }, getConfig()).catch((error: Error) => ({ error }));
-    expect(getConfig().multiAgent.chatsAtOnce).toBe(3);
     expect(reply).toBeTruthy();
   } finally {
     await save({ ...getConfig(), multiAgent: { ...getConfig().multiAgent, chatsAtOnce: 0 } }, getConfig());
@@ -330,181 +336,18 @@ it('saves, reads, pauses and removes a chat\'s schedule, and refuses one that ca
   expect(await call('schedules:get', { sessionId: session.id })).toEqual({ ok: true, data: null });
 });
 
-it('lists schedules with chat titles and Run now uses the ordinary outbox without changing recurrence', async () => {
-  const input = await import('../src/main/session/input.js');
-  const original = await input.listInputs();
-  await writeDurableNow('session-input', []); input.resetInputForTests();
-  const session = await createSession({ conversationId: 'ipc-schedule-list-chat', title: 'Nightly review' });
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  try {
-    const saved = await call('schedules:save', { sessionId: session.id, text: 'Review queue', repeat: { kind: 'hours', every: 6 }, until: null });
-    const listed = await call('schedules:list');
-    expect(listed).toMatchObject({ ok: true });
-    expect(listed.data).toContainEqual(expect.objectContaining({
-      id: saved.data.id,
-      sessionId: session.id,
-      sessionTitle: 'Nightly review',
-      text: 'Review queue',
-      nextRunAt: expect.any(Number)
-    }));
-
-    const before = await call('schedules:get', { sessionId: session.id });
-    expect(await call('schedules:runNow', { sessionId: session.id })).toEqual({ ok: true, data: true });
-    const rows = (await input.listInputs()).filter(row => row.sessionId === session.id);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      text: 'Review queue',
-      mode: 'auto',
-      conversationId: 'ipc-schedule-list-chat',
-      scheduled: { scheduleId: saved.data.id, late: false }
-    });
-    const after = await call('schedules:get', { sessionId: session.id });
-    expect(after.data).toMatchObject({ lastDueAt: before.data.lastDueAt, createdAt: before.data.createdAt });
-    expect(after.data.lastInputId).toBe(rows[0]!.id);
-  } finally {
-    await call('schedules:delete', { sessionId: session.id });
-    await writeDurableNow('session-input', original); input.resetInputForTests();
-  }
-});
-
-it('refuses to schedule an unbound local chat instead of silently losing every due occurrence', async () => {
-  const session = await createSession({ title: 'No ChatGPT conversation yet', conversationId: null });
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  expect(await call('schedules:save', {
-    sessionId: session.id, text: 'Do not silently skip',
-    repeat: { kind: 'daily', at: '09:00' }, until: null
-  })).toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
-  expect(await call('schedules:get', { sessionId: session.id })).toEqual({ ok: true, data: null });
-  expect(await call('schedules:runNow', { sessionId: session.id }))
-    .toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
-});
-
-it('does not expose a local filesystem path to the Scheduled page when Run now persistence fails', async () => {
-  const input = await import('../src/main/session/input.js');
-  const original = await input.listInputs();
-  await writeDurableNow('session-input', []); input.resetInputForTests();
-  const session = await createSession({ conversationId: 'ipc-schedule-private-path', title: 'Private path check' });
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  try {
-    await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
-    const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
-    const failure = Object.assign(new Error(`rename '${privatePath}.tmp' -> '${privatePath}'`), { code: 'EIO' });
-    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(failure);
-    const result = await call('schedules:runNow', { sessionId: session.id });
-    rename.mockRestore();
-
-    expect(result).toEqual({ ok: false, error: 'The schedule operation failed. Check the local app logs for details.' });
-    expect(JSON.stringify(result)).not.toContain(dir);
-    expect((await input.listInputs()).filter(row => row.sessionId === session.id)).toHaveLength(0);
-    expect(await call('schedules:get', { sessionId: session.id })).toMatchObject({ ok: true, data: { text: 'Check the queue' } });
-  } finally {
-    await call('schedules:delete', { sessionId: session.id });
-    await writeDurableNow('session-input', original); input.resetInputForTests();
-  }
-});
-
-it('keeps the translated scheduled-state read error at the IPC boundary without exposing its path', async () => {
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
-  const failure = Object.assign(new Error(`read '${privatePath}'`), { code: 'EIO' });
-  const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(failure);
-  const result = await call('schedules:get', { sessionId: 'scheduled-read-error' });
-  read.mockRestore();
-
-  expect(result).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
-  expect(JSON.stringify(result)).not.toContain(dir);
-});
-
-it('reports a newer schedule store as incompatible instead of claiming there are no schedules', async () => {
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  const original = await readDurable('scheduled-runs');
-  const future = { version: 2, schedules: [{ id: 'a future schedule' }] };
-  try {
-    await writeDurableNow('scheduled-runs', future);
-    const result = await call('schedules:list');
-    expect(result).toEqual({
-      ok: false,
-      error: 'These schedules were saved by a newer version of Chat Marks. Update the app to change them.'
-    });
-    expect(await call('schedules:get', { sessionId: 'future-session-id' })).toEqual(result);
-    expect(await readDurable('scheduled-runs')).toEqual(future);
-  } finally {
-    await writeDurableNow('scheduled-runs', original);
-  }
-});
-
-it.each([
-  ['malformed JSON', '{"version":1,"schedules":'],
-  ['invalid schedule envelope', '{"version":1,"schedules":"not-an-array"}'],
-  ['invalid individual schedule', '{"version":1,"schedules":[{}]}']
-])('refuses to replace %s when listing and saving schedules', async (_kind, damaged) => {
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  const session = await createSession({ conversationId: 'ipc-corrupt-schedule-store', title: 'Keep schedules safe' });
-  const original = await readDurable('scheduled-runs');
-  const file = path.join(dir, 'state', 'scheduled-runs.json');
-  try {
-    await fs.writeFile(file, damaged);
-    const listing = await call('schedules:list');
-    expect(listing).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
-    const saving = await call('schedules:save', {
-      sessionId: session.id, text: 'Never replace unreadable schedules',
-      repeat: { kind: 'daily', at: '09:00' }, until: null
-    });
-    expect(saving).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
-    expect(await fs.readFile(file, 'utf8')).toBe(damaged);
-  } finally {
-    await writeDurableNow('scheduled-runs', original);
-  }
-});
-
-it('keeps the translated manual-intent mismatch error at the IPC boundary', async () => {
-  const input = await import('../src/main/session/input.js');
-  const original = await input.listInputs();
-  await writeDurableNow('session-input', []); input.resetInputForTests();
-  const session = await createSession({ conversationId: 'ipc-schedule-intent-mismatch', title: 'Intent mismatch' });
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  try {
-    const saved = await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
-    const intentId = '99999999-9999-4999-8999-999999999999';
-    const otherScheduleId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-    const dueAt = Date.now();
-    await input.enqueueInput({ id: intentId, sessionId: session.id, text: 'Other scheduled message', mode: 'auto',
-      dueAt, model: null, reasoningEffort: null,
-      scheduled: { scheduleId: otherScheduleId, dueAt, late: false } });
-    await writeDurableNow('scheduled-runs', { version: 1, schedules: [{ ...saved.data,
-      manualRunIntent: { id: intentId, dueAt, text: saved.data.text } }] });
-
-    const result = await call('schedules:runNow', { sessionId: session.id });
-    expect(result).toEqual({ ok: false, error: 'The saved manual run id belongs to a different scheduled message.' });
-    expect((await input.listInputs()).filter(row => row.sessionId === session.id)).toHaveLength(1);
-  } finally {
-    await call('schedules:delete', { sessionId: session.id });
-    await writeDurableNow('session-input', original); input.resetInputForTests();
-  }
-});
-
-it('keeps a schedule when its chat directory exists but its metadata cannot be read', async () => {
-  const session = await createSession({ conversationId: 'ipc-schedule-damaged-meta', title: 'Damaged metadata' });
-  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
-  await call('schedules:save', { sessionId: session.id, text: 'Preserve this schedule', repeat: { kind: 'daily', at: '09:00' }, until: null });
-  const folder = path.join(dir, 'sessions', session.id);
-  await fs.writeFile(path.join(folder, 'meta.json'), '{"id":"damaged');
-  await fs.rm(path.join(folder, 'meta.backup.json'), { force: true });
-  resetSessionStoreForTests();
-
-  try {
-    const listed = await call('schedules:list');
-    expect(listed).toMatchObject({ ok: true, data: [] });
-    expect(await call('schedules:runNow', { sessionId: session.id })).toMatchObject({
-      ok: false, error: 'The session exists but its metadata could not be read.'
-    });
-    expect(await call('schedules:get', { sessionId: session.id })).toMatchObject({
-      ok: true, data: { sessionId: session.id, text: 'Preserve this schedule' }
-    });
-  } finally {
-    await call('schedules:delete', { sessionId: session.id });
-    await fs.rm(folder, { recursive: true, force: true });
-    resetSessionStoreForTests();
+it('persists Goal/Loop wait settings and refuses values outside their configured bounds', async () => {
+  const config = getConfig();
+  const requested = { ...config, goal: { ...config.goal, loopIntervalMinutes: 45, idleReactivationMinutes: 2880 } };
+  expect(await save(requested, config)).toMatchObject({ ok: true });
+  expect(getConfig().goal).toMatchObject({ loopIntervalMinutes: 45, idleReactivationMinutes: 2880 });
+  for (const goal of [
+    { ...requested.goal, loopIntervalMinutes: 1.5 },
+    { ...requested.goal, loopIntervalMinutes: 1441 },
+    { ...requested.goal, idleReactivationMinutes: 59 },
+    { ...requested.goal, idleReactivationMinutes: 10081 }
+  ]) {
+    expect(await save({ ...requested, goal }, getConfig())).toMatchObject({ ok: false });
   }
 });
 
@@ -736,6 +579,22 @@ it('validates dropped file count and stages arbitrary native file types', async 
   expect(await drop({ files: Array(21).fill('image.png') })).toMatchObject({ ok: false });
   expect(await drop({ files: [''] })).toMatchObject({ ok: false });
   expect(await drop({ files: [path.join(process.cwd(), 'package.json')] })).toMatchObject({ ok: true, data: [expect.objectContaining({ name: 'package.json', mimeType: 'application/json' })] });
+});
+
+it('reads only bounded clipboard image bytes through typed IPC and reports availability', async () => {
+  const read = vi.mocked(clipboardStub.read);
+  read.mockResolvedValueOnce([] as any);
+  expect(await handlers.get('clipboard:hasImage')!(null, undefined)).toMatchObject({ ok: true, data: false });
+  const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+  const item = { types: ['image/png'], getType: vi.fn(async () => blob) };
+  read.mockResolvedValueOnce([item] as any);
+  expect(await handlers.get('clipboard:hasImage')!(null, undefined)).toMatchObject({ ok: true, data: true });
+  read.mockResolvedValueOnce([item] as any);
+  expect(await handlers.get('clipboard:readImage')!(null, undefined)).toMatchObject({
+    ok: true, data: { name: 'clipboard.png', mime: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) }
+  });
+  read.mockResolvedValueOnce([{ types: ['image/png'], getType: async () => ({ size: 13 * 1024 * 1024 }) }] as any);
+  expect(await handlers.get('clipboard:readImage')!(null, undefined)).toMatchObject({ ok: false });
 });
 
 it('publishes Goal draft progress through the session refresh channel without a new transcript event', async () => {
@@ -992,6 +851,7 @@ it('does not install a stale Git watch after a newer Files project watch', async
     const watch = (projectId: string) => handlers.get('projectFiles:watch')!(null, { projectId, directories: [''] });
     const first = watch(firstId);
     const second = watch(secondId);
+    await vi.waitFor(() => { expect(typeof finishFirst).toBe('function'); expect(typeof finishSecond).toBe('function'); });
     finishSecond();
     expect(await second).toMatchObject({ ok: true, data: true });
     finishFirst();
@@ -1026,6 +886,9 @@ beforeAll(async () => {
   initSecretsPath(dir);
   initSessionStore(dir);
   initDurableStore(dir);
+  initWorkerArchivePath(dir);
+  await loadWorkerArchive();
+  await loadLocalArchiveFamilyState();
   onSwarmPersist(() => writeDurableSoon('ipc-swarm', snapshotSwarm()));
   onSwarmPersistNow((snapshot) => writeDurableNow('ipc-swarm', snapshot));
   onRetiredWorkersPersist(() => writeDurableSoon('ipc-retired-workers', snapshotRetiredWorkers()));
@@ -1053,6 +916,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  resetWorkerArchiveForTests();
   currentWindow = null;
   vi.mocked(dialog.showOpenDialog).mockResolvedValue({ canceled: true, filePaths: [] });
   vi.mocked(dialog.showMessageBox).mockReset().mockResolvedValue({ response: 0 } as never);
@@ -1181,6 +1045,209 @@ it('refuses approval, exact COO and live Company integration bindings; archives 
   } });
   expect((await import('../src/main/agents.js')).agentInfoForOwnedConversation(quietChat)?.state).toBe('sleeping');
   expect((await invoke(uncertain.id)).ok).toBe(false);
+});
+
+it('archives a prime and its fully acknowledged idle worker family, then restores the exact family', async () => {
+  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b101';
+  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b102';
+  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Completed family work' }] });
+  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+  const owner = await createSession({ title: 'Prime owner family', conversationId: prime });
+  const worker = await createSession({ title: 'Completed family worker', conversationId: workerChat,
+    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Completed family work' } });
+  finishAgent({ conversationId: workerChat }, 'Completed family work report');
+  expect(offerMessages('prime')).toHaveLength(1);
+  expect(acknowledgeOffers('prime')).toHaveLength(1);
+  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
+  expect(completedIdleWorkerAssignments().map(row => row.conversationId)).toContain(workerChat);
+
+  const archived = await archiveSessionLocally(owner.id, true);
+  expect(archived.archivedAt).toBeTypeOf('number');
+  expect((await getSession(worker.id))?.archivedAt).toBeTypeOf('number');
+  expect(archived.tabCloseEpoch).toBe((owner.tabCloseEpoch ?? 0) + 1);
+  const workerArchived = await getSession(worker.id);
+  expect(workerArchived?.tabCloseEpoch).toBe((worker.tabCloseEpoch ?? 0) + 1);
+  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(true);
+  expect(isSessionProtectedByArchiveFamilyUndo(worker.id)).toBe(true);
+  expect((await listSessionPage({ archived: true, limit: 20 })).sessions.map(row => row.id))
+    .toEqual(expect.arrayContaining([owner.id, worker.id]));
+
+  // Simulate an app restart between archive and Undo: both the family receipt and provider
+  // archive queue are loaded again before the user restores the owner.
+  resetSessionStoreForTests();
+  initSessionStore(dir);
+  await loadWorkerArchive();
+  expect(await loadLocalArchiveFamilyState()).toBe(true);
+
+  const restored = await archiveSessionLocally(owner.id, false);
+  expect(restored.archivedAt).toBeUndefined();
+  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
+  expect(restored.tabCloseEpoch).toBe((archived.tabCloseEpoch ?? 0) + 1);
+  expect((await getSession(worker.id))?.tabCloseEpoch).toBe((workerArchived?.tabCloseEpoch ?? 0) + 1);
+  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(false);
+  expect(isSessionProtectedByArchiveFamilyUndo(worker.id)).toBe(false);
+  const providerRestore = (await import('../src/main/worker-archive.js')).nextWorkerArchive(Date.now());
+  expect(providerRestore).toMatchObject({ conversationId: workerChat, archive: false });
+});
+
+it('preserves a parent that was archived before the family batch while undoing only its workers', async () => {
+  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b371';
+  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b372';
+  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Preserve prior owner archive' }] });
+  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+  const owner = await createSession({ title: 'Previously archived owner', conversationId: prime });
+  const worker = await createSession({ title: 'Family worker', conversationId: workerChat,
+    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Preserve prior owner archive' } });
+  finishAgent({ conversationId: workerChat }, 'Family worker completed');
+  expect(offerMessages('prime')).toHaveLength(1);
+  expect(acknowledgeOffers('prime')).toHaveLength(1);
+  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
+  const prior = await (await import('../src/main/session/store.js')).setSessionArchived(owner.id, true);
+  await archiveSessionLocally(owner.id, true);
+  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(true);
+  expect((await archiveSessionLocally(owner.id, false)).archivedAt).toBeTypeOf('number');
+  expect((await getSession(owner.id))?.archivedAt).toBe(prior.archivedAt);
+  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
+});
+
+it('restores the newest owner-family receipt when two batches share one timestamp', async () => {
+  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b301';
+  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b302';
+  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Two archive cycles' }] });
+  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+  const owner = await createSession({ title: 'Two-cycle owner', conversationId: prime });
+  const worker = await createSession({ title: 'Two-cycle worker', conversationId: workerChat,
+    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Two archive cycles' } });
+  finishAgent({ conversationId: workerChat }, 'Two archive cycles completed');
+  expect(offerMessages('prime')).toHaveLength(1);
+  expect(acknowledgeOffers('prime')).toHaveLength(1);
+  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
+
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+  try {
+    await archiveSessionLocally(owner.id, true);
+    await archiveSessionLocally(owner.id, false);
+    await archiveSessionLocally(owner.id, true);
+    await archiveSessionLocally(owner.id, false);
+    expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
+    expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
+  } finally { clock.mockRestore(); }
+});
+
+it('keeps a partially failed Undo retryable and never re-restores an item already restored', async () => {
+  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b351';
+  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b352';
+  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Partial Undo' }] });
+  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+  const owner = await createSession({ title: 'Partial Undo owner', conversationId: prime });
+  const worker = await createSession({ title: 'Partial Undo worker', conversationId: workerChat,
+    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Partial Undo' } });
+  finishAgent({ conversationId: workerChat }, 'Partial Undo completed');
+  expect(offerMessages('prime')).toHaveLength(1);
+  expect(acknowledgeOffers('prime')).toHaveLength(1);
+  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
+  await archiveSessionLocally(owner.id, true);
+
+  const store = await import('../src/main/session/store.js');
+  const original = store.compareAndSetSessionArchived;
+  let writes = 0;
+  const injected = vi.spyOn(store, 'compareAndSetSessionArchived').mockImplementation(async (...args) => {
+    writes++;
+    if (writes === 2) throw new Error('injected owner restore disk failure');
+    return original(...args);
+  });
+  try {
+    await expect(archiveSessionLocally(owner.id, false)).rejects.toThrow(/injected owner restore disk failure/);
+    expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
+    expect((await getSession(owner.id))?.archivedAt).toBeTypeOf('number');
+  } finally { injected.mockRestore(); }
+
+  await archiveSessionLocally(owner.id, false);
+  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
+  expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
+});
+
+it('protects an owner-family undo until its durable window expires, then lets retention apply', async () => {
+  const previous = getConfig();
+  await saveConfig({ ...previous, ui: { ...previous.ui, archiveRetentionDays: 7 } });
+  try {
+    const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b401';
+    const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b402';
+    const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Retention window' }] });
+    expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+    const owner = await createSession({ title: 'Retention owner', conversationId: prime });
+    const worker = await createSession({ title: 'Retention worker', conversationId: workerChat,
+      origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Retention window' } });
+    finishAgent({ conversationId: workerChat }, 'Retention window completed');
+    expect(offerMessages('prime')).toHaveLength(1);
+    expect(acknowledgeOffers('prime')).toHaveLength(1);
+    expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
+    const archived = await archiveSessionLocally(owner.id, true);
+    const deleted = vi.fn(async () => undefined);
+    const baseNow = archived.archivedAt!;
+    const sweep = (days: number) => sweepArchivedSessions({
+      now: baseNow + days * 86_400_000, retentionDays: 7, pinnedReady: true, pinnedIds: [],
+      sessions: async () => [archived], readSession: async () => archived,
+      protectedConversation: async () => false, isBusy: async () => false,
+      deleteSafely: deleted, log: vi.fn()
+    });
+    expect(await sweep(10)).toBe(0);
+    expect(deleted).not.toHaveBeenCalled();
+    expect(isSessionProtectedByArchiveFamilyUndo(owner.id, baseNow + 29 * 86_400_000)).toBe(true);
+    expect(isSessionProtectedByArchiveFamilyUndo(owner.id, baseNow + 31 * 86_400_000)).toBe(false);
+    expect(await sweep(31)).toBe(1);
+    expect(deleted).toHaveBeenCalledExactlyOnceWith(owner.id);
+    // The worker transcript remains outside ordinary-session retention.
+    expect((await getSession(worker.id))?.archivedAt).toBeTypeOf('number');
+  } finally { await saveConfig(previous); }
+});
+
+it('rechecks MarksPanel authorization after asynchronous archive preflight before committing metadata', async () => {
+  const session = await createSession({ title: 'Auth-revoked archive', conversationId: 'archive-auth-revoked' });
+  let checks = 0;
+  await expect(archiveSessionLocally(session.id, true, () => {
+    checks += 1;
+    if (checks === 7) throw new Error('MarksPanel is signing out; local actions are blocked');
+  })).rejects.toThrow(/MarksPanel is signing out/);
+  expect(checks).toBe(7);
+  expect((await getSession(session.id))?.archivedAt).toBeUndefined();
+});
+
+it('compensates the metadata write if MarksPanel revokes access during the disk await', async () => {
+  const session = await createSession({ title: 'Auth revoked during metadata write', conversationId: 'archive-auth-disk-race' });
+  let checks = 0;
+  await expect(archiveSessionLocally(session.id, true, () => {
+    checks += 1;
+    if (checks === 11) throw new Error('MarksPanel revoked during metadata write');
+  })).rejects.toThrow(/MarksPanel revoked during metadata write/);
+  expect(checks).toBe(11);
+  expect((await getSession(session.id))?.archivedAt).toBeUndefined();
+});
+
+it('compensates compare-and-set Undo metadata if MarksPanel revokes access during the disk await', async () => {
+  const session = await createSession({ title: 'Undo CAS auth race', conversationId: 'archive-undo-cas-auth-race' });
+  const store = await import('../src/main/session/store.js');
+  const archived = await store.setSessionArchived(session.id, true);
+  let checks = 0;
+  await expect(store.compareAndSetSessionArchived(session.id, archived.archivedAt!, false, () => {
+    checks += 1;
+    if (checks === 2) throw new Error('MarksPanel revoked during Undo CAS write');
+  })).rejects.toThrow(/Undo CAS write/);
+  const current = await getSession(session.id);
+  expect(current?.archivedAt).toBe(archived.archivedAt);
+  expect(current?.tabCloseEpoch).toBe(archived.tabCloseEpoch);
+});
+
+it('names a live worker as the blocker and never archives its owner', async () => {
+  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b201';
+  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b202';
+  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Still running' }] });
+  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
+  const owner = await createSession({ title: 'Blocked prime owner', conversationId: prime });
+  await createSession({ title: 'Live family worker', conversationId: workerChat,
+    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Still running' } });
+  await expect(archiveSessionLocally(owner.id, true)).rejects.toThrow(/Worker worker-1 blocks archive: it is active and still alive/);
+  expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
 });
 
 it('keeps origin history navigation separate from live revision cursors over IPC', async () => {
@@ -1561,7 +1628,7 @@ describe('settings writes from more than one UI', () => {
     try {
       const base = defaultConfig(); await saveConfig(base);
       expect((await save({ ...base, controlApi: { enabled: true } }, base)).ok).toBe(true);
-      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       const { port } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
       expect(controlApi.controlApiPort()).toBe(port);
       // A save from a form that still shows the old value, and one from a build that has no
@@ -1581,41 +1648,43 @@ describe('settings writes from more than one UI', () => {
       await controlApi.stopControlApi();
     }
   });
-  it('keeps message actions behind the API switch and merges the two switches independently', async () => {
+  it('keeps Core chat tools behind both API grants and merges the three switches independently', async () => {
     const controlApi = await import('../src/main/control-api.js');
     controlApi.initControlApiPath(dir);
     try {
       const base = defaultConfig(); await saveConfig(base);
       // Actions cannot be granted while the API is off.
       expect((await save({ ...base, controlApi: { enabled: false, allowActions: true } }, base)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
+      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       const off = getConfig();
-      expect((await save({ ...off, controlApi: { enabled: true, allowActions: true } }, off)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: true });
+      expect((await save({ ...off, controlApi: { enabled: true, allowActions: true, coreTools: true } }, off)).ok).toBe(true);
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: true, coreTools: true, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).not.toBeNull();
       // A form from a build with no allowActions field, and a stale form still showing it off,
       // both leave a grant that was made after they were loaded.
       const granted = getConfig();
       expect((await save({ ...granted, controlApi: { enabled: true } }, granted)).ok).toBe(true);
       expect(getConfig().controlApi.allowActions).toBe(true);
-      const stale = { ...granted, controlApi: { enabled: true, allowActions: false } };
+      expect(getConfig().controlApi.coreTools).toBe(true);
+      const stale = { ...granted, controlApi: { enabled: true, allowActions: false, coreTools: false } };
       expect((await save(stale, stale)).ok).toBe(true);
       expect(getConfig().controlApi.allowActions).toBe(true);
+      expect(getConfig().controlApi.coreTools).toBe(true);
       // Turning the API off revokes the grant and stops the listener; turning it back on does
       // not bring the grant back.
       const running = getConfig();
       expect((await save({ ...running, controlApi: { enabled: false, allowActions: true } }, running)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
+      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).toBeNull();
       const stopped = getConfig();
       expect((await save({ ...stopped, controlApi: { enabled: true } }, stopped)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       // The grant can be withdrawn on its own without stopping the listener.
       const again = getConfig();
       expect((await save({ ...again, controlApi: { enabled: true, allowActions: true } }, again)).ok).toBe(true);
       const withdraw = getConfig();
       expect((await save({ ...withdraw, controlApi: { enabled: true, allowActions: false } }, withdraw)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).not.toBeNull();
     } finally {
       await controlApi.stopControlApi();

@@ -1,0 +1,13 @@
+/* One positioning contract for ALL native modal dialogs in the renderer.
+ * showModal() puts a dialog in the browser's top layer and traps keyboard focus.
+ * Avoid transforms/fixed overlays: those interfere with existing dialog animations,
+ * Esc and native focus management. popovers and inline role=dialog cards are NOT modal. */
+dialog:modal,
+dialog.modal-centered[open] {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  box-sizing: border-box;
+  max-inline-size: calc(100vw - 32px);
+  max-block-size: calc(100dvh - 32px);
+}

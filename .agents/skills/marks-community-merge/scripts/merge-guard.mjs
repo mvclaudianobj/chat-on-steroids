@@ -10,8 +10,9 @@ import { isOfficialUpstream, nextMarksVersion, parseCommunityTag } from '../../.
 const SOURCE = fileURLToPath(import.meta.url);
 const REPO = path.resolve(path.dirname(SOURCE), '../../../..');
 const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
-const MARKS_URL = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)(?:mvclaudianobj\/chat-on-steroids)(?:\.git)?\/?$/i;
+const MARKS_URL = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)(?:mvclaudianobj\/(?:chat-on-steroids|chatmarks))(?:\.git)?\/?$/i;
 const TAG_REF = /^refs\/remotes\/upstream\/releases\/(v\d+\.\d+\.\d+)$/;
+const MARKS_REF = /^refs\/(?:remotes\/marks\/main|heads\/integration\/marks-\d+\.\d+\.\d+\.\d+)$/;
 
 function git(repo, ...args) {
   try { return execFileSync('git', args, { cwd: repo, encoding: 'utf8', timeout: 30_000,
@@ -82,19 +83,20 @@ function assertClean(repo) {
     throw new Error('Merge is in progress');
 }
 
-export function preflight({ repo = REPO, marks, upstream, ref, record } = {}) {
+export function preflight({ repo = REPO, marks, upstream, ref, marksRef = 'refs/remotes/marks/main', record } = {}) {
   const workspace = inspectWorkspace(path.resolve(repo));
   const tag = TAG_REF.exec(ref ?? '')?.[1];
   if (!tag) throw new Error('Upstream ref must be refs/remotes/upstream/releases/vX.Y.Z');
   parseCommunityTag(tag);
+  if (!MARKS_REF.test(marksRef)) throw new Error('Marks baseline ref must be the official main or a numbered Marks integration branch');
   requireSha(marks, 'marks'); requireSha(upstream, 'upstream');
   assertClean(workspace.root);
-  if (workspace.head !== marks || exactCommit(repo, 'refs/remotes/marks/main') !== marks)
-    throw new Error('Marks baseline SHA changed; recreate this branch from the reviewed marks/main');
+  if (workspace.head !== marks || exactCommit(repo, marksRef) !== marks)
+    throw new Error('Marks baseline SHA changed; recreate this branch from the reviewed Marks integration');
   if (exactCommit(repo, ref) !== upstream) throw new Error('Upstream ref SHA changed; review the new commit before merging');
   const pkg = JSON.parse(readFileSync(path.join(repo, 'package.json'), 'utf8'));
   const next = nextMarksVersion(pkg.version, tag);
-  const snapshot = { schema: 1, ...workspace, marks, upstream, ref, tag,
+  const snapshot = { schema: 1, ...workspace, marks, marksRef, upstream, ref, tag,
     next: { packageVersion: next.packageVersion, productVersion: next.productVersion, tag: next.tag } };
   if (record) writeFileSync(path.resolve(record), `${JSON.stringify(snapshot, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
   return snapshot;
@@ -110,7 +112,8 @@ export function recovery({ repo = REPO, record, destination, branch, execute = f
       snapshot.branch !== workspace.branch || !SHA.test(snapshot.marks ?? '') || !SHA.test(snapshot.upstream ?? '') ||
       !TAG_REF.test(snapshot.ref ?? ''))
     throw new Error('Recovery snapshot does not identify this exact worktree');
-  if (exactCommit(repo, 'refs/remotes/marks/main') !== snapshot.marks ||
+  if (!MARKS_REF.test(snapshot.marksRef ?? 'refs/remotes/marks/main') ||
+      exactCommit(repo, snapshot.marksRef ?? 'refs/remotes/marks/main') !== snapshot.marks ||
       exactCommit(repo, snapshot.ref) !== snapshot.upstream)
     throw new Error('A reviewed baseline ref moved; stop and investigate before recovery');
   if (exactCommit(repo, snapshot.marks) !== snapshot.marks)
@@ -176,7 +179,7 @@ export async function compareSha({ repo = REPO, ref, expected, directory, sums }
 }
 
 const COMMANDS = {
-  preflight: { required: ['marks', 'upstream', 'ref'], keys: ['repo', 'marks', 'upstream', 'ref', 'record'] },
+  preflight: { required: ['marks', 'upstream', 'ref'], keys: ['repo', 'marks', 'upstream', 'ref', 'marks-ref', 'record'] },
   'compare-sha': { required: ['ref', 'expected'], keys: ['repo', 'ref', 'expected', 'directory', 'sums'] },
   recovery: { required: ['record', 'destination', 'branch'], keys: ['repo', 'record', 'destination', 'branch', 'execute'] }
 };
@@ -191,7 +194,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === SOURCE) {
     for (const key of contract.required) if (!values[key]) throw new Error(`Missing --${key}`);
     const execute = values.execute === 'yes';
     if ('execute' in values && !['yes', 'no'].includes(values.execute)) throw new Error('--execute accepts yes or no');
-    const result = command === 'preflight' ? preflight(values)
+    const result = command === 'preflight' ? preflight({ ...values, marksRef: values['marks-ref'] })
       : command === 'compare-sha' ? await compareSha(values) : recovery({ ...values, execute });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) { process.stderr.write(`${error.message}\n`); process.exitCode = 1; }

@@ -1,0 +1,9 @@
+{
+  "$comment": "Captured from codex-cli 0.166.0 app-server (stdio MCP server named chat-marks, approvalPolicy untrusted, tool chatmarks_sessions, q=x). item/started arrives first, then the elicitation; ids are as emitted.",
+  "itemStarted": { "type": "mcpToolCall", "id": "exec-ade5280e-7ac2-4ddc-a862-e325c1a49429", "server": "chat-marks", "tool": "chatmarks_sessions", "status": "inProgress", "arguments": { "q": "x" }, "appContext": null, "mcpAppUi": null, "pluginId": null, "readOnlyHint": null, "result": null, "error": null, "durationMs": null, "startedAtMs": 1793826302442, "completedAtMs": null },
+  "request": {
+    "threadId": "01a1a861-18e6-7451-9163-a2b20aeeb73b", "turnId": "01a1a861-191c-7902-8547-8ff5c115c4ea", "serverName": "chat-marks", "mode": "form",
+    "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"], "tool_description": "list sessions", "tool_params": { "q": "x" }, "tool_params_display": [{ "name": "q", "value": "x", "display_name": "q" }] },
+    "message": "Allow the chat-marks MCP server to run tool \"chatmarks_sessions\"?", "requestedSchema": { "type": "object", "properties": {} }
+  }
+}

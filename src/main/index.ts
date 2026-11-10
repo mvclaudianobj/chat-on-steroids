@@ -1,20 +1,22 @@
 import './dev-profile.js';
+import { abortPublishedCliInstallations } from './cli-source-install.js';
 import { closeRemoteSessions } from './remote/ssh.js';
+import { browserExtensionRequired, isNewer } from '../shared/types.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
 import { steerFromTelegram } from './telegram-steer.js';
-import { browserExtensionRequired, isNewer } from '../shared/types.js';
 import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js';
 /**
  * Main process entry: window, tray, and the security posture for the renderer.
  */
 
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { app, Notification, BrowserWindow, ipcMain, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
+import { createHash, randomUUID } from 'node:crypto';
+import { app, Notification, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
 import { createKeepAwake, installKeepAwake } from './keep-awake.js';
 import { getConfig, initConfigPath, loadConfig } from './config.js';
 import { initConnectorProofPath, loadConnectorProof, notePluginInstalled } from './connector-proof.js';
 import { initWorkerArchivePath, loadWorkerArchive, queueWorkerArchives, workerArchiveFinishDelayMs } from './worker-archive.js';
+import { runCompletedWorkerArchiveSweep } from './worker-auto-archive.js';
 import { initBrowserProofPath, loadBrowserProof } from './browser-proof.js';
 import { enrolledPluginSurfaces } from './plugin-refresh.js';
 import {
@@ -31,8 +33,11 @@ import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
 import { openSessionChat, registerIpc, deleteRecordedSession } from './ipc.js';
 import { runArchiveRetentionSweep } from './session/archive-retention.js';
+import { loadLocalArchiveFamilyState, reconcileArchivedFamilyProviderJobs } from './session/local-archive.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
+import { initApprovalBlanket } from './approval-blanket.js';
+import { installApprovalBlanketLifecycle } from './approval-blanket-lifecycle.js';
 import { noteRuntimeEvent, tallyLogEntry } from './diagnostics-facts.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { workspaceTerminalsExited } from './workspace-terminal.js';
@@ -42,28 +47,37 @@ import { noteAutomationChanged, startTelegram, stopTelegram, telegramDestination
 import { statusChatsFrom } from './telegram-status.js';
 import { createSoundReadiness, installSoundCues, soundCue, soundQuietHours } from './sound-cues.js';
 import { DEFAULT_PHONE_PUSH } from '../shared/phone-push.js';
-import { initRemoteHosts } from './remote/hosts.js';
+import { abortRemoteHostCommands, initRemoteHosts } from './remote/hosts.js';
 import { initMarksVault, warmVaultRedaction } from './marks-vault.js';
 import { initBrain } from './brain/store.js';
 import { initBrainSettings, loadBrainSettings } from './brain/settings.js';
+import { startBrainAutoCapture, drainBrainAutoCaptures } from './brain/auto-capture.js';
 import { initBrainEngineMcp, stopBrainEngineMcp } from './brain/engine-mcp.js';
 import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTranslations } from './main-texts.js';
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
+import { installAccountMigration } from './account-migration-wiring.js';
+import { installResumeRecreationLifecycle, reconcileResumeRecreationLifecycle } from './resume-recreation-lifecycle.js';
+import { installRecovery, stopRecovery } from './recovery-coordinator.js';
+import { reserveApprovalNotice, silenceApprovalNoticesForHour } from './approval-notice-cooldown.js';
+import { recordApprovalDecision } from './approval-card-diagnostics.js';
+import { installMixedRuntime } from './mixed-mode/runtime-host.js';
 import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
-import { setStuckNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, getSessionOrNullIfMissing, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
-import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
-import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
+import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
+import { flushSessions, getSession, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
+import { enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { createOutboundTurnWatcher } from './notification-events.js';
 import { getWhatsAppWebStatus, getWhatsAppWebDeliveryStatus, resumeWhatsAppWeb, sendWhatsAppWeb, setWhatsAppWebInbound, stopWhatsAppWeb } from './notification-whatsapp-web.js';
+import { voiceStudio } from './voice-studio.js';
+import { meshLlm } from './mesh-llm.js';
 import { createWhatsAppDuplex, lastRelayableWhatsAppAnswer, completedWhatsAppAnswers } from './whatsapp-duplex.js';
 import { redactSecretText } from './redaction.js';
 import { watchWhatsAppResumeOnGreen } from './whatsapp-resume-on-green.js';
-import { notificationSettings, queueOutboundNotice, setWhatsAppApprovalCodes } from './notification-center.js';
-import { listProjects } from './projects.js';
+import { notificationSettings, queueOutboundNotice, restoreApprovalDigest, setApprovalNoticeAppVisible, setApprovalStillPendingProbe, setWhatsAppApprovalCodes } from './notification-center.js';
+import { listProjects, migrateRemoteProjectNames } from './projects.js';
 import { DEFAULT_RECORDING_STORAGE_GIB } from '../shared/session.js';
 import { initSkillsPath } from './skills.js';
 import { initUvRuntime } from './plugins/uv-runtime.js';
@@ -107,7 +121,7 @@ import { loadConnectorIdentity } from './connector-identity.js';
 import { initControlApiPath, shutdownControlApi, startControlApi } from './control-api.js';
 import { startMobilePanel, type MobilePanelInstance } from './mobile-panel.js';
 import { getCompany } from './company-store.js';
-import { approvalCardView, approvalWaitingChats, requestApprovalAnswer, approvalDecisionStatus } from './approval-wait.js';
+import { approvalCardView, approvalWaitingChats, requestApprovalAnswer, approvalDecisionStatus, setApprovalRetryObserver } from './approval-wait.js';
 import { restoreRequestCorrelations } from './session/correlation.js';
 import { restoreBlockedChats } from './session/blocked-chats.js';
 import { restoreTrustedChats } from './session/trusted-chats.js';
@@ -137,7 +151,7 @@ import {
   setContinuationRecoveryHooks,
   type ContinuationSnapshot
 } from './session/continuation.js';
-import { runShutdownSequence } from './shutdown.js';
+import { runShutdownSequence, suspendProtectedRuntime } from './shutdown.js';
 import { startAgentRuntimeGc, stopAgentRuntimeGc } from './runtime-gc.js';
 import { restoreManagedWorktrees } from './worktrees/index.js';
 import { applyStagedUpdate, ELEVATION_ANSWER_MS, installingVersion, onInstallerTakeover, onUpdateHandoffStep, startUpdateChecks, onUpdateChange, updateStatus } from './update.js';
@@ -163,7 +177,9 @@ import { allowJarvisMicrophone } from './jarvis-permissions.js';
 import { restoreJarvisMicrophoneConsent, jarvisMicrophoneConsented } from './jarvis-microphone-consent.js';
 import { editContextMenuTemplate } from './edit-context-menu.js';
 import { connectionLossLine, showConnectionLossNotice } from './connection-loss-notice.js';
-import { requireMarkspanelLogin, startMarkspanelSessionMonitor } from './markspanel-auth.js';
+import { markspanelAccessBlocked, markspanelRetryDelayMs, markspanelVerifiedIdentity, requireMarkspanelLogin, recheckMarkspanelForRestart, setMarkspanelLogoutRemoteAbort, startMarkspanelSessionMonitor, type MarkspanelAccessLoss } from './markspanel-auth.js';
+import { markspanelRecoveryCopy } from './markspanel-recovery-copy.js';
+import { drainMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
 
 /** Durable state file holding the multi-agent run. Hashes only, never credentials. */
 const SWARM_STATE = 'swarm';
@@ -171,6 +187,18 @@ const RETIRED_WORKERS_STATE = 'retired-workers';
 const WINDOW_BOUNDS_STATE = 'window-bounds';
 /** The tray and notice texts in the last interface language; a launch to the tray opens no window to send them. */
 const MAIN_TEXTS_STATE = 'main-texts';
+const MARKSPANEL_RECOVERY_HOLD = 'markspanel-recovery-hold';
+
+function marksPanelIdentityHash(identity: Readonly<{ id: string; email: string }>): string {
+  return createHash('sha256').update(identity.id).update('\0').update(identity.email.toLowerCase()).digest('hex');
+}
+
+function validRecoveryHold(value: unknown): value is { version: 1; identityHash: string; at: number } {
+  if (!value || typeof value !== 'object') return false;
+  const hold = value as Record<string, unknown>;
+  return hold.version === 1 && typeof hold.identityHash === 'string' && /^[a-f0-9]{64}$/.test(hold.identityHash) &&
+    typeof hold.at === 'number' && Number.isFinite(hold.at) && hold.at > 0;
+}
 
 let window: BrowserWindow | null = null;
 let mobilePanel: MobilePanelInstance | null = null;
@@ -182,6 +210,130 @@ let shutdownComplete = false;
 const usageWarmup = new AbortController();
 let stopMarkspanelMonitor: (() => void) | null = null;
 let completingMarkspanelLogin = false;
+let protectedRuntimeReady = false;
+let marksPanelRecoveryStarted = false;
+let mobilePanelStart: Promise<void> | null = null;
+let stopBrainAutoCapture: (() => void) | null = null;
+/** Tasks accepted before the admission fence must settle before a recovery UI. */
+const authDrainTasks = new Set<Promise<unknown>>();
+function trackAuthTask<T>(task: Promise<T>): Promise<T> {
+  authDrainTasks.add(task);
+  void task.then(() => { authDrainTasks.delete(task); }, () => { authDrainTasks.delete(task); });
+  return task;
+}
+
+/** An Electron quit requested in a Promise continuation may be dropped on Windows. */
+function quitAfterAuthSuspension(): void { setImmediate(() => app.quit()); }
+
+/** A network outage must not silently close the UI or leave protected services live. */
+async function recoverMarksPanel(reason: MarkspanelAccessLoss): Promise<void> {
+  if (marksPanelRecoveryStarted || quitting) return;
+  marksPanelRecoveryStarted = true;
+  // A direct child receives AbortSignal immediately. Because npm/WSL may
+  // launch grandchildren, any active installation makes this suspension
+  // uncertain: terminate rather than present an unsafe recovery window.
+  const hadCliInstallation = abortPublishedCliInstallations();
+  const hadRemoteCommands = abortRemoteHostCommands();
+  // During early bootstrap, services may still be starting asynchronously. The
+  // normal bounded shutdown is the only safe option until bootstrap has settled.
+  if (!protectedRuntimeReady) {
+    logWarn('MarksPanel proof lost during startup; stopping incomplete runtime');
+    quitAfterAuthSuspension();
+    return;
+  }
+  stopInputStartup();
+  usageWarmup.abort();
+  stopMarkspanelMonitor?.();
+  stopMarkspanelMonitor = null;
+  stopBrainAutoCapture?.();
+  stopBrainAutoCapture = null;
+  // A new process must NOT replay existing workers, schedules or approvals just
+  // because the token was revalidated. Persist an owner-bound recovery hold
+  // before stopping the services. Only a conscious resume in the next process
+  // can clear it; failure to persist is terminal, never fail-open.
+  const originalIdentity = markspanelVerifiedIdentity();
+  if (!originalIdentity) { quitAfterAuthSuspension(); return; }
+  try {
+    await writeDurableNow(MARKSPANEL_RECOVERY_HOLD, {
+      version: 1, identityHash: marksPanelIdentityHash(originalIdentity), at: Date.now()
+    });
+  } catch {
+    logError('MarksPanel recovery hold persistence failed; stopping runtime');
+    quitAfterAuthSuspension();
+    return;
+  }
+  // Access has already been blocked synchronously in the monitor. Drain external
+  // listeners AND child processes before allowing the user to retry login.
+  const safe = await suspendProtectedRuntime([
+    { name: 'auth pending starts', budgetMs: 20_000,
+      run: () => [mobilePanelStart ?? Promise.resolve(), Promise.all([...authDrainTasks]), drainMarkspanelProtectedIpc(), drainBrainAutoCaptures()] },
+    { name: 'auth admission/drain', budgetMs: 40_000, run: () => [shutdownConnection({ strict: true }), shutdownBridge(), shutdownControlApi(), (async () => {
+      // Every pending start must have settled before listeners can be stopped.
+      await mobilePanel?.stop();
+      mobilePanel = null;
+    })(), stopAgentRuntimeGc(), stopBrainEngineMcp()] },
+    { name: 'auth process cleanup', budgetMs: 15_000, run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb({ strict: true }), voiceStudio.action('stop'), meshLlm.action('stop'), pluginManager.close(), Promise.resolve().then(() => closeRemoteSessions()), Promise.resolve().then(() => loadedCosBrowser()?.stop())] },
+    { name: 'auth recorder flush', budgetMs: 10_000, run: () => [flushRecorder()] },
+    { name: 'auth durable flush', budgetMs: 10_000, run: () => [flushSessions(), flushDurable()] }
+  ], { info: logInfo, warn: logWarn, error: logError });
+  if (!safe || hadCliInstallation || hadRemoteCommands) {
+    // A timed-out shutdown task could still be running. It is NEVER safe to
+    // restore authentication within that process, even if a retry succeeds.
+    logError('MarksPanel suspension uncertain; exiting through bounded shutdown');
+    quitAfterAuthSuspension();
+    return;
+  }
+  // All protected services are stopped. Never start them again in this process;
+  // a fresh process and a newly verified session rebuild their ownership.
+  shutdownComplete = true;
+  while (!quitting) {
+    const labels = markspanelRecoveryCopy(getConfig().ui.language);
+    const options = {
+      type: 'warning' as const,
+      title: labels.title,
+      message: labels.message,
+      detail: `${labels[reason]}${markspanelRetryDelayMs() > 0 ? `\n${labels.wait.replace('{0}', String(Math.ceil(markspanelRetryDelayMs() / 1000)))}` : ''}\n\n${labels.stopped}`,
+      buttons: [labels.retry, labels.login, labels.exit],
+      defaultId: reason === 'unavailable' ? 0 : 1,
+      cancelId: 2,
+      noLink: true
+    };
+    const answer = window && !window.isDestroyed() ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    if (quitting) return;
+    if (answer.response === 2) { quitAfterAuthSuspension(); return; }
+    if (answer.response === 0) {
+      // Revoked, expired and malformed sessions must never be resurrected by
+      // retrying an old bearer. They require a new interactive login.
+      if (reason !== 'unavailable') { continue; }
+      const remaining = markspanelRetryDelayMs();
+      if (remaining > 0) await new Promise<void>(resolve => setTimeout(resolve, remaining));
+      if (quitting) return;
+      // Only a verified recheck may initiate relaunch; unavailable does not.
+      const check = await recheckMarkspanelForRestart();
+      if (check !== 'valid') { reason = check; continue; }
+    } else {
+      completingMarkspanelLogin = true;
+      let loggedIn = false;
+      try {
+        loggedIn = await requireMarkspanelLogin({
+          loginPage: path.join(__dirname, '../renderer/markspanel-login.html'),
+          ...(process.env.ELECTRON_RENDERER_URL ? { loginUrl: new URL('/markspanel-login.html', process.env.ELECTRON_RENDERER_URL).toString() } : {}),
+          preload: path.join(__dirname, '../preload/markspanel-login.js'),
+          forceLogin: true,
+          expectedIdentity: originalIdentity,
+          isQuitting: () => quitting
+        });
+      } finally { completingMarkspanelLogin = false; }
+      if (!loggedIn) { reason = 'unavailable'; continue; }
+    }
+    logInfo('MarksPanel identity revalidated; restarting suspended runtime');
+    app.relaunch();
+    // Electron on Windows may discard quit from a Promise continuation. The
+    // next macrotask exits through the already quiesced native shutdown path.
+    quitAfterAuthSuspension();
+    return;
+  }
+}
 
 if (process.platform === 'win32') app.setAppUserModelId(WINDOWS_APP_USER_MODEL_ID);
 
@@ -246,9 +398,12 @@ function createWindow(): void {
   // First use discovers the account once. A restored catalog is immediately usable;
   // showing the window again may observe an existing page, never open another browser attempt.
   window.on('show', () => {
-    if (!quitting && getChatModels().state === 'unknown') void startChatModelDiscovery(false)
+    setApprovalNoticeAppVisible(true);
+    if (!quitting && !markspanelAccessBlocked() && getChatModels().state === 'unknown') void startChatModelDiscovery(false)
       .catch(error => logWarn(`model discovery on window open: ${error.message}`));
   });
+  window.on('hide', () => setApprovalNoticeAppVisible(false));
+  window.on('closed', () => setApprovalNoticeAppVisible(false));
   window.once('ready-to-show', () => {
     // A renderer can finish loading after Cmd+Q has already entered bounded teardown. Never let
     // that late native event make the app visible again while `will-quit` is draining.
@@ -258,6 +413,7 @@ function createWindow(): void {
       // normal rectangle so un-maximizing returns to the same user-sized geometry.
       if ((!restored || restoreMaximized) && !window?.isFullScreen()) window?.maximize();
       showWindow();
+      setApprovalNoticeAppVisible(window?.isVisible() ?? false);
       // Start observing only after initial native presentation has settled. BrowserWindow
       // construction/maximization can itself emit geometry events; those are not user choices.
       trackNormalWindowBounds(owner, (placement) => {
@@ -327,11 +483,13 @@ const chatNoticeAt = new Map<string, number>();
 /** A chat that waits for the person, for the phone: its own rules decide whether it goes out. */
 const phoneNeedsYou = (sessionId: string): void => {
   soundCue('needs-you', sessionId);
+  void getSession(sessionId).catch(() => null).then(summary => pushToPhone({ kind: 'needs-you', sessionId,
+    chatTitle: summary?.title || 'Chat Marks', conversationId: summary?.conversationId ?? null }));
   void getSession(sessionId).catch(() => null).then(summary => {
     // An approval card that waits, unanswered: Telegram offers Deny under the message (#1934).
     const card = summary?.conversationId ? approvalCardView(summary.conversationId) : null;
     return pushToPhone({ kind: 'needs-you', sessionId,
-      chatTitle: summary?.title || 'Chat Marks', conversationId: summary?.conversationId ?? null,
+      chatTitle: summary?.title || 'Chat On Steroids', conversationId: summary?.conversationId ?? null,
       ...(card && !card.answer ? { approval: { sessionId, cardId: card.id } } : {}) });
   });
 };
@@ -393,6 +551,23 @@ setStuckNotifier((title, body, sessionId, opens = 'app') => {
   });
   notice.show();
   return true;
+});
+setApprovalWaitingNotifier((sessionId, conversationId, lines) => {
+  if (window?.isFocused() || !Notification.isSupported()) return;
+  void reserveApprovalNotice('desktop', conversationId, lines.join('\n')).then(allowed => {
+    if (!allowed || quitting || window?.isFocused()) return;
+    chatNoticeAt.set(sessionId, Date.now());
+    const notice = new Notification({
+      title: 'Aguardando aprovação',
+      body: 'Este chat precisa de uma decisão. Clique para abrir ou silencie os avisos por 1h.',
+      actions: [{ type: 'button', text: 'Silenciar 1h' }]
+    });
+    notice.on('click', () => { void openSessionChat(sessionId).catch(error => logWarn(`approval notice: ${error.message}`)); });
+    notice.on('action', details => {
+      if (details.actionIndex === 0) void silenceApprovalNoticesForHour().catch(error => logWarn(`approval silence: ${error.message}`));
+    });
+    notice.show();
+  }).catch(error => logWarn(`approval notice cooldown: ${error.message}`));
 });
 setConnectionLossNotifier(surface => {
   if (!quitting) { soundCue('failed'); void pushToPhone({ kind: 'failed', detail: connectionLossLine(surface, mainText) }); }
@@ -512,14 +687,32 @@ void app.whenReady().then(async () => {
     fingerprint: () => executableFingerprint(app.getVersion())
   });
   initSessionStore(userData);
+  installResumeRecreationLifecycle();
+  initApprovalBlanket(userData);
+  installApprovalBlanketLifecycle();
   // The tunnel program reads proxies only from its environment; the system's setting comes from here (#1255).
   setSystemProxyResolver(url => session.defaultSession.resolveProxy(url));
   try { await initSkillsPath(userData); }
   catch (error) { logWarn(`Skills library unavailable: ${error instanceof Error ? error.message : String(error)}`); }
   initDurableStore(userData);
+  // A deferred digest entry is announced only while its exact card still waits; a restarted page re-reports live cards.
+  setApprovalStillPendingProbe((conversationId, cardId) => {
+    const view = approvalCardView(conversationId);
+    return !!view && view.id === cardId && (!view.answer || view.answer.outcome === null);
+  });
+  // Approve-until-confirmed attempts go to the diagnostics ring (bounded words only).
+  setApprovalRetryObserver((conversationId, cardId, info) => {
+    void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'retry',
+      decision: info.state === 'failed' ? 'held' : 'approved', reason: `retry_${info.state}_${info.attempt}`,
+      by: 'none' }).catch(() => undefined);
+  });
+  void restoreApprovalDigest().catch(error => logWarn(`Approval digest restore failed (${error instanceof Error ? error.message : 'unknown'})`));
+  try { await migrateRemoteProjectNames(); }
+  catch { logWarn('Legacy remote project names could not be migrated; existing names preserved'); }
   try { await loadBrainSettings(); }
   catch { logWarn('Brain settings unavailable; all model-facing Brain integrations remain disabled'); }
   startupTiming.restore(await readDurable<unknown>(STARTUP_STATE));
+  // Do not activate background Brain capture before authentication/recovery consent.
   savedWindowBounds = await readDurable<unknown>(WINDOW_BOUNDS_STATE);
   restoreMainTextTranslations(await readDurable<unknown>(MAIN_TEXTS_STATE));
   await loadConnectorIdentity();
@@ -557,21 +750,39 @@ void app.whenReady().then(async () => {
     if (!quitting) app.quit();
     return;
   }
+  // A reconnect can authenticate an account, but it cannot consent to replaying
+  // actions that were pending when the old runtime lost proof. Preserve the
+  // hold across crashes/cancellation and require the SAME verified owner.
+  let pendingHold: unknown;
+  try { pendingHold = await readDurable<unknown>(MARKSPANEL_RECOVERY_HOLD, { strict: true }); }
+  catch { logError('MarksPanel recovery hold unavailable; workspace stays blocked'); quitAfterAuthSuspension(); return; }
+  if (pendingHold !== null && pendingHold !== undefined) {
+    const identity = markspanelVerifiedIdentity();
+    if (!validRecoveryHold(pendingHold) || !identity ||
+        pendingHold.identityHash !== marksPanelIdentityHash(identity)) {
+      logError('MarksPanel recovery owner mismatch or invalid hold; refusing workspace access');
+      quitAfterAuthSuspension();
+      return;
+    }
+    const labels = markspanelRecoveryCopy(getConfig().ui.language);
+    const choice = await dialog.showMessageBox({
+      type: 'warning', title: labels.resumeTitle,
+      message: labels.resumeMessage,
+      detail: labels.resumeDetail,
+      buttons: [labels.resume, labels.keepSuspended], defaultId: 1, cancelId: 1, noLink: true
+    });
+    if (choice.response !== 0 || quitting) { quitAfterAuthSuspension(); return; }
+    try { await writeDurableNow(MARKSPANEL_RECOVERY_HOLD, null); }
+    catch { logError('MarksPanel recovery hold could not be cleared'); quitAfterAuthSuspension(); return; }
+  }
+  stopBrainAutoCapture = startBrainAutoCapture();
   if (windowActivation.isDisabled()) return;
   await warmVaultRedaction();
-  // Refresh and revalidate the Markspanel session throughout the app lifetime.
-  // A revoked token or unavailable identity service closes this runtime through
-  // the existing bounded shutdown, rather than continuing to publish local tools.
-  stopMarkspanelMonitor = startMarkspanelSessionMonitor({
-    isQuitting: () => quitting || windowActivation.isDisabled(),
-    onAccessLost: reason => {
-      logWarn(`Markspanel session ${reason}; stopping local access`);
-      app.quit();
-    }
-  });
   setRecordingStorageLimit(getConfig().sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB);
   await loadConnectorProof();
   await loadWorkerArchive();
+  await loadLocalArchiveFamilyState();
+  await reconcileArchivedFamilyProviderJobs();
   // Worker chats are archived in ChatGPT when the setting is on: a little after their worker reports
   // its task done (#1701), and once the broker retired them for good (#1460).
   onWorkerFinished((conversationId) => queueWorkerArchives([conversationId], Date.now(), workerArchiveFinishDelayMs()));
@@ -684,7 +895,7 @@ void app.whenReady().then(async () => {
       const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'] });
       return answer?.kind === 'assistant_message' ? answer.message.text : null;
     },
-    enabled: () => getConfig().ui.turnNotifications !== false && Notification.isSupported(),
+    enabled: () => !markspanelAccessBlocked() && getConfig().ui.turnNotifications !== false && Notification.isSupported(),
     focused: () => window?.isFocused() === true,
     automated: conversationId => goalSwitchEnabledFor(conversationId),
     recentlyNotified: id => Date.now() - (chatNoticeAt.get(id) ?? 0) < 120_000,
@@ -692,7 +903,7 @@ void app.whenReady().then(async () => {
       const [start] = await readRecentEvents(id, 1, { kinds: ['turn_start'] });
       return start?.time ?? null;
     },
-    phone: event => { soundCue('finished', event.sessionId); void pushToPhone({ kind: 'finished', ...event }); },
+    phone: event => { if (!markspanelAccessBlocked()) { soundCue('finished', event.sessionId); void pushToPhone({ kind: 'finished', ...event }); } },
     show: (title, body, sessionId) => {
       const notice = new Notification({ title, body });
       notice.on('click', () => {
@@ -719,6 +930,7 @@ void app.whenReady().then(async () => {
   // The updater owns availability: notify only when its observed latest version changes.
   let announcedRelease = updateStatus().latest;
   onUpdateChange(() => {
+    if (markspanelAccessBlocked()) return;
     const status = updateStatus();
     const latest = status.latest;
     if (!latest || latest === announcedRelease || !isNewer(latest, status.current)) return;
@@ -729,22 +941,15 @@ void app.whenReady().then(async () => {
   // while it slept or the app was closed goes out once, labelled late.
   const scheduleDeps: RunnerDeps = {
     // A lookup that fails is not a deleted chat: the runner keeps the schedule and asks again.
-    session: async id => {
-      const summary = await getSessionOrNullIfMissing(id);
-      return summary ? { id: summary.id, conversationId: summary.conversationId ?? null, activeTurnId: summary.activeTurnId ?? null } : null;
-    },
-    enqueue: (input, options) => enqueueInput(input, undefined, options),
-    inputs: async () => (await listInputs()).map(row => ({
-      id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
-      sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row)
-    })),
-    log: logInfo,
-    changed: () => {
-      const target = window;
-      if (target && !target.isDestroyed()) target.webContents.send('session:changed');
-    }
+    session: async id => { const summary = await getSession(id); return summary ? { id: summary.id, conversationId: summary.conversationId ?? null, activeTurnId: summary.activeTurnId ?? null, archived: !!summary.archivedAt } : null; },
+    enqueue: input => markspanelAccessBlocked() ? Promise.reject(new Error('MarksPanel access is suspended')) : trackAuthTask(enqueueInput(input)),
+    pending: async () => new Set((await listInputs()).filter(row => ['queued', 'browser', 'tool'].includes(row.state)).map(row => row.id)),
+    log: logInfo
   };
-  const checkSchedules = () => void runDueSchedules(Date.now(), scheduleDeps).catch(error => logWarn(`scheduled runs: the check failed (${safeFailureReason(error)})`));
+  const checkSchedules = () => {
+    if (quitting || markspanelAccessBlocked()) return;
+    void trackAuthTask(runDueSchedules(Date.now(), scheduleDeps)).catch(error => logWarn(`scheduled runs: the check failed (${error instanceof Error ? error.message : String(error)})`));
+  };
   setInterval(checkSchedules, 30_000).unref();
   powerMonitor.on('resume', checkSchedules);
   checkSchedules();
@@ -835,6 +1040,12 @@ void app.whenReady().then(async () => {
   // history; in the background, since startup does not wait on presentation.
   void archiveWorkerAssignments(savedSwarm);
   restoreSwarm(savedSwarm);
+  // Reconcile workers that finished before startup; finish callbacks are not replayed.
+  void trackAuthTask(runCompletedWorkerArchiveSweep()).catch(error => logWarn(`worker archive: reconciliation failed: ${String(error)}`));
+  setInterval(() => {
+    if (quitting || markspanelAccessBlocked()) return;
+    void trackAuthTask(runCompletedWorkerArchiveSweep()).catch(error => logWarn(`worker archive: reconciliation failed: ${String(error)}`));
+  }, 60_000).unref();
   // Restore only marker-verified leases after broker identity is loaded and before any
   // browser/MCP worker can execute. An existing isolated worker retains its assigned
   // checkout even if autoWorktrees has subsequently been turned Off in Settings.
@@ -882,6 +1093,15 @@ void app.whenReady().then(async () => {
   if (windowActivation.isDisabled()) return;
   await restoreContinuations(savedContinuations);
   if (windowActivation.isDisabled()) return;
+  await reconcileResumeRecreationLifecycle();
+  if (windowActivation.isDisabled()) return;
+  // After continuations: a migration record names the continuation token it opened.
+  await installAccountMigration();
+  await installMixedRuntime();
+  if (windowActivation.isDisabled()) return;
+  // History waits, the app-written brief fast path and the compaction watchdog (HISTORY-THROTTLE).
+  await installRecovery();
+  if (windowActivation.isDisabled()) return;
   await reconcileAgentRequestOwners();
   if (windowActivation.isDisabled()) return;
   // Runtime GC consumes restored broker/session/exec ownership only. It owns no worker lifecycle
@@ -918,7 +1138,7 @@ void app.whenReady().then(async () => {
   // This never starts capture; getUserMedia is still invoked by Jarvis PTT.
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
     const main = window && !window.isDestroyed() ? window.webContents : null;
-    callback(jarvisMicrophoneConsented() && allowJarvisMicrophone({
+    callback(!markspanelAccessBlocked() && jarvisMicrophoneConsented() && allowJarvisMicrophone({
       permission, fromMainWindow: !!main && contents === main, isMainFrame: details.isMainFrame === true,
       requestingUrl: details.requestingUrl ?? '', appUrl: main?.getURL() ?? '',
       mediaTypes: (details as { mediaTypes?: string[] }).mediaTypes
@@ -926,7 +1146,7 @@ void app.whenReady().then(async () => {
   });
   session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) => {
     const main = window && !window.isDestroyed() ? window.webContents : null;
-    return jarvisMicrophoneConsented() && allowJarvisMicrophone({
+    return !markspanelAccessBlocked() && jarvisMicrophoneConsented() && allowJarvisMicrophone({
       permission, fromMainWindow: !!main && contents === main,
       isMainFrame: details.isMainFrame === true,
       requestingUrl: details.requestingUrl ?? '', appUrl: main?.getURL() ?? '',
@@ -943,7 +1163,9 @@ void app.whenReady().then(async () => {
     // Notification recipients form an explicit owner whitelist. No sender is
     // authorized by pairing alone, and the channel is completely off by default.
     allowed: async () => {
+      if (markspanelAccessBlocked()) return [];
       const channel = (await notificationSettings()).channels['whatsapp-web'];
+      if (markspanelAccessBlocked()) return [];
       return channel.enabled && channel.config.duplex === 'on'
         ? channel.destinations.filter(number => /^\d{8,15}$/.test(number)) : [];
     },
@@ -951,10 +1173,11 @@ void app.whenReady().then(async () => {
       id: item.id, title: item.title, conversationId: item.conversationId, updatedAt: item.updatedAt
     })),
     active: async () => activeSessionId(),
-    sendText: sendWhatsAppWeb,
+    sendText: (number, text) => markspanelAccessBlocked() ? Promise.reject(new Error('MarksPanel suspended')) : trackAuthTask(sendWhatsAppWeb(number, text)),
     deliveryStatus: getWhatsAppWebDeliveryStatus,
     send: async (sessionId, text) => {
-      const entry = await sendDesktopInput({ id: randomUUID(), sessionId, text, mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+      if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
+      const entry = await trackAuthTask(sendDesktopInput({ id: randomUUID(), sessionId, text, mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null }));
       return { id: entry.id, state: entry.state };
     },
     approvals: () => approvalWaitingChats().flatMap(conversationId => {
@@ -969,7 +1192,10 @@ void app.whenReady().then(async () => {
     }),
     approvalStatus: approvalDecisionStatus,
     answer: (conversationId, cardId, choice) => {
+      if (markspanelAccessBlocked()) return { ok: false, error: 'unavailable' };
       const result = requestApprovalAnswer(conversationId, cardId, choice);
+      if (result.ok) void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'ceo-click',
+        decision: choice === 'allow' ? 'approved' : 'declined', reason: 'ceo', by: 'ceo' }).catch(() => undefined);
       return result.ok ? { ok: true } : { ok: false, error: result.error };
     },
     latest: async sessionId => {
@@ -990,31 +1216,34 @@ void app.whenReady().then(async () => {
       return completedWhatsAppAnswers(events, events, afterSeq);
     },
     load: () => readDurable('whatsapp-duplex-control'),
-    save: state => writeDurableNow('whatsapp-duplex-control', state)
+    save: state => writeDurableNow('whatsapp-duplex-control', state),
+    log: logInfo
   });
-  setWhatsAppWebInbound((number, messageId, text) => whatsappDuplex.incoming(number, messageId, text));
-  setWhatsAppApprovalCodes(whatsappDuplex.approvalCode);
+  setWhatsAppWebInbound((number, messageId, text) => markspanelAccessBlocked() ? Promise.resolve() : trackAuthTask(whatsappDuplex.incoming(number, messageId, text)));
+  setWhatsAppApprovalCodes((...args) => markspanelAccessBlocked() ? Promise.resolve(null) : trackAuthTask(whatsappDuplex.approvalCode(...args)));
   onSessionChange(change => {
-    if (change.sessionIds?.length) void whatsappDuplex.changed(change.sessionIds).catch(() => undefined);
+    if (!markspanelAccessBlocked() && change.sessionIds?.length) void trackAuthTask(whatsappDuplex.changed(change.sessionIds)).catch(() => undefined);
   });
   // The green connector transition is an independent opportunity to restore
   // an already paired Baileys session (including QR credentials). Explicit logout deletes
   // the saved auth and cannot be undone by this listener.
   const resumeEnabledWhatsApp = async (): Promise<void> => {
-    if (quitting) return;
+    if (quitting || markspanelAccessBlocked()) return;
     if (!(await notificationSettings()).channels['whatsapp-web'].enabled) {
       logInfo('WhatsApp resume: channel disabled');
       return;
     }
-    await resumeWhatsAppWeb();
+    if (quitting || markspanelAccessBlocked()) return;
+    await trackAuthTask(resumeWhatsAppWeb());
   };
-  watchWhatsAppResumeOnGreen(getStatus, onStatusChange, resumeEnabledWhatsApp, () => !quitting);
+  watchWhatsAppResumeOnGreen(getStatus, onStatusChange, resumeEnabledWhatsApp, () => !quitting && !markspanelAccessBlocked());
   void resumeEnabledWhatsApp().catch(() => logWarn('WhatsApp resume: startup check failed'));
   setInterval(() => {
-    if (quitting) return;
+    if (quitting || markspanelAccessBlocked()) return;
     void getWhatsAppWebStatus().then(status => {
+      if (markspanelAccessBlocked()) return;
       if (status.state !== 'connected') return;
-      return whatsappDuplex.pollApprovals().then(() => whatsappDuplex.changed([]));
+      return trackAuthTask(whatsappDuplex.pollApprovals()).then(() => markspanelAccessBlocked() ? undefined : trackAuthTask(whatsappDuplex.changed([])));
     }).catch(() => undefined);
   }, 8_000).unref();
   registerIpc(
@@ -1025,8 +1254,8 @@ void app.whenReady().then(async () => {
     }
   );
   const archiveRetentionSweep = () => {
-    if (quitting || windowActivation.isDisabled()) return;
-    void runArchiveRetentionSweep(async id => { await deleteRecordedSession(id); })
+    if (quitting || markspanelAccessBlocked() || windowActivation.isDisabled()) return;
+    void trackAuthTask(runArchiveRetentionSweep(async id => { if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended'); await deleteRecordedSession(id); }))
       .catch(error => logWarn(`archive retention: sweep failed: ${error instanceof Error ? error.message : String(error)}`));
   };
   archiveRetentionSweep();
@@ -1064,25 +1293,27 @@ void app.whenReady().then(async () => {
   // The CoS browser starts once the bridge listens: its extension looks for the app as soon as it
   // loads, and a miss would leave it waiting for its next retry.
   if (browserExtensionRequired(getConfig())) {
-    void startBridge().finally(() => void syncCosBrowser());
-  } else void syncCosBrowser();
+    void trackAuthTask(startBridge()).finally(() => { if (!markspanelAccessBlocked()) void syncCosBrowser(); });
+  } else if (!markspanelAccessBlocked()) void syncCosBrowser();
   // Opt-in, and only once every fact it projects has been restored. ipc.ts starts and stops it
   // when the setting changes; a failed bind is logged and leaves the rest of the app untouched.
   if (getConfig().controlApi.enabled) {
-    startControlApi().catch((error: Error) => logWarn(`control API did not start: ${error.message}`));
+    void trackAuthTask(startControlApi()).catch((error: Error) => logWarn(`control API did not start: ${error.message}`));
   }
   // Off by default; never publish a LAN listener unless HTTPS was explicitly
   // configured. The user's Markspanel login was verified before reaching here.
   if (process.env.CHAT_MARKS_MOBILE_PANEL === '1') {
     const host = process.env.CHAT_MARKS_MOBILE_HOST || '127.0.0.1';
     const port = Number(process.env.CHAT_MARKS_MOBILE_PORT || '17893');
-    void startMobilePanel({
+    mobilePanelStart = startMobilePanel({
       userData, host, port,
       ...(process.env.CHAT_MARKS_MOBILE_TLS_CERT ? { tlsCert: process.env.CHAT_MARKS_MOBILE_TLS_CERT } : {}),
       ...(process.env.CHAT_MARKS_MOBILE_TLS_KEY ? { tlsKey: process.env.CHAT_MARKS_MOBILE_TLS_KEY } : {})
     }, {
       snapshot: async () => {
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         const [sessions, company] = await Promise.all([listSessions(), getCompany()]);
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         const recent = sessions.slice(0, 30);
         return {
           sessions: recent.map(s => ({
@@ -1108,11 +1339,16 @@ void app.whenReady().then(async () => {
         };
       },
       answer: (conversationId, cardId, choice) => {
+        if (markspanelAccessBlocked()) return { ok: false, error: 'MarksPanel suspended' };
         const result = requestApprovalAnswer(conversationId, cardId, choice);
+        if (result.ok) void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'ceo-click',
+          decision: choice === 'allow' ? 'approved' : 'declined', reason: 'ceo', by: 'ceo' }).catch(() => undefined);
         return result.ok ? { ok: true } : { ok: false, error: result.error };
       },
       history: async sessionId => {
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         const events = await readRecentEvents(sessionId, 40, { kinds: ['user_message', 'assistant_message'] });
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         return events.flatMap(event => {
           if (event.kind !== 'user_message' && (event.kind !== 'assistant_message' || !event.final)) return [];
           return [{
@@ -1123,22 +1359,27 @@ void app.whenReady().then(async () => {
         });
       },
       send: async (sessionId, text) => {
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         const session = (await listSessions()).find(item => item.id === sessionId && !item.archivedAt && !!item.conversationId);
+        if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended');
         if (!session) throw new Error('session_not_available');
-        const queued = await sendDesktopInput({
+        const queued = await trackAuthTask(sendDesktopInput({
           id: randomUUID(), sessionId, text, mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null
-        });
+        }));
         return { id: queued.id, state: queued.state };
       }
     }).then(async panel => {
-      if (quitting || windowActivation.isDisabled()) { await panel.stop(); return; }
+      if (quitting || markspanelAccessBlocked() || windowActivation.isDisabled()) { await panel.stop(); return; }
       mobilePanel = panel;
       logInfo('mobile panel started (opt-in, authenticated)');
     })
-      .catch(() => logWarn('mobile panel unavailable; check opt-in listener or TLS settings'));
+      .catch(error => {
+        if (markspanelAccessBlocked()) throw error;
+        logWarn('mobile panel unavailable; check opt-in listener or TLS settings');
+      });
   }
   if (getConfig().ui.autoConnect) void connect();
-  void resumeUpdateRefresh().catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
+  void trackAuthTask(resumeUpdateRefresh()).catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
   // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a
   // window that is already on screen. Everything it learns arrives through the ordinary state
@@ -1150,12 +1391,48 @@ void app.whenReady().then(async () => {
   void usageOverview(usageWarmup.signal).catch((error: Error) => {
     if (!usageWarmup.signal.aborted) logWarn(`usage background refresh failed: ${error.message}`);
   });
+  protectedRuntimeReady = true;
+  // Install the monitor only AFTER protected runtime bootstrap has completed.
+  // Its first async verification may otherwise race a half-started bridge or
+  // worker and make safe recovery impossible.
+  stopMarkspanelMonitor = startMarkspanelSessionMonitor({
+    isQuitting: () => quitting || windowActivation.isDisabled(),
+    onExpiryWarning: (threshold, remainingMs) => {
+      const expiry = new Date(Date.now() + remainingMs).toLocaleString('pt-BR');
+      logWarn(`MarksPanel login expires at ${expiry}; reminder ${threshold}`);
+      if (!Notification.isSupported()) return;
+      const notice = new Notification({
+        title: threshold === '24h' ? 'Chat Marks — sessão expira em 24 horas' : 'Chat Marks — sessão expira em 1 hora',
+        body: `Sua sessão do MarksPanel expira em ${expiry}. Entre novamente antes desse horário para continuar o trabalho.`
+      });
+      notice.on('click', showWindow);
+      notice.show();
+    },
+    onDegraded: (degraded, remainingMs) => {
+      logWarn(degraded ? `MarksPanel local degraded mode; grace remaining ${Math.ceil(remainingMs / 60_000)} minutes` : 'MarksPanel local degraded mode cleared');
+      if (degraded && Notification.isSupported()) {
+        new Notification({ title: 'Chat Marks — modo local', body: 'MarksPanel indisponível. O trabalho local continua; a conexão será verificada automaticamente.' }).show();
+      }
+    },
+    onAccessLost: reason => {
+      logWarn(`Markspanel session ${reason}; suspending local access`);
+      void recoverMarksPanel(reason).catch(error => {
+        logError(`MarksPanel recovery failed: ${error instanceof Error ? error.message : 'unknown'}`);
+        app.quit();
+      });
+    }
+  });
 });
 
+setMarkspanelLogoutRemoteAbort(abortRemoteHostCommands);
 app.on('before-quit', () => {
   stopMarkspanelMonitor?.();
   stopMarkspanelMonitor = null;
   if (!ownsAppRuntime(hasSingleInstanceLock)) return;
+  // Covers explicit sign-out, ordinary quit, and other terminal exit paths.
+  // Do not wait for the bounded shutdown to start before aborting CLI children.
+  abortPublishedCliInstallations();
+  abortRemoteHostCommands();
   quitting = true;
   // From this point `will-quit` owns a bounded teardown. A Dock click/relaunch arriving while
   // that sequence drains must not recreate or reveal a window after the tray has disappeared.
@@ -1191,6 +1468,7 @@ app.on('will-quit', (event) => {
   event.preventDefault();
   if (shutdownStarted) return;
   shutdownStarted = true;
+  stopRecovery();
   stopInputStartup();
   tray?.destroy();
   tray = null;
@@ -1219,7 +1497,7 @@ app.on('will-quit', (event) => {
       {
         name: 'process cleanup',
         budgetMs: 15_000,
-        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb(), pluginManager.close(),
+        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb(), voiceStudio.action('stop'), meshLlm.action('stop'), pluginManager.close(),
           // SFTP sessions of projects on a server (#1469): their ssh would outlive the app on Windows.
           Promise.resolve().then(() => closeRemoteSessions()),
           Promise.resolve().then(() => loadedCosBrowser()?.stop())]

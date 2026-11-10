@@ -1,4 +1,5 @@
-import { app, ipcMain, type BrowserWindow, type WebContents } from 'electron';
+import { registerMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { app, type BrowserWindow, type WebContents } from 'electron';
 import { z } from 'zod';
 import { WorkspaceTerminals } from './workspace-terminal.js';
 import { markspanelAccessBlocked } from './markspanel-auth.js';
@@ -15,7 +16,7 @@ export function registerWorkspaceTerminalIpc(getWindow: () => BrowserWindow | nu
     z.object({ action: z.literal('ack'), id: z.string().uuid(), count: z.number().int().min(0).max(65_536) }).strict(),
     z.object({ action: z.literal('close'), id: z.string().uuid() }).strict()
   ]);
-  ipcMain.handle('workspaceTerminal:request', async (event, payload: unknown) => {
+  registerMarkspanelProtectedIpc('workspaceTerminal:request', async (event, payload: unknown) => {
     try {
       if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out');
       const target = getWindow();

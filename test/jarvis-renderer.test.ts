@@ -110,7 +110,7 @@ describe('Jarvis hold-to-talk safety and actual composer routing', () => {
     expect(f.send).not.toHaveBeenCalled();
     f.release(); await f.flush();
     expect(f.transcribe).toHaveBeenCalledOnce();
-    expect(f.transcribe).toHaveBeenCalledWith('cliproxy', 'whisper-1', '', 'audio/webm', expect.any(Uint8Array));
+    expect(f.transcribe).toHaveBeenCalledWith('cliproxy', 'whisper-1', 'en', 'audio/webm', expect.any(Uint8Array));
     expect(f.send).toHaveBeenCalledWith('test-jarvis-0001', 'Hello from Linux');
     expect(f.tracks[0]?.stop).toHaveBeenCalled();
   });

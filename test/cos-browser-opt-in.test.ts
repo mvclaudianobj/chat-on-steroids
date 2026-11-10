@@ -36,6 +36,7 @@ vi.mock('../src/main/config.js', () => ({ getConfig: () => app.config }));
 vi.mock('../src/main/logger.js', () => ({ logWarn: vi.fn() }));
 vi.mock('../src/main/bridge.js', () => ({
   bridgeStatus: app.bridgeStatus,
+  tabEvictable: () => false,
   onBridgeChange: (listener: () => void) => { app.bridgeListeners.push(listener); }
 }));
 vi.mock('../src/main/session/recorder.js', () => ({
@@ -48,6 +49,7 @@ vi.mock('../src/main/cos-browser/host.js', () => ({
     running() { return app.browser.running; }
     start() { return app.browser.start(); }
     stop() { app.browser.stop(); }
+    setTabPolicy() {}
     setAppConnected(value: boolean) { app.browser.setAppConnected(value); }
     setGeneratingConversations(ids: ReadonlySet<string>) { app.browser.setGeneratingConversations(ids); }
     toolbarAction(...args: unknown[]) { app.browser.toolbarAction(...args); }

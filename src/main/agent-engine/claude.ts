@@ -27,6 +27,7 @@ import { spawn as spawnProcess, type ChildProcessWithoutNullStreams } from 'node
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { getConfig } from '../config.js';
 import {
   AGENT_ENGINE_LABELS, AGENT_ENGINE_ROUTES, DEFAULT_AGENT_ENGINE_ROUTE, ENGINE_TERMINAL_OPEN_ELSEWHERE, ENGINE_TERMINAL_OPEN_IN_APP, type AgentEngineRoute
 } from '../../shared/agent-engine.js';
@@ -78,6 +79,8 @@ export const CLAUDE_ROUTE_WHILE_RUNNING = 'Wait for the answer to finish before 
  */
 export const CLAUDE_DEFERRED_TOOLS = ['ScheduleWakeup', 'Monitor', 'CronCreate', 'CronDelete', 'CronList'] as const;
 export const CLAUDE_CHAT_ENV = { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', CLAUDE_CODE_DISABLE_CRON: '1' } as const;
+/** Native /loop enables only Claude's Cron tools; future wake-up and background agent tools stay blocked. */
+const CLAUDE_DEFERRED_WITH_LOOP = ['ScheduleWakeup', 'Monitor'] as const;
 
 /** Aliases Claude Code resolves to its current models (`--model` help); the CLI's reported ids join them. */
 export const CLAUDE_MODEL_ALIASES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
@@ -203,6 +206,7 @@ export function claudeArgs(options: {
   /** The route's flag settings (router.ts `claudeRouteSettings`); default the hardening alone. */
   settings?: string;
   systemPrompt?: string;
+  nativeLoop?: boolean;
 }): string[] {
   if (!UUID.test(options.sessionId)) throw new Error('Invalid Claude session id');
   const settings = options.settings ?? CLAUDE_FLAG_SETTINGS;
@@ -210,7 +214,7 @@ export function claudeArgs(options: {
   return [
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
     '--permission-prompt-tool', 'stdio', '--permission-mode', options.permissionMode, '--settings', settings,
-    '--disallowedTools', CLAUDE_DEFERRED_TOOLS.join(','),
+    '--disallowedTools', (options.nativeLoop ? CLAUDE_DEFERRED_WITH_LOOP : CLAUDE_DEFERRED_TOOLS).join(','),
     ...(options.mode === 'start' && options.systemPrompt ? ['--append-system-prompt', options.systemPrompt] : []),
     ...(options.model ? [`--model=${modelId.parse(options.model)}`] : []),
     ...(options.effort ? ['--effort', z.enum(API_CHAT_EFFORTS).parse(options.effort)] : []),
@@ -383,7 +387,7 @@ interface ClaudeTurn {
   routed: boolean;
 }
 
-interface Launch { cwd: string; backendId: string; model: string | null; effort: ApiChatEffort | null; settings: string; brain?: true }
+interface Launch { cwd: string; backendId: string; model: string | null; effort: ApiChatEffort | null; settings: string; brain?: true; nativeLoop?: true }
 
 class ClaudeHost {
   readonly child: ChildProcessWithoutNullStreams;
@@ -530,8 +534,8 @@ export class ClaudeEngine implements AgentEngine {
     });
   }
 
-  private spawnChild(runtime: ClaudeRuntime, args: string[]): ChildProcessWithoutNullStreams {
-    const env: NodeJS.ProcessEnv = { ...(this.deps.env?.() ?? process.env), ...CLAUDE_CHAT_ENV };
+  private spawnChild(runtime: ClaudeRuntime, args: string[], nativeLoop = false): ChildProcessWithoutNullStreams {
+    const env: NodeJS.ProcessEnv = { ...(this.deps.env?.() ?? process.env), ...CLAUDE_CHAT_ENV, CLAUDE_CODE_DISABLE_CRON: nativeLoop ? '0' : '1' };
     // A Claude Code session that launched the app must not make this one think it is nested.
     delete env.CLAUDECODE;
     delete env.ELECTRON_RUN_AS_NODE;
@@ -668,10 +672,13 @@ export class ClaudeEngine implements AgentEngine {
     if (options.route === 'router') this.refuseUnavailableRouter(routing);
     // The project must resolve to its canonical folder now; the process starts there.
     if (options.projectId) await this.deps.runtime(options.projectId);
-    const summary = await createSession({ title: `New ${LABEL} chat`, titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
+    const summary = await createSession({ ...(options.sessionId ? { reservedId: options.sessionId } : {}), title: `New ${LABEL} chat`, titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
     if (options.projectId) await bindSessionProject(summary.id, options.projectId);
     const route = z.enum(AGENT_ENGINE_ROUTES).parse(options.route ?? DEFAULT_AGENT_ENGINE_ROUTE);
-    await updateChatRecord(summary.id, () => ({ engine: 'claude', backendSessionId: randomUUID(), model: options.model ?? null, effort: null, route }));
+    await updateChatRecord(summary.id, () => ({
+      engine: 'claude', backendSessionId: randomUUID(), model: options.model ?? null, effort: null, route,
+      claudeNativeLoop: getConfig().ui.claudeNativeLoopDefault === true
+    }));
     notifyChanged(summary.id);
     return this.view(summary.id);
   }
@@ -694,16 +701,20 @@ export class ClaudeEngine implements AgentEngine {
     return {
       sessionId: chat.id, conversationId: chat.conversationId, engine: 'claude', model: chat.record.model, effort: chat.record.effort,
       running: !!turn || this.starting.has(chat.id), approval: chat.record.approval ?? 'ask', pending: turn?.gate.view() ?? null,
+      claudeNativeLoop: chat.record.claudeNativeLoop === true,
       route: routeOf(chat.record), ...chatRoutes(routeOf(chat.record), routing)
     };
   }
 
-  async setChatSettings(sessionId: string, patch: { model?: string; effort?: ApiChatEffort | null; approval?: 'ask' | 'auto'; route?: AgentEngineRoute }): Promise<ApiChatView> {
+  async setChatSettings(sessionId: string, patch: { model?: string; effort?: ApiChatEffort | null; approval?: 'ask' | 'auto'; route?: AgentEngineRoute; claudeNativeLoop?: boolean }): Promise<ApiChatView> {
     const chat = await this.chat(sessionId);
     const route = patch.route === undefined ? undefined : z.enum(AGENT_ENGINE_ROUTES).parse(patch.route);
     // The session itself moves with the chat (the same session file, resumed with the other
     // route's settings by the next send); only a running answer must finish first.
     if (route !== undefined && route !== routeOf(chat.record) && (this.turns.has(chat.id) || this.starting.has(chat.id))) throw new Error(CLAUDE_ROUTE_WHILE_RUNNING);
+    if (patch.claudeNativeLoop !== undefined && (this.turns.has(chat.id) || this.starting.has(chat.id))) {
+      throw new Error('Wait for the Claude Code turn to finish before changing native /loop.');
+    }
     if (route === 'router' && route !== routeOf(chat.record)) this.refuseUnavailableRouter(await this.freshRouting());
     // The other route lists other models: a model it lacks gives way to the CLI's default.
     let model: null | undefined;
@@ -716,8 +727,14 @@ export class ClaudeEngine implements AgentEngine {
       ...(patch.model !== undefined ? { model: modelId.parse(patch.model) } : model !== undefined ? { model } : {}),
       ...(patch.effort !== undefined ? { effort: patch.effort === null ? null : z.enum(API_CHAT_EFFORTS).parse(patch.effort) } : {}),
       ...(patch.approval !== undefined ? { approval: z.enum(API_CHAT_APPROVAL_MODES).parse(patch.approval) } : {}),
-      ...(route !== undefined ? { route } : {})
+      ...(route !== undefined ? { route } : {}),
+      ...(patch.claudeNativeLoop !== undefined ? { claudeNativeLoop: patch.claudeNativeLoop } : {})
     }));
+    // An idle CLI process may own scheduled tasks. Replacing the host is the switch boundary;
+    // the next send resumes the same Claude session with the new tool policy.
+    if (patch.claudeNativeLoop !== undefined && patch.claudeNativeLoop !== (chat.record.claudeNativeLoop === true)) {
+      await this.stopHost(chat.id);
+    }
     // A running process keeps its model, effort and route; the next send restarts it with --resume.
     return this.view(chat.id);
   }
@@ -817,6 +834,14 @@ export class ClaudeEngine implements AgentEngine {
       return outcome;
     });
     turn.requests.clear();
+    if (outcome !== 'completed') {
+      try { await this.revokeConsent(turn.sessionId, turn.turnId); }
+      catch (error) {
+        // Disk failure cannot keep the host/turn/waiter alive. A legacy
+        // consent_only receipt is never a grant; a failed write is NOT a durable revocation.
+        logWarn(`Claude Code chat ${turn.sessionId}: consent revocation pending (not stored): ${redactSecretText((error as Error).message)}`);
+      }
+    }
     const host = turn.host;
     if (host?.turn === turn) {
       host.turn = null;
@@ -832,6 +857,9 @@ export class ClaudeEngine implements AgentEngine {
 
   private scheduleIdle(sessionId: string, host: ClaudeHost): void {
     if (host.idleTimer) clearTimeout(host.idleTimer);
+    // Claude's native cron only runs while its host process is alive. The explicit opt-in
+    // retains the host until switch-off, module stop, terminal hand-over or app shutdown.
+    if (host.launch.nativeLoop) return;
     host.idleTimer = setTimeout(() => {
       if (this.hosts.get(sessionId) === host && !host.turn) void this.stopHost(sessionId);
     }, this.deps.idleMs ?? 10 * 60_000);
@@ -847,7 +875,7 @@ export class ClaudeEngine implements AgentEngine {
   private async ensureHost(sessionId: string, chat: ChatRecord, runtime: ClaudeRuntime, resume: boolean): Promise<ClaudeHost> {
     // Chat Marks: Brain memory tools (H1c); turning the switch on or off restarts an idle host.
     const brainArgs = await claudeBrainMcpArgs(sessionId, runtime);
-    const launch: Launch = { cwd: runtime.cwd, backendId: chat.backendSessionId!, model: chat.model, effort: chat.effort, settings: this.settingsFor(routeOf(chat)), ...(brainArgs.length ? { brain: true as const } : {}) };
+    const launch: Launch = { cwd: runtime.cwd, backendId: chat.backendSessionId!, model: chat.model, effort: chat.effort, settings: this.settingsFor(routeOf(chat)), ...(brainArgs.length ? { brain: true as const } : {}), ...(chat.claudeNativeLoop === true ? { nativeLoop: true as const } : {}) };
     let host = this.hosts.get(sessionId);
     if (host?.alive && host.draining) {
       // The stopped turn's own result is still to come: wait for it briefly, else start over.
@@ -863,7 +891,7 @@ export class ClaudeEngine implements AgentEngine {
     // never reached the CLI, or a session the terminal started) is corrected once from stderr.
     let mode: 'start' | 'resume' = resume ? 'resume' : 'start';
     for (let attempt = 0; ; attempt++) {
-      const started = await this.startHost(sessionId, runtime, launch, [...claudeArgs({ sessionId: launch.backendId, mode, permissionMode, model: launch.model, effort: launch.effort, settings: launch.settings, systemPrompt: currentMarksSystemPrompt('claude') }), ...brainArgs]);
+      const started = await this.startHost(sessionId, runtime, launch, [...claudeArgs({ sessionId: launch.backendId, mode, permissionMode, model: launch.model, effort: launch.effort, settings: launch.settings, systemPrompt: currentMarksSystemPrompt('claude'), nativeLoop: !!launch.nativeLoop }), ...brainArgs]);
       if (started.alive) return started;
       const reason = started.stderr;
       if (attempt === 0 && !started.sawStdout) {
@@ -877,7 +905,7 @@ export class ClaudeEngine implements AgentEngine {
 
   /** Spawns the process and completes the SDK's `initialize` handshake (or sees it exit). */
   private async startHost(sessionId: string, runtime: ClaudeRuntime, launch: Launch, args: string[]): Promise<ClaudeHost> {
-    const host = new ClaudeHost(launch, this.spawnChild(runtime, args), (from, message) => this.onMessage(sessionId, from, message));
+    const host = new ClaudeHost(launch, this.spawnChild(runtime, args, !!launch.nativeLoop), (from, message) => this.onMessage(sessionId, from, message));
     this.hosts.set(sessionId, host);
     void host.exited.then(() => this.onExit(sessionId, host));
     // The SDK opens every streaming session with `initialize`; a CLI that does not know it
@@ -925,6 +953,8 @@ export class ClaudeEngine implements AgentEngine {
       if (!requestId || !turn) return;
       if (turn.requests.delete(requestId)) void turn.projector.apply({ type: 'approval_resolved', requestId });
       else turn.cancelled.add(requestId);
+      void this.revokeConsent(turn.sessionId, turn.turnId, requestId).catch(error =>
+        logWarn(`Claude Code consent revocation not stored: ${(error as Error).message}`));
       return;
     }
     if (message.type === 'system' && message.subtype === 'init') { void this.onInit(sessionId, host, message); return; }
@@ -975,19 +1005,40 @@ export class ClaudeEngine implements AgentEngine {
       host.respond(requestId, { behavior: 'deny', message: 'No turn of this chat is running.' });
       return;
     }
+    // Claude may recycle a request_id. Never let a former approval card decide
+    // a replacement action, even if the new tool_use_id differs.
+    const previous = turn.requests.get(requestId);
+    const incomingHash = argsHash(tool, { tool_use_id: toolUseId, input });
+    if (previous && previous.hash !== incomingHash) {
+      turn.cancelled.add(requestId);
+      turn.requests.delete(requestId);
+      turn.gate.dismiss(requestId);
+      host.respond(requestId, { behavior: 'deny', message: 'Request identity changed; a fresh permission request is required.' });
+      return;
+    }
+    if (previous) return; // Same request retransmission: only one pending card.
+    // Reserve identity synchronously, before storedChatRecord can yield to a
+    // second control_request carrying the same request_id.
+    const reservation = previous ?? { toolUseId, tool, input: structuredClone(input), hash: incomingHash, suggestions: request.permission_suggestions };
+    if (!previous) turn.requests.set(requestId, reservation);
     void (async () => {
       const shown = structuredClone(input);
-      const mode = (await storedChatRecord(turn.sessionId))?.approval ?? 'ask';
-      if (turn.cancelled.has(requestId) || !host.alive) return;
+      const mode = (await storedChatRecord(turn.sessionId).catch(() => null))?.approval ?? 'ask';
+      if (turn.cancelled.has(requestId) || !host.alive || host.turn !== turn || turn.stopped || turn.requests.get(requestId) !== reservation) return;
       try {
         if (turn.projector.ended) { host.respond(requestId, { behavior: 'deny', message: 'The user stopped this turn.' }); return; }
         // The chat's own mode, chosen by the user: run edits and commands without asking.
-        if (mode === 'auto') { host.respond(requestId, { behavior: 'allow', updatedInput: shown }); return; }
+        if (mode === 'auto') {
+          if (turn.requests.get(requestId) !== reservation || turn.cancelled.has(requestId) || turn.stopped || host.turn !== turn || turn.projector.ended) return;
+          turn.requests.delete(requestId);
+          host.respond(requestId, { behavior: 'allow', updatedInput: shown });
+          return;
+        }
       } catch { return; }
       const kind = claudeToolKind(tool);
       const { summary, files } = claudeApprovalSummary(tool, shown);
       const action = { tool_use_id: toolUseId, input: shown };
-      turn.requests.set(requestId, { toolUseId, tool, input: shown, hash: argsHash(tool, action), suggestions: request.permission_suggestions });
+      if (turn.cancelled.has(requestId) || turn.stopped || host.turn !== turn || turn.projector.ended || turn.requests.get(requestId) !== reservation) return;
       await turn.projector.apply({ type: 'approval_requested', requestId, toolId: toolUseId, kind, tool: claudeToolName(tool), summary, files, action });
     })();
   }
@@ -999,14 +1050,17 @@ export class ClaudeEngine implements AgentEngine {
     turn.requests.delete(requestId);
     const host = turn.host;
     const body = claudeApprovalDecision(outcome, pending.input);
-    if (!body || !host?.alive) return;
+    if (!body || !host?.alive || host.turn !== turn || this.turns.get(turn.sessionId) !== turn || turn.cancelled.has(requestId)) return;
+    if (body.behavior === 'allow' && (turn.stopped || turn.projector.ended)) return;
     if (argsHash(pending.tool, { tool_use_id: pending.toolUseId, input: pending.input }) !== pending.hash) {
       host.respond(requestId, { behavior: 'deny', message: 'The action changed after it was shown and was not run.' });
       return;
     }
     if (body.behavior === 'deny') turn.declined.add(pending.toolUseId);
-    const updates = outcome === 'always' ? sessionPermissionUpdates(pending.suggestions) : [];
-    try { host.respond(requestId, updates.length ? { ...body, updatedPermissions: updates } : body); }
+    // The CLI's stdio control_response is a one-way answer to can_use_tool, not
+    // an acknowledgement from the host. In particular, "always" must not
+    // install session rules before a correlated host ACK is available.
+    try { host.respond(requestId, body); }
     catch (error) { logWarn(`Claude Code chat ${turn.sessionId}: approval not delivered: ${(error as Error).message}`); }
   }
 
@@ -1092,6 +1146,15 @@ export class ClaudeEngine implements AgentEngine {
 
   // ------------------------------------------------------------ user actions
 
+  /** Revokes only the exact receipt; never touches another turn or a replacement request. */
+  private revokeConsent(sessionId: string, turnId: string, requestId?: string): Promise<void> {
+    return updateChatRecord(sessionId, current => {
+      const receipt = current?.claudeConsent;
+      if (!current || !receipt || receipt.turnId !== turnId || (requestId && receipt.requestId !== requestId)) return current;
+      return { ...current, claudeConsent: { ...receipt, stage: 'revoked' } };
+    });
+  }
+
   async stop(sessionId: string): Promise<boolean> {
     const chat = await this.chat(sessionId);
     const turn = this.turns.get(chat.id);
@@ -1116,7 +1179,40 @@ export class ClaudeEngine implements AgentEngine {
   async approve(sessionId: string, approvalId: string, decision: 'approve' | 'deny' | 'always'): Promise<ApiChatView> {
     const chat = await this.chat(sessionId);
     const turn = this.turns.get(chat.id);
-    if (!turn?.gate.has(approvalId) || !turn.gate.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
+    if (!turn?.gate.has(approvalId)) throw new Error('This approval is no longer pending');
+    const requestIdForCard = turn.gate.engineRequestOf(approvalId);
+    const original = requestIdForCard ? turn.requests.get(requestIdForCard) : undefined;
+    const originalHash = original ? argsHash(claudeToolName(original.tool), { tool_use_id: original.toolUseId, input: original.input }) : null;
+    const cardIsCurrent = (): boolean => Boolean(
+      requestIdForCard && original && originalHash &&
+      this.turns.get(chat.id) === turn && turn.host?.turn === turn && turn.host.alive &&
+      !turn.stopped && !turn.projector.ended && !turn.cancelled.has(requestIdForCard) &&
+      turn.gate.has(approvalId) && turn.gate.engineRequestOf(approvalId) === requestIdForCard &&
+      turn.gate.hashOf(approvalId) === originalHash &&
+      turn.requests.get(requestIdForCard) === original &&
+      argsHash(claudeToolName(original.tool), { tool_use_id: original.toolUseId, input: original.input }) === originalHash &&
+      argsHash(original.tool, { tool_use_id: original.toolUseId, input: original.input }) === original.hash
+    );
+    if (!cardIsCurrent()) throw new Error('This approval is no longer pending');
+    if (decision === 'always') {
+      const requestId = requestIdForCard!;
+      const pending = original!;
+      const fingerprint = originalHash!;
+      // The legacy 'always' API is one-shot at the host. Persist the request
+      // identity as an INACTIVE receipt: committing 'consent_only' before the
+      // final async fence can leave a seemingly live receipt after a stale-card
+      // rejection (and a compensating revoke can also fail with ENOSPC/EIO).
+      // There is no independent host ACK with which to activate this record.
+      await updateChatRecord(chat.id, current => current ? { ...current, claudeConsent: {
+        turnId: turn.turnId, requestId, toolUseId: pending.toolUseId, fingerprint,
+        choice: 'always', stage: 'revoked', hostAcknowledged: false, effectObserved: false
+      } } : current);
+      if (!cardIsCurrent()) {
+        throw new Error('This approval is no longer pending');
+      }
+    }
+    if (!cardIsCurrent()) throw new Error('This approval is no longer pending');
+    if (!turn.gate.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
     return this.view(chat.id);
   }
 

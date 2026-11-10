@@ -7183,6 +7183,14 @@
   let approvalResult = null;
   let latestApprovalCard = null;
   const APPROVAL_REDRAW_MS = 4_000;
+  /**
+   * The card's consent identity (2.1.49.3). A production 2.1.49.2 tab gave a card a new id each
+   * time ChatGPT rebuilt it unchanged, so a person's Allow always arrived for an id that had just
+   * been replaced ("card_changed") and was never applied. The DOM node is the only continuity
+   * evidence available from ChatGPT today. Content equality cannot distinguish a React redraw
+   * from a second identical tool request, so a replacement node always gets a new id. If the host
+   * later exposes a trustworthy request identity, it can be used to bridge a redraw explicitly.
+   */
   function currentApprovalCard() {
     const card = CLF_DOM.approvalCard();
     const now = Date.now();
@@ -7194,21 +7202,40 @@
       latestApprovalCard = null;
       return null;
     }
-    if (!approvalCardIds.has(card.node)) {
-      const before = latestApprovalCard;
-      const sameRedraw = before && before.node !== card.node && !before.node.isConnected &&
-        now - before.seenAt < APPROVAL_REDRAW_MS && before.allow === card.allow &&
-        before.lines.length === card.lines.length && before.lines.every((line, index) => line === card.lines[index]);
-      approvalCardIds.set(card.node, sameRedraw ? before.id : crypto.randomUUID());
+    const text = typeof card.text === 'string' ? card.text : card.lines.join(' ').replace(/\s+/g, ' ').trim();
+    const fingerprint = JSON.stringify([text, card.allow]);
+    const before = latestApprovalCard;
+    let identity = approvalCardIds.get(card.node);
+    if (!identity || identity.fingerprint !== fingerprint) {
+      // A different DOM node has no proven relationship to the prior host request, even when
+      // every visible word is identical. Fail closed and retire any answer for the old node.
+      identity = { id: crypto.randomUUID(), fingerprint, lines: [...card.lines] };
+      approvalCardIds.set(card.node, identity);
     }
-    latestApprovalCard = { id: approvalCardIds.get(card.node), lines: card.lines, allow: card.allow, node: card.node, seenAt: now };
+    latestApprovalCard = { id: identity.id, fingerprint, lines: identity.lines, raw: text,
+      complete: card.complete === true, allow: card.allow, node: card.node, seenAt: now };
     return latestApprovalCard;
   }
   async function answerApproval(answer) {
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
     approvalTokensDone.add(answer.token);
-    const card = currentApprovalCard();
-    const outcome = card && card.id === answer.cardId ? await CLF_DOM.answerApprovalCard(card.node, answer.choice) : 'card_changed';
+    let card = currentApprovalCard();
+    let claimed = true;
+    if (answer.claimRequired === true) {
+      claimed = false;
+      if (card && card.id === answer.cardId && card.allow && conversationId) {
+        const beforeEpoch = epoch, beforeChat = conversationId;
+        const claim = await ask({ type: 'approval_claim', conversationId: beforeChat, token: answer.token,
+          card: { id: card.id, lines: [...card.lines], allow: card.allow, raw: card.raw, complete: card.complete } });
+        const after = currentApprovalCard();
+        claimed = claim?.ok === true && claim.accepted === true && epoch === beforeEpoch &&
+          conversationId === beforeChat && !!after && after.id === card.id && after.allow === card.allow &&
+          after.fingerprint === card.fingerprint;
+        card = after;
+      }
+    }
+    const outcome = !claimed ? 'unavailable' : card && card.id === answer.cardId
+      ? await CLF_DOM.answerApprovalCard(card.node, answer.choice) : 'card_changed';
     approvalResult = { token: answer.token, outcome };
     // A confirmed host dismissal ends this consent. A new identical request
     // must get a new identity and an independent decision.
@@ -7246,7 +7273,8 @@
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
         approval: Boolean(approvalCard),
-        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines, allow: approvalCard.allow } } : {}),
+        ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines,
+          raw: approvalCard.raw, complete: approvalCard.complete, allow: approvalCard.allow } } : {}),
         ...(sentResult ? { approvalResult: sentResult } : {})
       });
       if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
@@ -10037,7 +10065,6 @@
     // summary of a machine state that had already moved on.
     // Automatic runs stop the turn exactly like a press does. They are *started* by a turn
     // being in flight, so refusing to interrupt one would refuse every automatic run.
-    // Why this attempt stopped at the receipt, kept with this attempt only (CodeRabbit on #2056).
     const receipt = { code: null };
     const barrier = await stopAndSettle(forId, forEpoch, forRun, sameTurn, automatic, automatic && filed.data.waiveReceipt === true, receipt);
     // Every await above can span an SPA navigation. `conversationId` is mutable global
@@ -10235,12 +10262,7 @@
    * the time the fresh chat reads it.
    */
   /**
-   * `receipt.code` says why an automatic attempt stopped at the tool-result receipt, for the app's count
-   * (2026-11-03): 'results-unconfirmed' after the whole wait with nothing running here,
-   * 'results-wait-changed' when the chat changed during it, and 'local-tools-running' when this
-   * machine's own calls (or the app's activity answer) kept the receipt from being checked at all,
-   * which the app does not count.
-   */
+  /** Receipt diagnostics are scoped to this attempt, including local-tools-running. */
   async function stopAndSettle(forId, forEpoch, forRun, sameTurn, automatic, waiveReceipt = false, receipt = { code: null }) {
     receipt.code = null;
     const current = () =>
@@ -11344,7 +11366,9 @@
       const retryable = failure.retryable === true || (!reply || reply.status === 0) ||
         reply.status === 429 || (reply.status >= 500 && failure.retryable !== false);
       if (retryable) {
-        goalRetryWaitMs = goalRetryWait();
+        const requestedWait = failure.error === 'loop_interval_wait' && Number.isFinite(failure.retryAfterMs)
+          ? Math.max(GOAL_RETRY_MS, Math.min(24 * 60 * 60_000, Math.floor(failure.retryAfterMs))) : 0;
+        goalRetryWaitMs = requestedWait || goalRetryWait();
         setGoalPhase('retrying', replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer'));
         void retryGoalDraft(forTurn);
       }
@@ -12627,7 +12651,13 @@
     rememberUserSend();
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
-    const authorizeBootstrapSend = () => {
+    const authorizeBootstrapSend = async () => {
+      if (boot.type === 'resume') {
+        const checked = await ask({ type: 'compact', token: resumeMarker[2], commandId: boot.id,
+          client: RUN_ID, destinationPreClick: true });
+        if (!checked || checked.ok !== true || checked.data?.allowed !== true ||
+            !stillOnTarget() || !exactBootstrapDraft()) return false;
+      }
       if (attempt && boot.type === 'worker') attempt.phase = 'dispatching';
       return true;
     };
@@ -13126,6 +13156,33 @@
     deletedConversations.add(claimed);
     void ask({ type: 'conversation_deleted', conversationId: claimed }).catch(() => undefined);
     endDeletedTurn();
+  });
+  /**
+   * A chat the signed-in ChatGPT account does not find (or may not read), read by usage.js from
+   * ChatGPT's own answer to its history request: after the browser switched accounts, every chat
+   * of the earlier account answers this way. The app moves that session's work to a new chat of
+   * this account (session/account-migration.ts). Only this document's chats count, once each.
+   * The `_account` cookie is only a workspace hint, absent for personal accounts; it is not an
+   * authenticated principal or proof that a destination belongs to the same account. The app
+   * keeps only a fingerprint of this hint and must obtain principal/epoch proof separately before
+   * authorizing any destination dispatch or Send.
+   */
+  const inaccessibleConversations = new Set();
+  window.addEventListener('message', (event) => {
+    if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-conversation-inaccessible') return;
+    const claimed = typeof event.data.conversationId === 'string' ? event.data.conversationId.toLowerCase() : '';
+    const signal = event.data.signal === 'forbidden' ? 'forbidden' : event.data.signal === 'not_found' ? 'not_found' : '';
+    if (!signal || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(claimed) || inaccessibleConversations.has(claimed)) return;
+    const ours = [CLF_DOM.conversationId(), conversationId, OPENED_CONVERSATION, LOADED_CONVERSATION]
+      .some(id => typeof id === 'string' && id.toLowerCase() === claimed);
+    if (!ours) return;
+    if (inaccessibleConversations.size >= 16) inaccessibleConversations.delete(inaccessibleConversations.values().next().value);
+    inaccessibleConversations.add(claimed);
+    const cookie = String(document.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('_account='));
+    let account = null;
+    try { account = cookie ? decodeURIComponent(cookie.slice('_account='.length)) || null : null; } catch { account = null; }
+    if (account && !/^[A-Za-z0-9_-]{1,80}$/.test(account)) account = null;
+    void ask({ type: 'conversation_inaccessible', conversationId: claimed, signal, account }).catch(() => undefined);
   });
   let pendingHistoryRateLimit = null;
   /** The chat whose history ChatGPT last limited on this page, and when; see closeAnnouncements. */
@@ -14393,20 +14450,10 @@
       const listUrl = new URL(location.href);
       const pathList = listUrl.pathname === '/settings/plugins-settings' && !listUrl.hash;
       if (pathList || (listUrl.pathname === '/' && listUrl.hash === '#settings/Plugins')) {
-        // A completed refresh already bound this surface to one exact installed app. Reuse
-        // that identity for the next schema, including automatic clicks: rediscovery by name
-        // can collide with another installed connector and permanently park the known one.
+        // The enrolled App Id is exact regardless of whether this is an observation
+        // or a requested refresh. Reverify its installed row before navigation.
         const installedAppId = request.appId ?? null;
         const installedSurface = request.surface ?? null;
-        // The older hash settings page has buttons rather than exact installed links.
-        // A previously enrolled ID can navigate directly, then still has to pass the
-        // exact-ID settings and schema checks before any click is claimed.
-        if (installedAppId && !pathList) {
-          const url = new URL(location.href);
-          url.hash = `settings/Plugins/plugin_${installedAppId}`;
-          if (!current()) return false;
-          location.assign(url.href); return true;
-        }
         let linkHref = null, unavailableInstalled = false;
         const buttons = await waitPageView(() => {
           const found = CLF_DOM.pluginInstalledButtons(request.connectorName, installedAppId, installedSurface, true);
