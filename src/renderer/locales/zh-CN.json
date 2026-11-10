@@ -5841,5 +5841,12 @@
   "Import sessions and restore chat actions": "导入会话并恢复聊天操作",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "预览并导入本地会话；使用聊天菜单进行“压缩并继续”等其他操作。",
   "Mixed Mode and chat performance": "混合模式与聊天性能",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "配置引擎交接，并在长聊天更新时减少不必要的工作。"
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "配置引擎交接，并在长聊天更新时减少不必要的工作。",
+  "Move your data to the ChatMarks directory safely.": "将数据安全迁移到 ChatMarks 目录。",
+  "Data migration to ChatMarks": "迁移数据到 ChatMarks",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "经您同意后，旧配置文件将移动到 ChatMarks 目录，保留现有机密并恢复中断的移动。",
+  "Vault recovery check": "保险库恢复检查",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "丢失或不匹配的系统密钥不会改动保险库，主密码可重新打开它。",
+  "Clearer ChatMarks wording": "更清晰的 ChatMarks 文案",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "已移除旧的登录文案，数据迁移提示更清晰。"
 }

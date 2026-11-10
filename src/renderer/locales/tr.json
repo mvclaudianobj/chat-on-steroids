@@ -5928,5 +5928,12 @@
   "Import sessions and restore chat actions": "Oturumları içe aktar ve sohbet eylemlerini geri yükle",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "Yerel oturumları önizleyip içe aktarın; Sıkıştır ve Sürdür gibi diğer eylemler için sohbet menüsünü kullanın.",
   "Mixed Mode and chat performance": "Karma Mod ve sohbet performansı",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Motor devirlerini yapılandırın ve uzun sohbetler güncellenirken gereksiz işi azaltın."
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Motor devirlerini yapılandırın ve uzun sohbetler güncellenirken gereksiz işi azaltın.",
+  "Move your data to the ChatMarks directory safely.": "Verilerinizi ChatMarks dizinine güvenle taşıyın.",
+  "Data migration to ChatMarks": "ChatMarks'a veri taşıma",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Onayınızla önceki profil ChatMarks dizinine taşınır; mevcut gizli bilgiler korunur ve yarım kalan taşımalar sürdürülür.",
+  "Vault recovery check": "Kasa kurtarma denetimi",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Kaybolmuş veya yabancı bir sistem anahtarı kasaya dokunmaz; ana parola kasayı yeniden açar.",
+  "Clearer ChatMarks wording": "Daha net ChatMarks metinleri",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "Eski oturum açma metinleri kaldırıldı ve veri taşıma istemi daha net."
 }

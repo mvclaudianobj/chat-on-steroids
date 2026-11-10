@@ -5841,5 +5841,12 @@
   "Import sessions and restore chat actions": "세션 가져오기 및 채팅 작업 복원",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "로컬 세션을 미리 보고 가져올 수 있습니다. 압축 후 계속 등 다른 작업은 채팅 메뉴를 사용하세요.",
   "Mixed Mode and chat performance": "혼합 모드와 채팅 성능",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "엔진 간 인계를 설정하고 긴 채팅이 업데이트되는 동안 불필요한 작업을 줄입니다."
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "엔진 간 인계를 설정하고 긴 채팅이 업데이트되는 동안 불필요한 작업을 줄입니다.",
+  "Move your data to the ChatMarks directory safely.": "데이터를 ChatMarks 디렉터리로 안전하게 옮기세요.",
+  "Data migration to ChatMarks": "ChatMarks로 데이터 마이그레이션",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "동의하시면 이전 프로필을 ChatMarks 디렉터리로 옮기며, 기존 비밀 정보를 보존하고 중단된 이동을 이어서 진행합니다.",
+  "Vault recovery check": "보관함 복구 점검",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "분실되었거나 다른 시스템 키는 보관함을 변경하지 않으며, 마스터 비밀번호로 다시 열 수 있습니다.",
+  "Clearer ChatMarks wording": "더 명확한 ChatMarks 문구",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "이전 로그인 문구를 제거하고 데이터 마이그레이션 안내를 더 명확하게 했습니다."
 }

@@ -6015,5 +6015,12 @@
   "Import sessions and restore chat actions": "Importer des sessions et restaurer les actions de discussion",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "Prévisualisez et importez des sessions locales ; utilisez le menu de la discussion pour Compacter et reprendre et d’autres actions.",
   "Mixed Mode and chat performance": "Mode mixte et performances des discussions",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Configurez les transferts entre moteurs et réduisez le travail inutile pendant la mise à jour des longues discussions."
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Configurez les transferts entre moteurs et réduisez le travail inutile pendant la mise à jour des longues discussions.",
+  "Move your data to the ChatMarks directory safely.": "Déplacez vos données en toute sécurité vers le répertoire ChatMarks.",
+  "Data migration to ChatMarks": "Migration des données vers ChatMarks",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Avec votre consentement, l'ancien profil est déplacé vers le répertoire ChatMarks, en conservant les secrets existants et en reprenant les déplacements interrompus.",
+  "Vault recovery check": "Vérification de la récupération du coffre",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Une clé système perdue ou étrangère laisse le coffre intact, et le mot de passe maître le rouvre.",
+  "Clearer ChatMarks wording": "Textes ChatMarks plus clairs",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "Les anciens textes de connexion ont été supprimés et l'invite de migration des données est plus claire."
 }

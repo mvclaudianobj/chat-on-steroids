@@ -14,6 +14,14 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.51.9': {
+    lead: () => t("Move your data to the ChatMarks directory safely."),
+    highlights: [
+      { icon: 'i-folder', title: () => t("Data migration to ChatMarks"), text: () => t("After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.") },
+      { icon: 'i-lock', title: () => t("Vault recovery check"), text: () => t("A lost or foreign system key leaves the vault untouched, and the master password reopens it.") },
+      { icon: 'i-check-circle', title: () => t("Clearer ChatMarks wording"), text: () => t("Old sign-in copy was removed and the data migration prompt is clearer.") }
+    ]
+  },
   '2.1.51.8': {
     lead: () => t("Protect scheduled work and search complete chats."),
     highlights: [

@@ -5841,5 +5841,12 @@
   "Import sessions and restore chat actions": "セッションをインポートしてチャット操作を復元",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "ローカルセッションをプレビューしてインポートできます。「圧縮して再開」などの操作はチャットメニューから行えます。",
   "Mixed Mode and chat performance": "ミックスモードとチャットのパフォーマンス",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "エンジン間の引き継ぎを設定し、長いチャットの更新中の無駄な処理を減らします。"
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "エンジン間の引き継ぎを設定し、長いチャットの更新中の無駄な処理を減らします。",
+  "Move your data to the ChatMarks directory safely.": "データを安全に ChatMarks ディレクトリへ移動します。",
+  "Data migration to ChatMarks": "ChatMarks へのデータ移行",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "同意後、以前のプロファイルを ChatMarks ディレクトリへ移動し、既存のシークレットを保持し、中断された移動を再開します。",
+  "Vault recovery check": "保管庫の復旧チェック",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "失われた、または別のシステムキーでは保管庫は変更されず、マスターパスワードで再び開けます。",
+  "Clearer ChatMarks wording": "より分かりやすい ChatMarks の文言",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "古いサインインの文言を削除し、データ移行の案内を分かりやすくしました。"
 }

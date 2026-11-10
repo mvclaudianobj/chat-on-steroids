@@ -5841,5 +5841,12 @@
   "Import sessions and restore chat actions": "Nhập phiên và khôi phục thao tác trò chuyện",
   "Preview and import local sessions; use the chat menu for Compact & Resume and other actions.": "Xem trước và nhập các phiên cục bộ; dùng menu trò chuyện cho Nén và tiếp tục cùng các thao tác khác.",
   "Mixed Mode and chat performance": "Chế độ hỗn hợp và hiệu năng trò chuyện",
-  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Cấu hình việc chuyển giao giữa các công cụ và giảm công việc không cần thiết khi các cuộc trò chuyện dài cập nhật."
+  "Configure engine handoffs and reduce unnecessary work while long chats update.": "Cấu hình việc chuyển giao giữa các công cụ và giảm công việc không cần thiết khi các cuộc trò chuyện dài cập nhật.",
+  "Move your data to the ChatMarks directory safely.": "Di chuyển dữ liệu của bạn sang thư mục ChatMarks một cách an toàn.",
+  "Data migration to ChatMarks": "Di chuyển dữ liệu sang ChatMarks",
+  "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Khi bạn đồng ý, hồ sơ cũ được chuyển vào thư mục ChatMarks, giữ nguyên các bí mật hiện có và tiếp tục các lần chuyển bị gián đoạn.",
+  "Vault recovery check": "Kiểm tra khôi phục két",
+  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Khóa hệ thống bị mất hoặc lạ sẽ không làm thay đổi két, và mật khẩu chính sẽ mở lại két.",
+  "Clearer ChatMarks wording": "Nội dung ChatMarks rõ ràng hơn",
+  "Old sign-in copy was removed and the data migration prompt is clearer.": "Nội dung đăng nhập cũ đã được gỡ bỏ và lời nhắc di chuyển dữ liệu rõ ràng hơn."
 }

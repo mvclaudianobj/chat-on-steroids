@@ -9,6 +9,12 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.51.9] — Safe data migration to the ChatMarks directory
+
+- Move the legacy profile into the ChatMarks directory after native consent, keeping existing secrets and resuming an interrupted archive rename.
+- Add a vault test: a lost or foreign OS key slot leaves the vault untouched and master-password recovery reopens it.
+- Clarify the migration prompt and remove legacy sign-in copy.
+
 ## [2.1.51.8] — Protect schedules, queued messages and complete history search
 
 - Keep damaged scheduled-run and outbox state from being treated as empty.
