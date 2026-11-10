@@ -140,3 +140,20 @@ describe('vault approval change events', () => {
     expect(source).not.toMatch(/secretValue\.value\s*=\s*['\"]•/);
   });
 });
+it('keeps an older vault intact when the OS slot is lost or belongs to another vault, and reopens it only with its master password', async () => {
+  await createVault(master);
+  await putVault(example, master);
+  const before = await readFile(file, 'utf8');
+  for (const slot of [null, JSON.stringify({ id: '00000000-0000-4000-8000-000000000000', key: 'a'.repeat(64) }), 'not json']) {
+    stored = slot;
+    expect(await vaultStatus()).toEqual({ created: true, count: null, ready: false });
+    await expect(listVault()).rejects.toThrow('Vault needs recovery with the master password');
+    await expect(useVault(example.name, async entry => entry.value)).rejects.toThrow('Vault needs recovery with the master password');
+    expect(await readFile(file, 'utf8')).toBe(before);
+  }
+  await expect(recoverVault('wrong master passphrase here')).rejects.toThrow('Invalid master password or damaged vault');
+  expect(await readFile(file, 'utf8')).toBe(before);
+  await recoverVault(master);
+  expect(await vaultStatus()).toEqual({ created: true, count: 1, ready: true });
+  expect(await readFile(file, 'utf8')).toBe(before);
+});
