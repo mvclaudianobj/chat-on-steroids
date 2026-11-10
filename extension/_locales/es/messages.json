@@ -1155,7 +1155,7 @@
     "message": "La aplicación no pudo guardar la tarea. Comprueba el espacio libre en disco e intenta guardarla de nuevo."
   },
   "popup_sign_in_transfer": {
-    "message": "Llevar sesión al CoS browser"
+    "message": "Llevar sesión al navegador de Chat Marks"
   },
   "popup_sign_in_permission": {
     "message": "Acceso a cookies denegado. Haz clic de nuevo."
@@ -1164,10 +1164,10 @@
     "message": "Sesión transferida"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Has iniciado sesión en CoS browser."
+    "message": "Has iniciado sesión en el navegador de Chat Marks."
   },
   "popup_sign_in_failed": {
-    "message": "Falló. Vuelve a iniciar sesión desde CoS."
+    "message": "Falló. Vuelve a iniciar sesión desde Chat Marks."
   },
   "popup_app_not_running_help": {
     "message": "Asegúrate de que Chat Marks esté abierto en este ordenador. La extensión se conecta sola."

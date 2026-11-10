@@ -1155,7 +1155,7 @@
     "message": "タスクをアプリが保存できませんでした。空きディスク容量を確認して、もう一度保存してください。"
   },
   "popup_sign_in_transfer": {
-    "message": "セッションをCoS browserへ移す"
+    "message": "セッションを Chat Marks ブラウザーへ移す"
   },
   "popup_sign_in_permission": {
     "message": "Cookie へのアクセスが拒否されました。もう一度クリックしてください。"
@@ -1164,10 +1164,10 @@
     "message": "セッションを移しました"
   },
   "popup_sign_in_imported_detail": {
-    "message": "CoS browser にログインしました。"
+    "message": "Chat Marks ブラウザーにログインしました。"
   },
   "popup_sign_in_failed": {
-    "message": "失敗しました。CoS からログインをやり直してください。"
+    "message": "失敗しました。Chat Marks からログインをやり直してください。"
   },
   "popup_app_not_running_help": {
     "message": "このコンピューターで Chat Marks が開いていることを確認してください。拡張機能は自動的に接続します。"

@@ -1155,7 +1155,7 @@
     "message": "應用程式無法儲存任務。請檢查可用磁碟空間後再試一次。"
   },
   "popup_sign_in_transfer": {
-    "message": "將工作階段帶到 CoS browser"
+    "message": "將工作階段帶到 Chat Marks 瀏覽器"
   },
   "popup_sign_in_permission": {
     "message": "Cookie 存取遭拒。請再按一下。"
@@ -1164,10 +1164,10 @@
     "message": "工作階段已轉移"
   },
   "popup_sign_in_imported_detail": {
-    "message": "你已登入 CoS browser。"
+    "message": "你已登入 Chat Marks 瀏覽器。"
   },
   "popup_sign_in_failed": {
-    "message": "失敗。請從 CoS 重新開始登入。"
+    "message": "失敗。請從 Chat Marks 重新開始登入。"
   },
   "popup_app_not_running_help": {
     "message": "請確認 Chat Marks 已在這台電腦上開啟。擴充功能會自動連線。"

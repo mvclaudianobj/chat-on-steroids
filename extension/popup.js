@@ -565,9 +565,9 @@ $('signInTransferBtn').addEventListener('click', async () => {
       // The receipt takes the button's place.
       $('signInTransferBtn').hidden = true;
       $('signInTransferDone').hidden = false;
-    } else result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from CoS.');
+    } else result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from Chat Marks.');
   } catch {
-    result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from CoS.');
+    result.textContent = t('popup_sign_in_failed', 'Transfer failed. Start sign-in again from Chat Marks.');
   } finally {
     transferringSignIn = false;
     section.removeAttribute('aria-busy');

@@ -1155,7 +1155,7 @@
     "message": "Die App konnte die Aufgabe nicht speichern. Prüfe den freien Speicherplatz und speichere erneut."
   },
   "popup_sign_in_transfer": {
-    "message": "Sitzung in den CoS-Browser übertragen"
+    "message": "Sitzung in den Chat Marks-Browser übertragen"
   },
   "popup_sign_in_permission": {
     "message": "Cookie-Zugriff abgelehnt. Erneut klicken."
@@ -1164,10 +1164,10 @@
     "message": "Sitzung übertragen"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Du bist im CoS-Browser angemeldet."
+    "message": "Du bist im Chat Marks-Browser angemeldet."
   },
   "popup_sign_in_failed": {
-    "message": "Fehlgeschlagen. Anmeldung in CoS neu starten."
+    "message": "Fehlgeschlagen. Anmeldung in Chat Marks neu starten."
   },
   "popup_app_not_running_help": {
     "message": "Stelle sicher, dass Chat Marks auf diesem Computer geöffnet ist. Die Browser-Erweiterung verbindet sich dann von selbst."

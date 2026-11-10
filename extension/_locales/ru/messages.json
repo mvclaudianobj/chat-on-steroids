@@ -1155,7 +1155,7 @@
     "message": "Не удалось сохранить задачу. Проверьте свободное место на диске и повторите сохранение."
   },
   "popup_sign_in_transfer": {
-    "message": "Перенести сеанс в CoS browser"
+    "message": "Перенести сеанс в браузер Chat Marks"
   },
   "popup_sign_in_permission": {
     "message": "Доступ к cookie запрещён. Нажмите ещё раз."
@@ -1164,10 +1164,10 @@
     "message": "Сеанс перенесён"
   },
   "popup_sign_in_imported_detail": {
-    "message": "Вы вошли в CoS browser."
+    "message": "Вы вошли в браузер Chat Marks."
   },
   "popup_sign_in_failed": {
-    "message": "Не удалось. Начните вход заново из CoS."
+    "message": "Не удалось. Начните вход заново из Chat Marks."
   },
   "popup_app_not_running_help": {
     "message": "Убедитесь, что Chat Marks открыт на этом компьютере. Расширение подключится само."

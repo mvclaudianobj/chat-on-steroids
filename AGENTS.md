@@ -330,8 +330,9 @@ profile will be preserved in a sibling safety archive before replacement. The le
 is only read: regular files are copied into sibling staging with SHA-256 inventories and
 source revalidation. Symbolic links/special files, changed sources and unsafe target paths
 fail closed. On interruption the durable staging record resumes verified copies; archive
-rollback errors retain the safety folder instead of removing it. The app uses only the
-new directory after confirmation, leaving the old one for the CEO's later decision.
+rollback errors retain the safety folder instead of removing it. Packaged launches use
+only the `chatmarks` directory, whether migration is accepted or declined; the old
+profile remains untouched for the CEO's later decision.
 Legacy `secrets.bin` is preserved byte-for-byte under `secrets.legacy-encrypted.bin` in
 the new directory, never loaded with another product's OS key; credential sign-in is required.
 The encrypted `marks-vault.json` remains byte-identical and the person enters its master
@@ -7675,11 +7676,16 @@ Runtime data for packaged Chat Marks uses `chatmarks` under the platform's Elect
 `appData` directory (Windows `%APPDATA%/chatmarks`, macOS `~/Library/Application Support/chatmarks`,
 Linux XDG config `chatmarks`). The old `chat-on-steroids` path is migration input only;
 explicit developer overrides retain their own paths.
-`dev-profile.ts` preserves the existing packaged profile across the ChatMarks rename: it prefers
-an existing `chat-on-steroids` profile, then an existing `chatmarks` profile, while respecting an
-explicit `--user-data-dir` and any non-default path. This keeps config, Company, Brain memories,
-secrets, sessions and installed modules under their original owner; do not repair a rename by
-copying live authority files or starting parallel profiles.
+`dev-profile.ts` selects `chatmarks` as the packaged default even when the legacy
+`chat-on-steroids` directory exists. Only after the single-instance lock, before
+opening active userData stores, `legacy-data-migration.ts` proposes a separate,
+human-confirmed, copy-only migration from the old profile. If the current ChatMarks
+profile already contains data, the operation preserves it in an independently verified
+archive; neither profile is silently merged or deleted. Declining the native dialog
+continues with the existing `chatmarks` profile and never reopens legacy data.
+Explicit `--user-data-dir`, non-default paths and the development profile remain
+authoritative and bypass this migration. Do not copy live authority files manually or
+start parallel profiles as a repair shortcut.
 Inspect exact session/state files (§4), never edit live ledgers as a repair shortcut. `logger.ts`
 keeps a redacted 500-entry ring and bounded async `app.log` batches with rotation, explicit
 overload omissions, a two-second final flush and separate `.crash` snapshot. Logs are human

@@ -1155,7 +1155,7 @@
     "message": "Uygulama görevi kaydedemedi. Boş disk alanını kontrol edip yeniden kaydetmeyi deneyin."
   },
   "popup_sign_in_transfer": {
-    "message": "Oturumu CoS browser’a aktar"
+    "message": "Oturumu Chat Marks tarayıcısına aktar"
   },
   "popup_sign_in_permission": {
     "message": "Çerez erişimi reddedildi. Yeniden tıklayın."
@@ -1164,10 +1164,10 @@
     "message": "Oturum aktarıldı"
   },
   "popup_sign_in_imported_detail": {
-    "message": "CoS browser’da oturum açtınız."
+    "message": "Chat Marks tarayıcısında oturum açtınız."
   },
   "popup_sign_in_failed": {
-    "message": "Başarısız. Oturum açmayı CoS üzerinden yeniden başlatın."
+    "message": "Başarısız. Oturum açmayı Chat Marks üzerinden yeniden başlatın."
   },
   "popup_app_not_running_help": {
     "message": "Chat Marks'in bu bilgisayarda açık olduğundan emin olun. Eklenti kendiliğinden bağlanır."
