@@ -320,6 +320,25 @@ Continuation restore follows swarm restore because it may repair prime ownership
 hooks precede browser traffic. Then the secure window/tray, bridge for recording or agents,
 the opt-in local control API, optional connector
 auto-connect and updater lifetime begin.
+
+Packaged Chat Marks uses the `chatmarks` userData directory. After winning the single-instance
+lock and before any credential/config/session initialization, `legacy-data-migration.ts`
+checks for the older `chat-on-steroids` profile and asks through a native Electron dialog
+whether to import it. Neither MCP, control API, IPC nor any agent exposes that consent.
+When another ChatMarks profile exists, the dialog explicitly explains that the entire current
+profile will be preserved in a sibling safety archive before replacement. The legacy source
+is only read: regular files are copied into sibling staging with SHA-256 inventories and
+source revalidation. Symbolic links/special files, changed sources and unsafe target paths
+fail closed. On interruption the durable staging record resumes verified copies; archive
+rollback errors retain the safety folder instead of removing it. The app uses only the
+new directory after confirmation, leaving the old one for the CEO's later decision.
+Legacy `secrets.bin` is preserved byte-for-byte under `secrets.legacy-encrypted.bin` in
+the new directory, never loaded with another product's OS key; credential sign-in is required.
+The encrypted `marks-vault.json` remains byte-identical and the person enters its master
+password through the NEW profile's Vault Recover, creating a new OS-backed slot.
+The plugin manager rebases only its own persisted installation generation paths after
+verifying the migration's durable done record. Explicit `--user-data-dir` and development
+profiles remain separate debugging overrides, not migration triggers.
 The current first-window model-discovery exception is noted in §21.
 A restored catalog is observed again only on Refresh, after a send whose model could not be
 confirmed, or once per saved Settings choice it does not offer (Goal helper, default worker:
@@ -7652,8 +7671,10 @@ file in the PR (CONTRIBUTING.md "Clean contents"). Keep security reproductions/p
 session material out of public docs and fixtures; follow `SECURITY.md`. Do not package, install,
 commit or publish merely because a source/documentation task was requested.
 
-Runtime data is under Electron userData: `%APPDATA%/chat-on-steroids` on Windows,
-`~/Library/Application Support/chat-on-steroids` on macOS and the XDG config location on Linux.
+Runtime data for packaged Chat Marks uses `chatmarks` under the platform's Electron
+`appData` directory (Windows `%APPDATA%/chatmarks`, macOS `~/Library/Application Support/chatmarks`,
+Linux XDG config `chatmarks`). The old `chat-on-steroids` path is migration input only;
+explicit developer overrides retain their own paths.
 `dev-profile.ts` preserves the existing packaged profile across the ChatMarks rename: it prefers
 an existing `chat-on-steroids` profile, then an existing `chatmarks` profile, while respecting an
 explicit `--user-data-dir` and any non-default path. This keeps config, Company, Brain memories,

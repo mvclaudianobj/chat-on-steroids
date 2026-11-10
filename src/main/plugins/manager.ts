@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { completedLegacyProfileFor, rebaseMigratedPluginRecord } from '../legacy-data-migration.js';
 import { randomUUID } from 'node:crypto';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { Client, ProtocolError, SdkError, SdkErrorCode, StreamableHTTPClientTransport, UnauthorizedError, type Tool, type CallToolResult } from '@modelcontextprotocol/client';
@@ -131,13 +132,22 @@ export class PluginManager {
     this.closing = false;
     await fs.mkdir(this.root, { recursive: true });
     const stored = await readDurable<RecordEntry[]>('plugins');
-    this.records = Array.isArray(stored) && stored.length <= 24
-      ? stored.filter(p => this.validRecord(p)).map(p => {
+    const legacyProfile = await completedLegacyProfileFor(userDataDir);
+    const records = Array.isArray(stored) && stored.length <= 24
+      ? stored.map(row => legacyProfile
+        ? rebaseMigratedPluginRecord(row, path.join(legacyProfile, 'plugins'), this.root)
+        : row) : [];
+    const relocated = Array.isArray(stored) && records.some((row, i) => row !== stored[i]);
+    if (relocated && records.some(row => !this.validRecord(row)))
+      throw Error('Migrated plugin installation paths require manual review; nothing was discarded');
+    this.records = records.length <= 24
+      ? records.filter(p => this.validRecord(p)).map(p => {
         const { tools: _legacyTools, ...record } = p as RecordEntry & { tools?: unknown };
         const catalog = this.validCatalog(record.catalog);
         return { ...record, catalog, longestCallSeconds: validLongestCallSeconds(record.longestCallSeconds) ? record.longestCallSeconds : DEFAULT_PLUGIN_LONGEST_CALL_SECONDS, status: record.enabled ? 'connecting' : 'disabled' };
       })
       : [];
+    if (relocated) await this.save();
     this.changed();
     // Installation + enabled policy owns the runtime. Restore connections in the
     // background so slow external servers never delay the app's first window.

@@ -662,6 +662,8 @@ function linuxScreenshotConsentErrorText(error: unknown): string {
   switch (error) {
     case 'Activate the Chat On Steroids window before requesting screenshot permission.':
     case 'The Chat On Steroids window lost focus; no screenshot was requested.':
+    case 'Activate the Chat Marks window before requesting screenshot permission.':
+    case 'The Chat Marks window lost focus; no screenshot was requested.':
       return t('Activate the Chat Marks window, then try again.');
     case 'Enable native Linux Desktop and Screen access first.':
     case 'Screen access was disabled before the screenshot request.':

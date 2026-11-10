@@ -738,13 +738,13 @@
     "message": "Writing…"
   },
   "extension_action_title": {
-    "message": "Chat On Steroids"
+    "message": "Chat Marks"
   },
   "extension_description": {
-    "message": "Connects ChatGPT to Chat On Steroids and controls browser tabs in the background with DOM, screenshots and developer tools."
+    "message": "Connects ChatGPT to Chat Marks and controls browser tabs in the background with DOM, screenshots and developer tools."
   },
   "extension_name": {
-    "message": "Chat On Steroids browser extension"
+    "message": "Chat Marks browser extension"
   },
   "popup_advanced": {
     "message": "Advanced"
@@ -948,7 +948,7 @@
     "message": "Session capture"
   },
   "popup_secure_storage_unavailable": {
-    "message": "Secure credential storage is unavailable. Open Chat On Steroids for setup instructions."
+    "message": "Secure credential storage is unavailable. Open Chat Marks for setup instructions."
   },
   "popup_sent_to_app": {
     "message": "Sent to app"
@@ -1038,7 +1038,7 @@
     "message": "Try again"
   },
   "popup_version_mismatch_help": {
-    "message": "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat On Steroids and load that folder. Reload ChatGPT tabs when their active work is finished."
+    "message": "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat Marks and load that folder. Reload ChatGPT tabs when their active work is finished."
   },
   "popup_yes": {
     "message": "yes"
@@ -1170,7 +1170,7 @@
     "message": "Transfer failed. Start sign-in again from CoS."
   },
   "popup_app_not_running_help": {
-    "message": "Make sure Chat On Steroids is open on this computer. The extension connects on its own."
+    "message": "Make sure Chat Marks is open on this computer. The extension connects on its own."
   },
   "content_bootstrap_composer_never_ready": {
     "message": "ChatGPT never exposed a usable composer for bootstrap"

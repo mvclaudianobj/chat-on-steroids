@@ -1,4 +1,6 @@
 import './dev-profile.js';
+import { migrateLegacyData } from './legacy-data-migration.js';
+import { migrationCopy } from './legacy-data-migration-copy.js';
 import { abortPublishedCliInstallations } from './cli-source-install.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { browserExtensionRequired, isNewer } from '../shared/types.js';
@@ -489,7 +491,7 @@ const phoneNeedsYou = (sessionId: string): void => {
     // An approval card that waits, unanswered: Telegram offers Deny under the message (#1934).
     const card = summary?.conversationId ? approvalCardView(summary.conversationId) : null;
     return pushToPhone({ kind: 'needs-you', sessionId,
-      chatTitle: summary?.title || 'Chat On Steroids', conversationId: summary?.conversationId ?? null,
+      chatTitle: summary?.title || 'Chat Marks', conversationId: summary?.conversationId ?? null,
       ...(card && !card.answer ? { approval: { sessionId, cardId: card.id } } : {}) });
   });
 };
@@ -665,6 +667,42 @@ void app.whenReady().then(async () => {
   powerMonitor.on('suspend', () => noteRuntimeEvent('sleep'));
   app.on('render-process-gone', (_event, _contents, details) => noteRuntimeEvent(`page process gone: ${details.reason}`));
   app.on('child-process-gone', (_event, details) => noteRuntimeEvent(`${details.type} process gone: ${details.reason}`));
+  // This is the ONLY migration entrypoint. No IPC, external tool or agent can approve it.
+  // Before any config/secret/session store opens, let the human decide whether to copy
+  // the legacy profile into ChatMarks. A failed migration stops bootstrap closed.
+  if (app.isPackaged && !app.commandLine.hasSwitch('user-data-dir')) {
+    try {
+      const labels = migrationCopy(app.getLocale());
+      const outcome = await migrateLegacyData({
+        appData: app.getPath('appData'),
+        confirm: async notice => {
+          if (quitting) return false;
+          const detail = notice.destinationHasData
+            ? labels.conflict : labels.empty;
+          const response = await dialog.showMessageBox({
+            type: 'warning', title: labels.title, message: labels.question,
+            detail: [detail, labels.credentials, labels.recovery, ...(notice.interrupted ? [labels.interrupted] : []), labels.closeOther].join('\n\n'),
+            buttons: [labels.keep, labels.import],
+            defaultId: 0, cancelId: 0, noLink: true
+          });
+          return response.response === 1 && !quitting;
+        }
+      });
+      if (outcome === 'migrated') logInfo('Legacy profile migrated with source and destination protection; vault recovery may be required');
+    } catch (error) {
+      const labels = migrationCopy(app.getLocale());
+      await dialog.showMessageBox({
+        type: 'error', title: labels.title,
+        message: labels.failed, detail: labels.failedDetail,
+        buttons: [labels.close], noLink: true
+      });
+      logError(`Legacy data migration blocked: ${error instanceof Error ? error.message : 'unknown error'}`);
+      quitting = true;
+      app.quit();
+      return;
+    }
+  }
+  if (quitting) return;
   const userData = app.getPath('userData');
   initLogFile(path.join(userData, 'app.log'));
   process.on('uncaughtExceptionMonitor', (error, origin) => {

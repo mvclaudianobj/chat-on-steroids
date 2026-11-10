@@ -1,0 +1,392 @@
+/**
+ * One-time profile migration. Only the main process calls this, before opening any app data.
+ * Approval is a native Electron dialog; neither IPC, MCP nor the control API exposes it.
+ *
+ * The original tree is never written. A separate, resumable staging tree is verified against
+ * per-file SHA-256 and then atomically renamed into place. An existing ChatMarks tree is moved
+ * to a sibling safety directory, retained permanently for a human decision. A failed rollback
+ * retains that directory even when the filesystem refuses to put it back.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+export const LEGACY_PROFILE_NAME = 'chat-on-steroids';
+export const CHATMARKS_PROFILE_NAME = 'chatmarks';
+const WORK_NAME = '.chatmarks-profile-migration';
+const MAX_FILES = 200_000;
+const MAX_BYTES = 32 * 1024 * 1024 * 1024;
+const COPY_BUFFER_SIZE = 64 * 1024;
+const EXCLUDED_TOP = new Set([
+  'Cache', 'Code Cache', 'GPUCache', 'DawnCache', 'GrShaderCache', 'ShaderCache',
+  'Crashpad', 'Crash Reports', 'logs', 'app.log', 'app.log.crash',
+  'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'lockfile',
+  'extension', 'updates', 'temp', 'tmp'
+]);
+// Old safeStorage ciphertext may be tied to the previous product's OS keyring. Copy it
+// byte-for-byte for recovery/audit, but never load it as the new app's active secrets.bin.
+// The NEW profile must establish its own OS-backed slot when the human uses Vault Recover.
+const destinationRel = (sourceRel: string): string =>
+  sourceRel === 'secrets.bin' ? 'secrets.legacy-encrypted.bin' : sourceRel;
+
+interface FileEntry { rel: string; bytes: number; sha256: string }
+interface MigrationState {
+  version: 1;
+  phase: 'staging' | 'swapping' | 'done';
+  sourceDigest: string;
+  files: FileEntry[];
+  archive: string | null;
+  hadCurrent: boolean;
+  /** Hash inventory of the prior ChatMarks profile, including its distinct vault. */
+  previousFiles: FileEntry[] | null;
+}
+export interface MigrationNotice {
+  destinationExists: boolean;
+  destinationHasData: boolean;
+  interrupted: boolean;
+  archive: string;
+}
+export interface MigrationOptions {
+  appData: string;
+  confirm: (notice: MigrationNotice) => Promise<boolean>;
+  /** Synthetic failure injection only, never wired in the Electron entrypoint. */
+  testHook?: (point: 'copied-file' | 'archived-current' | 'installed-new') => Promise<void>;
+}
+export type MigrationOutcome = 'nothing-to-migrate' | 'declined' | 'migrated' | 'already-migrated';
+
+const safeRel = (rel: string): boolean => rel.length > 0 && rel.length <= 4096 &&
+  !rel.includes('\\') && !rel.includes('\0') &&
+  rel.split('/').every(part => part.length > 0 && part !== '.' && part !== '..' && !part.includes(':'));
+const within = (root: string, rel: string): string => {
+  if (!safeRel(rel)) throw Error('Unsafe migration path');
+  const candidate = path.resolve(root, ...rel.split('/'));
+  if (!candidate.startsWith(path.resolve(root) + path.sep)) throw Error('Unsafe migration path');
+  return candidate;
+};
+
+async function plainDirectory(dir: string, optional = false): Promise<boolean> {
+  const stat = await fs.lstat(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!stat) {
+    if (optional) return false;
+    throw Error('Migration folder is missing');
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Migration refuses linked or non-directory profile');
+  return true;
+}
+
+async function hashFile(file: string): Promise<{ bytes: number; sha256: string }> {
+  const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw Error('Migration refuses special files');
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(COPY_BUFFER_SIZE);
+    let bytes = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      bytes += bytesRead;
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+    if (bytes !== stat.size) throw Error('Source changed during migration');
+    return { bytes, sha256: hash.digest('hex') };
+  } finally { await handle.close(); }
+}
+
+async function filesIn(root: string, excluded = false): Promise<FileEntry[]> {
+  const files: FileEntry[] = [];
+  let total = 0;
+  const visit = async (dir: string, prefix: string): Promise<void> => {
+    for (const name of (await fs.readdir(dir)).sort()) {
+      if (excluded && !prefix && EXCLUDED_TOP.has(name)) continue;
+      const rel = prefix ? `${prefix}/${name}` : name;
+      const file = within(root, rel);
+      const stat = await fs.lstat(file);
+      if (stat.isSymbolicLink()) throw Error('Migration refuses symbolic links');
+      if (stat.isDirectory()) await visit(file, rel);
+      else if (stat.isFile()) {
+        const hashed = await hashFile(file);
+        total += hashed.bytes;
+        if (files.length >= MAX_FILES || total > MAX_BYTES) throw Error('Migration exceeds safety limits');
+        files.push({ rel, ...hashed });
+      } else throw Error('Migration refuses special files');
+    }
+  };
+  await visit(root, '');
+  return files;
+}
+
+function inventoryDigest(files: FileEntry[]): string {
+  return createHash('sha256').update(JSON.stringify(files)).digest('hex');
+}
+const equals = (a: FileEntry, b: FileEntry): boolean =>
+  a.rel === b.rel && a.bytes === b.bytes && a.sha256 === b.sha256;
+
+async function verifyTree(root: string, files: FileEntry[], exact: boolean): Promise<void> {
+  await plainDirectory(root);
+  if (exact) {
+    const present = await filesIn(root);
+    const expected = files.map(file => ({ ...file, rel: destinationRel(file.rel) })).sort((a, b) => a.rel.localeCompare(b.rel));
+    const sortedPresent = present.sort((a, b) => a.rel.localeCompare(b.rel));
+    if (sortedPresent.length !== expected.length || sortedPresent.some((file, i) => !equals(file, expected[i]!)))
+      throw Error('Migration staged data differs from the source inventory');
+  } else {
+    for (const entry of files) {
+      const actual = await hashFile(within(root, entry.rel));
+      if (actual.bytes !== entry.bytes || actual.sha256 !== entry.sha256)
+        throw Error('Migration source changed; no data was replaced');
+    }
+  }
+}
+
+async function ensurePlainParents(root: string, rel: string): Promise<string> {
+  const target = within(root, rel);
+  let dir = root;
+  for (const part of rel.split('/').slice(0, -1)) {
+    dir = path.join(dir, part);
+    if (!(await plainDirectory(dir, true))) await fs.mkdir(dir, { mode: 0o700 });
+  }
+  return target;
+}
+
+async function copyChecked(source: string, target: string, expected: FileEntry, work: string): Promise<void> {
+  const original = await fs.open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  // An interrupted write remains outside staging. Only complete, hash-checked files
+  // enter the staged tree; the next launch may copy the incomplete file again.
+  const temporary = path.join(work, `copy-${randomUUID()}.partial`);
+  let output: import('node:fs/promises').FileHandle | null = null;
+  try {
+    const before = await original.stat();
+    if (!before.isFile() || before.size !== expected.bytes) throw Error('Migration source changed');
+    output = await fs.open(temporary, 'wx', 0o600);
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(COPY_BUFFER_SIZE);
+    let bytes = 0;
+    for (;;) {
+      const { bytesRead } = await original.read(buffer, 0, buffer.length, null);
+      if (!bytesRead) break;
+      hash.update(buffer.subarray(0, bytesRead));
+      let written = 0;
+      while (written < bytesRead) {
+        const next = await output.write(buffer, written, bytesRead - written);
+        if (!next.bytesWritten) throw Error('Migration copy did not advance');
+        written += next.bytesWritten;
+      }
+      bytes += bytesRead;
+    }
+    if (bytes !== expected.bytes || hash.digest('hex') !== expected.sha256) throw Error('Migration source changed while copying');
+    // Restrict copied files to the current user while retaining an executable's
+    // owner-execute bit (installed plugin helpers may require it).
+    await output.chmod(before.mode & 0o111 ? 0o700 : 0o600);
+    await output.utimes(before.atime, before.mtime);
+    await output.sync();
+    await output.close(); output = null;
+    const after = await original.stat();
+    if (after.ino !== before.ino || after.size !== before.size || after.mtimeMs !== before.mtimeMs)
+      throw Error('Migration source changed while copying');
+    await fs.rename(temporary, target);
+  } finally {
+    await output?.close().catch(() => undefined);
+    await original.close();
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+async function storeState(root: string, state: MigrationState): Promise<void> {
+  const file = path.join(root, 'state.json');
+  const temporary = path.join(root, `state.${randomUUID()}.tmp`);
+  try {
+    await fs.writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+    await fs.rename(temporary, file);
+  } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
+}
+async function clearInterruptedCopies(work: string): Promise<void> {
+  for (const name of await fs.readdir(work)) {
+    if (!/^copy-[a-f0-9-]{36}\.partial$/.test(name)) continue;
+    const file = path.join(work, name);
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw Error('Unsafe interrupted migration copy');
+    await fs.rm(file);
+  }
+}
+async function loadState(root: string): Promise<MigrationState | null> {
+  const file = path.join(root, 'state.json');
+  let raw: string;
+  try {
+    const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try { raw = await handle.readFile('utf8'); } finally { await handle.close(); }
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  const state: unknown = JSON.parse(raw);
+  if (!state || typeof state !== 'object') throw Error('Invalid migration state');
+  const value = state as MigrationState;
+  if (value.version !== 1 || !['staging', 'swapping', 'done'].includes(value.phase) ||
+    !/^[a-f0-9]{64}$/.test(value.sourceDigest) || !Array.isArray(value.files) ||
+    value.files.length > MAX_FILES || typeof value.hadCurrent !== 'boolean' ||
+    !(value.previousFiles === null || (Array.isArray(value.previousFiles) &&
+      value.previousFiles.length <= MAX_FILES &&
+      value.previousFiles.every(file => safeRel(file.rel) && Number.isSafeInteger(file.bytes) && file.bytes >= 0 &&
+        /^[a-f0-9]{64}$/.test(file.sha256)))) ||
+    (value.archive !== null && (typeof value.archive !== 'string' ||
+      !/^chatmarks\.before-migration-[a-f0-9-]{36}$/.test(value.archive))) ||
+    value.files.some(file => !safeRel(file.rel) || !Number.isSafeInteger(file.bytes) || file.bytes < 0 ||
+      !/^[a-f0-9]{64}$/.test(file.sha256)) || inventoryDigest(value.files) !== value.sourceDigest)
+    throw Error('Invalid migration state; existing data was not touched');
+  return value;
+}
+
+/** The caller must have acquired the application's single-instance lock already. */
+export async function migrateLegacyData(options: MigrationOptions): Promise<MigrationOutcome> {
+  const parent = path.resolve(options.appData);
+  await plainDirectory(parent);
+  const legacy = path.join(parent, LEGACY_PROFILE_NAME);
+  const current = path.join(parent, CHATMARKS_PROFILE_NAME);
+  const work = path.join(parent, WORK_NAME);
+  const staging = path.join(work, 'staging');
+  if (!(await plainDirectory(legacy, true))) return 'nothing-to-migrate';
+  const workExists = await plainDirectory(work, true);
+  let state = workExists ? await loadState(work) : null;
+  const currentExists = await plainDirectory(current, true);
+  if (state?.phase === 'done') {
+    if (!currentExists) throw Error('Migrated profile is missing; manual recovery required');
+    return 'already-migrated';
+  }
+
+  const archive = state?.archive ?? `chatmarks.before-migration-${randomUUID()}`;
+  const archived = path.join(parent, archive);
+  if (state?.phase === 'swapping' && currentExists && !(await plainDirectory(staging, true))) {
+    await verifyTree(current, state.files, true);
+    state.phase = 'done';
+    await storeState(work, state);
+    return 'already-migrated';
+  }
+  const hasData = currentExists && (await fs.readdir(current)).length > 0;
+  if (!(await options.confirm({
+    destinationExists: currentExists, destinationHasData: hasData,
+    interrupted: !!state, archive: archived
+  }))) return 'declined';
+
+  // A crash after archiving the current profile but before publishing the staged copy
+  // leaves the old ChatMarks profile in the archive. Restore it first, never delete it.
+  if (state?.phase === 'swapping') {
+    if (currentExists || (state.hadCurrent && !(await plainDirectory(archived, true))))
+      throw Error('Interrupted migration needs manual reconciliation; both profiles are preserved');
+    if (state.hadCurrent) {
+      if (!state.previousFiles) throw Error('Missing safety archive hashes; manual reconciliation required');
+      await verifyTree(archived, state.previousFiles, true);
+      try { await fs.rename(archived, current); }
+      catch { throw Error('Could not restore current ChatMarks profile; archived data was preserved'); }
+    }
+    state = { ...state, phase: 'staging' };
+    await storeState(work, state);
+  }
+
+  const sourceFiles = await filesIn(legacy, true);
+  if (!sourceFiles.length) {
+    if (state) throw Error('Legacy data disappeared during an interrupted migration; manual review required');
+    return 'nothing-to-migrate';
+  }
+  if (sourceFiles.some(file => file.rel === 'secrets.legacy-encrypted.bin') &&
+    sourceFiles.some(file => file.rel === 'secrets.bin'))
+    throw Error('Legacy encrypted secrets backup name is already occupied; manual review required');
+  const digest = inventoryDigest(sourceFiles);
+  if (state && state.sourceDigest !== digest)
+    throw Error('Legacy data changed during an interrupted migration; manual review required');
+  if (!workExists) await fs.mkdir(work, { mode: 0o700 });
+  if (!state) {
+    state = { version: 1, phase: 'staging', sourceDigest: digest, files: sourceFiles, archive,
+      hadCurrent: currentExists, previousFiles: null };
+    await storeState(work, state);
+  }
+  await clearInterruptedCopies(work);
+  if (!(await plainDirectory(staging, true))) await fs.mkdir(staging, { mode: 0o700 });
+  for (const file of sourceFiles) {
+    const dest = await ensurePlainParents(staging, destinationRel(file.rel));
+    const existing = await fs.lstat(dest).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (existing && (!existing.isFile() || existing.isSymbolicLink()))
+      throw Error('Migration staging contains an unsafe entry');
+    if (existing && existing.size === file.bytes &&
+      (await hashFile(dest)).sha256 === file.sha256) continue;
+    if (existing) throw Error('Migration staging file changed unexpectedly; manual review required');
+    await copyChecked(within(legacy, file.rel), dest, file, work);
+    await options.testHook?.('copied-file');
+  }
+  await verifyTree(staging, sourceFiles, true);
+  const latest = await filesIn(legacy, true);
+  if (latest.length !== sourceFiles.length || latest.some((file, i) => !equals(file, sourceFiles[i]!)))
+    throw Error('Migration source changed; no data was replaced');
+  if (await plainDirectory(archived, true)) throw Error('Migration backup already exists; no files were replaced');
+
+  const currentFiles = (await plainDirectory(current, true)) ? await filesIn(current) : null;
+  if (state.hadCurrent !== (currentFiles !== null))
+    throw Error('Chat Marks profile changed during migration; no data was replaced');
+  state.previousFiles = currentFiles;
+  state.phase = 'swapping';
+  await storeState(work, state);
+  let movedCurrent = false;
+  try {
+    if (await plainDirectory(current, true)) {
+      await fs.rename(current, archived);
+      movedCurrent = true;
+      await verifyTree(archived, currentFiles!, true);
+    }
+    await options.testHook?.('archived-current');
+    await fs.rename(staging, current);
+    await options.testHook?.('installed-new');
+    state.phase = 'done';
+    await storeState(work, state);
+    return 'migrated';
+  } catch (error) {
+    // If the new copy is already installed, leave it and its verified archive untouched.
+    // A later launch verifies against the persisted inventory before proceeding.
+    if (await plainDirectory(current, true)) throw error;
+    if (movedCurrent) {
+      try { await fs.rename(archived, current); }
+      catch { throw Error('Migration rollback failed; original ChatMarks profile remains in the safety archive'); }
+    }
+    state.phase = 'staging';
+    await storeState(work, state);
+    throw error;
+  }
+}
+
+/** Expose a migration proof to the existing plugin storage owner; never read the old files. */
+export async function completedLegacyProfileFor(userData: string): Promise<string | null> {
+  const parent = path.dirname(path.resolve(userData));
+  if (path.basename(userData) !== CHATMARKS_PROFILE_NAME) return null;
+  const work = path.join(parent, WORK_NAME);
+  if (!(await plainDirectory(work, true))) return null;
+  const state = await loadState(work);
+  return state?.phase === 'done' ? path.join(parent, LEGACY_PROFILE_NAME) : null;
+}
+
+/** Rebase only paths belonging to the plugin's own installed generation; never external paths. */
+export function rebaseMigratedPluginRecord<T extends {
+  id: string; directory: string; launch: { command: string; args: string[] }
+}>(record: T, oldPlugins: string, newPlugins: string): T {
+  if (!/^[0-9a-f-]{36}$/i.test(record.id)) return record;
+  const oldPlugin = path.resolve(oldPlugins, record.id);
+  const newPlugin = path.resolve(newPlugins, record.id);
+  const mapped = (value: string): string => {
+    if (!path.isAbsolute(value)) return value;
+    const rel = path.relative(oldPlugin, path.resolve(value));
+    return rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+      ? path.join(newPlugin, rel) : value;
+  };
+  const directory = mapped(record.directory);
+  if (directory === record.directory) return record;
+  return {
+    ...record, directory,
+    launch: { ...record.launch, command: mapped(record.launch.command), args: record.launch.args.map(mapped) }
+  };
+}

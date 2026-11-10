@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 import { preferDevProfileBridgePorts } from './bridge-ports.js';
@@ -14,10 +13,8 @@ export const DEV_PROFILE = 'chat-marks-dev';
 export const LEGACY_USER_DATA_PROFILE = 'chat-on-steroids';
 export const CHATMARKS_USER_DATA_PROFILE = 'chatmarks';
 
-/**
- * Keep packaged upgrades attached to an existing profile across product renames. Prefer the
- * original Chat On Steroids profile when present; otherwise reuse an existing ChatMarks profile.
- * Explicit user-data-dir choices and non-default paths remain authoritative.
+/** Use ChatMarks for packaged installations, regardless of a legacy profile's presence.
+ * Legacy data is offered for migration separately, after the single-instance lock.
  */
 export function packagedUserDataDir(input: {
   packaged: boolean;
@@ -25,17 +22,12 @@ export function packagedUserDataDir(input: {
   appData: string;
   current: string;
   name: string;
-}, exists: (candidate: string) => boolean): string | null {
+}, _exists: (candidate: string) => boolean): string | null {
   if (!input.packaged || input.explicitSwitch) return null;
   if (path.resolve(input.current) !== path.resolve(input.appData, input.name)) return null;
 
-  const current = path.resolve(input.current);
-  for (const profile of [LEGACY_USER_DATA_PROFILE, CHATMARKS_USER_DATA_PROFILE]) {
-    const candidate = path.join(input.appData, profile);
-    if (path.resolve(candidate) === current) return null;
-    if (exists(candidate)) return candidate;
-  }
-  return null;
+  const target = path.join(input.appData, CHATMARKS_USER_DATA_PROFILE);
+  return path.resolve(target) === path.resolve(input.current) ? null : target;
 }
 
 export function devUserDataDir(input: {
@@ -57,7 +49,7 @@ const profileInput = {
   current: app.getPath('userData'),
   name: app.getName()
 };
-const packagedDir = packagedUserDataDir(profileInput, existsSync);
+const packagedDir = packagedUserDataDir(profileInput, () => false);
 if (packagedDir) app.setPath('userData', packagedDir);
 
 const devDir = devUserDataDir(profileInput);

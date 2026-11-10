@@ -12868,7 +12868,7 @@
     if (!why) return true;
     if (now - historyRetryHeldToldAt >= 60_000) {
       historyRetryHeldToldAt = now;
-      console.info(`Chat On Steroids: not pressing Retry: ${why}.`);
+      console.info(`Chat Marks: not pressing Retry: ${why}.`);
     }
     return false;
   }
