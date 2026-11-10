@@ -354,7 +354,7 @@ function assertArchive(name, required) {
 function checkDeb(arch, version) {
   const file = path.join(RELEASE, `ChatMarks-Linux-${arch}.deb`);
   const get = field => run('dpkg-deb', ['--field', file, field], { quiet: true });
-  if (get('Package') !== 'chat-on-steroids') fail(`Package incorreto: ${arch}`);
+  if (get('Package') !== 'chat-marks') fail(`Package incorreto: ${arch}`);
   if (get('Version') !== version) fail(`Version incorreta: ${arch}`);
   if (get('Architecture') !== (arch === 'x64' ? 'amd64' : 'arm64')) fail(`Architecture incorreta: ${arch}`);
   const deps = get('Depends');
