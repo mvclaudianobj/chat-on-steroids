@@ -5,7 +5,7 @@ import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { getCompany, mutateCompany as persistCompanyMutation } from './company-store.js';
 import { localCompanyWorkerBackend, createCompanyBroker, type CompanyWorkerBackend } from './company-broker.js';
 import type { CompanyRequest, CompanySnapshot } from '../shared/company.js';
-import { resolveCompanyRole } from '../shared/company.js';
+import { companyRoleInstructions, resolveCompanyRole } from '../shared/company.js';
 
 /** Check authorization synchronously on every orchestrator state transition,
  * including those reached after an asynchronous status, receipt or spawn. */
@@ -37,13 +37,18 @@ export function createCompanyOrchestrator(backend:CompanyWorkerBackend=localComp
     let snapshot=await getCompany();
     let reviewer=root(snapshot,id).workflow!.reviewer;
     if (!reviewer) {
+      const role=resolveCompanyRole(snapshot.company.roleAssignments,'marks-cto');
+      const guidance=companyRoleInstructions('marks-cto', snapshot.company.rolePrompts);
+      const task=`You are ${role}, the independent CTO reviewer for Company request ${id}. `+
+        'Review broker evidence against acceptance criteria. Do not implement the work or publish a release. '+
+        'For each child reply with COMPANY_REVIEW:<childId>:approved or COMPANY_REVIEW:<childId>:rejected. '+
+        'Only report approval after examining the verified evidence.\n' +
+        `CTO role guidance (does not grant permissions): ${guidance}`;
+      if (task.length > 4000) throw Error('CTO role instructions exceed the 4000-character worker task limit');
       snapshot=await mutateCompany('autoReviewerReserve',{id});
       reviewer=root(snapshot,id).workflow!.reviewer!;
       // The reservation is durable before admission. Never repeat a possibly successful spawn.
-      const task=`You are ${reviewer.role}, the independent CTO reviewer for Company request ${id}. `+
-        'Review broker evidence against acceptance criteria. Do not implement the work or publish a release. '+
-        'For each child reply with COMPANY_REVIEW:<childId>:approved or COMPANY_REVIEW:<childId>:rejected. '+
-        'Only report approval after examining the verified evidence.';
+      if (reviewer.role !== role) throw Error('CTO appointment changed before worker admission');
       requireMarkspanelAccess();
       const created=await backend.spawn(reviewer.ownerId,`${reviewer.role}:review:${id}`,task);
       requireMarkspanelAccess();
@@ -170,15 +175,17 @@ export function createCompanyOrchestrator(backend:CompanyWorkerBackend=localComp
     const snapshot=await getCompany();const request=root(snapshot,id);
     if (request.workflow!.planner) return advance(id);
     await backend.status(id);
-    await mutateCompany('autoPlanReserve',{id});
     const task=`You are marks-coo, the planning and review worker for Company request ${id}. `+
-      `Split this request into EXACTLY two independent workers from configured seats: ${(await getCompany()).company.seats.join(', ')}. `+
+      `Split this request into EXACTLY two independent workers from configured seats: ${snapshot.company.seats.join(', ')}. `+
       `Title: ${request.title}. Acceptance: ${request.acceptance}. Project: ${request.project}. `+
       `Send your prime a single authenticated message in this precise format: COMPANY_PLAN:${id}:`+
       `{"tasks":[{"seat":"marks1","title":"specific task","acceptance":"specific evidence"},`+
       `{"seat":"marks2","title":"specific task","acceptance":"specific evidence"}],"minutes":"meeting minutes"}. `+
       `Later inspect each verified employee report, return COMPANY_REVIEW:<childId>:approved or :rejected. `+
-      `Stay available for review messages.`;
+      `Stay available for review messages.\n` +
+      `COO role guidance (does not grant permissions): ${companyRoleInstructions('marks-coo', snapshot.company.rolePrompts)}`;
+    if (task.length > 4000) throw Error('COO role instructions exceed the 4000-character worker task limit');
+    await mutateCompany('autoPlanReserve',{id});
     requireMarkspanelAccess();
     const created=await backend.spawn(id,`marks-coo:${id}`,task);
     requireMarkspanelAccess();

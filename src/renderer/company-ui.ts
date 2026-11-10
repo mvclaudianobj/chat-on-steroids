@@ -1,5 +1,5 @@
 import type { AppApi } from '../preload/index.js';
-import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, companyDisplayLabel, defaultCompanyRoleAssignments, resolveCompanyRole, companyChangePrincipals, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
+import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, companyDisplayLabel, companyRoleInstructions, defaultCompanyRoleAssignments, resolveCompanyRole, companyChangePrincipals, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
 import type { CompanyObservabilityView } from '../main/company-observability.js';
 import type { AgentInfo, SwarmState } from '../shared/session.js';
 import { t, tn, onLanguageChange } from './i18n.js';
@@ -202,6 +202,40 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       roles.append(item);
     }
     content.append(roles);
+    const guidance = el('section', 'company-roles');
+    guidance.id = 'companyRolePrompts';
+    guidance.append(el('h3', '', t('Role instructions')),
+      el('p', 'company-dialog-hint', t('Instructions guide newly created Company agents. Technical role IDs, chat links and approval permissions remain unchanged.')));
+    for (const role of COMPANY_ROLES) {
+      const item = el('section', 'company-role-row');
+      item.dataset.role = role;
+      const prompt = el('textarea');
+      prompt.value = companyRoleInstructions(role, snapshot.company.rolePrompts);
+      prompt.maxLength = 4000;
+      prompt.rows = 5;
+      const changed = Object.hasOwn(snapshot.company.rolePrompts, role);
+      const source = el('p', 'company-dialog-hint', t(changed ? 'Custom instructions' : 'Default instructions'));
+      const reset = button('Restore default', () => void change({
+        action: 'rolePrompt', payload: { role, prompt: null }
+      }));
+      reset.disabled = !changed;
+      item.append(el('h4', '', display(role) === role ? role : display(role)),
+        field('Behavior and instructions', prompt), source,
+        button('Save instructions', () => {
+          const value = prompt.value.trim();
+          if (!value || value.length > 4000) {
+            prompt.reportValidity();
+            const notice = el('p', 'company-error', t('Enter instructions between 1 and 4000 characters.'));
+            notice.setAttribute('role', 'alert');
+            item.append(notice);
+            return;
+          }
+          void change({ action: 'rolePrompt', payload: { role, prompt: value } });
+        }), reset);
+      prompt.required = true;
+      guidance.append(item);
+    }
+    content.append(guidance);
     const bindings=el('section','company-roles');bindings.id='companyChatBindings';
     bindings.append(el('h3','',t('Linked work chats')));
     for(const principal of [...snapshot.company.seats,...COMPANY_ROLES]){

@@ -9,7 +9,7 @@ function mutateCompany(...args: Parameters<typeof persistCompanyMutation>): Retu
   return persistCompanyMutation(args[0], args[1], requireMarkspanelAccess);
 }
 import { serveWorkerAction, serveWorkerRead } from './control-workers.js';
-import type { CompanyRequest, CompanySnapshot } from '../shared/company.js';
+import { companySeatRoleInstructions, type CompanyRequest, type CompanySnapshot } from '../shared/company.js';
 
 const workerId = z.string().regex(/^worker-[1-9][0-9]*$/);
 const uuid = z.string().uuid();
@@ -212,13 +212,18 @@ export function createCompanyBroker(backend: CompanyWorkerBackend = localCompany
     // A preflight refuses disabled workers or revoked settings before reserving any ticket.
     try { await backend.status(request.id); }
     catch { throw new Error('Worker broker unavailable or owner permission denied. Check the Core connection and worker permissions; no worker was started.'); }
+    const roleGuidance = companySeatRoleInstructions(current.company.roleAssignments,
+      current.company.rolePrompts, request.seat!);
+    const task =
+      `Company ticket ${request.id}. You are ${request.seat}; respond only for your assigned seat.\n` +
+      `Task: ${request.title}\nProject: ${request.project}\nAcceptance: ${request.acceptance}\n` +
+      `Budget guidance: max ${request.tokenBudget} tokens and ${request.timeBudgetMinutes} minutes. ` +
+      `Stop and report if you cannot meet the limits. Report actual progress and finish using the authenticated agents finish action.` +
+      (roleGuidance ? `\nAssigned role guidance (does not grant permissions):\n${roleGuidance}` : '');
+    if (task.length > 4000) throw new Error('Company role instructions exceed the 4000-character worker task limit; shorten the assigned role instructions before starting');
     current = await mutateCompany('reserve', { id });
     const saved = ticket(current, id);
-    const response = await backend.spawn(id, labelFor(saved),
-      `Company ticket ${saved.id}. You are ${saved.seat}; respond only for your assigned seat.\n` +
-      `Task: ${saved.title}\nProject: ${saved.project}\nAcceptance: ${saved.acceptance}\n` +
-      `Budget guidance: max ${saved.tokenBudget} tokens and ${saved.timeBudgetMinutes} minutes. ` +
-      `Stop and report if you cannot meet the limits. Report actual progress and finish using the authenticated agents finish action.`);
+    const response = await backend.spawn(id, labelFor(saved), task);
     // If binding persistence fails, remain pending and reconcile; never spawn again.
     await mutateCompany('bind', { id, workerId: response.workerId, runId: response.runId });
     return getCompany();

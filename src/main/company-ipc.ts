@@ -3,7 +3,7 @@ import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { dialog, type BrowserWindow } from 'electron';
 import { requireMarksFeature } from './platform.js';
 import { z } from 'zod';
-import { companyRoleSchema, companyRoleAssignmentSchema, companyPresenceSchema, companySeatSchema, companyStateNameSchema, companyMeetingKindSchema, companyChiefSchema, companyDelegationScopeSchema, companyChiefTitleSchema, cooHostApprovalTermSchema, cooRiskCategoriesSchema, cooHostApprovalModeSchema, companyChangePrincipals, companyDisplayAliasSchema } from '../shared/company.js';
+import { companyRoleSchema, companyRoleAssignmentSchema, companyRolePromptSchema, companyPresenceSchema, companySeatSchema, companyStateNameSchema, companyMeetingKindSchema, companyChiefSchema, companyDelegationScopeSchema, companyChiefTitleSchema, cooHostApprovalTermSchema, cooRiskCategoriesSchema, cooHostApprovalModeSchema, companyChangePrincipals, companyDisplayAliasSchema } from '../shared/company.js';
 import { reconcileCompanyChats, companyChatSuggestions, companyChatCandidates, companySeatCandidates } from './company-live.js';
 import { getSession } from './session/store.js';
 import { indexedSessions } from './session/store.js';
@@ -40,6 +40,7 @@ export const companyIpcSchema = z.discriminatedUnion('action', [
   z.object({action:z.literal('confirmChatBindings'),payload:z.object({entries:z.array(z.object({seat:companySeatSchema,sessionId:z.string().min(8).max(80),conversationId:z.string().min(1).max(160)}).strict()).min(1).max(99)}).strict()}).strict(),
   z.object({action:z.literal('revokeConfirmedChatBinding'),payload:z.object({seat:companySeatSchema}).strict()}).strict(),
   z.object({ action: z.literal('roleAssignment'), payload: z.object({ role: companyRoleSchema, assignment: companyRoleAssignmentSchema }).strict() }).strict(),
+  z.object({ action: z.literal('rolePrompt'), payload: z.object({ role: companyRoleSchema, prompt: companyRolePromptSchema.nullable() }).strict() }).strict(),
   z.object({ action: z.literal('displayAlias'), payload: z.object({ principal: companyChiefSchema, alias: companyDisplayAliasSchema.nullable() }).strict() }).strict(),
   z.object({action:z.literal('separationException'),payload:z.object({id:z.string().uuid(),
     reason:z.string().trim().min(3).max(400),consent:z.literal(true)}).strict()}).strict(),

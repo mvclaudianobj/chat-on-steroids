@@ -40,6 +40,28 @@ export function defaultCompanyRoleAssignments(): CompanyRoleAssignments {
     { primary: role, substitute: backups[role], awayFrom: null, awayUntil: null }])) as CompanyRoleAssignments;
 }
 export const companyRoleAssignmentsSchema = z.record(companyRoleSchema, companyRoleAssignmentSchema);
+/** Editable role guidance. It is prose for future agents, never a principal or permission. */
+export const COMPANY_ROLE_DEFAULT_INSTRUCTIONS: Record<CompanyRole, string> = {
+  'marks-coo': 'Plan and coordinate Company requests, assign independent work, track evidence and blockers, and prepare integration for CEO approval. Preserve the original task and report decisions to the CEO.',
+  'marks-cto': 'Review every engineering change independently for correctness, regressions and retained Marks functionality. Require evidence and tests; do not implement or authorize your own reviewed change.',
+  'marks-cio': 'Prepare verified local release artifacts and deployment plans. Check version, package, signature and rollback evidence. Launch, tag or publish only after explicit CEO authorization.',
+  'marks-cpo': 'Prioritize the product backlog, paid plans and Marks-exclusive capabilities. Translate CEO priorities into scoped work with acceptance criteria and dependencies.',
+  'marks-cko': 'Maintain version notes, changelogs, technical documentation and concise handoffs. Record the actual commit, verification and decision provenance.',
+  'marks-cqo': 'Verify quality with focused and full test suites, real-app checks and release gates. Report reproducible failures and block release approval when evidence is insufficient.',
+  'marks-cco': 'Prepare accurate Company notices, email and messaging drafts from verified decisions. Send or publish only with the required user authorization.'
+};
+export const companyRolePromptSchema = z.string().trim().min(1).max(4000)
+  .refine(value => !/[\u0000\u007f\u202a-\u202e\u2066-\u2069]/u.test(value), 'Invalid role instructions');
+export const companyRolePromptsSchema = z.record(z.string(), companyRolePromptSchema).default({});
+export function companyRoleInstructions(role: CompanyRole, overrides: Record<string, string> = {}): string {
+  return overrides[role] ?? COMPANY_ROLE_DEFAULT_INSTRUCTIONS[role];
+}
+/** A seat may temporarily fill multiple roles; each effective appointment is named explicitly. */
+export function companySeatRoleInstructions(assignments: CompanyRoleAssignments,
+  overrides: Record<string, string>, seat: string, now = Date.now()): string {
+  return COMPANY_ROLES.filter(role => resolveCompanyRole(assignments, role, now) === seat)
+    .map(role => `${role}: ${companyRoleInstructions(role, overrides)}`).join('\n');
+}
 /** Resolve the chosen principal at one fixed moment. The caller supplies the persisted Company state. */
 export function resolveCompanyRole(assignments: CompanyRoleAssignments, role: CompanyRole, now = Date.now()): CompanyPrincipal {
   const entry = assignments[role];
@@ -169,6 +191,7 @@ export const companySchema = z.object({
   seatCount: z.number().int().min(1).max(99).default(5),
   roles: z.tuple([z.literal('marks-coo'), z.literal('marks-cto'), z.literal('marks-cio'), z.literal('marks-cpo'), z.literal('marks-cko'), z.literal('marks-cqo'), z.literal('marks-cco')]),
   roleAssignments: companyRoleAssignmentsSchema.default(defaultCompanyRoleAssignments),
+  rolePrompts: companyRolePromptsSchema,
   seats: z.array(companySeatSchema).min(1).max(99),
   seatAliases: z.record(z.string(), companyDisplayAliasSchema).default({}),
   roleAliases: z.record(z.string(), companyDisplayAliasSchema).default({}),
@@ -191,6 +214,8 @@ export const companySchema = z.object({
     if (!data.seats.includes(seat)) context.addIssue({code:'custom',path:['seatAliases',seat],message:'Alias seat must be configured'});
   for (const role of Object.keys(data.roleAliases))
     if (!COMPANY_ROLES.includes(role as CompanyRole)) context.addIssue({code:'custom',path:['roleAliases',role],message:'Unknown alias role'});
+  for (const role of Object.keys(data.rolePrompts))
+    if (!COMPANY_ROLES.includes(role as CompanyRole)) context.addIssue({code:'custom',path:['rolePrompts',role],message:'Unknown prompt role'});
 });
 const provenanceActor = z.union([actor,z.enum(['unattested','api'])]);
 export const companyHistorySchema = z.object({ at: tick, actor: provenanceActor, note: safeText(400), from: companyStateNameSchema.optional(), to: companyStateNameSchema.optional() }).strict();
@@ -331,7 +356,7 @@ export function companyRestingSeats(snapshot: CompanySnapshot, now = Date.now())
 }
 
 export function emptyCompany(): CompanySnapshot {
-  return { version: 1, company: { name: 'Chat Marks', seatCount: 5, roles: [...COMPANY_ROLES], roleAssignments: defaultCompanyRoleAssignments(), seats: companySeats(5), seatAliases: {}, roleAliases: {} }, requests: [], meetings: [], activities: [], chatBindings: {}, confirmedChatBindings:{}, demo: false,
+  return { version: 1, company: { name: 'Chat Marks', seatCount: 5, roles: [...COMPANY_ROLES], roleAssignments: defaultCompanyRoleAssignments(), rolePrompts: {}, seats: companySeats(5), seatAliases: {}, roleAliases: {} }, requests: [], meetings: [], activities: [], chatBindings: {}, confirmedChatBindings:{}, demo: false,
     cooHostApproval: defaultCooHostApproval(),
     delegation: {mode:'manual',delegate:null,chiefTitle:null,binding:null,scopes:[],epoch:0,grantedAt:null,revokedAt:null},delegationAudit:[] };
 }

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { renameSync } from 'node:fs';
 import { promises as fs, constants } from 'node:fs';
 import path from 'node:path';
-import { companySnapshotSchema, companyRoleAssignmentSchema, companyChiefSchema, companyDisplayAliasSchema, companySeats, demoCompany, emptyCompany, resolveCompanyRole, companyChangePrincipals, assertCompanySeparation, type CompanyRole, type CompanySnapshot, type CompanyRequest, type CooHostApprovalAudit, type CooHostApprovalMode } from '../shared/company.js';
+import { companySnapshotSchema, companyRoleSchema, companyRoleAssignmentSchema, companyRolePromptSchema, companyChiefSchema, companyDisplayAliasSchema, companySeats, demoCompany, emptyCompany, resolveCompanyRole, companyChangePrincipals, assertCompanySeparation, type CompanyRole, type CompanySnapshot, type CompanyRequest, type CooHostApprovalAudit, type CooHostApprovalMode } from '../shared/company.js';
 
 let root = '';
 let queue: Promise<void> = Promise.resolve();
@@ -255,7 +255,7 @@ export function restoreDemoCompany(assertAuthorized?: () => void): Promise<Compa
     return original;
   });
 }
-export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
+export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'rolePrompt' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
   return serializedMutation(async () => {
     assertAuthorized?.();
     const current = await load();
@@ -374,6 +374,20 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
       current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',
         message:`Display alias ${principal} ${alias === null ? 'cleared' : 'updated'}`});
       current.activities=current.activities.slice(0,1000);
+      await save(current, assertAuthorized);
+      return current;
+    }
+    if (action === 'rolePrompt') {
+      const fields = payload as { role: CompanyRole; prompt: string | null };
+      const role = companyRoleSchema.parse(fields.role);
+      const prompt = fields.prompt === null ? null : companyRolePromptSchema.parse(fields.prompt);
+      if ((current.company.rolePrompts[role] ?? null) === prompt) return current;
+      if (prompt === null) delete current.company.rolePrompts[role];
+      else current.company.rolePrompts[role] = prompt;
+      current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company',
+        message: `Role instructions for ${role} ${prompt === null ? 'restored to default' : 'updated'}` });
+      current.activities = current.activities.slice(0, 1000);
+      // Role guidance is never included in authorization grants or session bindings.
       await save(current, assertAuthorized);
       return current;
     }
