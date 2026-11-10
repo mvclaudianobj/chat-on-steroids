@@ -2400,21 +2400,25 @@ export function sessionHoldsTurn(session: SessionSummary): boolean {
   if (!id || !session.activeTurnId || session.browserRecoveryDismissedAt !== undefined || isChatBlocked(id)) return false;
   return liveConversations().find(entry => entry.conversationId === id && entry.sessionId === session.id)?.activeTurnId === session.activeTurnId;
 }
+/** A recorded turn is only running while its exact browser or tool owner proves activity. */
+export function sessionActiveTurnFor(session: SessionSummary): string | null {
+  const id = session.conversationId;
+  if (!id || !session.activeTurnId || session.browserRecoveryDismissedAt !== undefined) return null;
+  const live = liveConversations().find(entry => entry.conversationId === id && entry.sessionId === session.id);
+  const expiry = sessionActivityExpiresAt(session);
+  const stopping = commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === session.id && c.spec.turnId === session.activeTurnId);
+  return stopping || runningToolCalls(id) > 0 ||
+    (expiry !== undefined ? expiry !== null && expiry > Date.now() : live?.activeTurnId === session.activeTurnId)
+    ? session.activeTurnId : null;
+}
+
 export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const control = goalSwitchFor(id);
   const blocked = goalBlockReason(id);
   const session = await getSession(sessionId);
   if (session?.conversationId !== id) throw new Error('conversation_changed');
-  // A persisted start is history, not proof that the provider is still generating.
-  // Reuse the recorder's process-local observation (or an exact attributed running
-  // tool) so opening old recordings after restart cannot resurrect Stop/Working.
-  const live = liveConversations().find(entry => entry.conversationId === id && entry.sessionId === sessionId);
-  const activityExpiry = sessionActivityExpiresAt(session);
-  const stopping = commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === session.activeTurnId);
-  const activeTurnId = session.browserRecoveryDismissedAt === undefined && session.activeTurnId &&
-    (stopping || runningToolCalls(id) > 0 || (activityExpiry !== undefined ? activityExpiry !== null && activityExpiry > Date.now() :
-      live?.activeTurnId === session.activeTurnId)) ? session.activeTurnId : null;
+  const activeTurnId = sessionActiveTurnFor(session);
   // A worker chat may still be stopped (CodeRabbit); only the person's own Block refuses it.
   const heldTurnId = !activeTurnId && sessionHoldsTurn(session) ? session.activeTurnId : null;
   const finishHeld = !blocked && await sessionFinishHeld(sessionId, activeTurnId, id);

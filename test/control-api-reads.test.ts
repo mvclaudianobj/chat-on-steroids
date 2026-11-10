@@ -39,6 +39,7 @@ const bridgeModule = await import('../src/main/bridge.js');
 const inputModule = await import('../src/main/session/input.js');
 const readModelModule = await import('../src/main/session/read-model.js');
 const reads = await import('../src/main/control-reads.js');
+const goalModule = await import('../src/main/goal.js');
 const agentsModule = await import('../src/main/agents.js');
 const chatModelsModule = await import('../src/main/chat-models.js');
 
@@ -333,6 +334,23 @@ describe('projectLive', () => {
 });
 
 describe('sessions', () => {
+  it('reports a web Goal as idle after its recorded turn loses live owner activity', async () => {
+    const conversationId = `chat-stale-goal-${randomUUID()}`;
+    const session = await createSession({ title: 'Recorded turn without live work', conversationId });
+    await goalModule.setGoalSwitchNow(conversationId, 'loop', true);
+    try {
+      await appendEvent(session.id, { kind: 'turn_start', source: 'extension', time: Date.now() - 120_000, turnId: 'old-turn' });
+      const list = await call('/v1/automations');
+      expect(list.status).toBe(200);
+      expect(list.body.automations.find((row: { sessionId: string }) => row.sessionId === session.id))
+        .toMatchObject({ sessionId: session.id, kind: 'loop', status: 'active', running: false });
+      const detail = await call(`/v1/sessions/${session.id}?live=1`);
+      expect(detail.body.live).toMatchObject({ automation: 'loop', activeTurnId: null, automationStatus: 'waiting' });
+    } finally {
+      await goalModule.setGoalSwitchNow(conversationId, 'loop', false);
+    }
+  });
+
   it('publishes exactly the named fields, with the title redacted', async () => {
     const { body } = await call(`/v1/sessions/${sessionId}`);
     expect(Object.keys(body)).toEqual(['session']);

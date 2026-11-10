@@ -4,7 +4,7 @@ import { automationDriver } from './api-chat/automation.js';
 import { goalArmedFor, goalSwitchFor, snapshotGoalObjectives, snapshotGoalSwitches } from './goal.js';
 import { findSessionByConversation } from './session/store.js';
 import { isApiConversationId } from '../shared/api-chat.js';
-import { sessionControlsFor } from './bridge.js';
+import { sessionActiveTurnFor, sessionControlsFor } from './bridge.js';
 
 export interface AutomationStatusIndex {
   bySession: Record<string, AutomationSummary>;
@@ -34,7 +34,8 @@ export async function automationStatusIndex(sessionIds?: ReadonlySet<string>): P
     const control = goalSwitchFor(conversationId);
     if (!goalArmedFor(conversationId)) continue;
     let nextRunAt: number | null = null;
-    let running = Boolean(session.activeTurnId);
+    // An old persisted turn start is not current provider activity.
+    let running = Boolean(sessionActiveTurnFor(session));
     if (sessionIds?.has(session.id)) {
       const controls = await sessionControlsFor(session.id).catch(() => null);
       if (!goalArmedFor(conversationId)) continue;
