@@ -1,5 +1,16 @@
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
+
+/** Short hash of the commit being built: BUILD_COMMIT from the environment, else Git; otherwise none (the About line is omitted). */
+export function buildCommit(): string | null {
+  const fromEnv = process.env.BUILD_COMMIT?.trim().toLowerCase();
+  if (fromEnv && /^[0-9a-f]{7,12}$/.test(fromEnv)) return fromEnv.slice(0, 8);
+  try {
+    const out = execFileSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: __dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+    return /^[0-9a-f]{7,12}$/.test(out) ? out : null;
+  } catch { return null; }
+}
 
 /** Fonts always ship as files; anything else keeps Vite's default inlining. */
 export const rendererAssetsInlineLimit = (file: string): boolean | undefined => /\.(?:woff2?|ttf|otf|eot)$/i.test(file) ? false : undefined;
@@ -8,6 +19,7 @@ const nixNodeModules = process.env.npmDeps ? resolve(process.env.npmDeps, 'node_
 
 export default defineConfig({
   main: {
+    define: { __BUILD_COMMIT__: JSON.stringify(buildCommit()) },
     // Keep node_modules external so the MCP SDK ships as real files in the asar
     // rather than being inlined by the bundler.
     plugins: [externalizeDepsPlugin()],

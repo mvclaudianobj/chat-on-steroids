@@ -147,6 +147,7 @@
             </section>
           </div>
         </div>
+        <p class="sidebar-version" id="sidebarVersion" hidden></p>
       </aside>
 
       <!-- Everything this app knows about being out of date, in one line. Painted from
@@ -299,6 +300,16 @@
               <header class="settings-section-head"><div><h2>MarksPanel account</h2><p>Manage access to this installation of Chat Marks.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <div class="setting"><span class="setting-text"><b>Sign out from MarksPanel</b><em>Clears the encrypted local login and closes Chat Marks. You will authenticate on the next start.</em></span><button id="marksPanelLogout" type="button" class="btn">Sign out</button></div>
+              </div>
+            </section>
+            <section class="appearance-section" id="aboutSection">
+              <header class="settings-section-head"><div><h2>About</h2><p>The versions of this installation, for a support message.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card">
+                <div class="setting"><span class="setting-text"><b>App version</b></span><code id="aboutApp"></code></div>
+                <div class="setting"><span class="setting-text"><b>Extension version</b></span><code id="aboutExtension"></code></div>
+                <div class="setting"><span class="setting-text"><b>Bundled tunnel client</b></span><code id="aboutTunnel"></code></div>
+                <div class="setting" id="aboutBuildRow" hidden><span class="setting-text"><b>Build</b></span><code id="aboutBuild"></code></div>
+                <div class="setting"><span class="setting-text"><b>Support information</b><em>Copies these versions and your platform.</em></span><button class="btn" id="aboutCopy" type="button">Copy</button></div>
               </div>
             </section>
             <section class="appearance-section" id="platformCompatibility">

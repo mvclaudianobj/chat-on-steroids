@@ -183,7 +183,7 @@ import { throttleLeadingTrailing } from './push-throttle.js';
 import { automaticallyClosedConversation, releaseAutomaticallyClosedConversation } from './bridge.js';
 import { advanceSessionTabCloseEpoch, setSessionTabAutoClosed } from './session/store.js';
 import { extensionDir } from './extension-path.js';
-import { APP_VERSION, extensionDownloadUrl } from './version.js';
+import { APP_VERSION, BUILD_COMMIT, extensionDownloadUrl } from './version.js';
 import {
   deleteSession,
   clearImageStorage,
@@ -786,6 +786,7 @@ async function buildState(): Promise<AppState> {
     credentialsUnreadable: storedSecretsUnreadable(),
     resolvedBinary: resolvedBinary(config),
     bundledTunnelVersion: bundledVersion(),
+    appInfo: { version: APP_VERSION, commit: BUILD_COMMIT, arch: process.arch },
     bridge: await bridgeStatus(),
     cosBrowserSignedIn: cosBrowserSignedIn(),
     update: updateStatus(),

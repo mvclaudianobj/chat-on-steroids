@@ -89,6 +89,7 @@ import { initCompanyUi } from './company-ui.js';
 import { mountBrainImport } from './brain-import-ui.js';
 import { initRemoteHostsUi } from './remote-hosts.js';
 import { paintMarksCompatibility } from './platform-compat-ui.js';
+import { initAboutCopy, paintAbout } from './about-ui.js';
 
 declare global {
   interface Window {
@@ -99,6 +100,9 @@ declare global {
 const api = window.api;
 const scheduled = initScheduled({ list: () => api.listSchedules(), pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused), runNow: sessionId => api.runScheduleNow(sessionId), delete: sessionId => api.deleteSchedule(sessionId), openChat: sessionId => { showTab('chat'); openScheduledChat(sessionId); } });
 installNotificationCenter(api);
+
+let aboutText = '';
+initAboutCopy(async text => (await run(api.writeClipboard(text))) === true, () => aboutText, () => toast(t('Support information copied')));
 
 document.getElementById('marksPanelLogout')?.addEventListener('click', async () => {
   const button = document.getElementById('marksPanelLogout') as HTMLButtonElement;
@@ -2300,6 +2304,7 @@ function apply(next: AppState): void {
     ? t("Recent activity only — no file contents, no credentials. Bundled tunnel-client {0}.", [next.bundledTunnelVersion])
     : t("Recent activity only. File contents and credentials are never recorded."));
 
+  aboutText = paintAbout(next);
   chatApply(next, previousState?.config);
   const marksHost = next.marksHost;
   if (marksHost) $('marksPlatformHost').textContent = [marksHost.os, marksHost.distroId, marksHost.distroVersion, marksHost.session].filter(Boolean).join(' · ');

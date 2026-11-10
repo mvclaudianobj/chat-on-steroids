@@ -14,6 +14,11 @@
 
 export const APP_VERSION = '2.1.51.9';
 
+/** Injected by the build (`electron.vite.config.ts`); absent in tests and in a build with no Git checkout. */
+declare const __BUILD_COMMIT__: string | undefined;
+/** Short commit hash of the build, never a path or any private data; null when the build had none. */
+export const BUILD_COMMIT: string | null = typeof __BUILD_COMMIT__ === 'string' && /^[0-9a-f]{7,12}$/.test(__BUILD_COMMIT__) ? __BUILD_COMMIT__ : null;
+
 /**
  * Standalone extension recovery must stay on the app's own release. Using GitHub's moving
  * `latest` asset can pair an older installed app with a newer, incompatible bridge protocol.

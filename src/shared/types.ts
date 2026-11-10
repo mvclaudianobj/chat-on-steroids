@@ -977,6 +977,8 @@ export interface AppState {
   resolvedBinary: string | null;
   /** Version of the tunnel-client copy shipped inside the app, for diagnostics. */
   bundledTunnelVersion: string | null;
+  /** This installation's own version, the build's short commit (null when unknown) and CPU architecture. */
+  appInfo?: { version: string; commit: string | null; arch: string };
   bridge: BridgeStatus;
   /** Whether the CoS browser holds a ChatGPT sign-in; null while it is not the running browser. */
   cosBrowserSignedIn?: boolean | null;

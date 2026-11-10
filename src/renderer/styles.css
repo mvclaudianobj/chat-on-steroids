@@ -5863,3 +5863,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .perf-table td.perf-label { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .approval-notice-badge { min-width: 18px; padding: 0 6px; border-radius: 9px; background: var(--accent, #4a6cf7); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
 .company-decision-list { margin: 4px 0 8px; padding-left: 18px; }
+
+/* The app's version in the sidebar's footer: fixed, small, never in the way. */
+.sidebar-version { margin: 0; padding: 4px 12px 2px; color: var(--faint); font-size: calc(11px * var(--text-scale, 1)); line-height: 1.3; text-align: left; user-select: text; font-variant-numeric: tabular-nums; }
+#aboutSection code { font-family: var(--mono, ui-monospace, monospace); font-size: calc(13px * var(--text-scale, 1)); color: var(--ink); user-select: text; overflow-wrap: anywhere; }
