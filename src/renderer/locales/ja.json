@@ -5862,8 +5862,8 @@
   "Move your data to the ChatMarks directory safely.": "データを安全に ChatMarks ディレクトリへ移動します。",
   "Data migration to ChatMarks": "ChatMarks へのデータ移行",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "同意後、以前のプロファイルを ChatMarks ディレクトリへ移動し、既存のシークレットを保持し、中断された移動を再開します。",
-  "Vault recovery check": "保管庫の復旧チェック",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "失われた、または別のシステムキーでは保管庫は変更されず、マスターパスワードで再び開けます。",
-  "Clearer ChatMarks wording": "より分かりやすい ChatMarks の文言",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "古いサインインの文言を削除し、データ移行の案内を分かりやすくしました。"
+  "Editable role prompts": "編集可能なロールのプロンプト",
+  "Edit the prompt of each of the seven company roles from Company settings.": "会社設定で、7つの会社ロールそれぞれのプロンプトを編集できます。",
+  "Goal status in every chat": "各チャットのゴールの状態",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "各チャットは、古いターンを信じる代わりに、ゴールが実際に動作中かどうかを表示します。"
 }

@@ -9,9 +9,12 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [2.1.51.9] — Safe data migration to the ChatMarks directory
+## [2.1.51.9] — Data migration, editable role prompts and Goal status
 
 - Move the legacy profile into the ChatMarks directory after native consent, keeping existing secrets and resuming an interrupted archive rename.
+- Edit the prompt of each of the seven company roles from Company settings.
+- Show whether each chat's Goal is really running instead of trusting a stale active turn.
+- Show installed versions and support details in About.
 - Add a vault test: a lost or foreign OS key slot leaves the vault untouched and master-password recovery reopens it.
 - Clarify the migration prompt and remove legacy sign-in copy.
 

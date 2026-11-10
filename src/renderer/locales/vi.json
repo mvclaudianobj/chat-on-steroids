@@ -5862,8 +5862,8 @@
   "Move your data to the ChatMarks directory safely.": "Di chuyển dữ liệu của bạn sang thư mục ChatMarks một cách an toàn.",
   "Data migration to ChatMarks": "Di chuyển dữ liệu sang ChatMarks",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Khi bạn đồng ý, hồ sơ cũ được chuyển vào thư mục ChatMarks, giữ nguyên các bí mật hiện có và tiếp tục các lần chuyển bị gián đoạn.",
-  "Vault recovery check": "Kiểm tra khôi phục két",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Khóa hệ thống bị mất hoặc lạ sẽ không làm thay đổi két, và mật khẩu chính sẽ mở lại két.",
-  "Clearer ChatMarks wording": "Nội dung ChatMarks rõ ràng hơn",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "Nội dung đăng nhập cũ đã được gỡ bỏ và lời nhắc di chuyển dữ liệu rõ ràng hơn."
+  "Editable role prompts": "Prompt vai trò có thể chỉnh sửa",
+  "Edit the prompt of each of the seven company roles from Company settings.": "Chỉnh sửa prompt của từng vai trong bảy vai trò công ty ngay trong cài đặt Công ty.",
+  "Goal status in every chat": "Trạng thái Goal trong mỗi chat",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "Mỗi chat giờ cho biết Goal có thật sự đang chạy hay không, thay vì tin vào một lượt cũ."
 }

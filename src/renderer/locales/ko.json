@@ -5862,8 +5862,8 @@
   "Move your data to the ChatMarks directory safely.": "데이터를 ChatMarks 디렉터리로 안전하게 옮기세요.",
   "Data migration to ChatMarks": "ChatMarks로 데이터 마이그레이션",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "동의하시면 이전 프로필을 ChatMarks 디렉터리로 옮기며, 기존 비밀 정보를 보존하고 중단된 이동을 이어서 진행합니다.",
-  "Vault recovery check": "보관함 복구 점검",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "분실되었거나 다른 시스템 키는 보관함을 변경하지 않으며, 마스터 비밀번호로 다시 열 수 있습니다.",
-  "Clearer ChatMarks wording": "더 명확한 ChatMarks 문구",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "이전 로그인 문구를 제거하고 데이터 마이그레이션 안내를 더 명확하게 했습니다."
+  "Editable role prompts": "편집 가능한 역할 프롬프트",
+  "Edit the prompt of each of the seven company roles from Company settings.": "회사 설정에서 일곱 개 회사 역할 각각의 프롬프트를 편집할 수 있습니다.",
+  "Goal status in every chat": "모든 채팅의 Goal 상태",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "이제 각 채팅이 오래된 턴을 믿지 않고 Goal이 실제로 실행 중인지 보여 줍니다."
 }

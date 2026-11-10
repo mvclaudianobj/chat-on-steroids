@@ -6036,8 +6036,8 @@
   "Move your data to the ChatMarks directory safely.": "Mova seus dados com segurança para o diretório do ChatMarks.",
   "Data migration to ChatMarks": "Migração de dados para o ChatMarks",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Após o seu consentimento, o perfil anterior é movido para o diretório do ChatMarks, preservando segredos existentes e retomando movimentos interrompidos.",
-  "Vault recovery check": "Verificação de recuperação do cofre",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Uma chave do sistema perdida ou estranha não altera o cofre, e a senha mestra o reabre.",
-  "Clearer ChatMarks wording": "Textos do ChatMarks mais claros",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "Textos antigos de login foram removidos e o aviso de migração de dados está mais claro."
+  "Editable role prompts": "Prompts de cargos editáveis",
+  "Edit the prompt of each of the seven company roles from Company settings.": "Edite o prompt de cada um dos sete cargos da empresa nas configurações da Empresa.",
+  "Goal status in every chat": "Estado do Goal em cada chat",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "Cada chat agora mostra se o Goal está realmente ativo, sem confiar em um turno antigo."
 }

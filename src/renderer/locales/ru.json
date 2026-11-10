@@ -6123,8 +6123,8 @@
   "Move your data to the ChatMarks directory safely.": "Безопасно перенесите данные в каталог ChatMarks.",
   "Data migration to ChatMarks": "Перенос данных в ChatMarks",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "С вашего согласия прежний профиль переносится в каталог ChatMarks с сохранением существующих секретов и возобновлением прерванных переносов.",
-  "Vault recovery check": "Проверка восстановления хранилища",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Потерянный или чужой системный ключ не изменяет хранилище, а мастер-пароль открывает его снова.",
-  "Clearer ChatMarks wording": "Более понятные тексты ChatMarks",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "Старые тексты входа удалены, а запрос о переносе данных стал понятнее."
+  "Editable role prompts": "Редактируемые промпты ролей",
+  "Edit the prompt of each of the seven company roles from Company settings.": "Редактируйте промпт каждой из семи ролей компании в настройках компании.",
+  "Goal status in every chat": "Статус цели в каждом чате",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "Каждый чат теперь показывает, действительно ли выполняется его цель, не полагаясь на устаревший ход."
 }

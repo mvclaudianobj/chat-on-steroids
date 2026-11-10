@@ -5949,8 +5949,8 @@
   "Move your data to the ChatMarks directory safely.": "Verilerinizi ChatMarks dizinine güvenle taşıyın.",
   "Data migration to ChatMarks": "ChatMarks'a veri taşıma",
   "After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.": "Onayınızla önceki profil ChatMarks dizinine taşınır; mevcut gizli bilgiler korunur ve yarım kalan taşımalar sürdürülür.",
-  "Vault recovery check": "Kasa kurtarma denetimi",
-  "A lost or foreign system key leaves the vault untouched, and the master password reopens it.": "Kaybolmuş veya yabancı bir sistem anahtarı kasaya dokunmaz; ana parola kasayı yeniden açar.",
-  "Clearer ChatMarks wording": "Daha net ChatMarks metinleri",
-  "Old sign-in copy was removed and the data migration prompt is clearer.": "Eski oturum açma metinleri kaldırıldı ve veri taşıma istemi daha net."
+  "Editable role prompts": "Düzenlenebilir rol istemleri",
+  "Edit the prompt of each of the seven company roles from Company settings.": "Şirket ayarlarından yedi şirket rolünün her birinin istemini düzenleyin.",
+  "Goal status in every chat": "Her sohbette hedef durumu",
+  "Each chat now shows whether its Goal is really running instead of trusting a stale turn.": "Her sohbet artık eski bir turuna güvenmek yerine hedefin gerçekten çalışıp çalışmadığını gösterir."
 }

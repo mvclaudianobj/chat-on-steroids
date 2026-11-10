@@ -18,8 +18,8 @@ const RELEASES: Readonly<Record<string, Release>> = {
     lead: () => t("Move your data to the ChatMarks directory safely."),
     highlights: [
       { icon: 'i-folder', title: () => t("Data migration to ChatMarks"), text: () => t("After your consent, your previous profile is moved into the ChatMarks directory, keeping existing secrets and resuming interrupted moves.") },
-      { icon: 'i-lock', title: () => t("Vault recovery check"), text: () => t("A lost or foreign system key leaves the vault untouched, and the master password reopens it.") },
-      { icon: 'i-check-circle', title: () => t("Clearer ChatMarks wording"), text: () => t("Old sign-in copy was removed and the data migration prompt is clearer.") }
+      { icon: 'i-chat', title: () => t("Editable role prompts"), text: () => t("Edit the prompt of each of the seven company roles from Company settings.") },
+      { icon: 'i-check-circle', title: () => t("Goal status in every chat"), text: () => t("Each chat now shows whether its Goal is really running instead of trusting a stale turn.") }
     ]
   },
   '2.1.51.8': {
