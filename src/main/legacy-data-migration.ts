@@ -126,21 +126,22 @@ function inventoryDigest(files: FileEntry[]): string {
 const equals = (a: FileEntry, b: FileEntry): boolean =>
   a.rel === b.rel && a.bytes === b.bytes && a.sha256 === b.sha256;
 
-async function verifyTree(root: string, files: FileEntry[], exact: boolean): Promise<void> {
+/**
+ * Staging renames the old OS-key ciphertext to an inert filename. The existing
+ * ChatMarks profile and its safety archive NEVER use that projection: they may
+ * contain a distinct, still-active secrets.bin and vault.
+ */
+async function verifyTree(root: string, files: FileEntry[], layout: 'staging' | 'original'): Promise<void> {
   await plainDirectory(root);
-  if (exact) {
-    const present = await filesIn(root);
-    const expected = files.map(file => ({ ...file, rel: destinationRel(file.rel) })).sort((a, b) => a.rel.localeCompare(b.rel));
-    const sortedPresent = present.sort((a, b) => a.rel.localeCompare(b.rel));
-    if (sortedPresent.length !== expected.length || sortedPresent.some((file, i) => !equals(file, expected[i]!)))
-      throw Error('Migration staged data differs from the source inventory');
-  } else {
-    for (const entry of files) {
-      const actual = await hashFile(within(root, entry.rel));
-      if (actual.bytes !== entry.bytes || actual.sha256 !== entry.sha256)
-        throw Error('Migration source changed; no data was replaced');
-    }
-  }
+  const present = await filesIn(root);
+  const expected = files.map(file => layout === 'staging'
+    ? { ...file, rel: destinationRel(file.rel) }
+    : file).sort((a, b) => a.rel.localeCompare(b.rel));
+  const sortedPresent = present.sort((a, b) => a.rel.localeCompare(b.rel));
+  if (sortedPresent.length !== expected.length || sortedPresent.some((file, i) => !equals(file, expected[i]!)))
+    throw Error(layout === 'staging'
+      ? 'Migration staged data differs from the source inventory'
+      : 'Existing ChatMarks data differs from its protected inventory');
 }
 
 async function ensurePlainParents(root: string, rel: string): Promise<string> {
@@ -261,8 +262,19 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
 
   const archive = state?.archive ?? `chatmarks.before-migration-${randomUUID()}`;
   const archived = path.join(parent, archive);
-  if (state?.phase === 'swapping' && currentExists && !(await plainDirectory(staging, true))) {
-    await verifyTree(current, state.files, true);
+  const stagingExists = state?.phase === 'swapping' ? await plainDirectory(staging, true) : false;
+  const archivedExists = state?.phase === 'swapping' ? await plainDirectory(archived, true) : false;
+  if (state?.phase === 'swapping' && currentExists && !stagingExists) {
+    // The new profile was already installed; a crash occurred before phase=done.
+    // Prove that the prior ChatMarks profile still has its own distinct safety archive.
+    if (state.hadCurrent) {
+      if (!archivedExists || !state.previousFiles)
+        throw Error('Missing safety archive; manual reconciliation required');
+      await verifyTree(archived, state.previousFiles, 'original');
+    } else if (archivedExists) {
+      throw Error('Unexpected safety archive; manual reconciliation required');
+    }
+    await verifyTree(current, state.files, 'staging');
     state.phase = 'done';
     await storeState(work, state);
     return 'already-migrated';
@@ -273,16 +285,26 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     interrupted: !!state, archive: archived
   }))) return 'declined';
 
-  // A crash after archiving the current profile but before publishing the staged copy
-  // leaves the old ChatMarks profile in the archive. Restore it first, never delete it.
+  // The durable swapping state is written BEFORE the first rename. A crash or
+  // EIO/EPERM on that rename leaves BOTH current + staging in place, with no
+  // archive. This is a safe retry, not a conflict: reverify the original
+  // ChatMarks inventory before resetting to staging and trying the swap again.
+  //
+  // A crash after archiving but before publishing the staged copy leaves the
+  // old ChatMarks profile in its archive. Restore and verify it before retrying.
   if (state?.phase === 'swapping') {
-    if (currentExists || (state.hadCurrent && !(await plainDirectory(archived, true))))
-      throw Error('Interrupted migration needs manual reconciliation; both profiles are preserved');
-    if (state.hadCurrent) {
+    if (currentExists && stagingExists && !archivedExists && state.hadCurrent) {
+      if (!state.previousFiles) throw Error('Missing original profile hashes; manual reconciliation required');
+      await verifyTree(current, state.previousFiles, 'original');
+    } else if (!currentExists && stagingExists && state.hadCurrent && archivedExists) {
       if (!state.previousFiles) throw Error('Missing safety archive hashes; manual reconciliation required');
-      await verifyTree(archived, state.previousFiles, true);
+      await verifyTree(archived, state.previousFiles, 'original');
       try { await fs.rename(archived, current); }
       catch { throw Error('Could not restore current ChatMarks profile; archived data was preserved'); }
+    } else if (!currentExists && stagingExists && !state.hadCurrent && !archivedExists) {
+      // No prior profile was present. Only the staged files exist; retry.
+    } else {
+      throw Error('Interrupted migration needs manual reconciliation; both profiles are preserved');
     }
     state = { ...state, phase: 'staging' };
     await storeState(work, state);
@@ -321,7 +343,7 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     await copyChecked(within(legacy, file.rel), dest, file, work);
     await options.testHook?.('copied-file');
   }
-  await verifyTree(staging, sourceFiles, true);
+  await verifyTree(staging, sourceFiles, 'staging');
   const latest = await filesIn(legacy, true);
   if (latest.length !== sourceFiles.length || latest.some((file, i) => !equals(file, sourceFiles[i]!)))
     throw Error('Migration source changed; no data was replaced');
@@ -330,6 +352,10 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
   const currentFiles = (await plainDirectory(current, true)) ? await filesIn(current) : null;
   if (state.hadCurrent !== (currentFiles !== null))
     throw Error('Chat Marks profile changed during migration; no data was replaced');
+  if (state.previousFiles && currentFiles &&
+      (currentFiles.length !== state.previousFiles.length ||
+        currentFiles.some((file, i) => !equals(file, state.previousFiles![i]!))))
+    throw Error('Chat Marks profile changed since the interrupted swap; no data was replaced');
   state.previousFiles = currentFiles;
   state.phase = 'swapping';
   await storeState(work, state);
@@ -338,7 +364,7 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     if (await plainDirectory(current, true)) {
       await fs.rename(current, archived);
       movedCurrent = true;
-      await verifyTree(archived, currentFiles!, true);
+      await verifyTree(archived, currentFiles!, 'original');
     }
     await options.testHook?.('archived-current');
     await fs.rename(staging, current);

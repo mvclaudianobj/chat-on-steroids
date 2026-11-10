@@ -57,13 +57,18 @@ describe('legacy profile migration', () => {
 
   it('copies all persisted groups, preserves vault bytes and original profile and protects an existing different vault', async () => {
     const originalVault = Buffer.from('{"format":"chat-marks-vault","ciphertext":"old"}');
+    const originalCredentials = Buffer.from('legacy-OS-encrypted-data');
+    const currentVault = Buffer.from('{"format":"chat-marks-vault","ciphertext":"new-distinct"}');
+    const currentCredentials = Buffer.from('current-OS-encrypted-data');
     for (const file of ['config.json', 'company/company.json', 'sessions/s1/meta.json', 'skills/a/SKILL.md',
-      'plugins/installations.json', 'pets/pet.json', 'state/projects.json', 'secrets.bin'])
+      'plugins/installations.json', 'pets/pet.json', 'state/projects.json'])
       await put(legacy(), file, `file:${file}`);
+    await put(legacy(), 'secrets.bin', originalCredentials);
     await put(legacy(), 'marks-vault.json', originalVault);
     await put(legacy(), 'plugins/helper.sh', '#!/bin/sh\nexit 0\n');
     await fs.chmod(path.join(legacy(), 'plugins/helper.sh'), 0o700);
-    await put(current(), 'marks-vault.json', 'different-current-vault');
+    await put(current(), 'marks-vault.json', currentVault);
+    await put(current(), 'secrets.bin', currentCredentials);
     await put(current(), 'company/company.json', 'different-company');
     const decisions: unknown[] = [];
     expect(await migrateLegacyData({appData: parent, confirm: async notice => { decisions.push(notice); return true; }})).toBe('migrated');
@@ -73,12 +78,15 @@ describe('legacy profile migration', () => {
       expect(digest(await bytes(current(), file))).toBe(digest(await bytes(legacy(), file)));
     if (process.platform !== 'win32')
       expect((await fs.stat(path.join(current(), 'plugins/helper.sh'))).mode & 0o100).toBe(0o100);
-    expect(await bytes(current(), 'secrets.legacy-encrypted.bin')).toEqual(await bytes(legacy(), 'secrets.bin'));
+    expect(await bytes(current(), 'secrets.legacy-encrypted.bin')).toEqual(originalCredentials);
     await expect(fs.stat(path.join(current(), 'secrets.bin'))).rejects.toThrow();
     expect(await bytes(current(), 'marks-vault.json')).toEqual(originalVault);
     const [archived] = await archives();
     expect(archived).toBeDefined();
-    expect((await bytes(path.join(parent, archived!), 'marks-vault.json')).toString()).toBe('different-current-vault');
+    expect(await bytes(path.join(parent, archived!), 'marks-vault.json')).toEqual(currentVault);
+    expect(await bytes(path.join(parent, archived!), 'secrets.bin')).toEqual(currentCredentials);
+    expect(await bytes(legacy(), 'marks-vault.json')).toEqual(originalVault);
+    expect(await bytes(legacy(), 'secrets.bin')).toEqual(originalCredentials);
     expect(await run()).toBe('already-migrated');
     await put(current(), 'sessions/new/meta.json', 'normal changes after migration');
     expect(await run()).toBe('already-migrated');
@@ -148,6 +156,63 @@ describe('legacy profile migration', () => {
     expect(await run()).toBe('migrated');
     expect((await bytes(current(), 'config.json')).toString()).toBe('legacy');
     expect((await bytes(path.join(parent, (await archives())[0]!), 'config.json')).toString()).toBe('current');
+  });
+
+  it('retries a failed first archive rename after phase=swapping with two distinct vaults and OS slots', async () => {
+    const oldVault = Buffer.from('vault-old-contents');
+    const oldSlot = Buffer.from('old-keyring-blob');
+    const newVault = Buffer.from('vault-new-contents');
+    const newSlot = Buffer.from('new-keyring-blob');
+    await put(legacy(), 'marks-vault.json', oldVault);
+    await put(legacy(), 'secrets.bin', oldSlot);
+    await put(current(), 'marks-vault.json', newVault);
+    await put(current(), 'secrets.bin', newSlot);
+    const realRename = fs.rename.bind(fs);
+    let injected = false;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (!injected && from === current() && String(to).includes('chatmarks.before-migration-')) {
+        injected = true;
+        throw Object.assign(new Error('simulated filesystem I/O error'), { code: 'EIO' });
+      }
+      return realRename(from, to);
+    });
+    try {
+      await expect(run()).rejects.toThrow('simulated filesystem I/O error');
+    } finally { spy.mockRestore(); }
+    expect(injected).toBe(true);
+    const work = path.join(parent, '.chatmarks-profile-migration');
+    expect(JSON.parse(await fs.readFile(path.join(work, 'state.json'), 'utf8')).phase).toBe('swapping');
+    expect(await fs.stat(path.join(work, 'staging'))).toBeTruthy();
+    expect(await bytes(current(), 'marks-vault.json')).toEqual(newVault);
+    expect(await bytes(current(), 'secrets.bin')).toEqual(newSlot);
+    expect(await archives()).toHaveLength(0);
+    expect(await run()).toBe('migrated');
+    expect(await bytes(current(), 'marks-vault.json')).toEqual(oldVault);
+    expect(await bytes(current(), 'secrets.legacy-encrypted.bin')).toEqual(oldSlot);
+    const [safety] = await archives();
+    expect(safety).toBeDefined();
+    expect(await bytes(path.join(parent, safety!), 'marks-vault.json')).toEqual(newVault);
+    expect(await bytes(path.join(parent, safety!), 'secrets.bin')).toEqual(newSlot);
+    expect(await bytes(legacy(), 'marks-vault.json')).toEqual(oldVault);
+    expect(await bytes(legacy(), 'secrets.bin')).toEqual(oldSlot);
+    expect(await run()).toBe('already-migrated');
+  });
+
+  it('refuses retry after the unarchived ChatMarks profile changed following a failed rename', async () => {
+    await put(legacy(), 'config.json', 'legacy');
+    await put(current(), 'config.json', 'current');
+    const realRename = fs.rename.bind(fs);
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (from === current() && String(to).includes('chatmarks.before-migration-')) throw Error('EIO archive');
+      return realRename(from, to);
+    });
+    try { await expect(run()).rejects.toThrow('EIO archive'); }
+    finally { spy.mockRestore(); }
+    await put(current(), 'config.json', 'modified while interrupted');
+    await expect(run()).rejects.toThrow('Existing ChatMarks data differs');
+    expect((await bytes(current(), 'config.json')).toString()).toBe('modified while interrupted');
+    expect((await bytes(legacy(), 'config.json')).toString()).toBe('legacy');
+    expect(await archives()).toHaveLength(0);
   });
 
   it('does not delete the safety archive when restoration of it fails after a secondary filesystem error', async () => {
