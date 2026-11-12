@@ -6200,7 +6200,6 @@
   "Code completion and lightweight assistance; large codebases need stronger models.": "Hoàn thành mã và hỗ trợ nhẹ; dự án mã lớn cần mô hình mạnh hơn.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Thử nghiệm suy luận nhẹ; không nên tin dùng để kiểm tra phức tạp.",
   "Short classification and extraction; not a reliable autonomous tool operator.": "Phân loại và trích xuất ngắn; không đáng tin cho vận hành công cụ tự động.",
-  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — xử lý phiếu cũ (CEO)",
   "Close this ticket without knowing whether ChatGPT received the brief?": "Đóng phiếu này khi chưa biết ChatGPT đã nhận bản tóm tắt hay chưa?",
   "Session": "Phiên",
   "Source conversation": "Cuộc trò chuyện nguồn",
@@ -6208,9 +6207,6 @@
   "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "Trạng thái: claimed / dispatched-unresolved. Chưa có bằng chứng về kết quả gửi.",
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RỦI RO: bản tóm tắt có thể đã ở cuộc trò chuyện ChatGPT mới. Gửi lại có thể trùng lặp công việc.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Thao tác này giữ bản tóm tắt, ghi \"chưa xác nhận gửi\" và KHÔNG cho phép tự động gửi lại.",
-  "Keep blocked": "Giữ chặn",
-  "Close (I accept the risk)": "Đóng (chấp nhận rủi ro)",
-  "Resolve old ticket (CEO)": "Xử lý phiếu cũ (CEO)",
   "Ticket closed: send unconfirmed; brief preserved.": "Đã đóng phiếu: chưa xác nhận gửi; bản tóm tắt được giữ.",
   "Ticket kept: no change was authorized.": "Giữ nguyên phiếu: không có thay đổi nào được phê duyệt."
 }

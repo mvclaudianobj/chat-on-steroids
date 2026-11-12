@@ -6200,7 +6200,6 @@
   "Code completion and lightweight assistance; large codebases need stronger models.": "適合程式碼補全及輕量協助；大型程式碼庫需要更強的模型。",
   "Light reasoning experiments; do not rely on it for complex verification.": "適合簡單推理實驗；請勿依賴它執行複雜驗證。",
   "Short classification and extraction; not a reliable autonomous tool operator.": "適合簡短分類與擷取；不適合作為可靠的自主工具操作器。",
-  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 解決舊工作單（CEO）",
   "Close this ticket without knowing whether ChatGPT received the brief?": "尚不確定 ChatGPT 是否收到摘要，仍要關閉此工作單嗎？",
   "Session": "工作階段",
   "Source conversation": "來源對話",
@@ -6208,9 +6207,6 @@
   "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "狀態：claimed / dispatched-unresolved。尚無傳送結果的證明。",
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "風險：摘要可能已進入新的 ChatGPT 對話。再次傳送可能導致工作重複。",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "此操作保留摘要、記錄「傳送未確認」，且不允許自動重送。",
-  "Keep blocked": "保持封鎖",
-  "Close (I accept the risk)": "關閉（我接受風險）",
-  "Resolve old ticket (CEO)": "解決舊工作單（CEO）",
   "Ticket closed: send unconfirmed; brief preserved.": "工作單已關閉：傳送未確認；摘要已保留。",
   "Ticket kept: no change was authorized.": "工作單已保留：未核准任何變更。"
 }

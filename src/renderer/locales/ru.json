@@ -6461,7 +6461,6 @@
   "Code completion and lightweight assistance; large codebases need stronger models.": "Дополнение кода и простая помощь; для больших проектов нужны более мощные модели.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Для простых рассуждений; не полагайтесь на него для сложной проверки.",
   "Short classification and extraction; not a reliable autonomous tool operator.": "Для краткой классификации и извлечения; не подходит для автономной работы с инструментами.",
-  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — закрыть старую заявку (CEO)",
   "Close this ticket without knowing whether ChatGPT received the brief?": "Закрыть заявку, не зная, получил ли ChatGPT сводку?",
   "Session": "Сессия",
   "Source conversation": "Исходный чат",
@@ -6469,9 +6468,6 @@
   "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "Состояние: claimed / dispatched-unresolved. Результат отправки не подтверждён.",
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "РИСК: сводка уже может быть в новом чате ChatGPT. Повторная отправка может дублировать работу.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Действие сохранит сводку, отметит «отправка не подтверждена» и НЕ разрешит автоматическую повторную отправку.",
-  "Keep blocked": "Оставить заблокированным",
-  "Close (I accept the risk)": "Закрыть (принимаю риск)",
-  "Resolve old ticket (CEO)": "Закрыть старую заявку (CEO)",
   "Ticket closed: send unconfirmed; brief preserved.": "Заявка закрыта: отправка не подтверждена, сводка сохранена.",
   "Ticket kept: no change was authorized.": "Заявка сохранена: изменения не разрешены."
 }

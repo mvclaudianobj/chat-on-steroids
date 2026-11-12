@@ -6287,7 +6287,6 @@
   "Code completion and lightweight assistance; large codebases need stronger models.": "Kod tamamlama ve hafif destek; büyük kod tabanları daha güçlü modeller gerektirir.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Hafif akıl yürütme denemeleri için; karmaşık doğrulama için güvenmeyin.",
   "Short classification and extraction; not a reliable autonomous tool operator.": "Kısa sınıflandırma ve çıkarım için; güvenilir otonom araç operatörü değildir.",
-  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — eski bileti çöz (CEO)",
   "Close this ticket without knowing whether ChatGPT received the brief?": "ChatGPT’nin özeti alıp almadığı bilinmeden bu bilet kapatılsın mı?",
   "Session": "Oturum",
   "Source conversation": "Kaynak sohbet",
@@ -6295,9 +6294,6 @@
   "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "Durum: claimed / dispatched-unresolved. Gönderim sonucuna dair kanıt yok.",
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RİSK: özet yeni bir ChatGPT sohbetinde olabilir. Yeniden göndermek işi yineleyebilir.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Bu işlem özeti korur, \"gönderim doğrulanmadı\" kaydını ekler ve otomatik yeniden göndermeye izin VERMEZ.",
-  "Keep blocked": "Engelli tut",
-  "Close (I accept the risk)": "Kapat (riski kabul ediyorum)",
-  "Resolve old ticket (CEO)": "Eski bileti çöz (CEO)",
   "Ticket closed: send unconfirmed; brief preserved.": "Bilet kapatıldı: gönderim doğrulanmadı; özet korundu.",
   "Ticket kept: no change was authorized.": "Bilet korundu: değişiklik yetkilendirilmedi."
 }

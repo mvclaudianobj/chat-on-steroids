@@ -28,7 +28,6 @@ export const MAIN_TEXTS = [
   'Could not transfer the seat.',
   'OK',
   // Exact CEO-only native confirmation for an old ambiguous Compact & Resume.
-  'Chat Marks — resolve old ticket (CEO)',
   'Close this ticket without knowing whether ChatGPT received the brief?',
   'Session',
   'Source conversation',
@@ -36,8 +35,6 @@ export const MAIN_TEXTS = [
   'State: claimed / dispatched-unresolved. There is no proof of the Send result.',
   'RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.',
   'This action preserves the brief, records "send unconfirmed" and does NOT authorize automatic resend.',
-  'Keep blocked',
-  'Close (I accept the risk)',
   'Approve all pending requests?',
   'You approve every pending request below, including the ones flagged as suspicious. Only you can do this.',
   'Pending requests',

@@ -6374,7 +6374,6 @@
   "Code completion and lightweight assistance; large codebases need stronger models.": "Autocompletado y ayuda ligera; los proyectos grandes requieren modelos más potentes.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Experimentos ligeros de razonamiento; no confiar en él para verificaciones complejas.",
   "Short classification and extraction; not a reliable autonomous tool operator.": "Clasificación y extracción breves; no es fiable para usar herramientas de forma autónoma.",
-  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — resolver ticket antiguo (CEO)",
   "Close this ticket without knowing whether ChatGPT received the brief?": "¿Cerrar este ticket sin saber si ChatGPT recibió el resumen?",
   "Session": "Sesión",
   "Source conversation": "Conversación de origen",
@@ -6382,9 +6381,6 @@
   "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "Estado: claimed / dispatched-unresolved. No hay prueba del resultado del envío.",
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RIESGO: el resumen podría estar en un chat nuevo de ChatGPT. Reenviarlo podría duplicar el trabajo.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Esta acción conserva el resumen, registra \"envío sin confirmar\" y NO autoriza el reenvío automático.",
-  "Keep blocked": "Mantener bloqueado",
-  "Close (I accept the risk)": "Cerrar (acepto el riesgo)",
-  "Resolve old ticket (CEO)": "Resolver ticket antiguo (CEO)",
   "Ticket closed: send unconfirmed; brief preserved.": "Ticket cerrado: envío sin confirmar; resumen conservado.",
   "Ticket kept: no change was authorized.": "Ticket conservado: no se autorizó ningún cambio."
 }
