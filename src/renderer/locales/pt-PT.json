@@ -6382,5 +6382,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RISCO: o resumo pode já estar numa nova conversa do ChatGPT. Reenviá-lo pode duplicar o trabalho.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Esta ação preserva o resumo, regista \"envio não confirmado\" e NÃO autoriza o reenvio automático.",
   "Ticket closed: send unconfirmed; brief preserved.": "Ticket fechado: envio não confirmado; resumo preservado.",
-  "Ticket kept: no change was authorized.": "Ticket mantido: não foi autorizada qualquer alteração."
+  "Ticket kept: no change was authorized.": "Ticket mantido: não foi autorizada qualquer alteração.",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Recuperação de Projects, aprovações mais seguras, diagnósticos claros e modelos locais.",
+  "Project recovery": "Recuperação de Project",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "O Compact & Resume preserva o ticket de origem, volta a tentar quando interage com o separador e exige o navegador original para resgate em nova conversa. Transferir a cadeira e resolver tickets antigos exigem o seu clique.",
+  "Approval cards": "Cartões de aprovação",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Pedidos CLI suspeitos e cartões ChatGPT-web retidos exigem confirmação nativa; os cartões dos workers deixam de piscar.",
+  "History and extension diary": "Histórico e diário da extensão",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "O escalonamento e os diagnósticos do histórico explicam recuperações bloqueadas; o diário da extensão regista as suas ações.",
+  "MarksLLM byte limits": "Limites em bytes do MarksLLM",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "Os limites de contexto dos modelos locais usam bytes UTF-8, não a contagem de caracteres."
 }

@@ -6208,5 +6208,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RỦI RO: bản tóm tắt có thể đã ở cuộc trò chuyện ChatGPT mới. Gửi lại có thể trùng lặp công việc.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Thao tác này giữ bản tóm tắt, ghi \"chưa xác nhận gửi\" và KHÔNG cho phép tự động gửi lại.",
   "Ticket closed: send unconfirmed; brief preserved.": "Đã đóng phiếu: chưa xác nhận gửi; bản tóm tắt được giữ.",
-  "Ticket kept: no change was authorized.": "Giữ nguyên phiếu: không có thay đổi nào được phê duyệt."
+  "Ticket kept: no change was authorized.": "Giữ nguyên phiếu: không có thay đổi nào được phê duyệt.",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Khôi phục Project, phê duyệt an toàn, chẩn đoán rõ ràng và mô hình cục bộ.",
+  "Project recovery": "Khôi phục Project",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume giữ phiếu nguồn, thử lại khi bạn tương tác với tab và cần trình duyệt gốc để cứu sang chat mới. Chuyển vị trí và xử lý phiếu cũ đều cần bạn nhấp xác nhận.",
+  "Approval cards": "Thẻ phê duyệt",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Yêu cầu CLI đáng ngờ và thẻ ChatGPT-web bị giữ cần xác nhận gốc; thẻ worker không còn nhấp nháy.",
+  "History and extension diary": "Lịch sử và nhật ký tiện ích",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Leo thang và chẩn đoán lịch sử giải thích việc khôi phục bị kẹt; nhật ký tiện ích ghi lại các thao tác.",
+  "MarksLLM byte limits": "Giới hạn byte MarksLLM",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "Giới hạn ngữ cảnh của mô hình cục bộ tính theo byte UTF-8, không phải số ký tự."
 }

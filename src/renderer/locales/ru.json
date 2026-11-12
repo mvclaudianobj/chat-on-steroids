@@ -6469,5 +6469,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "РИСК: сводка уже может быть в новом чате ChatGPT. Повторная отправка может дублировать работу.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Действие сохранит сводку, отметит «отправка не подтверждена» и НЕ разрешит автоматическую повторную отправку.",
   "Ticket closed: send unconfirmed; brief preserved.": "Заявка закрыта: отправка не подтверждена, сводка сохранена.",
-  "Ticket kept: no change was authorized.": "Заявка сохранена: изменения не разрешены."
+  "Ticket kept: no change was authorized.": "Заявка сохранена: изменения не разрешены.",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Восстановление проектов, безопасные подтверждения, диагностика и локальные модели.",
+  "Project recovery": "Восстановление проектов",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume сохраняет исходный тикет и повторяет попытку при работе с вкладкой. Для спасения в новом чате нужен исходный браузер. Перенос места и закрытие старого тикета требуют вашего нажатия.",
+  "Approval cards": "Карточки подтверждения",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Подозрительные запросы CLI и удержанные карточки ChatGPT-web требуют нативного подтверждения; карточки работников больше не мигают.",
+  "History and extension diary": "История и журнал расширения",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Эскалация и диагностика истории объясняют задержки восстановления; журнал расширения записывает действия.",
+  "MarksLLM byte limits": "Байтовые ограничения MarksLLM",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "Лимиты контекста локальных моделей измеряются байтами UTF-8, а не символами."
 }

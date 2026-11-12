@@ -6382,5 +6382,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RISQUE : le résumé est peut-être déjà dans un nouveau chat ChatGPT. Un renvoi pourrait dupliquer le travail.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Cette action conserve le résumé, note « envoi non confirmé » et N’autorise PAS le renvoi automatique.",
   "Ticket closed: send unconfirmed; brief preserved.": "Ticket fermé : envoi non confirmé ; résumé conservé.",
-  "Ticket kept: no change was authorized.": "Ticket conservé : aucune modification autorisée."
+  "Ticket kept: no change was authorized.": "Ticket conservé : aucune modification autorisée.",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Récupération des projets, validations sûres, diagnostics clairs et modèles locaux.",
+  "Project recovery": "Récupération des projets",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume conserve le ticket source, réessaie quand vous utilisez l’onglet et exige le navigateur d’origine pour récupérer un nouveau chat. Transfert de siège et ancien ticket demandent votre clic.",
+  "Approval cards": "Cartes d’approbation",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Les requêtes CLI suspectes et les cartes ChatGPT-web retenues exigent une confirmation native ; les cartes des workers ne clignotent plus.",
+  "History and extension diary": "Historique et journal de l’extension",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "L’escalade et le diagnostic de l’historique expliquent les récupérations bloquées ; le journal de l’extension consigne les actions.",
+  "MarksLLM byte limits": "Limites en octets MarksLLM",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "Les limites de contexte des modèles locaux comptent les octets UTF-8, pas les caractères."
 }

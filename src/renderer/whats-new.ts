@@ -14,6 +14,15 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.52.1': {
+    lead: () => t("Project recovery, safer approvals, clearer diagnostics and local models."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Project recovery"), text: () => t("Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.") },
+      { icon: 'i-check-circle', title: () => t("Approval cards"), text: () => t("Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.") },
+      { icon: 'i-search', title: () => t("History and extension diary"), text: () => t("History escalation and diagnostics explain stalled recovery; the extension diary records its actions.") },
+      { icon: 'i-monitor', title: () => t("MarksLLM byte limits"), text: () => t("Local-model context limits use UTF-8 bytes, not character counts.") }
+    ]
+  },
   '2.1.52': {
     lead: () => t("A list of your scheduled messages, and search through whole long chats."),
     highlights: [

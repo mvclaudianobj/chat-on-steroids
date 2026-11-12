@@ -6208,5 +6208,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "风险：摘要可能已进入新的 ChatGPT 对话。再次发送可能导致工作重复。",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "此操作保留摘要、记录“发送未确认”，且不允许自动重发。",
   "Ticket closed: send unconfirmed; brief preserved.": "任务单已关闭：发送未确认；摘要已保留。",
-  "Ticket kept: no change was authorized.": "任务单已保留：未批准任何更改。"
+  "Ticket kept: no change was authorized.": "任务单已保留：未批准任何更改。",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Project 恢复、更安全的审批、更清晰的诊断及本地模型。",
+  "Project recovery": "Project 恢复",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume 保留来源票据，在你操作标签页时重试；救援到新聊天必须使用原浏览器。转移席位和解决旧票据必须由你点击确认。",
+  "Approval cards": "审批卡片",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "可疑 CLI 请求及被保留的 ChatGPT-web 卡片需要原生确认；worker 卡片不再闪烁。",
+  "History and extension diary": "历史记录与扩展日志",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "升级处理与历史诊断可说明恢复卡住的原因；扩展日志记录其操作。",
+  "MarksLLM byte limits": "MarksLLM 字节限制",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "本地模型的上下文限制按 UTF-8 字节计算，而非字符数。"
 }

@@ -9,6 +9,13 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.52.1] — Project recovery, human approvals and local-model diagnostics
+
+- Compact & Resume preserves the source Project ticket, retries when its browser tab becomes active, and requires the source browser for new-chat rescue. Seat transfer and old-ticket resolution require the CEO's explicit click.
+- Suspect CLI requests and held ChatGPT-web approval cards require native confirmation; worker approval cards stay visually stable.
+- History escalation and diagnostics expose stalled recovery, while the extension diary records its actions.
+- MarksLLM applies UTF-8 byte-aware context limits to local-model requests.
+
 ## [2.1.52] — A list of your scheduled messages, and search through whole long chats
 You can now see every scheduled message of your chats in one list, and chat search finds words anywhere in very long chats. Compact & Resume in a Project survives a page reload, and Skills are no longer chosen when you say not to use them.
 

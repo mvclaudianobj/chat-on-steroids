@@ -6295,5 +6295,14 @@
   "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RİSK: özet yeni bir ChatGPT sohbetinde olabilir. Yeniden göndermek işi yineleyebilir.",
   "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Bu işlem özeti korur, \"gönderim doğrulanmadı\" kaydını ekler ve otomatik yeniden göndermeye izin VERMEZ.",
   "Ticket closed: send unconfirmed; brief preserved.": "Bilet kapatıldı: gönderim doğrulanmadı; özet korundu.",
-  "Ticket kept: no change was authorized.": "Bilet korundu: değişiklik yetkilendirilmedi."
+  "Ticket kept: no change was authorized.": "Bilet korundu: değişiklik yetkilendirilmedi.",
+  "Project recovery, safer approvals, clearer diagnostics and local models.": "Project kurtarma, güvenli onaylar, net tanılama ve yerel modeller.",
+  "Project recovery": "Project kurtarma",
+  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume kaynak bileti korur, sekmeyle etkileşimde yeniden dener ve yeni sohbete kurtarma için özgün tarayıcıyı ister. Koltuk aktarımı ve eski bilet çözümü sizin tıklamanızı gerektirir.",
+  "Approval cards": "Onay kartları",
+  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Şüpheli CLI istekleri ve bekletilen ChatGPT-web kartları yerel onay ister; worker kartları artık yanıp sönmez.",
+  "History and extension diary": "Geçmiş ve uzantı günlüğü",
+  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Yükseltme ve geçmiş tanıları takılan kurtarmaları açıklar; uzantı günlüğü yapılan işlemleri kaydeder.",
+  "MarksLLM byte limits": "MarksLLM bayt sınırları",
+  "Local-model context limits use UTF-8 bytes, not character counts.": "Yerel model bağlam sınırları karakter değil UTF-8 baytları sayar."
 }
