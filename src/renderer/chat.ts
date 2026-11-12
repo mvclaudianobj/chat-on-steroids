@@ -5621,6 +5621,8 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const panel = el('div', 'approval-card');
   panel.hidden = true;
   const words = el('div', 'approval-card-words');
+  const rescueCaption = el('p', 'approval-card-status');
+  rescueCaption.hidden = true;
   const actions = el('div', 'approval-card-actions');
   const status = el('p', 'approval-card-status');
   status.hidden = true;
@@ -5648,7 +5650,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   confirmHeld.hidden=true;
   deny.type = allow.type = 'button';
   actions.append(deny, allow, confirmHeld);
-  panel.append(words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
+  panel.append(rescueCaption, words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
   let card: ApprovalCardView | null = null;
   // One human Allow per exact card, even while the provider keeps the card mounted.
   const submittedCardIds=new Set<string>();
@@ -5657,9 +5659,18 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
     card = next;
-    if (!next) { panel.hidden = true; denialReason.hidden = true; delete panel.dataset.cardId; return; }
+    if (!next) { panel.hidden = true; denialReason.hidden = true; rescueCaption.hidden = true; delete panel.dataset.cardId; return; }
     panel.hidden = false;
     panel.dataset.cardId = next.id;
+    rescueCaption.hidden = true;
+    const shownCardId = next.id;
+    void api.companyResumeSeatContext(sessionId).then(reply => {
+      if (!panel.isConnected || card?.id !== shownCardId) return;
+      const context = reply.ok ? reply.data : null;
+      rescueCaption.hidden = !context;
+      if (context) rescueCaption.textContent =
+        `Chat de resgate, cadeira ${context.seats.join(', ')} ainda em ${context.sourceTitle} (${context.sourceSessionId.slice(0, 8)}). Somente o CEO pode transferir após a prova da primeira resposta.`;
+    }).catch(() => { rescueCaption.hidden = true; });
     words.replaceChildren(...next.lines.map((text, index) => el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
     const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) || next.humanConsentFiled===true ||
       next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);

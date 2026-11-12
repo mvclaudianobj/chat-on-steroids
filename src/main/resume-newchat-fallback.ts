@@ -119,6 +119,32 @@ export type ResumeSeatTransferOffer = {
   action: 'transfer' | 'undo' | 'restore' | 'pending';
 };
 
+/** Read-only card caption while rescued B still has no confirmed Company seat.
+ * Admission is not a grant and is not first-answer proof. */
+export function untransferredResumeSeatContext(destinationSessionId: string): Promise<{
+  sourceSessionId: string; sourceTitle: string; seats: string[];
+} | null> {
+  return serialize(async () => {
+    const job = (await load()).find(row =>
+      row.inputId === destinationSessionId &&
+      ['admitted', 'answered', 'locally-archived', 'archived'].includes(row.stage));
+    if (!job) return null;
+    const source = await getSession(job.sourceSessionId);
+    const destination = await getSession(job.inputId);
+    if (!source || !destination || source.conversationId !== job.sourceConversationId ||
+        !destination.conversationId || (destination.projectId ?? null) !== job.projectId ||
+        (source.projectId ?? null) !== job.projectId) return null;
+    const { getCompany } = await import('./company-store.js');
+    const company = await getCompany();
+    const seats = Object.entries(company.confirmedChatBindings).filter(([seat, binding]) =>
+      company.company.seats.includes(seat) && binding.sessionId === job.sourceSessionId &&
+      binding.conversationId === job.sourceConversationId).map(([seat]) => seat).sort();
+    if (!seats.length || Object.values(company.confirmedChatBindings).some(binding =>
+      binding.sessionId === job.inputId)) return null;
+    return { sourceSessionId: job.sourceSessionId, sourceTitle: source.title.slice(0, 120), seats };
+  });
+}
+
 /** Read-only UI status: not a token or authority to send/transfer anything. */
 export function resumeNewChatRescueInfo(sourceSessionId: string): Promise<{
   destinationSessionId: string; destinationConversationId: string | null; title: string; stage: Fallback['stage']

@@ -116,6 +116,7 @@ vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: () 
 const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResumeNewChatFallback,
   resumeNewChatBrowserAllowed, resumeNewChatPinnedToBrowser,
   resumeNewChatSourceHasRescue, resumeNewChatRescueInfo,
+  untransferredResumeSeatContext,
   listResumeSeatTransferOffers, verifiedResumeSeatTransfer,
   requestResumeSeatTransferRestore, prepareResumeSeatTransferUndo, finishResumeSeatTransferUndo,
   persistResumeSourceBrowser, readResumeSourceBrowser,
@@ -143,6 +144,20 @@ const start = async () => {
 };
 
 describe('outbox-backed Compact & Resume fallback', () => {
+  it('labels admitted B with its still-confirmed old seat A without assigning a new grant', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.companyPrincipal = 'marks2';
+    expect(await untransferredResumeSeatContext(id)).toEqual({
+      sourceSessionId: 'source-session', sourceTitle: 'Original title', seats: ['marks2']
+    });
+    expect(await untransferredResumeSeatContext('unrelated-chat')).toBeNull();
+    state.companyPrincipal = null;
+    state.destinationPrincipal = 'marks2';
+    expect(await untransferredResumeSeatContext(id)).toBeNull();
+    expect(state.archives).toEqual([]);
+  });
   it('never treats an origin write rejected before fsync as persisted browser proof', async () => {
     const id = 'origin-uncommitted';
     state.failOriginWrite = true;

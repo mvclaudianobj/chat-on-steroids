@@ -143,6 +143,49 @@ describe('approval card episodes', () => {
     expect(deps.notices).toEqual([]);
   });
 
+  it('notifies CEO for an unconfirmed rescue card even without a second browser poll', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-12T17:14:00-03:00'));
+    const outbound: unknown[] = [];
+    deps.outbound = notice => { outbound.push(notice); };
+    const card = { id: 'rescue-card', lines: ['Tool: exec_command', 'cmd: git status'], allow: true };
+    const now = Date.now();
+    try {
+      await noteApprovalCard('rescued-unseated-chat', true, 'rescue-session', deps, now, card);
+      routeApprovalCard('rescued-unseated-chat', card.id, 'ceo', deps, now);
+      expect(deps.notices).toEqual([]);
+      expect(outbound).toEqual([]);
+      expect(approvalAnswerFor('rescued-unseated-chat', now)).toBeNull();
+      await vi.advanceTimersByTimeAsync(APPROVAL_NOTICE_GRACE_MS);
+      expect(deps.notices).toEqual(['rescue-session']);
+      expect(outbound).toHaveLength(1);
+      expect(outbound[0]).toMatchObject({ event: 'approval-pending',
+        approvals: [{ conversationId: 'rescued-unseated-chat', cardId: card.id, allow: true }] });
+      expect(approvalAnswerFor('rescued-unseated-chat', Date.now())).toBeNull();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(deps.notices).toHaveLength(1);
+      expect(outbound).toHaveLength(1);
+    } finally { resetApprovalWaits(); vi.useRealTimers(); }
+  });
+
+  it('never notifies or grants a stale card after native CEO decision or page withdrawal', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-12T17:14:00-03:00'));
+    const outbound: unknown[] = [];
+    deps.outbound = notice => { outbound.push(notice); };
+    try {
+      const card = { id: 'stale-rescue-card', lines: ['Tool: exec_command'], allow: true };
+      await noteApprovalCard('stale-rescue', true, 'session-B', deps, Date.now(), card);
+      routeApprovalCard('stale-rescue', card.id, 'ceo', deps);
+      await noteApprovalCard('stale-rescue', false, 'session-B', deps, Date.now() + APPROVAL_GONE_MS);
+      await noteApprovalCard('stale-rescue', false, 'session-B', deps, Date.now() + 2 * APPROVAL_GONE_MS);
+      await vi.advanceTimersByTimeAsync(APPROVAL_NOTICE_GRACE_MS);
+      expect(deps.notices).toEqual([]);
+      expect(outbound).toEqual([]);
+      expect(approvalAnswerFor('stale-rescue', Date.now())).toBeNull();
+    } finally { resetApprovalWaits(); vi.useRealTimers(); }
+  });
+
   it('routes COO-safe cards to the chat indicator only, never to desktop or outbound channels', async () => {
     const outbound: unknown[] = [];
     deps.outbound = notice => { outbound.push(notice); };

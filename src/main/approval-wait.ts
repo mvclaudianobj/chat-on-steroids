@@ -167,6 +167,8 @@ interface Wait {
   heldReason?: string;
   /** Fires when no poll has refreshed the wait for `APPROVAL_FRESH_MS`: nothing else would say so. */
   stale: NodeJS.Timeout | null;
+  /** CEO notification after grace, even if an idle page never polls again. */
+  noticeTimer: NodeJS.Timeout | null;
 }
 
 const waits = new Map<string, Wait>();
@@ -281,6 +283,7 @@ export function routeApprovalCard(
   // A missing/malformed poll invalidates facts from earlier polls. Never publish a
   // COO decision (or a held reason) for a card not actually observed this poll.
   if (!wait || (cardId !== (wait.card?.id ?? null)) || (!cardId && route !== 'ceo' && route !== 'none')) return;
+  if (wait.noticeTimer) { clearTimeout(wait.noticeTimer); wait.noticeTimer = null; }
   // Filing, clicking or denying a host answer outranks any discretionary cue.
   if (wait.answer) return;
   const suspect = !!wait.card && !!suspiciousApprovalCard(wait.card);
@@ -292,7 +295,25 @@ export function routeApprovalCard(
   if (changed) {
     try { deps.changed?.(); } catch { /* The next list read remains authoritative. */ }
   }
-  if ((route !== 'ceo' && route !== 'held') || !wait.sessionId || now - wait.since < APPROVAL_NOTICE_GRACE_MS) return;
+  if ((route !== 'ceo' && route !== 'held') || !wait.sessionId) return;
+  if (now - wait.since < APPROVAL_NOTICE_GRACE_MS) {
+    // A page can go idle immediately after reporting its card. A subsequent
+    // /activity poll is not guaranteed, especially for an unseated rescue B.
+    // Only a CURRENT exact card in the same episode may raise the CEO cue.
+    const current = wait;
+    const expected = wait.card?.id ?? null;
+    const delay = Math.max(1, wait.since + APPROVAL_NOTICE_GRACE_MS - now);
+    current.noticeTimer = setTimeout(() => {
+      current.noticeTimer = null;
+      if (waits.get(conversationId) !== current ||
+          (current.card?.id ?? null) !== expected ||
+          !approvalCardWaiting(conversationId) || current.answer ||
+          (current.route !== 'ceo' && current.route !== 'held')) return;
+      routeApprovalCard(conversationId, expected, current.route === 'held' ? 'held' : 'ceo', deps);
+    }, delay);
+    current.noticeTimer.unref?.();
+    return;
+  }
   if (!wait.noticed) {
     // The notifier may send a phone alert before returning false because the
     // desktop window has focus. Never re-enter it on a later activity poll.
@@ -332,6 +353,7 @@ export async function noteApprovalCard(
     // A new local session cannot inherit approval or progress custody from the
     // previous session even if the provider reuses the same conversation id.
     if (wait.stale) clearTimeout(wait.stale);
+    if (wait.noticeTimer) clearTimeout(wait.noticeTimer);
     waits.delete(conversationId);
     answered.delete(conversationId);
     intents.delete(conversationId);
@@ -356,6 +378,7 @@ export async function noteApprovalCard(
     }
     waits.delete(conversationId);
     if (wait.stale) clearTimeout(wait.stale);
+    if (wait.noticeTimer) clearTimeout(wait.noticeTimer);
     deps.log(`bridge: ${conversationId} no longer shows ChatGPT's tool approval card`);
     try { deps.changed?.(); } catch { /* The list is reread on the next push. */ }
     // Kept before anything is awaited: the redrawn card's poll can come while the row is still
@@ -389,7 +412,7 @@ export async function noteApprovalCard(
     if (before.anchor && wait.sessionId) await deps.record(wait.sessionId, wait.progressId, APPROVAL_WAITING_TEXT, before.anchor).catch(() => null);
   }
   if (!wait) {
-    wait = { since: now, seenAt: now, missingSince: null, noticed: false, progressId: `${APPROVAL_PROGRESS_PREFIX}${conversationId}:${now}`, sessionId: null, row: null, card: null, lastCard: null, answer: null, blanketIssued: null, route: 'pending', stale: null };
+    wait = { since: now, seenAt: now, missingSince: null, noticed: false, progressId: `${APPROVAL_PROGRESS_PREFIX}${conversationId}:${now}`, sessionId: null, row: null, card: null, lastCard: null, answer: null, blanketIssued: null, route: 'pending', stale: null, noticeTimer: null };
     waits.set(conversationId, wait);
     changedCard = true;
     deps.log(`bridge: ${conversationId} waits for the user to answer ChatGPT's tool approval card`);
@@ -443,6 +466,7 @@ export async function noteApprovalCard(
       wait.answer = null;
     }
     if (changedIdentity || !prior) {
+      if (wait.noticeTimer) { clearTimeout(wait.noticeTimer); wait.noticeTimer = null; }
       wait.route = 'pending';
       wait.noticed = false;
       wait.outboundNoticed = false;
@@ -746,7 +770,10 @@ function expire(wait: Wait, now: number): void {
 }
 
 export function resetApprovalWaits(): void {
-  for (const wait of waits.values()) if (wait.stale) clearTimeout(wait.stale);
+  for (const wait of waits.values()) {
+    if (wait.stale) clearTimeout(wait.stale);
+    if (wait.noticeTimer) clearTimeout(wait.noticeTimer);
+  }
   waits.clear();
   answered.clear();
   decisionReceipts.clear();

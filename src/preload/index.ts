@@ -183,6 +183,7 @@ const api = {
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
   companyResumeSeatOffers: () => call<import('../main/resume-newchat-fallback.js').ResumeSeatTransferOffer[]>('marksCompany:request', { action: 'resumeSeatOffers' }),
+  companyResumeSeatContext: (sessionId: string) => call<Awaited<ReturnType<typeof import('../main/resume-newchat-fallback.js').untransferredResumeSeatContext>>>('marksCompany:request', { action: 'resumeSeatContext', sessionId }),
   companyChatLinkView: (sessionId: string) => call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: 'view', sessionId }),
   companyChatLinkSet: (sessionId: string, principal: string, mode: 'link' | 'unlink') =>
     call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: mode, sessionId, principal }),

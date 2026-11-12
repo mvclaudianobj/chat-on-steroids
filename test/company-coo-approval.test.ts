@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import {
   approvalAnswerFor, approvalAnswerPreview, approvalCardView, approvalDecisionStatus, noteApprovalCard, requestApprovalAnswer, resetApprovalWaits,
+  approvalNoticeChats, routeApprovalCard,
   settleApprovalAnswer, withdrawApprovalAnswer, type ApprovalWaitDeps, parseApprovalCard
 
 } from '../src/main/approval-wait.js';
@@ -497,6 +498,27 @@ describe('background answer through the existing exact-card path', () => {
     expect(approvalAnswerPreview(OTHER_CHAT)).toBeNull();
     expect(approvalAnswerPreview(WORKER_CHAT)).toBeNull();
     expect(audit).toEqual([]);
+  });
+
+  it('routes an unconfirmed Company project chat to CEO without COO action or grant', async () => {
+    snapshot = company(true, []);
+    snapshot.suggestedChatBindings = { marks4: { sessionId: 'old-A', conversationId: WORKER_CHAT } };
+    const approver = createCooHostApprover(deps);
+    const wait = { ...waitDeps, notify: vi.fn(), outbound: vi.fn() };
+    const card = { id: 'unconfirmed-rescue-card', lines: SAFE, allow: true };
+    const now = Date.now();
+    await noteApprovalCard(OTHER_CHAT, true, 'new-rescue-B', wait, now, card);
+    expect(await approver.consider(OTHER_CHAT)).toBe('ceo');
+    routeApprovalCard(OTHER_CHAT, card.id, 'ceo', wait, now + 30_000);
+    expect(approvalNoticeChats(now + 30_000)).toEqual([{
+      conversationId: OTHER_CHAT, sessionId: 'new-rescue-B', cardId: card.id
+    }]);
+    expect(wait.notify).toHaveBeenCalledTimes(1);
+    expect(wait.outbound).toHaveBeenCalledWith(expect.objectContaining({ event: 'approval-pending',
+      approvals: [{ conversationId: OTHER_CHAT, cardId: card.id, allow: true }] }));
+    expect(approvalAnswerPreview(OTHER_CHAT)).toBeNull();
+    expect(audit).toEqual([]);
+    expect(notices).toEqual([]);
   });
 
   it('always holds read_file for the CEO even with an empty configurable risk list',async()=>{
