@@ -963,6 +963,45 @@ it('refuses forged credential recovery confirmations before showing a native dia
   }
 });
 
+it('native held-card consent requires the exact frame, live card and CEO dialog; ordinary IPC cannot allow',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  approval.resetApprovalWaits();
+  const conversationId='11111111-2222-4333-8444-555555555555';
+  const session=await createSession({title:'Held manual review',conversationId});
+  const frame={};
+  const contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const event={sender:contents,senderFrame:frame};
+  const invoke=(channel:string,payload:unknown,eventValue:unknown=event)=>
+    handlers.get(channel)!(eventValue,payload) as Promise<any>;
+  const seen={id:'held-card-123456',lines:['Tool: exec_command','Access tokens: [redigido]'],
+    raw:'Tool: exec_command Access tokens: [redigido]',complete:false,allow:true};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={
+    record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}
+  };
+  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),seen);
+  approval.routeApprovalCard(conversationId,seen.id,'held',deps,Date.now(),'suspect_secrets');
+  const payload={id:session.id,cardId:seen.id};
+  expect(await invoke('sessions:answerApproval',{...payload,choice:'allow'})).toMatchObject({ok:true,data:{ok:false,error:'suspicious_approval'}});
+  expect((await invoke('sessions:confirmHeldCard',payload,{sender:contents,senderFrame:{}})).ok).toBe(false);
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
+  expect((await invoke('sessions:confirmHeldCard',payload)).ok).toBe(false);
+  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
+  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({response:1} as never);
+  const confirmed=await invoke('sessions:confirmHeldCard',payload);
+  expect(confirmed).toMatchObject({ok:true,data:{filed:true}});
+  const dialogArgs=vi.mocked(dialog.showMessageBox).mock.calls.at(-1)! as unknown as unknown[];
+  const details=dialogArgs.at(-1) as {detail:string};
+  expect(details.detail).toContain('Access tokens: [redigido]');
+  expect(details.detail).toContain('texto incompleto');
+  expect(details.detail).toContain(conversationId);
+  const single=approval.approvalAnswerFor(conversationId);
+  expect(single).toMatchObject({cardId:seen.id,choice:'allow'});
+  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
+  expect((await invoke('sessions:confirmHeldCard',payload)).ok).toBe(false);
+  approval.resetApprovalWaits();
+});
+
 it('rejects a foreign credential frame before opening a dialog', async () => {
   const frame = {};
   const contents = { send: vi.fn(), mainFrame: frame };

@@ -130,7 +130,7 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     await waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Allow ChatGPT to use Gmail?'));
     // The recorded English is unchanged; the row now says the answer can be given here too.
     expect(timeline.querySelector('.approval-wait')?.textContent).toContain('here or in the browser');
-    const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+    const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')].filter(button => !button.hidden);
     expect(buttons().map(button => button.textContent)).toEqual(['Deny', 'Allow once']);
     expect(buttons().every(button => !button.disabled)).toBe(true);
     buttons()[1]!.click();
@@ -174,6 +174,30 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     expect(deny!.disabled).toBe(false);
     expect(allow!.disabled).toBe(true);
     expect(timeline.querySelector('.approval-card')?.textContent).toContain('ChatGPT does not allow it in this chat');
+  });
+
+  it('shows held worker cards for CEO confirmation, highlights the matching line, and does not allow synthetic clicks to approve',async()=>{
+    const card={id:'held-worker-123',lines:['Chat Marks Core','Tool: exec_command','Access tokens: [redigido]'],
+      allow:true,complete:false,suspicious:true,suspiciousReason:'secrets',suspiciousLine:2,
+      route:'held' as const,heldReason:'suspect_secrets',answer:null};
+    const answers:string[][]=[];
+    const {w}=await boot([waitingRow],true,[],[],{
+      approvalCard:()=>card,
+      answerApproval:(_id,cardId,choice)=>{answers.push([cardId,choice]);return {ok:true};}
+    });
+    const timeline=w.document.getElementById('timeline')!;
+    await waitFor(()=>expect(timeline.querySelector('.approval-card')?.textContent).toContain('Access tokens: [redigido]'));
+    expect(timeline.querySelector('.approval-card mark')?.textContent).toBe('Access tokens: [redigido]');
+    expect(timeline.querySelector('.approval-card')?.textContent).toContain('suspect_secrets');
+    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Texto incompleto');
+    const confirm=timeline.querySelector<HTMLButtonElement>('button[data-ceo-held-confirm]')!;
+    const deny=timeline.querySelector<HTMLButtonElement>('.approval-card-actions button')!;
+    expect(confirm.hidden).toBe(false);
+    expect(confirm.disabled).toBe(false);
+    expect(deny.disabled).toBe(false);
+    confirm.click();
+    await Promise.resolve();
+    expect(answers).toEqual([]);
   });
 });
 

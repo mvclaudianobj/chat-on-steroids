@@ -1,0 +1,50 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { JSDOM } from 'jsdom';
+
+const harness=vi.hoisted(()=>({
+  invoke:vi.fn(async()=>({ok:true,data:{filed:true}})),
+  exposed:vi.fn()
+}));
+vi.mock('electron',()=>({
+  ipcRenderer:{invoke:harness.invoke,on:vi.fn(),removeListener:vi.fn(),send:vi.fn()},
+  contextBridge:{exposeInMainWorld:harness.exposed},
+  webUtils:{getPathForFile:vi.fn()}
+}));
+const original={document:globalThis.document,Element:globalThis.Element,CustomEvent:globalThis.CustomEvent};
+afterEach(()=>{
+  Object.assign(globalThis,original);
+  harness.invoke.mockClear();harness.exposed.mockClear();
+});
+it('does not expose a held-card authorization method or accept synthetic button clicks',async()=>{
+  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
+  Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
+  vi.resetModules();
+  await import('../src/preload/index.js');
+  const api=harness.exposed.mock.calls.at(-1)![1] as Record<string,unknown>;
+  expect(Object.keys(api)).not.toContain('confirmHeldCard');
+  dom.window.document.querySelector<HTMLButtonElement>('button')!.click();
+  expect(harness.invoke).not.toHaveBeenCalled();
+});
+it('isolated preload forwards only a real visible-button trusted gesture to the native dialog channel',async()=>{
+  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
+  Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
+  const add=dom.window.document.addEventListener.bind(dom.window.document);
+  let listener:EventListener|null=null;
+  vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,opts)=>{
+    if(name==='click'&&opts===true)listener=fn as EventListener;
+    add(name,fn,opts);
+  });
+  vi.resetModules();
+  await import('../src/preload/index.js');
+  const button=dom.window.document.querySelector<HTMLButtonElement>('button')!;
+  expect(listener).not.toBeNull();
+  listener!({isTrusted:false,target:button} as never);
+  expect(harness.invoke).not.toHaveBeenCalled();
+  listener!({isTrusted:true,target:button} as never);
+  expect(harness.invoke).toHaveBeenCalledWith('sessions:confirmHeldCard',{id:'session-123',cardId:'held-123456'});
+  expect(button.disabled).toBe(true);
+  await vi.waitFor(()=>expect(button.disabled).toBe(false));
+  button.hidden=true;
+  listener!({isTrusted:true,target:button} as never);
+  expect(harness.invoke).toHaveBeenCalledTimes(1);
+});

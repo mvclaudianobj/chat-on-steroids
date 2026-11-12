@@ -20,6 +20,14 @@ export const APPROVAL_TEXTS = [APPROVAL_WAITING_TEXT, APPROVAL_ANSWERED_TEXT] as
 export interface ApprovalCardView {
   /** Main-process veto: open the original ChatGPT card; no app/auto Allow. */
   suspicious?: boolean;
+  suspiciousReason?: string;
+  /** Index of the visible line matching a retained risk rule, for text-only emphasis. */
+  suspiciousLine?: number;
+  route?: 'ceo' | 'held' | 'coo-auto-approve' | 'none' | 'pending';
+  heldReason?: string;
+  firstSeenAt?: number;
+  /** Exact card already had a human Allow: never present a second Allow after UI remount. */
+  humanConsentFiled?: boolean;
   id: string;
   lines: string[];
   allow: boolean;

@@ -5642,41 +5642,58 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const exactRuleStatus=el('p','approval-card-status');exactRuleStatus.setAttribute('role','status');
   const deny = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
   const allow = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
+  const confirmHeld=el('button','btn btn-solid is-primary',()=>t('Permitir (confirmo)')) as HTMLButtonElement;
+  confirmHeld.type='button';
+  confirmHeld.dataset.ceoHeldConfirm='true';
+  confirmHeld.hidden=true;
   deny.type = allow.type = 'button';
-  actions.append(deny, allow);
+  actions.append(deny, allow, confirmHeld);
   panel.append(words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
   let card: ApprovalCardView | null = null;
+  // One human Allow per exact card, even while the provider keeps the card mounted.
+  const submittedCardIds=new Set<string>();
+  const pendingNativeIds=new Set<string>();
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
     card = next;
     if (!next) { panel.hidden = true; denialReason.hidden = true; delete panel.dataset.cardId; return; }
     panel.hidden = false;
     panel.dataset.cardId = next.id;
-    words.replaceChildren(...next.lines.map((text, index) => el(index === 1 ? 'strong' : 'span', '', text)));
-    const pending = next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
+    words.replaceChildren(...next.lines.map((text, index) => el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
+    const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) || next.humanConsentFiled===true ||
+      next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
+    const requiresCeo=next.route==='held'||next.suspicious===true;
     deny.disabled = pending;
-    allow.disabled = pending || !next.allow || next.suspicious === true;
-    allow.hidden = next.suspicious === true;
-    exactRule.hidden = next.suspicious === true || next.complete !== true || !next.allow;
+    allow.disabled = pending || !next.allow || requiresCeo;
+    allow.hidden = requiresCeo;
+    confirmHeld.hidden = !requiresCeo || !next.allow;
+    confirmHeld.disabled = pending || !next.allow;
+    confirmHeld.dataset.sessionId=sessionId;
+    confirmHeld.dataset.cardId=next.id;
+    exactRule.hidden = requiresCeo || next.complete !== true || !next.allow;
     exactRule.disabled = pending || exactRule.hidden;
-    blanket.hidden = next.suspicious === true;
+    blanket.hidden = requiresCeo;
     const outcome = next.answer?.outcome;
-    if (next.suspicious) say(() => t('Suspicious — approve in the original chat. Remote and automatic approval are blocked.'));
+    if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
+    else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
+    else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
+    else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
+    else if (pending) say(() => t('Sua decisão foi registrada; aguardando confirmação do ChatGPT. O mesmo cartão não será aprovado novamente.'));
+    else if (requiresCeo && !next.allow) say(() => t('O ChatGPT desabilitou Permitir neste cartão. Somente Negar está disponível.'));
+    else if (requiresCeo && next.complete===false) say(() => t('Texto incompleto. O CEO deve conferir o trecho visível e confirmar na caixa nativa.'));
+    else if (requiresCeo) say(() => t('Aprovação reservada ao CEO: confira o motivo e o texto, depois confirme na caixa nativa.'));
     else if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
     else if (next.retry?.state === 'confirmed') say(() => t('Confirmed in ChatGPT'));
     else if (next.retry?.state === 'failed') say(() => t('Not confirmed: click again'));
     else if (pending) say(() => t('Sending your answer to ChatGPT…'));
-    else if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
-    else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
-    else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
-    else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
     else if (next.lines.length >= 8 || next.lines.some(line => line.length >= 300) || next.lines.length === 0)
       say(() => t('Card text may be cut off. The CEO must inspect and answer this approval manually.'));
     else if (!next.allow) say(() => t('ChatGPT does not allow it in this chat. You can only deny it.'));
     else status.hidden = true;
-    denialReason.hidden = true;
+    denialReason.hidden = !requiresCeo;
+    denialReason.textContent=requiresCeo?`Motivo: ${next.heldReason??next.suspiciousReason??'revisão do CEO'} · conversa/cartão exatos serão mostrados na caixa nativa.`:'';
     void api.approvalBlanketDiagnosis(sessionId, next.id).then(reply => {
-      if (!card || card.id !== next.id || !panel.isConnected || !reply.ok || !reply.data) return;
+      if (!card || card.id !== next.id || !panel.isConnected || !reply.ok || !reply.data || requiresCeo) return;
       const labels: Record<string, string> = {
         card_truncated: 'cartão cortado', allow_disabled: 'Allow desabilitado no ChatGPT',
         secrets: 'segredos', disaster: 'risco de desastre', unverified_read: 'arquivo não verificado',
@@ -5688,7 +5705,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     }).catch(() => { denialReason.hidden = true; });
     void api.approvalBlanket(sessionId).then(reply => {
       const grant = reply.ok ? reply.data : null;
-      chatGrant.hidden = taskGrant.hidden = timedGrant.hidden = seatGrant.hidden = false;
+      chatGrant.hidden = taskGrant.hidden = timedGrant.hidden = seatGrant.hidden = requiresCeo;
       taskGrant.disabled = !sessions.find(row => row.id === sessionId)?.activeTurnId;
       blanketStatus.textContent = grant ? t('Temporary approval saved. Every new card is checked again.') : '';
     }).catch(() => { blanketStatus.textContent = t('Temporary approval storage is unavailable.'); });
@@ -5702,14 +5719,17 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const answer = async (choice: 'allow' | 'deny'): Promise<void> => {
     if (!card) return;
     if (choice === 'allow' && card.suspicious) return;
+    const submittedId=card.id;
+    if (submittedCardIds.has(submittedId)) return;
     deny.disabled = allow.disabled = true;
-    const reply = await api.answerApproval(sessionId, card.id, choice);
+    const reply = await api.answerApproval(sessionId, submittedId, choice);
     if (!reply.ok || !reply.data.ok) {
       await refresh();
       if (!card || (reply.ok && !reply.data.ok && reply.data.error === 'card_changed'))
         say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
       return;
     }
+    submittedCardIds.add(submittedId);
     say(() => t('Sending your answer to ChatGPT…'));
     // A DOM click is only delivery, never proof that ChatGPT accepted the answer.
     // Keep observing the actual card: a re-render or ignored synthetic click can
@@ -5730,6 +5750,19 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     if (panel.isConnected && card)
       say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
   };
+  confirmHeld.addEventListener('click',event=>{if(event.isTrusted && card && card.id===confirmHeld.dataset.cardId) {
+    // The trusted preload owns consent. This listener prevents repaint/flicker during the native dialog.
+    pendingNativeIds.add(card.id);
+    confirmHeld.disabled=true;
+  }});
+  confirmHeld.addEventListener('ceo-held-result',event=>{
+    const approved=(event as CustomEvent<{ok:boolean}>).detail?.ok===true;
+    const id=confirmHeld.dataset.cardId;
+    if(!id)return;
+    pendingNativeIds.delete(id);
+    if(approved)submittedCardIds.add(id);
+    if(card?.id===id)show(card);
+  });
   exactRule.addEventListener('click',()=>void(async()=>{
     if(!card||card.suspicious)return;
     const id=card.id;exactRule.disabled=true;

@@ -97,6 +97,24 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
     .finally(() => { if (button.isConnected) button.disabled = false; });
 }, true);
 
+// Human click is captured in the isolated preload, not a renderer-provided boolean.
+// The main process presents the native consent dialog and revalidates the exact card.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button=event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('.approval-card button[data-ceo-held-confirm]'):null;
+  if(!button||!button.isConnected||button.disabled||button.hidden||button.closest('[hidden]'))return;
+  const sessionId=button.dataset.sessionId,cardId=button.dataset.cardId;
+  if(!sessionId||!cardId)return;
+  button.disabled=true;
+  void ipcRenderer.invoke('sessions:confirmHeldCard',{id:sessionId,cardId})
+    .then((reply:{ok?:boolean;data?:{filed?:boolean}})=>{
+      button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{ok:reply?.ok===true&&reply?.data?.filed===true}}));
+    })
+    .catch(()=>button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{ok:false}})))
+    .finally(()=>{if(button.isConnected)button.disabled=false;});
+},true);
+
 export interface SettingsPatch {
   capabilities: Capabilities;
   readOnly: boolean;

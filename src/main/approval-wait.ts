@@ -51,6 +51,8 @@ export interface ApprovalRetryInfo { attempt: number; max: number; state: 'retry
 interface RetryIntent { key: string | null; presentation: string; sessionId: string | null; source: 'human' | 'auto'; attempts: number; firstAt: number; lastAt: number;
   state: 'awaiting' | 'retrying' | 'confirmed' | 'failed'; pending: boolean }
 const intents = new Map<string, RetryIntent>();
+/** CEO manual consent is not an automatic retry strategy. Every card has one human Allow. */
+const humanAllowedCards = new Set<string>();
 let retryObserver: ((conversationId: string, cardId: string, info: { source: 'human' | 'auto'; attempt: number; state: 'retrying' | 'confirmed' | 'failed' }) => void) | null = null;
 /** Diagnostics hook: one call per re-application and per final state. */
 export function setApprovalRetryObserver(observer: typeof retryObserver): void { retryObserver = observer; }
@@ -96,6 +98,10 @@ function retryView(conversationId: string, card: ApprovalCardFacts): ApprovalRet
 function maybeRetry(conversationId: string, wait: Wait, now: number): void {
   const it = intents.get(conversationId);
   if (!it || !it.pending || !wait.card) return;
+  if (it.source === 'human') {
+    it.pending = false; it.state = 'failed';
+    return;
+  }
   if (suspiciousHold(conversationId, wait.card)) { it.pending = false; it.state = 'failed'; return; }
   if (!it.key || !wait.sessionId || it.sessionId !== wait.sessionId || !wait.card.allow || approvalActionKey(wait.card) !== it.key) { it.pending = false; return; }
   if (now - it.firstAt >= APPROVAL_RETRY_WINDOW_MS || it.attempts >= APPROVAL_RETRY_MAX) {
@@ -157,6 +163,8 @@ interface Wait {
   blanketIssued: { cardId: string; lines: string[]; allow: boolean } | null;
   /** One owner for this approval cue; separate from any host-issued token. */
   route: ApprovalRoute | 'pending';
+  /** Main's held classification; never authorization or a replacement for card facts. */
+  heldReason?: string;
   /** Fires when no poll has refreshed the wait for `APPROVAL_FRESH_MS`: nothing else would say so. */
   stale: NodeJS.Timeout | null;
 }
@@ -168,17 +176,39 @@ const waits = new Map<string, Wait>();
  */
 const CEO_OVERRIDE_MS = 5 * 60_000;
 const ceoOverrides = new Map<string, { cardId: string; digest: string; at: number }>();
+const ceoConfirmedCards = new Map<string, number>();
 const cardDigest = (card: ApprovalCardFacts): string =>
   createHash('sha256').update(JSON.stringify([card.id, card.lines, card.raw ?? ''])).digest('hex');
 export function grantCeoApprovalOverride(conversationId: string, card: ApprovalCardFacts, now = Date.now()): void {
   ceoOverrides.set(conversationId, { cardId: card.id, digest: cardDigest(card), at: now });
 }
 export function resetCeoApprovalOverridesForTests(): void { ceoOverrides.clear(); }
+/** No second native approval for an exact already-authorized card, even if the host omits its receipt. */
+export function requestCeoConfirmedCardAnswer(conversationId: string, card: ApprovalCardFacts, now = Date.now()):
+  ReturnType<typeof requestApprovalAnswer> {
+  const current = approvalCardView(conversationId, now);
+  if (!current || current.id !== card.id || !sameWords(current, card) || current.allow !== card.allow)
+    return { ok: false, error: 'card_changed' };
+  if (!current.firstSeenAt || now < current.firstSeenAt)
+    return { ok: false, error: 'no_card' };
+  const key = decisionKey(conversationId, card.id);
+  if (ceoConfirmedCards.has(key)) return { ok: false, error: 'answer_pending' };
+  grantCeoApprovalOverride(conversationId, card, now);
+  const answer = requestApprovalAnswer(conversationId, card.id, 'allow', now, 'human');
+  if (answer.ok) ceoConfirmedCards.set(key, now);
+  else ceoOverrides.delete(conversationId);
+  if (ceoConfirmedCards.size > 300) ceoConfirmedCards.delete(ceoConfirmedCards.keys().next().value!);
+  return answer;
+}
 /** True when the card is suspicious and the CEO has not overridden this exact card. */
 function suspiciousHold(conversationId: string, card: ApprovalCardFacts, now = Date.now()): boolean {
   if (!suspiciousApprovalCard(card)) return false;
+  return !ceoCardAuthorized(conversationId,card,now);
+}
+function ceoCardAuthorized(conversationId:string,card:ApprovalCardFacts,now=Date.now()):boolean {
   const override = ceoOverrides.get(conversationId);
-  return !(override && override.cardId === card.id && override.digest === cardDigest(card) && now - override.at < CEO_OVERRIDE_MS);
+  return !!override && override.cardId === card.id && override.digest === cardDigest(card) &&
+    now>=override.at && now-override.at<CEO_OVERRIDE_MS;
 }
 /** The previous episode, kept briefly to distinguish a redraw from a separately dismissed request. */
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
@@ -242,7 +272,8 @@ export function routeApprovalCard(
   cardId: string | null,
   route: ApprovalRoute,
   deps: ApprovalWaitDeps,
-  now = Date.now()
+  now = Date.now(),
+  heldReason?: string
 ): void {
   const wait = waits.get(conversationId);
   // A missing/malformed poll invalidates facts from earlier polls. Never publish a
@@ -254,6 +285,7 @@ export function routeApprovalCard(
   if (suspect) route = 'held';
   const changed = wait.route !== route;
   wait.route = route;
+  wait.heldReason = route === 'held' ? (heldReason ?? (suspect ? 'suspect_' + suspiciousApprovalCard(wait.card!) : 'held_for_ceo')) : undefined;
   if (route === 'held' && !suspect) wait.outboundNoticed = true; // COO already sent the reason-bearing notice.
   if (changed) {
     try { deps.changed?.(); } catch { /* The next list read remains authoritative. */ }
@@ -455,7 +487,13 @@ export function approvalCardView(conversationId: string, now = Date.now()): Appr
   const awaitingConfirmation = !!human && human.source === 'human' &&
     human.presentation === presentationKey(wait.card) && human.state !== 'failed' &&
     now - human.firstAt < APPROVAL_RETRY_WINDOW_MS;
-  return { ...wait.card, lines: [...wait.card.lines], suspicious: !!suspiciousApprovalCard(wait.card),
+  const risk = suspiciousApprovalCard(wait.card);
+  const suspectLine = risk ? wait.card.lines.findIndex(line => suspiciousApprovalCard({lines:[line]}) === risk) : -1;
+  return { ...wait.card, lines: [...wait.card.lines], suspicious: !!risk,
+    humanConsentFiled: humanAllowedCards.has(decisionKey(conversationId,wait.card.id)),
+    ...(risk ? { suspiciousReason: risk } : {}),
+    ...(suspectLine >= 0 ? { suspiciousLine: suspectLine } : {}),
+    heldReason: wait.heldReason, route: wait.route, firstSeenAt: wait.since,
     answer: wait.answer ? { choice: wait.answer.choice, outcome: wait.answer.outcome } : null,
     ...(retry ? { retry } : {}), ...(awaitingConfirmation ? { awaitingConfirmation } : {}) };
 }
@@ -469,6 +507,12 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
   const wait = waits.get(conversationId);
   if (!wait?.card || now - wait.seenAt >= APPROVAL_FRESH_MS) return { ok: false, error: 'no_card' };
   if (wait.card.id !== cardId) return { ok: false, error: 'card_changed' };
+  if (choice === 'allow' && source === 'human' && humanAllowedCards.has(decisionKey(conversationId,cardId)))
+    return { ok: false, error: 'answer_pending' };
+  if (choice === 'allow' && ceoConfirmedCards.has(decisionKey(conversationId, cardId)))
+    return { ok: false, error: 'answer_pending' };
+  if (choice === 'allow' && wait.route === 'held' && !ceoCardAuthorized(conversationId,wait.card,now))
+    return { ok: false, error: 'suspicious_approval' };
   if (choice === 'allow' && suspiciousHold(conversationId, wait.card)) return { ok: false, error: 'suspicious_approval' };
   if (choice === 'allow' && !wait.card.allow) return { ok: false, error: 'allow_unavailable' };
   if (source === 'blanket' && (wait.blanketIssued || wait.answer))
@@ -503,6 +547,7 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
   } else intents.set(conversationId, { key: wait.sessionId ? approvalActionKey(wait.card) : null, presentation: presentationKey(wait.card), sessionId: wait.sessionId,
     source: auto ? 'auto' : 'human', attempts: 1, firstAt: now, lastAt: now, state: 'awaiting', pending: false });
   decisionReceipts.set(decisionKey(conversationId, cardId), { token: wait.answer.token, at: now, outcome: null });
+  if(choice==='allow' && source==='human')humanAllowedCards.add(decisionKey(conversationId,cardId));
   if (decisionReceipts.size > 150) decisionReceipts.delete(decisionReceipts.keys().next().value!);
   return { ok: true, token: wait.answer.token };
 }
@@ -587,6 +632,12 @@ export function approvalAnswerFor(conversationId: string, now = Date.now()): { t
   return { token: answer.token, cardId: answer.cardId, choice: answer.choice };
 }
 
+/** Correlate a transport receipt with an observed card ID, never with its command text. */
+export function approvalCardIdForToken(conversationId: string, token: string): string | null {
+  const answer=waits.get(conversationId)?.answer ?? answered.get(conversationId)?.wait.answer;
+  return answer?.token===token?answer.cardId:null;
+}
+
 /**
  * Takes back an answer no Bridge response has exposed yet, so its card stays for a person:
  * the CEO's revocation of the COO's authority (company-coo-approval.ts). Once exposed, the token
@@ -619,7 +670,11 @@ export function settleApprovalAnswer(conversationId: string, token: string, outc
       intent.pending = false; intent.state = outcome === 'dismissed' ? 'confirmed' : 'awaiting';
       if (intent.attempts > 1) observe(conversationId, answer.cardId, intent, 'confirmed');
     } else if (outcome === 'card_changed' || outcome === 'not_confirmed') {
-      intent.pending = intent.state !== 'failed'; intent.lastAt = now;
+      // A person approved exactly one observed card. Never re-click the same
+      // card, or silently press a later DOM card, without another CEO gesture.
+      intent.pending = intent.source === 'auto' && intent.state !== 'failed';
+      intent.lastAt = now;
+      if(intent.source==='human')intent.state='failed';
     } else intents.delete(conversationId);
   }
   return true;
@@ -668,4 +723,6 @@ export function resetApprovalWaits(): void {
   answered.clear();
   decisionReceipts.clear();
   intents.clear();
+  humanAllowedCards.clear();
+  ceoConfirmedCards.clear();
 }

@@ -21,7 +21,7 @@ import { logoutMarkspanel } from './markspanel-auth.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { isApiConversationId } from '../shared/api-chat.js';
-import { approvalCardView, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, grantCeoApprovalOverride } from './approval-wait.js';
+import { approvalCardView, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoConfirmedCardAnswer, grantCeoApprovalOverride } from './approval-wait.js';
 import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
 import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
 import { peekSessionApprovalIdentity } from './session/store.js';
@@ -914,12 +914,60 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         card?.id===row.cardId ? {sessionId:row.sessionId,conversationId:row.conversationId,card}:null;
     }));
     const found=candidates.filter(item=>item!==null);
-    return everything?eligibleCeoApproveAll(found):eligibleApprovalBatch(found);
+    // CEO-held cards require the new individual trusted click and full native
+    // review. Even the older native bulk approval may not cover them.
+    return everything?eligibleCeoApproveAll(found.filter(row=>row.card.route!=='held'&&!row.card.suspicious)):eligibleApprovalBatch(found);
   };
   const ownerFrame=(event:Electron.IpcMainInvokeEvent)=>{
     const owner=getWindow();return owner&&!owner.isDestroyed()&&event.sender===owner.webContents&&
       event.senderFrame===owner.webContents.mainFrame?owner:null;
   };
+  // Private preload-only gesture path; deliberately absent from AppApi and all remote APIs.
+  // A forged IPC cannot authorize a card: the native dialog still requires the CEO's decision.
+  registerMarkspanelProtectedIpc('sessions:confirmHeldCard',async(event,payload:unknown)=>{
+    const owner=ownerFrame(event);
+    const parsed=sessionIdArg.extend({cardId:z.string().min(8).max(64)}).strict().safeParse(payload);
+    if(!owner||!parsed.success)return {ok:false,error:'Window not authorized'};
+    const {id,cardId}=parsed.data;
+    try{
+      const before=await getSession(id);
+      const conversationId=before?.conversationId;
+      if(!conversationId||before.endedAt!==null||ownerFrame(event)!==owner)return {ok:false,error:'Session unavailable'};
+      const card=approvalCardView(conversationId);
+      if(!card||card.id!==cardId||!card.allow||!(card.route==='held'||card.suspicious)||
+        !card.firstSeenAt)return {ok:false,error:'Card changed or expired'};
+      const challengeAt=Date.now();
+      const snapshot=JSON.stringify([card.id,card.lines,card.raw,card.complete,card.allow]);
+      const reason=card.heldReason??card.suspiciousReason??'Approval requires CEO';
+      const detail=[
+        `Motivo: ${reason}`,
+        `Sessão: ${id} | Conversa: ${conversationId} | Cartão: ${cardId}`,
+        'O dono Company/worker pode não estar confirmado. Só o CEO autoriza este cartão.',
+        card.complete===false?'AVISO: texto incompleto — somente o trecho observado está disponível.':'',
+        'Texto mostrado pelo ChatGPT:',...card.lines
+      ].filter(Boolean).join('\n');
+      const decision=await dialog.showMessageBox(owner,{
+        type:'warning',title:'Chat Marks — aprovação manual do CEO',
+        message:'Permitir este cartão específico, assumindo a responsabilidade?',
+        detail,buttons:['Negar / Cancelar','Permitir (confirmo)'],defaultId:0,cancelId:0,noLink:true
+      });
+      if(decision.response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
+      const after=await getSession(id),current=approvalCardView(conversationId);
+      if(!after||after.endedAt!==null||after.conversationId!==conversationId||
+        after.activeTurnId!==before.activeTurnId||current?.id!==cardId||
+        JSON.stringify([current.id,current.lines,current.raw,current.complete,current.allow])!==snapshot||
+        !current.allow||!(current.route==='held'||current.suspicious)||
+        !current.firstSeenAt||current.firstSeenAt!==card.firstSeenAt||
+        Date.now()-challengeAt>=300_000||ownerFrame(event)!==owner)
+        return {ok:false,error:'Card changed or expired'};
+      const filed=requestCeoConfirmedCardAnswer(conversationId,card);
+      if(!filed.ok)return filed;
+      logInfo(`approval card: CEO native confirmed cardId=${cardId} conversation=${conversationId} session=${id} reason=${reason}`);
+      void recordApprovalDecision(conversationId,cardId,{origin:'desktop',route:'ceo-click',decision:'approved',reason:'ceo-native',by:'ceo'}).catch(()=>undefined);
+      wakeApprovalConversation(conversationId);
+      return {ok:true,data:{filed:true}};
+    }catch{return {ok:false,error:'Card unavailable'};}
+  });
   registerMarkspanelProtectedIpc('sessions:approvalExactRules',async(event,payload:unknown)=>{
     if(payload!==undefined||!ownerFrame(event))return {ok:false,error:'Window not authorized'};
     try{return {ok:true,data:await approvalExactRules()};}catch{return {ok:false,error:'Approval rules unavailable'};}
@@ -1010,8 +1058,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     });
     return {ok:true,data:{approved,excluded:before.length-approved}};
   });
-  // CEO "approve all": every pending card with Allow enabled, including those the app flags as suspicious.
-  // Only this native-confirmed click can override the suspicious hold, for the exact cards counted in the dialog.
+  // Legacy bulk action is limited to non-held cards. Suspicious and COO-held
+  // requests require a separate CEO signature per exact card.
   registerMarkspanelProtectedIpc('sessions:approvalAllCount',async(event,payload:unknown)=>{
     const request=z.object({originSessionId:sessionIdArg.shape.id.optional()}).strict().safeParse(payload??{});
     const owner=getWindow();
@@ -1029,7 +1077,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const summary=ceoApproveAllSummary(before);
     const {response}=await dialog.showMessageBox(owner,{
       type:'warning',title:mainText('Approve all pending requests?'),
-      message:mainText('You approve every pending request below, including the ones flagged as suspicious. Only you can do this.'),
+      message:'Aprovar apenas pedidos não retidos? Cartões held/suspeitos exigem confirmação individual do CEO.',
       detail:`${mainText('Pending requests')}: ${summary.total}\n${mainText('Flagged as suspicious')}: ${summary.suspicious}\n${mainText('Cut off or incomplete')}: ${summary.incomplete}`,
       buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true
     });
@@ -2814,7 +2862,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!card) return null;
     // Raw words serve only the main-process authorization veto. Renderer gets
     // the existing bounded display fields, never the unredacted raw payload.
-    return { id: card.id, lines: card.lines, allow: card.allow, complete: card.complete, suspicious: card.suspicious, answer: card.answer };
+    return { id: card.id, lines: card.lines, allow: card.allow, complete: card.complete,
+      suspicious: card.suspicious, suspiciousReason: card.suspiciousReason, suspiciousLine: card.suspiciousLine,
+      route: card.route, heldReason: card.heldReason, firstSeenAt: card.firstSeenAt,
+      answer: card.answer, awaitingConfirmation: card.awaitingConfirmation,
+      humanConsentFiled: card.humanConsentFiled, retry: card.retry };
   });
   handle('sessions:approvalBlanket', async (payload) => {
     const { id } = sessionIdArg.parse(payload);

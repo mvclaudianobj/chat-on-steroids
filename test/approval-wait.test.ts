@@ -6,6 +6,7 @@ import {
   APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, routeApprovalCard, noteApprovalCard,
   requestApprovalAnswer, requestApprovalBlanketAnswer, approvalDecisionStatus, resetApprovalWaits, settleApprovalAnswer,
   approvalActionKey, type ApprovalWaitDeps
+  , requestCeoConfirmedCardAnswer, approvalCardIdForToken
 } from '../src/main/approval-wait.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_WAITING_TEXT, hostApprovalAttemptFailed, type ApprovalCardView } from '../src/shared/approval-wait.js';
 
@@ -36,6 +37,43 @@ describe('approval card episodes', () => {
       notify: sessionId => { notices.push(sessionId); },
       log: () => undefined
     };
+  });
+
+  it.each([
+    { reason:'suspect_secrets', complete:true, lines:['Chat Marks Core','Tool: exec_command','Access tokens: [redigido]'] },
+    { reason:'card_truncated', complete:false, lines:['Chat Marks Core','Tool: exec_command','Texto incompleto'] },
+    { reason:'unrecognized_command', complete:true, lines:['Chat Marks Core','Tool: custom','Comando não reconhecido'] }
+  ])('keeps held $reason blocked for ordinary API and grants only one exact CEO native card',async ({reason,complete,lines})=>{
+    const now=Date.now();
+    const observed={id:'held-card-1234',lines,raw:lines.join(' '),allow:true,complete};
+    await noteApprovalCard('held-chat',true,'worker-session',deps,now,observed);
+    routeApprovalCard('held-chat',observed.id,'held',deps,now,reason);
+    const view=approvalCardView('held-chat',now)!;
+    expect(view).toMatchObject({id:observed.id,heldReason:reason,route:'held',complete});
+    expect(requestApprovalAnswer('held-chat',observed.id,'allow',now)).toMatchObject({ok:false,error:'suspicious_approval'});
+    expect(requestApprovalAnswer('held-chat',observed.id,'allow',now,'blanket')).toMatchObject({ok:false,error:'suspicious_approval'});
+    const native=requestCeoConfirmedCardAnswer('held-chat',observed,now+1);
+    expect(native.ok).toBe(true);
+    if(!native.ok)return;
+    expect(approvalCardIdForToken('held-chat',native.token)).toBe(observed.id);
+    expect(approvalAnswerFor('held-chat',now+2)).toMatchObject({cardId:observed.id,token:native.token,choice:'allow'});
+    expect(approvalAnswerFor('held-chat',now+3)).toBeNull();
+    expect(settleApprovalAnswer('held-chat',native.token,'clicked')).toBe(true);
+    expect(requestCeoConfirmedCardAnswer('held-chat',observed,now+4)).toMatchObject({ok:false,error:'answer_pending'});
+  });
+  it('refuses changed, disabled and expired held cards without replacing the user consent',async()=>{
+    const now=Date.now();
+    const observed={id:'held-original-123',lines:['Access tokens'],allow:true,raw:'Access tokens',complete:false};
+    await noteApprovalCard('held-chat',true,'worker-session',deps,now,observed);
+    routeApprovalCard('held-chat',observed.id,'held',deps,now,'suspect_secrets');
+    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,id:'new-card-123'},now+1).ok).toBe(false);
+    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,lines:['different']},now+1).ok).toBe(false);
+    // A card still being observed may be approved later; the native challenge,
+    // not the age of its page episode, supplies the five-minute consent window.
+    expect(requestCeoConfirmedCardAnswer('held-chat',observed,now+300_000).ok).toBe(false);
+    await noteApprovalCard('held-chat',true,'worker-session',deps,now+2,{...observed,allow:false});
+    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,allow:false},now+3).ok).toBe(false);
+    expect(approvalAnswerFor('held-chat',now+4)).toBeNull();
   });
 
   it('keeps a user-selected Allow once pending past one hidden-tab 30s poll, then expires safely', async () => {

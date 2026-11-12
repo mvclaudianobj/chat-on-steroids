@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import { approvalAnswerFor, approvalCardView, noteApprovalCard, requestApprovalAnswer, resetApprovalWaits, settleApprovalAnswer,
-  APPROVAL_RETRY_MAX, type ApprovalWaitDeps } from '../src/main/approval-wait.js';
+  type ApprovalWaitDeps } from '../src/main/approval-wait.js';
 
 const CHAT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const SESSION = 'session-with-confirmed-ownership';
@@ -22,26 +22,26 @@ beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_000); rese
 afterEach(() => { vi.useRealTimers(); });
 
 describe('approve-until-confirmed', () => {
-  it('re-applies a verified action in the same session to a redrawn card and confirms', async () => {
+  it('does not transfer a human Allow to a redrawn card, even with identical words', async () => {
     await show(card('card-A-0001'));
     await clickAndReport('card-A-0001', 'card_changed');
     await vi.advanceTimersByTimeAsync(3000);
     await show(card('card-B-0002'));
-    expect(approvalCardView(CHAT)!.answer).toMatchObject({ choice: 'allow', outcome: null });
-    expect(approvalCardView(CHAT)!.retry).toMatchObject({ attempt: 2, state: 'retrying' });
-    const delivered = approvalAnswerFor(CHAT)!;
-    expect(delivered).toMatchObject({ cardId: 'card-B-0002', choice: 'allow' });
-    expect(settleApprovalAnswer(CHAT, delivered.token, 'dismissed')).toBe(true);
-    expect(approvalCardView(CHAT)!.retry).toMatchObject({ state: 'confirmed' });
+    expect(approvalCardView(CHAT)!.answer).toBeNull();
+    expect(approvalAnswerFor(CHAT)).toBeNull();
+    // The CEO may inspect and explicitly approve the genuinely new card.
+    expect(requestApprovalAnswer(CHAT,'card-B-0002','allow').ok).toBe(true);
   });
-  it('also re-applies after not_confirmed on the same card with a proved session', async () => {
+  it('never repeats a human click on the same card after not_confirmed', async () => {
     await show(card('card-A-0001'));
     await clickAndReport('card-A-0001', 'not_confirmed');
     await vi.advanceTimersByTimeAsync(3000);
     await show(card('card-A-0001'));
-    expect(approvalCardView(CHAT)!.answer).toMatchObject({ choice: 'allow', outcome: null });
+    expect(approvalCardView(CHAT)!.answer).toMatchObject({ choice:'allow', outcome:'not_confirmed' });
+    expect(approvalAnswerFor(CHAT)).toBeNull();
+    expect(requestApprovalAnswer(CHAT,'card-A-0001','allow')).toMatchObject({ok:false,error:'answer_pending'});
   });
-  it('waits at least three seconds before re-applying', async () => {
+  it('does not reapply at three seconds either; each new card needs a new CEO click', async () => {
     await show(card('card-A-0001'));
     await clickAndReport('card-A-0001', 'card_changed');
     await vi.advanceTimersByTimeAsync(500);
@@ -49,7 +49,8 @@ describe('approve-until-confirmed', () => {
     expect(approvalCardView(CHAT)!.answer).toBeNull();
     await vi.advanceTimersByTimeAsync(2500);
     await show(card('card-B-0002'));
-    expect(approvalCardView(CHAT)!.answer).toMatchObject({ outcome: null });
+    expect(approvalCardView(CHAT)!.answer).toBeNull();
+    expect(approvalAnswerFor(CHAT)).toBeNull();
   });
   it('never answers a card with different words', async () => {
     await show(card('card-A-0001'));
@@ -99,22 +100,17 @@ describe('approve-until-confirmed', () => {
     await show(card('card-B-0002'));
     expect(approvalCardView(CHAT)!.answer).toBeNull();
   });
-  it('is bounded in attempts and in total time', async () => {
-    let id = 0, filed = 1;
-    await show(card(`card-${++id}-0000`));
-    await clickAndReport(`card-${id}-0000`, 'card_changed');
-    for (let i = 0; i < 10; i++) {
+  it('keeps a single human click even after many polls and leaves a later card for new consent', async () => {
+    await show(card('card-A-0001'));
+    await clickAndReport('card-A-0001','not_confirmed');
+    for(let i=0;i<10;i++) {
       await vi.advanceTimersByTimeAsync(3000);
-      await show(card(`card-${++id}-0000`));
-      const view = approvalCardView(CHAT)!;
-      if (!view.answer) break;
-      filed++;
-      expect(settleApprovalAnswer(CHAT, approvalAnswerFor(CHAT)!.token, 'card_changed')).toBe(true);
+      await show(card('card-A-0001'));
+      expect(approvalAnswerFor(CHAT)).toBeNull();
     }
-    expect(filed).toBe(APPROVAL_RETRY_MAX);
-    expect(approvalCardView(CHAT)!.retry).toMatchObject({ state: 'failed' });
-    // And a fresh human click is a new decision, never blocked by the exhausted one.
-    expect(requestApprovalAnswer(CHAT, `card-${id}-0000`, 'allow').ok).toBe(true);
+    expect(requestApprovalAnswer(CHAT,'card-A-0001','allow').ok).toBe(false);
+    await show(card('card-B-0002'));
+    expect(requestApprovalAnswer(CHAT,'card-B-0002','allow').ok).toBe(true);
   });
   it('does not re-apply after the 60 second window', async () => {
     await show(card('card-A-0001'));

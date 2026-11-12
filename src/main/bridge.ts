@@ -152,7 +152,7 @@ import { noteRequestTraces, type RequestTrace } from './session/request-trace.js
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { cooHostApprover } from './company-coo-approval.js';
 import { matchExactRule, exactRuleStillActive } from './approval-exact-rules.js';
-import { approvalAnswerFor, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
+import { approvalAnswerFor, approvalCardIdForToken, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { recordApprovalCardDiagnostic, recordApprovalDecision } from './approval-card-diagnostics.js';
 import { suspiciousApprovalCard } from './approval-suspicious.js';
 import { approvalBlanketReason, authorizeApprovalBlanketOnce } from './approval-blanket.js';
@@ -4421,8 +4421,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const pageApproval = url.searchParams.get('approval');
     // The page's word on an answer the person gave in the app, then the card it shows now.
     const approvalResult = parseApprovalResult(url.searchParams.get('approvalResult'));
+    const receiptCard=approvalResult?approvalCardIdForToken(id,approvalResult.token):null;
     if (approvalResult && settleApprovalAnswer(id, approvalResult.token, approvalResult.outcome))
-      logInfo(`bridge: ${id} approval card answer ${approvalResult.outcome}`);
+      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(approvalResult.outcome)} outcome=${approvalResult.outcome}`);
     // A response must not outrun card observation, COO authority or Blanket's exact-card fence.
     let approvalObservation: Promise<void> | null = null;
     if (pageApproval === '1' || pageApproval === '0') {
@@ -4532,12 +4533,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               turnId: astraSession.activeTurnId ?? '', runId: currentRunId(id) }, card.raw).catch(() => 'unrecognized_command' as const)
           : 'no_session';
         note({ origin: decisionOrigin, route: 'held', decision: 'held', reason: heldReason, by: 'none' });
-        routeApprovalCard(id, card.id, route === 'held' ? 'held' : 'ceo', approvalWaitDeps);
+        routeApprovalCard(id, card.id, route === 'held' ? 'held' : 'ceo', approvalWaitDeps, Date.now(), heldReason);
       })().catch(error => logWarn(`bridge: discreet approval observation refused: ${(error as Error).message}`));
     }
     // An answer waits here for this chat's page, which presses it only on the same card.
     const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>> } => {
       const answer = approvalAnswerFor(id);
+      if(answer)logInfo(`bridge: ${id} approval cardId=${answer.cardId} dispatched once to origin page`);
       return answer ? { approvalAnswer: answer } : {};
     };
     const finishOnly = !!astraSession && await astraFinishOnly(astraSession.id, id);
