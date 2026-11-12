@@ -86,9 +86,11 @@ var CLF_DOM = (() => {
    * a prompt is text, not an element, and stays.
    */
   const NOT_PROMPT = 'style, script, noscript, template';
+  const INVISIBLE_COMPOSER_TEXT = /[\u00a0\u00ad\u200b-\u200d\u2060\ufeff]/g;
+  const visibleComposerText = value => String(value || '').replace(INVISIBLE_COMPOSER_TEXT, '').trim();
   /** The editor's text as written: everything but those nodes. The common case reads it directly. */
   const editorText = (node) => {
-    if (!node || node.matches?.(NOT_PROMPT)) return '';
+    if (!node || node.matches?.(`${NOT_PROMPT}, ${OWN_SURFACES}`)) return '';
     // The extension can mount its own controls under the rich editor during a React
     // redraw. Their labels are not user-authored text and must not block an outbox send.
     if (!node.querySelector?.(`${NOT_PROMPT}, ${OWN_SURFACES}`) || typeof node.cloneNode !== 'function') return node.textContent ?? '';
@@ -101,12 +103,27 @@ var CLF_DOM = (() => {
    * break, which textContent drops. Only for comparisons that must see lines; composerText stays as is.
    */
   const editorLines = (node) => {
-    if (!node || node.matches?.(NOT_PROMPT) || typeof node.cloneNode !== 'function') return editorText(node);
+    if (!node || node.matches?.(`${NOT_PROMPT}, ${OWN_SURFACES}`) || typeof node.cloneNode !== 'function') return editorText(node);
     const clone = node.cloneNode(true);
-    for (const injected of clone.querySelectorAll(NOT_PROMPT)) injected.remove();
+    for (const injected of clone.querySelectorAll(`${NOT_PROMPT}, ${OWN_SURFACES}`)) injected.remove();
     for (const br of clone.querySelectorAll('br')) br.replaceWith('\n');
     const blocks = [...clone.children].some(child => /^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/.test(child.tagName));
     return blocks ? [...clone.childNodes].map(child => child.textContent ?? '').join('\n') : clone.textContent ?? '';
+  };
+  /** Compact & Resume provenance with explicit block/line boundaries and CLF surfaces removed. */
+  const resumeEditorText = node => {
+    if (!node || node.matches?.(`${NOT_PROMPT}, ${OWN_SURFACES}`) || typeof node.cloneNode !== 'function') return '';
+    const clone = node.cloneNode(true);
+    for (const injected of clone.querySelectorAll(`${NOT_PROMPT}, ${OWN_SURFACES}`)) injected.remove();
+    const render = current => {
+      if (current.nodeType === 3) return current.nodeValue || '';
+      if (current.nodeType !== 1 && current.nodeType !== 11) return '';
+      if (current.nodeType === 1 && current.tagName === 'BR') return '\n';
+      return [...current.childNodes].map(render).join('');
+    };
+    const blocks = [...clone.children].some(child => /^(P|DIV|LI|PRE|BLOCKQUOTE|H[1-6])$/.test(child.tagName));
+    return (blocks ? [...clone.childNodes].map(render).join('\n\n') : render(clone))
+      .replace(/\r\n?/g, '\n');
   };
   const authoredText = (node) => {
     if (!node?.querySelector?.(APP_MENTION_CHIP) || typeof node.cloneNode !== 'function') return text(node);
@@ -1941,7 +1958,8 @@ var CLF_DOM = (() => {
 
   function composer() {
     return safe(() => {
-      const classic = [...document.querySelectorAll('#prompt-textarea')].filter(composerCssVisible);
+      const classic = [...document.querySelectorAll('#prompt-textarea')].filter(node =>
+        composerCssVisible(node) && !node.closest(OWN_SURFACES));
       if (classic.length) return classic.length === 1 ? classic[0] : null;
       // The current rich editor can remount before its surrounding form regains
       // data-chatgpt-composer. Accept that stable editor identity, but only while
@@ -1951,7 +1969,7 @@ var CLF_DOM = (() => {
         'form [data-composer-markdown][contenteditable="true"][role="textbox"]'
       )]
         .filter(node => !node.closest(`${OWN_SURFACES},[data-turn-key],.markdown,[hidden],[aria-hidden="true"],[inert]`) &&
-          composerCssVisible(node));
+          composerCssVisible(node) && !node.closest(OWN_SURFACES));
       return candidates.length === 1 ? candidates[0] : null;
     }, null);
   }
@@ -1994,7 +2012,7 @@ var CLF_DOM = (() => {
       const box = composer();
       if (!composerWritable()) return false;
       if (generating() || stopButton()) return false;
-      if (editorText(box).trim() !== '') return false;
+      if (visibleComposerText(editorText(box)) !== '') return false;
       return true;
     }, false);
   }
@@ -2006,9 +2024,51 @@ var CLF_DOM = (() => {
       if (!box?.isConnected) return 'missing';
       if (!composerWritable()) return 'readonly';
       if (generating() || stopButton()) return 'generating';
-      if (editorText(box).trim() !== '') return 'has-text';
+      const raw = editorText(box);
+      if (visibleComposerText(raw) !== '') return composerTextDiagnostic(box, raw);
       return '';
     }, '');
+  }
+
+  /** Bounded editor evidence for a readiness refusal; never include the draft's text. */
+  function composerTextDiagnostic(box, raw = editorText(box)) {
+    const codepoints = new Map();
+    const nodes = new Set();
+    const visit = node => {
+      if (node.nodeType === 3) {
+        const value = node.nodeValue || '';
+        if (!value) return;
+        const parent = node.parentElement;
+        if (parent) {
+          const classes = [...parent.classList].filter(name => /^[a-zA-Z0-9_-]{1,48}$/.test(name)).slice(0, 4);
+          nodes.add(parent.tagName.toLowerCase() + (classes.length ? '.' + classes.join('.') : ''));
+        }
+        for (const char of value) {
+          const point = char.codePointAt(0);
+          if (point !== undefined && /[\u0000-\u001f\u007f-\u009f\u00a0\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/u.test(char)) {
+            const key = 'U+' + point.toString(16).toUpperCase().padStart(4, '0');
+            codepoints.set(key, (codepoints.get(key) || 0) + 1);
+          }
+        }
+        return;
+      }
+      if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return;
+      if (node.nodeType === 1 && node.matches(`${NOT_PROMPT}, ${OWN_SURFACES}`)) return;
+      for (const child of node.childNodes) visit(child);
+    };
+    if (box) visit(box);
+    const invisible = [...codepoints].slice(0, 12).map(([point, count]) => point + (count > 1 ? 'x' + count : '')).join(',');
+    const carriers = [...nodes].slice(0, 6).join(',');
+    const classes = box ? [...box.classList].filter(name => /^[a-zA-Z0-9_-]{1,48}$/.test(name)).slice(0, 6) : [];
+    const identity = box ? box.tagName.toLowerCase() + (box.id ? '#' + box.id : '') +
+      (classes.length ? '.' + classes.join('.') : '') : 'none';
+    const form = box?.closest('form');
+    const placement = form?.getAttribute('data-composer-placement') || 'unknown';
+    const label = box?.getAttribute('aria-label') || 'none';
+    return 'has-text:length=' + raw.length + ':textContent-length=' + String(box?.textContent || '').length +
+      ':invisible=' + (invisible || 'none') + ':editor=' + identity +
+      ':role=' + (box?.getAttribute('role') || 'none') + ':label=' + label +
+      ':placement=' + placement + ':nodes=' + (carriers || identity);
   }
 
   /**
@@ -2037,8 +2097,7 @@ var CLF_DOM = (() => {
   /**
    * How every Compact & Resume brief begins (src/main/session/handoff.ts resumeBootstrapText),
    * compared without whitespace: its marker, the optional fixed Company workers preamble,
-   * then either product's fixed first sentence. The prefix is exact after compactDraft;
-   * only text typed by this document can be cleared (typedBriefs below).
+   * then either product's fixed first sentence. The prefix is a filter, never ownership proof.
    */
   const RESUME_WORKERS_PREAMBLE = 'REGRAFIXADOCEO:Useosworkers/subagentesdisponiveisateolimiteconfiguradoparaexecutarfrentesindependentesemparalelo.' +
     'Delegueescoposclaros,recebaapenasresumosderesultados,provasebloqueios,reutilizeworkerslivresemantenhaocontextoprincipalenxuto.';
@@ -2046,38 +2105,94 @@ var CLF_DOM = (() => {
     RESUME_WORKERS_PREAMBLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')?' +
     'Continuinga(?:ChatMarks|ChatOnSteroids)sessionthatwascompacted\\.', 'i');
 
-  /**
-   * Empties a Project home editor that holds only an earlier Compact & Resume brief (#2068).
-   * Only a brief this page typed itself, word for word, is reclaimed; attachments and edits stay.
-   */
-  function clearResumeResidue() {
-    return clearOwnResidue(RESUME_RESIDUE, text => typedBriefs.includes(text));
-  }
-
+  // Only hashes cross page/tab lifetimes. Never store a handoff's private text in page storage.
+  const RESUME_HASH_STORAGE = 'clf-resume-brief-hashes-v1';
+  const RESUME_HASH_AGE_MS = 7 * 24 * 60 * 60_000;
   const typedBriefs = [];
-  function rememberTypedBrief(value) {
-    const text = compactDraft(value);
-    if (!RESUME_RESIDUE.test(text) || typedBriefs.includes(text)) return;
-    typedBriefs.push(text);
-    if (typedBriefs.length > 4) typedBriefs.shift();
+  const validResumeSession = value => typeof value === 'string' && /^[0-9a-z-]{8,64}$/i.test(value);
+  // ChatGPT may restore paragraph boundaries as separate nodes; textContent drops their newlines.
+  // Preserve all horizontal whitespace and literal punctuation, including a person's edits.
+  const resumeText = value => String(value)
+    .replace(/\\(?=\r?\n)/g, '')
+    .replace(/\r\n?/g, '\n')
+    // ChatGPT can collapse the marker's paragraph boundary into one escaped hard break.
+    .replace(/(\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\])\n(?=(?:REGRA FIXA DO CEO:|Continuing a Chat Marks session|Continuing a Chat On Steroids session))/i, '$1\n\n');
+  async function resumeHash(text) {
+    try {
+      const bytes = new TextEncoder().encode(text);
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    } catch { return null; }
+  }
+  function storedResumeHashes() {
+    try {
+      const rows = JSON.parse(localStorage.getItem(RESUME_HASH_STORAGE) || '[]');
+      const now = Date.now();
+      return Array.isArray(rows) ? rows.filter(row =>
+        row && validResumeSession(row.sessionId) && /^[a-f0-9]{64}$/.test(row.hash) &&
+        Number.isInteger(row.length) && row.length > 0 && row.length <= 120_000 &&
+        Number.isFinite(row.at) && row.at <= now && row.at > now - RESUME_HASH_AGE_MS).slice(-24) : [];
+    } catch { return []; }
+  }
+  async function rememberTypedBrief(value, sessionId = null) {
+    const text = resumeText(value);
+    if (!RESUME_RESIDUE.test(compactDraft(value)) || text.length > 120_000) return;
+    const owner = validResumeSession(sessionId) ? sessionId : null;
+    if (!typedBriefs.some(row => row.sessionId === owner && row.text === text)) {
+      typedBriefs.push({ sessionId: owner, text });
+      if (typedBriefs.length > 4) typedBriefs.shift();
+    }
+    if (!owner) return;
+    const hash = await resumeHash(text);
+    if (!hash) return;
+    const rows = storedResumeHashes().filter(row => !(row.sessionId === owner && row.hash === hash && row.length === text.length));
+    const own = rows.filter(row => row.sessionId === owner);
+    if (own.length >= 4) rows.splice(rows.indexOf(own[0]), 1);
+    rows.push({ sessionId: owner, hash, length: text.length, at: Date.now() });
+    try { localStorage.setItem(RESUME_HASH_STORAGE, JSON.stringify(rows.slice(-24))); } catch { /* In-memory proof remains. */ }
+  }
+  /**
+   * Reclaim only an exact app-authored brief of this session. SHA-256 binds the complete
+   * rendered text across tabs; the in-document copy also requires a literal text match.
+   * The known escaped hard line break is the only display escape removed.
+   */
+  async function clearResumeResidue(sessionId = null, current = () => true) {
+    const box = composer();
+    if (!box || !composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
+    const raw = resumeEditorText(box);
+    if (!RESUME_RESIDUE.test(compactDraft(raw))) return false;
+    const exact = resumeText(raw);
+    const owner = validResumeSession(sessionId) ? sessionId : null;
+    const own = typedBriefs.some(row => row.sessionId === owner && row.text === exact);
+    let previous = false;
+    if (!own && owner) {
+      const hash = await resumeHash(exact);
+      if (!hash || !current()) return false;
+      previous = storedResumeHashes().some(row =>
+        row.sessionId === owner && row.length === exact.length && row.hash === hash);
+    }
+    if (!current()) return false;
+    if (!own && !previous) return false;
+    return clearOwnResidue(RESUME_RESIDUE, () => true,
+      () => current() && composer() === box && resumeText(resumeEditorText(box)) === exact);
   }
 
   function compactDraft(value) {
     return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/\s+/g, '');
   }
 
-  function clearOwnResidue(pattern, owned = () => true) {
+  function clearOwnResidue(pattern, owned = () => true, current = () => true) {
     return safe(() => {
       const box = composer();
-      if (!composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
+      if (!current() || !composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
       const text = compactDraft(editorText(box));
       if (!text || !pattern.test(text) || !owned(text)) return false;
       box.focus();
       const selection = document.getSelection();
-      if (!selection || document.activeElement !== box) return false;
+      if (!current() || !selection || document.activeElement !== box) return false;
       selection.selectAllChildren(box);
       document.execCommand('delete', false);
-      return editorText(box).trim() === '';
+      return visibleComposerText(editorText(box)) === '';
     }, false);
   }
 
@@ -3710,6 +3825,7 @@ var CLF_DOM = (() => {
    * User input still cancels at once; only the native transition keeps the short deadline.
    */
   const PROJECT_SOURCE_READY_MS = 60_000;
+  // Project homes can hydrate after the native click; the claimed resume lease lasts longer.
   const PROJECT_TRANSITION_MS = 30_000;
   /** Clicks again after ChatGPT's own route rewrite drops the first one; two rewrites are seen. */
   const PROJECT_RECLICKS = 2;
@@ -3735,7 +3851,8 @@ var CLF_DOM = (() => {
       new URL(link.href, location.href).origin === location.origin &&
       projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
     return new Promise(resolve => {
-      let clicked = false, done = false, lastObservation = 'source-not-ready', residueCleared = false;
+      let clicked = false, done = false, lastObservation = 'source-not-ready', residueChecking = false;
+      let checkedResidue = '';
       // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
       let clickedPath = '', reclicks = 0;
@@ -3756,11 +3873,21 @@ var CLF_DOM = (() => {
         // an empty, writable editor is; the caller still refuses to send while a chat id remains.
         // Turns of the earlier pages ChatGPT keeps mounted, undisplayed, are not on this page.
         if (clicked && projectHomeId() === entry.id) {
-          // Clear only a verified app-owned predecessor before checking that the editor is empty.
-          if (!residueCleared && clearResumeResidue()) { residueCleared = true; return check(); }
+          const box = composer();
+          const draft = editorText(box);
+          if (!draft) checkedResidue = '';
+          if (!residueChecking && draft && draft !== checkedResidue && RESUME_RESIDUE.test(compactDraft(draft))) {
+            checkedResidue = draft;
+            residueChecking = true;
+            void clearResumeResidue(entry.sessionId,
+              () => !done && stillCurrent() && projectHomeId() === entry.id).then(cleared => {
+              residueChecking = false;
+              if (cleared) checkedResidue = '';
+              check();
+            }, () => { residueChecking = false; check(); });
+          }
+          if (residueChecking) return;
           if (!composer()?.isConnected || !composerSubmitReady()) {
-            // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
-            if (!residueCleared && clearResumeResidue()) { residueCleared = true; return check(); }
             const why = composerNotReadyReason();
             lastObservation = why ? 'composer-not-ready:' + why : 'composer-not-ready';
             return;
@@ -4098,6 +4225,7 @@ var CLF_DOM = (() => {
     accessNoticeSince,
     composer,
     composerSubmitReady,
+    composerNotReadyReason,
     clearRevivalResidue,
     clearResumeResidue,
     composerWritable,

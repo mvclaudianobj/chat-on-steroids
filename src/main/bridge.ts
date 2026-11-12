@@ -660,7 +660,7 @@ export interface BridgeCommand {
   /** Absolute browser-delivery deadline for this leased command. */
   expiresAt: number;
   /** Project entry is navigation authority only; the source composer must never receive the brief. */
-  projectEntry?: { id: string; sourceConversationId: string };
+  projectEntry?: { id: string; sourceConversationId: string; sessionId: string };
   kind: 'open-chat' | 'stop-turn';
   turnId?: string;
   userMessageId?: string;
@@ -13538,7 +13538,8 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
     expiresAt,
     kind: 'open-chat',
     ...(spec.type === 'resume' && commandProject(command) ? {
-      projectEntry: { id: commandProject(command)!, sourceConversationId: continuationByToken(spec.token)!.from }
+      projectEntry: { id: commandProject(command)!, sourceConversationId: continuationByToken(spec.token)!.from,
+        sessionId: spec.sessionId }
     } : {}),
     type: spec.type,
     text,

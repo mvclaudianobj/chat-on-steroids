@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -9,6 +10,10 @@ interface DomApi {
     failure?: (reason: string) => void): Promise<boolean>;
   composer(): HTMLElement | null;
   composerText(box?: Element | null): string;
+  composerSubmitReady(): boolean;
+  composerNotReadyReason(): string;
+  rememberTypedBrief(text: string, sessionId?: string): Promise<void>;
+  clearResumeResidue(sessionId?: string): Promise<boolean>;
   composerActions(): { host: HTMLElement; before: HTMLElement | null } | null;
   generating(): boolean;
   sendButton(): HTMLButtonElement | null;
@@ -279,6 +284,102 @@ describe('native Project entry readiness', () => {
     return header.querySelector('a')!;
   }
 
+  it('treats a composer containing only zero-width and formatting characters as empty', () => {
+    box.textContent = '\u200b\u200c\u200d\u2060\ufeff\u00ad\u00a0';
+    expect(api.composerSubmitReady()).toBe(true);
+    expect(api.composerNotReadyReason()).toBe('');
+    box.innerHTML = '<p><br class="ProseMirror-trailingBreak"></p>';
+    expect(api.composerSubmitReady()).toBe(true);
+    expect(api.composerNotReadyReason()).toBe('');
+  });
+
+  it('ignores a CLF status bar even when React places it inside the editor container', () => {
+    box.textContent = '';
+    const stage = document.createElement('div');
+    stage.className = 'clf-stage';
+    stage.textContent = 'Abrindo um novo chat — Compact & Resume';
+    const ownedUserText = document.createElement('span');
+    ownedUserText.setAttribute('data-clf-user-text', '');
+    ownedUserText.textContent = 'Marks user-text projection';
+    box.append(stage, ownedUserText);
+    expect(api.composerText()).toBe('');
+    expect(api.composerSubmitReady()).toBe(true);
+    expect(api.composerNotReadyReason()).toBe('');
+  });
+
+  it('reports invisible code points and the text carrier without exposing draft content', () => {
+    box.className = 'ProseMirror';
+    box.closest('form')!.setAttribute('data-composer-placement', 'home');
+    box.setAttribute('aria-label', 'Project home composer');
+    box.textContent = 'Private draft\u200b';
+    const reason = api.composerNotReadyReason();
+    expect(reason).toContain('has-text:length=14');
+    expect(reason).toContain('U+200B');
+    expect(reason).toContain('nodes=div.ProseMirror');
+    expect(reason).toContain('placement=home');
+    expect(reason).toContain('label=Project home composer');
+    expect(reason).not.toContain('Private draft');
+  });
+
+  it('clears an exact previous brief hash for the same session after a DOM reload', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const sessionId = 'session-2152-resume-0001';
+    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+    await api.rememberTypedBrief(brief, sessionId);
+    dom.window.eval(source);
+    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
+    document.execCommand = command => {
+      if (command !== 'delete') return false;
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      range.deleteContents();
+      return true;
+    };
+    box.replaceChildren(...brief.split(/\n\n/).map(part => {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = part;
+      return paragraph;
+    }));
+    expect(await api.clearResumeResidue(sessionId)).toBe(true);
+    expect(box.textContent).toBe('');
+  });
+
+  it('preserves a different draft even when the prior brief hash belongs to the same session', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const sessionId = 'session-2152-resume-0002';
+    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+    await api.rememberTypedBrief(brief, sessionId);
+    dom.window.eval(source);
+    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
+    const changed = brief + '\n\nKeep the additional note.';
+    box.replaceChildren(...changed.split(/\n\n/).map(part => {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = part;
+      return paragraph;
+    }));
+    expect(await api.clearResumeResidue(sessionId)).toBe(false);
+    expect(box.textContent).toContain('Keep the additional note.');
+  });
+
+  it('does not reclaim an exact brief hash recorded for another session', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+    await api.rememberTypedBrief(brief, 'session-2152-resume-0003');
+    dom.window.eval(source);
+    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
+    box.replaceChildren(...brief.split(/\n\n/).map(part => {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = part;
+      return paragraph;
+    }));
+    expect(await api.clearResumeResidue('session-2152-resume-0004')).toBe(false);
+    expect(box.textContent).toContain('Ship the mail service.');
+  });
+
   it('waits for the mounted source editor before spending its one native click', async () => {
     const link = sourceLink();
     box.textContent = '';
@@ -534,7 +635,7 @@ describe('native Project entry readiness', () => {
     const entered = api.enterProject(entry, undefined, failure);
     await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:has-text$/));
+    expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:has-text:length=39:textContent-length=39:invisible=none:editor=div#prompt-textarea:role=none:label=none:placement=unknown:nodes=div$/));
   });
 
   // A Project home can retain the previously sent brief; only the exact unchanged

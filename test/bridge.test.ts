@@ -5769,7 +5769,7 @@ describe('delivering a bootstrap', () => {
     });
     expect(claimed.status).toBe(200);
     expect(claimed.body.command).toMatchObject({ type: 'resume', conversationId: null,
-      projectEntry: { id: project, sourceConversationId: source } });
+      projectEntry: { id: project, sourceConversationId: source, sessionId: session.id } });
   });
   it('recycles only settled app-owned chats, preserving personal history and open turns', async () => {
     await pair();

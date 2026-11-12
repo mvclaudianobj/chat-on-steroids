@@ -90,7 +90,7 @@
   // `div[role=group] > button[aria-pressed] > img`. Being matched here is not ownership: each node still
   // needs its exact typed image below.
   const GENERATED_IMAGE = '[class~="group/imagegen-image"] img, [class~="group/generated-image-preview"] img, [role="group"] > button[aria-pressed] > img';
-  const OWN_SURFACES = '.clf-stream, .clf-stage, .clf-composer, .clf-boot';
+  const OWN_SURFACES = '.clf-stream, .clf-stage, .clf-composer, .clf-boot, [data-clf-user-text]';
   const MAX_RENDERED_HTML = 120_000;
   // An exact, stable assistant final can have far more than 120k of decorative
   // markup around the prose. Carry a compact text rendering, not a cut HTML tag.

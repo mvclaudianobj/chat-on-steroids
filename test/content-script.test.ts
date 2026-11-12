@@ -17317,7 +17317,7 @@ describe('the fresh chat the app opened', () => {
     live = await harness(`https://chatgpt.com/c/${source}?clf=cmd-entry&clf_project=1#clf=cmd-entry&clf_project=1`, {
       redeem: () => ({ ok: true, command: { id: 'cmd-entry', type: 'resume',
         text: '[[CLF-RESUME:0123456789abcdef0123456789abcdef]]\n\nContinue the previous ChatGPT session. Handoff: project-entry',
-        projectEntry: { id: project, sourceConversationId: source }, agent: null } }),
+        projectEntry: { id: project, sourceConversationId: source, sessionId: 'session-project-entry-0001' }, agent: null } }),
       ack: () => ({ ok: true })
     }, (document, dom) => {
       const header = document.createElement('header');
@@ -25313,6 +25313,26 @@ describe('ordinary Continue native recovery', () => {
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).not.toMatchObject({ why: 'draft' });
     composer.textContent = 'Chat Marks is compacting this conversation';
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).toMatchObject({ safe: false, why: 'draft' });
+  });
+
+  it('holds a no-tab repair for a running MCP tool call without filling the composer', async () => {
+    live = await harness(`https://chatgpt.com/c/${chat}`, {
+      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 1 } })
+    });
+    await settle();
+    await live.hook.pullActivity();
+    const composer = live.document.getElementById('prompt-textarea')!;
+    const before = composer.innerHTML;
+    expect(composerText(live.document)).toBe('');
+    expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat }))
+      .toMatchObject({ safe: false, why: 'tool-running' });
+    expect(composer.innerHTML).toBe(before);
+    expect(composerText(live.document)).toBe('');
+    // The first hold reason wins: a simultaneous draft is preserved but the log still says tool-running.
+    composer.textContent = 'independent draft';
+    expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat }))
+      .toMatchObject({ safe: false, why: 'tool-running' });
+    expect(composer.textContent).toBe('independent draft');
   });
 
   // #2074: after a reload ChatGPT put the app's own already-sent Continue back into the box, and every

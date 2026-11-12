@@ -12318,9 +12318,10 @@
         )));
       }
       let projectEntryFailure = 'unknown';
-      // A draft of this very brief left in the Project home by an earlier attempt of this ticket is the app's own:
-      // it may be cleared so the editor can be empty. Anything not word for word this brief stays untouched.
-      try { CLF_DOM.rememberTypedBrief(boot.text); } catch { /* optional: older DOM layer */ }
+      // The claimed command proves the session. Remember only its exact brief fingerprint:
+      // a previous ticket in that same session may have left the Project editor occupied.
+      try { await CLF_DOM.rememberTypedBrief(boot.text, projectEntry.sessionId); }
+      catch { /* optional: older DOM layer or unavailable browser storage */ }
       if (!(await CLF_DOM.enterProject(
         projectEntry,
         () => alive && !attempt?.cancelled,
