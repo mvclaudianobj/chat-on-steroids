@@ -990,9 +990,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         'Texto mostrado pelo ChatGPT:',...card.lines
       ].filter(Boolean).join('\n');
       const decision=await dialog.showMessageBox(owner,{
-        type:'warning',title:'Chat Marks — aprovação manual do CEO',
-        message:'Permitir este cartão específico, assumindo a responsabilidade?',
-        detail,buttons:['Negar / Cancelar','Permitir (confirmo)'],defaultId:0,cancelId:0,noLink:true
+        type:'warning',title:mainText('Chat Marks — manual CEO approval'),
+        message:mainText('Allow this exact card, taking responsibility?'),
+        detail,buttons:[mainText('Deny / Cancel'),mainText('Allow (I confirm)')],defaultId:0,cancelId:0,noLink:true
       });
       if(decision.response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
       const after=await getSession(id),current=approvalCardView(conversationId);
@@ -1120,7 +1120,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const summary=ceoApproveAllSummary(before);
     const {response}=await dialog.showMessageBox(owner,{
       type:'warning',title:mainText('Approve all pending requests?'),
-      message:'Aprovar apenas pedidos não retidos? Cartões held/suspeitos exigem confirmação individual do CEO.',
+      message:mainText('Approve only non-held requests? Held/suspicious cards require individual CEO confirmation.'),
       detail:`${mainText('Pending requests')}: ${summary.total}\n${mainText('Flagged as suspicious')}: ${summary.suspicious}\n${mainText('Cut off or incomplete')}: ${summary.incomplete}`,
       buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true
     });

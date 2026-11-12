@@ -11,6 +11,7 @@ import { getSession } from './session/store.js';
 import { cooHostApprover } from './company-coo-approval.js';
 import { RESUME_SEAT_NATIVE_PROOF } from './resume-seat-transfer-proof.js';
 import { logInfo, logWarn } from './logger.js';
+import { mainText } from './main-texts.js';
 import {
   verifiedResumeSeatTransfer, requestResumeSeatTransferRestore, prepareResumeSeatTransferUndo, finishResumeSeatTransferUndo,
   reconcileResumeNewChatFallback, type ResumeSeatTransferOffer
@@ -66,7 +67,7 @@ export function registerResumeSeatTransferIpc(getWindow: () => BrowserWindow | n
       const verb = request.action === 'transfer' ? 'Transferir cadeira para B' :
         request.action === 'restore' ? 'Reabrir A para desfazer a transferência' : 'Desfazer transferência para A';
       const result = await dialog.showMessageBox(window!, {
-        type: 'warning', title: 'Chat Marks — confirmação do CEO',
+        type: 'warning', title: mainText('Chat Marks — CEO confirmation'),
         message: verb + ' para ' + before.principal + '?',
         detail: 'Cadeira/papel: ' + before.principal +
           '\nChat A: ' + originalSource.title + '\nSessão A: ' + before.sourceSessionId +
@@ -76,7 +77,7 @@ export function registerResumeSeatTransferIpc(getWindow: () => BrowserWindow | n
           '\nPrimeira resposta provada: ' + before.answerMessageId +
           '\nTicket: ' + before.token +
           '\n\nA autorização mantém os grants existentes; nenhuma permissão nova será concedida.',
-        buttons: ['Cancelar', 'Confirmar como CEO'], defaultId: 0, cancelId: 0, noLink: true
+        buttons: [mainText('Cancel'), mainText('Confirm as CEO')], defaultId: 0, cancelId: 0, noLink: true
       });
       assertAuthorized();
       if (result.response !== 1) return { ok: false, error: 'Operação cancelada pelo CEO' };
@@ -127,9 +128,9 @@ export function registerResumeSeatTransferIpc(getWindow: () => BrowserWindow | n
       logWarn('CEO rescue seat transfer recusada: ' + detail);
       if (window && !window.isDestroyed() && getWindow() === window) {
         await dialog.showMessageBox(window, {
-          type: 'warning', title: 'Chat Marks — transferência recusada',
-          message: 'Não foi possível transferir a cadeira.',
-          detail, buttons: ['OK'], defaultId: 0, cancelId: 0, noLink: true
+          type: 'warning', title: mainText('Chat Marks — transfer declined'),
+          message: mainText('Could not transfer the seat.'),
+          detail, buttons: [mainText('OK')], defaultId: 0, cancelId: 0, noLink: true
         }).catch(() => undefined);
       }
       return { ok: false, error: detail };

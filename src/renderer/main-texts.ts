@@ -9,6 +9,19 @@ import type { MainText } from '../shared/main-texts.js';
  */
 export function mainTexts(): Record<MainText, string> {
   return {
+    'Chat Marks — manual CEO approval': t('Chat Marks — manual CEO approval'),
+    'Allow this exact card, taking responsibility?': t('Allow this exact card, taking responsibility?'),
+    'Deny / Cancel': t('Deny / Cancel'),
+    'Allow (I confirm)': t('Allow (I confirm)'),
+    'Approve only non-held requests? Held/suspicious cards require individual CEO confirmation.': t('Approve only non-held requests? Held/suspicious cards require individual CEO confirmation.'),
+    'Chat Marks — CLI suspicious action': t('Chat Marks — CLI suspicious action'),
+    'Approve this exact suspicious action?': t('Approve this exact suspicious action?'),
+    'Approve (I confirm it is suspicious)': t('Approve (I confirm it is suspicious)'),
+    'Chat Marks — CEO confirmation': t('Chat Marks — CEO confirmation'),
+    'Confirm as CEO': t('Confirm as CEO'),
+    'Chat Marks — transfer declined': t('Chat Marks — transfer declined'),
+    'Could not transfer the seat.': t('Could not transfer the seat.'),
+    'OK': t('OK'),
     'Cancel': t('Cancel'),
     'Synchronize': t('Synchronize'),
     'SFTP mirror synchronization': t('SFTP mirror synchronization'),

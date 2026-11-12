@@ -189,7 +189,7 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     await waitFor(()=>expect(timeline.querySelector('.approval-card')?.textContent).toContain('Access tokens: [redigido]'));
     expect(timeline.querySelector('.approval-card mark')?.textContent).toBe('Access tokens: [redigido]');
     expect(timeline.querySelector('.approval-card')?.textContent).toContain('suspect_secrets');
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Texto incompleto');
+    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Incomplete text.');
     const confirm=timeline.querySelector<HTMLButtonElement>('button[data-ceo-held-confirm]')!;
     const deny=timeline.querySelector<HTMLButtonElement>('.approval-card-actions button')!;
     expect(confirm.hidden).toBe(false);

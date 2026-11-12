@@ -10,6 +10,19 @@
  * text without a published translation is shown as written.
  */
 export const MAIN_TEXTS = [
+  'Chat Marks — manual CEO approval',
+  'Allow this exact card, taking responsibility?',
+  'Deny / Cancel',
+  'Allow (I confirm)',
+  'Approve only non-held requests? Held/suspicious cards require individual CEO confirmation.',
+  'Chat Marks — CLI suspicious action',
+  'Approve this exact suspicious action?',
+  'Approve (I confirm it is suspicious)',
+  'Chat Marks — CEO confirmation',
+  'Confirm as CEO',
+  'Chat Marks — transfer declined',
+  'Could not transfer the seat.',
+  'OK',
   'Approve all pending requests?',
   'You approve every pending request below, including the ones flagged as suspicious. Only you can do this.',
   'Pending requests',

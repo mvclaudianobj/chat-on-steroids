@@ -259,10 +259,10 @@ export function registerApiChatIpc(getWindow: () => BrowserWindow | null): void 
         throw new Error('This suspicious approval is no longer pending');
       const result = await dialog.showMessageBox(target, {
         type: 'warning',
-        title: 'Chat Marks — CLI suspicious action',
-        message: 'Approve this exact suspicious action?',
+        title: mainText('Chat Marks — CLI suspicious action'),
+        message: mainText('Approve this exact suspicious action?'),
         detail: `Reason: ${before.suspiciousReason}\n\nTool: ${before.tool}\nFull command/action:\n${before.suspiciousAction}`,
-        buttons: ['Deny / Cancel', 'Approve (I confirm it is suspicious)'],
+        buttons: [mainText('Deny / Cancel'), mainText('Approve (I confirm it is suspicious)')],
         defaultId: 0, cancelId: 0, noLink: true
       });
       if (result.response !== 1 || markspanelAccessBlocked() || target.isDestroyed() ||

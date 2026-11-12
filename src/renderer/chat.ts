@@ -5649,7 +5649,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   const exactRuleStatus=el('p','approval-card-status');exactRuleStatus.setAttribute('role','status');
   const deny = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
   const allow = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
-  const confirmHeld=el('button','btn btn-solid is-primary',()=>t('Permitir (confirmo)')) as HTMLButtonElement;
+  const confirmHeld=el('button','btn btn-solid is-primary',()=>t('Allow (I confirm)')) as HTMLButtonElement;
   confirmHeld.type='button';
   confirmHeld.dataset.ceoHeldConfirm='true';
   confirmHeld.hidden=true;
@@ -5692,14 +5692,14 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     blanket.hidden = requiresCeo;
     const outcome = next.answer?.outcome;
     if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
-    else if (outcome === 'already_pressed') say(() => t('Este cartão já recebeu sua decisão. Nenhum segundo clique foi enviado.'));
+    else if (outcome === 'already_pressed') say(() => t('This card has already received your decision. No second click was sent.'));
     else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
     else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
     else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
-    else if (pending) say(() => t('Sua decisão foi registrada; aguardando confirmação do ChatGPT. O mesmo cartão não será aprovado novamente.'));
-    else if (requiresCeo && !next.allow) say(() => t('O ChatGPT desabilitou Permitir neste cartão. Somente Negar está disponível.'));
-    else if (requiresCeo && next.complete===false) say(() => t('Texto incompleto. O CEO deve conferir o trecho visível e confirmar na caixa nativa.'));
-    else if (requiresCeo) say(() => t('Aprovação reservada ao CEO: confira o motivo e o texto, depois confirme na caixa nativa.'));
+    else if (pending) say(() => t('Your decision was recorded; waiting for ChatGPT confirmation. The same card will not be approved again.'));
+    else if (requiresCeo && !next.allow) say(() => t('ChatGPT disabled Allow on this card. Only Deny is available.'));
+    else if (requiresCeo && next.complete===false) say(() => t('Incomplete text. The CEO must check the visible excerpt and confirm in the native dialog.'));
+    else if (requiresCeo) say(() => t('Approval reserved for the CEO: check the reason and text, then confirm in the native dialog.'));
     else if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
     else if (next.retry?.state === 'confirmed') say(() => t('Confirmed in ChatGPT'));
     else if (next.retry?.state === 'failed') say(() => t('Not confirmed: click again'));
