@@ -29,14 +29,18 @@ it('isolated preload forwards only a real visible-button trusted gesture to the 
   const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
   const add=dom.window.document.addEventListener.bind(dom.window.document);
-  let listener:EventListener|null=null;
+  // The preload registers several independent isTrusted listeners (CLI suspicious
+  // approval, seat transfer, held card, uncertain-resume closure). Pick this one by
+  // its exact selector, never by registration order.
+  const clickListeners:EventListener[]=[];
   vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,opts)=>{
-    if(name==='click'&&opts===true)listener=fn as EventListener;
+    if(name==='click'&&opts===true)clickListeners.push(fn as EventListener);
     add(name,fn,opts);
   });
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('button')!;
+  const listener=clickListeners.find(item=>String(item).includes('data-ceo-held-confirm'))??null;
   expect(listener).not.toBeNull();
   listener!({isTrusted:false,target:button} as never);
   expect(harness.invoke).not.toHaveBeenCalled();

@@ -45,13 +45,15 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('#apiChatSuspiciousConfirm')!;
-  // Three independent isTrusted paths exist: CLI suspicious approval, Company
-  // rescue seat transfer and held ChatGPT-web card confirmation. Select by the
+  // Four independent isTrusted paths exist: CLI suspicious approval, Company
+  // rescue seat transfer, held ChatGPT-web card confirmation and the CEO's closure
+  // of an uncertain resume. Select by the
   // exact DOM selector rather than assuming the last registered listener belongs
   // to CLI; retain every original assertion.
   const cliSelector='#apiChatSuspiciousConfirm';
   const clickListener=clickListeners.find(listener=>String(listener).includes(cliSelector));
-  expect(clickListeners).toHaveLength(3);
+  expect(clickListeners).toHaveLength(4);
+  expect(clickListeners.some(listener=>String(listener).includes('#resolveUncertainResume'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('data-ceo-held-confirm'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('#companyRescueSeatTransfers'))).toBe(true);
   expect(clickListener).toBeDefined();
