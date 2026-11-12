@@ -4525,12 +4525,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           routeApprovalCard(id, null, 'ceo', approvalWaitDeps);
           return;
         }
-        if (!astraSession) {
-          void recordApprovalDecision(id,card.id,{origin:'desktop',route:'held',
-            decision:'held',reason:'no_session',by:'none'}).catch(()=>undefined);
-          routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'no_session');
-          return;
-        }
+        // A provider chat without a local session can still have an independently
+        // proven Company owner. Give the COO its conversation-scoped decision
+        // before holding an unowned card for the CEO; a missing session alone
+        // is not evidence that the COO cannot authorize the exact card.
         // The short React redraw grace may retain A as primary while a poll
         // shows only B. A's COO/blanket authorization must not run against B's
         // observation; B is independently held until its own verified route.
@@ -4558,7 +4556,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const note = (entry: Parameters<typeof recordApprovalDecision>[2]): void => {
           void recordApprovalDecision(id, card.id, entry).catch(error => logWarn(`approval decision record failed: ${(error as Error).message}`));
         };
-        if (route === 'coo-auto-approve' || route === 'none') {
+        if (route === 'coo-auto-approve' || (route === 'none' && !!astraSession)) {
           if (route === 'coo-auto-approve') note({ origin: decisionOrigin, route: 'coo', decision: 'approved', reason: 'routine', by: 'coo' });
           routeApprovalCard(id, card.id, route, approvalWaitDeps);
           return;
@@ -4633,7 +4631,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               turnId: astraSession.activeTurnId ?? '', runId: currentRunId(id) }, card.raw).catch(() => 'unrecognized_command' as const)
           : 'no_session';
         note({ origin: decisionOrigin, route: 'held', decision: 'held', reason: heldReason, by: 'none' });
-        routeApprovalCard(id, card.id, route === 'held' ? 'held' : 'ceo', approvalWaitDeps, Date.now(), heldReason);
+        routeApprovalCard(id, card.id, !astraSession || route === 'held' ? 'held' : 'ceo', approvalWaitDeps, Date.now(), heldReason);
       })().catch(error => logWarn(`bridge: discreet approval observation refused: ${(error as Error).message}`));
     }
     // An answer waits here for this chat's page, which presses it only on the same card.

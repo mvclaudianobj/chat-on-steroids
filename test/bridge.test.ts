@@ -69,7 +69,7 @@ const { safeStorage } = await import('electron');
 const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const goalModuleForApprovalFence = await import('../src/main/goal.js');
 const { cooHostApprover } = await import('../src/main/company-coo-approval.js');
-const { requestApprovalAnswer, withdrawApprovalAnswer } = await import('../src/main/approval-wait.js');
+const { approvalCardsView, requestApprovalAnswer, withdrawApprovalAnswer } = await import('../src/main/approval-wait.js');
 const { cancelStepReview, startStepReview } = await import('../src/main/goal-reviewer.js');
 const { queueWorkerArchives, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
 const { initSecretsPath, resetSecretsCacheForTests, setSecret } = await import('../src/main/secrets.js');
@@ -12116,6 +12116,24 @@ describe('unattributed activity recovery', () => {
       goalKeySpy.mockRestore();
       releaseConsider();
       releaseGoal();
+    }
+  });
+
+  it('holds a sessionless card for native CEO consent when COO proves no owner', async () => {
+    await pair();
+    const conversationId = 'a0000000-0000-4000-8000-000000000003';
+    const card = { id: 'approval-unseated-0003', lines: ['Tool: exec_command', 'cmd: git status --short'], allow: true };
+    const considered = vi.spyOn(cooHostApprover(), 'consider').mockResolvedValue('none');
+    try {
+      const reply = await request('GET', `/activity?conversationId=${conversationId}&approval=1&approvalCard=${encodeURIComponent(JSON.stringify(card))}`);
+      expect(reply.status).toBe(200);
+      expect(considered).toHaveBeenCalledExactlyOnceWith(conversationId);
+      expect(reply.body).not.toHaveProperty('approvalAnswer');
+      expect(approvalCardsView(conversationId)).toEqual([expect.objectContaining({
+        id: card.id, route: 'held', heldReason: 'no_session', allow: true
+      })]);
+    } finally {
+      considered.mockRestore();
     }
   });
 
