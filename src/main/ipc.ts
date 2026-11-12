@@ -22,7 +22,7 @@ import { logoutMarkspanel } from './markspanel-auth.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { isApiConversationId } from '../shared/api-chat.js';
-import { approvalCardView, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoConfirmedCardAnswer, grantCeoApprovalOverride } from './approval-wait.js';
+import { approvalCardView, approvalCardsView, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoConfirmedCardAnswer, grantCeoApprovalOverride } from './approval-wait.js';
 import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
 import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
 import { peekSessionApprovalIdentity } from './session/store.js';
@@ -969,22 +969,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // A forged IPC cannot authorize a card: the native dialog still requires the CEO's decision.
   registerMarkspanelProtectedIpc('sessions:confirmHeldCard',async(event,payload:unknown)=>{
     const owner=ownerFrame(event);
-    const parsed=sessionIdArg.extend({cardId:z.string().min(8).max(64)}).strict().safeParse(payload);
+    const parsed=z.union([
+      sessionIdArg.extend({cardId:z.string().min(8).max(64)}).strict(),
+      z.object({conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64)}).strict()
+    ]).safeParse(payload);
     if(!owner||!parsed.success)return {ok:false,error:'Window not authorized'};
-    const {id,cardId}=parsed.data;
+    const {cardId}=parsed.data;
+    const sessionId='id' in parsed.data ? parsed.data.id : null;
     try{
-      const before=await getSession(id);
-      const conversationId=before?.conversationId;
-      if(!conversationId||before.endedAt!==null||ownerFrame(event)!==owner)return {ok:false,error:'Session unavailable'};
-      const card=approvalCardView(conversationId);
-      if(!card||card.id!==cardId||!card.allow||!(card.route==='held'||card.suspicious)||
+      const before=sessionId?await getSession(sessionId):null;
+      const conversationId=before?.conversationId ?? ('conversationId' in parsed.data ? parsed.data.conversationId : null);
+      const unseated=!sessionId;
+      if(!conversationId || (sessionId && (!before || before.endedAt!==null)) ||
+        (unseated && !approvalUnattributedChats().includes(conversationId)) || ownerFrame(event)!==owner)
+        return {ok:false,error:'Session unavailable'};
+      const card=approvalCardsView(conversationId).find(item=>item.id===cardId);
+      if(!card||!card.allow||!(unseated||card.route==='held'||card.suspicious)||
         !card.firstSeenAt)return {ok:false,error:'Card changed or expired'};
       const challengeAt=Date.now();
       const snapshot=JSON.stringify([card.id,card.lines,card.raw,card.complete,card.allow]);
       const reason=card.heldReason??card.suspiciousReason??'Approval requires CEO';
       const detail=[
         `Motivo: ${reason}`,
-        `Sessão: ${id} | Conversa: ${conversationId} | Cartão: ${cardId}`,
+        `Sessão: ${sessionId??'sem sessão atribuída'} | Conversa: ${conversationId} | Cartão: ${cardId}`,
         'O dono Company/worker pode não estar confirmado. Só o CEO autoriza este cartão.',
         card.complete===false?'AVISO: texto incompleto — somente o trecho observado está disponível.':'',
         'Texto mostrado pelo ChatGPT:',...card.lines
@@ -995,17 +1002,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         detail,buttons:[mainText('Deny / Cancel'),mainText('Allow (I confirm)')],defaultId:0,cancelId:0,noLink:true
       });
       if(decision.response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
-      const after=await getSession(id),current=approvalCardView(conversationId);
-      if(!after||after.endedAt!==null||after.conversationId!==conversationId||
-        after.activeTurnId!==before.activeTurnId||current?.id!==cardId||
+      const after=sessionId?await getSession(sessionId):null;
+      const current=approvalCardsView(conversationId).find(item=>item.id===cardId);
+      if((sessionId && (!after || !before || after.endedAt!==null || after.conversationId!==conversationId ||
+          after.activeTurnId!==before.activeTurnId)) ||
+        (unseated && !approvalUnattributedChats().includes(conversationId)) || !current ||
         JSON.stringify([current.id,current.lines,current.raw,current.complete,current.allow])!==snapshot||
-        !current.allow||!(current.route==='held'||current.suspicious)||
+        !current.allow||!(unseated||current.route==='held'||current.suspicious)||
         !current.firstSeenAt||current.firstSeenAt!==card.firstSeenAt||
         Date.now()-challengeAt>=300_000||ownerFrame(event)!==owner)
         return {ok:false,error:'Card changed or expired'};
       const filed=requestCeoConfirmedCardAnswer(conversationId,card);
       if(!filed.ok)return filed;
-      logInfo(`approval card: CEO native confirmed cardId=${cardId} conversation=${conversationId} session=${id} reason=${reason}`);
+      logInfo(`approval card: CEO native confirmed cardId=${cardId} conversation=${conversationId} session=${sessionId??'unattributed'} reason=${reason}`);
       void recordApprovalDecision(conversationId,cardId,{origin:'desktop',route:'ceo-click',decision:'approved',reason:'ceo-native',by:'ceo'}).catch(()=>undefined);
       wakeApprovalConversation(conversationId);
       return {ok:true,data:{filed:true}};
@@ -2916,6 +2925,36 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       route: card.route, heldReason: card.heldReason, firstSeenAt: card.firstSeenAt,
       answer: card.answer, awaitingConfirmation: card.awaitingConfirmation,
       humanConsentFiled: card.humanConsentFiled, retry: card.retry };
+  });
+  // The exact card list is the owner of presentation; callers may not choose
+  // which identical host request becomes the sole visible one.
+  handle('sessions:approvalCards', async (payload) => {
+    const { id } = sessionIdArg.parse(payload);
+    const session = await getSession(id);
+    if (!session?.conversationId || session.endedAt !== null) return [];
+    return approvalCardsView(session.conversationId).map(({raw, ...card})=>card);
+  });
+  // An unseated chat can still show a consent card. This is a presentation-only
+  // projection of exact live browser evidence and grants no local session trust.
+  handle('sessions:unattributedApprovalCards', async (payload) => {
+    if (payload !== undefined) throw Error('Unexpected approval query payload');
+    return approvalUnattributedChats().slice(0, 50).map(conversationId => ({
+      conversationId, cards:approvalCardsView(conversationId).map(({raw,...card})=>card)
+    })).filter(entry=>entry.cards.length>0);
+  });
+  handle('sessions:denyUnattributedApproval', async (payload) => {
+    const {conversationId,cardId}=z.object({
+      conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64)
+    }).strict().parse(payload);
+    if(!approvalUnattributedChats().includes(conversationId))return {ok:false as const,error:'Session is attributed'};
+    const shown=approvalCardsView(conversationId).find(card=>card.id===cardId);
+    if(!shown)return {ok:false as const,error:'Card changed or expired'};
+    const filed=requestApprovalAnswer(conversationId,cardId,'deny');
+    if(!filed.ok)return filed;
+    void recordApprovalDecision(conversationId,cardId,{origin:'desktop',route:'ceo-click',
+      decision:'declined',reason:'ceo',by:'ceo'}).catch(()=>undefined);
+    wakeApprovalConversation(conversationId);
+    return {ok:true as const};
   });
   handle('sessions:approvalBlanket', async (payload) => {
     const { id } = sessionIdArg.parse(payload);

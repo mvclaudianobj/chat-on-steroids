@@ -153,7 +153,7 @@ import { noteRequestTraces, type RequestTrace } from './session/request-trace.js
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { cooHostApprover } from './company-coo-approval.js';
 import { matchExactRule, exactRuleStillActive } from './approval-exact-rules.js';
-import { approvalAnswerFor, approvalCardIdForToken, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
+import { approvalAnswerFor, approvalCardIdForToken, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, noteApprovalCards, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalCardFacts, type ApprovalWaitDeps } from './approval-wait.js';
 import { recordApprovalCardDiagnostic, recordApprovalDecision } from './approval-card-diagnostics.js';
 import { suspiciousApprovalCard } from './approval-suspicious.js';
 import { approvalBlanketReason, authorizeApprovalBlanketOnce } from './approval-blanket.js';
@@ -4444,24 +4444,98 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // ChatGPT's own tool approval card on this page: see approval-wait.ts. Older extensions omit it.
     const pageApproval = url.searchParams.get('approval');
     // The page's word on an answer the person gave in the app, then the card it shows now.
-    const approvalResult = parseApprovalResult(url.searchParams.get('approvalResult'));
-    const receiptCard=approvalResult?approvalCardIdForToken(id,approvalResult.token):null;
-    if (approvalResult) {
-      const settled = settleApprovalAnswer(id, approvalResult.token, approvalResult.outcome);
-      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(approvalResult.outcome)} outcome=${approvalResult.outcome} settled=${settled}`);
+    const receiptRows = url.searchParams.get('approvalResults');
+    let approvalReceipts: NonNullable<ReturnType<typeof parseApprovalResult>>[] = [];
+    if (receiptRows && receiptRows.length < 8_000) {
+      try {
+        const parsed: unknown = JSON.parse(receiptRows);
+        if (Array.isArray(parsed) && parsed.length <= 64)
+          approvalReceipts = parsed.flatMap(row => {
+            const receipt = parseApprovalResult(JSON.stringify(row));
+            return receipt ? [receipt] : [];
+          });
+      } catch { /* A malformed browser report cannot settle an authorization. */ }
+    }
+    const legacyReceipt = parseApprovalResult(url.searchParams.get('approvalResult'));
+    if (legacyReceipt && !approvalReceipts.some(row => row.token === legacyReceipt.token))
+      approvalReceipts.push(legacyReceipt);
+    for (const receipt of approvalReceipts) {
+      const receiptCard = approvalCardIdForToken(id, receipt.token);
+      const settled = settleApprovalAnswer(id, receipt.token, receipt.outcome);
+      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(receipt.outcome)} outcome=${receipt.outcome} settled=${settled}`);
     }
     // A response must not outrun card observation, COO authority or Blanket's exact-card fence.
     let approvalObservation: Promise<void> | null = null;
     if (pageApproval === '1' || pageApproval === '0') {
-      const card = pageApproval === '1' ? parseApprovalCard(url.searchParams.get('approvalCard')) : null;
+      const list = url.searchParams.get('approvalCards');
+      let cards: ApprovalCardFacts[] = [];
+      if (pageApproval === '1') {
+        if (list !== null && list.length <= 110_000) {
+          try {
+            const parsed: unknown = JSON.parse(list);
+            if (Array.isArray(parsed) && parsed.length <= 64) {
+              const seen = new Set<string>();
+              cards = parsed.flatMap(value => {
+                const card = parseApprovalCard(JSON.stringify(value));
+                if (!card || seen.has(card.id)) return [];
+                seen.add(card.id);
+                return [card];
+              });
+            }
+          } catch { /* Invalid list is not substituted with an older card. */ }
+        } else if (list === null) {
+          const idsText = url.searchParams.get('approvalCardIds');
+          if (idsText && idsText.length <= 5_000) {
+            try {
+              const ids:unknown = JSON.parse(idsText);
+              if (Array.isArray(ids) && ids.length <= 32) {
+                cards = [...new Set(ids.filter((value):value is string =>
+                  typeof value==='string' && /^[a-z0-9-]{8,64}$/i.test(value)))].map(cardId=>({
+                  id:cardId,lines:[],raw:'',complete:false,allow:false
+                }));
+              }
+            } catch { /* Never promote an invalid identity-only report. */ }
+          } else {
+            const legacy = parseApprovalCard(url.searchParams.get('approvalCard'));
+            if (legacy) cards = [legacy];
+          }
+        }
+      }
+      const card = cards[0] ?? null;
       approvalObservation = (async () => {
-        if (pageApproval === '1') await recordApprovalCardDiagnostic(id, card)
-          .catch(error => logWarn(`approval diagnostic persistence failed: ${(error as Error).message}`));
-        await noteApprovalCard(id, pageApproval === '1', astraSession?.id ?? null, approvalWaitDeps, Date.now(), card);
+        if (url.searchParams.get('approvalCardsOverflow') === '1')
+          logWarn(`bridge: ${id} approval card list overflowed the bounded transport; omitted cards have no grant`);
+        if (url.searchParams.get('approvalCardsTruncated') === '1')
+          logInfo(`bridge: ${id} approval card text omitted by transport budget; those entries fail closed`);
+        if (pageApproval === '1') for (const observed of cards)
+          await recordApprovalCardDiagnostic(id, observed)
+            .catch(error => logWarn(`approval diagnostic persistence failed: ${(error as Error).message}`));
+        await noteApprovalCards(id, pageApproval === '1', astraSession?.id ?? null, approvalWaitDeps, Date.now(), cards);
         if (pageApproval !== '1') return;
+        // More than one native card may stand at once. Until every independent
+        // authority has a per-card decision, additional cards require the CEO.
+        // Never borrow the first card's COO/blanket approval or presentation.
+        for (const extra of cards.slice(1)) {
+          void recordApprovalDecision(id, extra.id, {origin:astraSession?.origin?.kind==='worker'?'worker':'desktop',
+            route:'held',decision:'held',reason:astraSession?'parallel_card':'no_session',by:'none'}).catch(()=>undefined);
+          routeApprovalCard(id,extra.id,'held',approvalWaitDeps,Date.now(),astraSession?'parallel_card':'no_session');
+        }
         if (!card) {
           // Old/malformed card facts cannot be used as authority or for an automatic grant.
           routeApprovalCard(id, null, 'ceo', approvalWaitDeps);
+          return;
+        }
+        if (!astraSession) {
+          void recordApprovalDecision(id,card.id,{origin:'desktop',route:'held',
+            decision:'held',reason:'no_session',by:'none'}).catch(()=>undefined);
+          routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'no_session');
+          return;
+        }
+        // The short React redraw grace may retain A as primary while a poll
+        // shows only B. A's COO/blanket authorization must not run against B's
+        // observation; B is independently held until its own verified route.
+        if (approvalCardView(id)?.id !== card.id) {
+          routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'parallel_card');
           return;
         }
         const suspectReason = suspiciousApprovalCard(card);

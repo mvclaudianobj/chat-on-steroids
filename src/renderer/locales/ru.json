@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — закрыть старую заявку (CEO)",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "Закрыть заявку, не зная, получил ли ChatGPT сводку передачи?",
+  "Keep blocked": "Оставить заблокированным",
+  "Close (I accept the risk)": "Закрыть (принимаю риск)",
+  "Resolve old ticket (CEO)": "Закрыть старую заявку (CEO)",
+  "Unattributed approval cards": "Карточки подтверждения без привязанной сессии",
   "Authorize Company project": "Авторизовать проект Company",
   "Approve everything for the Company (4h)?": "Подтверждать всё для Company (4 ч)?",
   "Approve everything in the Company project (4h)?": "Подтверждать всё в проекте Company (4 ч)?",

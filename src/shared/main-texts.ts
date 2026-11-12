@@ -10,6 +10,10 @@
  * text without a published translation is shown as written.
  */
 export const MAIN_TEXTS = [
+  'Chat Marks — resolve old ticket (CEO)',
+  'Close this ticket without knowing whether ChatGPT received the briefing?',
+  'Keep blocked',
+  'Close (I accept the risk)',
   'Chat Marks — manual CEO approval',
   'Allow this exact card, taking responsibility?',
   'Deny / Cancel',

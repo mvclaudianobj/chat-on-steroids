@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 处理旧工单（CEO）",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "尚不清楚 ChatGPT 是否收到交接摘要，仍要关闭此工单吗？",
+  "Keep blocked": "保持阻止",
+  "Close (I accept the risk)": "关闭（我承担风险）",
+  "Resolve old ticket (CEO)": "处理旧工单（CEO）",
+  "Unattributed approval cards": "未关联会话的审批卡片",
   "Authorize Company project": "授权 Company 项目",
   "Approve everything for the Company (4h)?": "批准 Company 的全部内容（4 小时）？",
   "Approve everything in the Company project (4h)?": "批准 Company 项目中的全部内容（4 小时）？",

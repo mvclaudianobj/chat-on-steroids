@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — resolver ticket antigo (CEO)",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "Encerrar este ticket sem saber se o ChatGPT recebeu o resumo?",
+  "Keep blocked": "Manter bloqueado",
+  "Close (I accept the risk)": "Encerrar (assumo o risco)",
+  "Resolve old ticket (CEO)": "Resolver ticket antigo (CEO)",
+  "Unattributed approval cards": "Cartões de aprovação sem sessão atribuída",
   "Authorize Company project": "Autorizar projeto da Empresa",
   "Approve everything for the Company (4h)?": "Aprovar tudo da Empresa (4h)?",
   "Approve everything in the Company project (4h)?": "Aprovar tudo no projeto da Empresa (4h)?",

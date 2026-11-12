@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 古いチケットを解決（CEO）",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "ChatGPTが引き継ぎ概要を受信したか不明なまま、このチケットを閉じますか？",
+  "Keep blocked": "ブロックを維持",
+  "Close (I accept the risk)": "閉じる（リスクを承知）",
+  "Resolve old ticket (CEO)": "古いチケットを解決（CEO）",
+  "Unattributed approval cards": "セッション未割り当ての承認カード",
   "Authorize Company project": "Companyプロジェクトを承認",
   "Approve everything for the Company (4h)?": "Companyのすべてを承認しますか（4時間）？",
   "Approve everything in the Company project (4h)?": "Companyプロジェクト内のすべてを承認しますか（4時間）？",

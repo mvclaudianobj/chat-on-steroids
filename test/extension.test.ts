@@ -139,6 +139,62 @@ describe('extension release metadata', () => {
   });
 });
 
+describe('simultaneous approval card transport', () => {
+  const encode = (message: Record<string, unknown>) => {
+    const start = backgroundSource.indexOf('function approvalQuery(message) {');
+    const end = backgroundSource.indexOf('\nconst HANDLERS = {', start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const query = vm.runInNewContext(`(${backgroundSource.slice(start, end).trim()})`) as
+      (payload: Record<string, unknown>) => string;
+    const wire = query(message);
+    return { wire, params: new URLSearchParams(wire.slice(1)) };
+  };
+  const card = (id: string, raw = 'same command') =>
+    ({ id, lines: ['Chat Marks Core', 'Tool: exec_command', `Command: ${raw}`],
+      raw, complete: true, allow: true });
+
+  it('preserves both identically worded cards and both token results on the legacy GET activity route', () => {
+    const first = card('11111111-2222-4333-8444-555555555555');
+    const second = card('21111111-2222-4333-8444-555555555555');
+    const results = [
+      { token: '31111111-2222-4333-8444-555555555555', outcome: 'clicked' },
+      { token: '41111111-2222-4333-8444-555555555555', outcome: 'not_confirmed' }
+    ];
+    const { params } = encode({ approvalCard: first, approvalCards: [first, second],
+      approvalResult: results[0], approvalResults: results });
+    expect(JSON.parse(params.get('approvalCard')!)).toEqual(first);
+    expect(JSON.parse(params.get('approvalCards')!)).toEqual([first, second]);
+    expect(JSON.parse(params.get('approvalResult')!)).toEqual(results[0]);
+    expect(JSON.parse(params.get('approvalResults')!)).toEqual(results);
+    expect(params.get('approvalCardsTruncated')).toBeNull();
+  });
+
+  it('fails closed but preserves each cardId when Unicode card text exceeds GET request limits', () => {
+    const long = '审批'.repeat(2_000);
+    const cards = Array.from({ length: 12 }, (_, i) =>
+      card(`${String(i + 1).padStart(8, '0')}-2222-4333-8444-555555555555`, long));
+    const { wire, params } = encode({ approvalCard: cards[0], approvalCards: cards });
+    expect(wire.length).toBeLessThan(13_150);
+    expect(params.get('approvalCardsTruncated')).toBe('1');
+    const reported = JSON.parse(params.get('approvalCards')!) as typeof cards;
+    expect(reported.map(row => row.id)).toEqual(cards.map(row => row.id));
+    const withheld = reported.filter(row => row.lines.length === 0);
+    expect(withheld.length).toBeGreaterThan(0);
+    expect(withheld.every(row => row.raw === '' && !row.complete && !row.allow)).toBe(true);
+  });
+
+  it('signals when more than the bounded maximum of pending ids exists', () => {
+    const cards = Array.from({ length: 33 }, (_, i) =>
+      card(`${String(i + 1).padStart(8, '0')}-2222-4333-8444-555555555555`));
+    const { params } = encode({ approvalCard: cards[0], approvalCards: cards });
+    expect(params.get('approvalCardsOverflow')).toBe('1');
+    expect(params.get('approvalCardsTruncated')).toBe('1');
+    const reported = JSON.parse(params.get('approvalCards')!) as typeof cards;
+    expect(reported.map(row => row.id)).toEqual(cards.slice(0, 32).map(row => row.id));
+  });
+});
+
 describe('Project resume marker recovery after provider redirect', () => {
   it.each(['valid', 'wrong-document', 'wrong-tab', 'wrong-conversation', 'expired', 'ordinary-tab'] as const)(
     'only the extension-owned opening supplies the inert ticket to the exact Project source (%s)', async scenario => {

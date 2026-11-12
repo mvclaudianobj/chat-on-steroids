@@ -20557,6 +20557,150 @@ describe('one live isolated-world recorder per document', () => {
       .toEqual({ token: '51111111-2222-4333-8444-555555555555', outcome: 'already_pressed' });
   });
 
+  it('reports both identical pending DOM cards with independent stable ids in first-seen order', async () => {
+    live = await harness();
+    const add = () => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><div>Run the same worker command.</div>' +
+        '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    };
+    const first = add(), second = add();
+    const snapshot = async () => {
+      await live!.hook.pullActivity();
+      return live!.sent.filter(message => message.type === 'activity').at(-1);
+    };
+    const initial = await snapshot();
+    expect(initial?.approval).toBe(true);
+    expect(initial?.approvalCards).toHaveLength(2);
+    const [idA, idB] = initial!.approvalCards.map((card: any) => card.id);
+    expect(idA).toMatch(/^[0-9a-f-]{36}$/);
+    expect(idB).toMatch(/^[0-9a-f-]{36}$/);
+    expect(idA).not.toBe(idB);
+    expect(initial?.approvalCard?.id).toBe(idA);
+    live.document.body.insertBefore(second, first);
+    expect((await snapshot())?.approvalCards.map((card: any) => card.id)).toEqual([idA, idB]);
+    // One node changes its action while the other must retain its authorization identity.
+    first.querySelector('div')!.textContent = 'A different command.';
+    const revised = await snapshot();
+    expect(revised?.approvalCards[0].id).toBe(idB);
+    expect(revised?.approvalCards[1].id).not.toBe(idA);
+    expect(revised?.approvalCards[1].id).not.toBe(idB);
+    first.remove();
+    expect((await snapshot())?.approvalCards.map((card: any) => card.id)).toEqual([idB]);
+  });
+
+  it('targets only the answered card, even with an identical earlier card still mounted', async () => {
+    live = await harness();
+    const add = () => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.innerHTML = '<p>Identical worker approval</p><button>Deny<kbd>Esc</kbd></button>' +
+        '<button>Allow once<kbd>⏎</kbd></button>';
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    };
+    const first = add(), second = add();
+    await live.hook.pullActivity();
+    const cards = live.sent.filter(message => message.type === 'activity').at(-1)!.approvalCards;
+    const pressed = vi.fn(async (_node: Element, _choice: string, _expected?: unknown) => 'not_confirmed');
+    (live.window as any).CLF_DOM.answerApprovalCard = pressed;
+    const token = '61111111-2222-4333-8444-555555555555';
+    live.reply.set('activity', () => ({ ok: true, data: {
+      approvalAnswer: { token, cardId: cards[1].id, choice: 'allow' }, entries: [], stream: []
+    } }));
+    await live.hook.pullActivity();
+    await settle();
+    expect(pressed).toHaveBeenCalledTimes(1);
+    expect(pressed.mock.calls[0]![0]).toBe(second);
+    expect(pressed.mock.calls[0]![1]).toBe('allow');
+    // A different token for the same physical card is refused before any second press.
+    live.reply.set('activity', () => ({ ok: true, data: {
+      approvalAnswer: { token: '71111111-2222-4333-8444-555555555555', cardId: cards[1].id, choice: 'allow' },
+      entries: [], stream: []
+    } }));
+    await live.hook.pullActivity();
+    await settle();
+    expect(pressed).toHaveBeenCalledTimes(1);
+    // The other physical node retains its independent approval.
+    live.reply.set('activity', () => ({ ok: true, data: {
+      approvalAnswer: { token: '81111111-2222-4333-8444-555555555555', cardId: cards[0].id, choice: 'deny' },
+      entries: [], stream: []
+    } }));
+    await live.hook.pullActivity();
+    await settle();
+    expect(pressed).toHaveBeenCalledTimes(2);
+    expect(pressed.mock.calls[1]![0]).toBe(first);
+  });
+
+  it('keeps both simultaneous token outcomes until the next successful activity receipt', async () => {
+    live = await harness();
+    const nodes = [0, 1].map(() => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.innerHTML = '<p>Same approval text</p><button>Deny<kbd>Esc</kbd></button>' +
+        '<button>Allow once<kbd>⏎</kbd></button>';
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    });
+    await live.hook.pullActivity();
+    const cards = live.sent.filter(message => message.type === 'activity').at(-1)!.approvalCards;
+    const finish: Array<(outcome: string) => void> = [];
+    (live.window as any).CLF_DOM.answerApprovalCard = vi.fn(() => new Promise(resolve => finish.push(resolve)));
+    const tokens = ['91111111-2222-4333-8444-555555555555', 'a1111111-2222-4333-8444-555555555555'];
+    for (let i = 0; i < 2; i++) {
+      const answer = { token: tokens[i], cardId: cards[i].id, choice: 'allow' };
+      live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
+      await live.hook.pullActivity();
+    }
+    expect(finish).toHaveLength(2);
+    // A lost ACK must not erase either result; the next poll retries the exact receipts.
+    live.reply.set('activity', () => ({ ok: false, error: 'temporarily_unavailable' }));
+    finish[1]!('clicked');
+    finish[0]!('not_confirmed');
+    await settle();
+    await live.hook.pullActivity();
+    const receipt = live.sent.filter(message => message.type === 'activity').at(-1)!;
+    expect(receipt.approvalResults).toEqual([
+      { token: tokens[1], outcome: 'clicked' },
+      { token: tokens[0], outcome: 'not_confirmed' }
+    ]);
+    expect(receipt.approvalResult).toEqual(receipt.approvalResults[0]);
+    live.reply.set('activity', () => ({ ok: true, data: { entries: [], stream: [] } }));
+    await live.hook.pullActivity();
+    await live.hook.pullActivity();
+    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResults).toBeUndefined();
+    void nodes;
+  });
+
+  it('treats disappearance of the targeted card as dismissal while an identical sibling remains', async () => {
+    live = await harness();
+    const add = () => {
+      const card = live!.document.createElement('div');
+      card.setAttribute('data-codex-approval-surface', 'true');
+      card.innerHTML = '<p>Same requested command</p><button>Deny<kbd>Esc</kbd></button>' +
+        '<button>Allow once<kbd>⏎</kbd></button>';
+      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+      live!.document.body.append(card);
+      return card;
+    };
+    const first = add(), second = add();
+    const clickedFirst = vi.fn(), clickedSecond = vi.fn();
+    first.querySelectorAll('button')[1]!.addEventListener('click', clickedFirst);
+    second.querySelectorAll('button')[1]!.addEventListener('click', clickedSecond);
+    const pending = (live.window as any).CLF_DOM.answerApprovalCard(second, 'allow');
+    expect(clickedFirst).not.toHaveBeenCalled();
+    expect(clickedSecond).toHaveBeenCalledTimes(1);
+    second.remove();
+    expect(await pending).toBe('dismissed');
+    expect(first.isConnected).toBe(true);
+  });
+
   it.each([false, true])('requires a live Blanket claim before browser Allow once (claim=%s)', async accepted => {
     live = await harness();
     const card = live.document.createElement('div');

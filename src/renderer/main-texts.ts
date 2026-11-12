@@ -9,6 +9,10 @@ import type { MainText } from '../shared/main-texts.js';
  */
 export function mainTexts(): Record<MainText, string> {
   return {
+    'Chat Marks — resolve old ticket (CEO)': t('Chat Marks — resolve old ticket (CEO)'),
+    'Close this ticket without knowing whether ChatGPT received the briefing?': t('Close this ticket without knowing whether ChatGPT received the briefing?'),
+    'Keep blocked': t('Keep blocked'),
+    'Close (I accept the risk)': t('Close (I accept the risk)'),
     'Chat Marks — manual CEO approval': t('Chat Marks — manual CEO approval'),
     'Allow this exact card, taking responsibility?': t('Allow this exact card, taking responsibility?'),
     'Deny / Cancel': t('Deny / Cancel'),

@@ -199,6 +199,112 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     await Promise.resolve();
     expect(answers).toEqual([]);
   });
+
+  it('keeps two same-word card ids as separate stable DOM rows with exact one-shot decisions', async () => {
+    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Tool: exec_command'];
+    let cards: any[] = [
+      { id:'same-words-card-A', lines:words, allow:true, route:'ceo', answer:null },
+      { id:'same-words-card-B', lines:words, allow:true, route:'ceo', answer:null }
+    ];
+    const answers: string[][] = [];
+    const {w} = await boot([waitingRow], true, [], [], {
+      approvalCards: () => cards,
+      answerApproval: (_id, cardId, choice) => {
+        answers.push([cardId, choice]);
+        cards = cards.map(card => card.id === cardId ? { ...card, answer:{choice,outcome:null} } : card);
+        return {ok:true};
+      }
+    });
+    const timeline = w.document.getElementById('timeline')!;
+    const rows = () => [...timeline.querySelectorAll<HTMLElement>('.approval-wait-box .approval-card')];
+    await waitFor(() => expect(rows().map(row => row.dataset.cardId)).toEqual(['same-words-card-A', 'same-words-card-B']));
+    const [first, second] = rows();
+    expect(first!.querySelector('.approval-card-words')!.textContent).toBe(second!.querySelector('.approval-card-words')!.textContent);
+    for (const row of rows()) {
+      expect([...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')].map(button => button.textContent))
+        .toEqual(['Deny', 'Allow once']);
+      expect(row.querySelector('[data-ceo-held-confirm]')).toBeNull();
+    }
+    // Main can return a different order without moving/recreating either visible node.
+    cards = [...cards].reverse();
+    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    expect(rows()[0]).toBe(first);
+    expect(rows()[1]).toBe(second);
+    first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.click();
+    await waitFor(() => expect(answers).toEqual([['same-words-card-A','allow']]));
+    expect(first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.disabled).toBe(true);
+    expect(second!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.disabled).toBe(false);
+    first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.click();
+    second!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[0]!.click();
+    await waitFor(() => expect(answers).toEqual([['same-words-card-A','allow'],['same-words-card-B','deny']]));
+  });
+
+  it('keeps a held card separate from a normal card and reserves its Allow for trusted preload', async () => {
+    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Same words for both calls'];
+    const cards = [
+      {id:'ordinary-card-A',lines:words,allow:true,route:'ceo',answer:null},
+      {id:'held-card-B',lines:words,allow:true,route:'held',heldReason:'held-unattributed',answer:null}
+    ];
+    const decisions: string[][] = [];
+    const {w} = await boot([waitingRow],true,[],[],{
+      approvalCards:()=>cards,
+      answerApproval:(_id,cardId,choice)=>{decisions.push([cardId,choice]);return {ok:true};}
+    });
+    const timeline=w.document.getElementById('timeline')!;
+    await waitFor(()=>expect(timeline.querySelectorAll('.approval-wait-box .approval-card')).toHaveLength(2));
+    const ordinary=timeline.querySelector<HTMLElement>('.approval-card[data-card-id="ordinary-card-A"]')!;
+    const held=timeline.querySelector<HTMLElement>('.approval-card[data-card-id="held-card-B"]')!;
+    const buttons=(row:HTMLElement)=>[...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+    expect(buttons(ordinary).map(button=>button.textContent)).toEqual(['Deny','Allow once']);
+    expect(buttons(held).map(button=>button.textContent)).toEqual(['Deny','Allow (I confirm)']);
+    const confirm=held.querySelector<HTMLButtonElement>('[data-ceo-held-confirm]')!;
+    expect(confirm.dataset.cardId).toBe('held-card-B');
+    expect(confirm.dataset.sessionId).toBeTruthy();
+    expect(confirm.dataset.conversationId).toBeUndefined();
+    confirm.click(); // jsdom isTrusted=false: no native dialog or renderer approval
+    expect(decisions).toEqual([]);
+    buttons(ordinary)[1]!.click();
+    await waitFor(()=>expect(decisions).toEqual([['ordinary-card-A','allow']]));
+    expect(buttons(held)[0]!.disabled).toBe(false);
+    buttons(held)[0]!.click();
+    await waitFor(()=>expect(decisions).toEqual([['ordinary-card-A','allow'],['held-card-B','deny']]));
+  });
+
+  it('presents unattributed cards globally with independent id-only denial and native CEO data', async () => {
+    const words=['Same text','Two provider requests'];
+    let groups=[{conversationId:'unattributed-chat',cards:[
+      {id:'orphan-card-A',lines:words,allow:true,route:'held',answer:null},
+      {id:'orphan-card-B',lines:words,allow:true,route:'held',answer:null}
+    ]}];
+    const denied:string[][]=[];
+    const {w}=await boot([],true,[],[],{
+      unattributedApprovalCards:()=>groups,
+      denyUnattributedApproval:(conversationId,cardId)=>{denied.push([conversationId,cardId]);return {ok:true};}
+    });
+    const section=w.document.getElementById('unattributedApprovalCards')!;
+    const rows=()=>[...section.querySelectorAll<HTMLElement>('.approval-card')];
+    await waitFor(()=>expect(rows().map(row=>row.dataset.cardId)).toEqual(['orphan-card-A','orphan-card-B']));
+    expect(section.hidden).toBe(false);
+    const [a,b]=rows();
+    for(const row of rows()){
+      const actions=[...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+      expect(actions.map(button=>button.textContent)).toEqual(['Deny','Allow (I confirm)']);
+      expect(actions[1]!.dataset.conversationId).toBe('unattributed-chat');
+      expect(actions[1]!.dataset.cardId).toBe(row.dataset.cardId);
+      expect(actions[1]!.dataset.sessionId).toBeUndefined();
+      actions[1]!.click();
+    }
+    expect(denied).toEqual([]);
+    groups=[{...groups[0]!,cards:[...groups[0]!.cards].reverse()}];
+    section.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
+    await waitFor(()=>expect(rows()).toHaveLength(2));
+    expect(rows()[0]).toBe(a);
+    expect(rows()[1]).toBe(b);
+    a!.querySelector<HTMLButtonElement>('.approval-card-actions button')!.click();
+    await waitFor(()=>expect(denied).toEqual([['unattributed-chat','orphan-card-A']]));
+    expect(b!.querySelector<HTMLButtonElement>('.approval-card-actions button')!.disabled).toBe(false);
+  });
 });
 
 it('shows a strict-mode refusal notice in the interface language', async () => {

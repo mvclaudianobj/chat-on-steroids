@@ -7182,8 +7182,9 @@
   const approvalTokensDone = new Set();
   // A second token cannot press the same physical card again.
   const approvalCardsPressed = new Set();
-  let approvalResult = null;
-  let latestApprovalCard = null;
+  const approvalResults = [];
+  let latestApprovalCards = [];
+  let approvalCardOrder = 0;
   const APPROVAL_REDRAW_MS = 4_000;
   /**
    * The card's consent identity (2.1.49.3). A production 2.1.49.2 tab gave a card a new id each
@@ -7193,43 +7194,46 @@
    * from a second identical tool request, so a replacement node always gets a new id. If the host
    * later exposes a trustworthy request identity, it can be used to bridge a redraw explicitly.
    */
-  function currentApprovalCard() {
-    const card = CLF_DOM.approvalCard();
+  function currentApprovalCards() {
+    const observed = CLF_DOM.approvalCards();
     const now = Date.now();
-    if (!card) {
+    if (!observed.length) {
       // React briefly removes the card while rebuilding it. Report the last observed
       // consent for the redraw window, so an activity poll cannot close/reopen its row.
-      if (latestApprovalCard && now - latestApprovalCard.seenAt < APPROVAL_REDRAW_MS)
-        return latestApprovalCard;
-      latestApprovalCard = null;
-      return null;
+      latestApprovalCards = latestApprovalCards.filter(card => now - card.seenAt < APPROVAL_REDRAW_MS);
+      return latestApprovalCards;
     }
-    const text = typeof card.text === 'string' ? card.text : card.lines.join(' ').replace(/\s+/g, ' ').trim();
-    const fingerprint = JSON.stringify([text, card.allow]);
-    const before = latestApprovalCard;
-    let identity = approvalCardIds.get(card.node);
-    if (!identity || identity.fingerprint !== fingerprint) {
-      // A different DOM node has no proven relationship to the prior host request, even when
-      // every visible word is identical. Fail closed and retire any answer for the old node.
-      identity = { id: crypto.randomUUID(), fingerprint, lines: [...card.lines] };
-      approvalCardIds.set(card.node, identity);
+    const cards = [];
+    for (const card of observed) {
+      if (!card?.node) continue;
+      const text = typeof card.text === 'string' ? card.text : card.lines.join(' ').replace(/\s+/g, ' ').trim();
+      const fingerprint = JSON.stringify([text, card.allow]);
+      let identity = approvalCardIds.get(card.node);
+      if (!identity || identity.fingerprint !== fingerprint) {
+        // Two simultaneous nodes with identical words are different consent requests.
+        // A changed request on the same node also gets its own id.
+        identity = { id: crypto.randomUUID(), fingerprint, lines: [...card.lines], order: ++approvalCardOrder };
+        approvalCardIds.set(card.node, identity);
+      }
+      cards.push({ id: identity.id, fingerprint, lines: identity.lines, raw: text,
+        complete: card.complete === true, allow: card.allow, node: card.node,
+        seenAt: now, order: identity.order });
     }
-    latestApprovalCard = { id: identity.id, fingerprint, lines: identity.lines, raw: text,
-      complete: card.complete === true, allow: card.allow, node: card.node, seenAt: now };
-    return latestApprovalCard;
+    latestApprovalCards = cards.sort((a, b) => a.order - b.order);
+    return latestApprovalCards;
   }
   async function answerApproval(answer) {
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
     approvalTokensDone.add(answer.token);
-    let card = currentApprovalCard();
+    let card = currentApprovalCards().find(item => item.id === answer.cardId);
     let claimed = true;
     if (answer.claimRequired === true) {
       claimed = false;
-      if (card && card.id === answer.cardId && card.allow && conversationId) {
+      if (card?.node.isConnected && card.allow && conversationId) {
         const beforeEpoch = epoch, beforeChat = conversationId;
         const claim = await ask({ type: 'approval_claim', conversationId: beforeChat, token: answer.token,
           card: { id: card.id, lines: [...card.lines], allow: card.allow, raw: card.raw, complete: card.complete } });
-        const after = currentApprovalCard();
+        const after = currentApprovalCards().find(item => item.id === answer.cardId && item.node === card.node);
         claimed = claim?.ok === true && claim.accepted === true && epoch === beforeEpoch &&
           conversationId === beforeChat && !!after && after.id === card.id && after.allow === card.allow &&
           after.fingerprint === card.fingerprint;
@@ -7239,13 +7243,14 @@
     const pressKey = JSON.stringify([conversationId, answer.cardId]);
     const duplicate = approvalCardsPressed.has(pressKey);
     // Reserve before any async DOM operation: overlapping polls cannot press twice.
-    if (claimed && !duplicate && card && card.id === answer.cardId) approvalCardsPressed.add(pressKey);
-    const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : card && card.id === answer.cardId
-      ? await CLF_DOM.answerApprovalCard(card.node, answer.choice) : 'card_changed';
-    approvalResult = { token: answer.token, outcome };
-    // A confirmed host dismissal ends this consent. A new identical request
-    // must get a new identity and an independent decision.
-    if (outcome === 'dismissed') latestApprovalCard = null;
+    const current = card && currentApprovalCards().find(item => item.id === answer.cardId && item.node === card.node);
+    const eligible = !!current?.node.isConnected && current.fingerprint === card.fingerprint;
+    if (claimed && !duplicate && eligible) approvalCardsPressed.add(pressKey);
+    const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : eligible
+      ? await CLF_DOM.answerApprovalCard(card.node, answer.choice, { raw: card.raw, allow: card.allow }) : 'card_changed';
+    approvalResults.push({ token: answer.token, outcome });
+    // Preserve every token receipt until acknowledged; overlapping answers must not overwrite each other.
+    if (outcome === 'dismissed') latestApprovalCards = latestApprovalCards.filter(item => item.id !== answer.cardId);
     setTimeout(() => void pullActivity(), 400);
   }
 
@@ -7264,8 +7269,9 @@
     const forId = conversationId;
     const forEpoch = epoch;
     const current = () => alive && conversationId === forId && epoch === forEpoch;
-    const approvalCard = currentApprovalCard();
-    const sentResult = approvalResult;
+    const approvalCards = currentApprovalCards();
+    const approvalCard = approvalCards[0] ?? null;
+    const sentResults = approvalResults.slice(0, 16);
     try {
       const reply = await ask({
         type: 'activity',
@@ -7278,12 +7284,18 @@
         generating,
         // ChatGPT's own approval card: the turn waits for a person, so the app tells them and
         // shows its words, and an answer given in the app comes back on this same feed.
-        approval: Boolean(approvalCard),
+        approval: approvalCards.length > 0,
         ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines,
           raw: approvalCard.raw, complete: approvalCard.complete, allow: approvalCard.allow } } : {}),
-        ...(sentResult ? { approvalResult: sentResult } : {})
+        approvalCards: approvalCards.map(card => ({ id: card.id, lines: card.lines,
+          raw: card.raw, complete: card.complete, allow: card.allow })),
+        ...(sentResults.length ? { approvalResult: sentResults[0], approvalResults: sentResults } : {})
       });
-      if (sentResult && reply && reply.ok === true && approvalResult === sentResult) approvalResult = null;
+      if (sentResults.length && reply?.ok === true) {
+        const acknowledged = new Set(sentResults.map(result => result.token));
+        for (let i = approvalResults.length - 1; i >= 0; i--)
+          if (acknowledged.has(approvalResults[i].token)) approvalResults.splice(i, 1);
+      }
       // Any answer for this chat, even a failure, ends the wait for the app's first word on its
       // history Retry (#2076): an app that cannot be reached leaves the page's own rule.
       if (CLF_DOM.conversationId() === forId) appHistoryAnsweredFor = forId;

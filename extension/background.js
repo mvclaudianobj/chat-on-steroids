@@ -4599,20 +4599,63 @@ async function bindPendingInputProject(message, source, conversationId) {
 /**
  * The approval card's words and an answer's outcome, as this document reported them (2.1.38): the
  * person answers ChatGPT's card in the app, and only the page that shows the card presses it.
- * Bounded and reshaped here, so a page can send nothing else through these two parameters.
+ * Bounded and reshaped here. Multiple simultaneous cards retain distinct ids; an oversized
+ * request degrades extra cards to non-actionable identity-only entries, never silently approves
+ * or loses the fact that another card exists. Keep the GET request target below 16 KiB.
  */
 function approvalQuery(message) {
   let query = '';
-  const card = message.approvalCard;
-  if (card && typeof card === 'object' && typeof card.id === 'string' && Array.isArray(card.lines)) {
-    const lines = card.lines.filter(line => typeof line === 'string').slice(0, 8).map(line => line.slice(0, 300));
-    query += `&approvalCard=${encodeURIComponent(JSON.stringify({ id: card.id.slice(0, 64), lines,
-      raw: typeof card.raw === 'string' ? card.raw.slice(0, 4000) : '',
-      complete: card.complete === true, allow: card.allow === true }))}`;
+  const compact = card => card && typeof card === 'object' && typeof card.id === 'string' &&
+      /^[a-z0-9-]{8,64}$/i.test(card.id) && Array.isArray(card.lines)
+    ? { id: card.id, lines: card.lines.filter(line => typeof line === 'string').slice(0, 8).map(line => line.slice(0, 300)),
+        raw: typeof card.raw === 'string' ? card.raw.slice(0, 4000) : '',
+        complete: card.complete === true, allow: card.allow === true }
+    : null;
+  const inaccessible = card => ({ id: card.id, lines: [], raw: '', complete: false, allow: false });
+  const encoded = value => encodeURIComponent(JSON.stringify(value));
+  const single = compact(message.approvalCard);
+  if (single) {
+    // Leave room for other cards and receipts while retaining the legacy first-card parameter.
+    const legacy = encoded(single).length <= 4_500 ? single : inaccessible(single);
+    query += `&approvalCard=${encoded(legacy)}`;
   }
   const result = message.approvalResult;
   if (result && typeof result === 'object' && typeof result.token === 'string' && typeof result.outcome === 'string')
     query += `&approvalResult=${encodeURIComponent(JSON.stringify({ token: result.token.slice(0, 64), outcome: result.outcome.slice(0, 20) }))}`;
+  if (Array.isArray(message.approvalResults)) {
+    const results = message.approvalResults.filter(entry => entry && typeof entry.token === 'string' &&
+      typeof entry.outcome === 'string').slice(0, 16).map(entry => ({
+      token: entry.token.slice(0, 64), outcome: entry.outcome.slice(0, 20)
+    }));
+    if (results.length) query += `&approvalResults=${encoded(results)}`;
+  }
+  if (Array.isArray(message.approvalCards)) {
+    const all = message.approvalCards.map(compact).filter(Boolean);
+    const limit = 32;
+    const cards = all.slice(0, limit);
+    let trimmed = all.length > limit;
+    let bytes = encoded(cards);
+    // The rest of /activity's query is bounded separately. Reserve room for its route,
+    // conversation id, status and bridge metadata.
+    const budget = Math.max(0, 13_000 - query.length - '&approvalCards='.length - 40);
+    while (bytes.length > budget) {
+      const index = cards.findLastIndex(card => card.raw.length || card.lines.length || card.allow || card.complete);
+      if (index < 0) break;
+      cards[index] = inaccessible(cards[index]);
+      trimmed = true;
+      bytes = encoded(cards);
+    }
+    if (bytes.length <= budget) query += `&approvalCards=${bytes}`;
+    else {
+      // Even 32 identity-only rows could exceed the wire budget. A compact ID list retains
+      // the observable identities and tells main that card details were withheld.
+      const ids = encoded(cards.map(card => card.id));
+      if (ids.length <= budget) query += `&approvalCardIds=${ids}`;
+      trimmed = true;
+    }
+    if (trimmed) query += '&approvalCardsTruncated=1';
+    if (all.length > limit) query += '&approvalCardsOverflow=1';
+  }
   return query;
 }
 

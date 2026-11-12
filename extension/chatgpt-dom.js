@@ -963,12 +963,12 @@ var CLF_DOM = (() => {
    * card on a kept (undisplayed) page, or one without an enabled button, is not waiting.
    */
   function approvalWaiting() {
-    return safe(() => waitingApprovalCard() !== null, false);
+    return safe(() => waitingApprovalCards().length > 0, false);
   }
 
-  function waitingApprovalCard() {
-    return [...document.querySelectorAll(APPROVAL_CARD)].find(card =>
-      !onKeptPage(card) && card.getClientRects().length > 0 && card.querySelector('button:not([disabled])') !== null) ?? null;
+  function waitingApprovalCards() {
+    return [...document.querySelectorAll(APPROVAL_CARD)].filter(card =>
+      !onKeptPage(card) && card.getClientRects().length > 0 && card.querySelector('button:not([disabled])') !== null);
   }
 
   /**
@@ -977,10 +977,15 @@ var CLF_DOM = (() => {
    * external app access switched off, ChatGPT shows the card with Allow once disabled and only
    * Deny enabled (2026-10-14), so the app must not offer Allow there. Only text leaves the page.
    */
-  function approvalCard() {
+  function approvalCards() {
     return safe(() => {
-      const node = waitingApprovalCard();
-      if (!node) return null;
+      return waitingApprovalCards().map(node => approvalCardFromNode(node));
+    }, []);
+  }
+
+  /** Extract one visible node; no text or position is ever used as its identity. */
+  function approvalCardFromNode(node) {
+    return safe(() => {
       const clone = node.cloneNode(true);
       // Timers and progress counters tick while the card stands; they are not what is consented to.
       for (const drop of clone.querySelectorAll('button, kbd, svg, script, style, [aria-hidden="true"], time, progress, [role="timer"], [role="progressbar"]')) drop.remove();
@@ -1035,6 +1040,11 @@ var CLF_DOM = (() => {
     }, null);
   }
 
+  /** Legacy single-card readers continue to see the first visible request. */
+  function approvalCard() {
+    return approvalCards()[0] ?? null;
+  }
+
   /** Deny carries an Esc key hint and Allow once a Return hint (2026-10-14); no label is read. */
   function approvalButton(card, choice) {
     const hint = choice === 'deny' ? 'Esc' : choice === 'allow' ? '\u23CE' : null;
@@ -1050,10 +1060,11 @@ var CLF_DOM = (() => {
    * gone or replaced is never answered through an old reference, and the options menu beside
    * Allow once (where "always" lives) is never touched.
    */
-  async function answerApprovalCard(card, choice) {
-    const initialCard = approvalCard();
+  async function answerApprovalCard(card, choice, expected = null) {
+    const initialCard = approvalCards().find(item => item?.node === card);
     const initial = safe(() => {
-      if (!card || !initialCard || initialCard.node !== card || !card.isConnected || waitingApprovalCard() !== card) return 'card_changed';
+      if (!card?.isConnected || !initialCard ||
+          (expected && (initialCard.text !== expected.raw || initialCard.allow !== expected.allow))) return 'card_changed';
       const button = approvalButton(card, choice);
       if (!button) return 'unavailable';
       button.click();
@@ -1066,10 +1077,9 @@ var CLF_DOM = (() => {
     let absentSince = null;
     for (let ms = 0; ms < 8_000; ms += 200) {
       await new Promise(resolve => setTimeout(resolve, 200));
-      const current = waitingApprovalCard();
-      const observed = current ? approvalCard() : null;
-      if (current && observed?.text === initialCard.text &&
-          observed?.allow === initialCard.allow) { absentSince = null; continue; }
+      const current = approvalCards().find(item => item?.node === card);
+      if (current && current.text === initialCard.text &&
+          current.allow === initialCard.allow) { absentSince = null; continue; }
       if (absentSince === null) absentSince = ms;
       if (ms - absentSince >= 2_000) return 'dismissed';
     }
@@ -4202,6 +4212,7 @@ var CLF_DOM = (() => {
     generating,
     approvalWaiting,
     approvalCard,
+    approvalCards,
     answerApprovalCard,
     stopButton,
     stopGeneration,

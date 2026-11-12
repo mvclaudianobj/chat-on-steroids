@@ -104,10 +104,12 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
   const button=event.target instanceof Element
     ? event.target.closest<HTMLButtonElement>('.approval-card button[data-ceo-held-confirm]'):null;
   if(!button||!button.isConnected||button.disabled||button.hidden||button.closest('[hidden]'))return;
-  const sessionId=button.dataset.sessionId,cardId=button.dataset.cardId;
-  if(!sessionId||!cardId)return;
+  const sessionId=button.dataset.sessionId,conversationId=button.dataset.conversationId,cardId=button.dataset.cardId;
+  // An unseated provider chat has no local session yet. Its explicit
+  // conversation/card pair still gets the same native CEO confirmation.
+  if(!cardId||!((sessionId&&!conversationId)||(!sessionId&&conversationId)))return;
   button.disabled=true;
-  void ipcRenderer.invoke('sessions:confirmHeldCard',{id:sessionId,cardId})
+  void ipcRenderer.invoke('sessions:confirmHeldCard',sessionId?{id:sessionId,cardId}:{conversationId,cardId})
     .then((reply:{ok?:boolean;data?:{filed?:boolean}})=>{
       button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{cardId,ok:reply?.ok===true&&reply?.data?.filed===true}}));
     })
@@ -839,6 +841,10 @@ const api = {
   openSessionChat: (id: string) => call<boolean>('sessions:openChat', { id }),
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
+  approvalCards: (id: string) => call<ApprovalCardView[]>('sessions:approvalCards', { id }),
+  unattributedApprovalCards: () => call<Array<{ conversationId: string; cards: ApprovalCardView[] }>>('sessions:unattributedApprovalCards'),
+  denyUnattributedApproval: (conversationId: string, cardId: string) =>
+    call<{ ok: true } | { ok: false; error: string }>('sessions:denyUnattributedApproval', { conversationId, cardId }),
   approvalExactRules: () => call<import('../main/approval-exact-rules.js').ApprovalExactRule[]>('sessions:approvalExactRules'),
   createExactApprovalRule: (id:string,cardId:string) => call<import('../main/approval-exact-rules.js').ApprovalExactRule>('sessions:createExactRule',{id,cardId}),
   revokeExactApprovalRule: (id:string) => call<boolean>('sessions:revokeExactRule',{id}),

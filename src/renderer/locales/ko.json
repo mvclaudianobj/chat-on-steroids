@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 이전 티켓 해결(CEO)",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "ChatGPT가 인수 요약을 받았는지 확인하지 않고 이 티켓을 닫으시겠습니까?",
+  "Keep blocked": "차단 유지",
+  "Close (I accept the risk)": "닫기(위험 감수)",
+  "Resolve old ticket (CEO)": "이전 티켓 해결(CEO)",
+  "Unattributed approval cards": "세션이 연결되지 않은 승인 카드",
   "Authorize Company project": "Company 프로젝트 승인",
   "Approve everything for the Company (4h)?": "Company의 모든 것을 승인할까요(4시간)?",
   "Approve everything in the Company project (4h)?": "Company 프로젝트의 모든 것을 승인할까요(4시간)?",

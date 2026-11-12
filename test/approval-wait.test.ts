@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import {
-  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, routeApprovalCard, noteApprovalCard,
+  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardsView, approvalUnattributedChats, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, routeApprovalCard, noteApprovalCard, noteApprovalCards,
   requestApprovalAnswer, requestApprovalBlanketAnswer, approvalDecisionStatus, resetApprovalWaits, settleApprovalAnswer,
   approvalActionKey, type ApprovalWaitDeps
   , requestCeoConfirmedCardAnswer, approvalCardIdForToken
@@ -590,6 +590,97 @@ describe('answering the card from the app', () => {
     resetApprovalWaits();
     deps = { record: async () => ({ seq: 1, time: 1 }), notify: () => undefined, log: () => undefined };
   });
+  it('keeps two simultaneous identical-word cards independent, including unseated CEO consent', async () => {
+    const now=Date.now();
+    const a={id:'card-independent-A',lines:['Chat Marks Core','Tool: exec_command','preservarei isTrusted+native'],
+      allow:true,complete:false,raw:'identical action'};
+    const b={...a,id:'card-independent-B'};
+    await noteApprovalCards('chat-multicard',true,null,deps,now,[a,b]);
+    routeApprovalCard('chat-multicard',a.id,'held',deps,now,'suspect_secrets');
+    routeApprovalCard('chat-multicard',b.id,'held',deps,now,'unattributed');
+    expect(approvalUnattributedChats(now)).toContain('chat-multicard');
+    expect(approvalCardsView('chat-multicard',now).map(card=>card.id)).toEqual([a.id,b.id]);
+    expect(approvalCardsView('chat-multicard',now)[1]).toMatchObject({route:'held',heldReason:'unattributed'});
+    expect(requestApprovalAnswer('chat-multicard',b.id,'allow',now+1))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+    const approvedA=requestCeoConfirmedCardAnswer('chat-multicard',a,now+1);
+    expect(approvedA.ok).toBe(true);
+    const stillB=approvalCardsView('chat-multicard',now+2)[1];
+    expect(stillB).toMatchObject({id:b.id,answer:null});
+    const approvedB=requestCeoConfirmedCardAnswer('chat-multicard',b,now+3);
+    expect(approvedB.ok).toBe(true);
+    if(!approvedA.ok || !approvedB.ok)return;
+    expect(approvedA.token).not.toBe(approvedB.token);
+    const delivered=[approvalAnswerFor('chat-multicard',now+4),approvalAnswerFor('chat-multicard',now+5)];
+    expect(delivered.map(item=>item?.cardId).sort()).toEqual([a.id,b.id]);
+    expect(approvalAnswerFor('chat-multicard',now+6)).toBeNull();
+    expect(settleApprovalAnswer('chat-multicard',approvedB.token,'dismissed')).toBe(true);
+    expect(approvalDecisionStatus('chat-multicard',b.id,now+7)).toBe('dismissed');
+    expect(approvalDecisionStatus('chat-multicard',a.id,now+7)).toBe('pending');
+    expect(requestCeoConfirmedCardAnswer('chat-multicard',a,now+8))
+      .toMatchObject({ok:false,error:'answer_pending'});
+    expect(requestCeoConfirmedCardAnswer('chat-multicard',b,now+8))
+      .toMatchObject({ok:false,error:'answer_pending'});
+  });
+  it('retains first-seen card order on reverse polls and never transfers a token to another ID',async()=>{
+    const now=Date.now();
+    const a={id:'card-poll-A',lines:['same visible words'],raw:'same visible words',allow:true,complete:false};
+    const b={...a,id:'card-poll-B'};
+    await noteApprovalCards('chat-two-polls',true,'worker-session',deps,now,[a,b]);
+    await noteApprovalCards('chat-two-polls',true,'worker-session',deps,now+500,[b,a]);
+    expect(approvalCardsView('chat-two-polls',now+500).map(card=>card.id)).toEqual([a.id,b.id]);
+    const onlyB=requestApprovalAnswer('chat-two-polls',b.id,'deny',now+501);
+    expect(onlyB.ok).toBe(true);
+    if(!onlyB.ok)return;
+    expect(approvalAnswerFor('chat-two-polls',now+502)).toMatchObject({token:onlyB.token,cardId:b.id,choice:'deny'});
+    expect(approvalCardsView('chat-two-polls',now+503)[0]).toMatchObject({id:a.id,answer:null});
+    expect(settleApprovalAnswer('chat-two-polls',onlyB.token,'dismissed')).toBe(true);
+    expect(approvalCardsView('chat-two-polls',now+504)[0]).toMatchObject({id:a.id,answer:null});
+  });
+  it('does not flicker or discard either card when A and B alternate in consecutive one-card polls',async()=>{
+    const now=Date.now();
+    const a={id:'alternating-card-a',lines:['Same worker request'],raw:'Same worker request',allow:true,complete:false};
+    const b={...a,id:'alternating-card-b'};
+    await noteApprovalCards('chat-alternating',true,'worker-session',deps,now,[a]);
+    await noteApprovalCards('chat-alternating',true,'worker-session',deps,now+900,[b]);
+    expect(approvalCardsView('chat-alternating',now+901).map(item=>item.id)).toEqual([a.id,b.id]);
+    await noteApprovalCards('chat-alternating',true,'worker-session',deps,now+1800,[a]);
+    await noteApprovalCards('chat-alternating',true,'worker-session',deps,now+2700,[b]);
+    expect(approvalCardsView('chat-alternating',now+2701).map(item=>item.id)).toEqual([a.id,b.id]);
+    routeApprovalCard('chat-alternating',b.id,'held',deps,now+2702,'parallel_card');
+    const approved=requestCeoConfirmedCardAnswer('chat-alternating',b,now+2703);
+    expect(approved.ok).toBe(true);
+    if(approved.ok){
+      expect(approvalAnswerFor('chat-alternating',now+2704)).toMatchObject({cardId:b.id,token:approved.token});
+      expect(approvalCardsView('chat-alternating',now+2705)[0]).toMatchObject({id:a.id,answer:null});
+    }
+  });
+  it('does not let an earlier identical card block the independently observed survivor after its dismissal',async()=>{
+    const now=Date.now();
+    const a={id:'independent-first',lines:['Same worker instruction'],raw:'Same worker instruction',allow:true,complete:false};
+    const b={...a,id:'independent-second'};
+    await noteApprovalCards('chat-survivor',true,'worker-session',deps,now,[a,b]);
+    routeApprovalCard('chat-survivor',a.id,'held',deps,now,'needs_ceo');
+    routeApprovalCard('chat-survivor',b.id,'held',deps,now,'needs_ceo');
+    const first=requestCeoConfirmedCardAnswer('chat-survivor',a,now+1);
+    expect(first.ok).toBe(true);
+    if(!first.ok)return;
+    expect(approvalAnswerFor('chat-survivor',now+2)?.cardId).toBe(a.id);
+    expect(settleApprovalAnswer('chat-survivor',first.token,'dismissed')).toBe(true);
+    await noteApprovalCards('chat-survivor',true,'worker-session',deps,now+3,[b]);
+    // While A is inside the React redraw grace, both identities remain stable.
+    expect(approvalCardsView('chat-survivor',now+4).map(card=>card.id)).toEqual([a.id,b.id]);
+    // A stayed absent beyond grace; B takes the primary slot and retains its own
+    // firstSeenAt, and the CEO may still confirm B despite identical prose.
+    const promotedAt=now+APPROVAL_GONE_MS+10;
+    await noteApprovalCards('chat-survivor',true,'worker-session',deps,promotedAt,[b]);
+    const survivor=approvalCardsView('chat-survivor',promotedAt+1);
+    expect(survivor.map(card=>card.id)).toEqual([b.id]);
+    expect(survivor[0]).toMatchObject({route:'held',answer:null});
+    const second=requestCeoConfirmedCardAnswer('chat-survivor',b,promotedAt+2);
+    expect(second.ok).toBe(true);
+    if(second.ok)expect(approvalAnswerFor('chat-survivor',promotedAt+3)?.cardId).toBe(b.id);
+  });
   it('deduplicates repeated CEO clicks across remounted, truncated worker cards', async () => {
     const now = Date.now();
     const clipped = { id: 'worker-render-1', allow: true, complete: false,
@@ -903,7 +994,7 @@ describe('the page detector', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('reports only an observed stable removal, and refuses transient redraws', async () => {
+  it('reports only the pressed node removal, without confusing an identical replacement with that node', async () => {
     try {
       const main = dom.window.document.querySelector('main')!;
       main.innerHTML = liveCard();
@@ -918,7 +1009,9 @@ describe('the page detector', () => {
         setTimeout(() => { main.innerHTML = liveCard(); }, 1_200);
       });
       const redrawn = api.answerApprovalCard(api.approvalCard()!.node, 'deny');
-      expect(await redrawn).toBe('not_confirmed');
+      // A different node is an independent request even when the words match.
+      // The pressed node is gone; the new node must remain untouched.
+      expect(await redrawn).toBe('dismissed');
       expect(api.approvalWaiting()).toBe(true);
     } finally { vi.useRealTimers(); }
   }, 20_000);

@@ -5622,7 +5622,45 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
  * The click files one answer; the page presses the button only while it still shows that card, so
  * the panel then follows the outcome until the row turns into "answered".
  */
+/** One stable element per host card id. A new card never repaints a neighbor's controls. */
 function approvalCardPanel(sessionId: string): HTMLElement {
+  const list = el('div', 'approval-card-list');
+  list.hidden = true;
+  const items = new Map<string, ReturnType<typeof approvalCardItemPanel>>();
+  let revision = 0;
+  const refresh = async (): Promise<ApprovalCardView[]> => {
+    const own = ++revision;
+    const reply = await api.approvalCards(sessionId);
+    if (own !== revision || !reply.ok) return [...items.values()].map(item => item.current()).filter(
+      (card): card is ApprovalCardView => card !== null);
+    // The main process sends all pending cards, not whichever card was first in the DOM.
+    // Do not sort by words: two identical requests have independent consent identities.
+    const unique = new Map<string, ApprovalCardView>();
+    for (const card of reply.data) if (!unique.has(card.id)) unique.set(card.id, card);
+    for (const [id, item] of items) {
+      if (!unique.has(id)) { item.element.remove(); items.delete(id); }
+    }
+    for (const [id, card] of unique) {
+      let item = items.get(id);
+      if (!item) {
+        item = approvalCardItemPanel(sessionId, card, refresh);
+        items.set(id, item);
+        list.append(item.element); // Existing siblings remain in first-seen order.
+      }
+      item.show(card);
+    }
+    list.hidden = items.size === 0;
+    return [...unique.values()];
+  };
+  list.addEventListener('chatmarks:approval-refresh', () => { void refresh(); });
+  void refresh();
+  return list;
+}
+
+function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
+  refreshAll: () => Promise<ApprovalCardView[]>): {
+    element: HTMLElement; current: () => ApprovalCardView | null; show: (card: ApprovalCardView) => void
+  } {
   const panel = el('div', 'approval-card');
   panel.hidden = true;
   const words = el('div', 'approval-card-words');
@@ -5654,13 +5692,13 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   confirmHeld.dataset.ceoHeldConfirm='true';
   confirmHeld.hidden=true;
   deny.type = allow.type = 'button';
-  actions.append(deny, allow, confirmHeld);
+  actions.append(deny, allow);
   panel.append(rescueCaption, words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
   let card: ApprovalCardView | null = null;
   // One human Allow per exact card, even while the provider keeps the card mounted.
   const submittedCardIds=new Set<string>();
   const pendingNativeIds=new Set<string>();
-  let refreshGeneration = 0;
+  let wordsIdentity = '';
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
     card = next;
@@ -5676,10 +5714,21 @@ function approvalCardPanel(sessionId: string): HTMLElement {
       if (context) rescueCaption.textContent =
         `Chat de resgate, cadeira ${context.seats.join(', ')} ainda em ${context.sourceTitle} (${context.sourceSessionId.slice(0, 8)}). Somente o CEO pode transferir após a prova da primeira resposta.`;
     }).catch(() => { rescueCaption.hidden = true; });
-    words.replaceChildren(...next.lines.map((text, index) => el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
+    const nextWordsIdentity = JSON.stringify([next.lines, next.suspiciousLine]);
+    if (wordsIdentity !== nextWordsIdentity) {
+      words.replaceChildren(...next.lines.map((text, index) =>
+        el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
+      wordsIdentity = nextWordsIdentity;
+    }
     const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) || next.humanConsentFiled===true ||
       next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
     const requiresCeo=next.route==='held'||next.suspicious===true;
+    // Normal cards have exactly two action buttons; the native CEO button is
+    // inserted only for a held/suspicious card, never hidden as a third option.
+    if (requiresCeo) {
+      if (next.allow && !actions.contains(confirmHeld)) actions.replaceChildren(deny, confirmHeld);
+      if (!next.allow && actions.childElementCount !== 1) actions.replaceChildren(deny);
+    } else if (!actions.contains(allow)) actions.replaceChildren(deny, allow);
     deny.disabled = pending;
     allow.disabled = pending || !next.allow || requiresCeo;
     allow.hidden = requiresCeo;
@@ -5728,19 +5777,12 @@ function approvalCardPanel(sessionId: string): HTMLElement {
       blanketStatus.textContent = grant ? t('Temporary approval saved. Every new card is checked again.') : '';
     }).catch(() => { blanketStatus.textContent = t('Temporary approval storage is unavailable.'); });
   };
-  const refresh = async (): Promise<ApprovalCardView | null> => {
-    const request = ++refreshGeneration;
-    const reply = await api.approvalCard(sessionId);
-    const next = reply.ok ? reply.data : null;
-    if (request !== refreshGeneration) return card;
-    if (panel.isConnected || next) show(next);
-    return next;
-  };
-  panel.addEventListener('chatmarks:approval-refresh', () => { void refresh(); });
+  const refresh = async (): Promise<ApprovalCardView | null> =>
+    (await refreshAll()).find(next => next.id === initial.id) ?? null;
   const answer = async (choice: 'allow' | 'deny'): Promise<void> => {
     if (!card) return;
     if (choice === 'allow' && card.suspicious) return;
-    const submittedId=card.id;
+    const submittedId=initial.id;
     if (submittedCardIds.has(submittedId)) return;
     deny.disabled = allow.disabled = true;
     const reply = await api.answerApproval(sessionId, submittedId, choice);
@@ -5808,16 +5850,127 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   timedGrant.addEventListener('click', () => void createGrant('four-hours'));
   persistentGrant.addEventListener('click', () => void createGrant('four-hours', true));
   seatGrant.addEventListener('click', () => void createGrant('seat'));
-  void refresh();
-  return panel;
+  show(initial);
+  return { element: panel, current: () => card, show };
 }
 
 /** A stable revocation surface independent of approval-card timeline rows. */
 let approvalGrantsRefresh: (() => void) | null = null;
 function refreshApprovalGrantsManager(): void { approvalGrantsRefresh?.(); }
 
+/** Provider cards with no uniquely attributed session still require the CEO's native consent. */
+function paintUnattributedApprovalCards(host: HTMLElement): void {
+  let section = document.getElementById('unattributedApprovalCards');
+  if (!section) {
+    section = el('section', 'unattributed-approval-cards');
+    section.id = 'unattributedApprovalCards';
+    section.hidden = true;
+    section.append(el('h3', '', () => t('Unattributed approval cards')));
+    host.prepend(section);
+    const owner = section;
+    const entries = new Map<string, { element: HTMLElement; update: (card: ApprovalCardView) => void }>();
+    let reading = false;
+    let dirty = false;
+    const refresh = (): void => {
+      // Session-list repaints can arrive faster than IPC. Keep one read in
+      // flight instead of invalidating every response while the chat streams.
+      if (reading) { dirty = true; return; }
+      reading = true;
+      void api.unattributedApprovalCards().then(reply => {
+        if (!reply.ok || !owner.isConnected) return;
+        const live = new Map<string, { conversationId: string; card: ApprovalCardView }>();
+        for (const group of reply.data) for (const card of group.cards) {
+          const key = JSON.stringify([group.conversationId, card.id]);
+          if (!live.has(key)) live.set(key, { conversationId: group.conversationId, card });
+        }
+        for (const [key, entry] of entries) {
+          if (!live.has(key)) { entry.element.remove(); entries.delete(key); }
+        }
+        for (const [key, { conversationId, card }] of live) {
+          let entry = entries.get(key);
+          if (!entry) {
+            const element = el('div', 'approval-card');
+            element.dataset.cardId = card.id;
+            element.dataset.conversationId = conversationId;
+            const words = el('div', 'approval-card-words');
+            const actions = el('div', 'approval-card-actions');
+            const denial = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
+            const confirm = el('button', 'btn btn-solid is-primary', () => t('Allow (I confirm)')) as HTMLButtonElement;
+            denial.type = confirm.type = 'button';
+            confirm.dataset.ceoHeldConfirm = 'true';
+            confirm.dataset.conversationId = conversationId;
+            confirm.dataset.cardId = card.id;
+            const status = el('p', 'approval-card-status');
+            const pending = new Set<string>();
+            const filed = new Set<string>();
+            let latest = card;
+            let wordsIdentity = '';
+            const update = (next: ApprovalCardView): void => {
+              latest = next;
+              const nextWordsIdentity = JSON.stringify([next.lines, next.suspiciousLine]);
+              if (wordsIdentity !== nextWordsIdentity) {
+                words.replaceChildren(...next.lines.map((line, index) =>
+                  el(index === next.suspiciousLine ? 'mark' : 'span', '', line)));
+                wordsIdentity = nextWordsIdentity;
+              }
+              const blocked = pending.has(next.id) || filed.has(next.id) ||
+                next.humanConsentFiled === true || next.awaitingConfirmation === true ||
+                (next.answer !== null && next.answer.outcome === null);
+              denial.disabled = blocked;
+              confirm.disabled = blocked || !next.allow;
+              if (next.allow) {
+                if (!actions.contains(confirm)) actions.replaceChildren(denial, confirm);
+              } else if (actions.contains(confirm)) actions.replaceChildren(denial);
+              status.textContent = blocked ? t('Your decision was recorded; waiting for ChatGPT confirmation. The same card will not be approved again.') :
+                !next.allow ? t('ChatGPT disabled Allow on this card. Only Deny is available.') :
+                t('Approval reserved for the CEO: check the reason and text, then confirm in the native dialog.');
+            };
+            confirm.addEventListener('click', event => {
+              if (!event.isTrusted || latest.id !== confirm.dataset.cardId) return;
+              pending.add(latest.id);
+              update(latest);
+              // Preload captures the trusted event and opens the native dialog; no renderer Allow API.
+            });
+            confirm.addEventListener('ceo-held-result', event => {
+              const result = (event as CustomEvent<{ cardId: string; ok: boolean }>).detail;
+              if (result?.cardId !== card.id) return;
+              pending.delete(card.id);
+              if (result.ok) filed.add(card.id);
+              update(latest);
+            });
+            denial.addEventListener('click', () => {
+              if (pending.has(card.id) || filed.has(card.id)) return;
+              pending.add(card.id);
+              update(latest);
+              void api.denyUnattributedApproval(conversationId, card.id).then(reply => {
+                if (reply.ok && reply.data.ok) filed.add(card.id);
+              }).catch(() => undefined).finally(() => {
+                pending.delete(card.id);
+                update(latest);
+                refresh();
+              });
+            });
+            element.append(words, actions, status);
+            entry = { element, update };
+            entries.set(key, entry);
+            owner.append(element);
+          }
+          entry.update(card);
+        }
+        owner.hidden = entries.size === 0;
+      }).catch(() => undefined).finally(() => {
+        reading = false;
+        if (dirty) { dirty = false; refresh(); }
+      });
+    };
+    owner.addEventListener('chatmarks:approval-refresh', refresh);
+  }
+  section.dispatchEvent(new Event('chatmarks:approval-refresh'));
+}
+
 function paintApprovalGrantsManager(): void {
   const host = $('timelineContent');
+  paintUnattributedApprovalCards(host);
   let manager = document.getElementById('approvalBlanketManager') as HTMLDetailsElement | null;
   if (!manager) {
     manager = document.createElement('details');
@@ -5875,12 +6028,14 @@ function paintApprovalGrantsManager(): void {
   // even when their own temporary worker tabs are off-screen.
   let workersPanel=document.getElementById('originWorkerApprovals') as HTMLElement|null;
   if(!workersPanel){workersPanel=el('section','origin-worker-approvals');workersPanel.id='originWorkerApprovals';host.prepend(workersPanel);}
-  const workers=approvalNotices.filter(row=>{
+  const workerNotices=approvalNotices.filter(row=>{
     const session=sessions.find(s=>s.id===row.sessionId&&s.conversationId===row.conversationId);
     return session?.origin?.kind==='worker'&&session.origin.fromSessionId===selectedId&&approvalChats.has(row.conversationId);
   });
+  const workers=workerNotices.filter((worker,index,all)=>all.findIndex(other=>
+    other.sessionId===worker.sessionId&&other.conversationId===worker.conversationId)===index);
   const signature=JSON.stringify([selectedId,...workers.map(w=>[w.sessionId,w.conversationId])]);
-  const cardSignature=JSON.stringify(workers.map(w=>w.cardId));
+  const cardSignature=JSON.stringify(workerNotices.map(w=>[w.sessionId,w.cardId]));
   workersPanel.hidden=workers.length===0;
   if(workersPanel.dataset.signature!==signature){
     workersPanel.dataset.signature=signature;workersPanel.replaceChildren();
@@ -5906,7 +6061,7 @@ function paintApprovalGrantsManager(): void {
     }
   } else if(workersPanel.dataset.cardSignature!==cardSignature){
     workersPanel.dataset.cardSignature=cardSignature;
-    workersPanel.querySelectorAll('.approval-card').forEach(panel=>
+    workersPanel.querySelectorAll('.approval-card-list').forEach(panel=>
       panel.dispatchEvent(new Event('chatmarks:approval-refresh')));
   }
   const current = selectedId && sessions.find(row => row.id === selectedId)?.conversationId;

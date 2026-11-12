@@ -1002,6 +1002,41 @@ it('native held-card consent requires the exact frame, live card and CEO dialog;
   approval.resetApprovalWaits();
 });
 
+it('shows two unseated cards and permits native consent only for the chosen cardId',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  approval.resetApprovalWaits();
+  const conversationId='22222222-2222-4222-8222-222222222222';
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const event={sender:contents,senderFrame:frame};
+  const invoke=(channel:string,payload:unknown,eventValue:unknown=event)=>
+    handlers.get(channel)!(eventValue,payload) as Promise<any>;
+  const first={id:'native-unseated-a',lines:['Exact worker request'],raw:'Exact worker request',allow:true,complete:false};
+  const second={...first,id:'native-unseated-b'};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={
+    record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}
+  };
+  await approval.noteApprovalCards(conversationId,true,null,deps,Date.now(),[first,second]);
+  approval.routeApprovalCard(conversationId,first.id,'held',deps,Date.now(),'no_session');
+  approval.routeApprovalCard(conversationId,second.id,'held',deps,Date.now(),'no_session');
+  const groups=await invoke('sessions:unattributedApprovalCards',undefined);
+  expect(groups).toMatchObject({ok:true,data:expect.arrayContaining([{
+    conversationId,cards:expect.arrayContaining([
+      expect.objectContaining({id:first.id}),expect.objectContaining({id:second.id})
+    ])
+  }])});
+  expect((await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id},
+    {sender:contents,senderFrame:{}})).ok).toBe(false);
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
+  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({response:1} as never);
+  expect(await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id}))
+    .toMatchObject({ok:true,data:{filed:true}});
+  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:second.id,choice:'allow'});
+  expect(approval.approvalCardsView(conversationId).find(card=>card.id===first.id)?.answer).toBeNull();
+  expect((await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id})).ok).toBe(false);
+  approval.resetApprovalWaits();
+});
+
 it('requires isolated-frame native CEO consent before closing one old ambiguous Resume, preserving its Send fence', async () => {
   const tx = await import('../src/main/session/continuation.js');
   const conversationId = 'f1f1f1f1-1111-4111-8111-111111111111';

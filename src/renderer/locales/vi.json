@@ -1,4 +1,10 @@
 {
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — xử lý phiếu cũ (CEO)",
+  "Close this ticket without knowing whether ChatGPT received the briefing?": "Đóng phiếu này khi chưa biết ChatGPT đã nhận bản tóm tắt bàn giao chưa?",
+  "Keep blocked": "Giữ chặn",
+  "Close (I accept the risk)": "Đóng (tôi chấp nhận rủi ro)",
+  "Resolve old ticket (CEO)": "Xử lý phiếu cũ (CEO)",
+  "Unattributed approval cards": "Thẻ phê duyệt chưa gắn với phiên",
   "Authorize Company project": "Ủy quyền dự án Company",
   "Approve everything for the Company (4h)?": "Phê duyệt mọi thứ cho Company (4 giờ)?",
   "Approve everything in the Company project (4h)?": "Phê duyệt mọi thứ trong dự án Company (4 giờ)?",
