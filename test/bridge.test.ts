@@ -10921,8 +10921,17 @@ describe('unattributed activity recovery', () => {
       const startedAt = Date.now(), deadline = startedAt + 300_000;
       await vi.advanceTimersByTimeAsync(60_000);
       const batch = await maintenanceBatch();
-      expect(batch).toHaveLength(3);
+      // The shared history budget permits two immediate reloads. The third
+      // candidate remains owned and must become eligible after token refill.
+      expect(batch).toHaveLength(2);
+      expect(new Set(batch.map(repair => repair.conversationId)).size).toBe(2);
       for (const repair of batch) await maintenanceBatch(repair.token, 'reloaded');
+      await vi.advanceTimersByTimeAsync(20_000);
+      const deferred = await maintenanceBatch();
+      expect(deferred).toHaveLength(1);
+      expect(deferred[0]?.conversationId).toBe([PRIME, WORKER, OTHER].find(chat =>
+        !batch.some(repair => repair.conversationId === chat)));
+      await maintenanceBatch(deferred[0]!.token, 'reloaded');
       for (const id of ids) expect((await sessionControlsFor(id)).recovery).toEqual([{ kind: 'unattributed-wait', deadline }]);
       // The retry's existing eligibility remains unchanged; this is a UI watch.
       expect(unattributedRepairEta(Date.now(), 'five-minute-cohort-request')).toBeNull();
@@ -11407,7 +11416,18 @@ describe('unattributed activity recovery', () => {
       }
       await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
       await wake;
-      expect((await maintenanceBatch()).map(row => row.conversationId).sort()).toEqual(chats.sort());
+      const first = await maintenanceBatch();
+      expect(first.map(row => row.conversationId).sort()).toEqual(chats.slice(0, 2).sort());
+      if (count === 3) {
+        // The third suspect is not lost or dispatched outside the 2/20s budget.
+        const refillWake = once(socket, 'message');
+        await vi.advanceTimersByTimeAsync(20_000);
+        const [notice] = await refillWake;
+        expect(notice.toString()).toBe('wake');
+        const later = await maintenanceBatch();
+        expect(later.map(row => row.conversationId)).toEqual([chats[2]]);
+        expect(later[0]!.token).toBeTruthy();
+      }
     } finally {
       socket?.terminate();
       vi.useRealTimers();
@@ -14069,6 +14089,9 @@ describe('unattributed activity recovery', () => {
   });
 
   it('says a recovered answer is being waited for instead of a failed reload, and still retries after it', async () => {
+    const initialNow = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
     await pair();
     await events(PRIME, [openTurn('answering-again'), { kind: 'chat_error', time: Date.now(),
       text: 'Connection interrupted', recoverable: true }]);
@@ -14091,6 +14114,10 @@ describe('unattributed activity recovery', () => {
     expect(lines('is answering again') - waitingBefore).toBe(1);
     expect(lines('reported failed assistant-error recovery') - failedBefore).toBe(0);
     // A real failure afterwards still says so, with the page's reason.
+    expect(handout).toBeNull();
+    clock.mockReturnValue(initialNow + 20_001);
+    handout = await maintenance();
+    expect(handout?.reason).toBe('assistant-error');
     expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
     await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=changed-progress%3Aapp-progress`);
     // The exact cause, in words (#1086): ten refusals in a row used to say only "the page changed".
@@ -14099,10 +14126,12 @@ describe('unattributed activity recovery', () => {
       'the answer made progress (the app recorded a status note))'))).toBe(true);
     expect(await rows()).toEqual(['Reload failed while recovering an interrupted response; will retry.']);
     // A detail the app does not know is dropped, never echoed into the log.
+    clock.mockReturnValue(initialNow + 40_002);
     handout = await maintenance();
     expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
     await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=%3Cscript%3E`);
     expect(getLog().at(-1)!.message).toMatch(/\(reloaded: the page changed before the action\)$/);
+    } finally { clock.mockRestore(); }
   });
 
   it('preserves a recovered assistant-error page without spending a later reload on the same question', async () => {

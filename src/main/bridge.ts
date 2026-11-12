@@ -9344,6 +9344,12 @@ function armSilenceSweep(now = Date.now()): void {
     }
     if (repair.notBefore > now) earliest = Math.min(earliest, repair.notBefore);
   }
+  // A governor-denied browser repair remains owned and queued. Reuse this
+  // existing deadline timer to notify the extension at token refill; otherwise
+  // the third chat waits for an unrelated /status poll, defeating the budget.
+  for (const repair of repairsInFlight.values())
+    if (repair.state === 'queued' && repair.governorRetryAt !== undefined)
+      earliest = Math.min(earliest, Math.max(now + 1, repair.governorRetryAt));
   if (!Number.isFinite(earliest)) {
     if (silenceTimer) clearTimeout(silenceTimer);
     silenceTimer = null;
@@ -9365,6 +9371,14 @@ function armSilenceSweep(now = Date.now()): void {
       // the resulting queue implies for a worker's slot remains the full sweep's business.
       void inspectSilentChats(Date.now()).then((pass) => {
       wakeDueProviderDeferredRecovery(Date.now());
+      let governorDue = false;
+      for (const repair of repairsInFlight.values()) {
+        if (repair.state !== 'queued' || repair.governorRetryAt === undefined ||
+            repair.governorRetryAt > Date.now()) continue;
+        repair.governorRetryAt = undefined;
+        governorDue = true;
+      }
+      if (governorDue) wakeBrowserWork();
       if (pendingContinuations().some(entry => entry.openingRetryAt !== null &&
           entry.openingFailures < RESUME_OPEN_MAX_ATTEMPTS && entry.openingRetryAt <= Date.now()) ||
           [...compactionWatch.values()].some(watch => watch.phase === 'opening' &&
@@ -9637,6 +9651,8 @@ interface Repair {
   reason: 'unattributed' | 'assistant-error' | 'no-tab' | 'silence' | 'goal' | 'compaction' | 'stalled';
   /** Cooldown boundary. The browser is never asked before this instant. */
   notBefore: number;
+  /** The existing silence sweep wakes the extension when the global bucket refills. */
+  governorRetryAt?: number;
   /**
    * Names this exact handout, and is what a receipt has to quote to be believed.
    *
@@ -12668,12 +12684,15 @@ async function takePendingRepairs(
           const admission = historyGovernor.admit(conversationId);
           if (!admission.ok) {
             repair.notBefore = Math.max(repair.notBefore, admission.retryAt);
+            repair.governorRetryAt = admission.retryAt;
             repair.state = 'queued';
             repair.token = '';
+            armSilenceSweep();
             continue;
           }
           admission.release();
         }
+        repair.governorRetryAt = undefined;
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
