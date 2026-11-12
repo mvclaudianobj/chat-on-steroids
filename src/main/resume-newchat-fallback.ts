@@ -71,20 +71,27 @@ function inputId(token: string): string {
   const hex = createHash('sha256').update(`chatmarks-resume-newchat:${token}`).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
+async function savedBrowserOrigins(): Promise<Array<{ token: string; browserId: string }>> {
+  if (!originBindings) {
+    const saved = await readDurable<{ version: 1; entries: Array<{ token: string; browserId: string }> }>(ORIGIN_KEY);
+    originBindings = saved?.version === 1 && Array.isArray(saved.entries)
+      ? saved.entries.filter(row => !!row && typeof row.token === 'string' &&
+          typeof row.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(row.browserId)).slice(-512) : [];
+  }
+  return originBindings;
+}
 /** Capture the initiating page's browser identity before acknowledging the
  * saved handoff. The ordinary command WAL retires its last ticket on failure;
  * that must not erase account/profile custody across an app restart. */
 export function persistResumeSourceBrowser(token: string, browserId: string | null): Promise<void> {
   if (!browserId || !/^[a-z0-9]{16,64}$/.test(browserId)) return Promise.resolve();
   return serialize(async () => {
-    if (!originBindings) {
-      const saved = await readDurable<{ version: 1; entries: Array<{ token: string; browserId: string }> }>(ORIGIN_KEY);
-      originBindings = saved?.version === 1 && Array.isArray(saved.entries)
-        ? saved.entries.filter(row => !!row && typeof row.token === 'string' &&
-            typeof row.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(row.browserId)).slice(-512) : [];
-    }
-    originBindings = [...originBindings.filter(row => row.token !== token), { token, browserId }].slice(-512);
-    await writeDurableNow(ORIGIN_KEY, { version: 1, entries: originBindings });
+    const saved = await savedBrowserOrigins();
+    const next = [...saved.filter(row => row.token !== token), { token, browserId }].slice(-512);
+    // The process cache must not claim browser ownership that never crossed
+    // the durable write. On fsync failure retain the previous verified ledger.
+    await writeDurableNow(ORIGIN_KEY, { version: 1, entries: next });
+    originBindings = next;
   });
 }
 
@@ -92,13 +99,7 @@ export async function readResumeSourceBrowser(token: string): Promise<string | n
   // Coordinate with an in-flight capture and do not infer a browser from
   // settings, another page, a URL, or the newest extension build.
   await writes;
-  if (!originBindings) {
-    const saved = await readDurable<{ version: 1; entries: Array<{ token: string; browserId: string }> }>(ORIGIN_KEY);
-    originBindings = saved?.version === 1 && Array.isArray(saved.entries)
-      ? saved.entries.filter(row => !!row && typeof row.token === 'string' &&
-          typeof row.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(row.browserId)).slice(-512) : [];
-  }
-  return originBindings.find(row => row.token === token)?.browserId ?? null;
+  return (await savedBrowserOrigins()).find(row => row.token === token)?.browserId ?? null;
 }
 /** A durable reservation already owns this failed ticket's one New chat. */
 export async function resumeNewChatFallbackReserved(token: string): Promise<boolean> {
@@ -387,6 +388,10 @@ export function startResumeNewChatFallback(sourceSessionId: string, sourceConver
     // The settings-selected browser is not authority for A's ChatGPT account.
     // If the originating page was never identified, do not deliver its brief.
     if (!sourceBrowserId || !/^[a-z0-9]{16,64}$/.test(sourceBrowserId)) return false;
+    // Even an internal caller cannot introduce a guessed browser into the
+    // durable outbox. The token→browserId must already have crossed fsync.
+    const verified = (await savedBrowserOrigins()).find(row => row.token === failedToken)?.browserId;
+    if (verified !== sourceBrowserId) return false;
     const jobs = await load();
     await releaseOrphanedReservations(jobs);
     const existing = jobs.find(job => job.failedToken === failedToken);

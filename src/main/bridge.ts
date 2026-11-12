@@ -276,6 +276,7 @@ import {
   continuationForSession,
   failedResumeForSession,
   failedResumesAwaitingRecreation,
+  preSendAbandonRescuable,
   recreationSourceQuiet,
   pendingContinuations,
   supersededSourceConversations,
@@ -788,6 +789,11 @@ function resumeBrowser(home: string | null = null, requester: string | null = nu
   const sourceRequester = !!requester && holders.includes(requester);
   if (sourceRequester && !owned.some(([id]) => id === requester)) return null;
   if (!sourceRequester && holders.some(id => !eligible.some(([eligibleId]) => eligibleId === id))) return null;
+  // Several browser profiles can report the same conversation URL. The
+  // newest/first observed holder is NOT evidence of the source account.
+  // Only the source page's explicit browser identity may disambiguate A.
+  if (!sourceRequester && home && holders.length > 1) return null;
+  if (!sourceRequester && !home && owned.length > 1) return null;
   const first = sourceRequester ? owned.find(([id]) => id === requester) :
     (home && !holders.length ? undefined : owned[0]);
   if (holders.length && !first) return null;
@@ -7938,8 +7944,7 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
       entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && entry.destinationSend.state === 'not-attempted',
     canRecreate: entry.destinationSend.state === 'not-attempted' &&
       (entry.state === 'aborted'
-        ? !entry.recreatedFrom && !!entry.handoffId && (entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS ||
-          (entry.openingFailures >= 1 && !!entry.error?.includes('the browser could not start the chat')))
+        ? !entry.recreatedFrom && preSendAbandonRescuable(entry)
         : entry.state === 'awaiting-summary' || entry.state === 'awaiting-chat')
   };
 }
@@ -7949,15 +7954,14 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
 export async function recreateFailedResume(sessionId: string, failedToken: string,
   automatic = false): Promise<boolean> {
   const failed = continuationByToken(failedToken);
-  if (!failed || failed.sessionId !== sessionId || failed.state !== 'aborted' ||
-      !(failed.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS || (failed.openingFailures >= 1 && !!failed.error?.includes('the browser could not start the chat'))) ||
-      !failed.handoffId ||
-      failed.destinationSend.state !== 'not-attempted' ||
+  if (!failed || failed.sessionId !== sessionId || !preSendAbandonRescuable(failed) ||
       (automatic && failed.recreatedFrom)) return false;
+  const handoffId = failed.handoffId;
+  if (!handoffId) return false;
   const session = await getSession(sessionId);
   if (!session || session.conversationId !== failed.from || session.archivedAt ||
-      session.lastHandoffId !== failed.handoffId) return false;
-  if (!await recreationSourceQuiet(sessionId, failed.from, failed.handoffId)) {
+      session.lastHandoffId !== handoffId) return false;
+  if (!await recreationSourceQuiet(sessionId, failed.from, handoffId)) {
     logWarn(`bridge: resume ${failed.token.slice(0, 8)} cannot recreate while source has an active turn or newer activity`);
     return false;
   }
@@ -7965,15 +7969,39 @@ export async function recreateFailedResume(sessionId: string, failedToken: strin
   // proven New chat with first message route. Starting another native ticket
   // would reproduce the broken pickup; only the outbox input ID grants this
   // single rescue. A remains in place until B has a recorded complete answer.
-  const sourceBrowserId = resumeSourceBrowserByToken.get(failedToken) ??
-    await readResumeSourceBrowser(failedToken);
-  const started = await startResumeNewChatFallback(sessionId, failed.from, failed.handoffId, failedToken,
+  const sourceBrowserId = await provenRescueSourceBrowser(sessionId, failedToken, failed.from);
+  if (!sourceBrowserId) return false;
+  const started = await startResumeNewChatFallback(sessionId, failed.from, handoffId, failedToken,
     sourceBrowserId);
-  if (started) logWarn(`bridge: resume ${failed.token.slice(0, 8)} queued its one outbox-backed new chat after two missing pickups`);
+  if (started) logWarn(`bridge: resume ${failed.token.slice(0, 8)} queued its one outbox-backed new chat after its pickup ended before anything was sent`);
   return started;
 }
 
 let failedResumeRescueSweep: Promise<void> | null = null;
+/** Missing durable browser affinity is NOT permission to choose whichever
+ * profile currently reports A's URL. Preserve the original ticket/outbox and
+ * explain why automatic rescue must wait for a proven source identity. */
+const rescueOriginRefusals = new Set<string>();
+async function provenRescueSourceBrowser(sessionId: string, token: string, from: string): Promise<string | null> {
+  const durable = await readResumeSourceBrowser(token);
+  const inProcess = resumeSourceBrowserByToken.get(token);
+  if (durable && (!inProcess || inProcess === durable)) return durable;
+  if (!rescueOriginRefusals.has(token)) {
+    rescueOriginRefusals.add(token);
+    const conflicting = !!durable && !!inProcess && durable !== inProcess;
+    const profiles = chatHolders(from).length;
+    const detail = conflicting
+      ? 'As identidades do navegador de origem não coincidem com o registro persistido.'
+      : profiles > 1
+        ? 'Mais de um perfil do navegador informa a mesma conversa e a origem não foi comprovada.'
+        : 'O navegador de origem deste Compact & Resume não tem identidade persistida.';
+    const note = `Resgate de Compact & Resume pendente: ${detail} O ticket e o resumo foram preservados; nenhum novo chat foi enviado. Confira o chat A no perfil original antes de tentar novamente.`;
+    logWarn(`bridge: resgate ${token.slice(0, 8)} recusado sem navegador de origem comprovado: ${detail}`);
+    void recordNote(sessionId, note, token).catch(error =>
+      logWarn(`bridge: não foi possível registrar o motivo do bloqueio do resgate ${token.slice(0, 8)}: ${String(error)}`));
+  }
+  return null;
+}
 /** An aborted pre-Send ticket may have become quiet only after its original
  * compaction turn finished. The existing maintenance cadence retries the same
  * saved handoff once it is safe; no third browser ticket or second B is opened. */
@@ -7982,14 +8010,8 @@ async function rescueAutomaticOpeningThroughNewChat(entry: { token: string; sess
   const session = await getSession(entry.sessionId);
   const handoffId = entry.handoffId ?? session?.lastHandoffId ?? null;
   if (!session || session.conversationId !== entry.from || !handoffId || session.lastHandoffId !== handoffId) return false;
-  // The extension that serves the source chat is the one its account belongs to; an automatic ticket may never have
-  // had its source browser recorded, so ask which extension currently holds that conversation.
-  const sourceBrowserId = resumeSourceBrowserByToken.get(entry.token) ?? await readResumeSourceBrowser(entry.token) ??
-    resumeBrowser(entry.from, null)?.browserId ?? null;
-  if (!sourceBrowserId) {
-    logInfo(`bridge: compaction ticket ${entry.token.slice(0, 8)} cannot rescue its briefing: no extension is known to hold the source chat`);
-    return false;
-  }
+  const sourceBrowserId = await provenRescueSourceBrowser(entry.sessionId, entry.token, entry.from);
+  if (!sourceBrowserId) return false;
   if (!await startResumeNewChatFallback(entry.sessionId, entry.from, handoffId, entry.token, sourceBrowserId)) {
     logInfo(`bridge: compaction ticket ${entry.token.slice(0, 8)} could not queue its briefing as a new chat yet (source not settled, or a rescue already owns it); the hourly retry stays`);
     return false;
@@ -8005,7 +8027,6 @@ export function retryFailedResumeRescues(): Promise<void> {
     for (const failed of failedResumesAwaitingRecreation()) {
       if (await resumeNewChatFallbackReserved(failed.token)) continue;
       if (!await recreationSourceQuiet(failed.sessionId, failed.from, failed.handoffId!)) continue;
-      if (!await readResumeSourceBrowser(failed.token)) continue;
       await recreateFailedResume(failed.sessionId, failed.token, true);
     }
   })();
@@ -14375,6 +14396,7 @@ export function resetBridgeForTests(): void {
   commands = [];
   resetResumeNewChatFallbackForTests();
   resumeSourceBrowserByToken.clear();
+  rescueOriginRefusals.clear();
   commandReceipts = [];
   commandRetirementsAwaitingBroker.clear();
   commandWrites.clear();

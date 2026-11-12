@@ -690,14 +690,26 @@ export function failedResumeForSession(sessionId: string): ContinuationView | nu
 }
 
 /** Startup retries an interrupted automatic recreation only once per original handoff. */
+/**
+ * A ticket that ended before anything was sent (destination "not-attempted") can be recreated as one outbox
+ * new chat whatever made it give up: pages that never picked it up, a page that could not enter the Project,
+ * a page that claimed it and never reported, or a plain timeout. A ticket whose page may already have
+ * sent the brief ("dispatched-unresolved") is never rescued here: a second chat could duplicate it.
+ */
+const PRE_SEND_ABANDON = /browser never picked up the saved handoff|the browser could not start the chat|did not report back in time|took too long and was given up on|no page picked this command up/;
+export function preSendAbandonRescuable(entry: { state: string; error: string | null; openingFailures: number;
+  handoffId: string | null; destinationSend: { state: string } }): boolean {
+  if (entry.state !== 'aborted' || !entry.handoffId || entry.destinationSend.state !== 'not-attempted') return false;
+  const error = entry.error ?? '';
+  if (!PRE_SEND_ABANDON.test(error)) return false;
+  // Two missing pickups are the proof for "never picked up"; every other reason already ended the attempt.
+  return !error.includes('browser never picked up the saved handoff') || entry.openingFailures >= 2;
+}
+
 export function failedResumesAwaitingRecreation(): ContinuationView[] {
   sweep();
   return [...byToken.values()].filter(entry =>
-    entry.state === 'aborted' && !entry.recreatedFrom && !!entry.handoffId &&
-    entry.destinationSend.state === 'not-attempted' &&
-    // Two missing pickups, or one page that proved nothing was sent (the Project could not be entered).
-    ((entry.openingFailures >= 2 && !!entry.error?.includes('browser never picked up the saved handoff')) ||
-      (entry.openingFailures >= 1 && !!entry.error?.includes('the browser could not start the chat'))) &&
+    !entry.recreatedFrom && preSendAbandonRescuable(entry) &&
     !principalUnknown(entry) &&
     ![...byToken.values()].some(other => other.sessionId === entry.sessionId &&
       (isOpen(other) || other.recreatedFrom === entry.token))).map(view);

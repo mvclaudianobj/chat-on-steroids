@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   durables: new Map<string, unknown>(),
+  failOriginWrite: false,
   source: { id: 'source-session', conversationId: 'chat-A', lastHandoffId: 'handoff-1',
     title: 'Original title', projectId: '12345678-1234-4234-8234-123456789abc', archivedAt: undefined as number | undefined },
   destination: null as null | { id: string; conversationId: string | null; projectId: string | null; archivedAt?: number },
@@ -29,7 +30,11 @@ const state = vi.hoisted(() => ({
 
 vi.mock('../src/main/durable.js', () => ({
   readDurable: async (key: string) => state.durables.get(key) ?? null,
-  writeDurableNow: async (key: string, value: unknown) => { state.durables.set(key, structuredClone(value)); }
+  writeDurableNow: async (key: string, value: unknown) => {
+    if (key === 'resume-newchat-browser-origins' && state.failOriginWrite)
+      throw new Error('durable origin fsync refused');
+    state.durables.set(key, structuredClone(value));
+  }
 }));
 vi.mock('../src/main/session/store.js', () => ({
   getSession: async (id: string) => id === state.source.id ? state.source :
@@ -119,6 +124,7 @@ const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResu
 
 beforeEach(() => {
   state.durables.clear();
+  state.failOriginWrite = false;
   state.source.lastHandoffId = 'handoff-1';
   state.source.archivedAt = undefined;
   state.destination = null;
@@ -131,9 +137,28 @@ beforeEach(() => {
   resetResumeNewChatFallbackForTests();
 });
 
-const start = () => startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1', 'failed-token', 'aaaaaaaaaaaaaaaa');
+const start = async () => {
+  await persistResumeSourceBrowser('failed-token', 'aaaaaaaaaaaaaaaa');
+  return startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1', 'failed-token', 'aaaaaaaaaaaaaaaa');
+};
 
 describe('outbox-backed Compact & Resume fallback', () => {
+  it('never treats an origin write rejected before fsync as persisted browser proof', async () => {
+    const id = 'origin-uncommitted';
+    state.failOriginWrite = true;
+    await expect(persistResumeSourceBrowser(id, 'aaaaaaaaaaaaaaaa'))
+      .rejects.toThrow('durable origin fsync refused');
+    state.failOriginWrite = false;
+    // Failed writes must not poison the in-memory ledger: without an fsync,
+    // neither this process nor a restored process may authorize a rescue.
+    expect(await readResumeSourceBrowser(id)).toBeNull();
+    resetResumeNewChatFallbackForTests();
+    expect(await readResumeSourceBrowser(id)).toBeNull();
+    await persistResumeSourceBrowser(id, 'aaaaaaaaaaaaaaaa');
+    expect(await readResumeSourceBrowser(id)).toBe('aaaaaaaaaaaaaaaa');
+    resetResumeNewChatFallbackForTests();
+    expect(await readResumeSourceBrowser(id)).toBe('aaaaaaaaaaaaaaaa');
+  });
   it('persists the exact originating browser across ticket retirement and app restart', async () => {
     const token = 'resume-token-durable';
     const browser = 'aaaaaaaaaaaaaaaa';
@@ -153,6 +178,11 @@ describe('outbox-backed Compact & Resume fallback', () => {
   });
   it('refuses to send the briefing when its originating browser is unknown', async () => {
     expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1', 'failed-token')).toBe(false);
+    expect(state.sent).toEqual([]);
+  });
+  it('refuses a plausible browserId if the failed token has no durable source identity', async () => {
+    expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
+      'failed-token', 'aaaaaaaaaaaaaaaa')).toBe(false);
     expect(state.sent).toEqual([]);
   });
   it('opens a single new chat with exact project, original title and workers preamble, without archiving A on admission', async () => {
@@ -227,9 +257,11 @@ describe('outbox-backed Compact & Resume fallback', () => {
     await reconcileResumeNewChatFallback(id, 'chat-B');
     state.quiet = true;
     state.source.lastHandoffId = 'newer-handoff';
+    await persistResumeSourceBrowser('another-failed-token', 'aaaaaaaaaaaaaaaa');
     expect(await startResumeNewChatFallback('source-session', 'chat-A', 'newer-handoff',
       'another-failed-token', 'aaaaaaaaaaaaaaaa')).toBe(false);
     resetResumeNewChatFallbackForTests();
+    await persistResumeSourceBrowser('third-failed-token', 'aaaaaaaaaaaaaaaa');
     expect(await startResumeNewChatFallback('source-session', 'chat-A', 'newer-handoff',
       'third-failed-token', 'aaaaaaaaaaaaaaaa')).toBe(false);
     expect(state.sent).toHaveLength(1);
@@ -237,6 +269,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
 
   it('offers B only to the original browser and withdraws permission when A receives new user activity', async () => {
     const sourceBrowser = 'aaaaaaaaaaaaaaaa';
+    await persistResumeSourceBrowser('failed-token', sourceBrowser);
     expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1', 'failed-token', sourceBrowser)).toBe(true);
     const id = String(state.sent[0]?.id);
     expect(await resumeNewChatBrowserAllowed(id, 'bbbbbbbbbbbbbbbb')).toBe(false);
@@ -526,6 +559,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
   });
   it('expires an orphaned reservation after restart without freeing any claimed outbox input', async () => {
     const now = Date.now();
+    await persistResumeSourceBrowser('orphaned-token', 'aaaaaaaaaaaaaaaa');
     state.durables.set('resume-newchat-fallback', { version: 1, jobs: [{
       sourceSessionId: 'source-session', sourceConversationId: 'chat-A', handoffId: 'handoff-1',
       failedToken: 'orphaned-token', inputId: 'orphaned-input', projectId: state.source.projectId,
@@ -538,6 +572,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
       await recoverResumeNewChatFallback();
       state.quiet = true;
       expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+      await persistResumeSourceBrowser('new-after-expired-reservation', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'new-after-expired-reservation', 'aaaaaaaaaaaaaaaa')).toBe(false);
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
@@ -550,6 +585,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
   });
   it('reclaims a stuck orphan reservation during live retries, retaining the same B and ticket identity', async () => {
     const now = Date.now();
+    await persistResumeSourceBrowser('stuck-live-token', 'aaaaaaaaaaaaaaaa');
     state.durables.set('resume-newchat-fallback', { version: 1, jobs: [{
       sourceSessionId: 'source-session', sourceConversationId: 'chat-A', handoffId: 'handoff-1',
       failedToken: 'stuck-live-token', inputId: 'stuck-live-input', projectId: state.source.projectId,
@@ -567,6 +603,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
       expect(state.sent[0]?.id).toBe('stuck-live-input');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'stuck-live-token', 'aaaaaaaaaaaaaaaa')).toBe(true);
+      await persistResumeSourceBrowser('new-third-ticket', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'new-third-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
       expect(state.sent).toHaveLength(1);
@@ -574,6 +611,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
   });
   it('retries the exact failed B outbox row only if the opening was never offered or sent', async () => {
     const now = Date.now();
+    await persistResumeSourceBrowser('failed-before-offer', 'aaaaaaaaaaaaaaaa');
     const inputId = 'never-offered-failed-B';
     state.durables.set('resume-newchat-fallback', { version: 1, jobs: [{
       sourceSessionId: 'source-session', sourceConversationId: 'chat-A', handoffId: 'handoff-1',
@@ -589,6 +627,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'failed-before-offer', 'aaaaaaaaaaaaaaaa')).toBe(true);
       expect(state.sent).toEqual([{ id: inputId, retry: true }]);
+      await persistResumeSourceBrowser('third-ticket', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'third-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
       expect(state.sent).toHaveLength(1);
@@ -608,6 +647,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
     vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
     try {
       expect(await resumeNewChatFallbackReserved('ambiguous-ticket')).toBe(true);
+      await persistResumeSourceBrowser('another-ticket', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'another-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
       expect(state.sent).toHaveLength(0);
@@ -626,6 +666,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
     try {
       resetResumeNewChatFallbackForTests();
       await recoverResumeNewChatFallback();
+      await persistResumeSourceBrowser('different-ticket', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'different-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
     } finally { vi.restoreAllMocks(); }

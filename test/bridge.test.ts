@@ -4885,6 +4885,30 @@ describe('automatic compaction', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.text).toContain('Continue the same work after the Project entry was refused');
   });
+  it('recreates through one outbox new chat when a ticket was given up on by timeout before anything was sent', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac54';
+    const source = await createSession({ conversationId, title: 'Given up by timeout' });
+    await sessionStoreModule.appendEvent(source.id, {
+      time: 1, source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
+    });
+    const ticket = await openContinuationNow(source.id, conversationId, true);
+    expect(await attachSummary(ticket.token,
+      'Continue the same work after the ticket timed out. Preserve all prior work. '.repeat(20))).not.toBeNull();
+    await sessionStoreModule.appendEvent(source.id, {
+      time: 2, source: 'extension', kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed'
+    });
+    const rescue = await import('../src/main/resume-newchat-fallback.js');
+    const bridge = await import('../src/main/bridge.js');
+    const input = await import('../src/main/session/input.js');
+    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
+    expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
+    const before = new Set((await input.listInputs()).map(row => row.id));
+    await bridge.retryFailedResumeRescues();
+    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).toContain('Continue the same work after the ticket timed out');
+  });
   it('retries the one saved New chat rescue after A finishes its own handoff turn', async () => {
     await pair();
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac52';
@@ -9361,6 +9385,100 @@ ${SAMPLE_BRIEF}` }
     const poll = async (browser: string, open: string[]) =>
       (await request('POST', '/status', { body: { openConversations: open }, browser, host: 'browser' })).body;
 
+    it('refuses to elect either source profile for an unpinned resume when both report A', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b81';
+      const { sessionId, token } = await compactedSession(home, 'same chat shown in two profiles');
+      await poll(holder, [home]);
+      await poll(other, [home]); // This browser is newer, but that proves no ownership.
+      const command = queueResume(sessionId, token)!;
+      expect((await poll(holder, [home])).placement).toBeNull();
+      expect((await poll(other, [home])).placement).toBeNull();
+      expect((await request('POST', '/commands/redeem', {
+        browser: holder, host: 'browser', body: { id: command.id, client: 'ambiguous-1' }
+      })).status).toBe(409);
+      expect((await request('POST', '/commands/redeem', {
+        browser: other, host: 'browser', body: { id: command.id, client: 'ambiguous-2' }
+      })).status).toBe(409);
+      expect(opened).toEqual([]);
+      expect(continuationByToken(token)?.token).toBe(token);
+    });
+
+    it('preserves an aborted pre-Send ticket with two source profiles but no durable browser origin', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b82';
+      await poll(holder, [home]);
+      await poll(other, [home]);
+      const source = await createSession({ conversationId: home, title: 'Resgate sem origem durável' });
+      await sessionStoreModule.appendEvent(source.id, {
+        time: 1, source: 'extension', kind: 'turn_start', turnId: 'handoff-origin', conversationId: home
+      });
+      const ticket = await openContinuationNow(source.id, home, true);
+      expect(await attachSummary(ticket.token,
+        'Preservar o resumo sem escolher um perfil incerto. '.repeat(30))).not.toBeNull();
+      await sessionStoreModule.appendEvent(source.id, {
+        time: 2, source: 'extension', kind: 'turn_end', turnId: 'handoff-origin',
+        conversationId: home, outcome: 'completed'
+      });
+      expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
+      const bridge = await import('../src/main/bridge.js');
+      const input = await import('../src/main/session/input.js');
+      const before = new Set((await input.listInputs()).map(row => row.id));
+      expect(await bridge.recreateFailedResume(source.id, ticket.token, true)).toBe(false);
+      await bridge.retryFailedResumeRescues();
+      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
+      expect(continuationByToken(ticket.token)).toMatchObject({
+        token: ticket.token, state: 'aborted',
+        destinationSend: { state: 'not-attempted' }
+      });
+      expect(getLog().some(entry =>
+        entry.message.includes(`resgate ${ticket.token.slice(0, 8)} recusado`) &&
+        entry.message.includes('Mais de um perfil'))).toBe(true);
+      await vi.waitFor(async () => {
+        const notes = await readEvents(source.id, { kinds: ['note'] });
+        expect(notes.some(event => event.kind === 'note' &&
+          event.message.text.includes('Resgate de Compact & Resume pendente') &&
+          event.message.text.includes('nenhum novo chat foi enviado'))).toBe(true);
+      });
+    });
+
+    it('pins the outbox rescue to the persisted source profile even when both report A', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b83';
+      await poll(holder, [home]);
+      await poll(other, [home]); // Deliberately newer than the true source.
+      const source = await createSession({ conversationId: home, title: 'Resgate com origem durável' });
+      await sessionStoreModule.appendEvent(source.id, {
+        time: 1, source: 'extension', kind: 'turn_start', turnId: 'handoff-origin', conversationId: home
+      });
+      const ticket = await openContinuationNow(source.id, home, true);
+      expect(await attachSummary(ticket.token,
+        'Continuar no navegador comprovado, nunca no outro perfil. '.repeat(30))).not.toBeNull();
+      await sessionStoreModule.appendEvent(source.id, {
+        time: 2, source: 'extension', kind: 'turn_end', turnId: 'handoff-origin',
+        conversationId: home, outcome: 'completed'
+      });
+      const fallback = await import('../src/main/resume-newchat-fallback.js');
+      const bridge = await import('../src/main/bridge.js');
+      const input = await import('../src/main/session/input.js');
+      await fallback.persistResumeSourceBrowser(ticket.token, holder);
+      expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
+      const before = new Set((await input.listInputs()).map(row => row.id));
+      expect(await bridge.recreateFailedResume(source.id, ticket.token, true)).toBe(true);
+      const [row] = (await input.listInputs()).filter(entry => !before.has(entry.id));
+      expect(row?.opening).toBe(true);
+      expect(await fallback.resumeNewChatPinnedToBrowser(row!.id, holder)).toBe(true);
+      expect(await fallback.resumeNewChatPinnedToBrowser(row!.id, other)).toBe(false);
+      expect((await poll(other, [home])).inputs.some((entry: { id: string }) => entry.id === row!.id)).toBe(false);
+      expect((await poll(holder, [home])).inputs.some((entry: { id: string }) => entry.id === row!.id)).toBe(true);
+      expect((await request('POST', '/input/claim', { browser: other, host: 'browser',
+        body: { id: row!.id, owner: 'wrong-profile', conversationId: null }
+      })).body.input).toBeNull();
+      expect((await request('POST', '/input/claim', { browser: holder, host: 'browser',
+        body: { id: row!.id, owner: 'source-profile', conversationId: null }
+      })).body.input).toMatchObject({ id: row!.id });
+    });
+
     it('offers a new-chat rescue only to A holder even when built-in Chromium is globally selected', async () => {
       await pair();
       const original = getConfig().ui.chatBrowser;
@@ -9376,6 +9494,8 @@ ${SAMPLE_BRIEF}` }
         const input = await import('../src/main/session/input.js');
         const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
         const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+        await (await import('../src/main/resume-newchat-fallback.js'))
+          .persistResumeSourceBrowser('pinned-rescue-test', holder);
         expect(await startResumeNewChatFallback(source!.id, home,
           capture.body.handoffId, 'pinned-rescue-test', holder)).toBe(true);
         const rows = await input.listInputs();
@@ -9402,6 +9522,8 @@ ${SAMPLE_BRIEF}` }
       const source = await findSessionByConversation(home);
       expect(source).toBeTruthy();
       const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+      await (await import('../src/main/resume-newchat-fallback.js'))
+        .persistResumeSourceBrowser('first-rescue-blocks-third-ticket', holder);
       expect(await startResumeNewChatFallback(source!.id, home, captured.body.handoffId,
         'first-rescue-blocks-third-ticket', holder)).toBe(true);
       await expect(compactSession(source!.id)).rejects.toThrow(/Este chat já foi substituído ou está em resgate pelo novo chat/);
@@ -9432,6 +9554,8 @@ ${SAMPLE_BRIEF}` }
         const input = await import('../src/main/session/input.js');
         const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
         const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+        await (await import('../src/main/resume-newchat-fallback.js'))
+          .persistResumeSourceBrowser('stale-pinned-rescue', holder);
         expect(await startResumeNewChatFallback(source!.id, home, saved.body.handoffId,
           'stale-pinned-rescue', holder)).toBe(true);
         const rescue = (await input.listInputs()).find(row => !earlierInputs.has(row.id) && row.opening && row.text.includes('carry on'))!;
