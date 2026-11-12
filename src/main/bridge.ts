@@ -9347,9 +9347,12 @@ function armSilenceSweep(now = Date.now()): void {
   // A governor-denied browser repair remains owned and queued. Reuse this
   // existing deadline timer to notify the extension at token refill; otherwise
   // the third chat waits for an unrelated /status poll, defeating the budget.
+  let governorDueAt = Number.POSITIVE_INFINITY;
   for (const repair of repairsInFlight.values())
     if (repair.state === 'queued' && repair.governorRetryAt !== undefined)
-      earliest = Math.min(earliest, Math.max(now + 1, repair.governorRetryAt));
+      governorDueAt = Math.min(governorDueAt, Math.max(now + 1, repair.governorRetryAt));
+  const ordinaryDueAt = earliest;
+  earliest = Math.min(earliest, governorDueAt);
   if (!Number.isFinite(earliest)) {
     if (silenceTimer) clearTimeout(silenceTimer);
     silenceTimer = null;
@@ -9364,6 +9367,18 @@ function armSilenceSweep(now = Date.now()): void {
   silenceTimer = setTimeout(
     () => {
       silenceTimer = null;
+      // A bucket refill is a wake-only event. It must not wait for the async
+      // silence ledger sweep: the extension can be sleeping while that read is
+      // pending, and the browser must hear the precise refill deadline.
+      const tickAt = Date.now();
+      let governorDue = false;
+      for (const repair of repairsInFlight.values()) {
+        if (repair.state !== 'queued' || repair.governorRetryAt === undefined ||
+            repair.governorRetryAt > tickAt) continue;
+        repair.governorRetryAt = undefined;
+        governorDue = true;
+      }
+      if (governorDue) wakeBrowserWork();
       // Deliberately the ledger pass alone, not runStaleSwarmSweep(). The maintenance sweep is
       // async and de-duplicated against itself, so a tick that lands while an earlier one is still
       // reading durable state is dropped — and the punctual wake-up would be exactly the tick to
@@ -9371,14 +9386,6 @@ function armSilenceSweep(now = Date.now()): void {
       // the resulting queue implies for a worker's slot remains the full sweep's business.
       void inspectSilentChats(Date.now()).then((pass) => {
       wakeDueProviderDeferredRecovery(Date.now());
-      let governorDue = false;
-      for (const repair of repairsInFlight.values()) {
-        if (repair.state !== 'queued' || repair.governorRetryAt === undefined ||
-            repair.governorRetryAt > Date.now()) continue;
-        repair.governorRetryAt = undefined;
-        governorDue = true;
-      }
-      if (governorDue) wakeBrowserWork();
       if (pendingContinuations().some(entry => entry.openingRetryAt !== null &&
           entry.openingFailures < RESUME_OPEN_MAX_ATTEMPTS && entry.openingRetryAt <= Date.now()) ||
           [...compactionWatch.values()].some(watch => watch.phase === 'opening' &&
@@ -9393,7 +9400,9 @@ function armSilenceSweep(now = Date.now()): void {
       armSilenceSweep();
       }).catch((err: Error) => logWarn(`silence sweep failed: ${err.message}`));
     },
-    Math.max(1, earliest - now + 1)
+    // The history bucket is eligible at retryAt itself. A coincident ordinary
+    // silence deadline still keeps its existing +1 ms expiry fence.
+    Math.max(1, earliest - now + (governorDueAt <= ordinaryDueAt ? 0 : 1))
   );
   silenceTimer.unref?.();
 }

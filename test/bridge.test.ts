@@ -11416,18 +11416,32 @@ describe('unattributed activity recovery', () => {
       }
       await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
       await wake;
-      const first = await maintenanceBatch();
-      expect(first.map(row => row.conversationId).sort()).toEqual(chats.slice(0, 2).sort());
-      if (count === 3) {
-        // The third suspect is not lost or dispatched outside the 2/20s budget.
-        const refillWake = once(socket, 'message');
-        await vi.advanceTimersByTimeAsync(20_000);
-        const [notice] = await refillWake;
-        expect(notice.toString()).toBe('wake');
-        const later = await maintenanceBatch();
-        expect(later.map(row => row.conversationId)).toEqual([chats[2]]);
-        expect(later[0]!.token).toBeTruthy();
-      }
+      // Capture the governor's own refill boundary rather than assuming it
+      // begins after the async HTTP round trip that obtains the handout.
+      const governor = await import('../src/main/history-governor.js');
+      const admissions = count === 3 ? vi.spyOn(governor.historyGovernor, 'admit') : null;
+      try {
+        const first = await maintenanceBatch();
+        expect(first.map(row => row.conversationId).sort()).toEqual(chats.slice(0, 2).sort());
+        if (count === 3) {
+          const retryAt = admissions!.mock.results
+            .map(result => result.value as { ok: boolean; retryAt?: number; reason?: string })
+            .find(result => result?.ok === false && result.reason === 'bucket')?.retryAt;
+          expect(retryAt).toBeTypeOf('number');
+          expect(retryAt!).toBeGreaterThan(Date.now());
+          const wakeAt: number[] = [];
+          const onWake = (bytes: Buffer) => { if (bytes.toString() === 'wake') wakeAt.push(Date.now()); };
+          socket.on('message', onWake);
+          await vi.advanceTimersByTimeAsync(retryAt! - Date.now() - 1);
+          expect(wakeAt.filter(at => at >= retryAt!).length).toBe(0);
+          await vi.advanceTimersByTimeAsync(1);
+          socket.off('message', onWake);
+          expect(wakeAt).toContain(retryAt);
+          const later = await maintenanceBatch();
+          expect(later.map(row => row.conversationId)).toEqual([chats[2]]);
+          expect(later[0]!.token).toBeTruthy();
+        }
+      } finally { admissions?.mockRestore(); }
     } finally {
       socket?.terminate();
       vi.useRealTimers();
