@@ -10187,6 +10187,70 @@ describe('targeted open', () => {
     }
   });
 
+  // Generic pre-Send failures are not Project-entry diagnostics. A browser that
+  // never redeems the command exhausts its two durable leases; it must not run
+  // the old hourly opening loop nor lose the saved brief when source affinity is
+  // proven. This is separate from the three *Project* ACK failures (#1882).
+  it('rescues a non-Project automatic handoff after two missing pickups without hourly extra tabs', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const { sessionId, token } = await automaticCompactedSession(
+        '62626262-7777-4888-8999-aaaaaaaaaaab', 'the non-Project pickup briefing');
+      const rescue = await import('../src/main/resume-newchat-fallback.js');
+      const input = await import('../src/main/session/input.js');
+      await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
+      const before = new Set((await input.listInputs()).map(row => row.id));
+      const first = queueResume(sessionId, token)!;
+      await waitForOpened(1);
+      const source = (await getSession(sessionId))!.conversationId;
+      const commandIds = new Set<string>();
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const active = pendingCommands().find(row => row.what === `resume:${sessionId}`);
+        expect(active).toBeDefined();
+        await waitForOpened(attempt);
+        expect(commandIds.has(active!.id), 'each missing pickup must have its own command identity').toBe(false);
+        commandIds.add(active!.id);
+        if (attempt === 1) expect(active!.id).toBe(first.id);
+        // No Project entry took place: the extension never redeemed the URL.
+        await vi.advanceTimersByTimeAsync(56_000);
+        await vi.waitFor(() => expect(pendingCommands().some(row => row.id === active!.id)).toBe(false));
+        expect(continuationByToken(token)).toMatchObject({
+          openingFailures: attempt, openingRetryLimit: 2,
+          destinationSend: { state: 'not-attempted' }
+        });
+        if (attempt === 1) {
+          expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+          await vi.advanceTimersByTimeAsync(1_001);
+          await sweepStaleSwarm(Date.now());
+          expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
+        }
+      }
+      expect(commandIds.size).toBe(2);
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      expect((await getSession(sessionId))?.conversationId).toBe(source);
+      expect(continuationForSession(sessionId)).toBeNull();
+      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
+      // After the bounded pre-Send failures, the source-proven outbox must
+      // carry exactly the original briefing and remain single-flight.
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      const rescued = (await input.listInputs()).filter(row => !before.has(row.id) && row.opening);
+      expect(rescued).toHaveLength(1);
+      expect(rescued[0]?.text).toContain('the non-Project pickup briefing');
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      expect((await input.listInputs()).filter(row => !before.has(row.id) && row.opening)).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect(opened.filter(url => url.includes('clf=')), 'no third marked native Project/OS tab').toHaveLength(2);
+      expect(getLog().some(row => row.message.includes(token.slice(0, 8)) &&
+        row.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // #1882 (2026-11-02, a user's Windows log): ChatGPT did not open the source Project within a minute
   // while it was limiting that chat's history. The app abandoned the finished brief, and the next
   // automatic try had to write a new one. Nothing was sent, so the brief is kept and opened again.
