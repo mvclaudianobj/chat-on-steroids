@@ -5653,6 +5653,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   // One human Allow per exact card, even while the provider keeps the card mounted.
   const submittedCardIds=new Set<string>();
   const pendingNativeIds=new Set<string>();
+  let refreshGeneration = 0;
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
     card = next;
@@ -5675,6 +5676,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     blanket.hidden = requiresCeo;
     const outcome = next.answer?.outcome;
     if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
+    else if (outcome === 'already_pressed') say(() => t('Este cartão já recebeu sua decisão. Nenhum segundo clique foi enviado.'));
     else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
     else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
     else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
@@ -5711,11 +5713,14 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     }).catch(() => { blanketStatus.textContent = t('Temporary approval storage is unavailable.'); });
   };
   const refresh = async (): Promise<ApprovalCardView | null> => {
+    const request = ++refreshGeneration;
     const reply = await api.approvalCard(sessionId);
     const next = reply.ok ? reply.data : null;
+    if (request !== refreshGeneration) return card;
     if (panel.isConnected || next) show(next);
     return next;
   };
+  panel.addEventListener('chatmarks:approval-refresh', () => { void refresh(); });
   const answer = async (choice: 'allow' | 'deny'): Promise<void> => {
     if (!card) return;
     if (choice === 'allow' && card.suspicious) return;
@@ -5737,6 +5742,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     for (let attempt = 0; attempt < 40 && panel.isConnected; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       const next = await refresh();
+      if (next?.id !== submittedId) return;
       if (hostApprovalAttemptFailed(next)) return;
       if (!next) {
         // Absence can be a successful host answer or a stale/failed read.
@@ -5747,7 +5753,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
         say(() => t('ChatGPT button was pressed, but the approval card is still visible. Confirm in the browser if it does not disappear.'));
       }
     }
-    if (panel.isConnected && card)
+    if (panel.isConnected && card?.id === submittedId)
       say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
   };
   confirmHeld.addEventListener('click',event=>{if(event.isTrusted && card && card.id===confirmHeld.dataset.cardId) {
@@ -5756,8 +5762,9 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     confirmHeld.disabled=true;
   }});
   confirmHeld.addEventListener('ceo-held-result',event=>{
-    const approved=(event as CustomEvent<{ok:boolean}>).detail?.ok===true;
-    const id=confirmHeld.dataset.cardId;
+    const result=(event as CustomEvent<{ok:boolean;cardId:string}>).detail;
+    const approved=result?.ok===true;
+    const id=result?.cardId;
     if(!id)return;
     pendingNativeIds.delete(id);
     if(approved)submittedCardIds.add(id);
@@ -5856,10 +5863,12 @@ function paintApprovalGrantsManager(): void {
     const session=sessions.find(s=>s.id===row.sessionId&&s.conversationId===row.conversationId);
     return session?.origin?.kind==='worker'&&session.origin.fromSessionId===selectedId&&approvalChats.has(row.conversationId);
   });
-  const signature=JSON.stringify([selectedId,...workers.map(w=>[w.sessionId,w.conversationId,w.cardId])]);
+  const signature=JSON.stringify([selectedId,...workers.map(w=>[w.sessionId,w.conversationId])]);
+  const cardSignature=JSON.stringify(workers.map(w=>w.cardId));
   workersPanel.hidden=workers.length===0;
   if(workersPanel.dataset.signature!==signature){
     workersPanel.dataset.signature=signature;workersPanel.replaceChildren();
+    workersPanel.dataset.cardSignature=cardSignature;
     if(workers.length){
       workersPanel.append(el('h3','',()=>t('Pending worker approvals in this main chat')));
       const safeBatch=el('button','btn btn-quiet',()=>t('Approve all worker requests')) as HTMLButtonElement;
@@ -5873,10 +5882,16 @@ function paintApprovalGrantsManager(): void {
       })());
       workersPanel.append(safeBatch);
       for(const worker of workers){
-        workersPanel.append(el('h4','',approvalNoticeName(sessions.find(s=>s.id===worker.sessionId)!)),
+        const row=el('div','origin-worker-approval-row');
+        row.append(el('h4','',approvalNoticeName(sessions.find(s=>s.id===worker.sessionId)!)),
           approvalCardPanel(worker.sessionId));
+        workersPanel.append(row);
       }
     }
+  } else if(workersPanel.dataset.cardSignature!==cardSignature){
+    workersPanel.dataset.cardSignature=cardSignature;
+    workersPanel.querySelectorAll('.approval-card').forEach(panel=>
+      panel.dispatchEvent(new Event('chatmarks:approval-refresh')));
   }
   const current = selectedId && sessions.find(row => row.id === selectedId)?.conversationId;
   manager.hidden = !current;

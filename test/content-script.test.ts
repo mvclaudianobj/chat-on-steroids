@@ -20528,6 +20528,35 @@ describe('one live isolated-world recorder per document', () => {
       .toEqual({ token: stale.token, outcome: 'card_changed' });
   });
 
+  it('never presses a worker approval card twice when a second token arrives for the same cardId', async () => {
+    live = await harness();
+    const card = live.document.createElement('div');
+    card.setAttribute('data-codex-approval-surface', 'true');
+    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
+    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+    live.document.body.append(card);
+    await live.hook.pullActivity();
+    const cardId = live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard?.id;
+    expect(cardId).toBeTruthy();
+    const click = vi.fn(async () => 'not_confirmed');
+    (live.window as any).CLF_DOM.answerApprovalCard = click;
+    const offer = (token: string) => live!.reply.set('activity', () => ({
+      ok: true, data: { approvalAnswer: { token, cardId, choice: 'allow' }, entries: [], stream: [] }
+    }));
+    offer('41111111-2222-4333-8444-555555555555');
+    await live.hook.pullActivity();
+    await settle();
+    expect(click).toHaveBeenCalledTimes(1);
+    offer('51111111-2222-4333-8444-555555555555');
+    await live.hook.pullActivity();
+    await settle();
+    expect(click).toHaveBeenCalledTimes(1);
+    live.reply.delete('activity');
+    await live.hook.pullActivity();
+    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
+      .toEqual({ token: '51111111-2222-4333-8444-555555555555', outcome: 'already_pressed' });
+  });
+
   it.each([false, true])('requires a live Blanket claim before browser Allow once (claim=%s)', async accepted => {
     live = await harness();
     const card = live.document.createElement('div');

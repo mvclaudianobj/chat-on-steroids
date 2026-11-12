@@ -1051,8 +1051,9 @@ var CLF_DOM = (() => {
    * Allow once (where "always" lives) is never touched.
    */
   async function answerApprovalCard(card, choice) {
+    const initialCard = approvalCard();
     const initial = safe(() => {
-      if (!card || !card.isConnected || waitingApprovalCard() !== card) return 'card_changed';
+      if (!card || !initialCard || initialCard.node !== card || !card.isConnected || waitingApprovalCard() !== card) return 'card_changed';
       const button = approvalButton(card, choice);
       if (!button) return 'unavailable';
       button.click();
@@ -1060,13 +1061,15 @@ var CLF_DOM = (() => {
     }, 'unavailable');
     if (initial !== 'clicked') return initial;
     // A programmatic click can be ignored by the host. Only observed, stable
-    // disappearance establishes that the approval UI was dismissed. It does
+    // disappearance of THIS card establishes that its approval UI was dismissed. A
     // not prove which choice the provider accepted.
     let absentSince = null;
     for (let ms = 0; ms < 8_000; ms += 200) {
       await new Promise(resolve => setTimeout(resolve, 200));
       const current = waitingApprovalCard();
-      if (current) { absentSince = null; continue; }
+      const observed = current ? approvalCard() : null;
+      if (current && observed?.text === initialCard.text &&
+          observed?.allow === initialCard.allow) { absentSince = null; continue; }
       if (absentSince === null) absentSince = ms;
       if (ms - absentSince >= 2_000) return 'dismissed';
     }

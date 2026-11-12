@@ -127,13 +127,24 @@ describe('approve-until-confirmed', () => {
     await show(card('card-B-0002'));
     expect(approvalCardView(CHAT)!.answer).toBeNull();
   });
-  it('lets the automatic pipelines issue again only for identical words, bounded', async () => {
+  it('does not automatically transfer approval to a second card with identical words', async () => {
     await show(card('card-A-0001'));
     expect(requestApprovalAnswer(CHAT, 'card-A-0001', 'allow', Date.now(), 'blanket').ok).toBe(true);
     expect(settleApprovalAnswer(CHAT, approvalAnswerFor(CHAT)!.token, 'card_changed')).toBe(true);
     await vi.advanceTimersByTimeAsync(3000);
     await show(card('card-D-0004'));
-    expect(requestApprovalAnswer(CHAT, 'card-D-0004', 'allow', Date.now(), 'blanket').ok).toBe(true);
+    expect(requestApprovalAnswer(CHAT, 'card-D-0004', 'allow', Date.now(), 'blanket').ok).toBe(false);
+  });
+  it('rejects another token for the same clicked card even when the first host outcome was uncertain', async () => {
+    await show(card('card-A-0001'));
+    expect(requestApprovalAnswer(CHAT, 'card-A-0001', 'allow', Date.now(), () => true).ok).toBe(true);
+    const first = approvalAnswerFor(CHAT)!;
+    expect(settleApprovalAnswer(CHAT, first.token, 'not_confirmed')).toBe(true);
+    expect(requestApprovalAnswer(CHAT, 'card-A-0001', 'allow', Date.now(), () => true))
+      .toMatchObject({ ok:false, error:'answer_pending' });
+    await show(card('card-B-0002'));
+    expect(requestApprovalAnswer(CHAT, 'card-B-0002', 'allow', Date.now(), () => true))
+      .toMatchObject({ ok:false, error:'answer_pending' });
   });
   it('keeps automatic pipelines out for a card with different words', async () => {
     await show(card('card-A-0001'));

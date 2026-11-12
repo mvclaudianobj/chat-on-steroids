@@ -323,6 +323,24 @@ describe('approval card episodes', () => {
     expect(requestApprovalAnswer('chat', 'first-card', 'allow', 2_600)).toEqual({ ok:false, error:'card_changed' });
   });
 
+  it('keeps the first card receipt when a new worker card appears before its delayed host outcome', async () => {
+    const now = Date.now();
+    const first = { id:'worker-card-first', lines:['Allow ChatGPT to use Chat Marks Core?', 'Run command A'], allow:true };
+    const second = { ...first, id:'worker-card-second', lines:['Allow ChatGPT to use Chat Marks Core?', 'Run command B'] };
+    await noteApprovalCard('worker-chat', true, 'worker-session', deps, now, first);
+    const filed = requestApprovalAnswer('worker-chat', first.id, 'allow', now + 1);
+    if (!filed.ok) throw new Error('Expected a one-time worker card decision');
+    expect(approvalAnswerFor('worker-chat', now + 2)).toMatchObject({ cardId:first.id, token:filed.token });
+    await noteApprovalCard('worker-chat', true, 'worker-session', deps, now + 100, second);
+    expect(approvalCardView('worker-chat', now + 100)).toMatchObject({ id:second.id, answer:null });
+    expect(approvalCardIdForToken('worker-chat', filed.token)).toBe(first.id);
+    expect(settleApprovalAnswer('worker-chat', filed.token, 'dismissed')).toBe(true);
+    expect(approvalDecisionStatus('worker-chat', first.id)).toBe('dismissed');
+    expect(settleApprovalAnswer('worker-chat', filed.token, 'dismissed')).toBe(false);
+    expect(approvalCardView('worker-chat', now + 100)).toMatchObject({ id:second.id, answer:null });
+    expect(approvalAnswerFor('worker-chat', now + 100)).toBeNull();
+  });
+
   it('never restores the prior waiting progress row when a confirmed dismissal precedes a new request', async () => {
     const card = { id:'first-card', lines:['Allow ChatGPT to use Chat Marks Core?'], allow:true };
     let reads = 0;
@@ -814,6 +832,30 @@ describe('the page detector', () => {
       await vi.advanceTimersByTimeAsync(9_000);
       expect(await attempt).toBe('not_confirmed');
       expect(clicks).toBe(1);
+      expect(api.approvalWaiting()).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('recognizes removal of the pressed card when a different worker card replaces it immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      const main = dom.window.document.querySelector('main')!;
+      main.innerHTML = liveCard();
+      const first = api.approvalCard()!;
+      let firstClicks = 0;
+      let nextClicks = 0;
+      const allow = [...main.querySelectorAll('button')].find(button => button.textContent.includes('⏎'))!;
+      allow.addEventListener('click', () => {
+        firstClicks++;
+        main.innerHTML = liveCard().replace('Erstellt einen Entwurf.', 'Erstellt um segundo pedido diferente.');
+        const nextAllow = [...main.querySelectorAll('button')].find(button => button.textContent.includes('⏎'))!;
+        nextAllow.addEventListener('click', () => { nextClicks++; });
+      });
+      const outcome = api.answerApprovalCard(first.node, 'allow');
+      await vi.advanceTimersByTimeAsync(9_000);
+      expect(await outcome).toBe('dismissed');
+      expect(firstClicks).toBe(1);
+      expect(nextClicks).toBe(0);
       expect(api.approvalWaiting()).toBe(true);
     } finally { vi.useRealTimers(); }
   });

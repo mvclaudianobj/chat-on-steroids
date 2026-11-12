@@ -122,7 +122,7 @@ function maybeRetry(conversationId: string, wait: Wait, now: number): void {
 /** What the page reports about the card it shows. */
 export interface ApprovalCardFacts { id: string; lines: string[]; allow: boolean; raw?: string; complete?: boolean }
 export type ApprovalChoice = 'allow' | 'deny';
-export type ApprovalOutcome = 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired';
+export type ApprovalOutcome = 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired';
 export type ApprovalDecisionStatus = ApprovalOutcome | 'pending' | 'revoked' | null;
 /** The only authority routing outcomes that may affect a tool-approval presentation. */
 export type ApprovalRoute = 'coo-auto-approve' | 'ceo' | 'held' | 'none';
@@ -214,6 +214,8 @@ function ceoCardAuthorized(conversationId:string,card:ApprovalCardFacts,now=Date
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
 /** Only a receipt of what the page observed, not a grant or host authorization. */
 const decisionReceipts = new Map<string, { token: string; at: number; outcome: ApprovalOutcome | null; revoked?: boolean }>();
+/** A host response can arrive after card A was replaced by card B. This is receipt custody only. */
+const replacedAnswers = new Map<string, { conversationId: string; cardId: string; at: number }>();
 const DECISION_RECEIPT_MS = 5 * 60_000;
 const decisionKey = (conversationId: string, cardId: string): string => JSON.stringify([conversationId, cardId]);
 
@@ -431,6 +433,10 @@ export async function noteApprovalCard(
     // A DOM node can be reused in-place by React. Content/Allow changes are a new
     // consent identity even if a buggy or older page repeats the same card id.
     if (changedIdentity && wait.answer) {
+      if (wait.answer.delivered && wait.answer.outcome === null) {
+        replacedAnswers.set(wait.answer.token, { conversationId, cardId: wait.answer.cardId, at: now });
+        if (replacedAnswers.size > 150) replacedAnswers.delete(replacedAnswers.keys().next().value!);
+      }
       if (wait.answer.outcome === null) receiptOutcome(conversationId, wait.answer, 'card_changed');
       if (wait.answer.outcome === 'dismissed') intents.delete(conversationId);
       // A changed consent identity cannot inherit a clicked or unconfirmed host result.
@@ -521,6 +527,11 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
   if (wait.answer && wait.answer.outcome === null) return { ok: false, error: 'answer_pending' };
   const auto = source === 'blanket' || !!valid;
   const intent = intents.get(conversationId);
+  if (choice === 'allow' && wait.answer?.cardId === cardId)
+    return { ok: false, error: 'answer_pending' };
+  if (choice === 'allow' && auto && intent?.source === 'auto' && intent.state === 'failed' &&
+      intent.presentation === presentationKey(wait.card))
+    return { ok: false, error: 'answer_pending' };
   const retrying = choice === 'allow' && auto && !!intent && intent.pending && intent.source === 'auto' &&
     !!intent.key && intent.key === approvalActionKey(wait.card);
   // One human decision remains in custody for the whole unresolved approval
@@ -635,7 +646,13 @@ export function approvalAnswerFor(conversationId: string, now = Date.now()): { t
 /** Correlate a transport receipt with an observed card ID, never with its command text. */
 export function approvalCardIdForToken(conversationId: string, token: string): string | null {
   const answer=waits.get(conversationId)?.answer ?? answered.get(conversationId)?.wait.answer;
-  return answer?.token===token?answer.cardId:null;
+  if (answer?.token===token) return answer.cardId;
+  const replaced = replacedAnswers.get(token);
+  if (replaced && Date.now() - replaced.at >= DECISION_RECEIPT_MS) {
+    replacedAnswers.delete(token);
+    return null;
+  }
+  return replaced?.conversationId === conversationId ? replaced.cardId : null;
 }
 
 /**
@@ -660,6 +677,15 @@ export function settleApprovalAnswer(conversationId: string, token: string, outc
   // already told us the card is gone. Retain that exact token for the short
   // redraw window without ever applying it to a subsequent card/episode.
   const answer = waits.get(conversationId)?.answer ?? answered.get(conversationId)?.wait.answer;
+  const replaced = replacedAnswers.get(token);
+  if ((!answer || answer.token !== token) && replaced?.conversationId === conversationId &&
+      Date.now() - replaced.at < DECISION_RECEIPT_MS) {
+    replacedAnswers.delete(token);
+    const receipt = decisionReceipts.get(decisionKey(conversationId, replaced.cardId));
+    if (receipt?.token !== token || receipt.outcome !== 'card_changed') return false;
+    receipt.outcome = outcome;
+    return true;
+  }
   if (!answer || answer.token !== token || answer.outcome !== null || (answer.blanketGrantId !== undefined && answer.blanketClaimedAt === undefined)) return false;
   answer.outcome = outcome;
   receiptOutcome(conversationId, answer, outcome);
@@ -672,9 +698,11 @@ export function settleApprovalAnswer(conversationId: string, token: string, outc
     } else if (outcome === 'card_changed' || outcome === 'not_confirmed') {
       // A person approved exactly one observed card. Never re-click the same
       // card, or silently press a later DOM card, without another CEO gesture.
-      intent.pending = intent.source === 'auto' && intent.state !== 'failed';
+      // A retry would have a new token (or even a new DOM cardId), not a
+      // second CEO gesture. Unknown host acceptance must never authorize it.
+      intent.pending = false;
       intent.lastAt = now;
-      if(intent.source==='human')intent.state='failed';
+      intent.state='failed';
     } else intents.delete(conversationId);
   }
   return true;
@@ -703,7 +731,7 @@ export function parseApprovalResult(raw: string | null): { token: string; outcom
   try {
     const value = JSON.parse(raw) as { token?: unknown; outcome?: unknown };
     if (typeof value?.token !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(value.token)) return null;
-    return value.outcome === 'clicked' || value.outcome === 'dismissed' || value.outcome === 'not_confirmed' || value.outcome === 'card_changed' || value.outcome === 'unavailable'
+    return value.outcome === 'clicked' || value.outcome === 'dismissed' || value.outcome === 'not_confirmed' || value.outcome === 'card_changed' || value.outcome === 'unavailable' || value.outcome === 'already_pressed'
       ? { token: value.token, outcome: value.outcome } : null;
   } catch { return null; }
 }
@@ -722,6 +750,7 @@ export function resetApprovalWaits(): void {
   waits.clear();
   answered.clear();
   decisionReceipts.clear();
+  replacedAnswers.clear();
   intents.clear();
   humanAllowedCards.clear();
   ceoConfirmedCards.clear();

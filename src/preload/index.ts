@@ -109,9 +109,9 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
   button.disabled=true;
   void ipcRenderer.invoke('sessions:confirmHeldCard',{id:sessionId,cardId})
     .then((reply:{ok?:boolean;data?:{filed?:boolean}})=>{
-      button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{ok:reply?.ok===true&&reply?.data?.filed===true}}));
+      button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{cardId,ok:reply?.ok===true&&reply?.data?.filed===true}}));
     })
-    .catch(()=>button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{ok:false}})))
+    .catch(()=>button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{cardId,ok:false}})))
     .finally(()=>{if(button.isConnected)button.disabled=false;});
 },true);
 

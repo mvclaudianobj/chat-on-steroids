@@ -7180,6 +7180,8 @@
    */
   const approvalCardIds = new WeakMap();
   const approvalTokensDone = new Set();
+  // A second token cannot press the same physical card again.
+  const approvalCardsPressed = new Set();
   let approvalResult = null;
   let latestApprovalCard = null;
   const APPROVAL_REDRAW_MS = 4_000;
@@ -7234,7 +7236,11 @@
         card = after;
       }
     }
-    const outcome = !claimed ? 'unavailable' : card && card.id === answer.cardId
+    const pressKey = JSON.stringify([conversationId, answer.cardId]);
+    const duplicate = approvalCardsPressed.has(pressKey);
+    // Reserve before any async DOM operation: overlapping polls cannot press twice.
+    if (claimed && !duplicate && card && card.id === answer.cardId) approvalCardsPressed.add(pressKey);
+    const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : card && card.id === answer.cardId
       ? await CLF_DOM.answerApprovalCard(card.node, answer.choice) : 'card_changed';
     approvalResult = { token: answer.token, outcome };
     // A confirmed host dismissal ends this consent. A new identical request

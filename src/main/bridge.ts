@@ -4428,8 +4428,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // The page's word on an answer the person gave in the app, then the card it shows now.
     const approvalResult = parseApprovalResult(url.searchParams.get('approvalResult'));
     const receiptCard=approvalResult?approvalCardIdForToken(id,approvalResult.token):null;
-    if (approvalResult && settleApprovalAnswer(id, approvalResult.token, approvalResult.outcome))
-      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(approvalResult.outcome)} outcome=${approvalResult.outcome}`);
+    if (approvalResult) {
+      const settled = settleApprovalAnswer(id, approvalResult.token, approvalResult.outcome);
+      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(approvalResult.outcome)} outcome=${approvalResult.outcome} settled=${settled}`);
+    }
     // A response must not outrun card observation, COO authority or Blanket's exact-card fence.
     let approvalObservation: Promise<void> | null = null;
     if (pageApproval === '1' || pageApproval === '0') {

@@ -36,7 +36,7 @@ export interface ApprovalCardView {
   complete?: boolean;
   /** Human Allow already filed for this unresolved consent episode. */
   awaitingConfirmation?: boolean;
-  answer: { choice: 'allow' | 'deny'; outcome: 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'expired' | null } | null;
+  answer: { choice: 'allow' | 'deny'; outcome: 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | null } | null;
   /** Approve-until-confirmed progress: the same approval is being re-applied to an identical card. */
   retry?: { attempt: number; max: number; state: 'retrying' | 'confirmed' | 'failed' };
 }
@@ -46,6 +46,6 @@ export interface ApprovalNoticeChat { conversationId: string; sessionId: string;
 
 /** A click acknowledgement is not a host acceptance receipt. Keep watching that card. */
 export function hostApprovalAttemptFailed(view: ApprovalCardView | null): boolean {
-  return view?.answer?.outcome === 'not_confirmed' || view?.answer?.outcome === 'card_changed' || view?.answer?.outcome === 'unavailable'
+  return view?.answer?.outcome === 'not_confirmed' || view?.answer?.outcome === 'card_changed' || view?.answer?.outcome === 'unavailable' || view?.answer?.outcome === 'already_pressed'
     || view?.answer?.outcome === 'expired';
 }
