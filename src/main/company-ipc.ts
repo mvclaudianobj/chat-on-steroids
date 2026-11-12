@@ -27,6 +27,7 @@ import { approvalNoticeStatus, unsilenceApprovalNotices } from './approval-notic
 
 export const companyIpcSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('get') }).strict(),
+  z.object({ action: z.literal('resumeSeatOffers') }).strict(),
   z.object({ action: z.literal('approvalBlanketCompanyList') }).strict(),
   z.object({ action: z.literal('approvalCardsCopy') }).strict(),
   z.object({ action: z.literal('approvalNoticeStatus') }).strict(),
@@ -107,9 +108,11 @@ export function registerCompanyIpc(
     const parsed = companyIpcSchema.safeParse(payload);
     if (!parsed.success) return { ok: false, error: 'Invalid company request' };
     try {
-      if (!['view', 'status', 'get', 'localGrants', 'localGrantRevoke'].includes(parsed.data.action)) requireMarksFeature('company');
+      if (!['view', 'status', 'get', 'resumeSeatOffers', 'localGrants', 'localGrantRevoke'].includes(parsed.data.action)) requireMarksFeature('company');
       if (parsed.data.action === 'authorize' || parsed.data.action === 'report' || parsed.data.action === 'confirm' || parsed.data.action === 'attendance') return { ok: false, error: 'Broker/COO identity and evidence verification are not yet connected; operation refused' };
       const request = parsed.data;
+      if (request.action === 'resumeSeatOffers') return { ok: true, data:
+        await (await import('./resume-newchat-fallback.js')).listResumeSeatTransferOffers() };
       if(request.action==='confirmChatBindings' || request.action==='revokeConfirmedChatBinding'){
         // Capture BEFORE async preflight and native consent. The saved cutoff must never
         // move forward merely because the CEO spent time reading the dialog. Subtract one

@@ -9403,10 +9403,12 @@ ${SAMPLE_BRIEF}` }
       const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
       expect(await startResumeNewChatFallback(source!.id, home, captured.body.handoffId,
         'first-rescue-blocks-third-ticket', holder)).toBe(true);
-      await expect(compactSession(source!.id)).rejects.toThrow('resume_new_chat_rescue_pending');
+      await expect(compactSession(source!.id)).rejects.toThrow(/Este chat já foi substituído ou está em resgate pelo novo chat/);
       const refused = await request('POST', '/compact', { body: { conversationId: home, ticket: true } });
       expect(refused.status).toBe(409);
       expect(refused.body.error).toBe('resume_new_chat_rescue_pending');
+      expect(refused.body.message).toContain('Este chat já foi substituído');
+      expect(refused.body.destinationSessionId).toBeTruthy();
     });
 
     it('allows only A owner to claim its rescue even if its extension build is older than connected Chromium', async () => {

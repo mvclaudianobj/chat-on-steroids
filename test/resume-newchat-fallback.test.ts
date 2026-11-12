@@ -20,6 +20,7 @@ const state = vi.hoisted(() => ({
   providerRestores: [] as string[],
   providerSuperseded: false,
   companyPrincipal: null as string | null,
+  destinationPrincipal: null as string | null,
   activityDuringArchive: false,
   companyDuringArchive: false,
   rollbacks: [] as string[],
@@ -88,13 +89,30 @@ vi.mock('../src/main/worker-archive.js', () => ({
   queueWorkerArchives: (ids: string[]) => { state.providerQueue.push(...ids); },
   workerArchiveWritten: async () => undefined
 }));
-vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({ demo: true }) }));
-vi.mock('../src/main/company-live.js', () => ({ companyBoundPrincipal: () => state.companyPrincipal }));
+vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({
+  demo: false,
+  company: { seats: ['marks2'], roles: ['marks-coo'] },
+  chatBindings: {},
+  confirmedChatBindings: {
+    ...(state.companyPrincipal ? { [state.companyPrincipal]: {
+      sessionId: state.source.id, conversationId: state.source.conversationId
+    } } : {}),
+    ...(state.destinationPrincipal && state.destination ? { [state.destinationPrincipal]: {
+      sessionId: state.destination.id, conversationId: state.destination.conversationId
+    } } : {})
+  }
+}) }));
+vi.mock('../src/main/company-live.js', () => ({
+  companyBoundPrincipal: (_: unknown, sessionId: string) => sessionId === state.source.id
+    ? state.companyPrincipal : sessionId === state.destination?.id ? state.destinationPrincipal : null
+}));
 vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: () => undefined }));
 
 const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResumeNewChatFallback,
   resumeNewChatBrowserAllowed, resumeNewChatPinnedToBrowser,
-  resumeNewChatSourceHasRescue,
+  resumeNewChatSourceHasRescue, resumeNewChatRescueInfo,
+  listResumeSeatTransferOffers, verifiedResumeSeatTransfer,
+  requestResumeSeatTransferRestore, prepareResumeSeatTransferUndo, finishResumeSeatTransferUndo,
   persistResumeSourceBrowser, readResumeSourceBrowser,
   resetResumeNewChatFallbackForTests, recoverResumeNewChatFallback } =
   await import('../src/main/resume-newchat-fallback.js');
@@ -108,7 +126,7 @@ beforeEach(() => {
   state.answerIsFirst = true; state.answerReads = 0; state.rebindDuringAnswer = false;
   state.sent = []; state.archives = []; state.titles = [];
   state.providerQueue = []; state.providerAck = false; state.providerRestoreAck = false;
-  state.providerRestores = []; state.providerSuperseded = false; state.companyPrincipal = null;
+  state.providerRestores = []; state.providerSuperseded = false; state.companyPrincipal = null; state.destinationPrincipal = null;
   state.activityDuringArchive = false; state.companyDuringArchive = false; state.rollbacks = [];
   resetResumeNewChatFallbackForTests();
 });
@@ -311,6 +329,110 @@ describe('outbox-backed Compact & Resume fallback', () => {
     await reconcileResumeNewChatFallback(id, 'chat-B');
     expect(state.archives).toEqual([]);
     expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+  });
+  it('does not reconstruct missing firstAnswer from a forged answered stage or a later reply', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'later-reply', text: 'Unrelated answer' };
+    state.companyPrincipal = 'marks2';
+    const saved = state.durables.get('resume-newchat-fallback') as { version: 1; jobs: Array<Record<string, unknown>> };
+    saved.jobs[0]!.stage = 'answered'; // Invalid legacy/attacker state, no proof.
+    resetResumeNewChatFallbackForTests();
+    expect(await listResumeSeatTransferOffers()).toEqual([]);
+    expect(await verifiedResumeSeatTransfer('failed-token', id)).toBeNull();
+    expect(state.answerReads).toBe(0);
+    expect(state.archives).toEqual([]);
+  });
+  it('offers an exact CEO transfer only after B firstAnswer; archives A only after the Company grant moves', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.companyPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(await listResumeSeatTransferOffers()).toEqual([]);
+    expect(state.archives).toEqual([]);
+    state.answer = { messageId: 'provider-first-answer', text: 'B respondeu' };
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual([]);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'answered', firstAnswer: {
+        conversationId: 'chat-B', inputMessageId: 'first-input',
+        answerMessageId: 'provider-first-answer'
+      }
+    }] });
+    const firstAnswerReads = state.answerReads;
+    state.answer = null; // Later journal eviction cannot invalidate durable proof.
+    state.rows = []; // Outbox receipt can be pruned independently.
+    const offers = await listResumeSeatTransferOffers();
+    expect(state.answerReads).toBe(firstAnswerReads); // No second journal/outbox proof path.
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({ token: 'failed-token', inputId: id, action: 'transfer',
+      sourceSessionId: 'source-session', destinationConversationId: 'chat-B',
+      answerMessageId: 'provider-first-answer' });
+    expect(await verifiedResumeSeatTransfer('wrong-token', id)).toBeNull();
+    expect(await verifiedResumeSeatTransfer('failed-token', 'wrong-input')).toBeNull();
+    expect(await resumeNewChatRescueInfo('source-session')).toMatchObject({
+      destinationSessionId: id, destinationConversationId: 'chat-B', stage: 'answered'
+    });
+    state.companyPrincipal = null;
+    state.destinationPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual(['source-session']);
+  });
+
+  it('restores A through provider acknowledgement before a reversible CEO binding undo', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'provider-first-answer', text: 'B respondeu' };
+    state.companyPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual([]);
+    state.companyPrincipal = null; state.destinationPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.source.archivedAt).toBe(123);
+    state.providerAck = true;
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect((await verifiedResumeSeatTransfer('failed-token', id))?.action).toBe('restore');
+    expect(await requestResumeSeatTransferRestore('failed-token', id)).toBe(true);
+    expect(state.source.archivedAt).toBeUndefined();
+    expect(state.providerRestores).toContain('chat-A');
+    expect((await verifiedResumeSeatTransfer('failed-token', id))?.action).toBe('pending');
+    state.providerRestoreAck = true;
+    await reconcileResumeNewChatFallback();
+    expect((await verifiedResumeSeatTransfer('failed-token', id))?.action).toBe('undo');
+    state.companyPrincipal = 'marks2'; state.destinationPrincipal = null;
+    await finishResumeSeatTransferUndo('failed-token', id);
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+    expect(await verifiedResumeSeatTransfer('failed-token', id)).toBeNull();
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('repairs a crash between durable Company undo and fallback ledger completion without rearchiving A', async () => {
+    const { RESUME_SEAT_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'B respondeu' };
+    state.companyPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    state.companyPrincipal = null; state.destinationPrincipal = 'marks2';
+    expect(await prepareResumeSeatTransferUndo('failed-token', id, Symbol('forged'))).toBe(false);
+    expect(await prepareResumeSeatTransferUndo('failed-token', id, RESUME_SEAT_NATIVE_PROOF)).toBe(true);
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual([]);
+    // The Company write lands, then the app crashes before finishResumeSeatTransferUndo().
+    state.destinationPrincipal = null; state.companyPrincipal = 'marks2';
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+    expect(await verifiedResumeSeatTransfer('failed-token', id)).toBeNull();
+    expect(state.archives).toEqual([]);
+    expect(state.sent).toHaveLength(1);
   });
   it('keeps the CEO-confirmed Company seat on A instead of silently archiving its session', async () => {
     expect(await start()).toBe(true);

@@ -78,6 +78,25 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
     .finally(() => { if (button.isConnected) button.disabled = false; });
 }, true);
 
+// Only the isolated preload's real-click witness can invoke this protected
+// main channel. It is intentionally absent from AppApi and company mutation
+// schemas: synthetic events, agents, plugins and MCP cannot transfer a seat.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#companyRescueSeatTransfers button[data-rescue-seat-action]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const token = button.dataset.rescueToken;
+  const inputId = button.dataset.rescueInput;
+  const action = button.dataset.rescueSeatAction;
+  if (!token || !inputId || !['transfer', 'undo', 'restore'].includes(action ?? '')) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('marksCompany:rescueSeatTrustedClick', { token, inputId, action })
+    .catch(() => undefined)
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
 export interface SettingsPatch {
   capabilities: Capabilities;
   readOnly: boolean;
@@ -145,6 +164,7 @@ export interface SessionDetail {
 const api = {
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
+  companyResumeSeatOffers: () => call<import('../main/resume-newchat-fallback.js').ResumeSeatTransferOffer[]>('marksCompany:request', { action: 'resumeSeatOffers' }),
   companyChatLinkView: (sessionId: string) => call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: 'view', sessionId }),
   companyChatLinkSet: (sessionId: string, principal: string, mode: 'link' | 'unlink') =>
     call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: mode, sessionId, principal }),

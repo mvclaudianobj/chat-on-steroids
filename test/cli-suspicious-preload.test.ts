@@ -37,15 +37,22 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   const dom=new JSDOM('<!doctype html><div id="card"><button id="apiChatSuspiciousConfirm" data-session-id="session-123" data-approval-id="0f1e2d3c-aaaa-4bbb-8ccc-0123456789ab">Approve</button></div>');
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element});
   const actualAdd=dom.window.document.addEventListener.bind(dom.window.document);
-  let clickListener:EventListener|null=null;
+  const clickListeners:EventListener[]=[];
   vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,options)=>{
-    if(name==='click'&&options===true)clickListener=fn as EventListener;
+    if(name==='click'&&options===true)clickListeners.push(fn as EventListener);
     actualAdd(name,fn,options);
   });
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('#apiChatSuspiciousConfirm')!;
-  expect(clickListener).not.toBeNull();
+  // Two independent isTrusted paths exist: CLI suspicious approval and Company
+  // rescue seat transfer. Select by the exact DOM selector rather than assuming
+  // the last registered listener belongs to CLI; retain every original assertion.
+  const cliSelector='#apiChatSuspiciousConfirm';
+  const clickListener=clickListeners.find(listener=>String(listener).includes(cliSelector));
+  expect(clickListeners).toHaveLength(2);
+  expect(clickListeners.some(listener=>String(listener).includes('#companyRescueSeatTransfers'))).toBe(true);
+  expect(clickListener).toBeDefined();
   clickListener!({isTrusted:false,target:button} as never);
   expect(harness.invoke).not.toHaveBeenCalled();
   clickListener!({isTrusted:true,target:button} as never);

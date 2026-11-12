@@ -74,7 +74,7 @@ import { startResumeNewChatFallback, reconcileResumeNewChatFallback,
   recoverResumeNewChatFallback, resetResumeNewChatFallbackForTests,
   resumeNewChatBrowserAllowed, persistResumeSourceBrowser,
   readResumeSourceBrowser, resumeNewChatPinnedToBrowser,
-  resumeNewChatFallbackReserved, resumeNewChatSourceHasRescue } from './resume-newchat-fallback.js';
+  resumeNewChatFallbackReserved, resumeNewChatSourceHasRescue, resumeNewChatRescueInfo } from './resume-newchat-fallback.js';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
@@ -2825,10 +2825,19 @@ export async function setSessionAutomation(sessionId: string, automation: Sessio
   for (const listener of automationListeners) { try { listener(sessionId, automation !== 'off', from); } catch { /* a listener never fails a switch */ } }
   return sessionControlsFor(sessionId);
 }
+/** Error text visible to the person, with a real B identity if it exists. */
+function rescuePendingMessage(info: NonNullable<Awaited<ReturnType<typeof resumeNewChatRescueInfo>>>): string {
+  const where = info.destinationConversationId
+    ? ' (sessão ' + info.destinationSessionId + ', conversa ' + info.destinationConversationId + ')'
+    : ' (sessão ' + info.destinationSessionId + ', ainda aguardando envio confirmado)';
+  return 'Este chat já foi substituído ou está em resgate pelo novo chat "' +
+    info.title + '"' + where + '. Abra o novo chat para continuar; o antigo aguarda a transferência de cadeira e o arquivamento.';
+}
 /** One ticket publication boundary shared by browser and app controls. */
 async function fileCompactionTicket(sessionId: string, id: string, automatic = false) {
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
-  if (await resumeNewChatSourceHasRescue(sessionId)) throw new Error('resume_new_chat_rescue_pending');
+  const rescued = await resumeNewChatRescueInfo(sessionId);
+  if (rescued) throw new Error(rescuePendingMessage(rescued));
   if (accountMigrationPrincipalBlocked(sessionId, id)) throw new Error('principal_unknown');
   if ((await getSession(sessionId))?.temporaryChat) throw new Error('Temporary chats cannot use Compact & Resume: ChatGPT does not save the conversation in history. Start a new regular chat to continue.');
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
@@ -5329,9 +5338,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       try {
         ticket = await fileCompactionTicket(sessionId, id, body['automatic'] === true);
       } catch (err) {
-        if (err instanceof Error && err.message === 'resume_new_chat_rescue_pending')
-          return json(res, 409, { error: 'resume_new_chat_rescue_pending',
-            message: 'A replacement chat from this saved briefing is already waiting for completion or archive.' }, origin);
+        if (err instanceof Error && err.message.startsWith('Este chat já foi substituído')) {
+          const info = await resumeNewChatRescueInfo(sessionId);
+          return json(res, 409, {
+            error: 'resume_new_chat_rescue_pending', message: err.message,
+            ...(info ? { destinationSessionId: info.destinationSessionId,
+              destinationConversationId: info.destinationConversationId } : {})
+          }, origin);
+        }
         logWarn(`bridge: could not durably file Compact & Resume for ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'continuation_not_durable', retryable: true, sessionId }, origin);
       }
@@ -5406,9 +5420,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       );
     }
 
-    if (await resumeNewChatSourceHasRescue(sessionId))
-      return json(res, 409, { error: 'resume_new_chat_rescue_pending',
-        message: 'A replacement chat from this saved briefing is already waiting for completion or archive.' }, origin);
+    const pendingRescue = await resumeNewChatRescueInfo(sessionId);
+    if (pendingRescue)
+      return json(res, 409, {
+        error: 'resume_new_chat_rescue_pending', message: rescuePendingMessage(pendingRescue),
+        destinationSessionId: pendingRescue.destinationSessionId,
+        destinationConversationId: pendingRescue.destinationConversationId
+      }, origin);
     let opened;
     try {
       opened = await openContinuationNow(sessionId, id, false);

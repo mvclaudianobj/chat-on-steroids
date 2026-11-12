@@ -42,6 +42,7 @@ import { registerSessionImportIpc } from './session-import/ipc.js';
 import { registerCompanyIpc } from './company-ipc.js';
 import { registerProjectTaskPoolIpc } from './project-task-pool-ipc.js';
 import { registerCompanyChatLinkMenuIpc } from './company-chat-link-menu.js';
+import { registerResumeSeatTransferIpc } from './resume-seat-transfer.js';
 import { registerDataBackupIpc } from './data-backup-ipc.js';
 import { initializeCompanyObservability } from './company-observability.js';
 import { initCompanyStore } from './company-store.js';
@@ -1116,6 +1117,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerCompanyIpc(getWindow);
   registerProjectTaskPoolIpc(getWindow);
   registerCompanyChatLinkMenuIpc(getWindow);
+  registerResumeSeatTransferIpc(getWindow);
   registerDataBackupIpc(getWindow);
   startSeatTitleSync(id => notifyChanged(id));
   registerNotificationCenterIpc(getWindow);

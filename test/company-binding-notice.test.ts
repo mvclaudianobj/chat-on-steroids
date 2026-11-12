@@ -24,7 +24,7 @@ function snapshot(): CompanySnapshot {
   return data;
 }
 
-async function mount(data: CompanySnapshot) {
+async function mount(data: CompanySnapshot, offers: unknown[] = []) {
   dom = new JSDOM(readFileSync('src/renderer/index.html', 'utf8'), { url: 'https://company.test/' });
   const w = dom.window;
   for (const name of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'HTMLButtonElement', 'HTMLDialogElement', 'MutationObserver', 'localStorage'] as const)
@@ -32,7 +32,8 @@ async function mount(data: CompanySnapshot) {
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const company = vi.fn(async (_request: { action: string }) => ({ ok: true as const, data }));
-  const api = { company, companyObserve: async () => ({ ok: false as const, error: 'none' }), onCompanyChanged: () => () => undefined,
+  const api = { company, companyResumeSeatOffers: async () => ({ ok: true as const, data: offers }),
+    companyObserve: async () => ({ ok: false as const, error: 'none' }), onCompanyChanged: () => () => undefined,
     onSwarmChanged: () => () => undefined, onSessionChanged: () => () => undefined, archiveFinishedWorkers: vi.fn() };
   const { initCompanyUi } = await import('../src/renderer/company-ui.js');
   await initCompanyUi(api as never).refresh();
@@ -96,4 +97,28 @@ it('keeps each seat\'s link status when a reply carries only the stored Company'
   const status = (seat: string) => w.document.querySelector<HTMLElement>(`#companyOffice [data-seat="${seat}"]`)?.dataset.binding;
   expect(status('marks1')).toBe('confirmed');
   expect(status('marks2')).toBe('pending');
+});
+
+it('shows a human-only rescue transfer button but synthetic clicks perform no Company mutation', async () => {
+  const destination = '22222222-2222-4222-8222-222222222222';
+  const { w, company } = await mount(snapshot(), [{
+    token: 'failed-rescue-token', inputId: destination, principal: 'marks1',
+    sourceSessionId: 'source-session', sourceConversationId: CHAT_A,
+    destinationSessionId: destination, destinationConversationId: CHAT_B,
+    title: 'Edith resgatada', answerMessageId: 'first-answer-B',
+    stage: 'answered', action: 'transfer'
+  }]);
+  const section = w.document.getElementById('companyRescueSeatTransfers')!;
+  const control = section.querySelector<HTMLButtonElement>('button[data-rescue-seat-action]')!;
+  expect(control.textContent).toContain('Transferir cadeira');
+  expect(control.dataset.rescueToken).toBe('failed-rescue-token');
+  expect(control.dataset.rescueInput).toBe(destination);
+  expect(control.dataset.rescueSeatAction).toBe('transfer');
+  expect(section.textContent).toContain('first-answer-B');
+  const calls = company.mock.calls.length;
+  control.click(); // Synthetic event has isTrusted=false and renderer registers no mutation handler.
+  expect(company).toHaveBeenCalledTimes(calls);
+  const preload = readFileSync('src/preload/index.ts', 'utf8');
+  expect(preload).toContain('if (!event.isTrusted) return;');
+  expect(preload).toContain("'marksCompany:rescueSeatTrustedClick'");
 });

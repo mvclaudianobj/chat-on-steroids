@@ -1,5 +1,6 @@
 /** Main-owned, local-only company state; never executes requests or calls external services. */
 import { createHash, randomUUID } from 'node:crypto';
+import { RESUME_SEAT_NATIVE_PROOF } from './resume-seat-transfer-proof.js';
 import { renameSync } from 'node:fs';
 import { promises as fs, constants } from 'node:fs';
 import path from 'node:path';
@@ -257,7 +258,7 @@ export function restoreDemoCompany(assertAuthorized?: () => void): Promise<Compa
     return original;
   });
 }
-export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatLinkMenu' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'rolePrompt' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
+export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatLinkMenu' | 'accountMigrationRebind' | 'resumeRebind' | 'resumeFallbackSeatTransfer' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'rolePrompt' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
   return serializedMutation(async () => {
     assertAuthorized?.();
     const current = await load();
@@ -295,6 +296,84 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatL
         message:note.slice(0,400)});
       current.activities=current.activities.slice(0,1000);
       await save(current, assertAuthorized);return current;
+    }
+    if (action === 'resumeFallbackSeatTransfer') {
+      // This is NOT a generic agent/company mutation. Only the main-process
+      // isTrusted-click + native dialog path can provide the private proof.
+      const fields = payload as {
+        nativeProof?: symbol; operation: 'transfer' | 'undo'; principal: string; principals: string[];
+        token: string; answerMessageId: string; inputId: string;
+        sourceSessionId: string; sourceConversationId: string;
+        destinationSessionId: string; destinationConversationId: string;
+        expectedCompany: string;
+      };
+      if (fields.nativeProof !== RESUME_SEAT_NATIVE_PROOF || current.demo ||
+          !fields.token || !fields.answerMessageId ||
+          !fields.sourceSessionId || !fields.sourceConversationId ||
+          fields.destinationSessionId !== fields.inputId || !fields.destinationConversationId ||
+          fields.sourceSessionId === fields.destinationSessionId ||
+          fields.sourceConversationId === fields.destinationConversationId ||
+          (fields.operation !== 'transfer' && fields.operation !== 'undo'))
+        throw new Error('Private native CEO confirmation required');
+      const fingerprint = JSON.stringify({
+        chatBindings: current.chatBindings, confirmedChatBindings: current.confirmedChatBindings
+      });
+      if (fields.expectedCompany !== fingerprint)
+        throw new Error('Company seat bindings changed during confirmation');
+      const fromSessionId = fields.operation === 'transfer' ? fields.sourceSessionId : fields.destinationSessionId;
+      const toSessionId = fields.operation === 'transfer' ? fields.destinationSessionId : fields.sourceSessionId;
+      const toConversationId = fields.operation === 'transfer'
+        ? fields.destinationConversationId : fields.sourceConversationId;
+      const expectedConversationId = fields.operation === 'transfer'
+        ? fields.sourceConversationId : fields.destinationConversationId;
+      const actual = [
+        ...Object.entries(current.confirmedChatBindings).filter(([seat, binding]) =>
+          current.company.seats.includes(seat) && binding.sessionId === fromSessionId &&
+          binding.conversationId === expectedConversationId).map(([seat]) => seat),
+        ...Object.entries(current.chatBindings).filter(([role, id]) =>
+          current.company.roles.some(value => value === role) && id === fromSessionId).map(([role]) => role)
+      ].sort();
+      if (!Array.isArray(fields.principals) || !fields.principals.length ||
+          new Set(fields.principals).size !== fields.principals.length ||
+          JSON.stringify(fields.principals) !== JSON.stringify(actual) ||
+          fields.principal !== actual.join(', '))
+        throw new Error('Original Company bindings are no longer exact');
+      if (Object.values(current.confirmedChatBindings).some(binding =>
+            binding.sessionId === toSessionId || binding.conversationId === toConversationId) ||
+          Object.values(current.chatBindings).some(id => id === toSessionId))
+        throw new Error('Destination already belongs to another Company principal');
+      const { getSession } = await import('./session/store.js');
+      const [source, destination] = await Promise.all([
+        getSession(fields.sourceSessionId), getSession(fields.destinationSessionId)
+      ]);
+      assertAuthorized?.();
+      if (!source || !destination || source.conversationId !== fields.sourceConversationId ||
+          destination.conversationId !== fields.destinationConversationId ||
+          source.origin?.kind === 'worker' || destination.origin?.kind === 'worker' ||
+          source.origin?.kind === 'helper' || destination.origin?.kind === 'helper' ||
+          (source.projectId ?? null) !== (destination.projectId ?? null) ||
+          destination.archivedAt || (fields.operation === 'undo' && source.archivedAt) ||
+          (fields.operation === 'transfer' && source.archivedAt))
+        throw new Error('The exact rescue A/B pair changed during CEO confirmation');
+      for (const principal of actual) {
+        const held = current.confirmedChatBindings[principal];
+        if (held && current.company.seats.includes(principal))
+          current.confirmedChatBindings[principal] = {
+            ...held, sessionId: toSessionId, conversationId: toConversationId
+          };
+        else current.chatBindings[principal] = toSessionId;
+      }
+      // In-flight low-risk approval must be rechecked under the new session.
+      current.cooHostApproval.epoch++;
+      current.cooHostApproval.changedAt = now;
+      current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company',
+        message: ('CEO ' + (fields.operation === 'transfer' ? 'transferred' : 'reversed') +
+          ' rescue ' + fields.token.slice(0, 12) + ' for ' + fields.principal +
+          ': ' + fromSessionId + ' -> ' + toSessionId +
+          '; firstAnswer ' + fields.answerMessageId).slice(0, 400) });
+      current.activities = current.activities.slice(0, 1000);
+      await save(current, assertAuthorized);
+      return current;
     }
     if (action === 'accountMigrationRebind' || action === 'resumeRebind') {
       // The app moved this exact session S from chat A to chat B because A belongs to another

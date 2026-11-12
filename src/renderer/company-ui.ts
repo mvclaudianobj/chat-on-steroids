@@ -1,6 +1,7 @@
 import type { AppApi } from '../preload/index.js';
 import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, companyDisplayLabel, companyRoleInstructions, defaultCompanyRoleAssignments, resolveCompanyRole, companyChangePrincipals, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
 import type { CompanyObservabilityView } from '../main/company-observability.js';
+import type { ResumeSeatTransferOffer } from '../main/resume-newchat-fallback.js';
 import type { AgentInfo, SwarmState } from '../shared/session.js';
 import { t, tn, onLanguageChange } from './i18n.js';
 import { mountCompanyLocalGrants } from './company-local-grants-ui.js';
@@ -36,6 +37,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   let snapshot: CompanySnapshot | null = null;
   let observed: CompanyObservabilityView | null = null;
   let nativeHelpers:AgentInfo[]=[];
+  let rescueSeatOffers: ResumeSeatTransferOffer[] = [];
   let workerLoopDiagnostics:SwarmState['workerLoopDiagnostics'];
   const helpersFor=(seat:string)=>{
     const confirmed=snapshot?.confirmedChatBindings?.[seat];
@@ -880,7 +882,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   function switchView(next:'board'|'office'|'rpg'):void{view=next;try{localStorage.setItem('company:view',view);}catch{}paint();}
   function paint(): void {
     if (!snapshot) return;
-    const signature=JSON.stringify([view,snapshot,observed,nativeHelpers,workerLoopDiagnostics]);
+    const signature=JSON.stringify([view,snapshot,observed,nativeHelpers,workerLoopDiagnostics,rescueSeatOffers]);
     if(signature===renderedSignature)return;
     renderedSignature=signature;
     $('companyTitle').textContent = snapshot.company.name;
@@ -925,6 +927,35 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     }
     paintBoard(); paintOffice(); paintRpg(); paintObservation();
     const ceo = $('companyCeo'); ceo.replaceChildren();
+    if (!snapshot.demo && rescueSeatOffers.length) {
+      const transfers = el('section', 'company-roles'); transfers.id = 'companyRescueSeatTransfers';
+      transfers.append(el('h3', '', 'Resgates de Compact & Resume aguardando cadeira'),
+        el('p', 'company-dialog-hint', 'Somente um clique humano e o diálogo nativo do CEO autorizam a transferência. Nenhuma permissão nova é concedida.'));
+      for (const offer of rescueSeatOffers) {
+        const row = el('div', 'company-role-row');
+        row.append(el('strong', '', offer.principal),
+          el('p', 'company-dialog-hint', offer.title),
+          el('p', 'company-dialog-hint', 'A: ' + offer.sourceSessionId + ' / ' + offer.sourceConversationId),
+          el('p', 'company-dialog-hint', 'B: ' + offer.destinationSessionId + ' / ' + offer.destinationConversationId),
+          el('p', 'company-dialog-hint', 'Primeira resposta confirmada: ' + offer.answerMessageId));
+        if (offer.action === 'pending') {
+          row.append(el('p', 'company-dialog-hint', 'Restauração de A aguardando confirmação do provedor.'));
+        } else {
+          const title = offer.action === 'transfer' ? 'Transferir cadeira A → B' :
+            offer.action === 'restore' ? 'Reabrir A para desfazer' : 'Desfazer transferência B → A';
+          const action = el('button', 'btn', title);
+          action.type = 'button';
+          action.dataset.rescueSeatAction = offer.action;
+          action.dataset.rescueToken = offer.token;
+          action.dataset.rescueInput = offer.inputId;
+          // No renderer handler: isolated preload accepts only event.isTrusted.
+          row.append(action);
+        }
+        transfers.append(row);
+      }
+      ceo.append(transfers);
+    }
+
     if (!snapshot.demo && workerLoopDiagnostics && workerLoopDiagnostics.total > 0) {
       const alert = el('section', 'company-error');
       alert.setAttribute('role', workerLoopDiagnostics.tripped ? 'alert' : 'status');
@@ -969,6 +1000,9 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       const reply = await api.company({ action: 'get' }); if (!reply.ok) throw new Error(reply.error);
       if(generation!==snapshotGeneration)return;
       snapshot = reply.data;
+      try { const offers=await api.companyResumeSeatOffers?.(); rescueSeatOffers=offers?.ok?offers.data:[]; }
+      catch { rescueSeatOffers=[]; }
+      if(generation!==snapshotGeneration)return;
       try { const swarm=await api.getSwarm();nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined; }
       catch {nativeHelpers=[];workerLoopDiagnostics=undefined;}
       if(generation!==snapshotGeneration)return;
@@ -998,6 +1032,9 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       if(!result.ok)throw Error(result.error);
       if(generation!==snapshotGeneration||!panel.classList.contains('is-active'))return;
       snapshot=result.data;
+      try { const offers=await api.companyResumeSeatOffers?.(); rescueSeatOffers=offers?.ok?offers.data:[]; }
+      catch { rescueSeatOffers=[]; }
+      if(generation!==snapshotGeneration)return;
       try { const swarm=await api.getSwarm(); if(generation!==snapshotGeneration)return;
         nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined;
       }catch{nativeHelpers=[];workerLoopDiagnostics=undefined;}
