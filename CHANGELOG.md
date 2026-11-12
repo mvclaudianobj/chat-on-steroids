@@ -11,9 +11,10 @@ the app refuses the extension and asks you to reload the matching copy.
 
 ## [2.1.52.1] — Project recovery, human approvals and local-model diagnostics
 
-- Compact & Resume preserves the source Project ticket, retries when its browser tab becomes active, and requires the source browser for new-chat rescue. Seat transfer and old-ticket resolution require the CEO's explicit click.
+- Compact & Resume keeps the source Project ticket and briefing when you click or type during the handoff; it waits for a quiet tab and retries up to three times before rescuing into a new chat, only through the source browser. Seat transfer requires the CEO's click.
 - Suspect CLI requests and held ChatGPT-web approval cards require native confirmation; worker approval cards stay visually stable.
-- History escalation and diagnostics expose stalled recovery, while the extension diary records its actions.
+- History escalation and diagnostics expose stalled recovery. If the extension's local diary fills while the app is offline, final answers and user messages take priority; intermediate content is compacted with an explicit gap notice.
+- **CEO actions and rescue notices:** "Resolve old ticket (CEO)" handles Compact & Resume tickets without proof of sending; approval cards in rescue chats without a seat trigger a notification.
 - MarksLLM applies UTF-8 byte-aware context limits to local-model requests.
 
 ## [2.1.52] — A list of your scheduled messages, and search through whole long chats

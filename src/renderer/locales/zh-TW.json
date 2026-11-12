@@ -6211,11 +6211,11 @@
   "Ticket kept: no change was authorized.": "工作單已保留：未核准任何變更。",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Project 復原、更安全的核准、更清晰的診斷及本機模型。",
   "Project recovery": "Project 復原",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume 保留來源票據，在你操作分頁時重試；救援至新聊天須使用原瀏覽器。轉移席位及處理舊票據必須由你點擊確認。",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "點擊或輸入時，壓縮並繼續 仍保留票據與交接摘要。應用程式等待分頁安靜，最多重試3次，之後才在原瀏覽器中救援至新聊天。轉移席位及處理缺乏傳送證據的舊票據須由你點擊。",
   "Approval cards": "核准卡片",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "可疑 CLI 要求及保留中的 ChatGPT-web 卡片需要原生確認；worker 卡片不再閃爍。",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "可疑 CLI 要求與保留中的 ChatGPT-web 卡片需要原生確認；worker 卡片不再閃爍。沒有席位的救援聊天核准卡片現在會通知你。",
   "History and extension diary": "歷史與擴充功能日誌",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "升級處理與歷史診斷說明復原停滯的原因；擴充功能日誌記錄其操作。",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "歷史診斷會顯示復原停滯。應用程式離線期間擴充功能的本機日誌達到上限時，優先保留最終答覆與使用者訊息；中間內容會壓縮並明確提示缺漏。",
   "MarksLLM byte limits": "MarksLLM 位元組限制",
   "Local-model context limits use UTF-8 bytes, not character counts.": "本機模型的內容長度限制依 UTF-8 位元組計算，而非字元數。"
 }

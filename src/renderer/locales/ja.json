@@ -6211,11 +6211,11 @@
   "Ticket kept: no change was authorized.": "チケットを維持: 変更は承認されませんでした。",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Projectの復旧、安全な承認、明確な診断、ローカルモデル。",
   "Project recovery": "Projectの復旧",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resumeは元のチケットを保持し、タブ操作時に再試行します。新規チャットへの救済には元のブラウザーが必要です。席の移動と古いチケットの解決は本人のクリックが必要です。",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "クリックや入力をしても圧縮して再開のチケットと引き継ぎ内容は保持されます。タブが静まってから最大3回再試行し、その後だけ元のブラウザーで新規チャットに救済します。席の移動と送信証拠のない古いチケットの解決には本人のクリックが必要です。",
   "Approval cards": "承認カード",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "疑わしいCLI要求と保留中のChatGPT-webカードにはネイティブ確認が必要です。workerカードの点滅を解消しました。",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "疑わしいCLI要求と保留中のChatGPT-webカードにはネイティブ確認が必要です。workerカードは点滅しません。席のない救済チャットの承認カードは通知されます。",
   "History and extension diary": "履歴と拡張機能の日誌",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "エスカレーションと履歴診断で復旧の停滞を説明し、拡張機能の日誌に操作を記録します。",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "履歴診断で復旧の停滞が分かります。オフライン中に拡張機能のローカル日誌が満杯になると、最終回答とユーザーのメッセージを優先し、中間内容を欠落通知付きで圧縮します。",
   "MarksLLM byte limits": "MarksLLMのバイト制限",
   "Local-model context limits use UTF-8 bytes, not character counts.": "ローカルモデルのコンテキスト上限は文字数ではなくUTF-8バイト数で計測します。"
 }

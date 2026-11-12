@@ -6472,11 +6472,11 @@
   "Ticket kept: no change was authorized.": "Заявка сохранена: изменения не разрешены.",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Восстановление проектов, безопасные подтверждения, диагностика и локальные модели.",
   "Project recovery": "Восстановление проектов",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume сохраняет исходный тикет и повторяет попытку при работе с вкладкой. Для спасения в новом чате нужен исходный браузер. Перенос места и закрытие старого тикета требуют вашего нажатия.",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "Щелчок или ввод текста не отменяет Сжать и продолжить: тикет и брифинг сохраняются. Приложение ждёт затишья во вкладке, делает до 3 попыток и лишь затем спасает в новом чате исходного браузера. Перенос места и старые тикеты без подтверждения отправки требуют вашего нажатия.",
   "Approval cards": "Карточки подтверждения",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Подозрительные запросы CLI и удержанные карточки ChatGPT-web требуют нативного подтверждения; карточки работников больше не мигают.",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "Подозрительные запросы CLI и удержанные карточки ChatGPT-web требуют нативного подтверждения; карточки работников не мигают. Карточки спасённых чатов без места вызывают уведомление.",
   "History and extension diary": "История и журнал расширения",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Эскалация и диагностика истории объясняют задержки восстановления; журнал расширения записывает действия.",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "Диагностика показывает застрявшее восстановление. Если локальный журнал расширения переполнен при отключённом приложении, финальные ответы и сообщения пользователя важнее; промежуточное содержимое уплотняется с уведомлением о пропуске.",
   "MarksLLM byte limits": "Байтовые ограничения MarksLLM",
   "Local-model context limits use UTF-8 bytes, not character counts.": "Лимиты контекста локальных моделей измеряются байтами UTF-8, а не символами."
 }

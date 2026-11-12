@@ -6211,11 +6211,11 @@
   "Ticket kept: no change was authorized.": "Giữ nguyên phiếu: không có thay đổi nào được phê duyệt.",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Khôi phục Project, phê duyệt an toàn, chẩn đoán rõ ràng và mô hình cục bộ.",
   "Project recovery": "Khôi phục Project",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume giữ phiếu nguồn, thử lại khi bạn tương tác với tab và cần trình duyệt gốc để cứu sang chat mới. Chuyển vị trí và xử lý phiếu cũ đều cần bạn nhấp xác nhận.",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "Nhấp hoặc nhập không làm mất phiếu và bản bàn giao Compact & Resume. Ứng dụng chờ tab yên, thử lại tối đa 3 lần rồi mới cứu sang chat mới trên trình duyệt gốc. Chuyển vị trí và xử lý phiếu cũ chưa có bằng chứng gửi cần bạn nhấp.",
   "Approval cards": "Thẻ phê duyệt",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Yêu cầu CLI đáng ngờ và thẻ ChatGPT-web bị giữ cần xác nhận gốc; thẻ worker không còn nhấp nháy.",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "Yêu cầu CLI đáng ngờ và thẻ ChatGPT-web bị giữ cần xác nhận gốc; thẻ worker không nhấp nháy. Thẻ phê duyệt từ chat cứu hộ chưa có vị trí giờ sẽ gửi thông báo.",
   "History and extension diary": "Lịch sử và nhật ký tiện ích",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Leo thang và chẩn đoán lịch sử giải thích việc khôi phục bị kẹt; nhật ký tiện ích ghi lại các thao tác.",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "Chẩn đoán lịch sử cho thấy khôi phục bị kẹt. Nếu nhật ký cục bộ của tiện ích đầy khi ứng dụng ngoại tuyến, câu trả lời cuối và tin nhắn người dùng được ưu tiên; nội dung trung gian được nén kèm cảnh báo thiếu đoạn.",
   "MarksLLM byte limits": "Giới hạn byte MarksLLM",
   "Local-model context limits use UTF-8 bytes, not character counts.": "Giới hạn ngữ cảnh của mô hình cục bộ tính theo byte UTF-8, không phải số ký tự."
 }

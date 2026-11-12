@@ -6385,11 +6385,11 @@
   "Ticket kept: no change was authorized.": "Ticket mantido: nenhuma alteração foi autorizada.",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Recuperação de Projects, aprovações mais seguras, diagnósticos claros e modelos locais.",
   "Project recovery": "Recuperação de Project",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "O Compact & Resume preserva o ticket de origem, tenta novamente quando você mexe na aba e exige o navegador original para resgate em novo chat. Transferir cadeira e resolver ticket antigo exigem seu clique.",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "Clicar ou digitar preserva o ticket e o briefing do Compactar e retomar. O app espera a aba ficar quieta, tenta até 3 vezes e só então resgata no navegador de origem. Transferir cadeira e resolver ticket sem prova de envio exigem seu clique.",
   "Approval cards": "Cartões de aprovação",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Pedidos CLI suspeitos e cartões ChatGPT-web segurados exigem confirmação nativa; cartões de workers não piscam mais.",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "Pedidos CLI suspeitos e cartões ChatGPT-web segurados exigem confirmação nativa; cartões de workers não piscam. Cartões de aprovação de chats de resgate sem cadeira agora geram notificação.",
   "History and extension diary": "Histórico e diário da extensão",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "O escalonamento e o diagnóstico de histórico explicam recuperações travadas; o diário da extensão registra suas ações.",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "O diagnóstico mostra recuperações travadas. Se o diário local da extensão encher com o app fora do ar, respostas finais e mensagens do usuário vêm primeiro; o intermediário é compactado com aviso de lacuna.",
   "MarksLLM byte limits": "Limites do MarksLLM em bytes",
   "Local-model context limits use UTF-8 bytes, not character counts.": "Os limites de contexto dos modelos locais usam bytes UTF-8, não contagem de caracteres."
 }

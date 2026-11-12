@@ -17,9 +17,9 @@ const RELEASES: Readonly<Record<string, Release>> = {
   '2.1.52.1': {
     lead: () => t("Project recovery, safer approvals, clearer diagnostics and local models."),
     highlights: [
-      { icon: 'i-retry', title: () => t("Project recovery"), text: () => t("Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.") },
-      { icon: 'i-check-circle', title: () => t("Approval cards"), text: () => t("Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.") },
-      { icon: 'i-search', title: () => t("History and extension diary"), text: () => t("History escalation and diagnostics explain stalled recovery; the extension diary records its actions.") },
+      { icon: 'i-retry', title: () => t("Project recovery"), text: () => t("Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.") },
+      { icon: 'i-check-circle', title: () => t("Approval cards"), text: () => t("Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.") },
+      { icon: 'i-search', title: () => t("History and extension diary"), text: () => t("History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.") },
       { icon: 'i-monitor', title: () => t("MarksLLM byte limits"), text: () => t("Local-model context limits use UTF-8 bytes, not character counts.") }
     ]
   },

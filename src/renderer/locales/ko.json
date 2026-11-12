@@ -6211,11 +6211,11 @@
   "Ticket kept: no change was authorized.": "티켓 유지: 변경이 승인되지 않았습니다.",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Project 복구, 안전한 승인, 명확한 진단과 로컬 모델.",
   "Project recovery": "Project 복구",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume는 원본 티켓을 보존하고 탭을 조작하면 재시도합니다. 새 채팅 복구에는 원래 브라우저가 필요합니다. 좌석 이전과 오래된 티켓 해결에는 직접 클릭해야 합니다.",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "클릭하거나 입력해도 압축 후 계속 티켓과 인계 내용은 보존됩니다. 탭이 조용해지면 최대 3번 재시도한 뒤에만 원래 브라우저에서 새 채팅으로 복구합니다. 좌석 이전과 전송 증거 없는 오래된 티켓 해결에는 직접 클릭해야 합니다.",
   "Approval cards": "승인 카드",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "의심스러운 CLI 요청과 보류된 ChatGPT-web 카드에는 네이티브 확인이 필요하며 worker 카드 깜박임이 사라졌습니다.",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "의심스러운 CLI 요청과 보류된 ChatGPT-web 카드에는 네이티브 확인이 필요하며 worker 카드는 깜박이지 않습니다. 좌석 없는 복구 채팅의 승인 카드는 알림을 보냅니다.",
   "History and extension diary": "기록과 확장 프로그램 일지",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "에스컬레이션과 기록 진단이 복구 지연을 설명하고 확장 프로그램 일지가 작업을 기록합니다.",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "기록 진단은 복구 지연을 보여 줍니다. 앱이 오프라인일 때 확장 프로그램의 로컬 일지가 가득 차면 최종 답변과 사용자 메시지를 우선하고 중간 내용은 누락 알림과 함께 압축합니다.",
   "MarksLLM byte limits": "MarksLLM 바이트 제한",
   "Local-model context limits use UTF-8 bytes, not character counts.": "로컬 모델의 컨텍스트 제한은 문자 수가 아닌 UTF-8 바이트를 기준으로 합니다."
 }

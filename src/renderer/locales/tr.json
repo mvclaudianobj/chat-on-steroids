@@ -6298,11 +6298,11 @@
   "Ticket kept: no change was authorized.": "Bilet korundu: değişiklik yetkilendirilmedi.",
   "Project recovery, safer approvals, clearer diagnostics and local models.": "Project kurtarma, güvenli onaylar, net tanılama ve yerel modeller.",
   "Project recovery": "Project kurtarma",
-  "Compact & Resume keeps its source ticket, retries on tab activity, and needs the original browser for new-chat rescue. Seat transfer and old-ticket resolution require your click.": "Compact & Resume kaynak bileti korur, sekmeyle etkileşimde yeniden dener ve yeni sohbete kurtarma için özgün tarayıcıyı ister. Koltuk aktarımı ve eski bilet çözümü sizin tıklamanızı gerektirir.",
+  "Clicking or typing keeps the Compact & Resume ticket and brief. It waits for quiet, retries up to 3 times, then rescues only in the original browser. Seat moves and old tickets without send proof need your click.": "Tıklama veya yazma Sıkıştır ve sürdür biletini ve özeti korur. Uygulama sekme sakinleşince en çok 3 kez dener, sonra yalnızca özgün tarayıcıda yeni sohbete kurtarır. Koltuk aktarımı ve gönderim kanıtı olmayan eski biletler tıklamanızı gerektirir.",
   "Approval cards": "Onay kartları",
-  "Suspect CLI requests and held ChatGPT-web cards require native confirmation; worker cards no longer flicker.": "Şüpheli CLI istekleri ve bekletilen ChatGPT-web kartları yerel onay ister; worker kartları artık yanıp sönmez.",
+  "Suspect CLI and held ChatGPT-web cards need native confirmation; worker cards stay steady. Unseated rescue-chat approval cards now notify you.": "Şüpheli CLI istekleri ve bekletilen ChatGPT-web kartları yerel onay gerektirir; worker kartları titremez. Koltuğu olmayan kurtarma sohbetlerinin onay kartları artık bildirilir.",
   "History and extension diary": "Geçmiş ve uzantı günlüğü",
-  "History escalation and diagnostics explain stalled recovery; the extension diary records its actions.": "Yükseltme ve geçmiş tanıları takılan kurtarmaları açıklar; uzantı günlüğü yapılan işlemleri kaydeder.",
+  "History diagnostics expose stalled recovery. If the extension's offline diary fills, final answers and user messages come first; intermediate content is compacted with a gap warning.": "Geçmiş tanıları takılan kurtarmaları gösterir. Uygulama çevrimdışıyken uzantının yerel günlüğü dolarsa son yanıtlar ve kullanıcı mesajları önceliklidir; ara içerik boşluk uyarısıyla sıkıştırılır.",
   "MarksLLM byte limits": "MarksLLM bayt sınırları",
   "Local-model context limits use UTF-8 bytes, not character counts.": "Yerel model bağlam sınırları karakter değil UTF-8 baytları sayar."
 }
