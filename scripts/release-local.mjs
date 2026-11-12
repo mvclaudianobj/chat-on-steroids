@@ -129,13 +129,22 @@ function readStrictManifest(dir) {
   return result;
 }
 
-/** Temporary output from stage 5, never part of the published assets or durable backup. */
-function isReleaseStagingDirectory(dir, name) {
-  if (name !== 'firefox-extension' && name !== 'firefox-signed') return false;
+/** Builder/signing scratch from stages 3 and 5: never published or copied to the durable backup.
+ * The release directory was required to be empty before packaging. Exact names and
+ * lstat types are still checked, so an unknown file or symlink always fails closed.
+ */
+function isReleaseScratchEntry(dir, name) {
   const entry = lstatSync(path.join(dir, name));
-  if (!entry.isDirectory()) return false;
-  if (name === 'firefox-signed') return readdirSync(path.join(dir, name)).length === 0;
-  return true;
+  if (name === 'firefox-extension') return entry.isDirectory();
+  if (name === 'firefox-signed') return entry.isDirectory() && readdirSync(path.join(dir, name)).length === 0;
+  // electron-builder retains unpacked app trees for the package smoke test.
+  if (/^(?:linux|win)(?:-(?:x64|arm64))?-unpacked$/.test(name)) return entry.isDirectory();
+  if (!entry.isFile()) return false;
+  // electron-builder writes diagnostics and update metadata beside installers.
+  if (['builder-debug.yml', 'builder-effective-config.yaml', 'latest.yml', 'latest-arm64.yml',
+    'latest-linux.yml', 'latest-linux-arm64.yml'].includes(name)) return true;
+  // NSIS blockmaps are for the exact installer filenames we just built.
+  return ASSETS.some(asset => asset.endsWith('.exe') && name === `${asset}.blockmap`);
 }
 
 async function assertBackupFiles(dir, expectedManifest = null, exact = true) {
@@ -144,7 +153,7 @@ async function assertBackupFiles(dir, expectedManifest = null, exact = true) {
   if (!exact) {
     for (const name of actualNames) {
       if (BACKUP_FILES.includes(name)) continue;
-      if (!isReleaseStagingDirectory(dir, name)) fail('Origem contem item desconhecido.');
+      if (!isReleaseScratchEntry(dir, name)) fail('Origem contem item desconhecido.');
     }
   }
   const sums = readStrictManifest(dir);
@@ -175,7 +184,7 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
       for (const name of sourceEntries) {
         const item = path.join(releaseDir, name);
         const st = lstatSync(item);
-        if (isReleaseStagingDirectory(releaseDir, name)) continue;
+        if (isReleaseScratchEntry(releaseDir, name)) continue;
         if (!BACKUP_FILES.includes(name) || !st.isFile()) fail(`Origem contem item inesperado durante retry: ${name}`);
         if (name === 'SHA256SUMS.txt') {
           if (readFileSync(item).compare(sourceSums) !== 0) fail('Manifesto residual diverge do backup duravel.');
