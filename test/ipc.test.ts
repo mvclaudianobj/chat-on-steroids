@@ -1002,6 +1002,48 @@ it('native held-card consent requires the exact frame, live card and CEO dialog;
   approval.resetApprovalWaits();
 });
 
+it('requires isolated-frame native CEO consent before closing one old ambiguous Resume, preserving its Send fence', async () => {
+  const tx = await import('../src/main/session/continuation.js');
+  const conversationId = 'f1f1f1f1-1111-4111-8111-111111111111';
+  const source = await createSession({ title: 'Old uncertain destination', conversationId });
+  const ticket = await tx.openContinuationNow(source.id, conversationId, true);
+  expect(await tx.attachSummary(ticket.token,
+    'A saved briefing that must never be sent twice. '.repeat(30))).not.toBeNull();
+  await tx.claimContinuationNow(ticket.token, 'old-resume-page');
+  await tx.beginContinuationDestinationSendNow(ticket.token);
+  await tx.dispatchContinuationDestinationSendNow(ticket.token);
+  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const invoke = (value: unknown = event) => handlers.get('sessions:resolveUncertainTrustedClick')!(
+    value, { id: source.id, token: ticket.token }) as Promise<any>;
+  const clock = vi.spyOn(Date, 'now');
+  try {
+    clock.mockReturnValue(tx.continuationByToken(ticket.token)!.touchedAt + 16 * 60_000);
+    expect((await invoke({ sender: contents, senderFrame: {} })).ok).toBe(false);
+    expect((await invoke(null)).ok).toBe(false);
+    expect(dialog.showMessageBox).not.toHaveBeenCalled();
+    expect((await invoke()).ok).toBe(false);
+    expect(tx.continuationByToken(ticket.token)?.state).toBe('claimed');
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
+    const confirmed = await invoke();
+    expect(confirmed).toMatchObject({ ok: true, data: { resolved: true } });
+    const params = vi.mocked(dialog.showMessageBox).mock.calls.at(-1)!.at(-1) as {
+      detail: string; defaultId: number; cancelId: number; buttons: string[]
+    };
+    expect(params.detail).toContain(source.id);
+    expect(params.detail).toContain('dispatched-unresolved');
+    expect(params.detail).toContain('duplicar');
+    expect(params.defaultId).toBe(0);
+    expect(params.cancelId).toBe(0);
+    expect(tx.continuationByToken(ticket.token)).toMatchObject({ state: 'aborted',
+      destinationSend: { state: 'dispatched-unresolved', messageId: null, conversationId: null },
+      error: tx.UNCERTAIN_SEND_CEO_CLOSED });
+    expect((await invoke()).ok).toBe(false);
+  } finally { clock.mockRestore(); }
+});
+
 it('rejects a foreign credential frame before opening a dialog', async () => {
   const frame = {};
   const contents = { send: vi.fn(), mainFrame: frame };

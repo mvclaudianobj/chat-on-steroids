@@ -5926,6 +5926,8 @@ describe('delivering a bootstrap', () => {
     const from = '92929292-1111-2222-3333-555555555551';
     const destination = '92929292-1111-2222-3333-555555555552';
     const { sessionId, token: continuation } = await compactedSession(from, 'keep the recorded work');
+    const sourceBrowser = 'lateresumebrowser000000';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'late-replacement-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -5938,7 +5940,8 @@ describe('delivering a bootstrap', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       const gate = vi.spyOn(await import('../src/main/session/resume-gate.js'), 'resumeOpeningChat');
-      const pending = request('POST', '/events', { body: { conversationId: destination, events } });
+      const pending = request('POST', '/events', { browser: sourceBrowser,
+        body: { conversationId: destination, events } });
       await vi.waitFor(() => expect(gate.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
       await vi.advanceTimersByTimeAsync(61_000);
       const response = await pending;
@@ -5950,7 +5953,8 @@ describe('delivering a bootstrap', () => {
     }
 
     expect(await commitContinuation(continuation, destination)).toBe(true);
-    const retry = await request('POST', '/events', { body: { conversationId: destination, events } });
+    const retry = await request('POST', '/events', { browser: sourceBrowser,
+      body: { conversationId: destination, events } });
     expect(retry.status).toBe(200);
     expect(retry.body.sessionId).toBe(sessionId);
     expect((await getSession(sessionId))?.conversationId).toBe(destination);
@@ -5990,6 +5994,8 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555562';
     const brief = 'recover the same local session from the recorded destination prompt';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const sourceBrowser = 'resumeoriginbrowser000000';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'lost-checkpoint-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -5998,17 +6004,69 @@ describe('delivering a bootstrap', () => {
 
     // Simulate the browser losing /compact's destinationMessageId request while its durable
     // observation journal still has the exact ChatGPT-authored destination message.
-    const recovered = await request('POST', '/events', { body: { conversationId: destination, events } });
+    const recovered = await request('POST', '/events', { browser: sourceBrowser,
+      body: { conversationId: destination, events } });
     expect(recovered.status).toBe(200);
     expect(recovered.body).toMatchObject({ sessionId, stored: 1 });
     expect(continuationByToken(continuation)).toMatchObject({ state: 'committed', to: destination });
     expect((await getSession(sessionId))?.conversationId).toBe(destination);
     expect((await findSessionByConversation(destination))?.id).toBe(sessionId);
-    expect((await request('POST', '/events', { body: { conversationId: destination, events } })).body)
+    expect((await request('POST', '/events', { browser: sourceBrowser,
+      body: { conversationId: destination, events } })).body)
       .toMatchObject({ sessionId, stored: 0 });
     expect((await readEvents(sessionId, { kinds: ['user_message'] })).filter(
       (item) => item.kind === 'user_message' && item.messageId === 'journalled-resume-bootstrap'
     )).toHaveLength(1);
+  });
+
+  it('reconciles a journalled native destination only from its durable source browser, never a different profile', async () => {
+    await pair();
+    const from = '92929292-1111-2222-3333-555555555563';
+    const destination = '92929292-1111-2222-3333-555555555564';
+    const brief = 'the source browser alone may prove this resumed chat';
+    const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const savedBrowser = 'exactsourcebrowser123456';
+    const foreignBrowser = 'foreignbrowser123456789';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, savedBrowser);
+    await claimContinuationNow(continuation, 'resume-owner');
+    await beginContinuationDestinationSendNow(continuation);
+    await dispatchContinuationDestinationSendNow(continuation);
+    const events = [{ kind: 'user_message', time: Date.now(), messageId: 'proof-from-native-row',
+      text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }];
+    const other = await request('POST', '/events', { browser: foreignBrowser,
+      body: { conversationId: destination, events } });
+    expect(other).toMatchObject({ status: 503, body: { error: 'resume_source_browser_unproven' } });
+    expect((await getSession(sessionId))?.conversationId).toBe(from);
+    expect(continuationByToken(continuation)).toMatchObject({
+      state: 'claimed', destinationSend: { state: 'dispatched-unresolved' }
+    });
+    const proven = await request('POST', '/events', { browser: savedBrowser,
+      body: { conversationId: destination, events } });
+    expect(proven.status).toBe(200);
+    expect((await getSession(sessionId))?.conversationId).toBe(destination);
+  });
+
+  it('keeps a dispatched continuation blocked when local journal has two competing native message IDs', async () => {
+    await pair();
+    const from = '92929292-1111-2222-3333-555555555565';
+    const destination = '92929292-1111-2222-3333-555555555566';
+    const brief = 'do not choose a candidate by order';
+    const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const sourceBrowser = 'uniquebrowserorigin12345';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
+    await claimContinuationNow(continuation, 'resume-owner');
+    await beginContinuationDestinationSendNow(continuation);
+    await dispatchContinuationDestinationSendNow(continuation);
+    const text = resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation);
+    const response = await request('POST', '/events', { browser: sourceBrowser, body: {
+      conversationId: destination, events: [
+        { kind: 'user_message', time: Date.now(), messageId: 'native-A', text },
+        { kind: 'user_message', time: Date.now(), messageId: 'native-B', text }
+      ]
+    } });
+    expect(response).toMatchObject({ status: 503, body: { error: 'resume_journal_ambiguous' } });
+    expect((await getSession(sessionId))?.conversationId).toBe(from);
+    expect(continuationByToken(continuation)?.destinationSend.state).toBe('dispatched-unresolved');
   });
 
   it('does not recover a resume from a forged or edited bootstrap even when its token matches', async () => {
@@ -6017,6 +6075,8 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555572';
     const brief = 'the authentic continuation is different from this edited transcript';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const sourceBrowser = 'editedresumebrowser00000';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'edited-checkpoint-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -6025,7 +6085,8 @@ describe('delivering a bootstrap', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       const gate = vi.spyOn(await import('../src/main/session/resume-gate.js'), 'resumeOpeningChat');
-      const pending = request('POST', '/events', { body: { conversationId: destination, events } });
+      const pending = request('POST', '/events', { browser: sourceBrowser,
+        body: { conversationId: destination, events } });
       await vi.waitFor(() => expect(gate.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
       await vi.advanceTimersByTimeAsync(61_000);
       expect((await pending).status).toBe(503);
@@ -6043,6 +6104,8 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555582';
     const brief = 'recover this claimed and dispatched continuation after a restart';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const sourceBrowser = 'restartoriginbrowser0000';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'restarted-resume-tab'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -6052,7 +6115,7 @@ describe('delivering a bootstrap', () => {
     await restoreContinuations(durable);
     expect(continuationByToken(continuation)).toMatchObject({ state: 'claimed', destinationSend: { state: 'dispatched-unresolved' } });
 
-    const observed = await request('POST', '/events', { body: { conversationId: destination, events: [
+    const observed = await request('POST', '/events', { browser: sourceBrowser, body: { conversationId: destination, events: [
       { kind: 'user_message', time: Date.now(), messageId: 'recovered-after-restart',
         text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }
     ] } });
@@ -6067,12 +6130,14 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555592';
     const brief = 'the real source session must not steal an already owned destination';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
+    const sourceBrowser = 'conflictoriginbrowser0000';
+    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     const other = await createSession({ conversationId: destination });
     expect((await claimContinuationNow(continuation, 'conflicting-resume-tab'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
 
-    const response = await request('POST', '/events', { body: { conversationId: destination, events: [
+    const response = await request('POST', '/events', { browser: sourceBrowser, body: { conversationId: destination, events: [
       { kind: 'user_message', time: Date.now(), messageId: 'conflicted-bootstrap',
         text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }
     ] } });

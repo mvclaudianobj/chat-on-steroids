@@ -70,6 +70,7 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { uniqueLocalResumeEvidence } from './resume-dispatch-evidence.js';
 import { startResumeNewChatFallback, reconcileResumeNewChatFallback,
   recoverResumeNewChatFallback, resetResumeNewChatFallbackForTests,
   resumeNewChatBrowserAllowed, persistResumeSourceBrowser,
@@ -274,6 +275,9 @@ import {
   migrationPrincipalUnknown,
   withContinuationCheckpointAdmission,
   continuationForSession,
+  unresolvedDestinationForSession,
+  closeUncertainDestinationByCeoNow,
+  uncertainClosureBlocksAutoResume,
   failedResumeForSession,
   failedResumesAwaitingRecreation,
   preSendAbandonRescuable,
@@ -2850,6 +2854,8 @@ async function fileCompactionTicket(sessionId: string, id: string, automatic = f
   if (isChatBlocked(id)) throw new Error('chat_blocked');
   if (mixedTransitionOpen(sessionId)) throw new Error('mixed_transition_open');
   if (automatic && !automaticCompactionAllowed(await getSession(sessionId))) throw new Error('automatic_compaction_disabled');
+  if (automatic && uncertainClosureBlocksAutoResume(sessionId, id))
+    throw new Error('Envio anterior não esclarecido: o CEO encerrou o ticket sem autorizar novo envio automático.');
   const existing = continuationForSession(sessionId);
   if (existing && migrationPrincipalUnknown(existing.token)) throw new Error('principal_unknown');
   const opened = existing ?? await openContinuationNow(sessionId, id, automatic);
@@ -4145,11 +4151,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // checkpoint request was lost, the service worker's independently durable journal
       // may still carry the exact bootstrap. Prove it against the continuation's saved
       // handoff and dispatched send BEFORE recorder admission could invent B's owner.
-      for (const observation of observations) {
-        if (observation.kind !== 'user_message' || !observation.messageId || !observation.text) continue;
-        const marker = continuationMarkerOf(observation.text);
-        if (marker?.kind !== 'RESUME') continue;
-        const outcome = await recoverContinuationFromRecordedBootstrap(id, observation.messageId, observation.text);
+      const localEvidence = uniqueLocalResumeEvidence(observations);
+      if (localEvidence.ambiguous.length) {
+        logWarn('bridge: multiple distinct destination proofs in one local journal batch; refusing to guess');
+        return json(res, 503, { error: 'resume_journal_ambiguous', retryable: true }, origin);
+      }
+      for (const evidence of localEvidence.candidates) {
+        const known = continuationByToken(evidence.token);
+        if (known?.state === 'claimed' && known.destinationSend.state === 'dispatched-unresolved') {
+          const sourceBrowser = await readResumeSourceBrowser(evidence.token);
+          // The recorded user row may have arrived from a different ChatGPT
+          // account/browser. A token and its text alone cannot prove custody.
+          if (!sourceBrowser || sourceBrowser !== browserOf(req)) {
+            logWarn('bridge: journal resume recovery held: durable source browser not proven');
+            return json(res, 503, { error: 'resume_source_browser_unproven', retryable: true }, origin);
+          }
+        }
+        const outcome = await recoverContinuationFromRecordedBootstrap(id, evidence.messageId, evidence.text);
         if (!outcome) continue; // An unverified marker must never select a session.
         if (outcome.status === 'retryable' || outcome.status === 'rejected') {
           // Do not ACK an observation with a proven continuation whose owner is still
@@ -4157,11 +4175,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           logWarn(`bridge: journal resume recovery for ${id} is ${outcome.status} — ${outcome.reason}`);
           return json(res, 503, { error: 'resume_recovery_pending', retryable: true }, origin);
         }
-        const entry = continuationByToken(marker.token);
-        const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === marker.token);
+        const entry = continuationByToken(evidence.token);
+        const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === evidence.token);
         if (resume) retire(resume, 'the recorded replacement message committed the continuation');
         if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId, entry.from);
-        noticeMarkedReplacement(id, marker.token, 'committed from the durable journal');
+        noticeMarkedReplacement(id, evidence.token, 'committed from the durable journal');
         break;
       }
       const agent = agentForOwnedConversation(id);
@@ -5072,6 +5090,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         checkpoint.destinationSend.state === 'dispatched-unresolved' &&
         destinationCommand.owner === body['client'] &&
         continuationClaimedBy(checkpointToken, destinationCommand.id);
+      if (allowed) logInfo(`bridge: resume ${checkpointToken.slice(0, 8)} pre-click authorization; acceptance still unknown`);
       return json(res, allowed ? 200 : 409,
         allowed ? { allowed: true } : { error: 'destination_send_not_authorized' }, origin);
     }
@@ -5090,6 +5109,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     if (body['destinationDispatch'] === true) {
       const armed = await destinationTransition(() => dispatchContinuationDestinationSendNow(checkpointToken));
+      if (armed) logInfo(`bridge: resume ${checkpointToken.slice(0, 8)} destination armed; native send not yet proved`);
       return json(
         res,
         armed ? 200 : 409,
@@ -7891,6 +7911,8 @@ export interface ResumeJobView {
   retryAt?: number | null;
   canRetry?: boolean;
   canRecreate?: boolean;
+  /** Human-only escape hatch; never use to infer that the destination was not sent. */
+  canResolveUncertain?: boolean;
   pickup?: { state: 'waiting' | 'offered' | 'claimed'; route: 'extension' | 'browser-opener'; host?: 'cos' | 'browser' | 'unknown'; version?: string; build?: string | null };
 }
 
@@ -7966,8 +7988,32 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
     canRecreate: entry.destinationSend.state === 'not-attempted' &&
       (entry.state === 'aborted'
         ? !entry.recreatedFrom && preSendAbandonRescuable(entry)
-        : entry.state === 'awaiting-summary' || entry.state === 'awaiting-chat')
+        : entry.state === 'awaiting-summary' || entry.state === 'awaiting-chat'),
+    canResolveUncertain: unresolvedDestinationForSession(sessionId)?.token === entry.token
   };
+}
+
+/** Read-only status for a native CEO challenge. No browser fetch, tab scan or
+ * outgoing message is involved. */
+export function oldUncertainResumeForCeo(sessionId: string): {
+  sessionId: string; token: string; from: string; touchedAt: number;
+  state: 'claimed'; destination: 'dispatched-unresolved';
+} | null {
+  const entry = unresolvedDestinationForSession(sessionId);
+  return entry ? { sessionId, token: entry.token, from: entry.from,
+    touchedAt: entry.touchedAt, state: 'claimed', destination: 'dispatched-unresolved' } : null;
+}
+
+/** Called ONLY from the protected native CEO IPC after gesture + revalidation. */
+export async function closeOldUncertainResumeByCeo(sessionId: string, token: string,
+  from: string): Promise<boolean> {
+  const closed = await closeUncertainDestinationByCeoNow(sessionId, token, from);
+  if (!closed) return false;
+  for (const command of commands.filter(row => row.spec.type === 'resume' &&
+    row.spec.token === token && row.spec.sessionId === sessionId)) retire(command,
+    'CEO closed an uncertain destination without authorizing replay');
+  changed();
+  return true;
 }
 
 /** Recreate once from an exact failed *pre-Send* handoff. A browser cannot be
@@ -8088,6 +8134,7 @@ function contextView(autoAllowed = true): {
  * attached to the chat it is in.
  */
 export function cancelResume(sessionId: string): boolean {
+  if (unresolvedDestinationForSession(sessionId)) return false;
   const token = sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
   const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
@@ -8119,6 +8166,7 @@ export function cancelResume(sessionId: string): boolean {
 export async function cancelResumeNow(
   sessionId: string, expected?: { token: string; from: string }
 ): Promise<boolean> {
+  if (unresolvedDestinationForSession(sessionId)) return false;
   const current = continuationForSession(sessionId);
   if (expected && (current?.token !== expected.token || current.from !== expected.from)) return false;
   const token = expected?.token ?? sessionTokens.get(sessionId);

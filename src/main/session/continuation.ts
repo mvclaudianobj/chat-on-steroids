@@ -703,6 +703,65 @@ export function failedResumeForSession(sessionId: string): ContinuationView | nu
   return failed ? view(failed) : null;
 }
 
+/** A user-facing manual resolution is intentionally NOT evidence that Send failed.
+ * Preserve the dispatched checkpoint and original briefing for later audit; this
+ * is not a pre-Send rescue and may never enter the automatic fallback outbox.
+ */
+export const UNCERTAIN_SEND_CEO_CLOSED = 'envio não esclarecido — encerrado manualmente pelo CEO; briefing preservado; não reenviar automaticamente';
+
+/** A prior CEO closure is not permission for the automatic compactor to
+ * generate another potentially duplicate briefing in the same source chat. */
+export function uncertainClosureBlocksAutoResume(sessionId: string, from: string): boolean {
+  return [...byToken.values()].some(entry => entry.sessionId === sessionId &&
+    entry.from === from && entry.state === 'aborted' &&
+    entry.error === UNCERTAIN_SEND_CEO_CLOSED &&
+    entry.destinationSend.state === 'dispatched-unresolved');
+}
+
+export function unresolvedDestinationForSession(sessionId: string, now = Date.now()): ContinuationView | null {
+  const entry = continuationForSession(sessionId);
+  return entry && entry.state === 'claimed' && entry.handoffId &&
+    entry.destinationSend.state === 'dispatched-unresolved' &&
+    entry.destinationSend.conversationId === null && entry.destinationSend.messageId === null &&
+    now - entry.touchedAt >= 15 * 60_000 ? entry : null;
+}
+
+/** The only administrative exit from an old ambiguous destination dispatch.
+ * The serialized recheck fences an ACK/commit that races the CEO's dialog.
+ * This operation never asserts a negative send receipt.
+ */
+export async function closeUncertainDestinationByCeoNow(
+  sessionId: string, token: string, from: string
+): Promise<boolean> {
+  return withCheckpointLock(token, async () => {
+    const entry = byToken.get(token);
+    if (!entry || entry.sessionId !== sessionId || entry.from !== from ||
+        principalUnknown(entry) || entry.state !== 'claimed' ||
+        entry.destinationSend.state !== 'dispatched-unresolved' ||
+        entry.destinationSend.conversationId !== null || entry.destinationSend.messageId !== null ||
+        !entry.handoffId || Date.now() - entry.touchedAt < 15 * 60_000 ||
+        [...byToken.values()].some(other => other.token !== token && other.sessionId === sessionId && isOpen(other))) return false;
+    const source = await getSession(sessionId);
+    if (!source || source.conversationId !== from ||
+        source.lastHandoffId !== entry.handoffId) return false;
+    // A concurrent A->B commit is not serialized by the Send checkpoint lock.
+    // Refuse a CEO closure if an authoritative destination is already landing.
+    if (commitLocks.has(token) || entry.state !== 'claimed' ||
+        entry.destinationSend.state !== 'dispatched-unresolved' ||
+        entry.destinationSend.conversationId !== null || entry.destinationSend.messageId !== null)
+      return false;
+    await transitionNow(entry, current => ({ ...current, state: 'aborted',
+      error: UNCERTAIN_SEND_CEO_CLOSED }));
+    endResumeClaim(token);
+    cancelPrimeTransfer(from);
+    await recordNote(sessionId,
+      'Compact & Resume: envio não esclarecido; ticket encerrado pelo CEO. O briefing foi preservado e não será reenviado automaticamente.',
+      token).catch(() => undefined);
+    logWarn(`continuation ${token.slice(0, 8)} CEO closed uncertain destination without replay`);
+    return true;
+  });
+}
+
 /** Startup retries an interrupted automatic recreation only once per original handoff. */
 /**
  * A ticket that ended before anything was sent (destination "not-attempted") can be recreated as one outbox

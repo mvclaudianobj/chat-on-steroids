@@ -4187,7 +4187,7 @@ async function refreshSessionControls(): Promise<void> {
     // Retire the previous selection's projection before awaiting the new owner's IPC.
     // Replace the translation binding too, so a locale refresh cannot revive its status.
     ui($('sessionControlStatus'), 'textContent', () => '');
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
     // The previous chat's offer must not stay on the next one (CodeRabbit on #2019).
     clearSummaryOffer();
   }
@@ -4195,7 +4195,7 @@ async function refreshSessionControls(): Promise<void> {
   if (!id) { controlledSessionId = null; controlledTurnId = null; controlledHeldTurnId = null; controlledPageless = false; paintChatAutomationStatus('off', 'off', null, false); paintDeliveryControls(); menu.hidden = false;
     $<HTMLTextAreaElement>('sessionObjective').disabled = false;
     paintTaskActions();
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
     return; }
   const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === id && ['queued', 'browser'].includes(row.state));
   // Chat Marks: an API chat has no ChatGPT controls; its executor says whether a turn runs (Send becomes Stop).
@@ -4221,7 +4221,7 @@ async function refreshSessionControls(): Promise<void> {
     const objective = $<HTMLTextAreaElement>('sessionObjective');
     objective.value = opening?.objective ?? ''; objective.disabled = true;
     objective.dataset.sessionId = id;
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
     paintAutomationSwitch(); paintDeliveryControls(); repaintHeld();
     return;
   }
@@ -4251,7 +4251,8 @@ async function refreshSessionControls(): Promise<void> {
   repaintHeld();
   menu.hidden = !controls;
   $('compactSession').hidden = !controls;
-  if (!controls) { $('cancelCompaction').hidden = true; $('retrySessionResume').hidden = true; clearSummaryOffer(); return; }
+  if (!controls) { $('cancelCompaction').hidden = true; $('retrySessionResume').hidden = true;
+    $('resolveUncertainResume').hidden = true; clearSummaryOffer(); return; }
   const objective = $<HTMLTextAreaElement>('sessionObjective');
   if (objective.dataset.sessionId !== id || !objective.dataset.edited) {
     objective.value = controls.objective;
@@ -4269,8 +4270,12 @@ async function refreshSessionControls(): Promise<void> {
   paintLoopDeliveryTitle();
   paintAutomationSwitch();
   $<HTMLButtonElement>('compactSession').disabled = !!controls.blocked || !!controls.job?.busy;
-  $('cancelCompaction').hidden = !controls.job?.busy;
+  $('cancelCompaction').hidden = !controls.job?.busy || controls.job?.canResolveUncertain === true;
   $('retrySessionResume').hidden = controls.job?.canRetry !== true;
+  const uncertainButton = $<HTMLButtonElement>('resolveUncertainResume');
+  uncertainButton.hidden = controls.job?.canResolveUncertain !== true;
+  uncertainButton.dataset.sessionId = uncertainButton.hidden ? '' : id;
+  uncertainButton.dataset.token = uncertainButton.hidden ? '' : (controls.job?.token ?? '');
   // A Compact & Resume that ChatGPT never wrote a summary for (it may no longer serve the chat at all)
   // can go on from the last saved one; the context meter carries a dot until then (2026-11-01).
   const lastSummary = controls.blocked ? null : controls.lastSummary ?? null;
@@ -11128,6 +11133,14 @@ export function initChat(next: Deps): void {
     const button = $<HTMLButtonElement>('retrySessionResume'); button.disabled = true;
     try { await run(api.retrySessionResume(id)); }
     finally { button.disabled = false; if (selectedId === id) void refreshSessionControls(); }
+  });
+  // This event reports only the outcome of a native CEO decision. The actual
+  // mutation is inaccessible from the renderer/AppApi and requires isTrusted.
+  $('resolveUncertainResume').addEventListener('uncertain-resume-resolution', event => {
+    const ok = (event as CustomEvent<{ ok: boolean }>).detail?.ok === true;
+    toast(ok ? 'Ticket encerrado: envio não esclarecido; briefing preservado.' :
+      'Ticket mantido: nenhuma alteração foi autorizada.');
+    void refreshSessionControls();
   });
   const appendImages = (owner: ComposerDraftOwner, chosen: InputAttachment[] | null | undefined): boolean => {
     if (!chosen?.length) return false;

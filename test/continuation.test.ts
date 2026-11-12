@@ -55,6 +55,10 @@ const {
   CONTINUATION_WRITING_TTL_MS,
   abortContinuation,
   abortContinuationNow,
+  closeUncertainDestinationByCeoNow,
+  unresolvedDestinationForSession,
+  uncertainClosureBlocksAutoResume,
+  UNCERTAIN_SEND_CEO_CLOSED,
   abortContinuationSourceBeforeSendNow,
   attachSummary,
   beginContinuationDestinationSendNow,
@@ -171,12 +175,60 @@ afterEach(() => {
 });
 
 /** A session attached to chat A with its brief already captured, ready to be claimed. */
-async function readyContinuation(): Promise<{ sessionId: string; token: string }> {
+async function readyContinuation(automatic = false): Promise<{ sessionId: string; token: string }> {
   const summary = await createSession({ title: 'work', conversationId: CHAT_A });
-  const opened = await openContinuationNow(summary.id, CHAT_A);
+  const opened = await openContinuationNow(summary.id, CHAT_A, automatic);
   await attachSummary(opened.token, SAMPLE_BRIEF);
   return { sessionId: summary.id, token: opened.token };
 }
+
+describe('CEO resolution of a dispatched destination with no return receipt', () => {
+  it('cannot close a fresh or pre-Send ticket; a late exact receipt wins before confirmation', async () => {
+    const { sessionId, token } = await readyContinuation(true);
+    expect(await closeUncertainDestinationByCeoNow(sessionId, token, CHAT_A)).toBe(false);
+    expect(await claimContinuationNow(token, 'old-browser-command')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(unresolvedDestinationForSession(sessionId)).toBeNull();
+    expect(await closeUncertainDestinationByCeoNow(sessionId, token, CHAT_A)).toBe(false);
+    expect(await bindContinuationDestinationMessageNow(token, CHAT_B, 'native-proof-id')).toBe(true);
+    const time = vi.spyOn(Date, 'now');
+    try {
+      time.mockReturnValue(continuationByToken(token)!.touchedAt + 16 * 60_000);
+      expect(await closeUncertainDestinationByCeoNow(sessionId, token, CHAT_A)).toBe(false);
+    } finally { time.mockRestore(); }
+    expect(continuationByToken(token)?.destinationSend.state).toBe('sent');
+  });
+
+  it('keeps the ambiguous Send checkpoint and exact handoff in WAL after native CEO closure', async () => {
+    const { sessionId, token } = await readyContinuation(true);
+    await claimContinuationNow(token, 'old-browser-command');
+    await beginContinuationDestinationSendNow(token);
+    await dispatchContinuationDestinationSendNow(token);
+    const original = snapshotContinuations().entries.find(row => row.token === token)!;
+    const time = vi.spyOn(Date, 'now');
+    try {
+      time.mockReturnValue(continuationByToken(token)!.touchedAt + 16 * 60_000);
+      expect(unresolvedDestinationForSession(sessionId)?.token).toBe(token);
+      expect(await closeUncertainDestinationByCeoNow(sessionId, token, 'wrong-chat')).toBe(false);
+      expect(await closeUncertainDestinationByCeoNow(sessionId, token, CHAT_A)).toBe(true);
+      expect(await closeUncertainDestinationByCeoNow(sessionId, token, CHAT_A)).toBe(false);
+      expect(continuationByToken(token)).toMatchObject({ state: 'aborted',
+        destinationSend: { state: 'dispatched-unresolved', conversationId: null, messageId: null },
+        error: UNCERTAIN_SEND_CEO_CLOSED });
+      expect(uncertainClosureBlocksAutoResume(sessionId, CHAT_A)).toBe(true);
+      const durable = snapshotContinuations();
+      expect(durable.entries.find(row => row.token === token)).toMatchObject({
+        handoffId: original.handoffId, summary: original.summary, destinationSend: original.destinationSend
+      });
+      await restoreContinuations(durable);
+      expect(continuationByToken(token)).toMatchObject({ state: 'aborted',
+        destinationSend: { state: 'dispatched-unresolved' }, error: UNCERTAIN_SEND_CEO_CLOSED });
+      expect(uncertainClosureBlocksAutoResume(sessionId, CHAT_A)).toBe(true);
+      expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+    } finally { time.mockRestore(); }
+  });
+});
 
 describe('account-migration principal_unknown at the continuation owner', () => {
   it('never obtains a transition admission for a tagged migration even if a fence is available', async () => {

@@ -174,6 +174,7 @@ import {
   sessionInputActivity,
   recoveryHeldByCalls, recoveryInputAllowed,
   sessionControlsFor, cancelAssistantRecovery, pickupNow, stopSessionTurn, setSessionAutomation, setSessionObjective, compactSession, resumeFromSavedSummary, migrateSessionAccount, cancelSessionCompaction, retrySessionResume,
+  oldUncertainResumeForCeo, closeOldUncertainResumeByCeo,
   userRequestViews, endOwnWorkAfterStop,
   cancelWorkerCommands,
   chatUrl,
@@ -928,6 +929,42 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const owner=getWindow();return owner&&!owner.isDestroyed()&&event.sender===owner.webContents&&
       event.senderFrame===owner.webContents.mainFrame?owner:null;
   };
+  // No renderer-facing AppApi method. An isolated-preload isTrusted click is
+  // followed by native CEO consent; both the exact token and WAL are rechecked.
+  registerMarkspanelProtectedIpc('sessions:resolveUncertainTrustedClick', async (event, payload: unknown) => {
+    const owner = event ? ownerFrame(event) : null;
+    const parsed = sessionIdArg.extend({ token: z.string().min(8).max(200) }).strict().safeParse(payload);
+    if (!owner || !parsed.success) return { ok: false, error: 'Janela não autorizada' };
+    const { id, token } = parsed.data;
+    const before = oldUncertainResumeForCeo(id);
+    if (!before || before.token !== token) return { ok: false, error: 'Ticket mudou ou está recente' };
+    const source = await getSession(id);
+    if (!source || source.conversationId !== before.from || ownerFrame(event) !== owner)
+      return { ok: false, error: 'Sessão alterada' };
+    const decision = await dialog.showMessageBox(owner, {
+      type: 'warning', title: 'Chat Marks — resolver ticket antigo (CEO)',
+      message: 'Encerrar este ticket sem esclarecer se o ChatGPT recebeu o briefing?',
+      detail: [
+        `Sessão: ${id}`, `Conversa de origem: ${before.from}`,
+        `Ticket: ${before.token.slice(0, 12)}…`,
+        'Estado: claimed / dispatched-unresolved. Não existe prova do resultado do Send.',
+        'RISCO: o briefing pode estar num chat novo do ChatGPT. Um novo envio poderia duplicar o trabalho.',
+        'Esta ação preserva o briefing, registra "envio não esclarecido" e NÃO autoriza reenvio automático.'
+      ].join('\n'),
+      buttons: ['Manter bloqueado', 'Encerrar (assumo o risco)'],
+      defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (decision.response !== 1 || ownerFrame(event) !== owner)
+      return { ok: false, error: 'CEO não confirmou' };
+    const after = oldUncertainResumeForCeo(id);
+    if (!after || after.token !== before.token || after.from !== before.from ||
+        after.touchedAt !== before.touchedAt ||
+        (await getSession(id))?.conversationId !== before.from)
+      return { ok: false, error: 'Ticket alterado durante confirmação' };
+    const resolved = await closeOldUncertainResumeByCeo(id, token, before.from);
+    return resolved ? { ok: true, data: { resolved: true } }
+      : { ok: false, error: 'Transação alterada; nenhuma ação executada' };
+  });
   // Private preload-only gesture path; deliberately absent from AppApi and all remote APIs.
   // A forged IPC cannot authorize a card: the native dialog still requires the CEO's decision.
   registerMarkspanelProtectedIpc('sessions:confirmHeldCard',async(event,payload:unknown)=>{

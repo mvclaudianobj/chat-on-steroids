@@ -115,6 +115,29 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
     .finally(()=>{if(button.isConnected)button.disabled=false;});
 },true);
 
+// Fourth independent trusted-click witness. Never reuse an approval or seat
+// transfer listener; AppApi deliberately cannot invoke this irreversible action.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#resolveUncertainResume') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const sessionId = button.dataset.sessionId, token = button.dataset.token;
+  if (!sessionId || !token) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('sessions:resolveUncertainTrustedClick', { id: sessionId, token })
+    .then((reply: { ok?: boolean; data?: { resolved?: boolean } }) => {
+      button.dispatchEvent(new CustomEvent('uncertain-resume-resolution', {
+        detail: { ok: reply?.ok === true && reply.data?.resolved === true }
+      }));
+    })
+    .catch(() => button.dispatchEvent(new CustomEvent('uncertain-resume-resolution', {
+      detail: { ok: false }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
 export interface SettingsPatch {
   capabilities: Capabilities;
   readOnly: boolean;
