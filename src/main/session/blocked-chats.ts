@@ -32,7 +32,7 @@
  * turn its tools back; the turn can outlive the app.
  */
 
-import { readDurable, writeDurableSoon } from '../durable.js';
+import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
 import { revokeRemoteChat } from '../remote/approval.js';
 import { revokeVaultChat } from '../marks-vault-approval.js';
 
@@ -155,6 +155,12 @@ export function setChatsBlocked(conversationIds: readonly string[], next: boolea
 
 export function setChatBlocked(conversationId: string, next: boolean): void {
   setChatsBlocked([conversationId], next);
+}
+
+/** Durable barrier for a native CEO-confirmed control transition. */
+export async function setChatBlockedNow(conversationId: string, next: boolean): Promise<void> {
+  setChatBlocked(conversationId, next);
+  await writeDurableNow(BLOCKED_STATE, snapshot());
 }
 
 export function resetBlockedChatsForTests(): void {

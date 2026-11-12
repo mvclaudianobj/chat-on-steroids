@@ -463,7 +463,7 @@ describe('native Project entry readiness', () => {
     box.textContent = '';
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_500);
     expect(clicks).toBe(1);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-route');
@@ -501,7 +501,7 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
     expect(clicks).toBe(3);
     expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=source-route/));
@@ -517,9 +517,24 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready');
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:missing');
+  });
+
+  it('names a draft left in the Project home as the reason the editor is not ready', async () => {
+    const link = sourceLink();
+    box.textContent = '';
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      box.textContent = 'a draft that is not the app\'s own brief';
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(30_500);
+    expect(await entered).toBe(false);
+    expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:has-text$/));
   });
 
   // A Project home can retain the previously sent brief; only the exact unchanged
@@ -527,12 +542,16 @@ describe('native Project entry readiness', () => {
   it.each([
     ['a brief this page typed', 'own', true],
     ['the same brief with a hard line break ChatGPT escaped', 'escaped', true],
+    ['a legacy brief without the fixed workers preamble', 'legacy', true],
+    ['a brief whose fixed workers preamble was altered', 'altered', false],
     ["that brief with a person's note added", 'edited', false],
     ['a brief this page never typed', 'foreign', false],
     ["a person's own words", 'person', false]
   ] as const)("on the Project home, clears %s only when it is the app's own", async (_name, kind, cleared) => {
     const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const { COMPANY_WORKERS_PREAMBLE } = await import('../src/shared/company.js');
     const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const typedBrief = kind === 'legacy' ? brief.replace(COMPANY_WORKERS_PREAMBLE, '') : brief;
     const link = sourceLink();
     box.textContent = '';
     document.execCommand = (command: string, _ui?: boolean, value?: string) => {
@@ -547,21 +566,22 @@ describe('native Project entry readiness', () => {
       range.insertNode(template.content);
       return true;
     };
-    if (kind !== 'foreign') { expect(api.insertPrompt(brief, true)).toBe(true); box.textContent = ''; }
+    if (kind !== 'foreign') { expect(api.insertPrompt(typedBrief, true)).toBe(true); box.textContent = ''; }
     link.addEventListener('click', event => {
       event.preventDefault();
       dom.reconfigure({ url: projectUrl });
       document.querySelectorAll('section[data-testid^="conversation-turn"], [data-turn-key]').forEach(turn => turn.remove());
-      const left = kind === 'escaped' ? brief.replace(']]\n\n', ']]\\\n')
-        : kind === 'edited' ? `${brief}\n\nAlso check the SMTP port.`
-        : kind === 'person' ? 'Remember to ask about the SMTP port' : brief;
+      const left = kind === 'escaped' ? typedBrief.replace(']]\n\n', ']]\\\n')
+        : kind === 'edited' ? `${typedBrief}\n\nAlso check the SMTP port.`
+        : kind === 'altered' ? typedBrief.replace('REGRA FIXA DO CEO:', 'REGRA ALTERADA DO CEO:')
+        : kind === 'person' ? 'Remember to ask about the SMTP port' : typedBrief;
       box.replaceChildren(...left.split(/\n\n/).map(part => {
         const paragraph = document.createElement('p'); paragraph.textContent = part; return paragraph;
       }));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else expect(box.textContent?.length).toBeGreaterThan(0);
@@ -577,7 +597,7 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-turns-remain');
   });

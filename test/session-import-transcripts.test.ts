@@ -1,12 +1,13 @@
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { configureSessionImportDirectoriesForTests, listSessionImportDatabases, listSessionImports } from '../src/main/session-import/catalog.js';
-import { configureTranscriptRootsForTests, readImportedTranscript } from '../src/main/session-import/transcripts.js';
+import { configureTranscriptRootsForTests, readImportedTranscript, setBeforeTranscriptOpenForTests } from '../src/main/session-import/transcripts.js';
 import { readSessionImportPreview } from '../src/main/session-import/brief.js';
 import { SESSION_IMPORT_BRIEF_LIMIT } from '../src/shared/session-import.js';
 import { exportTranscriptToOpenCode } from '../src/main/session-import/export.js';
+import { approveSelectedImportFolder, clearSelectedImportFolders } from '../src/main/session-import/selected-sources.js';
 
 const root = mkdtempSync(path.join(tmpdir(),'marks-transcripts-'));
 const claude = path.join(root,'claude');
@@ -14,11 +15,15 @@ const codex = path.join(root,'codex');
 const secret = `sk-proj-${'X'.repeat(48)}`;
 const writeLines = (file:string, rows:unknown[]) => writeFileSync(file, rows.map(row=>JSON.stringify(row)).join('\n'));
 beforeEach(() => {
+  setBeforeTranscriptOpenForTests(null);
+  clearSelectedImportFolders();
   rmSync(claude,{recursive:true,force:true}); rmSync(codex,{recursive:true,force:true});
   mkdirSync(path.join(claude,'project-1'),{recursive:true});
   mkdirSync(path.join(codex,'2026','11'),{recursive:true});
   configureSessionImportDirectoriesForTests([path.join(root,'nonexistent')]);
   configureTranscriptRootsForTests({claude,codex});
+  approveSelectedImportFolder(claude, 'claude');
+  approveSelectedImportFolder(codex, 'codex');
   writeLines(path.join(claude,'project-1','sample.jsonl'),[
     {type:'user',cwd:'/workspace/claude',timestamp:'2026-11-01T10:00:00Z',message:{role:'user',content:`Implement priority tasks; ${secret}`}},
     {type:'assistant',timestamp:'2026-11-01T10:01:00Z',message:{role:'assistant',model:'claude-sonnet',content:[{type:'text',text:'Decision: inspect src/main.ts; next step tests'},{type:'tool_use',name:'Bash',input:{command:'unsafe command'}}]}},
@@ -33,10 +38,64 @@ beforeEach(() => {
   ]);
 });
 afterAll(()=>{
+  setBeforeTranscriptOpenForTests(null);
+  clearSelectedImportFolders();
   configureTranscriptRootsForTests(null); configureSessionImportDirectoriesForTests(null);
   rmSync(root,{recursive:true,force:true});
 });
 describe('Claude and Codex read-only session import',()=>{
+  it('rejects an intermediate directory swapped to an outside symlink after enumeration',()=>{
+    const source = listSessionImportDatabases().find(row=>row.name==='Codex CLI')!;
+    const session = listSessionImports(source.id).sessions[0]!;
+    const directory = path.join(codex,'2026','11');
+    const original = path.join(codex,'2026','11-backup');
+    const outside = path.join(root,'external-codex');
+    mkdirSync(outside,{recursive:true});
+    writeLines(path.join(outside,'rollout-abc.jsonl'),[
+      {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'OUTSIDE SECRET MUST NOT BE READ'}]}}
+    ]);
+    setBeforeTranscriptOpenForTests(()=>{
+      setBeforeTranscriptOpenForTests(null);
+      renameSync(directory,original);
+      symlinkSync(outside,directory);
+    });
+    try {
+      expect(()=>readImportedTranscript('codex',source.id,session.id)).toThrow();
+      expect(listSessionImports(source.id,'OUTSIDE SECRET MUST NOT BE READ').total).toBe(0);
+    } finally {
+      setBeforeTranscriptOpenForTests(null);
+      rmSync(directory,{force:true});
+      renameSync(original,directory);
+      rmSync(outside,{recursive:true,force:true});
+    }
+  });
+  it('requires consent before enumerating or previewing any CLI transcript',()=>{
+    const authorized = listSessionImportDatabases();
+    expect(authorized).toHaveLength(2);
+    const oldId = authorized[0]!.id;
+    const oldSession = listSessionImports(oldId).sessions[0]!.id;
+    clearSelectedImportFolders();
+    expect(listSessionImportDatabases()).toEqual([]);
+    expect(()=>listSessionImports(oldId)).toThrow(/no longer available/i);
+    expect(()=>readSessionImportPreview(oldId,oldSession)).toThrow();
+  });
+  it('keeps explicit Codex transcript folders isolated and revocable',()=>{
+    const other = path.join(root, 'selected-codex');
+    mkdirSync(other, { recursive:true });
+    writeLines(path.join(other, 'rollout-other.jsonl'), [
+      {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'Other user selected transcript'}]}}
+    ]);
+    expect(listSessionImportDatabases()).toHaveLength(2);
+    approveSelectedImportFolder(other,'codex');
+    const imported = listSessionImportDatabases().find(row=>row.name==='Codex CLI' && row.folder==='sessions' && row.count===1 &&
+      listSessionImports(row.id, 'Other user selected').total===1)!;
+    expect(imported).toBeDefined();
+    const preview = readSessionImportPreview(imported.id,listSessionImports(imported.id).sessions[0]!.id);
+    expect(preview.briefing).toContain('Other user selected transcript');
+    clearSelectedImportFolders();
+    expect(()=>readSessionImportPreview(imported.id,preview.sessionId)).toThrow();
+    rmSync(other,{recursive:true,force:true});
+  });
   it('discovers both families, filters title/path/ID, and previews only visible messages with secret redaction',()=>{
     const sources = listSessionImportDatabases();
     expect(sources.map(row=>row.name)).toEqual(['Claude Code','Codex CLI']);

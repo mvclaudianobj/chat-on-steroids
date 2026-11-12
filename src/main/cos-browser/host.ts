@@ -986,6 +986,8 @@ export class CosBrowser {
       // One page per conversation: a request for a chat that already has a page uses that page.
       const plan = planTabOpen({
         url, max: this.tabPolicy.max(), evictable: id => !this.generating.has(id) && this.tabPolicy.evictable(id),
+        // Compact & Resume and worker successors open a marked URL of a chat that may already have a page.
+        forceNew: /[?&#]clf=/.test(url),
         tabs: this.model.query({}).filter(tab => this.views.has(tab.id)).map(tab => ({ id: tab.id, url: tab.url, lastAccessed: tab.lastAccessed, active: tab.active }))
       });
       if (plan.reuse !== null) {

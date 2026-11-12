@@ -139,6 +139,40 @@ describe('extension release metadata', () => {
   });
 });
 
+describe('Project resume marker recovery after provider redirect', () => {
+  it.each(['valid', 'wrong-document', 'wrong-tab', 'wrong-conversation', 'expired', 'ordinary-tab'] as const)(
+    'only the extension-owned opening supplies the inert ticket to the exact Project source (%s)', async scenario => {
+      const originalConversation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+      const otherConversation = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+      const id = 'created-resume-ticket';
+      const original = `https://chatgpt.com/c/${originalConversation}?clf=${id}&clf_project=1#clf=${id}&clf_project=1`;
+      const redirected = `https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${
+        scenario === 'wrong-conversation' ? otherConversation : originalConversation}`;
+      const start = backgroundSource.indexOf('  async startup_marker(');
+      const end = backgroundSource.indexOf('  // Only the tab this worker opened', start);
+      expect(start).toBeGreaterThan(0);
+      expect(end).toBeGreaterThan(start);
+      const method = backgroundSource.slice(start, end).trim().replace(/,\s*$/, '');
+      const receipt = { commandId: id, at: scenario === 'expired' ? Date.now() - 91_000 : Date.now(),
+        url: original, documentId: 'opened-document' };
+      const callback = vm.runInNewContext(`({${method}}).startup_marker`, {
+        ownsDocument: (source: { documentId?: string }) =>
+          scenario !== 'wrong-document' && source?.documentId === 'opened-document',
+        discardProtectedTabs: scenario === 'ordinary-tab' ? {} : { '81': receipt },
+        commandMarkerId: (value: unknown) => typeof value === 'string' && value.length <= 128 ? value : null,
+        conversationFromUrl: (value: string) => /\/c\/([0-9a-f-]{36})/.exec(new URL(value).pathname)?.[1] ?? null,
+        chrome: { tabs: { get: async () => ({ id: 81, url: redirected }) } },
+        URL, Date, Number
+      }) as (message: unknown, sender: { frameId: number; url: string },
+        source: { tab: number; documentId: string }) => Promise<{ ok: boolean; id?: string; projectEntry?: boolean }>;
+      const result = await callback({}, { frameId: 0, url: redirected }, {
+        tab: scenario === 'wrong-tab' ? 82 : 81, documentId: 'opened-document' });
+      expect(result.ok).toBe(scenario === 'valid');
+      if (scenario === 'valid') expect(result).toMatchObject({ id, projectEntry: true });
+    }
+  );
+});
+
 // ---------------------------------------------------------------------- DOM
 
 const TURN_SELECTOR = 'section[data-testid^="conversation-turn"]';

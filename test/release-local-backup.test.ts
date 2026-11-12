@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -147,6 +147,48 @@ describe('stage 8 EXDEV-safe release backup', () => {
     expect(readdirSync(backup).sort()).toEqual([...f.names, 'SHA256SUMS.txt'].sort());
     for (const name of [...f.names, 'SHA256SUMS.txt']) {
       expect(statSync(path.join(backup, name)).mode & 0o7777).toBe(f.modes.get(name));
+    }
+  });
+
+  it('backs up the source after Firefox staging and signing leave their directories behind', async () => {
+    const f = fixture();
+    const staged = path.join(f.releaseDir, 'firefox-extension');
+    const signed = path.join(f.releaseDir, 'firefox-signed');
+    mkdirSync(staged);
+    writeFileSync(path.join(staged, 'manifest.json'), '{"name":"fixture"}\n');
+    mkdirSync(signed);
+
+    const backup = await backupReleaseArtifacts({ ...f, tag: 'v2.1.49' });
+    expect(existsSync(f.releaseDir)).toBe(false);
+    expect(readdirSync(backup).sort()).toEqual([...f.names, 'SHA256SUMS.txt'].sort());
+    expect(readFileSync(path.join(f.stateDir, 'latest.txt'), 'utf8')).toBe('v2.1.49\n');
+  });
+
+  it('recovers a durable backup even when staging directories remain after an interruption', async () => {
+    const f = fixture();
+    mkdirSync(path.join(f.releaseDir, 'firefox-extension'));
+    writeFileSync(path.join(f.releaseDir, 'firefox-extension', 'manifest.json'), '{}\n');
+    mkdirSync(path.join(f.releaseDir, 'firefox-signed'));
+    await expect(backupReleaseArtifacts({ ...f, tag: 'v2.1.49', hooks: {
+      afterBackupPublish: () => { throw new Error('interrupted after backup'); }
+    } })).rejects.toThrow('interrupted after backup');
+    await backupReleaseArtifacts({ ...f, tag: 'v2.1.49' });
+    expect(existsSync(f.releaseDir)).toBe(false);
+    expect(readFileSync(path.join(f.stateDir, 'latest.txt'), 'utf8')).toBe('v2.1.49\n');
+  });
+
+  it('rejects unexpected or linked staging items without deleting the source', async () => {
+    for (const extra of ['unexpected.txt', 'linked-firefox', 'nonempty-signed']) {
+      const f = fixture();
+      if (extra === 'unexpected.txt') writeFileSync(path.join(f.releaseDir, 'unexpected.txt'), 'unknown');
+      if (extra === 'linked-firefox') symlinkSync(f.stateDir, path.join(f.releaseDir, 'firefox-extension'));
+      if (extra === 'nonempty-signed') {
+        mkdirSync(path.join(f.releaseDir, 'firefox-signed'));
+        writeFileSync(path.join(f.releaseDir, 'firefox-signed', 'unexpected.xpi'), 'unsigned');
+      }
+      await expect(backupReleaseArtifacts({ ...f, tag: 'v2.1.49' })).rejects.toThrow(/Origem contem item desconhecido/);
+      expect(existsSync(f.releaseDir)).toBe(true);
+      expect(existsSync(path.join(f.stateDir, 'releases-backup', 'v2.1.49'))).toBe(false);
     }
   });
 

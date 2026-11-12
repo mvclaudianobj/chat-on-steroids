@@ -70,6 +70,11 @@ import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSend
  */
 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { startResumeNewChatFallback, reconcileResumeNewChatFallback,
+  recoverResumeNewChatFallback, resetResumeNewChatFallbackForTests,
+  resumeNewChatBrowserAllowed, persistResumeSourceBrowser,
+  readResumeSourceBrowser, resumeNewChatPinnedToBrowser,
+  resumeNewChatFallbackReserved, resumeNewChatSourceHasRescue } from './resume-newchat-fallback.js';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
@@ -146,8 +151,10 @@ import {
 import { noteRequestTraces, type RequestTrace } from './session/request-trace.js';
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { cooHostApprover } from './company-coo-approval.js';
-import { approvalAnswerFor, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, noteApprovalCard, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
+import { matchExactRule, exactRuleStillActive } from './approval-exact-rules.js';
+import { approvalAnswerFor, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalWaitDeps } from './approval-wait.js';
 import { recordApprovalCardDiagnostic, recordApprovalDecision } from './approval-card-diagnostics.js';
+import { suspiciousApprovalCard } from './approval-suspicious.js';
 import { approvalBlanketReason, authorizeApprovalBlanketOnce } from './approval-blanket.js';
 import { queueOutboundNotice } from './notification-center.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
@@ -499,7 +506,7 @@ type CommandSpec =
    * move happened. Keyed by session, because compacting the same chat twice is one job whose
    * brief got newer — not two fresh chats, which is what keying on the handoff produced.
    */
-  | { type: 'resume'; sessionId: string; token: string }
+  | { type: 'resume'; sessionId: string; token: string; sourceBrowserId?: string }
   | { type: 'stop'; sessionId: string; conversationId: string; turnId: string; userMessageId?: string;
     /** Asked for a turn the page holds after the app stopped counting it as work (`heldTurnId`). */
     held?: true;
@@ -520,7 +527,7 @@ interface Command {
    */
   claimedAt: number | null;
   /** Transient uncollected placement, owned by this command and removed on handout. */
-  placement?: { conversationId: string | null; background: boolean };
+  placement?: { conversationId: string | null; background: boolean; browserId?: string };
   /**
    * The one-shot that ends this command when its deadline passes. Memory only.
    *
@@ -546,7 +553,7 @@ interface Command {
    * only step names and times: never text, titles or addresses. `opened` says who was asked to
    * open the tab; `step` is the last stage the page reported after it picked up the command.
    */
-  progress?: { opened?: 'browser' | 'os'; step?: CommandStep; stepAt?: number };
+  progress?: { opened?: 'browser' | 'os'; browserId?: string; step?: CommandStep; stepAt?: number };
 }
 
 /** Why a page held a queued message back, as the log says it (see `/page-note`, 2026-10-30). */
@@ -741,8 +748,64 @@ const listeners = new Set<() => void>();
  * peer without an id share one entry each). Two browsers may run different versions - Firefox
  * updates its add-on on its own schedule - and one shared value followed whichever asked last.
  */
-type ObservedExtension = { version: string; host: 'cos' | 'browser' | 'unknown'; engine?: 'gecko'; seenAt: number };
+type ObservedExtension = { version: string; build: string | null; host: 'cos' | 'browser' | 'unknown'; engine?: 'gecko'; seenAt: number };
 const extensionVersions = new Map<string, ObservedExtension>();
+/** A resume belongs to one live browser. A same-profile older extension must never win its placement. */
+function resumeBrowser(home: string | null = null, requester: string | null = null): { browserId: string; extension: ObservedExtension } | null {
+  const now = Date.now();
+  const selected = getConfig().ui.chatBrowser;
+  const shipped = shippedExtensionBuild();
+  const eligible = [...extensionVersions].filter(([id, row]) =>
+    id !== 'unknown' && now - row.seenAt < BROWSER_PRESENT_MS &&
+    (!shipped || row.build === shipped) &&
+    (row.host === 'cos' || (row.host === 'browser' &&
+      (selected === 'cos' || (selected === 'firefox') === (row.engine === 'gecko')))));
+  eligible.sort(([leftId, left], [rightId, right]) => {
+    const shipped = shippedExtensionBuild();
+    if (shipped && left.build !== right.build) {
+      if (left.build === shipped) return -1;
+      if (right.build === shipped) return 1;
+    }
+    if (isNewer(left.version, right.version)) return -1;
+    if (isNewer(right.version, left.version)) return 1;
+    if ((left.host === 'cos') !== (right.host === 'cos'))
+      return (selected === 'cos' ? left.host === 'cos' : left.host !== 'cos') ? -1 : 1;
+    return right.seenAt - left.seenAt || leftId.localeCompare(rightId);
+  });
+  // A is an account/profile boundary, not merely a URL. Never elect a newer
+  // extension in another profile while A has an observed holder.
+  const holders = home ? chatHolders(home) : [];
+  if (home && !holders.length && !requester) return null;
+  const owned = holders.length ? eligible.filter(([id]) => holders.includes(id)) : eligible;
+  // A new build in the app's Chromium may also have a copy of the source URL.
+  // That does not make it the account which *authored* the handoff in Firefox.
+  // When the source page identifies its own browser, a build mismatch must
+  // HOLD the saved briefing, never silently elect another browser. Likewise,
+  // without a specific requester, two live source holders with incompatible
+  // builds do not prove which signed-in profile owns A.
+  if (requester && home && !holders.includes(requester)) return null;
+  const sourceRequester = !!requester && holders.includes(requester);
+  if (sourceRequester && !owned.some(([id]) => id === requester)) return null;
+  if (!sourceRequester && holders.some(id => !eligible.some(([eligibleId]) => eligibleId === id))) return null;
+  const first = sourceRequester ? owned.find(([id]) => id === requester) :
+    (home && !holders.length ? undefined : owned[0]);
+  if (holders.length && !first) return null;
+  return first ? { browserId: first[0], extension: first[1] } : null;
+}
+
+function oldResumeExtensionConnected(): boolean {
+  const shipped = shippedExtensionBuild();
+  return !!shipped && [...extensionVersions.values()].some(row =>
+    row.build !== shipped && Date.now() - row.seenAt < BROWSER_PRESENT_MS &&
+    (row.host === 'cos' || row.host === 'browser'));
+}
+
+function extensionConflict(): BridgeStatus['extensionConflict'] {
+  const now = Date.now();
+  const peers = [...extensionVersions.values()].filter(row => now - row.seenAt < BROWSER_PRESENT_MS);
+  if (new Set(peers.map(row => `${row.version}:${row.build ?? 'unknown'}`)).size < 2) return null;
+  return peers.map(({ version, build, host, engine }) => ({ version, build, host, ...(engine ? { engine } : {}) }));
+}
 /**
  * When each (version, build) pair was last announced. Two browsers with the extension installed
  * alternate requests, and a single "current" pair would turn every alternation into a fresh
@@ -1310,6 +1373,7 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     present: selectedBrowserPresent(),
     lastSeenAt,
     ...versionStatus(),
+    extensionConflict: extensionConflict(),
     externalExtension: externalExtensionStatus(),
     cosExtension: { present: cosExtensionPresent() },
     automaticPauseUntil: chatsAtOnceStatus().pauseUntil
@@ -1641,7 +1705,7 @@ function noteExtensionVersion(req: http.IncomingMessage): void {
   extensionVersions.delete(source);
   const headerHost = req.headers['x-extension-host'];
   const host = headerHost === 'cos' || headerHost === 'browser' ? headerHost : 'unknown';
-  extensionVersions.set(source, { version: extensionVersion, host, ...(geckoExtension(req) ? { engine: 'gecko' as const } : {}), seenAt: Date.now() });
+  extensionVersions.set(source, { version: extensionVersion, build: stamp, host, ...(geckoExtension(req) ? { engine: 'gecko' as const } : {}), seenAt: Date.now() });
   if (extensionVersions.size > 16) extensionVersions.delete(extensionVersions.keys().next().value!);
   const after = reportedExtension();
   const reportChanged = before?.version !== after?.version || before?.engine !== after?.engine;
@@ -2763,6 +2827,7 @@ export async function setSessionAutomation(sessionId: string, automation: Sessio
 /** One ticket publication boundary shared by browser and app controls. */
 async function fileCompactionTicket(sessionId: string, id: string, automatic = false) {
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
+  if (await resumeNewChatSourceHasRescue(sessionId)) throw new Error('resume_new_chat_rescue_pending');
   if (accountMigrationPrincipalBlocked(sessionId, id)) throw new Error('principal_unknown');
   if ((await getSession(sessionId))?.temporaryChat) throw new Error('Temporary chats cannot use Compact & Resume: ChatGPT does not save the conversation in history. Start a new regular chat to continue.');
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
@@ -2810,6 +2875,13 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   // Re-verified after the awaits: what is open now must still be exactly what was observed.
   const waiting = continuationForSession(sessionId);
   const sessionNow = await getSession(sessionId).catch(() => null);
+  const savedBrowser = ticket ? await readResumeSourceBrowser(ticket.token) : null;
+  // Only a unique, currently observed owner can supply missing manual affinity.
+  // A selected/preferred browser is not proof of which account owns A.
+  const observedOwners = [...browserTabObservations.entries()]
+    .filter(([, observation]) => observation.open.has(conversation))
+    .map(([browserId]) => browserId);
+  const sourceBrowser = savedBrowser ?? (observedOwners.length === 1 ? observedOwners[0]! : null);
   const stable = (): boolean => lifecycle === bridgeLifecycleEpoch && sessionNow?.conversationId === conversation
     && sessionNow.chatIds.join('\u0000') === lineage;
   if (!stable() || (observed ? !sameTicket(waiting) : waiting !== null)) throw new Error('conversation_changed');
@@ -2823,7 +2895,8 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
       || after.chatIds.join('\u0000') !== lineage || continuationForSession(sessionId)) throw new Error('conversation_changed');
   const opened = await reopenWithHandoffNow(sessionId, handoffId);
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
-  queueResumeCommand(sessionId, opened.token);
+  if (sourceBrowser) await persistResumeSourceBrowser(opened.token, sourceBrowser);
+  queueResumeCommand(sessionId, opened.token, sourceBrowser);
   await deliver();
   changed();
   return sessionControlsFor(sessionId);
@@ -3475,7 +3548,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // then refused their pages (VM, 2026-10-19).
     const refusedAsStale = staleCompanion(req);
     const takesWork = !otherBrowser && !refusedAsStale;
-    const pendingInputs = otherBrowser ? [] : await pendingBrowserInputs();
+    const pendingInputs = (await Promise.all((await pendingBrowserInputs()).map(async input =>
+      (await resumeNewChatBrowserAllowed(input.id, browser)) &&
+      (!otherBrowser || await resumeNewChatPinnedToBrowser(input.id, browser)) ? input : null)))
+      .filter((input): input is NonNullable<typeof input> => input !== null);
     const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
     return json(
@@ -3500,7 +3576,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         inputSendingIds: inputRows.filter(inBrowserDelivery).map(row => row.id),
         // A message for the running turn goes in while a call runs: ChatGPT keeps that call's result (#1231).
         // An existing chat waits out a new tunnel-client's takeover, or its next call waits ~2 min (#1220).
-        inputs: [...pendingInputs.filter(input => !refusedAsStale && (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
+        inputs: [...(await Promise.all(pendingInputs.map(async input =>
+          !refusedAsStale || await resumeNewChatPinnedToBrowser(input.id, browser) ? input : null)))
+          .filter((input): input is NonNullable<typeof input> => input !== null)
+          .filter(input => (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
             (!input.conversationId || !tunnelRouteSettling()) &&
             !inputHeldElsewhere(input, browser, chosenBuiltIn)),
           ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
@@ -3721,13 +3800,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         !Number.isSafeInteger(body.tab) || (body.tab as number) < 0 || !['ready', 'preparing'].includes(String(body.stage)))
       return json(res, 400, { error: 'invalid_opening_report' }, origin);
     const browser = browserOf(req);
-    const ownsOpening = () => openingCustody.get(body.id as string) === browser && !staleCompanion(req) && !notChosenBrowser(req);
-    if (!browser || !ownsOpening())
+    const ownsOpening = async () => openingCustody.get(body.id as string) === browser && !staleCompanion(req) &&
+      (!notChosenBrowser(req) || await resumeNewChatPinnedToBrowser(body.id as string, browser));
+    if (!browser || !await ownsOpening())
       return json(res, 409, { error: 'opening_not_owned' }, origin);
     // A lost tab before anything reached it gets a fresh one (the extension forgets the old election);
     // after two, the message fails with Retry as before.
     // The tab as this browser numbers it: another browser's tab 7 is another tab (CodeRabbit on #1980).
-    const outcome = await lostBrowserOpening(body.id, ownsOpening, `${browser}:${body.tab as number}`);
+    const outcome = await lostBrowserOpening(body.id, () => openingCustody.get(body.id as string) === browser &&
+      !staleCompanion(req), `${browser}:${body.tab as number}`);
     return json(res, 200, { ok: outcome !== 'kept', ...(outcome === 'reopen' ? { reopen: true } : {}) }, origin);
   }
   if (['/input/claim', '/input/bind', '/input/ack', '/input/fail', '/input/answer', '/input/progress', '/input/attachment'].includes(route) && req.method === 'POST') {
@@ -3811,7 +3892,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (deferred) changed();
       return json(res, 200, { ok: deferred }, origin);
     }
-    if (body.authorize === true) return json(res, 200, { ok: await authorizeBrowserInput(body.id, body.owner, target) }, origin);
+    if (body.authorize === true) return json(res, 200, {
+      ok: await resumeNewChatBrowserAllowed(body.id, browserOf(req)) &&
+        await authorizeBrowserInput(body.id, body.owner, target) &&
+        await resumeNewChatBrowserAllowed(body.id, browserOf(req))
+    }, origin);
     // A message for the running turn may go in while a call runs, exactly as /status offers it;
     // claimBrowserInput still requires that same turn. Everything else waits for the call.
     if (target && runningToolCalls(target) > 0 &&
@@ -3819,7 +3904,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { input: null }, origin);
     // As /status: an existing chat waits until a new tunnel-client has taken over its route (#1220).
     if (target && tunnelRouteSettling()) return json(res, 200, { input: null }, origin);
-    if (staleCompanion(req) || notChosenBrowser(req)) return json(res, 200, { input: null }, origin);
+    if ((staleCompanion(req) && !(await resumeNewChatPinnedToBrowser(body.id, browserOf(req)))) || (notChosenBrowser(req) &&
+        !(await resumeNewChatPinnedToBrowser(body.id, browserOf(req)))) ||
+        !(await resumeNewChatBrowserAllowed(body.id, browserOf(req))))
+      return json(res, 200, { input: null }, origin);
     if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
     // From here this claim may take a message: the extension update waits until it has answered,
     // however it ends (an early answer, a thrown error, a page that went away) (CodeRabbit on #1901).
@@ -3863,7 +3951,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
+      if (!(await resumeNewChatBrowserAllowed(body.id, browserOf(req)))) return json(res, 200, { input: null }, origin);
       const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true);
+      if (input && !(await resumeNewChatBrowserAllowed(body.id, browserOf(req))))
+        return json(res, 200, { input: null }, origin);
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
@@ -4332,6 +4423,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           routeApprovalCard(id, null, 'ceo', approvalWaitDeps);
           return;
         }
+        const suspectReason = suspiciousApprovalCard(card);
+        if (suspectReason) {
+          // This early main-owned hold precedes COO, project/seat blanket and any
+          // async coalesced grant. Native ChatGPT is the only possible Allow.
+          void recordApprovalDecision(id, card.id, {
+            origin: astraSession?.origin?.kind === 'worker' ? 'worker' : 'desktop',
+            route: 'held', decision: 'held', reason: `suspect_${suspectReason}`, by: 'none'
+          }).catch(() => undefined);
+          routeApprovalCard(id, card.id, 'held', approvalWaitDeps);
+          return;
+        }
         // COO has first chance to answer. A separate explicit user Blanket may still
         // authorize its own strictly verified safe card after COO holds a Core tool.
         let route: 'coo-auto-approve' | 'ceo' | 'held' | 'none';
@@ -4345,6 +4447,36 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           if (route === 'coo-auto-approve') note({ origin: decisionOrigin, route: 'coo', decision: 'approved', reason: 'routine', by: 'coo' });
           routeApprovalCard(id, card.id, route, approvalWaitDeps);
           return;
+        }
+        // An exact CEO-native durable rule is bound to tool, literal command and
+        // canonical approved repo/worktree. No agent or blanket may create one.
+        if (astraSession && !suspiciousApprovalCard(card)) {
+          const identity=peekSessionApprovalIdentity(astraSession.id);
+          const roots=getConfig().roots.filter(root=>!root.remote).map(root=>root.path);
+          if(identity?.projectId && !identity.ended && identity.conversationId===id) {
+            const scope={projectId:identity.projectId,approvedRoots:roots};
+            const rule=await matchExactRule(card,scope).catch(()=>null);
+            if(rule){
+              const live=peekSessionApprovalIdentity(astraSession.id);
+              const current=approvalCardView(id);
+              if(live?.projectId===identity.projectId && live.conversationId===id && !live.ended &&
+                  current?.id===card.id && current.raw===card.raw && current.complete===card.complete &&
+                  JSON.stringify(current.lines)===JSON.stringify(card.lines)) {
+                const proof=()=>{
+                  const fresh=peekSessionApprovalIdentity(astraSession.id);
+                  const shown=approvalCardView(id);
+                  return exactRuleStillActive(rule.id)&&fresh?.projectId===rule.projectId &&
+                    fresh.conversationId===id&&!fresh.ended&&!!shown&&shown.id===card.id&&
+                    !shown.suspicious&&shown.raw===card.raw&&JSON.stringify(shown.lines)===JSON.stringify(card.lines);
+                };
+                const filed=requestApprovalAnswer(id,card.id,'allow',Date.now(),proof);
+                if(filed.ok){
+                  note({origin:decisionOrigin,route:'blanket-chat',decision:'approved',reason:'exact',by:'grant'});
+                  routeApprovalCard(id,card.id,'none',approvalWaitDeps);wakeBrowserWork();return;
+                }
+              }
+            }
+          }
         }
         let grantedScope: string | null = null;
         if (astraSession) {
@@ -4823,7 +4955,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // a navigation, a dropped socket — so a lost response becomes a correctly placed tab
         // rather than an OS open in whichever window happened to have focus. Same one-shot:
         // whoever collects it first is the one that opens it.
-        placement: opensWork ? pendingBrowserPlacement(id) : null,
+        placement: opensWork ? pendingBrowserPlacement(id, browserOf(req)) : null,
         // Browser recovery is delivered by /status, whose service-worker caller can scan every
         // actual ChatGPT tab immediately before deciding exact reload vs exact open. Keeping it
         // out of this document-local feed also lets a dead content script be recovered.
@@ -5072,7 +5204,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // With the authored anchor durable, the recorder's bounded response to it is the capture
       // authority (#787): ChatGPT may remount a long answer under another assistant id, so the
       // page's mounted Fiber shape can miss a brief the recorder already holds complete.
-      const captured = await captureRecordedBrief(id, checkpointToken, anchor, opensNewWork(req, '/compact', id));
+      const captured = await captureRecordedBrief(id, checkpointToken, anchor, opensNewWork(req, '/compact', id), browserOf(req));
       return captured
         ? json(res, captured.status, { ...captured.body, bound: true }, origin)
         : json(res, 200, { bound: true, job: resumeJobFor(entry.sessionId) }, origin);
@@ -5192,6 +5324,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       try {
         ticket = await fileCompactionTicket(sessionId, id, body['automatic'] === true);
       } catch (err) {
+        if (err instanceof Error && err.message === 'resume_new_chat_rescue_pending')
+          return json(res, 409, { error: 'resume_new_chat_rescue_pending',
+            message: 'A replacement chat from this saved briefing is already waiting for completion or archive.' }, origin);
         logWarn(`bridge: could not durably file Compact & Resume for ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'continuation_not_durable', retryable: true, sessionId }, origin);
       }
@@ -5227,7 +5362,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const token = typeof body['token'] === 'string' ? body['token'] : '';
       const entry = continuationByToken(token);
       if (!entry || entry.sessionId !== sessionId) return json(res, 409, { error: 'no_such_continuation' }, origin);
-      const captured = await captureCompactionBrief(id, entry, body['summary'], known, opensNewWork(req, '/compact', id));
+      const captured = await captureCompactionBrief(id, entry, body['summary'], known, opensNewWork(req, '/compact', id), browserOf(req));
       return json(res, captured.status, captured.body, origin);
     }
 
@@ -5266,6 +5401,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       );
     }
 
+    if (await resumeNewChatSourceHasRescue(sessionId))
+      return json(res, 409, { error: 'resume_new_chat_rescue_pending',
+        message: 'A replacement chat from this saved briefing is already waiting for completion or archive.' }, origin);
     let opened;
     try {
       opened = await openContinuationNow(sessionId, id, false);
@@ -5850,6 +5988,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_conversation_id' }, origin);
     }
     const command = commands.find((entry) => entry.id === wanted);
+    if (command?.spec.type === 'resume') {
+      const shipped = shippedExtensionBuild();
+      if (shipped && extensionBuildOf(req) !== shipped)
+        return json(res, 409, { error: 'resume_requires_current_extension' }, origin);
+      const assigned = command.placement?.browserId ?? command.progress?.browserId;
+      const elected = assigned ? { browserId: assigned } : resumeBrowserForCommand(command);
+      if ((assigned || chatHolders(commandHomeConversation(command.spec) ?? '').length > 0) &&
+          (!elected || browserOf(req) !== elected.browserId))
+        return json(res, 409, { error: 'resume_requires_current_extension' }, origin);
+    }
     if (!command) {
       // Cancelled, superseded, already sent, or from a previous run of the app. The page
       // does nothing, which is the point: a stale marker must never type anything.
@@ -5955,6 +6103,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           return !!result;
         });
         if (!claimed) return json(res, 409, { error: 'continuation_not_claimable' }, origin);
+        const peer = extensionVersions.get(browserOf(req) ?? '');
+        logInfo(`bridge: resume ${token.slice(0, 8)} picked up by ${peer?.host === 'cos' ? 'built-in Chromium' : peer?.engine === 'gecko' ? 'Firefox' : 'external browser'} extension ${peer?.version ?? 'unknown'}${peer?.build ? ` (build ${peer.build})` : ''}; awaiting ChatGPT send proof`);
         // Replace the short page-open timer with the continuation's existing outer lifetime.
         armDeadline(command);
       } catch (err) {
@@ -7123,15 +7273,22 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     noteRecoverySweepTick(Date.now());
     void runStaleSwarmSweep().catch((err: Error) => logWarn(`stale swarm sweep failed: ${err.message}`));
     void retryUnclaimedBrowserInputs().catch((err: Error) => logWarn(`unclaimed browser input recovery failed: ${err.message}`));
+    void retryFailedResumeRescues().catch((err: Error) => logWarn(`failed resume rescue sweep failed: ${err.message}`));
+    // A rescue whose proof arrived while nobody was reconciling must still finish and archive its source.
+    void reconcileResumeNewChatFallback().catch(error => logWarn(`resume new-chat fallback: sweep failed: ${String(error)}`));
   }, STALE_SWARM_SWEEP_MS);
   staleSwarmTimer.unref?.();
   // A failed pickup can predate bridge startup. Run one pass now as well as on the
   // maintenance cadence; retryUnclaimedInput owns the exact same-row safety checks.
   void retryUnclaimedBrowserInputs().catch((err: Error) => logWarn(`unclaimed browser input recovery failed: ${err.message}`));
+  void reconcileResumeNewChatFallback().catch(error => logWarn(`resume new-chat fallback: startup reconcile failed: ${String(error)}`));
   // The recorder decides when a call is Unattributed; this owns what that is worth.
   setCallAttributionListener(noteCallAttribution);
   dropAutomaticCompactionTurnEnd?.();
   dropAutomaticCompactionTurnEnd = onCommittedTurnEnd((sessionId, conversationId, event) => {
+    if (event.outcome === 'completed' && conversationId)
+      void reconcileResumeNewChatFallback(sessionId, conversationId).catch(error =>
+        logWarn(`resume new-chat fallback: completion reconcile failed: ${String(error)}`));
     if (!conversationId || (event.outcome !== 'completed' && event.outcome !== 'failed')) return;
     void (async () => {
       const session = await getSession(sessionId);
@@ -7150,6 +7307,8 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
       else await considerAutomaticCompaction(conversationId, sessionId, event.turnId);
     })().catch(error => logWarn(`bridge: context-boundary follow-up failed: ${error instanceof Error ? error.message : String(error)}`));
   });
+  void recoverResumeNewChatFallback().catch(error =>
+    logWarn(`resume new-chat fallback: startup reconciliation failed: ${String(error)}`));
   // Restored obligations get their first pickup grace from serving startup,
   // not module evaluation. Their durable acceptance still owns expiry.
   pickupWatchFloor = Date.now();
@@ -7166,6 +7325,8 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
     void recreateFailedResume(failed.sessionId, failed.token, true).catch(error =>
       logWarn(`bridge: failed-resume startup recreation ${failed.sessionId}: ${String(error)}`));
   }
+  void retryFailedResumeRescues().catch(error =>
+    logWarn(`bridge: failed-resume startup rescue retry failed: ${String(error)}`));
   logInfo(`bridge listening on 127.0.0.1:${actual}`);
   changed();
   return actual;
@@ -7670,6 +7831,7 @@ export interface ResumeJobView {
   retryAt?: number | null;
   canRetry?: boolean;
   canRecreate?: boolean;
+  pickup?: { state: 'waiting' | 'offered' | 'claimed'; route: 'extension' | 'browser-opener'; host?: 'cos' | 'browser' | 'unknown'; version?: string; build?: string | null };
 }
 
 const RUNNING_STAGES = new Set<ResumeStage>(['handoff-pending', 'opening', 'waiting-for-browser']);
@@ -7701,6 +7863,18 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
     (token ? continuationByToken(token) : null) ?? failedResumeForSession(sessionId);
   if (!entry) return null;
   const command = commands.find((cmd) => cmd.spec.type === 'resume' && cmd.spec.sessionId === sessionId);
+  const browser = command?.progress?.browserId ? extensionVersions.get(command.progress.browserId) : null;
+  const pickup: ResumeJobView['pickup'] = !command ? undefined : command.owner
+    ? { state: 'claimed', route: command.progress?.opened === 'os' ? 'browser-opener' : 'extension',
+      ...(browser ? { host: browser.host, version: browser.version, build: browser.build } : {}) }
+    : command.progress?.opened === 'os' ? { state: 'offered', route: 'browser-opener' }
+    : command.progress?.opened === 'browser' ? { state: 'offered', route: 'extension',
+      ...(browser ? { host: browser.host, version: browser.version, build: browser.build } : {}) }
+    : command.placement ? { state: 'waiting', route: 'extension',
+      ...(command.placement.browserId && extensionVersions.get(command.placement.browserId)
+        ? (() => { const peer = extensionVersions.get(command.placement!.browserId!)!;
+            return { host: peer.host, version: peer.version, build: peer.build }; })() : {}) }
+    : undefined;
   const stage: ResumeStage =
     entry.state === 'committed'
       ? 'done'
@@ -7724,13 +7898,15 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
     sourceSend: entry.sourceSend,
     destinationSend: entry.destinationSend,
     error: entry.error,
+    ...(pickup ? { pickup } : {}),
     openingAttempts: entry.openingFailures,
     retryAt: entry.openingRetryAt,
     canRetry: stage === 'failed' && entry.state !== 'aborted' &&
       entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && entry.destinationSend.state === 'not-attempted',
     canRecreate: entry.destinationSend.state === 'not-attempted' &&
       (entry.state === 'aborted'
-        ? !entry.recreatedFrom && !!entry.handoffId && entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS
+        ? !entry.recreatedFrom && !!entry.handoffId && (entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS ||
+          (entry.openingFailures >= 1 && !!entry.error?.includes('the browser could not start the chat')))
         : entry.state === 'awaiting-summary' || entry.state === 'awaiting-chat')
   };
 }
@@ -7741,7 +7917,8 @@ export async function recreateFailedResume(sessionId: string, failedToken: strin
   automatic = false): Promise<boolean> {
   const failed = continuationByToken(failedToken);
   if (!failed || failed.sessionId !== sessionId || failed.state !== 'aborted' ||
-      failed.openingFailures < RESUME_OPEN_MAX_ATTEMPTS || !failed.handoffId ||
+      !(failed.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS || (failed.openingFailures >= 1 && !!failed.error?.includes('the browser could not start the chat'))) ||
+      !failed.handoffId ||
       failed.destinationSend.state !== 'not-attempted' ||
       (automatic && failed.recreatedFrom)) return false;
   const session = await getSession(sessionId);
@@ -7751,34 +7928,56 @@ export async function recreateFailedResume(sessionId: string, failedToken: strin
     logWarn(`bridge: resume ${failed.token.slice(0, 8)} cannot recreate while source has an active turn or newer activity`);
     return false;
   }
-  // The CEO-confirmed pair, or an explicitly configured role→session binding,
-  // supplies a descriptive heading. A title alone cannot grant a Company seat.
-  let heading = session.title.slice(0, 120);
-  try {
-    const company = await getCompany();
-    if (!company.demo) {
-      const seat = Object.entries(company.confirmedChatBindings).find(([, binding]) =>
-        binding.sessionId === sessionId && binding.conversationId === failed.from)?.[0];
-      const role = Object.entries(company.chatBindings).find(([principal, id]) =>
-        principal.startsWith('marks-') && id === sessionId)?.[0];
-      const principal = seat ?? role;
-      if (principal) heading = `[${principal.startsWith('marks-') ? `*${principal.slice(6)}` : principal}] ${heading}`.slice(0, 150);
-    }
-  } catch (error) {
-    logWarn(`bridge: Company heading unavailable for ${sessionId}: ${String(error)}`);
+  // Both automatic and explicitly requested pre-Send recoveries use the same
+  // proven New chat with first message route. Starting another native ticket
+  // would reproduce the broken pickup; only the outbox input ID grants this
+  // single rescue. A remains in place until B has a recorded complete answer.
+  const sourceBrowserId = resumeSourceBrowserByToken.get(failedToken) ??
+    await readResumeSourceBrowser(failedToken);
+  const started = await startResumeNewChatFallback(sessionId, failed.from, failed.handoffId, failedToken,
+    sourceBrowserId);
+  if (started) logWarn(`bridge: resume ${failed.token.slice(0, 8)} queued its one outbox-backed new chat after two missing pickups`);
+  return started;
+}
+
+let failedResumeRescueSweep: Promise<void> | null = null;
+/** An aborted pre-Send ticket may have become quiet only after its original
+ * compaction turn finished. The existing maintenance cadence retries the same
+ * saved handoff once it is safe; no third browser ticket or second B is opened. */
+/** After repeated missing pickups of an automatic ticket: the saved briefing becomes the one outbox new chat. */
+async function rescueAutomaticOpeningThroughNewChat(entry: { token: string; sessionId: string; from: string; handoffId: string | null }): Promise<boolean> {
+  const session = await getSession(entry.sessionId);
+  const handoffId = entry.handoffId ?? session?.lastHandoffId ?? null;
+  if (!session || session.conversationId !== entry.from || !handoffId || session.lastHandoffId !== handoffId) return false;
+  // The extension that serves the source chat is the one its account belongs to; an automatic ticket may never have
+  // had its source browser recorded, so ask which extension currently holds that conversation.
+  const sourceBrowserId = resumeSourceBrowserByToken.get(entry.token) ?? await readResumeSourceBrowser(entry.token) ??
+    resumeBrowser(entry.from, null)?.browserId ?? null;
+  if (!sourceBrowserId) {
+    logInfo(`bridge: compaction ticket ${entry.token.slice(0, 8)} cannot rescue its briefing: no extension is known to hold the source chat`);
+    return false;
   }
-  const fresh = await reopenWithHandoffNow(sessionId, failed.handoffId, {
-    recreatedFrom: failedToken, heading
-  });
-  if (!fresh) return false;
-  rememberToken(sessionId, fresh.token);
-  queueResumeCommand(sessionId, fresh.token);
-  logWarn(`bridge: resume ${failed.token.slice(0, 8)} recreated from stored briefing as ${fresh.token.slice(0, 8)}; awaiting exact browser Send/ACK`);
-  void recordNote(sessionId, `${automatic ? 'Recriação automática' : 'Recriação manual'} por briefing solicitada; o novo chat só será confirmado após o recebimento pelo ChatGPT.`, fresh.token)
-    .catch(() => undefined);
-  void deliver();
-  changed();
+  if (!await startResumeNewChatFallback(entry.sessionId, entry.from, handoffId, entry.token, sourceBrowserId)) {
+    logInfo(`bridge: compaction ticket ${entry.token.slice(0, 8)} could not queue its briefing as a new chat yet (source not settled, or a rescue already owns it); the hourly retry stays`);
+    return false;
+  }
+  logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} queued its saved briefing as one new chat after three missing pickups`);
+  await abortContinuationNow(entry.token, 'browser never picked up the saved handoff after 3 attempts; its briefing continues in a new chat');
   return true;
+}
+
+export function retryFailedResumeRescues(): Promise<void> {
+  if (failedResumeRescueSweep) return failedResumeRescueSweep;
+  const run = (async () => {
+    for (const failed of failedResumesAwaitingRecreation()) {
+      if (await resumeNewChatFallbackReserved(failed.token)) continue;
+      if (!await recreationSourceQuiet(failed.sessionId, failed.from, failed.handoffId!)) continue;
+      if (!await readResumeSourceBrowser(failed.token)) continue;
+      await recreateFailedResume(failed.sessionId, failed.token, true);
+    }
+  })();
+  failedResumeRescueSweep = run.finally(() => { failedResumeRescueSweep = null; });
+  return failedResumeRescueSweep;
 }
 
 /**
@@ -7996,11 +8195,28 @@ export function queueResume(sessionId: string, token: string): BridgeCommand | n
   return describe(command, null);
 }
 
-function queueResumeCommand(sessionId: string, token: string): Command {
+/** Source-page browser affinity survives all pre-Send retries in this process. */
+const resumeSourceBrowserByToken = new Map<string, string>();
+function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: string | null = null): Command {
   rememberToken(sessionId, token);
-  const command = queue({ type: 'resume', sessionId, token });
+  if (sourceBrowserId) {
+    resumeSourceBrowserByToken.set(token, sourceBrowserId);
+    // Old, retired tokens carry no future delivery authority. Bound this
+    // process-only hint just like the durable command history.
+    if (resumeSourceBrowserByToken.size > 512)
+      resumeSourceBrowserByToken.delete(resumeSourceBrowserByToken.keys().next().value!);
+  }
+  const existing = commands.find(command => command.spec.type === 'resume' && command.spec.token === token);
+  const pinned = resumeSourceBrowserByToken.get(token) ??
+    (existing?.spec.type === 'resume' ? existing.spec.sourceBrowserId : undefined);
+  const command = queue({ type: 'resume', sessionId, token, ...(pinned ? { sourceBrowserId: pinned } : {}) });
   changed();
   return command;
+}
+
+function resumeBrowserForCommand(command: Command): ReturnType<typeof resumeBrowser> {
+  return resumeBrowser(commandHomeConversation(command.spec), command.spec.type === 'resume'
+    ? command.spec.sourceBrowserId ?? resumeSourceBrowserByToken.get(command.spec.token) ?? null : null);
 }
 
 // ----------------------------------------------------------------- delivery
@@ -8184,6 +8400,7 @@ function commandHomeConversation(spec: CommandSpec): string | null {
  * that, if the tab is gone, never comes.
  */
 let placementCollector: string | null = null;
+let placementCollectorBrowser: string | null = null;
 
 /**
  * Stores one exact brief for chat A's open continuation and opens chat B for it.
@@ -8198,7 +8415,8 @@ async function captureCompactionBrief(
   text: string,
   known: SessionSummary | null,
   /** False for a page in a browser that may not open new work: chat B stays for the chosen one. */
-  collectPlacement = true
+  collectPlacement = true,
+  requestingBrowser: string | null = null
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const { sessionId, token } = entry;
   // The captured source is not a separate authority: a legacy tagged WAL or a
@@ -8253,11 +8471,13 @@ async function captureCompactionBrief(
         logWarn(`bridge: compaction ${sessionId} exhausted model briefs; using durable recovery summary`);
         void recordNote(sessionId,
           'Compact & Resume: ChatGPT produced three incomplete handoffs. The app saved a recovery brief from the recorded session history and is opening the next chat.', token);
-        queueResumeCommand(sessionId, token);
+        await persistResumeSourceBrowser(token, requestingBrowser);
+        queueResumeCommand(sessionId, token, requestingBrowser);
         placementCollector = conversationId;
-        try { await deliver(); } finally { placementCollector = null; }
+        placementCollectorBrowser = requestingBrowser;
+        try { await deliver(); } finally { placementCollector = null; placementCollectorBrowser = null; }
         return { status: 200, body: { stored: true, fallback: true, sessionId,
-          handoffId: saved.id, placement: collectPlacement ? pendingBrowserPlacement(conversationId) : null,
+          handoffId: saved.id, placement: collectPlacement ? pendingBrowserPlacement(conversationId, requestingBrowser) : null,
           job: resumeJobFor(sessionId) } };
       }
       return { status: 409, body: { error: 'brief_not_current', sessionId, job: resumeJobFor(sessionId) } };
@@ -8314,11 +8534,13 @@ async function captureCompactionBrief(
       }
     };
   }
-  const command = queueResumeCommand(sessionId, token);
+  await persistResumeSourceBrowser(token, requestingBrowser);
+  const command = queueResumeCommand(sessionId, token, requestingBrowser);
   // This request is chat A's own page asking for the handoff it is in the middle of, so the
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
   // exactly as long as that is true — see offerPlacement.
   placementCollector = conversationId;
+  placementCollectorBrowser = requestingBrowser;
   // The command's leased phase is a crash boundary: do not tell the page capture is fully
   // accepted until the attempt we are about to open is durable. This also makes the HTTP
   // response and the browser-open side effect deterministically ordered for callers.
@@ -8326,6 +8548,7 @@ async function captureCompactionBrief(
     await deliver();
   } finally {
     placementCollector = null;
+    placementCollectorBrowser = null;
   }
   logInfo(`bridge: captured the compaction brief for ${sessionId}; opening the replacement chat`);
   return {
@@ -8337,7 +8560,7 @@ async function captureCompactionBrief(
       commandId: command?.id ?? null,
       // Chat B, for A's own browser to open in A's own window. Null whenever delivery
       // already opened it through the OS, which is every path that has no page to tell.
-      placement: collectPlacement ? pendingBrowserPlacement(conversationId) : null,
+      placement: collectPlacement ? pendingBrowserPlacement(conversationId, requestingBrowser) : null,
       job: resumeJobFor(sessionId)
     }
   };
@@ -8355,7 +8578,8 @@ async function captureRecordedBrief(
   token: string,
   anchor: string,
   /** As for captureCompactionBrief: false for a page in a browser that may not open new work. */
-  collectPlacement = true
+  collectPlacement = true,
+  requestingBrowser: string | null = null
 ): Promise<{ status: number; body: Record<string, unknown> } | null> {
   const entry = continuationByToken(token);
   if (!entry || entry.from !== conversationId || entry.state !== 'awaiting-summary' ||
@@ -8372,7 +8596,7 @@ async function captureRecordedBrief(
   const current = continuationByToken(token);
   if (!current || current.state !== 'awaiting-summary' || current.sourceSend.state !== 'sent' ||
       current.sourceSend.messageId !== anchor) return null;
-  return captureCompactionBrief(conversationId, current, response.text, session, collectPlacement);
+  return captureCompactionBrief(conversationId, current, response.text, session, collectPlacement, requestingBrowser);
 }
 
 /**
@@ -8383,16 +8607,24 @@ async function captureRecordedBrief(
  */
 function offerPlacement(command: Command): boolean {
   const home = commandHomeConversation(command.spec);
+  const preferred = command.spec.type === 'resume'
+    ? resumeBrowser(home, command.spec.sourceBrowserId ??
+      (placementCollector === home ? placementCollectorBrowser : null)) : null;
   const worker = command.spec.type === 'worker' && browserWakeConnected();
-  const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
+  const holders = command.spec.type === 'resume' && home ? chatHolders(home) : [];
+  const held = preferred !== null && holders.includes(preferred.browserId);
+  // A has a known holder, but it is not an eligible companion. Waiting is
+  // safer than handing A's saved briefing to a different signed-in profile.
+  if (command.spec.type === 'resume' && holders.length && !preferred) return false;
   // A source tab can be gone while the selected extension is alive. A fresh
   // replacement belongs to that extension; the OS launcher may choose another
   // profile with no companion and exhaust all pickups without a single redeem.
-  const extensionResume = command.spec.type === 'resume' && browserWakeConnected();
+  const extensionResume = command.spec.type === 'resume' && preferred !== null;
   if (!worker && !held && !extensionResume && (!home || home !== placementCollector)) return false;
   command.placement = {
-    conversationId: held || home === placementCollector ? home : extensionResume ? null : home,
-    background: worker && getConfig().ui.backgroundChats === true
+    conversationId: preferred ? (held ? home : null) : worker || home === placementCollector ? home : null,
+    background: worker && getConfig().ui.backgroundChats === true,
+    ...(preferred ? { browserId: preferred.browserId } : {})
   };
   if (worker || extensionResume || (held && home !== placementCollector)) wakeBrowserWork();
   return true;
@@ -8408,13 +8640,18 @@ function pendingBrowserPlacement(conversationId: string | null, browser: string 
   background?: true; active: boolean; homeConversationId: string | null; project: string | null;
 } | null {
   const command = commands.find(entry => entry.owner === null && entry.placement &&
+    (!entry.placement.browserId || entry.placement.browserId === browser) &&
     (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
       (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
         chatHolders(entry.placement.conversationId).includes(browser))))));
   if (!command?.placement) return null;
   const placement = command.placement;
   delete command.placement;
-  command.progress = { ...command.progress, opened: 'browser' };
+  command.progress = { ...command.progress, opened: 'browser', ...(browser ? { browserId: browser } : {}) };
+  if (command.spec.type === 'resume' && browser) {
+    const seen = extensionVersions.get(browser);
+    logInfo(`bridge: resume ${command.spec.token.slice(0, 8)} placed through ${seen?.host ?? 'browser'} extension ${seen?.version ?? 'unknown'}${seen?.build ? ` (build ${seen.build})` : ''}`);
+  }
   const spec = command.spec;
   const worker = spec.type === 'worker';
   // Only what this ChatGPT account offers: a Free plan has no picker to confirm a model with (#1766).
@@ -8516,11 +8753,15 @@ function grantActivity(conversationId: string, sessionId: string, at = Date.now(
     ...(mcpBacked ? { mcpBacked: true } : {}), ...(deliberate ? { deliberate: true as const } : {}) });
   awaitingReturn.delete(conversationId);
   armSilenceSweep();
-  // A page-local turn can disappear before its canonical boundary arrives. An attributed
-  // MCP call with no durable turn is itself between-turn evidence; never interrupt a live turn.
+  // A long native turn can keep calling tools for hundreds of thousands of tokens
+  // without ever publishing turn_end. Its exact MCP-backed grant is a safe point
+  // to file the durable ticket; the page still owns the later Stop/send barrier.
+  // A passive browser observation alone must wait for a completed boundary.
   void getSession(sessionId).then(summary => {
-    if (summary?.conversationId === conversationId && !summary.activeTurnId)
-      void considerAutomaticCompaction(conversationId, sessionId);
+    if (summary?.conversationId !== conversationId) return;
+    if (!summary.activeTurnId) void considerAutomaticCompaction(conversationId, sessionId);
+    else if (mcpBacked && ownership.turnId === summary.activeTurnId)
+      void considerAutomaticCompaction(conversationId, sessionId, undefined, undefined, summary.activeTurnId);
   }).catch(() => undefined);
 }
 
@@ -8866,7 +9107,8 @@ async function completedCompactionTurnCurrent(conversationId: string, sessionId:
   return !!after && after.conversationId === conversationId && !after.activeTurnId && after.events === before.events;
 }
 
-async function considerAutomaticCompaction(conversationId: string, sessionId: string, failedTurn?: string, completedTurn?: string): Promise<void> {
+async function considerAutomaticCompaction(conversationId: string, sessionId: string, failedTurn?: string,
+  completedTurn?: string, activeMcpTurn?: string): Promise<void> {
   if (!getConfig().compaction.auto || compactionFilings.has(conversationId)) return;
   // A chat whose compaction stalled repeatedly is continued from the app's brief, not filed again.
   if (compactionRefileBlocked(conversationId)) return;
@@ -8885,6 +9127,8 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
   try {
     const summary = await getSession(sessionId).catch(() => null);
     if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined ||
+        (activeMcpTurn && summary.activeTurnId !== activeMcpTurn) ||
+        (!failedTurn && !completedTurn && summary.lastTurnOutcome === 'stopped') ||
         (completedTurn && summary.autoCompactionRefusal?.conversationId === conversationId && summary.autoCompactionRefusal.turnId === completedTurn) ||
         !autoCompactionReady(summary, hasCurrentWork() || !!completedTurn)) return;
     if (await conversationWasSuperseded(conversationId)) return;
@@ -8893,6 +9137,8 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
     // Re-read after the awaits: the turn may have ended, or a page may have filed by hand.
     const current = await getSession(sessionId);
     if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined ||
+        (activeMcpTurn && current.activeTurnId !== activeMcpTurn) ||
+        (!failedTurn && !completedTurn && current.lastTurnOutcome === 'stopped') ||
         (completedTurn && current.autoCompactionRefusal?.conversationId === conversationId && current.autoCompactionRefusal.turnId === completedTurn) ||
         !autoCompactionReady(current, hasCurrentWork() || !!completedTurn)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
@@ -8904,11 +9150,14 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
     const measured = await getSession(sessionId);
     const threshold = getConfig().compaction.autoTokens;
     if (!measured || measured.conversationId !== conversationId || measured.endedAt !== null ||
+        (activeMcpTurn && measured.activeTurnId !== activeMcpTurn) ||
+        (!failedTurn && !completedTurn && measured.lastTurnOutcome === 'stopped') ||
         measured.browserRecoveryDismissedAt !== undefined || measured.contextTokens < threshold ||
         (completedTurn && measured.activeTurnId) || !getConfig().compaction.auto ||
         !automaticCompactionAllowed(measured) || continuationForSession(sessionId)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     if (completedTurn && !await completedCompactionTurnCurrent(conversationId, sessionId, completedTurn)) return;
+    if (await resumeNewChatSourceHasRescue(sessionId)) return;
     const opened = await openContinuationNow(sessionId, conversationId, true);
     rememberToken(sessionId, opened.token);
     changed();
@@ -11166,10 +11415,10 @@ const COMPACTION_PICKUPS: Record<CompactionPhase, { every: number; attempts: num
   writing: { every: 5 * 60_000, attempts: 3 },
   opening: { every: 15 * 60_000, attempts: 3 }
 };
-/** Two missed pickups, then a direct app-opened fallback using the SAME handoff token. */
-const RESUME_OPEN_MAX_ATTEMPTS = 3;
+/** Two missed pre-Send pickups release the source owner; at most one saved-brief descendant may follow. */
+const RESUME_OPEN_MAX_ATTEMPTS = 2;
 const RESUME_OPEN_BACKOFF_MS = [1_000, 1_000] as const;
-const compactionWatch = new Map<string, { token: string; phase: CompactionPhase; nextAt: number; attempts: number; backoffs?: number; told?: boolean; streamLost?: boolean; continuedFromSaved?: boolean }>();
+const compactionWatch = new Map<string, { token: string; phase: CompactionPhase; nextAt: number; attempts: number; backoffs?: number; told?: boolean; streamLost?: boolean; continuedFromSaved?: boolean; rescueNextAt?: number }>();
 /**
  * Why the source page last stopped an automatic ticket's attempt before asking (#1643), by token.
  * Kept until the next pickup lets the page try again, so the chat says it is held, not asking.
@@ -11558,6 +11807,19 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       if (entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && !entry.automatic) continue;
       if (entry.openingRetryAt !== null && watch.attempts < schedule.attempts) watch.nextAt = entry.openingRetryAt;
       else if (watch.attempts === 0) watch.nextAt = Math.min(watch.nextAt, now + 30_000);
+    }
+    // An automatic ticket whose three page pickups all failed would otherwise retry once an hour forever. Its saved
+    // briefing is complete, so open it as the one outbox-backed new chat (the route that opens Project chats
+    // reliably) and retire the ticket, once, only while no pickup of it is in flight.
+    if (phase === 'opening' && entry.automatic && watch.told && now >= (watch.rescueNextAt ?? 0) &&
+        sendUnattempted(entry.destinationSend) &&
+        !commands.some((command) => command.spec.type === 'resume' && command.spec.token === entry.token)) {
+      watch.rescueNextAt = now + 2 * 60_000; // an unsettled source is asked again, never in a tight loop
+      try {
+        if (await rescueAutomaticOpeningThroughNewChat(entry)) { compactionWatch.delete(entry.from); changed(); continue; }
+      } catch (err) {
+        logWarn(`bridge: could not rescue compaction ticket ${entry.token.slice(0, 8)} through a new chat — ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     if (now < watch.nextAt) continue;
     // The handoff request is sent when the source turn has finished. While that turn still works,
@@ -12747,7 +13009,7 @@ async function deliverOne(): Promise<void> {
       return;
     }
   }
-  if (!openInBrowser) {
+  if (!openInBrowser && !(command.spec.type === 'resume' && resumeBrowserForCommand(command))) {
     // Nothing can open a browser in this process, and nothing will come and ask. Ending it
     // here is what keeps the failure honest: the continuation stays in the chat it is in and
     // the worker slot fails, instead of a job sitting in a queue that has no reader.
@@ -12758,7 +13020,7 @@ async function deliverOne(): Promise<void> {
   // the operating system for a second one does not join it — it starts a second browser — so
   // this waits for the first rather than adding to it. Deliberately before the lease: a command
   // that has not been handed to anything must not be spending its ninety seconds here.
-  if (browserLaunchPending()) {
+  if (browserLaunchPending() && !(command.spec.type === 'resume' && resumeBrowserForCommand(command))) {
     deliverAfterLaunchWindow();
     return;
   }
@@ -12772,18 +13034,36 @@ async function deliverOne(): Promise<void> {
   // commit quite correctly refuses to overwrite it. The later durable redeem refreshes the same
   // gate; commit/abort/drop clears it through the continuation state machine.
   if (command.spec.type === 'resume') noteResumeOpening(command.spec.token);
+  if (command.spec.type === 'resume') {
+    const source = commandHomeConversation(command.spec);
+    if (source && chatHolders(source).length && !resumeBrowserForCommand(command)) {
+      // Keep the bounded lease, but never use the OS opener to bypass the
+      // ineligible profile that actually holds source chat A.
+      logWarn(`bridge: resume ${command.spec.token.slice(0, 8)} awaits the source browser; OS fallback refused`);
+      return;
+    }
+  }
+  if (command.spec.type === 'resume' && command.spec.sourceBrowserId && !resumeBrowserForCommand(command)) {
+    // Explicit source-browser custody outweighs the system's fallback choice.
+    // If its extension is obsolete or its tab disappears, keep the handoff
+    // durable rather than sending it to the other signed-in profile.
+    logWarn(`bridge: resume ${command.spec.token.slice(0, 8)} source browser is not eligible; refusing cross-profile placement`);
+    return;
+  }
+  if (command.spec.type === 'resume' && !resumeBrowserForCommand(command) && oldResumeExtensionConnected()) {
+    // Never dispatch a saved briefing into the system browser while its known
+    // companion is obsolete. The lease will fail safely if no current build joins.
+    logWarn(`bridge: resume ${command.spec.token.slice(0, 8)} waiting for current extension build; refusing obsolete browser`);
+    scheduleDeliver();
+    return;
+  }
   // Beside the chat it succeeds, when this app can name that chat and its browser is still
   // polling. Only that browser can put the new tab in the window the old one is in, and only
   // a tab it creates itself is guaranteed to be in a browser this extension is loaded in.
   try {
-    // After two browser attempts without a pickup, do not offer the command to the
-    // source tab again. Open B ourselves with the exact same durable handoff/token.
-    // Old clf markers cannot redeem the new command and cannot duplicate its Send.
-    if (command.spec.type === 'resume' &&
-        (continuationByToken(command.spec.token)?.openingFailures ?? 0) >= 2) {
-      logWarn(`bridge: resume ${command.spec.token.slice(0, 8)} fallback: opening replacement directly after two missed attempts`);
-      await openFreshChatInBrowser(command);
-    } else if (offerPlacement(command)) armPlacementFallback(command);
+    // Two failed pickups are the budget. The next action is a new continuation
+    // from the saved briefing; never launch a third anonymous OS browser tab.
+    if (offerPlacement(command)) armPlacementFallback(command);
     else await openFreshChatInBrowser(command);
   } finally {
     scheduleDeliver();
@@ -12821,6 +13101,26 @@ function armPlacementFallback(command: Command): void {
   const timer = setTimeout(() => {
     const current = commands.find((entry) => entry.id === command.id);
     if (!current || current.owner !== null) return;
+    if (current.spec.type === 'resume' && current.progress?.opened === 'browser') {
+      // A browser already collected the placement. Its new page may be hydrating;
+      // waiting for the lease to expire avoids a second tab with the same handoff.
+      return;
+    }
+    if (current.spec.type === 'resume' && current.placement?.browserId) {
+      // The named source profile already owns this ticket. Its disappearance
+      // cannot turn the next attempt into an OS-open in a different profile.
+      wakeBrowserWork();
+      return;
+    }
+    if (current.spec.type === 'resume' && resumeBrowserForCommand(current)) {
+      // A connected extension can open the exact marked chat; sending it to an OS
+      // browser here is how the third attempt escaped into a profile without it.
+      const elected = resumeBrowserForCommand(current)!;
+      current.placement = { conversationId: null, background: false, browserId: elected.browserId };
+      logInfo(`bridge: resume ${current.spec.token.slice(0, 8)} still awaiting extension ${elected.extension.version} pickup`);
+      wakeBrowserWork();
+      return; // The existing command deadline remains the bounded failure authority.
+    }
     // Withdraw an offer nobody ever collected, so a late poll cannot open a second chat for a
     // command this app is about to open itself.
     delete current.placement;
@@ -12855,6 +13155,14 @@ function commandProject(command: Command): string | null {
 }
 
 async function openFreshChatInBrowser(command: Command): Promise<void> {
+  if (command.spec.type === 'resume' && offerPlacement(command)) {
+    armPlacementFallback(command);
+    return;
+  }
+  // Two missed, already opened URLs exhausted the original owner's authority.
+  // Its one recreated descendant must wait for a companion to elect a browser;
+  // calling the system opener here would create an unowned third tab.
+  if (command.spec.type === 'resume' && continuationByToken(command.spec.token)?.recreatedFrom) return;
   if (!openInBrowser) {
     drop(command, 'this app has no way to open a browser window');
     return;
@@ -13055,9 +13363,16 @@ function expire(command: Command): void {
   deliver();
 }
 
+/** Why a command ran out of time, for the log line. Exported for its test. */
+export function commandExpiryReasonForTests(command: Pick<Command, 'lastError' | 'claimedAt' | 'owner' | 'progress'>): string {
+  return commandExpiryReason(command as Command);
+}
 /** Timer and sweep describe the same delivery evidence, preserving a recorded failure. */
 function commandExpiryReason(command: Command): string {
   if (command.lastError) return command.lastError;
+  // A command no page ever took (no owner) is not "a chat this app opened": a Stop sent into a chat whose tab
+  // is closed read "the chat this app opened did not report back (no browser opened it)", which contradicts itself (#2103).
+  if (command.claimedAt !== null && command.owner === null) return `no page picked this command up before its deadline (${commandProgress(command)})`;
   if (command.claimedAt !== null) return `the chat this app opened did not report back in time (${commandProgress(command)})`;
   const step = command.progress?.step;
   return step && REVIVAL_WAIT_STEPS.has(step)
@@ -13072,14 +13387,26 @@ function commandExpiryReason(command: Command): string {
  */
 function commandProgress(command: Command, now = Date.now()): string {
   const progress = command.progress ?? {};
-  if (command.owner === null) {
-    if (progress.opened === 'browser') return 'the browser opened it, but the page never picked up its task';
-    if (progress.opened === 'os') return 'it was opened through the operating system, and no page with the extension picked up its task';
-    return 'no browser opened it';
+  if (command.spec?.type !== 'resume') {
+    if (command.owner === null) {
+      if (progress.opened === 'browser') return 'the browser opened it, but the page never picked up its task';
+      if (progress.opened === 'os') return 'it was opened through the operating system, and no page with the extension picked up its task';
+      return 'nothing recorded how the chat was opened';
+    }
+    if (!progress.step || REVIVAL_WAIT_STEPS.has(progress.step) || progress.stepAt === undefined) return 'the page picked up its task, then reported nothing more';
+    return `last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${Math.max(0, Math.round((now - progress.stepAt) / 1000))} s before the app gave up`;
   }
-  if (!progress.step || REVIVAL_WAIT_STEPS.has(progress.step) || progress.stepAt === undefined) return 'the page picked up its task, then reported nothing more';
+  const peerId = progress.browserId ?? command.placement?.browserId;
+  const peer = peerId ? extensionVersions.get(peerId) : null;
+  const browserLabel = peer ? `${peer.host === 'cos' ? 'built-in Chromium' : peer.engine === 'gecko' ? 'Firefox' : 'external Chromium'} extension ${peer.version}${peer.build ? ` (build ${peer.build})` : ''}` : 'unidentified browser extension';
+  if (command.owner === null) {
+    if (progress.opened === 'browser') return `${browserLabel} opened it, but its page never picked up the task`;
+    if (progress.opened === 'os') return 'it was opened through the operating system, and no page with the extension picked up its task';
+    return command.placement ? `waiting for ${browserLabel} to collect its task` : 'no browser opened it';
+  }
+  if (!progress.step || REVIVAL_WAIT_STEPS.has(progress.step) || progress.stepAt === undefined) return `${browserLabel} page picked up its task, then reported nothing more`;
   const seconds = Math.max(0, Math.round((now - progress.stepAt) / 1000));
-  return `last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${seconds} s before the app gave up`;
+  return `${browserLabel}; last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${seconds} s before the app gave up`;
 }
 
 /** Finishes a command that has nothing left to do, timer and all. */
@@ -13675,7 +14002,9 @@ function restoredCommandSpec(version: number, raw: Partial<CommandSpec>): Comman
     const resume = raw as Extract<CommandSpec, { type: 'resume' }>;
     const continuation = continuationByToken(resume.token);
     if (!continuation || continuation.sessionId !== resume.sessionId || continuation.state === 'aborted') return null;
-    return { type: 'resume', sessionId: resume.sessionId, token: resume.token };
+    return { type: 'resume', sessionId: resume.sessionId, token: resume.token,
+      ...(typeof resume.sourceBrowserId === 'string' && /^[a-z0-9]{16,64}$/.test(resume.sourceBrowserId)
+        ? { sourceBrowserId: resume.sourceBrowserId } : {}) };
   }
   return null;
 }
@@ -13897,6 +14226,10 @@ export async function restoreCommands(): Promise<void> {
   // This is the only publication point of restore. Everything above operated on local arrays;
   // everything below may again use ordinary live command helpers and timers.
   commands = plan.commands;
+  for (const command of commands) {
+    if (command.spec.type === 'resume' && command.spec.sourceBrowserId)
+      resumeSourceBrowserByToken.set(command.spec.token, command.spec.sourceBrowserId);
+  }
   // Fences of the previous run come back for what is left of them, also when ChatGPT already took
   // the Stop and only its stopped end is still to come (CodeRabbit on #1954).
   const fencesBack = await restoreRotationFences();
@@ -13942,6 +14275,8 @@ export function resetBridgeForTests(): void {
   if (browserPresenceTimer) clearTimeout(browserPresenceTimer);
   browserPresenceTimer = null;
   commands = [];
+  resetResumeNewChatFallbackForTests();
+  resumeSourceBrowserByToken.clear();
   commandReceipts = [];
   commandRetirementsAwaitingBroker.clear();
   commandWrites.clear();

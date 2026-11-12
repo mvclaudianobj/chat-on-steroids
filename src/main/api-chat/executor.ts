@@ -39,6 +39,7 @@ import { apiChatTools, approvalSummary, argsHash, needsApproval, parseToolCall, 
 import { getBrainSettings } from '../brain/settings.js';
 import { apiChatCredential, apiChatSettings, noteKeyRequired, noteModelAvailability, noteRecentModel } from './settings.js';
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
+import { suspiciousApprovalAction } from '../approval-suspicious.js';
 
 export { API_CHAT_SESSIONS_STATE } from '../agent-engine/ledger.js';
 export const MAX_API_CHAT_INPUT_CHARS = 100_000;
@@ -142,8 +143,10 @@ export async function approveApiChat(sessionId: string, approvalId: string, deci
     return approvals?.has(approvalId) ? approvals : null;
   };
   if (!gate()) throw new Error('This approval is no longer pending');
+  if (gate()?.view()?.suspicious && decision !== 'deny') throw new Error('Suspicious — approve in the original chat');
   if (decision === 'always') await setApiChatSettings(session.id, { approval: 'auto' });
   // The settings write awaited: Stop may have answered it meanwhile.
+  if (gate()?.view()?.suspicious && decision !== 'deny') throw new Error('Suspicious request requires CEO approval in the original chat');
   if (!gate()?.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
   return apiChatView(session.id);
 }
@@ -330,7 +333,11 @@ async function executeCall(session: { id: string; conversationId: string }, turn
   const parsed = await parseToolCall(call, tools);
   const caller = { requestId: turn.requestId, conversationId: session.conversationId, sessionId: session.id, messageId: assistantMessageId(turn.turnId) };
   if (!parsed.ok) return parsed.error;
-  if (needsApproval(parsed.tool.name, parsed.args) && (
+  // Auto mode is a convenience for routine calls, never blanket consent for
+  // suspicious actions. This includes normally read-only tools (e.g. a
+  // credential-file read) that otherwise skip the mutating-tool approval gate.
+  const suspect = suspiciousApprovalAction(`${parsed.tool.name}\n${JSON.stringify(parsed.args)}`);
+  if (suspect || needsApproval(parsed.tool.name, parsed.args) && (
     (parsed.tool.name === 'memory_save' && getBrainSettings().askBeforeSaving) ||
     ((await storedChatRecord(session.id))?.approval ?? 'ask') !== 'auto'
   )) {

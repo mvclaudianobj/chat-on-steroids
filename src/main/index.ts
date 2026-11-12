@@ -51,6 +51,8 @@ import { createSoundReadiness, installSoundCues, soundCue, soundQuietHours } fro
 import { DEFAULT_PHONE_PUSH } from '../shared/phone-push.js';
 import { abortRemoteHostCommands, initRemoteHosts } from './remote/hosts.js';
 import { initMarksVault, warmVaultRedaction } from './marks-vault.js';
+import { initDataBackup, startDataBackupScheduler, stopDataBackupScheduler } from './data-backup-ipc.js';
+import { applyPendingDataRestoreAtStartup } from './data-backup-pending.js';
 import { initBrain } from './brain/store.js';
 import { initBrainSettings, loadBrainSettings } from './brain/settings.js';
 import { startBrainAutoCapture, drainBrainAutoCaptures } from './brain/auto-capture.js';
@@ -63,18 +65,21 @@ import { installAccountMigration } from './account-migration-wiring.js';
 import { installResumeRecreationLifecycle, reconcileResumeRecreationLifecycle } from './resume-recreation-lifecycle.js';
 import { installRecovery, stopRecovery } from './recovery-coordinator.js';
 import { reserveApprovalNotice, silenceApprovalNoticesForHour } from './approval-notice-cooldown.js';
+import { cliApprovalPending, setCliApprovalNotifier } from './agent-engine/approval-notifications.js';
 import { recordApprovalDecision } from './approval-card-diagnostics.js';
 import { installMixedRuntime } from './mixed-mode/runtime-host.js';
 import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
+import { startProjectTaskPoolRuntime, stopProjectTaskPoolRuntime } from './project-task-pool-loop.js';
 import { enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { createOutboundTurnWatcher } from './notification-events.js';
 import { getWhatsAppWebStatus, getWhatsAppWebDeliveryStatus, resumeWhatsAppWeb, sendWhatsAppWeb, setWhatsAppWebInbound, stopWhatsAppWeb } from './notification-whatsapp-web.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
+import { shutdownMarksLlm } from './marksllm-runtime.js';
 import { createWhatsAppDuplex, lastRelayableWhatsAppAnswer, completedWhatsAppAnswers } from './whatsapp-duplex.js';
 import { redactSecretText } from './redaction.js';
 import { watchWhatsAppResumeOnGreen } from './whatsapp-resume-on-green.js';
@@ -121,6 +126,7 @@ import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
 import { loadConnectorIdentity } from './connector-identity.js';
 import { initControlApiPath, shutdownControlApi, startControlApi } from './control-api.js';
+import { bindControlNativeConsent } from './control-native-consent.js';
 import { startMobilePanel, type MobilePanelInstance } from './mobile-panel.js';
 import { getCompany } from './company-store.js';
 import { approvalCardView, approvalWaitingChats, requestApprovalAnswer, approvalDecisionStatus, setApprovalRetryObserver } from './approval-wait.js';
@@ -274,7 +280,7 @@ async function recoverMarksPanel(reason: MarkspanelAccessLoss): Promise<void> {
       await mobilePanel?.stop();
       mobilePanel = null;
     })(), stopAgentRuntimeGc(), stopBrainEngineMcp()] },
-    { name: 'auth process cleanup', budgetMs: 15_000, run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb({ strict: true }), voiceStudio.action('stop'), meshLlm.action('stop'), pluginManager.close(), Promise.resolve().then(() => closeRemoteSessions()), Promise.resolve().then(() => loadedCosBrowser()?.stop())] },
+    { name: 'auth process cleanup', budgetMs: 15_000, run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb({ strict: true }), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), pluginManager.close(), Promise.resolve().then(() => closeRemoteSessions()), Promise.resolve().then(() => loadedCosBrowser()?.stop())] },
     { name: 'auth recorder flush', budgetMs: 10_000, run: () => [flushRecorder()] },
     { name: 'auth durable flush', budgetMs: 10_000, run: () => [flushSessions(), flushDurable()] }
   ], { info: logInfo, warn: logWarn, error: logError });
@@ -571,6 +577,44 @@ setApprovalWaitingNotifier((sessionId, conversationId, lines) => {
     notice.show();
   }).catch(error => logWarn(`approval notice cooldown: ${error.message}`));
 });
+setCliApprovalNotifier((sessionId, engine, approval) => {
+  const conversationId = `cli:${sessionId}`;
+  const kind = /command|shell|exec/i.test(approval.tool) ? 'execução de comando'
+    : /file|patch|edit|write/i.test(approval.tool) ? 'alteração de arquivo' : 'ação de ferramenta';
+  const engineLabel = engine === 'codex' ? 'Codex CLI' : 'Claude CLI';
+  // On every async boundary, an answer can retire the request before it is announced.
+  void getSession(sessionId).then(summary => {
+    if (!summary || !cliApprovalPending(conversationId, approval.approvalId) || quitting || markspanelAccessBlocked()) return;
+    const chatTitle = redactSecretText(summary.title || 'Chat Marks').slice(0, 100);
+    // One approval digest across all configured outbound channels; no reply code
+    // and no raw command, arguments, file paths, environment or provider text.
+    void queueOutboundNotice({
+      event: 'approval-pending',
+      title: `${engineLabel}: permissão para ${kind}`,
+      project: chatTitle,
+      excerpt: `Abra o chat ${sessionId.slice(0, 8)} no Chat Marks para decidir.`,
+      dedupeKey: `${conversationId}:${approval.approvalId}`,
+      approvals: [{ conversationId, cardId: approval.approvalId, allow: false }]
+    }).catch(() => undefined);
+    void reserveApprovalNotice('desktop', conversationId, approval.approvalId).then(allowed => {
+      if (!allowed || !cliApprovalPending(conversationId, approval.approvalId) || quitting || markspanelAccessBlocked()) return;
+      soundCue('needs-you', sessionId);
+      if (window?.isFocused() || !Notification.isSupported()) return;
+      const notice = new Notification({
+        title: `${engineLabel}: aprovação necessária`,
+        body: `${chatTitle}: ${kind}. Clique para abrir este chat.`
+      });
+      notice.on('click', () => {
+        showWindow();
+        if (!window) return;
+        const target = window.webContents;
+        const open = (): void => { if (!target.isDestroyed()) target.send('session:write', sessionId); };
+        if (target.isLoadingMainFrame()) target.once('did-finish-load', open); else open();
+      });
+      notice.show();
+    }).catch(() => undefined);
+  }).catch(() => undefined);
+});
 setConnectionLossNotifier(surface => {
   if (!quitting) { soundCue('failed'); void pushToPhone({ kind: 'failed', detail: connectionLossLine(surface, mainText) }); }
   return showConnectionLossNotice(surface, {
@@ -673,9 +717,11 @@ void app.whenReady().then(async () => {
   if (app.isPackaged && !app.commandLine.hasSwitch('user-data-dir')) {
     try {
       const labels = migrationCopy(app.getLocale());
+      let existingProfileHasData = false;
       const outcome = await migrateLegacyData({
         appData: app.getPath('appData'),
         confirm: async notice => {
+          existingProfileHasData = notice.destinationHasData;
           if (quitting) return false;
           const detail = notice.destinationHasData
             ? labels.conflict : labels.empty;
@@ -688,12 +734,20 @@ void app.whenReady().then(async () => {
           return response.response === 1 && !quitting;
         }
       });
+      if (outcome === 'declined' && !existingProfileHasData) {
+        // The old profile still exists. Never present a new empty Chat Marks
+        // identity as though the user's chats had been migrated successfully.
+        quitting = true;
+        app.quit();
+        return;
+      }
       if (outcome === 'migrated') logInfo('Legacy profile migrated with source and destination protection; vault recovery may be required');
     } catch (error) {
       const labels = migrationCopy(app.getLocale());
       await dialog.showMessageBox({
         type: 'error', title: labels.title,
-        message: labels.failed, detail: labels.failedDetail,
+        message: labels.failed,
+        detail: `${labels.failedDetail}\n\n${path.join(app.getPath('appData'), 'chat-on-steroids')}\n${error instanceof Error ? error.message.slice(0, 350) : ''}`,
         buttons: [labels.close], noLink: true
       });
       logError(`Legacy data migration blocked: ${error instanceof Error ? error.message : 'unknown error'}`);
@@ -704,6 +758,22 @@ void app.whenReady().then(async () => {
   }
   if (quitting) return;
   const userData = app.getPath('userData');
+  try {
+    // The previous process has exited and released every userData writer.
+    // Do not initialize logging, Brain WAL, sessions or config until the swap
+    // is complete. Interrupted/failed attempts fail closed on every restart.
+    await applyPendingDataRestoreAtStartup(userData);
+  } catch (error) {
+    const description = error instanceof Error ? error.message : 'Unknown restore failure';
+    await dialog.showMessageBox({
+      type: 'error', title: mainText('Backup restore requires recovery'),
+      message: mainText('The data restore could not safely complete. The app will not load or overwrite the data.'),
+      detail: description,
+      buttons: [mainText('Close')], noLink: true
+    });
+    app.exit(1);
+    return;
+  }
   initLogFile(path.join(userData, 'app.log'));
   process.on('uncaughtExceptionMonitor', (error, origin) => {
     snapshotLogOnCrash(`${origin}: ${error.stack ?? error.message}`);
@@ -714,6 +784,8 @@ void app.whenReady().then(async () => {
   initBrowserProofPath(userData);
   initSecretsPath(userData);
   initMarksVault(userData);
+  // The backup folder is made from the data folder the app really uses; nothing assumes its name.
+  initDataBackup({ userData, defaultParent: app.getPath('documents'), appVersion: app.getVersion() });
   // Chat Marks: initialize the local Brain paths without reading any other app's data.
   initBrain(userData);
   initBrainSettings(userData);
@@ -735,6 +807,7 @@ void app.whenReady().then(async () => {
   initDurableStore(userData);
   // A deferred digest entry is announced only while its exact card still waits; a restarted page re-reports live cards.
   setApprovalStillPendingProbe((conversationId, cardId) => {
+    if (conversationId.startsWith('cli:')) return cliApprovalPending(conversationId, cardId);
     const view = approvalCardView(conversationId);
     return !!view && view.id === cardId && (!view.answer || view.answer.outcome === null);
   });
@@ -756,6 +829,7 @@ void app.whenReady().then(async () => {
   await loadConnectorIdentity();
   if (windowActivation.isDisabled()) return;
   initControlApiPath(userData);
+  bindControlNativeConsent(() => window);
   initUvRuntime(userData);
   // Bundled pet packages: the packaged app's resources, or the repository's pets/ folder in dev.
   try { await initPetLibrary(userData, app.isPackaged ? path.join(process.resourcesPath, 'pets') : path.join(app.getAppPath(), 'pets')); }
@@ -1221,7 +1295,8 @@ void app.whenReady().then(async () => {
     approvals: () => approvalWaitingChats().flatMap(conversationId => {
       const card = approvalCardView(conversationId);
       return card ? [{ conversationId, cardId: card.id, title: 'Solicitação ChatGPT',
-        details: redactSecretText(card.lines.slice(0, 3).join(' · ')), allow: card.allow,
+        details: card.suspicious ? 'Suspeito — aprove no chat de origem' : redactSecretText(card.lines.slice(0, 3).join(' · ')),
+        allow: card.allow && !card.suspicious,
         // A command awaiting the exact host acknowledgement must not reappear
         // as a fresh approval every eight seconds.
         outcome: card.answer?.outcome === null ? 'pending'
@@ -1291,12 +1366,16 @@ void app.whenReady().then(async () => {
       app.quit();
     }
   );
+  // Company storage is initialized by registerIpc above; only start Company-bound
+  // background work after that authority has a configured userData root.
+  startProjectTaskPoolRuntime();
   const archiveRetentionSweep = () => {
     if (quitting || markspanelAccessBlocked() || windowActivation.isDisabled()) return;
     void trackAuthTask(runArchiveRetentionSweep(async id => { if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended'); await deleteRecordedSession(id); }))
       .catch(error => logWarn(`archive retention: sweep failed: ${error instanceof Error ? error.message : String(error)}`));
   };
   archiveRetentionSweep();
+  startDataBackupScheduler();
   setInterval(archiveRetentionSweep, 6 * 60 * 60_000).unref();
   // Chats are restored here; the window, once enabled, can ask for its state before the pet overlay is ready.
   markStartup('restored');
@@ -1371,7 +1450,7 @@ void app.whenReady().then(async () => {
             const title = sessions.find(s => s.conversationId === conversationId)?.title ?? 'Aprovação ChatGPT';
             return card ? [{
               conversationId, cardId: card.id, title: title.slice(0, 160),
-              choiceEnabled: card.allow, outcome: card.answer?.outcome ?? null
+              choiceEnabled: card.allow && !card.suspicious, outcome: card.answer?.outcome ?? null
             }] : [];
           })
         };
@@ -1464,6 +1543,8 @@ void app.whenReady().then(async () => {
 
 setMarkspanelLogoutRemoteAbort(abortRemoteHostCommands);
 app.on('before-quit', () => {
+  stopDataBackupScheduler();
+  stopProjectTaskPoolRuntime();
   stopMarkspanelMonitor?.();
   stopMarkspanelMonitor = null;
   if (!ownsAppRuntime(hasSingleInstanceLock)) return;
@@ -1535,7 +1616,7 @@ app.on('will-quit', (event) => {
       {
         name: 'process cleanup',
         budgetMs: 15_000,
-        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb(), voiceStudio.action('stop'), meshLlm.action('stop'), pluginManager.close(),
+        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb(), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), pluginManager.close(),
           // SFTP sessions of projects on a server (#1469): their ssh would outlive the app on Windows.
           Promise.resolve().then(() => closeRemoteSessions()),
           Promise.resolve().then(() => loadedCosBrowser()?.stop())]

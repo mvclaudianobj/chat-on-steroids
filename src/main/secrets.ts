@@ -8,7 +8,7 @@
  * presenting obfuscation as credential encryption would weaken the app on the new port.
  */
 
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { safeStorage } from 'electron';
 import type { SecureStorageInfo } from '../shared/types.js';
@@ -16,6 +16,7 @@ import { logError, logWarn } from './logger.js';
 import { afterKeychainRead, beforeKeychainRead } from './keychain-notice.js';
 
 const FILE_NAME = 'secrets.bin';
+const PRESERVED_NAME = /^secrets\.unreadable-\d{8}-\d{6}-\d{3}\.bin$/;
 const LINUX_BASIC_TEXT_PREFIX = Buffer.from('v10', 'ascii');
 const LINUX_STORAGE_PROBE = 'chat-on-steroids-safe-storage-probe';
 
@@ -94,6 +95,66 @@ export type SecretKey = 'openaiApiKey' | 'bridgeToken' | 'openRouterApiKey' | 'c
 
 export function initSecretsPath(userDataDir: string): void {
   secretsPath = path.join(userDataDir, FILE_NAME);
+}
+
+/** Lists only stamped local names; no ciphertext bytes or keyring operation. */
+export async function preservedSecretCandidates(): Promise<string[]> {
+  // Recovery is permitted only when the active encrypted store is absent.
+  if (await fs.lstat(secretsPath).then(() => true, error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  })) return [];
+  const entries = await fs.readdir(path.dirname(secretsPath), { withFileTypes: true }).catch(() => []);
+  return entries.filter(item => item.isFile() && PRESERVED_NAME.test(item.name))
+    .map(item => item.name).sort().reverse().slice(0, 20);
+}
+
+/** An explicitly requested recovery never replaces a live store or the preserved original.
+ * A valid decrypt is mandatory: copying unverified ciphertext would lock the app again.
+ */
+export function recoverPreservedSecrets(name: string): Promise<boolean> {
+  return enqueue(async () => {
+    if (!PRESERVED_NAME.test(name)) throw new Error('Invalid recovery candidate.');
+    if (!(await isEncryptionAvailable())) throw new Error(UNAVAILABLE);
+    const existing = await fs.lstat(secretsPath).then(() => true, error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    });
+    if (existing) throw new Error('A current credential store exists; it was preserved.');
+    const source = path.join(path.dirname(secretsPath), name);
+    const sourceStat = await fs.lstat(source);
+    if (!sourceStat.isFile() || sourceStat.isSymbolicLink())
+      throw new Error('Invalid preserved credential file.');
+    const handle = await fs.open(source, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let blob: Buffer;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size === 0 || stat.size > 1024 * 1024 ||
+          stat.dev !== sourceStat.dev || stat.ino !== sourceStat.ino)
+        throw new Error('Invalid preserved credential file.');
+      blob = await handle.readFile();
+    } finally { await handle.close(); }
+    if (!secureStorageCiphertextIsProtected(blob)) throw new Error('The preserved credential file is not securely encrypted.');
+    let parsed: Record<string, string>;
+    try {
+      parsed = parseSecretStore((await keychain(() => safeStorage.decryptStringAsync(blob))).result);
+    } catch {
+      throw new Error('The preserved credentials cannot be recovered with this operating-system key.');
+    }
+    const temporary = `${secretsPath}.recovery-${process.pid}`;
+    try {
+      await fs.writeFile(temporary, blob, { flag: 'wx', mode: 0o600 });
+      // Exclusive hard link: fail if any other writer created secrets.bin.
+      await fs.link(temporary, secretsPath);
+    } finally {
+      await fs.rm(temporary, { force: true }).catch(() => undefined);
+    }
+    loadGeneration += 1;
+    setCache(parsed);
+    unreadable = false;
+    rotationPending = false;
+    return true;
+  });
 }
 
 /**

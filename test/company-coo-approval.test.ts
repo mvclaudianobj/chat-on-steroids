@@ -539,8 +539,8 @@ describe('background answer through the existing exact-card path', () => {
     await approver.consider(WORKER_CHAT);
     await approver.consider(WORKER_CHAT);
     expect(approvalAnswerPreview(WORKER_CHAT)).toBeNull();
-    expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', reason: 'unrecognized or dynamic command requires CEO inspection' })]);
-    expect(notices).toEqual(['marks1 · exec_command · unrecognized or dynamic command requires CEO inspection']);
+    expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', reason: 'suspect:publication' })]);
+    expect(notices).toEqual(['marks1 · exec_command · suspect:publication']);
 
     snapshot = company(true, [ticket(WORKER_CHAT, 'reported')]);
     await show(WORKER_CHAT, SAFE, true, 'card-0002-abcd');
@@ -556,9 +556,9 @@ describe('background answer through the existing exact-card path', () => {
   });
 
   it.each([
-    ['eight-line bounded card', ['Tool: exec_command', 'cmd: git push origin feature', '1', '2', '3', '4', '5', '6'], 'the card text may be cut off'],
+    ['eight-line bounded card', ['Tool: exec_command', 'cmd: git push origin feature', '1', '2', '3', '4', '5', '6'], 'suspect:publication'],
     ['300-character bounded card', ['Tool: exec_command', `cmd: curl https://example.test ${'x'.repeat(290)}`], 'the card text may be cut off'],
-    ['CEO risk term even with category enabled', ['Tool: exec_command', 'cmd: git push origin feature'], 'matches CEO risk term "git push"'],
+    ['CEO risk term even with category enabled', ['Tool: exec_command', 'cmd: git push origin feature'], 'suspect:publication'],
     ['blocked indirect interpreter', ['Tool: exec_command', 'cmd: python3.12 -c "print(1)"'], 'unrecognized or dynamic command requires CEO inspection']
   ])('never auto-approves %s despite all six categories being enabled', async (label, lines, reason) => {
     const approver = createCooHostApprover(deps);
@@ -571,14 +571,14 @@ describe('background answer through the existing exact-card path', () => {
     expect(notices).toHaveLength(1);
   });
 
-  it('allows a complete category-authorized card when no CEO risk term applies', async () => {
+  it('never allows git push through a category grant, even if the CEO risk list is empty', async () => {
     snapshot.cooHostApproval.categories = { network: false, gitPush: true, secrets: false, release: false, remote: false };
     snapshot.cooHostApproval.riskTerms = [];
     const approver = createCooHostApprover(deps);
     await show(WORKER_CHAT, ['Tool: exec_command', 'cmd: git push origin feature']);
     await approver.consider(WORKER_CHAT);
-    expect(approvalAnswerPreview(WORKER_CHAT)).toMatchObject({ choice: 'allow' });
-    expect(audit).toEqual([expect.objectContaining({ decision: 'allowed', category: 'gitPush' })]);
+    expect(approvalAnswerPreview(WORKER_CHAT)).toBeNull();
+    expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', reason: 'suspect:publication' })]);
   });
 
   it('never overrides an answer a person already filed', async () => {

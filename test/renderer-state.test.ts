@@ -658,7 +658,7 @@ it('starts project groups collapsed and deliberately expands the project selecte
   expect(create.dataset.newProject).toBe(project.id);
   expect(create.nextElementSibling?.classList.contains('project-menu')).toBe(true);
   const item = rowMenuItem(group().querySelector('.project-heading')!, 'new-chat')!;
-  expect([...mounted.window.document.querySelectorAll<HTMLElement>('.row-menu > .row-menu-item')].map(row => row.dataset.rowAction)).toEqual(['new-chat', 'temporary-chat', 'rename-project', 'group-new', 'chatgpt-link', 'color', 'related-folders', 'secrets-shield', 'remove']);
+  expect([...mounted.window.document.querySelectorAll<HTMLElement>('.row-menu > .row-menu-item')].map(row => row.dataset.rowAction)).toEqual(['new-chat', 'temporary-chat', 'rename-project', 'group-new', 'project-task-pool-loop', 'chatgpt-link', 'color', 'related-folders', 'secrets-shield', 'remove']);
   expect(item.textContent).toBe('New chat in this project');
   expect(item.dataset.newProject).toBe(project.id);
   expect(mounted.window.document.activeElement).toBe(item);
@@ -1599,7 +1599,7 @@ it('groups CEO approvals in one discreet toast, with no approval action outside 
   expect(notice.getAttribute('role')).toBe('status');
   expect(notice.getAttribute('aria-live')).toBe('polite');
   expect(notice.querySelector('.approval-card')).toBeNull();
-  expect([...notice.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Open']);
+  expect([...notice.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Open', 'Approve all requests']);
   // Opening the prime does not replace the compact grouped notice.
   row('parent')!.querySelector<HTMLElement>('.sess-top')!.click();
   await waitFor(() => expect(texts()).toEqual(['2 approvals waiting']));
@@ -1949,7 +1949,7 @@ it('offers a chat\'s actions in one menu, by kind of row, and opens it with a ri
   const actions = (): Array<string | undefined> => [...doc.querySelectorAll<HTMLElement>('.row-menu .row-menu-item')].map(item => item.dataset.rowAction);
   rowMenuItem(row(chat.id), 'rename');
   // Schedule… (#1826) sits with the chat's own actions.
-  expect(actions()).toEqual(['pin', 'archive', 'archive-workers', 'rename', 'open', 'copy-link', 'share', 'schedule', 'move-to-project', 'block', 'copy-id', 'copy-chatgpt-id', 'remove']);
+  expect(actions()).toEqual(['pin', 'archive', 'archive-workers', 'rename', 'open', 'copy-link', 'share', 'schedule', 'move-to-project', 'block', 'copy-id', 'company-chat-link', 'copy-chatgpt-id', 'remove']);
   expect(doc.querySelector('.row-menu [data-row-action="remove"]')!.classList.contains('is-danger')).toBe(true);
   closeRowMenus(doc);
   // A row that is not a chat offers only what applies to it.

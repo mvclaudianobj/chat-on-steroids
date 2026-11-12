@@ -208,7 +208,7 @@ export async function stopApiChatTurn(session: SessionSummary, turnId: string, a
 export async function withApiChatEngine(summary: SessionSummary, session: ControlApiSession): Promise<ControlApiSession> {
   if (!isApiChat(summary)) return session;
   const record = await storedChatRecord(summary.id);
-  return { ...session, engine: engineOf(record), model: record?.model ?? null };
+  return { ...session, engine: engineOf(record), model: record?.model ?? null, reasoningEffort: record?.effort ?? null };
 }
 
 /**

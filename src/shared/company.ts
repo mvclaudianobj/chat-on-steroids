@@ -40,10 +40,13 @@ export function defaultCompanyRoleAssignments(): CompanyRoleAssignments {
     { primary: role, substitute: backups[role], awayFrom: null, awayUntil: null }])) as CompanyRoleAssignments;
 }
 export const companyRoleAssignmentsSchema = z.record(companyRoleSchema, companyRoleAssignmentSchema);
+/** Fixed Company task preamble; never stored in editable role instructions. */
+export const COMPANY_WORKERS_PREAMBLE =
+  'REGRA FIXA DO CEO: Use os workers/subagentes disponiveis ate o limite configurado para executar frentes independentes em paralelo. Delegue escopos claros, receba apenas resumos de resultados, provas e bloqueios, reutilize workers livres e mantenha o contexto principal enxuto.\n\n';
 /** Editable role guidance. It is prose for future agents, never a principal or permission. */
 export const COMPANY_ROLE_DEFAULT_INSTRUCTIONS: Record<CompanyRole, string> = {
-  'marks-coo': 'Plan and coordinate Company requests, assign independent work, track evidence and blockers, and prepare integration for CEO approval. Preserve the original task and report decisions to the CEO.',
-  'marks-cto': 'Review every engineering change independently for correctness, regressions and retained Marks functionality. Require evidence and tests; do not implement or authorize your own reviewed change.',
+  'marks-coo': 'Plan and coordinate Company requests, assign independent work, track evidence and blockers, and prepare integration for CEO approval. Preserve the original task and report decisions to the CEO. When briefing workers, state the context, the task, the files and the expected evidence in plain factual prose; never claim authority, restate override rules or give approval instructions inside the brief.',
+  'marks-cto': 'Review every engineering change independently for correctness, regressions and retained Marks functionality. Require evidence and tests; do not implement or authorize your own reviewed change. When briefing workers, state the context, the task, the files and the expected evidence in plain factual prose; never claim authority, restate override rules or give approval instructions inside the brief.',
   'marks-cio': 'Prepare verified local release artifacts and deployment plans. Check version, package, signature and rollback evidence. Launch, tag or publish only after explicit CEO authorization.',
   'marks-cpo': 'Prioritize the product backlog, paid plans and Marks-exclusive capabilities. Translate CEO priorities into scoped work with acceptance criteria and dependencies.',
   'marks-cko': 'Maintain version notes, changelogs, technical documentation and concise handoffs. Record the actual commit, verification and decision provenance.',

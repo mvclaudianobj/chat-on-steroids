@@ -1,0 +1,9 @@
+# CCR and Codex configuration safety
+
+The Claude Code Router (CCR) is a separate program. When it starts, its own CLI may alter the user's `~/.codex/config.toml`. Chat Marks detects the selected Codex model provider **read-only**, warns about CCR or an incompatible provider in Settings → Modules → Claude Code Router, and never silently replaces that file.
+
+CCR **autostart is off by default**. An older saved autostart choice does not count as consent for profile changes. Enabling autostart or manually starting/restarting CCR now requires native confirmation from the Electron main process. Forged renderer `confirmed` fields are rejected by the IPC schema, and cancellation cannot authorize startup. Before launching CCR, Chat Marks saves an exclusive, private `config.toml.chatmarks-before-ccr-*.bak` copy beside the Codex configuration; if backup fails, startup is refused. CCR's own SQLite CLIProxy configuration may still be updated after a private backup only on a consented start, and the original Codex profile is never edited directly by Chat Marks.
+
+Codex app-server processes launched by Chat Marks continue to use `approval_policy="on-request"`, `sandbox_mode="workspace-write"` and `approvals_reviewer="user"` as safe startup overrides. The launcher rejects `approval_policy="never"`, `danger-full-access` and bypass arguments. An external **OpenCodex** launcher is not bundled with this repository: its own configuration must be reviewed separately; this change does not enable or silently authorize its unsafe flags. The existing explicit per-chat Full Access choice is a bounded policy with on-request approvals, **not** `danger-full-access` or approval bypass.
+
+Tests use synthetic `config.toml` fixtures, not real user settings or credentials. A reviewer should check the modal, backup and installed third-party CCR behavior before release.

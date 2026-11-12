@@ -235,3 +235,23 @@
 .company-role-row button{justify-self:start}
 @media(max-width:450px){.company-role-row{grid-template-columns:1fr}}
 .company-binding-candidates{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}.company-binding-candidates li{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+
+/* Company settings alone uses navigable panels; other dialog modes retain their size. */
+.company-dialog.company-dialog-settings{width:min(780px,96vw)}
+.company-dialog-settings #companyDialogContent{min-width:0}
+.company-settings-tabs{display:flex;gap:5px;overflow-x:auto;overscroll-behavior-inline:contain;
+  border-bottom:1px solid var(--line);margin:0 0 18px;padding:2px 2px 9px;scrollbar-width:thin}
+.company-settings-tab{flex:0 0 auto;padding:10px 15px;border:1px solid transparent;border-radius:8px;
+  background:transparent;color:var(--soft);font:inherit;font-size:13px;font-weight:650;cursor:pointer}
+.company-settings-tab[aria-selected="true"]{background:var(--accent-wash);border-color:var(--accent-edge);color:var(--ink)}
+.company-settings-tab:focus-visible,.company-settings-panel:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.company-settings-panel{min-width:0;overflow-wrap:anywhere}
+.company-settings-panel[hidden]{display:none!important}
+.company-settings-panel .company-role-row{min-width:0}
+.company-settings-panel .company-field input,.company-settings-panel .company-field select,
+.company-settings-panel .company-field textarea{max-width:100%;min-width:0}
+.company-dialog-settings #companyDialogActions > [hidden]{display:none!important}
+.company-settings-operations{display:flex;align-items:flex-start;flex-direction:column;gap:10px}
+@media(max-width:550px){.company-dialog-settings form{padding:14px}.company-dialog-settings{max-height:94vh}
+ .company-settings-tabs{margin-inline:-4px}.company-settings-tab{padding:9px 12px}
+ .company-dialog-settings .company-dialog-actions{flex-wrap:wrap;justify-content:flex-start}}

@@ -3,7 +3,7 @@ import { connect, getStatus, onStatusChange } from '../connection.js';
 import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
-import { enqueueInput, cancelInput, listInputs, noteInputStartupError, type InputArgs, type InputEntry } from './input.js';
+import { enqueueInput, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, type InputArgs, type InputEntry } from './input.js';
 
 function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
   const marker = `cos-input=${encodeURIComponent(entry.id)}`;
@@ -92,6 +92,25 @@ export async function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
   } catch (error) {
     if (starting.get(input.id) === controller) starting.delete(input.id);
     throw error;
+  }
+}
+/** No second B is created: the existing local opening and its outbox UUID are
+ * resumed only if their durable row proves it was never offered to a browser. */
+export async function retryNeverOfferedResumeOpening(id: string): Promise<InputEntry | null> {
+  if (stopped || starting.has(id)) return null;
+  const controller = new AbortController();
+  starting.set(id, controller);
+  let admitted = false;
+  try {
+    const entry = await requeueNeverOfferedResumeOpening(id);
+    if (!entry) return null;
+    admitted = true;
+    void startAcceptedInput(entry, controller).catch(() => undefined);
+    return entry;
+  } finally {
+    // The accepted entry owns the controller until its async startup finishes.
+    if (!admitted && starting.get(id) === controller)
+      starting.delete(id);
   }
 }
 export function stopInputStartup(): void {

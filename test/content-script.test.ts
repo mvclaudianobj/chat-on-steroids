@@ -17268,6 +17268,46 @@ describe('the fresh chat the app opened', () => {
    */
   // ChatGPT keeps the same editor element into the Project home (2026-10-01), so 'kept-editor'
   // enters too; only the source chat still on screen after the click does not.
+  it.each(['lost-both', 'lost-flag', 'lost-id-kept-project-flag', 'missing-custody'])('requires an owned Project opening after redirect: %s', async scenario => {
+    const source = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const id = 'redirect-recovery-ticket';
+    const url = `https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${source}` +
+      (scenario === 'lost-flag' ? `?clf=${id}#clf=${id}` :
+        scenario === 'lost-id-kept-project-flag' ? '?clf_project=1#clf_project=1' : '');
+    let redeemed = 0;
+    live = await harness(url, {
+      startup_marker: () => scenario === 'missing-custody' ? { ok: false } :
+        { ok: true, id, projectEntry: true },
+      redeem: () => { redeemed++; return { ok: true, command: null }; }
+    });
+    await settle(250);
+    const markerLookups = live.sent.filter(message => message.type === 'startup_marker');
+    expect(markerLookups.length).toBeGreaterThanOrEqual(1);
+    if (scenario !== 'missing-custody') expect(markerLookups).toHaveLength(1);
+    else expect(markerLookups.length).toBeLessThanOrEqual(10);
+    expect(redeemed).toBe(scenario === 'missing-custody' ? 0 : 1);
+    if (scenario !== 'missing-custody') {
+      expect(live.sent.filter(message => message.type === 'redeem')).toEqual([
+        expect.objectContaining({ id, conversationId: source, projectEntry: true })
+      ]);
+    }
+  });
+  it('retries Project startup marker when the new tab loads before its custody is saved', async () => {
+    const source = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const id = 'redirect-custody-race';
+    let markerChecks = 0;
+    let redeemed = 0;
+    live = await harness(`https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${source}`, {
+      startup_marker: () => ++markerChecks === 1 ? { ok: false } : { ok: true, id, projectEntry: true },
+      redeem: () => { redeemed++; return { ok: true, command: null }; }
+    });
+    await settle(250);
+    expect(markerChecks).toBeGreaterThanOrEqual(2);
+    expect(redeemed).toBe(1);
+    expect(live.sent.filter(message => message.type === 'redeem')).toEqual([
+      expect.objectContaining({ id, conversationId: source, projectEntry: true })
+    ]);
+  });
   it.each(['success', 'kept-editor', 'wrong-link', 'retarget', 'source-still-shown'])(
     'Project resume enters through the source native link and fences the send: %s', async outcome => {
     const project = 'g-p-11111111222233334444555555555555';

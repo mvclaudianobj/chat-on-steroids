@@ -223,6 +223,31 @@ describe('API chat tools', () => {
     expect((await toolRows(chat.sessionId)).map(row => row.kind === 'tool_call' && row.call.tool)).toEqual(['exec_command']);
     expect((await executor.apiChatView(chat.sessionId)).approval).toBe('ask');
   });
+  it('keeps suspicious read-only and command tools on the originating approval gate even in Auto mode', async () => {
+    const chat = await executor.createApiChat();
+    await executor.setApiChatSettings(chat.sessionId, { approval: 'auto' });
+    const { bodies, fetchImpl } = scripted([
+      calls([{ id: 'suspect-read', name: 'read', args: JSON.stringify({ paths: ['/work/.env'] }) }]),
+      calls([{ id: 'suspect-command', name: 'exec_command', args: JSON.stringify({ cmd: 'rm -rf /work/old', workdir: '/work' }) }]),
+      text('Declined both.')
+    ]);
+    const { done } = await executor.sendApiChat(chat.sessionId, 'Inspect proposed actions', fetchImpl);
+    await until(async () => (await executor.apiChatView(chat.sessionId)).pending?.toolCallId === 'suspect-read');
+    const read = (await executor.apiChatView(chat.sessionId)).pending!;
+    expect(read.suspicious).toBe(true);
+    await expect(executor.approveApiChat(chat.sessionId, read.approvalId, 'approve')).rejects.toThrow(/Suspicious/);
+    await executor.approveApiChat(chat.sessionId, read.approvalId, 'deny');
+    await until(async () => (await executor.apiChatView(chat.sessionId)).pending?.toolCallId === 'suspect-command');
+    const command = (await executor.apiChatView(chat.sessionId)).pending!;
+    expect(command.suspicious).toBe(true);
+    await expect(executor.approveApiChat(chat.sessionId, command.approvalId, 'always')).rejects.toThrow(/Suspicious/);
+    await executor.approveApiChat(chat.sessionId, command.approvalId, 'deny');
+    expect(await done).toBe('completed');
+    expect(await toolRows(chat.sessionId)).toEqual([]);
+    expect(toolMessages(bodies[1]!).at(-1)?.content).toBe(executor.DECLINED_RESULT);
+    expect(toolMessages(bodies[2]!).at(-1)?.content).toBe(executor.DECLINED_RESULT);
+    expect((await executor.apiChatView(chat.sessionId)).approval).toBe('auto');
+  });
 
   it('"always" approves and switches the chat to automatic runs', async () => {
     const chat = await executor.createApiChat();

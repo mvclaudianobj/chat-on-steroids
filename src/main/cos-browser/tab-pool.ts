@@ -24,9 +24,11 @@ export function planTabOpen(input: {
   url: string; tabs: readonly PoolTab[]; max: number;
   /** True when the app may retire the page of this conversation (quiet, app-owned, nothing owed). */
   evictable: (conversationId: string) => boolean;
+  /** A command marker (`clf=`) must reach a page of its own: reusing the source chat's page would never deliver it. */
+  forceNew?: boolean;
 }): TabOpenPlan {
   const wanted = conversationOfUrl(input.url);
-  if (wanted) {
+  if (wanted && !input.forceNew) {
     const same = input.tabs.filter(tab => conversationOfUrl(tab.url) === wanted)
       .sort((a, b) => Number(b.active) - Number(a.active) || b.lastAccessed - a.lastAccessed);
     if (same[0]) return { reuse: same[0].id, evict: [] };

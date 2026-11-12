@@ -9,7 +9,7 @@ import {
   fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, cancelSessionInputs, claimBrowserInput, completeBrowserDecision, enqueueInput,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
-  retryStoppedQueuedPickup,
+  retryStoppedQueuedPickup, requeueNeverOfferedResumeOpening,
   noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
@@ -95,6 +95,35 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
+  it('requeues a failed never-offered Compact & Resume opening with the exact B id and rejects another replay', async () => {
+    binding.finishEnabled = false;
+    const row = await enqueueInput(input({ sessionId: null }));
+    expect(openings.has(row.id)).toBe(true);
+    // New-chat openings intentionally do not expire under the ordinary pickup
+    // timer. Model a persisted local failure before any offer instead.
+    const rows = await listInputs();
+    await writeDurableNow('session-input', rows.map(entry => entry.id === row.id
+      ? { ...entry, state: 'failed' as const } : entry));
+    resetInputForTests();
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', opening: true });
+    const repaired = await requeueNeverOfferedResumeOpening(row.id);
+    expect(repaired).toMatchObject({ id: row.id, state: 'queued', opening: true });
+    expect(await requeueNeverOfferedResumeOpening(row.id)).toBeNull();
+    expect(openings.size).toBe(1);
+  });
+  it('never requeues an offered or explicitly cancelled Compact & Resume opening', async () => {
+    binding.finishEnabled = false;
+    const offered = await enqueueInput(input({ sessionId: null }));
+    now += 60_001;
+    const rows = await listInputs();
+    await writeDurableNow('session-input', rows.map(row => row.id === offered.id
+      ? { ...row, offeredAt: now - 30_000 } : row));
+    resetInputForTests();
+    expect(await requeueNeverOfferedResumeOpening(offered.id)).toBeNull();
+    const cancelled = await enqueueInput(input({ sessionId: null }));
+    expect(await cancelInput(cancelled.id)).toBe(true);
+    expect(await requeueNeverOfferedResumeOpening(cancelled.id)).toBeNull();
+  });
   it('retires all unsent deliveries of a deleted chat and never rematerializes its opening after restart', async () => {
     const opening = await enqueueInput(input({ sessionId: null }));
     const other = await enqueueInput(input({ sessionId: 'session-two' }));

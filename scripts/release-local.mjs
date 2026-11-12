@@ -129,14 +129,22 @@ function readStrictManifest(dir) {
   return result;
 }
 
+/** Temporary output from stage 5, never part of the published assets or durable backup. */
+function isReleaseStagingDirectory(dir, name) {
+  if (name !== 'firefox-extension' && name !== 'firefox-signed') return false;
+  const entry = lstatSync(path.join(dir, name));
+  if (!entry.isDirectory()) return false;
+  if (name === 'firefox-signed') return readdirSync(path.join(dir, name)).length === 0;
+  return true;
+}
+
 async function assertBackupFiles(dir, expectedManifest = null, exact = true) {
   const actualNames = readdirSync(dir).sort();
   if (exact && JSON.stringify(actualNames) !== JSON.stringify([...BACKUP_FILES].sort())) fail('Conteudo do backup diverge da lista autorizada.');
   if (!exact) {
     for (const name of actualNames) {
       if (BACKUP_FILES.includes(name)) continue;
-      const extra = path.join(dir, name);
-      if (name !== 'firefox-signed' || !lstatSync(extra).isDirectory() || readdirSync(extra).length) fail('Origem contem item desconhecido.');
+      if (!isReleaseStagingDirectory(dir, name)) fail('Origem contem item desconhecido.');
     }
   }
   const sums = readStrictManifest(dir);
@@ -167,7 +175,7 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
       for (const name of sourceEntries) {
         const item = path.join(releaseDir, name);
         const st = lstatSync(item);
-        if (name === 'firefox-signed' && st.isDirectory() && readdirSync(item).length === 0) continue;
+        if (isReleaseStagingDirectory(releaseDir, name)) continue;
         if (!BACKUP_FILES.includes(name) || !st.isFile()) fail(`Origem contem item inesperado durante retry: ${name}`);
         if (name === 'SHA256SUMS.txt') {
           if (readFileSync(item).compare(sourceSums) !== 0) fail('Manifesto residual diverge do backup duravel.');

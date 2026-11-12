@@ -1,6 +1,6 @@
 /** Session import is an explicit two-sided choice. Source history never becomes instructions. */
 import type { AppApi } from '../preload/index.js';
-import type { SessionImportDatabase, SessionImportPage, SessionImportPreview, SessionImportTarget, SessionImportOutcome } from '../shared/session-import.js';
+import type { SessionImportCandidate, SessionImportDatabase, SessionImportPage, SessionImportPreview, SessionImportTarget, SessionImportOutcome } from '../shared/session-import.js';
 import { askConfirm } from './ask-dialog.js';
 import { t } from './i18n.js';
 
@@ -35,6 +35,10 @@ export function initSessionImportUi(api: AppApi, selectedChatId: () => string | 
     const heading = node('h2'); heading.textContent = t('Import session');
     const description = node('p'); description.textContent = t('Review an old MarksCode/OpenCode session and choose the Chat Marks chat that will receive its briefing.');
     const source = node('select');
+    const sourceKind = node('select');
+    for (const [kind, name] of [['database', 'MarksCode / OpenCode (.db)'], ['codex', 'Codex CLI'], ['claude', 'Claude Code']] as const) {
+      const option = node('option'); option.value = kind; option.textContent = name; sourceKind.append(option);
+    }
     const query = node('input'); query.type = 'search'; query.placeholder = t('Filter title, path or ID'); query.maxLength = 200;
     const sourceControls = node('div', 'session-import-controls');
     const list = node('div', 'session-import-list');
@@ -49,26 +53,37 @@ export function initSessionImportUi(api: AppApi, selectedChatId: () => string | 
     const actions = node('div', 'session-import-actions');
     const close = control('Close', () => dialog.close());
     const refresh = control('Refresh sources', () => void refreshSources());
+    const browse = control('Add folder…', () => void selectSourceFolder());
+    const forget = control('Clear selected folders', () => void clearSourceFolders());
+    forget.title = t('Clear selected folders');
     const search = control('Search', () => { page = 0; void listSessions(); });
     const inspect = control('Preview briefing', () => void makePreview());
     const send = control('Import into chat', () => void deliver(), 'btn btn-solid');
     const nativeExport = control('Export to OpenCode', () => void exportOpenCode());
     const filters = node('div', 'session-import-filters');
-    filters.append(labeled('Select source database', source), labeled('Search sessions', query), search);
+    const candidatesList = node('div', 'session-import-list');
+    candidatesList.setAttribute('role', 'status');
+    candidatesList.setAttribute('aria-live', 'polite');
+    const candidatesHeading = node('h3'); candidatesHeading.textContent = t('Known source locations');
+    filters.append(labeled('Select source database', source), labeled('Source type', sourceKind), browse, forget,
+      labeled('Search sessions', query), search);
     const destination = node('div', 'session-import-filters');
     destination.append(labeled('Search destinations', targetFilter), labeled('Choose destination chat', target));
     actions.append(refresh, inspect, send, nativeExport, close);
-    dialog.append(heading, description, filters, list, sourceControls, destination, preview, result, actions);
+    dialog.append(heading, description, candidatesHeading, candidatesList, filters, list, sourceControls, destination, preview, result, actions);
     document.body.append(dialog);
     dialog.addEventListener('close', () => dialog.remove(), { once: true });
     dialog.showModal();
+    candidatesList.textContent = t('Loading source locations…');
 
     let page = 0;
     let selected: string | null = null;
     let selectionLabel = '';
     let currentPreview: SessionImportPreview | null = null;
     let sources: SessionImportDatabase[] = [];
+    let candidates: SessionImportCandidate[] = [];
     let targets: SessionImportTarget[] = [];
+    const sizeLabel = (bytes: number): string => `${(bytes / 1073741824).toLocaleString(undefined, { maximumFractionDigits: 1 })} GiB`;
     let epoch = 0;
     let busy = false;
     const enable = (): void => {
@@ -77,8 +92,68 @@ export function initSessionImportUi(api: AppApi, selectedChatId: () => string | 
       nativeExport.disabled = busy || !currentPreview;
       previous.disabled = busy || page <= 0;
       close.disabled = busy;
+      browse.disabled = busy;
+      forget.disabled = busy;
     };
     const fail = (error: unknown): void => { result.textContent = error instanceof Error ? error.message : t('Session import unavailable'); };
+    async function selectSourceFolder(): Promise<void> {
+      if (busy) return;
+      busy = true; enable();
+      try {
+        const picked = await request<SessionImportDatabase[] | null>(api, 'selectFolder', { kind: sourceKind.value });
+        if (picked) await refreshSources();
+      } catch (error) { fail(error); }
+      finally { busy = false; enable(); }
+    }
+    async function clearSourceFolders(): Promise<void> {
+      if (busy || !await askConfirm(t('Confirm'), t('Clear selected folders'))) return;
+      busy = true; enable();
+      try { await request(api, 'clearFolders'); await refreshSources(); }
+      catch (error) { fail(error); }
+      finally { busy = false; enable(); }
+    }
+    async function authorizeCandidate(candidate: SessionImportCandidate): Promise<void> {
+      if (busy) return;
+      busy = true; enable();
+      try {
+        const authorized = await request<SessionImportDatabase[] | null>(api, 'authorizeCandidate', { candidateId: candidate.id });
+        if (authorized) await refreshSources();
+      } catch (error) { fail(error); }
+      finally { busy = false; enable(); }
+    }
+    function paintCandidates(): void {
+      candidatesList.replaceChildren();
+      const displayed = new Set<string>();
+      for (const candidate of candidates) {
+        const row = node('div', 'session-import-controls');
+        const pathLabel = node('span');
+        const knownDb = candidate.databasePath && sources.find(db => db.path === candidate.databasePath);
+        const related = candidate.authorized ? sources.filter(db => db.path &&
+          (db.path === candidate.path || db.path.startsWith(`${candidate.path}/`))) : [];
+        for (const db of related) displayed.add(db.id);
+        const databaseDetails = knownDb ? `${sizeLabel(knownDb.size ?? candidate.databaseSize ?? 0)} · ${knownDb.error ?
+          `${t('Source rejected')}: ${t(knownDb.error)}` : `${knownDb.count} ${t('sessions')}`}` :
+          candidate.databaseSize !== undefined ? sizeLabel(candidate.databaseSize) : `${candidate.size} ${t('bytes')}`;
+        pathLabel.textContent = `${candidate.databasePath ?? candidate.path} · ${candidate.kind} · ${databaseDetails} · ${t(candidate.authorized ? 'Authorized' : 'Not authorized')}`;
+        row.append(pathLabel);
+        for (const db of related.filter(db => db.path !== candidate.databasePath)) {
+          const info = node('span');
+          info.textContent = `${db.path} · ${sizeLabel(db.size ?? 0)} · ${db.error ? `${t('Source rejected')}: ${t(db.error)}` : `${db.count} ${t('sessions')}`}`;
+          row.append(info);
+        }
+        if (!candidate.authorized) row.append(control('Authorize this source', () => void authorizeCandidate(candidate)));
+        candidatesList.append(row);
+      }
+      // Explicitly chosen folders may not be in the known-location catalog.
+      // Their rejected databases must still be visible rather than silently lost.
+      for (const db of sources.filter(item => item.error && !displayed.has(item.id))) {
+        const row = node('div', 'session-import-controls');
+        row.textContent = `${db.path ?? `${db.folder}/${db.name}`} · ${sizeLabel(db.size ?? 0)} · ${t('Source rejected')}: ${t(db.error!)}`;
+        candidatesList.append(row);
+      }
+      if (!candidates.length && !candidatesList.childNodes.length)
+        candidatesList.textContent = t('No known source locations found — add a folder');
+    }
     const resetPreview = (): void => { currentPreview = null; preview.textContent = ''; result.textContent = ''; enable(); };
 
     const paintTargets = (): void => {
@@ -99,24 +174,41 @@ export function initSessionImportUi(api: AppApi, selectedChatId: () => string | 
 
     async function refreshSources(): Promise<void> {
       const own = ++epoch;
-      try {
-        const [found, available] = await Promise.all([
-          request<SessionImportDatabase[]>(api, 'databases'), request<SessionImportTarget[]>(api, 'targets')
-        ]);
-        if (own !== epoch || !dialog.open) return;
+      candidatesList.textContent = t('Loading source locations…');
+      listStatus.textContent = t('Loading sessions…');
+      result.textContent = '';
+      // Metadata discovery must remain visible even if session listing or target lookup fails.
+      const [candidateReply, sourceReply, targetReply] = await Promise.allSettled([
+        request<SessionImportCandidate[]>(api, 'candidates'),
+        request<SessionImportDatabase[]>(api, 'databases'),
+        request<SessionImportTarget[]>(api, 'targets')
+      ]);
+      if (own !== epoch || !dialog.open) return;
+      candidates = candidateReply.status === 'fulfilled' ? candidateReply.value : [];
+      if (candidateReply.status === 'rejected') {
+        candidatesList.textContent = `${t('Session import unavailable')}: ${String(candidateReply.reason instanceof Error ? candidateReply.reason.message : candidateReply.reason)}`;
+      } else paintCandidates();
+      if (sourceReply.status === 'fulfilled') {
         const keep = source.value;
-        sources = found; targets = available;
+        sources = sourceReply.value;
         source.replaceChildren();
-        for (const db of sources) {
+        for (const db of sources.filter(db => !db.error)) {
           const option = node('option'); option.value = db.id;
-          option.textContent = `${db.folder}/${db.name} · ${db.count} ${t('sessions')}`;
+          option.textContent = `${db.folder}/${db.name} · ${sizeLabel(db.size ?? 0)} · ${db.count} ${t('sessions')}`;
           source.append(option);
         }
         if (keep && sources.some(db => db.id === keep)) source.value = keep;
-        paintTargets();
-        page = 0; selected = null; resetPreview();
-        await listSessions();
-      } catch (error) { if (own === epoch) fail(error); }
+        if (candidateReply.status === 'fulfilled') paintCandidates();
+      } else { sources = []; source.replaceChildren(); }
+      targets = targetReply.status === 'fulfilled' ? targetReply.value : [];
+      paintTargets();
+      page = 0; selected = null; resetPreview();
+      if (sourceReply.status === 'rejected') {
+        listStatus.textContent = `${t('Session import unavailable')}: ${String(sourceReply.reason instanceof Error ? sourceReply.reason.message : sourceReply.reason)}`;
+      } else await listSessions();
+      if (targetReply.status === 'rejected') {
+        result.textContent = `${t('Session import unavailable')}: ${String(targetReply.reason instanceof Error ? targetReply.reason.message : targetReply.reason)}`;
+      }
     }
     source.addEventListener('change', () => { page = 0; selected = null; resetPreview(); void listSessions(); });
     query.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); page = 0; void listSessions(); } });
@@ -124,7 +216,11 @@ export function initSessionImportUi(api: AppApi, selectedChatId: () => string | 
     async function listSessions(): Promise<void> {
       const own = ++epoch;
       list.replaceChildren();
-      if (!source.value) { listStatus.textContent = t('No source databases found'); return; }
+      if (!source.value) {
+        listStatus.textContent = t(candidates.some(item => item.authorized)
+          ? 'No sessions match the filter' : 'No authorized sources — authorize a location below');
+        return;
+      }
       listStatus.textContent = t('Loading sessions…');
       try {
         const response = await request<SessionImportPage>(api, 'sessions', { sourceId: source.value, query: query.value, page });

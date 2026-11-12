@@ -49,6 +49,7 @@ import {
 } from '../../shared/api-chat.js';
 import type { TurnOutcome } from '../../shared/session.js';
 import { ApprovalGate, codexApprovalDecision, type ApprovalOutcome } from './approval.js';
+import { cliApprovalGateChanged } from './approval-notifications.js';
 import {
   CODEX_MCP_ELICITATION_METHOD, createCodexMcpAutoPolicy, parseMcpToolElicitation, type McpAutoEnv, type McpCallItem, durableNudgeStore
 } from './codex-mcp-auto.js';
@@ -707,6 +708,10 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
         const pending = turn.gate.view();
         if (!pending || pending.toolCallId !== binding.itemId ||
             turn.gate.engineRequestOf(pending.approvalId) !== key) return;
+        if (pending.suspicious) {
+          logInfo(`Codex chat ${turn.sessionId}: suspicious approval held for originating chat`);
+          return;
+        }
         // A revocation that arrived during projection cannot be bypassed.
         const currentGrant = prefixGrants.get(turn.sessionId);
         if (turn.approvalMode !== 'auto' &&
@@ -938,7 +943,10 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     const appTurnId = `api-${randomUUID()}`;
     let settle!: (outcome: TurnOutcome) => void;
     const done = new Promise<TurnOutcome>(resolve => { settle = resolve; });
-    const gate = new ApprovalGate(() => notifyChanged(session.id));
+    const gate = new ApprovalGate(() => {
+      notifyChanged(session.id);
+      cliApprovalGateChanged(session.id, 'codex', gate);
+    });
     const holder: { turn?: CodexTurn } = {};
     const projector = new TurnProjector({
       engine: 'codex', conversationId: session.conversationId, turnId: appTurnId, sink: sinkFor(session.id),

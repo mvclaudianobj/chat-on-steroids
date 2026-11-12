@@ -650,3 +650,16 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .api-chat-automation[hidden] { display: none; }
 .api-chat-automation .btn { min-height: 26px; padding: 2px 8px; font-size: calc(12px * var(--text-scale, 1)); }
 .api-chat-automation .btn[hidden] { display: none; }
+
+/* Unified MarksLLM controls live inside Settings / Modules. */
+.llm-module-content{display:grid;gap:14px}.llm-module-content label{display:grid;gap:7px;font-size:12px;color:var(--ink)}
+.llm-module-content input,.llm-module-content select,.llm-module-content textarea{min-width:0;max-width:100%;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--sunk);color:var(--ink);font:inherit}
+.llm-module-content label:has(input[type=checkbox]){display:flex;align-items:center;gap:9px}
+.llm-roles{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px}.llm-controls{display:flex;flex-wrap:wrap;gap:8px}.llm-test-result{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--sunk);border-radius:8px;padding:10px;max-height:200px;overflow:auto;font:12px/1.5 monospace}
+.llm-module-content button:focus-visible,.llm-module-content :is(input,select,textarea):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.marksllm-setup{display:grid;gap:8px;border:1px solid var(--line);border-radius:10px;padding:14px;min-width:0}
+.marksllm-setup h3{margin:0 0 5px}.marksllm-setup p{margin:2px 0;overflow-wrap:anywhere}
+.marksllm-setup progress{width:100%;height:14px;accent-color:var(--accent)}
+.marksllm-consent{width:min(540px,95vw);max-height:90vh;overflow:auto;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:22px;box-shadow:0 20px 60px #0005}
+.marksllm-consent::backdrop{background:#0008}.marksllm-consent-check{display:flex!important;align-items:flex-start;gap:10px;margin:14px 0}
+.marksllm-consent-check input{flex:0 0 auto;min-width:initial}.marksllm-consent button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}

@@ -50,6 +50,23 @@ In these workspaces, the workspace's admins decide who may add custom apps, and 
 
 ## Browser bridge port
 
+### Linux: which browser receives external HTTPS links?
+
+Open **Setup → Run checks** in Chat Marks. The **Linux default browser** line
+reports the two separate desktop answers:
+
+- `xdg-mime query default x-scheme-handler/https` — the registered HTTPS handler.
+- `xdg-settings get default-web-browser` — the browser selected in desktop settings.
+
+If these differ (for example, `firefox.desktop` versus
+`google-chrome.desktop`), the diagnostic highlights the mismatch instead of
+claiming that the chosen ChatGPT browser controls external links. Link-opening
+behavior can vary by desktop environment; verify and change it through the
+desktop's default-app settings. The check reads settings only and never opens a
+page or changes browser preferences. It reports `unknown` when a command is
+missing or returns an invalid value. This diagnosis is independent of the
+Chat Marks **ChatGPT browser** selection.
+
 In **Settings → Agents & automation → Browser & history → Browser bridge port**, choose **Auto** (default) or
 **8765**, **8766**, **8767**, **8768**, **8769**. Auto uses the first available port in that
 order and, when all five are taken, the fallback ranges **18765–18769** and **38765–38769**

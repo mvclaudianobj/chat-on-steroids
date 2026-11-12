@@ -9,7 +9,7 @@ function mutateCompany(...args: Parameters<typeof persistCompanyMutation>): Retu
   return persistCompanyMutation(args[0], args[1], requireMarkspanelAccess);
 }
 import { serveWorkerAction, serveWorkerRead } from './control-workers.js';
-import { companySeatRoleInstructions, type CompanyRequest, type CompanySnapshot } from '../shared/company.js';
+import { COMPANY_WORKERS_PREAMBLE, companySeatRoleInstructions, type CompanyRequest, type CompanySnapshot } from '../shared/company.js';
 
 const workerId = z.string().regex(/^worker-[1-9][0-9]*$/);
 const uuid = z.string().uuid();
@@ -214,7 +214,7 @@ export function createCompanyBroker(backend: CompanyWorkerBackend = localCompany
     catch { throw new Error('Worker broker unavailable or owner permission denied. Check the Core connection and worker permissions; no worker was started.'); }
     const roleGuidance = companySeatRoleInstructions(current.company.roleAssignments,
       current.company.rolePrompts, request.seat!);
-    const task =
+    const task = COMPANY_WORKERS_PREAMBLE +
       `Company ticket ${request.id}. You are ${request.seat}; respond only for your assigned seat.\n` +
       `Task: ${request.title}\nProject: ${request.project}\nAcceptance: ${request.acceptance}\n` +
       `Budget guidance: max ${request.tokenBudget} tokens and ${request.timeBudgetMinutes} minutes. ` +

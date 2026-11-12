@@ -38,7 +38,7 @@ import { readDurable, writeDurableNow } from '../durable.js';
 import { isNewerVersion } from '../github-release.js';
 import { downloadNpmTarball } from '../npm-release.js';
 import {
-  detectClaudeRouter, detectCodexRouter, registerRouterAvailability, routedTurnsRunning, routerAddressFromCliFiles, type RouterUnavailable
+  detectClaudeRouter, detectCodexRouter, codexProviderWarning, registerRouterAvailability, routedTurnsRunning, routerAddressFromCliFiles, type RouterUnavailable
 } from '../agent-engine/router.js';
 import {
   CCR_NPM_PACKAGE, CCR_VERSION,
@@ -72,21 +72,61 @@ export async function ccrAutoConfigure(): Promise<CcrAutoConfigState> {
 }
 
 export async function ccrAutoStartEnabled(): Promise<boolean> {
-  const saved = await readDurable<{ enabled?: unknown }>(AUTOSTART_STATE).catch(() => null);
-  return saved?.enabled === true;
+  const saved = await readDurable<{ enabled?: unknown; profileConsent?: unknown }>(AUTOSTART_STATE).catch(() => null);
+  return saved?.enabled === true && saved.profileConsent === true;
 }
 
 export async function setCcrAutoStart(enabled: boolean): Promise<void> {
-  await writeDurableNow(AUTOSTART_STATE, { enabled });
+  await writeDurableNow(AUTOSTART_STATE, { enabled, profileConsent: enabled });
 }
 
 /** Once per application launch, after the main IPC is registered. */
 export async function startCcrOnLaunch(): Promise<void> {
-  await ccrAutoConfigure().catch(() => undefined);
   if (!await ccrAutoStartEnabled()) return;
   const { inUse } = await copies();
   if (!inUse) return;
   await ccrService('start');
+}
+
+/** CCR itself may rewrite Codex' profile when it starts. Retain the exact original first. */
+export async function backupCodexConfigBeforeStart(): Promise<string | null> {
+  if (host.platform === 'win32') return null;
+  const home = host.env().CODEX_HOME?.trim() || path.join(host.home(), '.codex');
+  const file = path.join(home, 'config.toml');
+  let stat;
+  try { stat = await fs.lstat(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024)
+    throw new Error('codex_config_backup_failed');
+  const backup = path.join(home, `config.toml.chatmarks-before-ccr-${Date.now()}-${randomUUID()}.bak`);
+  let source: Awaited<ReturnType<typeof fs.open>> | null = null;
+  let destination: Awaited<ReturnType<typeof fs.open>> | null = null;
+  try {
+    source = await fs.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const opened = await source.stat();
+    if (!opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.size !== stat.size || opened.mtimeMs !== stat.mtimeMs)
+      throw new Error('codex_config_backup_failed');
+    const bytes = await source.readFile();
+    if (bytes.length !== opened.size) throw new Error('codex_config_backup_failed');
+    destination = await fs.open(backup, 'wx', 0o600);
+    await destination.writeFile(bytes);
+    await destination.sync();
+    await destination.close(); destination = null;
+    const current = await fs.lstat(file);
+    if (!current.isFile() || current.isSymbolicLink() || current.ino !== opened.ino || current.dev !== opened.dev ||
+        current.size !== opened.size || current.mtimeMs !== opened.mtimeMs)
+      throw new Error('codex_config_backup_failed');
+    return backup;
+  } catch {
+    await fs.unlink(backup).catch(() => undefined);
+    throw new Error('codex_config_backup_failed');
+  } finally {
+    await destination?.close().catch(() => undefined);
+    await source?.close().catch(() => undefined);
+  }
 }
 
 export interface CcrHost {
@@ -425,7 +465,8 @@ export async function ccrStatus(refresh = false): Promise<CcrStatus> {
     latestUnsupported: latestSupport === 'unsupported' && (!inUse || newer),
     support: ccrSupport(inUse?.version ?? null),
     installable: !blocked, ...(blocked ? { installBlocked: blocked } : {}),
-    service, configured: { claude, codex }, install: lastInstall
+    service, configured: { claude, codex }, install: lastInstall,
+    codexProviderWarning: codexProviderWarning({ home: host.home(), env: host.env(), platform: host.platform })
   };
 }
 
@@ -465,6 +506,7 @@ export async function ccrService(action: CcrServiceAction): Promise<CcrStatus> {
   await serial(async () => {
     const { inUse } = await copies();
     if (!inUse) throw new Error('not_installed');
+    if (action !== 'stop') await backupCodexConfigBeforeStart();
     // The gateway reads its model routes on startup. Persist local defaults before
     // launching it, not after, so a newly configured provider is usable at once.
     if (action !== 'stop') await ccrAutoConfigure().catch(() => undefined);

@@ -27,6 +27,7 @@ import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { logInfo } from './logger.js';
 import { queueOutboundNotice } from './notification-center.js';
 import { practicalRisk } from './approval-practical-risk.js';
+import { suspiciousApprovalCard } from './approval-suspicious.js';
 import { redactPersonalText, redactSecretText } from './redaction.js';
 import { findSessionByConversation } from './session/store.js';
 import { classifyCooRisk, cooReadFileOperand, cooReadPathVerified } from './company-coo-risk.js';
@@ -452,7 +453,9 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
     const readRoot = broadRead ? await deps.workspace(conversationId).catch(() => null) : null;
     const readVerified = broadRead && readPath.length === 1 && !!readRoot &&
       await cooReadPathVerified(readRoot, readPath[0]![1]!.trim());
-    const hold = owner.kind === 'ambiguous' ? { decision: 'held-unattributed' as const, reason: owner.reason }
+    const suspect = suspiciousApprovalCard(card);
+    const hold = suspect ? { decision: 'held-risk' as const, reason: `suspect:${suspect}` }
+      : owner.kind === 'ambiguous' ? { decision: 'held-unattributed' as const, reason: owner.reason }
       : confirmedSessionChanged ? {decision:'held-unattributed' as const,reason:'confirmed chat session no longer matches'}
       : readFile && !(broadRead && readVerified) ? {decision:'held-risk' as const,reason:'read_file target is not a verified workspace file'}
       : !card.allow ? { decision: 'held-unavailable' as const, reason: 'ChatGPT disabled Allow once' }
@@ -472,9 +475,10 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
       const held = { ...entry, ...hold, reason: deps.redact(hold.reason).slice(0, 160) };
       deps.log(`company: COO left the tool approval in ${conversationId} for the CEO (${held.decision}: ${held.reason})`);
       await write(held);
-      deps.notify('COO held a tool approval for the CEO', `${owner.seat ?? 'Company chat'} · ${tool} · ${held.reason}`,
+      deps.notify(suspect ? 'Suspicious — approve in chat' : 'COO held a tool approval for the CEO',
+        `${owner.seat ?? 'Company chat'} · ${tool} · ${held.reason}`,
         `coo-hold:${conversationId}:${card.id}:${fingerprint}`,
-        { conversationId, cardId: card.id, allow: card.allow });
+        suspect ? undefined : { conversationId, cardId: card.id, allow: card.allow });
       decided.set(cardKey, 'held');
       if (decided.size > 500) decided.delete(decided.keys().next().value!);
       return 'held';

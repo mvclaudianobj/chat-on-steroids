@@ -24,6 +24,8 @@ export function onCompanySaved(listener: () => void): () => void {
   return () => { companySubscribers.delete(listener); };
 }
 export function initCompanyStore(userData: string): void { root = path.join(userData, 'company'); authoritySnapshot = null; authorityRevision++; pendingMutations = 0; }
+/** Startup readiness only; the scheduler must not read Company before IPC initializes its path. */
+export function companyStoreInitialized(): boolean { return root.length > 0; }
 export function resetCompanyStoreForTests(): void { root = ''; queue = Promise.resolve(); authoritySnapshot = null; authorityRevision++; pendingMutations = 0; }
 /** A synchronous, fail-closed view of the last persisted Company state. */
 export function companyAuthoritySnapshot(): { snapshot: CompanySnapshot; revision: number } | null {
@@ -255,7 +257,7 @@ export function restoreDemoCompany(assertAuthorized?: () => void): Promise<Compa
     return original;
   });
 }
-export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'rolePrompt' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
+export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatLinkMenu' | 'accountMigrationRebind' | 'resumeRebind' | 'confirmChatBindings' | 'revokeConfirmedChatBinding' | 'roleAssignment' | 'rolePrompt' | 'displayAlias' | 'separationException' | 'separationExceptionRevoke' | 'create' | 'prepare' | 'move' | 'seat' | 'authorize' | 'report' | 'confirm' | 'confirmDelegated' | 'delegationGrant' | 'delegationRevoke' | 'delegationDeny' | 'delegationTriage' | 'meeting' | 'attendance' | 'minutes' | 'reserve' | 'bind' | 'progress' | 'inviteReserve' | 'inviteDelivered' | 'autoPlanReserve' | 'autoPlanBind' | 'autoPlanConversation' | 'autoPlanReceive' | 'autoReviewerReserve' | 'autoReviewerBind' | 'autoReviewerConversation' | 'autoHandoffReserve' | 'autoHandoffSent' | 'autoReview' | 'autoFinish' | 'autoNeedsCeo' | 'cooHostPolicy' | 'cooHostAudit', payload: unknown, assertAuthorized?: () => void): Promise<CompanySnapshot> {
   return serializedMutation(async () => {
     assertAuthorized?.();
     const current = await load();
@@ -317,12 +319,68 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
       current.activities = current.activities.slice(0, 1000);
       await save(current, assertAuthorized); return current;
     }
+    if (action === 'chatLinkMenu') {
+      if (current.demo) throw new Error('Only live Company chats may be linked');
+      const fields = payload as { operation: 'link' | 'unlink'; principal: string; sessionId: string;
+        conversationId: string; expected: string; confirmedAt: number };
+      const principal = companyChiefSchema.parse(fields.principal);
+      const seat = current.company.seats.includes(principal);
+      if (!seat && !current.company.roles.includes(principal as CompanyRole))
+        throw new Error('Company principal is not configured');
+      if (!fields.sessionId || !fields.conversationId ||
+          !Number.isSafeInteger(fields.confirmedAt) || fields.confirmedAt < 0 || fields.confirmedAt > now)
+        throw new Error('Invalid CEO chat-link confirmation');
+      // The native modal names the exact previous occupant(s). A concurrent change
+      // invalidates consent instead of silently replacing somebody else's work chat.
+      if (JSON.stringify({ chatBindings: current.chatBindings, confirmedChatBindings: current.confirmedChatBindings }) !== fields.expected)
+        throw new Error('Company chat ownership changed during confirmation');
+      // The dialog's selected session can be rebound/archived while this
+      // serialized mutation waits for Company disk reads. Reject that stale
+      // CEO consent before publishing the binding to the durable store.
+      const { getSession } = await import('./session/store.js');
+      const selected = await getSession(fields.sessionId);
+      assertAuthorized?.();
+      if (!selected || selected.conversationId !== fields.conversationId ||
+          selected.archivedAt || selected.endedAt !== null ||
+          selected.origin?.kind === 'worker' || selected.origin?.kind === 'helper')
+        throw new Error('Chat changed during confirmation');
+      const previous = seat ? current.confirmedChatBindings[principal]?.sessionId ?? current.chatBindings[principal] ?? null
+        : current.chatBindings[principal] ?? null;
+      if (fields.operation === 'unlink') {
+        if (previous !== fields.sessionId) throw new Error('Chat is no longer linked to this principal');
+        if (seat) { delete current.confirmedChatBindings[principal]; delete current.chatBindings[principal]; }
+        else delete current.chatBindings[principal];
+      } else if (fields.operation === 'link') {
+        // Chat roles and one confirmed seat may coexist; never silently unlink another
+        // role or seat merely because the CEO selected one principal in this dialog.
+        for (const [other, binding] of Object.entries(current.confirmedChatBindings))
+          if (seat && other !== principal && (binding.sessionId === fields.sessionId || binding.conversationId === fields.conversationId))
+            throw new Error(`Chat already belongs to seat ${other}; unlink that seat first`);
+        if (seat) {
+          delete current.chatBindings[principal];
+          current.confirmedChatBindings[principal] = {
+            sessionId: fields.sessionId, conversationId: fields.conversationId,
+            confirmedBy: 'ceo', confirmedAt: fields.confirmedAt
+          };
+        } else current.chatBindings[principal] = fields.sessionId;
+      } else throw new Error('Unsupported link operation');
+      current.cooHostApproval.epoch++;
+      current.cooHostApproval.changedAt = now;
+      const to = fields.operation === 'unlink' ? 'unlinked' : fields.sessionId;
+      current.activities.unshift({ id: randomUUID(), at: now, actor: 'ceo', kind: 'company',
+        message: `CEO chat link ${principal}: ${previous ?? 'none'} -> ${to}; conversation ${fields.conversationId}`.slice(0, 400) });
+      current.activities = current.activities.slice(0, 1000);
+      await save(current, assertAuthorized);
+      return current;
+    }
     if (action === 'bindChat') {
       if (current.demo) throw new Error('Real Company required to link a work chat');
-      const fields = payload as {principal:string;sessionId:string|null};
+      const fields = payload as {principal:string;sessionId:string|null;expectedSessionId?:string|null};
       const principal = companyChiefSchema.parse(fields.principal);
       if (!current.company.seats.includes(principal) && !current.company.roles.includes(principal as CompanyRole))
         throw new Error('Company principal is not configured');
+      if (fields.expectedSessionId !== undefined && (current.chatBindings[principal] ?? null) !== fields.expectedSessionId)
+        throw new Error('Company chat binding changed during CEO confirmation');
       if (fields.sessionId === null) delete current.chatBindings[principal];
       else current.chatBindings[principal] = fields.sessionId;
       current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',
@@ -333,19 +391,33 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
     if (action === 'confirmChatBindings' || action === 'revokeConfirmedChatBinding') {
       if(current.demo)throw new Error('Real Company required to confirm work chats');
       if(action==='revokeConfirmedChatBinding'){
-        const seat=(payload as {seat:string}).seat;
+        const details=payload as {seat:string;expected?:{sessionId:string;conversationId:string;confirmedAt:number}};
+        const seat=details.seat;
         if(!current.company.seats.includes(seat))throw new Error('Unknown employee seat');
+        if(details.expected && (current.confirmedChatBindings[seat]?.sessionId!==details.expected.sessionId ||
+          current.confirmedChatBindings[seat]?.conversationId!==details.expected.conversationId ||
+          current.confirmedChatBindings[seat]?.confirmedAt!==details.expected.confirmedAt))
+          throw new Error('Company binding changed during CEO confirmation');
         if(!current.confirmedChatBindings[seat])return current;
         delete current.confirmedChatBindings[seat];
         current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',message:`CEO revoked confirmed chat ownership for ${seat}`});
       } else {
-        const grant=payload as {entries:Array<{seat:string;sessionId:string;conversationId:string}>;confirmedAt?:number};
+        const grant=payload as {entries:Array<{seat:string;sessionId:string;conversationId:string}>;confirmedAt?:number;
+          expectedSeatCount?:number; expectedBindings?:Array<{seat:string;sessionId:string|null;conversationId:string|null;confirmedAt:number|null}>};
         const entries=grant.entries;
         // This timestamp is supplied only by main's validated native dialog path, not the renderer.
         const confirmedAt=grant.confirmedAt;
         if(confirmedAt!==undefined&&(!Number.isSafeInteger(confirmedAt)||confirmedAt<0||confirmedAt>now))
           throw new Error('Invalid confirmation cutoff');
         if(!entries.length || entries.length>current.company.seats.length)throw new Error('Invalid confirmation batch');
+        if(grant.expectedSeatCount !== undefined && current.company.seatCount !== grant.expectedSeatCount)
+          throw new Error('Company seat count changed during CEO confirmation');
+        if(grant.expectedBindings?.some(expected => {
+          const binding = current.confirmedChatBindings[expected.seat];
+          return (binding?.sessionId ?? null) !== expected.sessionId ||
+            (binding?.conversationId ?? null) !== expected.conversationId ||
+            (binding?.confirmedAt ?? null) !== expected.confirmedAt;
+        })) throw new Error('Company binding changed during CEO confirmation');
         const seats=new Set(entries.map(row=>row.seat));
         if(seats.size!==entries.length||entries.some(row=>!current.company.seats.includes(row.seat)||!row.sessionId||!row.conversationId))
           throw new Error('Invalid seat confirmation');
@@ -392,7 +464,8 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
       return current;
     }
     if (action === 'roleAssignment') {
-      const fields = payload as { role: CompanyRole; assignment: CompanySnapshot['company']['roleAssignments'][CompanyRole] };
+      const fields = payload as { role: CompanyRole; assignment: CompanySnapshot['company']['roleAssignments'][CompanyRole];
+        expectedAssignment?: CompanySnapshot['company']['roleAssignments'][CompanyRole] };
       const role = fields.role;
       const assignment = companyRoleAssignmentSchema.parse(fields.assignment);
       if (!current.company.roles.includes(role)) throw new Error('Unknown Company role');
@@ -401,6 +474,8 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
           throw new Error('Role holder must be a configured employee');
       }
       const previous = current.company.roleAssignments[role];
+      if (fields.expectedAssignment && JSON.stringify(previous) !== JSON.stringify(fields.expectedAssignment))
+        throw new Error('Role assignment changed during CEO confirmation');
       if (JSON.stringify(previous) === JSON.stringify(assignment)) return current;
       current.company.roleAssignments[role] = assignment;
       if (role === 'marks-coo') {
@@ -657,7 +732,10 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'accou
         chiefTitle: authority.chiefTitle, binding: {ownerId:fields.ownerId,runId:fields.runId,workerId:fields.workerId},
         receiptId: fields.receiptId, requestId: fields.id, reason: 'authenticated-coo' });
     } else if (action === 'configure') {
-      const { name, seatCount } = payload as { name: string; seatCount: number };
+      const { name, seatCount, expectedName, expectedSeatCount } = payload as { name: string; seatCount: number; expectedName?:string; expectedSeatCount?:number };
+      if ((expectedName !== undefined && current.company.name !== expectedName) ||
+          (expectedSeatCount !== undefined && current.company.seatCount !== expectedSeatCount))
+        throw new Error('Company configuration changed during CEO confirmation');
       if (seatCount > 10 && current.company.seatCount <= 10) throw new Error('New configurations support at most ten seats');
       if (seatCount < current.company.seatCount && current.requests.some(r => r.seat && Number(r.seat.slice(5)) > seatCount))
         throw new Error('Reassign occupied seats before reducing capacity');

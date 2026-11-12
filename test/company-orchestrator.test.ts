@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createCompanyOrchestrator } from '../src/main/company-orchestrator.js';
+import { COMPANY_WORKERS_PREAMBLE } from '../src/shared/company.js';
 import type { CompanyWorkerBackend } from '../src/main/company-broker.js';
 import { getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } from '../src/main/company-store.js';
 
@@ -18,9 +19,11 @@ function fixture(){
   const workers=new Map<string,{runId:string;id:string;label:string;state:string;conversationId:string;result:string|null}>();
   const messages=new Map<string,Awaited<ReturnType<CompanyWorkerBackend['reports']>>>();
   const sent:string[]=[];const acked:string[]=[];
+  const prompts:string[]=[];
   let spawns=0;
   const backend:CompanyWorkerBackend={
-    async spawn(owner,label){
+    async spawn(owner,label,task){
+      prompts.push(task);
       ++spawns;
       const worker={runId:uid(200+spawns),id:`worker-${spawns}`,label,state:'active',conversationId:`conversation-${spawns}`,result:null};
       workers.set(owner,worker);return {runId:worker.runId,workerId:worker.id};
@@ -31,7 +34,7 @@ function fixture(){
     async send(owner,_run,to,text){sent.push(`${owner}:${to}:${text}`);return `queue-${sent.length}`;},
     async ack(_owner,_run,id){acked.push(id);}
   };
-  return {backend,workers,messages,sent,acked,spawns:()=>spawns};
+  return {backend,workers,messages,sent,acked,prompts,spawns:()=>spawns};
 }
 
 beforeEach(async()=>{auth.blocked=false;directory=await mkdtemp(path.join(tmpdir(),'company-orchestrator-'));initCompanyStore(directory);});
@@ -61,6 +64,8 @@ describe('CEO -> COO -> two verified workers -> independent CTO review',()=>{
     const id=(await mutateCompany('create',create)).requests[0]!.id;
     await broker.start(id);
     expect(state.spawns()).toBe(1);
+    expect(state.prompts[0]?.startsWith(COMPANY_WORKERS_PREAMBLE)).toBe(true);
+    expect(state.prompts[0]?.length).toBeLessThanOrEqual(4000);
     const chief=state.workers.get(id)!;
     state.messages.set(id,[{id:'plan-receipt',runId:chief.runId,from:chief.id,origin:'authenticated-worker-message',
       time:Date.now(),text:`COMPANY_PLAN:${id}:${JSON.stringify({tasks:[
@@ -72,6 +77,7 @@ describe('CEO -> COO -> two verified workers -> independent CTO review',()=>{
     expect(parent.workflow?.children).toHaveLength(2);
     expect(snapshot.meetings[0]).toMatchObject({minutes:'COO delegated two parts'});
     expect(state.spawns()).toBe(3);
+    expect(state.prompts.every(prompt => prompt.startsWith(COMPANY_WORKERS_PREAMBLE))).toBe(true);
     // Same owner, worker, run and settled result are proved through broker receipts.
     for(const childId of parent.workflow!.children){
       const worker=state.workers.get(childId)!;
@@ -89,6 +95,9 @@ describe('CEO -> COO -> two verified workers -> independent CTO review',()=>{
     const reviewer=parent.workflow!.reviewer!;
     const reviewerWorker=state.workers.get(reviewer.ownerId)!;
     expect(reviewer.role).toBe('marks-cto');
+    expect(state.prompts[3]?.startsWith(COMPANY_WORKERS_PREAMBLE)).toBe(true);
+    expect(state.prompts[3]).toContain('CTO role guidance');
+    expect(state.prompts[3]?.length).toBeLessThanOrEqual(4000);
     const reports=parent.workflow!.children.map((childId,index)=>({id:`cto-approval-${index}`,
       from:reviewerWorker.id,runId:reviewerWorker.runId,time:Date.now(),origin:'authenticated-worker-message' as const,
       text:`COMPANY_REVIEW:${childId}:approved`}));

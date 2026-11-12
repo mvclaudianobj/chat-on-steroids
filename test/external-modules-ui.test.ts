@@ -26,14 +26,14 @@ describe('external modules state boundary', () => {
   it('treats a successful but malformed status reply as unavailable rather than throwing', async () => {
     const { ui, badges } = mount({ modulesStatus: vi.fn(async () => ({ ok: true, data: null })) });
     await expect(ui.refresh()).resolves.toBeUndefined();
-    expect(badges().map(badge => badge.dataset.state)).toEqual(['unknown', 'unknown', 'unknown', 'unknown']);
+    expect(badges().map(badge => badge.dataset.state)).toEqual(['unknown', 'unknown', 'unknown']);
     expect(badges().every(badge => badge.textContent === 'Status unavailable')).toBe(true);
   });
 
   it('keeps unavailable status on a rejected refresh, without an unhandled promise rejection', async () => {
     const { ui, badges } = mount({ modulesStatus: vi.fn(async () => { throw new Error('IPC unavailable'); }) });
     await expect(ui.refresh()).resolves.toBeUndefined();
-    expect(badges().map(badge => badge.dataset.state)).toEqual(['unknown', 'unknown', 'unknown', 'unknown']);
+    expect(badges().map(badge => badge.dataset.state)).toEqual(['unknown', 'unknown', 'unknown']);
   });
 
   it('does not replace valid status with malformed results of an action', async () => {

@@ -24,6 +24,8 @@ const {
   secureStorageCiphertextIsProtected,
   secureStorageStatus,
   readSecretsFor,
+  preservedSecretCandidates,
+  recoverPreservedSecrets,
   setAsideUnreadableSecrets,
   setSecret,
   setSecrets,
@@ -54,6 +56,39 @@ afterEach(async () => {
 });
 
 describe('secret store', () => {
+  it('retains the original macOS application identity while showing the new product name', async () => {
+    const builder = await fs.readFile('electron-builder.yml', 'utf8');
+    expect(builder).toMatch(/^appId: com\.chatonsteroids\.app$/m);
+    expect(builder).toMatch(/^productName: ChatMarks$/m);
+  });
+  it('recovers a preserved synthetic encrypted file without replacing or changing the original', async () => {
+    await setSecret('openaiApiKey', 'synthetic-test-value');
+    resetSecretsCacheForTests();
+    vi.mocked(safeStorage.decryptStringAsync).mockRejectedValue(new Error('temporarily locked'));
+    expect(await getSecret('openaiApiKey')).toBeNull();
+    const preserved = await setAsideUnreadableSecrets(new Date('2026-11-10T12:00:00.123Z'));
+    expect(preserved).toBe('secrets.unreadable-20261110-120000-123.bin');
+    const before = await fs.readFile(path.join(dir, preserved!));
+    vi.mocked(safeStorage.decryptStringAsync).mockImplementation(async buffer => ({ result: buffer.toString('utf8'), shouldReEncrypt: false }));
+    expect(await preservedSecretCandidates()).toEqual([preserved]);
+    expect(await recoverPreservedSecrets(preserved!)).toBe(true);
+    expect(await getSecret('openaiApiKey')).toBe('synthetic-test-value');
+    expect(await fs.readFile(path.join(dir, preserved!))).toEqual(before);
+    expect(await preservedSecretCandidates()).toEqual([]);
+    await expect(recoverPreservedSecrets(preserved!)).rejects.toThrow(/current credential store exists/);
+    expect(await fs.readFile(path.join(dir, preserved!))).toEqual(before);
+  });
+
+  it('refuses foreign-key ciphertext, invalid names, and leaves the original untouched', async () => {
+    const name = 'secrets.unreadable-20261110-120000-123.bin';
+    const file = path.join(dir, name);
+    await fs.writeFile(file, Buffer.from('synthetic-opaque-ciphertext'));
+    vi.mocked(safeStorage.decryptStringAsync).mockRejectedValueOnce(new Error('old app identity not accessible'));
+    await expect(recoverPreservedSecrets(name)).rejects.toThrow(/cannot be recovered/);
+    await expect(recoverPreservedSecrets('../secrets.bin')).rejects.toThrow(/Invalid recovery/);
+    expect(await fs.readFile(file)).toEqual(Buffer.from('synthetic-opaque-ciphertext'));
+    await expect(fs.stat(path.join(dir, 'secrets.bin'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
   it('reports a Keychain read as pending while it waits, so quitting does not wait on the prompt', async () => {
     // On macOS the first read of a new build waits on the password prompt; quitting then reads
     // this to end the process instead of waiting on Chromium's teardown (2026-10-10).

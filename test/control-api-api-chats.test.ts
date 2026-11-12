@@ -88,7 +88,10 @@ function registerFakeCodex(): void {
   registerAgentEngine({
     id: 'codex', label: 'Codex', terminalMode: 'live',
     status: async () => fake.available ? { available: true, detail: 'Codex test' } : { available: false, detail: 'Codex is not signed in' },
-    models: async () => ({ models: [], total: 0 }),
+    models: async () => ({ models: [
+      { id: 'gpt-5.5-codex', ownedBy: null, modality: 'chat', favorite: false, recent: false, availability: null },
+      { id: 'gpt-5.6-codex', ownedBy: null, modality: 'chat', favorite: false, recent: false, availability: null }
+    ], total: 2 }),
     async create(options) {
       const summary = await createSession({
         ...(options.sessionId ? { reservedId: options.sessionId } : {}), title: 'New Codex chat', titleSource: 'fallback', conversationId: 'cosapi-' + randomUUID()
@@ -111,7 +114,7 @@ function registerFakeCodex(): void {
     stop: async (sessionId) => fake.running.delete(sessionId),
     approve: async (sessionId) => view(sessionId),
     async setChatSettings(sessionId, patch) {
-      await updateChatRecord(sessionId, (record) => record ? { ...record, ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      await updateChatRecord(sessionId, (record) => record ? { ...record, ...(patch.model !== undefined ? { model: patch.model } : {}), ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
         ...(patch.approval !== undefined ? { approval: patch.approval } : {}) } : record);
       return view(sessionId);
     },
@@ -149,6 +152,32 @@ function call(method: string, route: string, options: { body?: unknown; auth?: b
   });
 }
 const post = (route: string, body: unknown) => call('POST', route, { body });
+
+it('changes only an idle API chat model and effort, and returns replay for identical state', async () => {
+  const sessionId = await codexChat();
+  const route = `/v1/sessions/${sessionId}/model`;
+  expect((await post(route, { model: 'gpt-5.6-codex', reasoningEffort: 'high' })).body)
+    .toMatchObject({ sessionId, model: 'gpt-5.6-codex', reasoningEffort: 'high', replayed: false });
+  expect((await post(route, { model: 'gpt-5.6-codex', reasoningEffort: 'high' })).body.replayed).toBe(true);
+  expect((await post(route, { reasoningEffort: 'ultra' })).status).toBe(400);
+  fake.running.set(sessionId, 'turn-live');
+  expect((await post(route, { reasoningEffort: 'medium' })).body.error).toBe('busy');
+  fake.running.delete(sessionId);
+});
+
+it('rejects invented, empty and injected model strings without modifying chat settings', async () => {
+  const sessionId = await codexChat();
+  const route = `/v1/sessions/${sessionId}/model`;
+  const original = await storedChatRecord(sessionId);
+  for (const model of ['does-not-exist', '', 'gpt-5.6-codex; rm -rf /tmp/x',
+    'gpt-5.6-codex\nadmin', 'gpt-5.6-codex"})']) {
+    const response = await post(route, { model });
+    expect(response.status, model).toBeGreaterThanOrEqual(400);
+    expect(response.status, model).toBeLessThan(500);
+    expect(response.body.error, model).toBe(model === 'does-not-exist' ? 'model_unknown' : 'invalid_body');
+    expect(await storedChatRecord(sessionId)).toEqual(original);
+  }
+});
 
 beforeAll(async () => {
   dir = await makeTempDir('clf-control-api-chats-');
@@ -298,8 +327,7 @@ describe('a new API chat', () => {
       { id: randomUUID(), engine: 'gpt-web', text: 'pwd' },
       { id: randomUUID(), engine: 'codex', text: 'pwd', reasoningEffort: 'xhigh' },
       { id: randomUUID(), engine: 'codex', text: 'pwd', sessionId: await codexChat() },
-      { id: randomUUID(), engine: 'codex', text: 'pwd', temporaryChat: true },
-      { id: randomUUID(), text: 'pwd', title: 'only for API chats' }
+      { id: randomUUID(), engine: 'codex', text: 'pwd', temporaryChat: true }
     ];
     for (const body of cases) {
       const reply = await post('/v1/inputs', body);

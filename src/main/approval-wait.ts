@@ -24,6 +24,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT, type ApprovalCardView, type ApprovalNoticeChat } from '../shared/approval-wait.js';
 import { queueOutboundNotice, type OutboundNotice } from './notification-center.js';
 import { approvalCommandPrefix } from './approval-command-prefix.js';
+import { suspiciousApprovalCard } from './approval-suspicious.js';
 
 /** Hidden idle tabs poll every 30 s; two missed polls end the episode. */
 export const APPROVAL_FRESH_MS = 75_000;
@@ -95,6 +96,7 @@ function retryView(conversationId: string, card: ApprovalCardFacts): ApprovalRet
 function maybeRetry(conversationId: string, wait: Wait, now: number): void {
   const it = intents.get(conversationId);
   if (!it || !it.pending || !wait.card) return;
+  if (suspiciousHold(conversationId, wait.card)) { it.pending = false; it.state = 'failed'; return; }
   if (!it.key || !wait.sessionId || it.sessionId !== wait.sessionId || !wait.card.allow || approvalActionKey(wait.card) !== it.key) { it.pending = false; return; }
   if (now - it.firstAt >= APPROVAL_RETRY_WINDOW_MS || it.attempts >= APPROVAL_RETRY_MAX) {
     it.state = 'failed'; it.pending = false; observe(conversationId, wait.card.id, it, 'failed'); return;
@@ -160,6 +162,24 @@ interface Wait {
 }
 
 const waits = new Map<string, Wait>();
+/**
+ * CEO-only override for one exact suspicious card. It is granted solely by the native-confirmed
+ * "approve all" IPC, binds the card id and its exact words, expires, and never covers a later card.
+ */
+const CEO_OVERRIDE_MS = 5 * 60_000;
+const ceoOverrides = new Map<string, { cardId: string; digest: string; at: number }>();
+const cardDigest = (card: ApprovalCardFacts): string =>
+  createHash('sha256').update(JSON.stringify([card.id, card.lines, card.raw ?? ''])).digest('hex');
+export function grantCeoApprovalOverride(conversationId: string, card: ApprovalCardFacts, now = Date.now()): void {
+  ceoOverrides.set(conversationId, { cardId: card.id, digest: cardDigest(card), at: now });
+}
+export function resetCeoApprovalOverridesForTests(): void { ceoOverrides.clear(); }
+/** True when the card is suspicious and the CEO has not overridden this exact card. */
+function suspiciousHold(conversationId: string, card: ApprovalCardFacts, now = Date.now()): boolean {
+  if (!suspiciousApprovalCard(card)) return false;
+  const override = ceoOverrides.get(conversationId);
+  return !(override && override.cardId === card.id && override.digest === cardDigest(card) && now - override.at < CEO_OVERRIDE_MS);
+}
 /** The previous episode, kept briefly to distinguish a redraw from a separately dismissed request. */
 const answered = new Map<string, { wait: Wait; at: number; anchor: { seq: number; time: number } | null }>();
 /** Only a receipt of what the page observed, not a grant or host authorization. */
@@ -230,9 +250,11 @@ export function routeApprovalCard(
   if (!wait || (cardId !== (wait.card?.id ?? null)) || (!cardId && route !== 'ceo' && route !== 'none')) return;
   // Filing, clicking or denying a host answer outranks any discretionary cue.
   if (wait.answer) return;
+  const suspect = !!wait.card && !!suspiciousApprovalCard(wait.card);
+  if (suspect) route = 'held';
   const changed = wait.route !== route;
   wait.route = route;
-  if (route === 'held') wait.outboundNoticed = true; // company-coo-approval already sent the reason-bearing notice.
+  if (route === 'held' && !suspect) wait.outboundNoticed = true; // COO already sent the reason-bearing notice.
   if (changed) {
     try { deps.changed?.(); } catch { /* The next list read remains authoritative. */ }
   }
@@ -244,14 +266,16 @@ export function routeApprovalCard(
     try { deps.notify(wait.sessionId, conversationId, wait.card?.lines ?? []); }
     catch { wait.noticed = true; /* The in-app toast and timeline indicator remain available. */ }
   }
-  if (route === 'ceo' && !wait.outboundNoticed) {
+  if ((route === 'ceo' || suspect) && !wait.outboundNoticed) {
     wait.outboundNoticed = true;
     const notice: OutboundNotice = {
-      event: 'approval-pending', title: 'Approval pending', project: 'Chat Marks',
+      event: 'approval-pending', title: suspect ? 'Suspicious — approve in chat' : 'Approval pending', project: 'Chat Marks',
+      ...(suspect ? { excerpt: `Open the originating chat: ${conversationId}` } : {}),
       dedupeKey: cardId && wait.card
         ? `${conversationId}:${cardId}:${createHash('sha256').update(JSON.stringify([wait.card.lines, wait.card.allow])).digest('hex').slice(0, 16)}`
         : conversationId,
-      ...(wait.card ? { approvals: [{ conversationId, cardId: wait.card.id, allow: wait.card.allow }] } : {})
+      // A suspicious card never exposes an actionable remote Allow, even in a digest.
+      ...(!suspect && wait.card ? { approvals: [{ conversationId, cardId: wait.card.id, allow: wait.card.allow }] } : {})
     };
     void Promise.resolve(deps.outbound ? deps.outbound(notice) : queueOutboundNotice(notice)).catch(() => undefined);
   }
@@ -394,6 +418,8 @@ export async function noteApprovalCard(
     }
     wait.card = card;
     wait.lastCard = card;
+    if (suspiciousHold(conversationId, card) && wait.answer?.choice === 'allow' && !wait.answer.delivered)
+      withdrawApprovalAnswer(conversationId, wait.answer.token);
   }
   if (wait.card) maybeRetry(conversationId, wait, now);
   // Publish an atomic snapshot: the list says "needs approval" only after its exact
@@ -429,19 +455,21 @@ export function approvalCardView(conversationId: string, now = Date.now()): Appr
   const awaitingConfirmation = !!human && human.source === 'human' &&
     human.presentation === presentationKey(wait.card) && human.state !== 'failed' &&
     now - human.firstAt < APPROVAL_RETRY_WINDOW_MS;
-  return { ...wait.card, lines: [...wait.card.lines], answer: wait.answer ? { choice: wait.answer.choice, outcome: wait.answer.outcome } : null,
+  return { ...wait.card, lines: [...wait.card.lines], suspicious: !!suspiciousApprovalCard(wait.card),
+    answer: wait.answer ? { choice: wait.answer.choice, outcome: wait.answer.outcome } : null,
     ...(retry ? { retry } : {}), ...(awaitingConfirmation ? { awaitingConfirmation } : {}) };
 }
 
 /** A person's click in the app: one answer for exactly the card they were shown. */
 export function requestApprovalAnswer(conversationId: string, cardId: string, choice: ApprovalChoice, now = Date.now(), validOrSource?: (() => boolean) | 'human' | 'blanket'):
-  { ok: true; token: string } | { ok: false; error: 'retry_limit' | 'no_card' | 'card_changed' | 'allow_unavailable' | 'answer_pending' | 'bad_choice' } {
+  { ok: true; token: string } | { ok: false; error: 'retry_limit' | 'no_card' | 'card_changed' | 'allow_unavailable' | 'answer_pending' | 'bad_choice' | 'suspicious_approval' } {
   const source = typeof validOrSource === 'string' ? validOrSource : 'human';
   const valid = typeof validOrSource === 'function' ? validOrSource : undefined;
   if (choice !== 'allow' && choice !== 'deny') return { ok: false, error: 'bad_choice' };
   const wait = waits.get(conversationId);
   if (!wait?.card || now - wait.seenAt >= APPROVAL_FRESH_MS) return { ok: false, error: 'no_card' };
   if (wait.card.id !== cardId) return { ok: false, error: 'card_changed' };
+  if (choice === 'allow' && suspiciousHold(conversationId, wait.card)) return { ok: false, error: 'suspicious_approval' };
   if (choice === 'allow' && !wait.card.allow) return { ok: false, error: 'allow_unavailable' };
   if (source === 'blanket' && (wait.blanketIssued || wait.answer))
     return { ok: false, error: 'answer_pending' };
@@ -487,6 +515,10 @@ export function approvalAnswerPreview(conversationId: string, now = Date.now()):
   const answer = wait.answer;
   if(answer?.valid && !answer.valid()) { withdrawApprovalAnswer(conversationId,answer.token); return null; }
   if (!answer || answer.outcome !== null || answer.delivered) return null;
+  if (answer.choice === 'allow' && (!wait.card || suspiciousHold(conversationId, wait.card))) {
+    withdrawApprovalAnswer(conversationId, answer.token);
+    return null;
+  }
   return { token: answer.token, cardId: answer.cardId, choice: answer.choice };
 }
 
@@ -507,6 +539,7 @@ export function requestApprovalBlanketAnswer(conversationId: string, expected: A
 /** An HTTP-delivered token is still revocable until the browser claims it before clicking. */
 export function approvalBlanketClaimCandidate(conversationId: string, token: string): { grantId: string; card: ApprovalCardFacts } | null {
   const wait = waits.get(conversationId), answer = wait?.answer;
+  if (wait?.card && suspiciousApprovalCard(wait.card)) return null;
   if (!wait?.card || !answer?.blanketGrantId || answer.token !== token || answer.outcome !== null || answer.delivered ||
       answer.blanketClaimedAt !== undefined || answer.cardId !== wait.card.id || !wait.blanketIssued ||
       wait.blanketIssued.cardId !== wait.card.id || !sameWords({ ...wait.blanketIssued, id: wait.blanketIssued.cardId }, wait.card) ||
@@ -542,6 +575,10 @@ export function approvalAnswerFor(conversationId: string, now = Date.now()): { t
   expire(wait, now);
   const answer = wait.answer;
   if (!answer || answer.outcome !== null || answer.delivered) return null;
+  if (answer.choice === 'allow' && (!wait.card || suspiciousHold(conversationId, wait.card))) {
+    withdrawApprovalAnswer(conversationId, answer.token);
+    return null;
+  }
   if (answer.valid && !answer.valid()) { withdrawApprovalAnswer(conversationId, answer.token); return null; }
   if (answer.blanketGrantId) return { token: answer.token, cardId: answer.cardId, choice: answer.choice, claimRequired: true };
   // The bridge is about to expose this token to the page. From this synchronous

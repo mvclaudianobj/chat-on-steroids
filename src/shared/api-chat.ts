@@ -130,6 +130,8 @@ export type ApiChatApprovalDecision = 'approve' | 'deny' | 'always' | 'prefix';
 
 /** One paused tool call waiting for the user, as the renderer may see it (no secrets). */
 export interface ApiChatPendingApproval {
+  /** Main-process risk veto: approval only in the originating native CLI chat. */
+  suspicious?: boolean;
   approvalId: string;
   turnId: string;
   toolCallId: string;

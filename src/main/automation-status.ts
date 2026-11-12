@@ -5,6 +5,8 @@ import { goalArmedFor, goalSwitchFor, snapshotGoalObjectives, snapshotGoalSwitch
 import { findSessionByConversation } from './session/store.js';
 import { isApiConversationId } from '../shared/api-chat.js';
 import { sessionActiveTurnFor, sessionControlsFor } from './bridge.js';
+import { listScheduleItems } from './scheduled-runs.js';
+import { getSession } from './session/store.js';
 
 export interface AutomationStatusIndex {
   bySession: Record<string, AutomationSummary>;
@@ -17,6 +19,20 @@ export async function automationStatusIndex(sessionIds?: ReadonlySet<string>): P
   const bySession: Record<string, AutomationSummary> = Object.create(null);
   const cliRows = await automationDriver().list();
   for (const row of cliRows) bySession[row.sessionId] = row;
+
+  // The ChatGPT scheduler is a separate owner; include its already durable
+  // records rather than assuming an armed Goal switch represents a schedule.
+  const scheduled = await listScheduleItems(Date.now(), async id => {
+    const session = await getSession(id);
+    return session ? { id, title: session.title } : null;
+  });
+  for (const row of scheduled) {
+    if (sessionIds && !sessionIds.has(row.sessionId)) continue;
+    if (bySession[row.sessionId]) continue;
+    bySession[row.sessionId] = { sessionId: row.sessionId, kind: 'schedule',
+      status: row.paused ? 'paused' : 'active', nextRunAt: row.nextRunAt,
+      turns: 0, maxTurns: 0, running: false };
+  }
 
   const conversations = new Set<string>();
   for (const row of snapshotGoalSwitches().switches) {

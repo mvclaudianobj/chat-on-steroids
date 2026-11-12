@@ -122,7 +122,7 @@ const {
   pickupNow,
   noteRecoverySweepTick,
   unpair,
-  workerBriefForTests, forgetPickupWatchesForTests } = await import('../src/main/bridge.js');
+  workerBriefForTests, forgetPickupWatchesForTests, commandExpiryReasonForTests } = await import('../src/main/bridge.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
 const { setStuckNotifier } = await import('../src/main/stuck-notice.js');
 const {
@@ -3612,12 +3612,18 @@ describe('automatic compaction', () => {
       // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
       const offer = (await sessionControlsFor(session.id)).lastSummary!;
       expect(offer.ticket).toMatchObject({ token: stuck.token, from: stuck.from });
+      const rescueIdentity = await import('../src/main/resume-newchat-fallback.js');
+      await rescueIdentity.persistResumeSourceBrowser(stuck.token, 'aaaaaaaaaaaaaaaa');
       await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary', offer.ticket)).rejects.toThrow('This summary can no longer be used');
       expect(continuationForSession(session.id)?.token).toBe(stuck.token);
       await resumeFromSavedSummary(session.id, saved, offer.ticket);
       const now = continuationForSession(session.id)!;
       expect(now.token).not.toBe(stuck.token);
       expect(now.state).toBe('awaiting-chat');
+      expect(await rescueIdentity.readResumeSourceBrowser(now.token)).toBe('aaaaaaaaaaaaaaaa');
+      const commandState = await readDurable<{ commands?: Array<{ spec?: { token?: string; sourceBrowserId?: string } }> }>('bridge-commands');
+      expect(commandState?.commands?.some(command =>
+        command.spec?.token === now.token && command.spec.sourceBrowserId === 'aaaaaaaaaaaaaaaa')).toBe(true);
       expect(getLog().some(entry => entry.message.includes(`continues from saved summary ${saved}; the Compact & Resume still waiting for ChatGPT's summary is cancelled`))).toBe(true);
       // The new run has its summary already: nothing is offered any more.
       expect((await sessionControlsFor(session.id)).lastSummary).toBeNull();
@@ -4346,6 +4352,30 @@ describe('automatic compaction', () => {
       expect(continuationForSession(sessionId)?.token).toBe(ticket.token);
     });
   });
+  it('files at the threshold during a long MCP-backed prime turn without waiting for its final', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    await withThreshold(10_000, async () => {
+      const created = await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: 'Long running analysis', messageId: 'long-source' },
+        { kind: 'turn_start', time: Date.now(), turnId: 'long-active-turn' }
+      ] } });
+      const sessionId = created.body.sessionId as string;
+      expect(continuationForSession(sessionId)).toBeNull();
+      const requestId = 'long_mcp_threshold_' + randomUUID();
+      await request('POST', '/events', { body: { conversationId, events: [{
+        kind: 'tool_evidence', time: Date.now(),
+        calls: [{ messageId: 'long-active-tool', tool: 'read', order: 0, answered: false, requestId }]
+      }] } });
+      await recordToolCall({ tool: 'read', args: { paths: ['/project/task.ts'] },
+        content: [{ type: 'text', text: 'result'.repeat(12_000) }],
+        outcome: 'ok', durationMs: 1, startedAt: Date.now(), requestId });
+      expect((await getSession(sessionId))?.activeTurnId).toBe('long-active-turn');
+      await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({
+        from: conversationId, automatic: true, state: 'awaiting-summary'
+      }), { timeout: 3000 });
+    });
+  });
 
   it.each(['finished', 'stopped', 'auto-off', 'pro', 'blocked', 'closed'] as const)(
     'checks compaction authority when fresh tools follow a page-local end (%s)', async scenario => {
@@ -4825,6 +4855,115 @@ describe('automatic compaction', () => {
       await settled();
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
     });
+  });
+
+  it('recreates through one outbox new chat when the page proved the Project could not be entered and nothing was sent', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac53';
+    const source = await createSession({ conversationId, title: 'Project entry refused' });
+    await sessionStoreModule.appendEvent(source.id, {
+      time: 1, source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
+    });
+    const ticket = await openContinuationNow(source.id, conversationId, true);
+    expect(await attachSummary(ticket.token,
+      'Continue the same work after the Project entry was refused. Preserve all prior work. '.repeat(20))).not.toBeNull();
+    await sessionStoreModule.appendEvent(source.id, {
+      time: 2, source: 'extension', kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed'
+    });
+    const rescue = await import('../src/main/resume-newchat-fallback.js');
+    const bridge = await import('../src/main/bridge.js');
+    const input = await import('../src/main/session/input.js');
+    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
+    expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
+      ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0])).toMatchObject({ failures: 1 });
+    expect(await abortContinuationNow(ticket.token,
+      'the browser could not start the chat — ChatGPT could not open the source Project through its native link; nothing was sent')).toBe(true);
+    const before = new Set((await input.listInputs()).map(row => row.id));
+    await bridge.retryFailedResumeRescues();
+    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).toContain('Continue the same work after the Project entry was refused');
+  });
+  it('retries the one saved New chat rescue after A finishes its own handoff turn', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac52';
+    const source = await createSession({ conversationId, title: 'Deferred rescue' });
+    await sessionStoreModule.appendEvent(source.id, {
+      time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
+    });
+    const ticket = await openContinuationNow(source.id, conversationId, true);
+    expect(await attachSummary(ticket.token,
+      'Continue the same work after the failed pickup. Preserve all prior work. '.repeat(20))).not.toBeNull();
+    const rescue = await import('../src/main/resume-newchat-fallback.js');
+    const bridge = await import('../src/main/bridge.js');
+    const input = await import('../src/main/session/input.js');
+    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
+        ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0])).toMatchObject({ failures: attempt + 1 });
+    }
+    expect(await abortContinuationNow(ticket.token,
+      'browser never picked up the saved handoff after 2 attempts; source chat is available again')).toBe(true);
+    const before = new Set((await input.listInputs()).map(row => row.id));
+    await bridge.retryFailedResumeRescues();
+    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
+    await sessionStoreModule.appendEvent(source.id, { time: Date.now(), source: 'extension',
+      kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed' });
+    await bridge.retryFailedResumeRescues();
+    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).toContain('Continue the same work');
+    await bridge.retryFailedResumeRescues();
+    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
+  });
+  it('reclaims an orphaned in-process reservation and sends B once through the same failed ticket', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const source = await createSession({ conversationId, title: 'Orphaned active rescue' });
+    await sessionStoreModule.appendEvent(source.id, {
+      time: Date.now(), source: 'extension', kind: 'turn_start',
+      turnId: 'ongoing-handoff', conversationId
+    });
+    const ticket = await openContinuationNow(source.id, conversationId, true);
+    expect(await attachSummary(ticket.token, 'Carry over this complete task context. '.repeat(30))).not.toBeNull();
+    const rescue = await import('../src/main/resume-newchat-fallback.js');
+    const bridge = await import('../src/main/bridge.js');
+    const input = await import('../src/main/session/input.js');
+    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
+        ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0]);
+    }
+    expect(await abortContinuationNow(ticket.token,
+      'browser never picked up the saved handoff after 2 attempts; source chat is available again')).toBe(true);
+    const before = new Set((await input.listInputs()).map(row => row.id));
+    const { createHash } = await import('node:crypto');
+    const hex = createHash('sha256').update(`chatmarks-resume-newchat:${ticket.token}`).digest('hex');
+    const orphanInputId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const durableOrphan = {
+      sourceSessionId: source.id, sourceConversationId: conversationId,
+      handoffId: (await getSession(source.id))!.lastHandoffId!,
+      failedToken: ticket.token, inputId: orphanInputId, projectId: source.projectId ?? null,
+      sourceBrowserId: 'aaaaaaaaaaaaaaaa', title: source.title,
+      acceptedAt: Date.now(), stage: 'reserved'
+    };
+    await writeDurableNow('resume-newchat-fallback', { version: 1, jobs: [durableOrphan] });
+    expect(await rescue.resumeNewChatFallbackReserved(ticket.token)).toBe(true);
+    await sessionStoreModule.appendEvent(source.id, { time: Date.now(), source: 'extension',
+      kind: 'turn_end', turnId: 'ongoing-handoff', conversationId, outcome: 'completed' });
+    await bridge.retryFailedResumeRescues();
+    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
+    const later = Date.now() + 11 * 60_000;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      await bridge.retryFailedResumeRescues();
+      const rows = (await input.listInputs()).filter(row => !before.has(row.id));
+      expect(rows).toHaveLength(1);
+      await bridge.retryFailedResumeRescues();
+      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
+      expect(await rescue.resumeNewChatFallbackReserved(ticket.token)).toBe(true);
+      expect(continuationForSession(source.id)).toBeNull();
+    } finally { now.mockRestore(); }
   });
 
   /**
@@ -9149,8 +9288,9 @@ describe('which browser opens the replacement chat', () => {
   const HOME = 'c0c0c0c0-1111-4222-8333-000000000b01';
 
   /** The real capture path: A's page files the ticket and then hands over its brief. */
-  async function captureFrom(conversationId: string): Promise<Reply> {
+  async function captureFrom(conversationId: string, browser?: string): Promise<Reply> {
     await request('POST', '/events', {
+      browser, host: browser ? 'browser' : undefined,
       body: {
         conversationId,
         events: [
@@ -9158,10 +9298,11 @@ describe('which browser opens the replacement chat', () => {
         ]
       }
     });
-    const filed = await request('POST', '/compact', { body: { conversationId } });
+    const filed = await request('POST', '/compact', { browser, host: browser ? 'browser' : undefined, body: { conversationId } });
     const token = filed.body.token as string;
     expect(token, 'no continuation was opened, so there is no brief to capture').toBeTruthy();
     return request('POST', '/compact', {
+      browser, host: browser ? 'browser' : undefined,
       body: { conversationId, token, summary: `carry on
 
 ${SAMPLE_BRIEF}` }
@@ -9217,7 +9358,137 @@ ${SAMPLE_BRIEF}` }
   describe('with the extension in two browsers', () => {
     const holder = 'e'.repeat(32), other = 'f'.repeat(32);
     const poll = async (browser: string, open: string[]) =>
-      (await request('POST', '/status', { body: { openConversations: open }, browser })).body;
+      (await request('POST', '/status', { body: { openConversations: open }, browser, host: 'browser' })).body;
+
+    it('offers a new-chat rescue only to A holder even when built-in Chromium is globally selected', async () => {
+      await pair();
+      const original = getConfig().ui.chatBrowser;
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b25';
+      try {
+        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+        await request('POST', '/status', { browser: other, host: 'cos', body: { openConversations: [] } });
+        await poll(holder, [home]);
+        const capture = await captureFrom(home, holder);
+        expect(capture.body.stored).toBe(true);
+        const source = await findSessionByConversation(home);
+        expect(source).toBeTruthy();
+        const input = await import('../src/main/session/input.js');
+        const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
+        const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+        expect(await startResumeNewChatFallback(source!.id, home,
+          capture.body.handoffId, 'pinned-rescue-test', holder)).toBe(true);
+        const rows = await input.listInputs();
+        const rescue = rows.find(row => !earlierInputs.has(row.id) && row.opening && row.text.includes('carry on'))!;
+        expect(rescue).toBeTruthy();
+        const cos = (await request('POST', '/status', { browser: other, host: 'cos', body: { openConversations: [] } })).body;
+        expect(cos.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(false);
+        const owned = await poll(holder, [home]);
+        expect(owned.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(true);
+        expect((await request('POST', '/input/claim', { browser: other, host: 'cos',
+          body: { id: rescue.id, owner: 'cos-wrong-account', conversationId: null } })).body.input).toBeNull();
+        expect((await request('POST', '/input/claim', { browser: holder, host: 'browser',
+          body: { id: rescue.id, owner: 'source-browser', conversationId: null } })).body.input)
+          .toMatchObject({ id: rescue.id });
+      } finally {
+        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: original } });
+      }
+    });
+    it('refuses another native compaction while one outbox rescue already owns A', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b57';
+      await poll(holder, [home]);
+      const captured = await captureFrom(home, holder);
+      const source = await findSessionByConversation(home);
+      expect(source).toBeTruthy();
+      const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+      expect(await startResumeNewChatFallback(source!.id, home, captured.body.handoffId,
+        'first-rescue-blocks-third-ticket', holder)).toBe(true);
+      await expect(compactSession(source!.id)).rejects.toThrow('resume_new_chat_rescue_pending');
+      const refused = await request('POST', '/compact', { body: { conversationId: home, ticket: true } });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('resume_new_chat_rescue_pending');
+    });
+
+    it('allows only A owner to claim its rescue even if its extension build is older than connected Chromium', async () => {
+      await pair();
+      const shipped = 'a0a0a0a0a0a0';
+      const stale = 'deadbeefcafe';
+      setShippedExtensionBuildForTest(shipped);
+      const original = getConfig().ui.chatBrowser;
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b26';
+      try {
+        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
+        await request('POST', '/status', { browser: other, host: 'cos', extensionBuild: shipped,
+          body: { openConversations: [] } });
+        await request('POST', '/status', { browser: holder, host: 'browser', extensionBuild: stale,
+          body: { openConversations: [home] } });
+        const saved = await captureFrom(home, holder);
+        expect(saved.body.stored).toBe(true);
+        const source = await findSessionByConversation(home);
+        expect(source).toBeTruthy();
+        const input = await import('../src/main/session/input.js');
+        const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
+        const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
+        expect(await startResumeNewChatFallback(source!.id, home, saved.body.handoffId,
+          'stale-pinned-rescue', holder)).toBe(true);
+        const rescue = (await input.listInputs()).find(row => !earlierInputs.has(row.id) && row.opening && row.text.includes('carry on'))!;
+        expect(rescue).toBeTruthy();
+        const { resumeNewChatPinnedToBrowser } = await import('../src/main/resume-newchat-fallback.js');
+        expect(await resumeNewChatPinnedToBrowser(rescue.id, holder)).toBe(true);
+        const current = (await request('POST', '/status', { browser: other, host: 'cos', extensionBuild: shipped,
+          body: { openConversations: [] } })).body;
+        expect(current.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(false);
+        expect(await resumeNewChatPinnedToBrowser(rescue.id, holder)).toBe(true);
+        await vi.waitFor(async () => {
+          const offered = (await request('POST', '/status', { browser: holder, host: 'browser', extensionBuild: stale,
+            body: { openConversations: [home] } })).body;
+          expect(offered.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(true);
+        });
+        expect((await request('POST', '/input/claim', { browser: other, host: 'cos', extensionBuild: shipped,
+          body: { id: rescue.id, owner: 'wrong', conversationId: null } })).body.input).toBeNull();
+        expect((await request('POST', '/input/claim', { browser: holder, host: 'browser', extensionBuild: stale,
+          body: { id: rescue.id, owner: 'right', conversationId: null } })).body.input)
+          .toMatchObject({ id: rescue.id });
+      } finally {
+        setShippedExtensionBuildForTest();
+        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: original } });
+      }
+    });
+
+    it('picks up the captured briefing immediately in the browser holding A, never the other profile', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b20';
+      await poll(holder, [home]);
+      await poll(other, []); // Most recent extension is deliberately not the holder.
+      const saved = await captureFrom(home, holder);
+      expect(saved.body.placement).toMatchObject({ id: saved.body.commandId, homeConversationId: home });
+      expect(opened).toEqual([]);
+      expect((await poll(other, [])).placement).toBeNull();
+      expect((await request('POST', '/commands/redeem', {
+        browser: other, body: { id: saved.body.commandId, client: 'wrong-profile' }
+      })).status).toBe(409);
+      expect((await request('POST', '/commands/redeem', {
+        browser: holder, body: { id: saved.body.commandId, client: 'source-holder' }
+      })).status).toBe(200);
+    });
+
+    it('retains the source profile when a newer extension in another browser asks first', async () => {
+      await pair();
+      const home = 'c0c0c0c0-1111-4222-8333-000000000b21';
+      const { sessionId, token } = await compactedSession(home, 'source-locked briefing');
+      await poll(holder, [home]);
+      await poll(other, []);
+      const command = queueResume(sessionId, token)!;
+      await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
+      expect((await poll(other, [])).placement).toBeNull();
+      expect((await poll(holder, [home])).placement).toMatchObject({ id: command.id, homeConversationId: home });
+      expect((await request('POST', '/commands/redeem', {
+        browser: other, body: { id: command.id, client: 'wrong' }
+      })).status).toBe(409);
+      expect((await request('POST', '/commands/redeem', {
+        browser: holder, body: { id: command.id, client: 'right' }
+      })).status).toBe(200);
+    });
 
     it('offers a message for a chat only to the browser that holds that chat', async () => {
       await pair();
@@ -9265,6 +9536,136 @@ ${SAMPLE_BRIEF}` }
       expect(opened, 'the operating system picks a browser, not the one holding the chat').toEqual([]);
       expect((await poll(other, [])).placement).toBeNull();
       expect((await poll(holder, [home])).placement).toMatchObject({ id: command.id, homeConversationId: home, active: true });
+    });
+
+    it('never elects a newer extension in a different profile when an older browser holds A', async () => {
+      const CURRENT = '8c1ecb69f3d8';
+      setShippedExtensionBuildForTest(CURRENT);
+      try {
+        await pair();
+        const home = 'c0c0c0c0-1111-4222-8333-000000000b13';
+        const { sessionId, token } = await compactedSession(home, 'carry on');
+        await request('POST', '/status', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
+          extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
+        await request('POST', '/status', { browser: other, host: 'browser', extensionVersion: APP_VERSION,
+          extensionBuild: CURRENT, body: { openConversations: [] } });
+        const command = queueResume(sessionId, token)!;
+        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
+        const stale = await request('POST', '/status', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
+          extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
+        expect(stale.body.placement).toBeNull();
+        const fresh = await request('POST', '/status', { browser: other, host: 'browser', extensionVersion: APP_VERSION,
+          extensionBuild: CURRENT, body: { openConversations: [] } });
+        expect(fresh.body.placement).toBeNull();
+        expect((await bridgeStatus()).extensionConflict).toEqual(expect.arrayContaining([
+          expect.objectContaining({ version: '2.1.50' }), expect.objectContaining({ build: CURRENT })
+        ]));
+        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
+          extensionBuild: '85ad6e67b7cf', body: { id: command.id, client: 'old-page' } })).status).toBe(409);
+        expect((await request('POST', '/commands/redeem', { browser: other, host: 'browser',
+          extensionBuild: CURRENT, body: { id: command.id, client: 'new-page' } })).status).toBe(409);
+        expect(opened).toEqual([]);
+      } finally { setShippedExtensionBuildForTest(); }
+    });
+
+    it('does not give B to built-in Chromium when an older Firefox also holds source A', async () => {
+      // Installed 2.1.51.10 repro: Firefox 2.1.51.9 and built-in Chromium
+      // 2.1.51.10 may BOTH report the same source conversation. A URL alone
+      // proves neither account ownership nor permission to switch profile.
+      const CURRENT = 'f8f82a1978fb';
+      setShippedExtensionBuildForTest(CURRENT);
+      try {
+        await pair();
+        const home = 'c0c0c0c0-1111-4222-8333-000000000b23';
+        const { sessionId, token } = await compactedSession(home, 'the original source profile owns this handoff');
+        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [home] } });
+        await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } });
+        const command = queueResume(sessionId, token)!;
+        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
+        expect((await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
+        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
+          extensionBuild: CURRENT, body: { id: command.id, client: 'wrong-profile' } })).status).toBe(409);
+        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionBuild: '2c68fff18cc9', body: { id: command.id, client: 'old-extension' } })).status).toBe(409);
+        expect(opened, 'never launch via OS to bypass source-profile custody').toEqual([]);
+      } finally { setShippedExtensionBuildForTest(); }
+    });
+
+    it('pins the browser that authored the handoff, even when another profile also holds A', async () => {
+      const CURRENT = 'f8f82a1978fb';
+      setShippedExtensionBuildForTest(CURRENT);
+      try {
+        await pair();
+        const home = 'c0c0c0c0-1111-4222-8333-000000000b24';
+        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [home] } });
+        await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } });
+        const captured = await captureFrom(home, holder);
+        expect(captured.status).toBe(200);
+        const commandId = captured.body.commandId;
+        expect(commandId).toBeTruthy();
+        expect(captured.body.placement).toBeNull();
+        expect((await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
+        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
+          extensionBuild: CURRENT, body: { id: commandId, client: 'different-profile' } })).status).toBe(409);
+        // Losing the original page must not let the newer browser inherit its
+        // handoff. Its in-memory/durable command names the initiating browser.
+        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [] } });
+        expect((await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
+        expect(opened).toEqual([]);
+      } finally { setShippedExtensionBuildForTest(); }
+    });
+
+    it('does not launch an OS resume into the only connected obsolete extension', async () => {
+      setShippedExtensionBuildForTest('8c1ecb69f3d8');
+      try {
+        await pair();
+        const home = 'c0c0c0c0-1111-4222-8333-000000000b14';
+        const { sessionId, token } = await compactedSession(home, 'carry on');
+        const old = await request('POST', '/status', { browser: holder, host: 'browser',
+          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
+        expect(old.status).toBe(200);
+        const command = queueResume(sessionId, token)!;
+        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
+        expect((await request('POST', '/status', { browser: holder, host: 'browser',
+          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf',
+          body: { openConversations: [home] } })).body.placement).toBeNull();
+        expect(opened).toEqual([]);
+        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser',
+          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf',
+          body: { id: command.id, client: 'old-page' } })).status).toBe(409);
+      } finally { setShippedExtensionBuildForTest(); }
+    });
+
+    it('withholds B when the source is held by obsolete Firefox rather than another Chromium profile', async () => {
+      const CURRENT = 'fae37363b13d';
+      setShippedExtensionBuildForTest(CURRENT);
+      try {
+        await pair();
+        const home = 'c0c0c0c0-1111-4222-8333-000000000b15';
+        const { sessionId, token } = await compactedSession(home, 'saved 513k briefing');
+        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionVersion: '2.1.51.8', extensionBuild: '8c1ecb69f3d8', body: { openConversations: [home] } });
+        await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.9', extensionBuild: CURRENT, body: { openConversations: [] } });
+        const command = queueResume(sessionId, token)!;
+        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
+        expect((await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
+          extensionVersion: '2.1.51.8', extensionBuild: '8c1ecb69f3d8', body: { openConversations: [home] } })).body.placement).toBeNull();
+        expect((await request('POST', '/status', { browser: other, host: 'cos',
+          extensionVersion: '2.1.51.9', extensionBuild: CURRENT, body: { openConversations: [] } })).body.placement)
+          .toBeNull();
+        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
+          extensionBuild: CURRENT, body: { id: command.id, client: 'wrong-profile' } })).status).toBe(409);
+        expect(opened).toEqual([]);
+      } finally { setShippedExtensionBuildForTest(); }
     });
 
     // CodeRabbit on #2079: a repair report's reply is not read, so it must not spend a placement.
@@ -9464,8 +9865,9 @@ describe('targeted open', () => {
     expect(redeemed.body.command.text).not.toContain('the older brief');
   });
 
-  /** A manual handoff with no page pickup gets the same bounded automatic rescue. */
-  it('recreates one new continuation after three unclaimed browser openings', async () => {
+  /** An OS-only synthetic handoff has no proven originating browser/profile. */
+  it('keeps an unknown-profile manual handoff instead of handing its brief to another browser', async () => {
+    let createdSession: string | null = null;
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => {
@@ -9473,26 +9875,30 @@ describe('targeted open', () => {
       });
       await pair();
       const { sessionId, token } = await compactedSession('44444444-5555-6666-7777-888888888888', 'carry on');
+      createdSession = sessionId;
       const command = queueResume(sessionId, token)!;
       await waitForOpened(1);
       expect(opened).toEqual([commandUrl(command.id)]);
 
       // Neither the source page nor the OS-opened pages redeem or type anything.
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        await vi.advanceTimersByTimeAsync(attempt === 3 ? 70_000 : 56_000);
-        if (attempt < 3) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await vi.advanceTimersByTimeAsync(attempt === 2 ? 70_000 : 56_000);
+        if (attempt < 2) {
           await vi.advanceTimersByTimeAsync(6_001);
           await sweepStaleSwarm(Date.now());
           await waitForOpened(attempt + 1);
         }
       }
 
-      await vi.waitFor(() => expect(continuationForSession(sessionId)?.recreatedFrom).toBe(token));
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
-      expect(opened.length).toBeGreaterThanOrEqual(3);
+      const input = await import('../src/main/session/input.js');
+      expect((await input.listInputs()).some(row => row.opening && row.text.includes('carry on'))).toBe(false);
+      await vi.waitFor(() => expect(continuationByToken(token)?.state).toBe('aborted'));
+      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
+      expect(opened).toHaveLength(2);
       expect(new Set(opened).size).toBe(opened.length);
     } finally {
+      if (createdSession) await cancelResumeNow(createdSession);
+      await flushDurable();
       vi.useRealTimers();
     }
   });
@@ -9607,17 +10013,19 @@ describe('targeted open', () => {
     }
   });
 
-  it('opens the saved briefing directly after two missed pickups and releases the owner if B never reports', async () => {
+  it('refuses an unknown-profile OS handoff after two pickups rather than creating B in another account', async () => {
+    let createdSession: string | null = null;
     vi.useFakeTimers();
     try {
       setBrowserOpener(async url => { opened.push(url); });
       await pair();
       const { sessionId, token } = await automaticCompactedSession(
         '62626262-7777-8888-9999-aaaaaaaaaaaa', 'durable fallback brief');
+      createdSession = sessionId;
       const first = queueResume(sessionId, token)!;
       await waitForOpened(1);
       const source = (await getSession(sessionId))!.conversationId;
-      for (let attempt = 1; attempt <= 3; attempt++) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
         const active = pendingCommands().find(row => row.what === `resume:${sessionId}`);
         expect(active).toBeDefined();
         await waitForOpened(attempt);
@@ -9626,22 +10034,31 @@ describe('targeted open', () => {
         await vi.advanceTimersByTimeAsync(56_000);
         await vi.waitFor(() => expect(pendingCommands().some(row => row.id === active!.id)).toBe(false));
         expect(continuationByToken(token)?.openingFailures).toBe(attempt);
-        if (attempt < 3) {
+        if (attempt < 2) {
           await vi.advanceTimersByTimeAsync(1_001);
           await sweepStaleSwarm(Date.now());
           expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
         }
       }
-      expect(opened.length).toBeGreaterThanOrEqual(3);
-      expect(getLog().some(row => row.message.includes('fallback: opening replacement directly after two missed attempts'))).toBe(true);
+      expect(opened.length).toBeGreaterThanOrEqual(2);
+      expect(getLog().some(row => row.message.includes('fallback: opening replacement directly after two missed attempts'))).toBe(false);
       expect(continuationByToken(token)?.state).toBe('aborted');
       expect((await getSession(sessionId))!.conversationId).toBe(source);
-      await vi.waitFor(() => expect(continuationForSession(sessionId)?.recreatedFrom).toBe(token));
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
-      expect(resumeJobFor(sessionId)).toMatchObject({ stage: 'opening', busy: true });
+      const input = await import('../src/main/session/input.js');
+      expect((await input.listInputs()).some(row => row.opening && row.text.includes('durable fallback brief'))).toBe(false);
+      expect((await getSession(sessionId))?.archivedAt).toBeUndefined();
+      expect(continuationForSession(sessionId)).toBeNull();
+      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect((await input.listInputs()).some(row => row.opening && row.text.includes('durable fallback brief'))).toBe(false);
+      expect(opened.filter(url => url.includes('clf=')), 'no third marked-ticket opening').toHaveLength(2);
       // An old URL cannot redeem the retired command after the fallback.
       expect((await request('POST', '/commands/redeem', { body: { id: first.id, client: 'late-tab' } })).status).toBe(404);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      if (createdSession) await cancelResumeNow(createdSession);
+      await flushDurable();
+      vi.useRealTimers();
+    }
   });
 
   // #1882 (2026-11-02, a user's Windows log): ChatGPT did not open the source Project within a minute
@@ -9677,6 +10094,43 @@ describe('targeted open', () => {
 
   // #1882: after its three quick tries, an automatic ticket with a written brief stopped trying to
   // open its new chat at all, and while open it owns the chat's recovery: the chat stopped for good.
+  it('turns the saved briefing of an automatic Compact & Resume into one outbox new chat once its three pickups failed', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async (url) => { opened.push(url); });
+      await pair();
+      const { sessionId, token } = await automaticCompactedSession('69999999-7777-4888-8999-aaaaaaaaaaa2', 'the rescued brief');
+      const rescue = await import('../src/main/resume-newchat-fallback.js');
+      const input = await import('../src/main/session/input.js');
+      await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
+      const before = new Set((await input.listInputs()).map(row => row.id));
+      const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
+      const fail = async () => {
+        const [command] = resumes();
+        expect(command, 'a resume is offered').toBeTruthy();
+        expect((await redeem(command!.id, `tab-${command!.id}`)).text).toContain('the rescued brief');
+        await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
+          error: 'nothing was sent', detail: 'project-entry:transition-timeout:last=composer-not-ready' } });
+      };
+      if (resumes().length) await fail();
+      await sweepStaleSwarm(Date.now());
+      for (let quick = 0; quick < 3; quick++) {
+        await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
+        await sweepStaleSwarm(Date.now());
+        await fail();
+      }
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      const rows = (await input.listInputs()).filter(row => !before.has(row.id));
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.text).toContain('the rescued brief');
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('queued its saved briefing as one new chat'))).toHaveLength(1);
+      void sessionId;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('keeps opening the new chat of an automatic Compact & Resume once an hour after its quick tries', async () => {
     vi.useFakeTimers();
     try {
@@ -9702,16 +10156,24 @@ describe('targeted open', () => {
       }
       // Then not every 15 minutes, but once an hour, said once: three hours swept every 5 minutes.
       const offeredAt: number[] = [];
+      // The source chat keeps working, so its briefing cannot be recreated as a new chat: the hourly retry stays.
+      const conversationId = (await sessionStoreModule.getSession(sessionId))!.conversationId!;
       for (let step = 0; step < 36; step++) {
         await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await sessionStoreModule.appendEvent(sessionId, { time: Date.now(), source: 'extension', kind: 'user_message', conversationId,
+          messageId: `still-working-${step}`, message: { text: 'more work', chars: 9, truncated: false } });
         if (resumes().length) { offeredAt.push(Date.now()); await fail(); }
       }
       expect(offeredAt.length).toBeGreaterThanOrEqual(2);
       expect(offeredAt.length).toBeLessThanOrEqual(3);
-      for (let at = 1; at < offeredAt.length; at++) expect(offeredAt[at]! - offeredAt[at - 1]!).toBe(60 * 60_000);
-      expect(getLog().filter(entry => entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
+      // Once an hour, give or take one sweep step (the source's own activity can shift an offer by one step).
+      for (let at = 1; at < offeredAt.length; at++) {
+        expect(offeredAt[at]! - offeredAt[at - 1]!).toBeGreaterThanOrEqual(60 * 60_000);
+        expect(offeredAt[at]! - offeredAt[at - 1]!).toBeLessThanOrEqual(70 * 60_000);
+      }
+      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
       expect(continuationByToken(token)?.state).not.toBe('aborted');
-      expect(getLog().filter(entry => entry.message.includes('trying once an hour'))).toHaveLength(1);
+      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('trying once an hour'))).toHaveLength(1);
       void sessionId;
     } finally {
       vi.useRealTimers();
@@ -17217,7 +17679,8 @@ describe('the goal loop over the bridge', () => {
 
   it.each(['normal', 'pro'])('defers an exact ready continuation after renewed work without disabling %s Goal', async model => {
     await pair();
-    const chat = 'cafe0094-0000-4000-8000-000000000094';
+    // Not the workerChat id used by the earlier owner/worker Goal test.
+    const chat = 'cafe0194-0000-4000-8000-000000000194';
     const goal = await import('../src/main/goal.js');
     await request('POST', '/events', { body: { conversationId: chat, events: [
       { kind: 'model_selection', time: Date.now(), model: model === 'pro' ? 'gpt-5-pro' : 'GPT-5.6 Sol', reasoningEffort: model === 'pro' ? 'pro' : 'high' },
@@ -20077,5 +20540,27 @@ describe('archiving worker chats', () => {
       clock.mockRestore();
       archive.resetWorkerArchiveForTests();
     }
+  });
+});
+
+// #2103: a Stop no browser ever claimed was logged as "the chat this app opened did not report back in time
+// (no browser opened it)", which says two opposite things. A command with an owner keeps the old wording.
+describe('why a command ran out of time', () => {
+  it('says no page picked up a command that never had an owner, and keeps the old words for one that did', () => {
+    const unowned = commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: {} });
+    // Nothing recorded how the chat was opened (a Stop opens it through the startup owner without saying so),
+    // so the line must not claim that no browser opened it.
+    expect(unowned).toBe('no page picked this command up before its deadline (nothing recorded how the chat was opened)');
+    expect(unowned).not.toContain('the chat this app opened');
+    expect(unowned).not.toContain('no browser opened it');
+    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: { opened: 'browser' } }))
+      .toBe('no page picked this command up before its deadline (the browser opened it, but the page never picked up its task)');
+    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: { opened: 'os' } }))
+      .toBe('no page picked this command up before its deadline (it was opened through the operating system, and no page with the extension picked up its task)');
+    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: 'page-1', progress: {} }))
+      .toBe('the chat this app opened did not report back in time (the page picked up its task, then reported nothing more)');
+    expect(commandExpiryReasonForTests({ lastError: 'boom', claimedAt: 1, owner: null, progress: {} })).toBe('boom');
+    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: null, owner: null, progress: {} }))
+      .toBe('the browser did not claim this command before its deadline');
   });
 });

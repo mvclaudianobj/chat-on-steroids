@@ -15,7 +15,10 @@ import { listSessionImportDatabases, listSessionImports, redactImportText } from
 import { readSessionImportPreview } from './brief.js';
 import { exportSessionToOpenCode, exportTranscriptToOpenCode } from './export.js';
 import { readImportedTranscript, transcriptDigest, transcriptSourceKind } from './transcripts.js';
-import { mainText } from '../main-texts.js';
+import { dialogLabel, mainText } from '../main-texts.js';
+import { logInfo } from '../logger.js';
+import { approveSelectedImportFolder, clearSelectedImportFolders } from './selected-sources.js';
+import { authorizeImportCandidateFromPicker, listImportCandidates } from './candidates.js';
 
 const RECEIPTS = 'session-import-receipts';
 const MAX_RECEIPTS = 2048;
@@ -156,6 +159,10 @@ async function exportOpenCode(input: Extract<SessionImportAction, {action:'expor
 export async function runSessionImportAction(raw: unknown, assertActionAllowed?: () => void): Promise<unknown> {
   const input = importActionSchema.parse(raw);
   switch (input.action) {
+    case 'selectFolder':
+    case 'authorizeCandidate':
+    case 'clearFolders': throw Error('Source selection requires the native Chat Marks window');
+    case 'candidates': return listImportCandidates();
     case 'databases': return listSessionImportDatabases();
     case 'targets': return targets();
     case 'sessions': return listSessionImports(input.sourceId, input.query, input.page);
@@ -201,7 +208,43 @@ export function registerSessionImportIpc(getWindow: () => BrowserWindow | null):
     const window = getWindow();
     if (!window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
       return { ok: false, error: 'Unauthorized window' };
-    try { return { ok: true, data: await runSessionImportAction(raw) }; }
+    try {
+      const input = importActionSchema.parse(raw);
+      if (input.action === 'clearFolders') {
+        clearSelectedImportFolders();
+        logInfo('session import: explicitly selected source folder grants revoked');
+        return { ok: true, data: listSessionImportDatabases() };
+      }
+      if (input.action === 'authorizeCandidate') {
+        const candidate = listImportCandidates().find(row => row.id === input.candidateId);
+        if (!candidate) throw Error('Candidate source changed or is missing');
+        const picked = await dialog.showOpenDialog(window, {
+          ...dialogLabel('Select source folder'), defaultPath: candidate.path, properties: ['openDirectory']
+        });
+        if (picked.canceled || picked.filePaths.length !== 1) return { ok: true, data: null };
+        if (getWindow() !== window || window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
+          throw Error('The import window changed while authorizing a source');
+        requireMarkspanelAccess();
+        // The renderer provided only an opaque id. The chooser must confirm the same
+        // candidate and its kind; no previously observed path is treated as permission.
+        authorizeImportCandidateFromPicker(input.candidateId, picked.filePaths[0]!);
+        logInfo(`session import: explicitly authorized ${candidate.kind} candidate using native chooser`);
+        return { ok: true, data: listSessionImportDatabases() };
+      }
+      if (input.action === 'selectFolder') {
+        const picked = await dialog.showOpenDialog(window, {
+          ...dialogLabel('Select source folder'), properties: ['openDirectory']
+        });
+        if (picked.canceled || picked.filePaths.length !== 1) return { ok: true, data: null };
+        if (window.isDestroyed() || event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)
+          throw Error('The import window changed while choosing a source');
+        requireMarkspanelAccess();
+        approveSelectedImportFolder(picked.filePaths[0]!, input.kind);
+        logInfo(`session import: human selected ${input.kind} source directory for this app session`);
+        return { ok: true, data: listSessionImportDatabases() };
+      }
+      return { ok: true, data: await runSessionImportAction(input) };
+    }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message.slice(0, 220) : 'Session import unavailable' }; }
   });
 }

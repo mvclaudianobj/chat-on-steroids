@@ -131,7 +131,7 @@ describe('read routes', () => {
   it('are listed by health and need the token like every other route', async () => {
     const health = await call('/v1/health');
     expect(health.body.routes).toEqual([
-      '/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview'
+      '/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview', '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config'
     ]);
     for (const route of ['/v1/sessions', '/v1/automations', `/v1/sessions/${sessionId}`, `/v1/sessions/${sessionId}/events`, '/v1/inputs', '/v1/agents', '/v1/log', '/v1/models']) {
       expect((await call(route, {})).status).toBe(401);
@@ -357,7 +357,7 @@ describe('sessions', () => {
     expect(Object.keys(body.session).sort()).toEqual([
       'activeTurnId', 'activityExpiresAt', 'agents', 'contextTokens', 'conversationId', 'endedAt', 'errors', 'estimatedTokens',
       'events', 'id', 'lastAssistantFinalAt', 'lastToolCallAt', 'lastTurnEndAt', 'lastTurnOutcome', 'model', 'origin',
-      'processExitNonzero', 'projectId', 'startedAt', 'title', 'toolCalls', 'toolInternalErrors', 'toolRejected', 'updatedAt', 'userMessages'
+      'processExitNonzero', 'projectId', 'reasoningEffort', 'startedAt', 'title', 'toolCalls', 'toolInternalErrors', 'toolRejected', 'updatedAt', 'userMessages'
     ]);
     expect(body.session).toMatchObject({ id: sessionId, userMessages: 1, toolCalls: 1 });
     expect(body.session.title).toBe('Audit me [redacted]');

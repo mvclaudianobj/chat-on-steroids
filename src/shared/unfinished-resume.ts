@@ -6,13 +6,14 @@ export type ResumeReason = 'interrupted' | 'pending-input' | 'recovery-stopped' 
 export interface UnfinishedResumeRow {
   id: string; title: string; task: string; stoppedAt: number; reason: ResumeReason;
   waitUntil: number | null; retry: boolean; recreate: boolean;
+  pickup?: { state: 'waiting' | 'offered' | 'claimed'; route: 'extension' | 'browser-opener'; host?: 'cos' | 'browser' | 'unknown'; version?: string; build?: string | null };
 }
 export interface ResumeSignals {
   waiting?: ReadonlyMap<string, number>;
   pending?: ReadonlySet<string>;
   stopped?: ReadonlySet<string>;
   /** From the existing durable Compact & Resume transaction, not from chat title text. */
-  jobs?: ReadonlyMap<string, { stage: string; canRetry?: boolean; canRecreate?: boolean; destinationUnsent?: boolean }>;
+  jobs?: ReadonlyMap<string, { stage: string; canRetry?: boolean; canRecreate?: boolean; destinationUnsent?: boolean; pickup?: UnfinishedResumeRow['pickup'] }>;
   objectives?: ReadonlyMap<string, string>;
 }
 
@@ -45,7 +46,8 @@ export function unfinishedResumeRows(sessions: readonly SessionSummary[], signal
       reason,
       waitUntil: waiting ?? null,
       retry: !!job && job.stage === 'failed' && !!job.canRetry,
-      recreate: !!job && !!job.destinationUnsent && (job.canRecreate === undefined || job.canRecreate)
+      recreate: !!job && !!job.destinationUnsent && (job.canRecreate === undefined || job.canRecreate),
+      ...(job?.pickup ? { pickup: job.pickup } : {})
     });
   }
   return rows.sort((a, b) => b.stoppedAt - a.stoppedAt || a.id.localeCompare(b.id)).slice(0, 200);

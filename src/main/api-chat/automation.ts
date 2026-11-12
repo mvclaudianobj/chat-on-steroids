@@ -153,6 +153,23 @@ export function createAutomationDriver(overrides: Partial<AutomationDeps> = {}) 
     return row;
   }
 
+  /** Requests one ordinary automation turn through the existing tick and approval guards. */
+  async function runNow(sessionId: string): Promise<CliAutomation> {
+    const now = deps.now();
+    const row = await change(current => {
+      const existing = current[sessionId];
+      if (!existing || existing.status !== 'active' || existing.inFlight)
+        throw new Error('This automation is paused, missing or already running');
+      const next = { ...existing, nextRunAt: now, updatedAt: now };
+      current[sessionId] = next;
+      return next;
+    });
+    logInfo(`Automation run requested for chat ${sessionId.slice(0, 8)}`);
+    deps.changed(sessionId);
+    kick();
+    return row;
+  }
+
   /** Whether a typed message should wait in the queue instead of being refused or typed as a draft. */
   async function shouldQueue(sessionId: string): Promise<boolean> {
     const row = await get(sessionId);
@@ -236,7 +253,7 @@ export function createAutomationDriver(overrides: Partial<AutomationDeps> = {}) 
   function startDriver(): void { if (!timer) { timer = setInterval(() => { void tick(); }, TICK_MS); timer.unref?.(); kick(); } }
   function stopDriver(): void { if (timer) clearInterval(timer); timer = null; }
 
-  return { get, view, list, start, control, shouldQueue, queueUserMessage, forget, tick, startDriver, stopDriver };
+  return { get, view, list, start, control, runNow, shouldQueue, queueUserMessage, forget, tick, startDriver, stopDriver };
 }
 
 export type AutomationDriver = ReturnType<typeof createAutomationDriver>;

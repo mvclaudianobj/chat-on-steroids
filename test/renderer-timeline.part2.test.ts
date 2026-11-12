@@ -456,7 +456,7 @@ it('offers a new chat beside a project\'s menu, and its color as a submenu and r
   expect(button.getAttribute('aria-expanded')).toBe('true');
   const menu = w.document.querySelector<HTMLElement>('.row-menu')!;
   expect(menu.getAttribute('role')).toBe('menu');
-  expect([...menu.querySelectorAll<HTMLElement>('.row-menu-item')].map(item => item.dataset.rowAction)).toEqual(['new-chat', 'rename-project', 'group-new', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
+  expect([...menu.querySelectorAll<HTMLElement>('.row-menu-item')].map(item => item.dataset.rowAction)).toEqual(['new-chat', 'rename-project', 'group-new', 'project-task-pool-loop', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
   expect(menuItem(w, 'remove').classList.contains('is-danger')).toBe(true);
   expect(w.document.activeElement).toBe(menuItem(w, 'new-chat'));
   menu.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
@@ -464,6 +464,8 @@ it('offers a new chat beside a project\'s menu, and its color as a submenu and r
   menu.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
   expect(w.document.activeElement).toBe(menuItem(w, 'group-new'));
   // Keyboard: Down and Up move, Right opens the color submenu on the current choice, Left comes back.
+  menu.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  expect(w.document.activeElement).toBe(menuItem(w, 'project-task-pool-loop'));
   menu.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
   expect(w.document.activeElement).toBe(menuItem(w, 'chatgpt-change'));
   menu.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
@@ -971,7 +973,7 @@ it("marks every New response seen from the header, or one project's from its men
   const refresh = async () => { (w.document.getElementById('chatRefresh') as HTMLButtonElement).click(); await settle(); };
   expect(header().hidden).toBe(true);
   projectMenu(w, project.id);
-  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
+  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'project-task-pool-loop', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
   w.document.querySelector<HTMLElement>('.row-menu')!.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
   // p1, p2 and u1 finish in the background; p3 is still running.
@@ -985,13 +987,13 @@ it("marks every New response seen from the header, or one project's from its men
   expect(header().hidden).toBe(false);
 
   projectMenu(w, project.id);
-  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'chatgpt-change', 'chatgpt-unlink', 'mark-seen', 'color', 'related-folders', 'secrets-shield', 'remove']);
+  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'project-task-pool-loop', 'chatgpt-change', 'chatgpt-unlink', 'mark-seen', 'color', 'related-folders', 'secrets-shield', 'remove']);
   menuItem(w, 'mark-seen').click();
   await settle();
   expect(unseen()).toEqual(['u1']);
   expect(row('p3').querySelector('.session-status.is-active')).not.toBeNull();
   projectMenu(w, project.id);
-  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
+  expect(actions()).toEqual(['new-chat', 'rename-project', 'group-new', 'project-task-pool-loop', 'chatgpt-change', 'chatgpt-unlink', 'color', 'related-folders', 'secrets-shield', 'remove']);
   w.document.querySelector<HTMLElement>('.row-menu')!.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
   header().focus();

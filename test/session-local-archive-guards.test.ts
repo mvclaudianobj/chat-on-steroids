@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const fixture = vi.hoisted(() => ({
   summary: {} as Record<string, unknown>,
   agent: null as Record<string, unknown> | null,
+  family: false,
   waiting: [] as string[],
   inputs: [] as Array<Record<string, unknown>>,
   company: { demo: true, delegation: { binding: null as null | { conversationId: string } }, requests: [] as Array<Record<string, unknown>> },
@@ -12,7 +13,7 @@ const fixture = vi.hoisted(() => ({
 
 vi.mock('../src/main/agents.js', () => ({
   agentInfoForOwnedConversation: () => fixture.agent,
-  hasPrimeWorkerFamily: () => false,
+  hasPrimeWorkerFamily: () => fixture.family,
   isOwnedWorkerArchiveReserved: () => false,
   completedIdleWorkerAssignments: () => [{ conversationId: 'normal-chat' }],
   workerPrimeOwner: () => fixture.agent?.role === 'worker'
@@ -43,11 +44,12 @@ vi.mock('../src/main/session/store.js', () => ({
   }
 }));
 
-import { archiveSessionLocally } from '../src/main/session/local-archive.js';
+import { archiveSessionLocally, archiveAnsweredResumeSourceLocally } from '../src/main/session/local-archive.js';
 
 beforeEach(() => {
   fixture.summary = { id: 'local-session', conversationId: 'normal-chat', activeTurnId: null, origin: null };
   fixture.agent = null;
+  fixture.family = false;
   fixture.waiting = [];
   fixture.inputs = [];
   fixture.company.demo = true;
@@ -71,6 +73,21 @@ describe('local archive permission boundary', () => {
     fixture.summary.activeTurnId = null;
     fixture.active = true;
     await expect(archiveSessionLocally('local-session', true)).rejects.toThrow('active or unresolved turn/tool');
+  });
+  it('archives only the answered resume source while preserving its pending broker inbox', async () => {
+    fixture.agent = { role: 'prime', pending: 4, awaitingAck: 2 };
+    fixture.family = true;
+    await expect(archiveAnsweredResumeSourceLocally('local-session', {
+      conversationId: 'normal-chat', updatedAt: fixture.summary.updatedAt as number,
+      archivedAt: undefined
+    })).resolves.toMatchObject({ archivedAt: 123 });
+    expect(fixture.agent.pending).toBe(4);
+    expect(fixture.agent.awaitingAck).toBe(2);
+    fixture.active = true;
+    await expect(archiveAnsweredResumeSourceLocally('local-session', {
+      conversationId: 'normal-chat', updatedAt: fixture.summary.updatedAt as number,
+      archivedAt: undefined
+    })).rejects.toThrow('active or unresolved');
   });
   it('rejects a waiting host approval and unsent or unacknowledged input', async () => {
     fixture.waiting = ['normal-chat'];

@@ -40,9 +40,11 @@ import { recoverApiChats } from '../api-chat/executor.js';
 import { normalizeEnvironment } from '../env.js';
 import { logInfo, logWarn } from '../logger.js';
 import { redactSecretText } from '../redaction.js';
+import { suspiciousApprovalReason } from '../approval-suspicious.js';
 import { notifyChanged } from '../session/recorder.js';
 import { bindSessionProject, createSession, getSession, readEvents } from '../session/store.js';
 import { ApprovalGate, argsHash, claudeApprovalDecision, type ApprovalOutcome } from './approval.js';
+import { cliApprovalGateChanged } from './approval-notifications.js';
 import { claudeBrainMcpArgs } from '../brain/engine-mcp.js';
 import { engineOf, routeOf, storedChatRecord, updateChatRecord, type ChatRecord } from './ledger.js';
 import {
@@ -776,7 +778,10 @@ export class ClaudeEngine implements AgentEngine {
       }
       const resume = (await readEvents(chat.id, { kinds: ['turn_start'] })).length > 0;
       const turnId = `api-${randomUUID()}`;
-      const gate = new ApprovalGate(() => notifyChanged(chat.id));
+      const gate = new ApprovalGate(() => {
+        notifyChanged(chat.id);
+        cliApprovalGateChanged(chat.id, 'claude', gate);
+      });
       const created: ClaudeTurn = {
         sessionId: chat.id, turnId, gate, requests: new Map(), declined: new Set(), tools: new Map(), seen: new Set(), cancelled: new Set(), host: null, stopped: false, routed,
         done: Promise.resolve('failed'),
@@ -1028,7 +1033,7 @@ export class ClaudeEngine implements AgentEngine {
       try {
         if (turn.projector.ended) { host.respond(requestId, { behavior: 'deny', message: 'The user stopped this turn.' }); return; }
         // The chat's own mode, chosen by the user: run edits and commands without asking.
-        if (mode === 'auto') {
+        if (mode === 'auto' && !suspiciousApprovalReason(`${tool}\n${JSON.stringify(shown)}`)) {
           if (turn.requests.get(requestId) !== reservation || turn.cancelled.has(requestId) || turn.stopped || host.turn !== turn || turn.projector.ended) return;
           turn.requests.delete(requestId);
           host.respond(requestId, { behavior: 'allow', updatedInput: shown });
@@ -1194,6 +1199,8 @@ export class ClaudeEngine implements AgentEngine {
       argsHash(original.tool, { tool_use_id: original.toolUseId, input: original.input }) === original.hash
     );
     if (!cardIsCurrent()) throw new Error('This approval is no longer pending');
+    if (turn.gate.view()?.approvalId === approvalId && turn.gate.view()?.suspicious && decision !== 'deny')
+      throw new Error('Suspicious — approve in the original chat');
     if (decision === 'always') {
       const requestId = requestIdForCard!;
       const pending = original!;

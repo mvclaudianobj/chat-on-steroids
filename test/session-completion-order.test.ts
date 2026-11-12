@@ -3,7 +3,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { recordChatObservations, recordToolCall, resetRecorderForTests } from '../src/main/session/recorder.js';
-import { appendEvent, flushSessions, getSession, initSessionStore, readActivityEvents, readCompletedFinal,
+import { appendEvent, createSession, flushSessions, getSession, initSessionStore, readActivityEvents, readCompletedFinal,
+  readFirstOutboxAnswer,
   readEvents, readRecentEvents, resetSessionStoreForTests, sessionsRoot } from '../src/main/session/store.js';
 import { getLog } from '../src/main/logger.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -27,6 +28,60 @@ afterEach(async () => {
 const chat = 'completed-order-chat';
 const turn = 'completed-order-turn';
 const requestId = 'wfr_completed_order';
+describe('exact first new-chat outbox answer', () => {
+  it('keeps the proof when the conversation continues after the first answer completed', async () => {
+    const session = await createSession({ title: 'New chat B', conversationId: 'continued-conversation' });
+    const id = session.id, conversationId = 'continued-conversation';
+    const message = (text: string) => ({ text, chars: text.length, truncated: false });
+    const at = Date.now();
+    const append = (event: any) => appendEvent(id, { source: 'extension', ...event });
+    await append({ kind: 'user_message', time: at, conversationId, messageId: 'input-question',
+      inputId: 'first-outbox-input', message: message('Saved briefing') });
+    await append({ kind: 'turn_start', time: at + 1, conversationId, turnId: 'first-generation' });
+    await append({ kind: 'assistant_message', time: at + 2, conversationId, turnId: 'first-generation',
+      messageId: 'native-final', final: true, message: message('First reply') });
+    await append({ kind: 'turn_end', time: at + 3, conversationId, turnId: 'first-generation', outcome: 'completed' });
+    await append({ kind: 'user_message', time: at + 10, conversationId, messageId: 'user-later', message: message('Later request') });
+    await append({ kind: 'turn_start', time: at + 11, conversationId, turnId: 'second-generation' });
+    await append({ kind: 'assistant_message', time: at + 12, conversationId, turnId: 'second-generation',
+      messageId: 'later-final', final: true, message: message('Later reply') });
+    await append({ kind: 'turn_end', time: at + 13, conversationId, turnId: 'second-generation', outcome: 'completed' });
+    expect(await readFirstOutboxAnswer(id, conversationId, 'input-question', 'first-outbox-input'))
+      .toMatchObject({ messageId: 'native-final', text: 'First reply' });
+  });
+  it.each(['complete', 'regenerated', 'no-end', 'new-question', 'double-final'] as const)(
+    'accepts only a single completed native generation: %s', async scenario => {
+      const session = await createSession({ title: 'New chat B', conversationId: 'first-input-conversation' });
+      const id = session.id, conversationId = 'first-input-conversation';
+      const message = (text: string) => ({ text, chars: text.length, truncated: false });
+      const at = Date.now();
+      const append = (event: any) => appendEvent(id, { source: 'extension', ...event });
+      await append({ kind: 'user_message', time: at, conversationId,
+        messageId: 'input-question', inputId: 'first-outbox-input', message: message('Saved briefing') });
+      await append({ kind: 'turn_start', time: at + 1, conversationId, turnId: 'initial-generation' });
+      if (scenario === 'regenerated') {
+        await append({ kind: 'turn_end', time: at + 2, conversationId,
+          turnId: 'initial-generation', outcome: 'completed' });
+        await append({ kind: 'turn_start', time: at + 3, conversationId, turnId: 'retry-generation' });
+      }
+      const lastTurn = scenario === 'regenerated' ? 'retry-generation' : 'initial-generation';
+      if (scenario === 'new-question') await append({ kind: 'user_message', time: at + 4,
+        conversationId, messageId: 'user-later', message: message('Another request') });
+      await append({ kind: 'assistant_message', time: at + 5, conversationId,
+        turnId: lastTurn, messageId: 'native-final', final: true,
+        message: message('First reply') });
+      if (scenario === 'double-final') await append({ kind: 'assistant_message', time: at + 6,
+        conversationId, turnId: lastTurn, messageId: 'other-final', final: true,
+        message: message('Another final') });
+      if (scenario !== 'no-end') await append({ kind: 'turn_end', time: at + 7,
+        conversationId, turnId: lastTurn, outcome: 'completed' });
+      const answer = await readFirstOutboxAnswer(id, conversationId, 'input-question', 'first-outbox-input');
+      // A later authored question (new-question) is the conversation continuing, not a reason to lose the proof.
+      if (scenario === 'complete' || scenario === 'new-question') expect(answer).toMatchObject({ messageId: 'native-final', text: 'First reply' });
+      else expect(answer).toBeNull();
+      expect(await readFirstOutboxAnswer(id, conversationId, 'input-question', 'wrong-input-id')).toBeNull();
+    });
+});
 const call = (startedAt: number, request = requestId) => recordToolCall({
   conversationId: chat, requestId: request, tool: 'read', args: { paths: ['/project/example.ts'] },
   content: [{ type: 'text', text: 'ok' }], outcome: 'ok', durationMs: 1, startedAt

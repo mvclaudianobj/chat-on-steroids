@@ -7,6 +7,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApiChatApprovalDecision, ApiChatPendingApproval } from '../../shared/api-chat.js';
+import { suspiciousApprovalReason } from '../approval-suspicious.js';
 
 const MAX_SUMMARY_CHARS = 600;
 const MAX_FILES = 20;
@@ -78,6 +79,7 @@ export class ApprovalGate {
       view: {
         approvalId: randomUUID(), turnId: input.turnId, toolCallId: input.toolCallId, tool: input.tool,
         summary: clip(input.summary, MAX_SUMMARY_CHARS), files: (input.files ?? []).slice(0, MAX_FILES).map(file => clip(file, 300)),
+        suspicious: !!suspiciousApprovalReason(`${input.tool}\n${input.summary}\n${canonicalJson(input.action)}`),
         requestedAt: now
       },
       hash, identity, pending,
@@ -121,6 +123,7 @@ export class ApprovalGate {
   answer(approvalId: string, decision: ApiChatApprovalDecision): boolean {
     const entry = this.entries.find(item => item.view.approvalId === approvalId);
     if (!entry) return false;
+    if (entry.view.suspicious && decision !== 'deny') return false;
     entry.resolve(decision);
     return true;
   }
@@ -143,6 +146,11 @@ export class ApprovalGate {
   view(): ApiChatPendingApproval | null {
     const first = this.entries[0];
     return first ? { ...first.view, files: [...first.view.files] } : null;
+  }
+
+  /** Read-only projection for notification liveness; never confers answer authority. */
+  pending(): ApiChatPendingApproval[] {
+    return this.entries.map(entry => ({ ...entry.view, files: [...entry.view.files] }));
   }
 }
 

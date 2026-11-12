@@ -74,5 +74,7 @@ export interface CcrStatus {
   service: CcrServiceView;
   /** Which CLIs Claude Code Router configured itself into (read-only detection). */
   configured: { claude: boolean; codex: boolean };
+  /** Read-only non-secret warning: Codex may be routed by CCR or a different provider. */
+  codexProviderWarning?: 'ccr' | 'incompatible' | null;
   install: CcrInstallProgress | null;
 }

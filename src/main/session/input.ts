@@ -53,6 +53,8 @@ export const inputArgs = z.object({
   imageRequest: z.literal(true).optional(),
   /** A native temporary ChatGPT conversation. Local recording remains enabled. */
   temporaryChat: z.literal(true).optional(),
+  /** Explicit local title for an opening admitted through the control API. */
+  openingTitle: z.string().trim().min(1).max(160).optional(),
   stages: z.array(z.string().trim().min(1).max(16000)).max(11).optional(),
   images: z.array(z.object({ name: z.string().min(1).max(110), dataUrl: z.string().max(512100).regex(/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/) })).max(MAX_INPUT_IMAGES).optional(),
   attachments: z.array(attachmentSchema).max(20).optional(),
@@ -782,6 +784,30 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
     return next;
   });
 }
+/** Reuse one never-offered failed New chat for a pinned Compact & Resume rescue.
+ * This is deliberately narrower than the general browser retry: no owner,
+ * claim, offer, authorization or provider conversation may have existed. An
+ * ambiguous or explicitly cancelled delivery is NEVER replayed automatically. */
+export function requeueNeverOfferedResumeOpening(id: string): Promise<InputEntry | null> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id);
+    if (!row || row.state !== 'failed' || !row.opening || row.sessionId !== id ||
+        row.conversationId || row.offeredAt !== undefined || row.owner ||
+        row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
+        row.messageId || row.cancelledByUser || row.companionInputId ||
+        row.transportIntent !== 'browser' || row.delivery || row.attachmentDelivery ||
+        row.attachments?.length || row.images?.length || row.toolImages?.length) return null;
+    const session = await getSession(id);
+    if (!session || session.conversationId || session.archivedAt || session.endedAt != null ||
+        (session.projectId ?? null) !== (row.projectId ?? null)) return null;
+    const next: InputEntry = { ...row, state: 'queued', owner: null,
+      error: undefined, pickupFailedAt: undefined, pickupRetryCount: undefined };
+    await commit(current.map(entry => entry.id === id ? next : entry));
+    logInfo(`input ${id}: safely requeued the identical never-offered Compact & Resume opening`);
+    return next;
+  });
+}
 async function commit(next: InputEntry[]): Promise<void> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
@@ -971,7 +997,8 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
     existing.conversationId === entry.conversationId &&
     existing.origin?.kind !== 'worker' && existing.origin?.kind !== 'helper';
   const session = recoveredExactOwner ? existing : await createSession({ reservedId: entry.sessionId,
-    title: userTitle(entry.text, authoredTextOf(entry)), titleSource: 'fallback',
+    title: entry.openingTitle ?? userTitle(entry.text, authoredTextOf(entry)),
+    titleSource: entry.openingTitle ? 'manual' : 'fallback',
     ...(entry.temporaryChat ? { temporaryChat: true } : {}),
     origin: entry.branch
       ? { kind: 'desktop', fromSessionId: entry.branch.sessionId, agentId: null, task: '',

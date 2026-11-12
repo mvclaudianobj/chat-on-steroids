@@ -1,4 +1,9 @@
 #!/bin/sh
+if [ "$1" = "marks" ]; then
+  # Consume the exact ref update before other checks run. Reject unknown or
+  # non-fast-forward moves and inspect only commits not in the remote history.
+  node scripts/verify-marks-new-history.mjs || exit 1
+fi
 node scripts/verify-public-history.mjs || exit 1
 # The typecheck CI would otherwise fail minutes later (vitest does not typecheck, #1286). About two
 # seconds with TypeScript 7; a checkout without node_modules skips it and says so.

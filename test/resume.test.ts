@@ -36,7 +36,7 @@ vi.mock('electron', () => ({
 
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { initSecretsPath, setSecret } = await import('../src/main/secrets.js');
-const { bridgePort, pendingCommands, resetBridgeForTests, resumeJobFor, setBrowserOpener, startBridge, stopBridge } =
+const { bridgePort, pendingCommands, resetBridgeForTests, resumeJobFor, setBrowserOpener, startBridge, stopBridge, sweepStaleSwarm } =
   await import('../src/main/bridge.js');
 const durable = await import('../src/main/durable.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableSoon } = durable;
@@ -45,7 +45,7 @@ const { resetRecorderForTests, sessionForConversation } = await import('../src/m
 const { resetSwarm } = await import('../src/main/agents.js');
 const {
   CONTINUATIONS_STATE,
-  restoreContinuations
+  restoreContinuations, continuationByToken
 } = await import('../src/main/session/continuation.js');
 const { makeTempDir, removeTempDir, SAMPLE_BRIEF } = await import('./helpers.js');
 const { BRIDGE_PROTOCOL } = await import('../src/main/version.js');
@@ -64,7 +64,7 @@ const opened: string[] = [];
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; auth?: string | null } = {}
+  options: { body?: unknown; auth?: string | null; headers?: Record<string, string> } = {}
 ): Promise<{ status: number; body: any }> {
   const url = new URL(path, base);
   const payload = options.body === undefined ? null : JSON.stringify(options.body);
@@ -73,7 +73,8 @@ function request(
   // failing pairing with 426 and then reading every later 401 as a bridge bug.
   const headers: Record<string, string> = {
     origin: EXTENSION_ORIGIN,
-    'x-extension-protocol': String(BRIDGE_PROTOCOL)
+    'x-extension-protocol': String(BRIDGE_PROTOCOL),
+    ...options.headers
   };
   if (payload !== null) {
     headers['content-type'] = 'application/json';
@@ -261,31 +262,72 @@ describe('the whole move, when it works', () => {
    * chat itself and the handoff committed eight seconds later. One handoff in four that day; a
    * quarter of an hour of a run doing nothing, with no sign of why.
    */
-  it('opens the chat itself when the browser it was offered to never does', async () => {
+  it('keeps browser ownership when an eligible extension has not claimed the offer', async () => {
     vi.useFakeTimers();
     try {
       await connect();
-      await record();
+      const sessionId = await record();
+      const extension = { 'x-extension-version': '2.1.51.9', 'x-extension-host': 'browser',
+        'x-extension-browser': 'electedbrowser001' };
+      expect((await request('POST', '/status', {
+        headers: extension, body: { openConversations: [CHAT_A] }
+      })).status).toBe(200);
       const { token: continuation } = await press();
       const stored = await capture(continuation);
-      expect(stored.body.placement, 'the offer under test was never made').toBeTruthy();
+      expect(stored.body.commandId).toBeTruthy();
+      const collected = await request('POST', '/status', {
+        headers: extension, body: { openConversations: [CHAT_A] }
+      });
+      expect(collected.body.placement).toMatchObject({ id: stored.body.commandId });
       expect(opened, 'the app opened it straight away, so there is nothing to fall back from')
         .toHaveLength(0);
 
-      // A page that is merely slow still wins: nothing is taken back inside the window.
-      await vi.advanceTimersByTimeAsync(50_000);
+      await vi.advanceTimersByTimeAsync(55_001);
+      await flushDurable();
+      expect(resumeJobFor(sessionId)?.openingAttempts).toBe(1);
       expect(opened).toHaveLength(0);
-
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(opened, 'the offer was never taken back').toHaveLength(1);
-      // The same command, not a second one: its ticket, its lease and its identity are intact.
-      expect(pendingCommands()).toHaveLength(1);
-      expect(pendingCommands()[0]!.id).toBe(stored.body.commandId);
+      await vi.advanceTimersByTimeAsync(2_000);
+      await sweepStaleSwarm(Date.now());
+      await vi.waitFor(() => expect(pendingCommands()[0]?.id).not.toBe(stored.body.commandId));
+      const retry = await request('POST', '/status', {
+        headers: extension, body: { openConversations: [CHAT_A] }
+      });
+      expect(retry.status).toBe(200);
+      expect(retry.body.placement).toMatchObject({ id: pendingCommands()[0]!.id });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(opened, 'an eligible extension must never be bypassed by the OS opener').toHaveLength(0);
+      await flushDurable();
+      expect(continuationByToken(continuation)).toMatchObject({ openingFailures: 2 });
+      expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+      expect(pendingCommands().filter(command => command.what === `resume:${sessionId}`).length).toBeLessThanOrEqual(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(opened, 'no later xdg-open may steal an elected browser handoff').toHaveLength(0);
     } finally {
       vi.useRealTimers();
       // This case is the only one here that lets the app act on its own after the assertions.
       // Let that work land before the next case removes the sessions directory under it.
       await new Promise((resolve) => setTimeout(resolve, 10));
+      await flushDurable();
+    }
+  });
+
+  it('retains a bounded failure path when no eligible extension is connected', async () => {
+    vi.useFakeTimers();
+    try {
+      await connect();
+      const sessionId = await record();
+      const { token: continuation } = await press();
+      const stored = await capture(continuation);
+      expect(stored.body.placement).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushDurable();
+      expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect((await getSession(sessionId))?.conversationId).toBe(CHAT_A);
+      expect(opened.length).toBeLessThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+      await new Promise(resolve => setTimeout(resolve, 10));
       await flushDurable();
     }
   });

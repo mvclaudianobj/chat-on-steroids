@@ -12,6 +12,11 @@ import { EventEmitter } from 'node:events';
 
 type Handler = (event: unknown, payload: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
+const credentialAuth = vi.hoisted(() => ({ revoked: false }));
+vi.mock('../src/main/markspanel-auth.js', async importOriginal => {
+  const original = await importOriginal<typeof import('../src/main/markspanel-auth.js')>();
+  return { ...original, markspanelAccessBlocked: () => credentialAuth.revoked || original.markspanelAccessBlocked() };
+});
 
 vi.mock('electron', () => ({
   ipcMain: {
@@ -916,6 +921,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  credentialAuth.revoked = false;
   resetWorkerArchiveForTests();
   currentWindow = null;
   vi.mocked(dialog.showOpenDialog).mockResolvedValue({ canceled: true, filePaths: [] });
@@ -936,6 +942,65 @@ beforeEach(async () => {
     sessions: { ...defaultConfig().sessions, record: true },
     multiAgent: { enabled: true, maxWorkers: 3, allowUnattributedCalls: false, recoverAgentTabs: true }
   });
+});
+
+it('refuses forged credential recovery confirmations before showing a native dialog', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+  const call = (channel: string, payload?: unknown) => handlers.get(channel)!({ sender: contents, senderFrame: frame }, payload) as Promise<any>;
+  const candidate = 'secrets.unreadable-20261110-120000-123.bin';
+  expect(await call('credentials:start-fresh', { confirmed: true })).toMatchObject({ ok: false });
+  expect(await call('credentials:recover-preserved', { name: candidate, confirmed: true })).toMatchObject({ ok: false });
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
+
+  // A valid request still needs main-process consent, even if the renderer skipped its own question.
+  expect(await call('credentials:start-fresh')).toMatchObject({ ok: false, error: 'Credential recovery cancelled' });
+  expect(await call('credentials:recover-preserved', { name: candidate })).toMatchObject({ ok: false, error: 'Credential recovery cancelled' });
+  expect(dialog.showMessageBox).toHaveBeenCalledTimes(2);
+  for (const invocation of vi.mocked(dialog.showMessageBox).mock.calls) {
+    expect(invocation.at(-1)).toMatchObject({ type: 'warning', defaultId: 0, cancelId: 0 });
+  }
+});
+
+it('rejects a foreign credential frame before opening a dialog', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+  for (const [channel, payload] of [
+    ['credentials:start-fresh', undefined],
+    ['credentials:recover-preserved', { name: 'secrets.unreadable-20261110-120000-123.bin' }]
+  ] as const) {
+    const result = await handlers.get(channel)!({ sender: contents, senderFrame: {} }, payload) as any;
+    expect(result).toMatchObject({ ok: false, error: 'Window not authorized' });
+  }
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
+});
+
+it('aborts credential changes when MarksPanel access is revoked while native confirmation is open', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  let accept!: (reply: { response: number }) => void;
+  vi.mocked(dialog.showMessageBox).mockImplementation(async () => new Promise(resolve => { accept = resolve as typeof accept; }));
+  const candidate = 'secrets.unreadable-20261110-120000-123.bin';
+  const file = path.join(dir, candidate);
+  const original = Buffer.from('synthetic-preserved-file');
+  await fs.writeFile(file, original);
+  for (const [channel, payload] of [
+    ['credentials:start-fresh', undefined],
+    ['credentials:recover-preserved', { name: candidate }]
+  ] as const) {
+    const pending = handlers.get(channel)!(event, payload) as Promise<any>;
+    await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalled());
+    credentialAuth.revoked = true;
+    accept({ response: 1 });
+    expect(await pending).toMatchObject({ ok: false });
+    expect(await fs.readFile(file)).toEqual(original);
+    credentialAuth.revoked = false;
+    vi.mocked(dialog.showMessageBox).mockClear();
+  }
 });
 
 it('archives over Electron IPC, preserves the session on restart and refuses active broker members', async () => {

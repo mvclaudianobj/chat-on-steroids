@@ -24,7 +24,7 @@ it('says the saved keys could not be read, and starts fresh only after the perso
   const button = document.getElementById('credentialsStartFresh') as HTMLButtonElement;
   const applied: unknown[] = [];
   const startFreshCredentials = vi.fn(async () => ({ ok: true as const, data: { state: state(false), setAside: true } }));
-  const api = { startFreshCredentials };
+  const api = { startFreshCredentials, recoverPreservedCredentials: vi.fn() };
 
   expect(notice.hidden).toBe(true);
   paint(state(false), api, next => applied.push(next));
@@ -53,10 +53,29 @@ it('leaves the notice up and re-enables the button when starting fresh fails', a
   const button = document.getElementById('credentialsStartFresh') as HTMLButtonElement;
   const applied: unknown[] = [];
   const startFreshCredentials = vi.fn(async () => ({ ok: false as const, error: 'Secure OS credential storage is unavailable, so nothing was changed' }));
-  paint(state(true), { startFreshCredentials }, next => applied.push(next));
+  paint(state(true), { startFreshCredentials, recoverPreservedCredentials: vi.fn() }, next => applied.push(next));
   button.click();
   await vi.waitFor(() => expect(startFreshCredentials).toHaveBeenCalledOnce());
   await vi.waitFor(() => expect(button.disabled).toBe(false));
   expect(applied).toEqual([]);
   expect(document.getElementById('credentialsUnreadable')!.hidden).toBe(false);
+});
+
+it('shows preserved candidates and recovers only after a fresh confirmation', async () => {
+  const { paintCredentialsNotice: paint } = await import('../src/renderer/credentials-notice.js');
+  const name = 'secrets.unreadable-20261110-120000-123.bin';
+  const applied: unknown[] = [];
+  const recoverPreservedCredentials = vi.fn(async () => ({ ok: true as const, data: state(false) }));
+  const api = { startFreshCredentials: vi.fn(), recoverPreservedCredentials };
+  paint({ ...state(false), preservedSecretCandidates: [name] }, api, next => applied.push(next));
+  const button = document.getElementById('credentialsRecoverButton') as HTMLButtonElement;
+  expect(document.getElementById('credentialsRecover')!.hidden).toBe(false);
+  expect((document.getElementById('credentialsRecoverChoice') as HTMLSelectElement).value).toBe(name);
+  confirm.mockReturnValueOnce(false);
+  button.click();
+  await Promise.resolve();
+  expect(recoverPreservedCredentials).not.toHaveBeenCalled();
+  button.click();
+  await vi.waitFor(() => expect(recoverPreservedCredentials).toHaveBeenCalledWith(name));
+  expect(applied).toHaveLength(1);
 });

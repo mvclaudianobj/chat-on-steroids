@@ -205,6 +205,12 @@
         <span>The keys saved on this computer could not be read, so new keys cannot be saved. If restarting the app does not help, you can start fresh.</span>
         <button class="btn btn-quiet" id="credentialsStartFresh" type="button">Start fresh…</button>
       </div>
+      <div class="notice" id="credentialsRecover" role="status" hidden>
+        <i class="ico ph ph-lock-key" aria-hidden="true"></i>
+        <span>A preserved credential backup is available. Recovery requires the same operating-system key and will never replace existing saved keys.</span>
+        <select id="credentialsRecoverChoice" aria-label="Preserved credential backup"></select>
+        <button class="btn btn-quiet" id="credentialsRecoverButton" type="button">Recover saved keys…</button>
+      </div>
       <div class="notice" id="automaticPause" role="status" hidden>
         <i class="ico ph ph-clock" aria-hidden="true"></i>
         <span id="automaticPauseText"></span>
@@ -294,6 +300,19 @@
               <div class="settings-surface pane appearance-settings-card">
                 <div class="setting"><span class="setting-text"><b>Export settings</b><em>Saves your settings to a file. Folders and this computer's connection to ChatGPT stay out.</em></span><button class="btn" id="exportSettings" type="button">Export…</button></div>
                 <div class="setting"><span class="setting-text"><b>Import settings</b><em>Takes the settings from a backup file. You see how many change before anything does.</em></span><button class="btn" id="importSettings" type="button">Import…</button></div>
+              </div>
+            </section>
+            <section class="appearance-section" id="dataBackupSettings">
+              <header class="settings-section-head"><div><h2>Backup and restore</h2><p>Daily backups of your Chat Marks data, kept on this computer only. Nothing is uploaded.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card">
+                <label class="setting"><span class="setting-text"><b>Automatic daily backup</b><em>If Chat Marks is closed at that time, the backup is made when it opens.</em></span><input id="dataBackupEnabled" type="checkbox" /></label>
+                <label class="setting"><span class="setting-text"><b>Backup time</b><em>Your local time.</em></span><input id="dataBackupTime" type="time" step="60" value="02:00" /></label>
+                <div class="setting"><span class="setting-text"><b>Backup folder</b><em id="dataBackupFolder"></em></span><button class="btn" id="dataBackupChoose" type="button">Choose…</button></div>
+                <label class="setting"><span class="setting-text"><b>Keep the last</b><em>Older automatic and manual backups are deleted.</em></span><input id="dataBackupRetention" type="number" min="1" max="365" value="14" /></label>
+                <div class="setting"><span class="setting-text"><b>Back up now</b><em>Includes settings, Company, chats, skills, pets, plugins and the vault files, which are copied without being opened. Stored with private permissions.</em></span><button class="btn" id="dataBackupNow" type="button">Back up now</button></div>
+                <p class="muted" id="dataBackupStatus" role="status" hidden></p>
+                <div id="dataBackupList" class="data-backup-list" role="region" aria-label="Backups"></div>
+                <p class="muted">Restoring asks for your confirmation here and cannot be started by agents or other apps.</p>
               </div>
             </section>
             <section class="appearance-section">

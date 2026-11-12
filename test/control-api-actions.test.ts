@@ -240,6 +240,10 @@ describe('with actions switched off', () => {
         await post('/v1/inputs/ffffffff-ffff-4fff-8fff-ffffffffffff/cancel', { anything: 1 }),
         await post('/v1/inputs/not-even-an-id/cancel'),
         await post('/v1/sessions/' + chatSession + '/stop', { turnId: 'turn-1' }),
+        await post('/v1/sessions/' + chatSession + '/rename', { title: 'Blocked' }),
+        await post('/v1/sessions/' + chatSession + '/pin', { pinned: true }),
+        await post('/v1/projects', { path: '/tmp/unapproved' }),
+        await post('/v1/sessions/' + chatSession + '/automation/run', { id: randomUUID() }),
         // Announces far more body than it sends, and names no content type.
         await call('POST', '/v1/inputs', { body: '{}', headers: { 'content-length': '5000000', 'content-type': '' } }),
         await call('POST', '/v1/inputs', { body: 'not json', headers: { 'content-type': 'text/plain' } })
@@ -265,7 +269,7 @@ describe('with actions switched off', () => {
     expect(refused.status).toBe(403);
     expect(refused.continued).toBe(false);
     expect((await call('GET', '/v1/inputs')).status).toBe(200);
-    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/company/requests', 'PATCH /v1/company/requests/{id}', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive', 'POST /v1/session-import/send', 'POST /v1/session-export/opencode'] });
+    expect((await call('GET', '/v1/health')).body.actions).toEqual({ enabled: false, routes: ['POST /v1/inputs', 'POST /v1/inputs/{id}/cancel', 'POST /v1/company/requests', 'PATCH /v1/company/requests/{id}', 'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack', 'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive', 'POST /v1/sessions/{id}/rename', 'POST /v1/sessions/{id}/model', 'POST /v1/projects', 'POST /v1/projects/{id}/rename', 'POST /v1/projects/{id}/remove', 'POST /v1/projects/{id}/groups', 'POST /v1/groups/{id}/rename', 'POST /v1/groups/{id}/remove', 'POST /v1/sessions/{id}/move', 'POST /v1/sessions/{id}/unarchive', 'POST /v1/sessions/{id}/pin', 'POST /v1/notifications/{id}/ack', 'POST /v1/sessions/{id}/automation', 'POST /v1/sessions/{id}/automation/pause', 'POST /v1/sessions/{id}/automation/run', 'POST /v1/company/bindings/confirm', 'POST /v1/company/bindings/revoke', 'POST /v1/company/bindings/role', 'POST /v1/company/config/seats', 'POST /v1/company/config/roles', 'POST /v1/company/config/limits', 'POST /v1/company/config/goal', 'POST /v1/company/config/access', 'POST /v1/session-import/send', 'POST /v1/session-export/opencode'] });
   });
 
   it('follows the switch on the next request without restarting the listener', async () => {
@@ -467,6 +471,71 @@ describe('the request body', () => {
 });
 
 describe('sending', () => {
+  it('creates, pauses, resumes and requests one scheduled run with durable idempotency', async () => {
+    const sessionId = await answeringSession('Automation API', 'chat-control-automation-scheduled', 'turn-automation-test');
+    const route = `/v1/sessions/${sessionId}/automation`;
+    const create = { id: randomUUID(), kind: 'scheduled', text: 'Daily status', repeat: { kind: 'daily', at: '09:15' }, until: null };
+    const created = await post(route, create);
+    expect(created.status).toBe(200);
+    expect(created.body).toMatchObject({ operation: 'create', accepted: true, replayed: false });
+    const replay = await post(route, create);
+    expect(replay.body.replayed).toBe(true);
+    expect((await post(route, { ...create, text: 'Different' })).body.error).toBe('id_conflict');
+    const pause = { id: randomUUID(), paused: true };
+    expect((await post(route + '/pause', pause)).body).toMatchObject({ operation: 'pause', accepted: true });
+    const resume = { id: randomUUID(), paused: false };
+    expect((await post(route + '/pause', resume)).body).toMatchObject({ operation: 'resume', accepted: true });
+    const run = { id: randomUUID() };
+    expect((await post(route + '/run', run)).status).toBe(202);
+    expect((await post(route + '/run', run)).body.replayed).toBe(true);
+  });
+
+  it('gates project and chat organization, refusing new roots and invalid membership', async () => {
+    expect((await post('/v1/projects', { path: '/tmp/unapproved-root' })).status).toBe(409);
+    expect((await post('/v1/projects', { path: '/tmp/unapproved-root', approveRoot: true })).status).toBe(400);
+    expect((await post('/v1/projects/not-a-uuid/remove', {})).status).toBe(404);
+    expect((await post('/v1/sessions/' + chatSession + '/move', { projectId: randomUUID() })).status).toBe(409);
+    expect((await post('/v1/sessions/' + chatSession + '/move', { projectId: null, groupId: 'bad' })).status).toBe(400);
+    expect((await post('/v1/sessions/' + chatSession + '/pin', { pinned: true, extra: 1 })).status).toBe(400);
+    expect((await post('/v1/sessions/' + chatSession + '/pin', { pinned: true })).body).toMatchObject({ sessionId: chatSession, pinned: true });
+    expect((await post('/v1/sessions/' + chatSession + '/pin', { pinned: false })).body.pinned).toBe(false);
+  });
+
+  it('keeps an explicit new-chat title through durable admission and refuses changed retries', async () => {
+    const id = randomUUID();
+    const body = { id, text: 'Investigate the branch', title: '[marks5]' };
+    const created = await post('/v1/inputs', body);
+    expect(created.status).toBe(202);
+    expect((await outbox()).find(row => row.id === id)?.openingTitle).toBe('[marks5]');
+    await expect((await import('../src/main/session/read-model.js')).readSession(id)).resolves.toMatchObject({
+      title: '[marks5]', titleSource: 'manual'
+    });
+    expect((await post('/v1/inputs', body)).status).toBe(200);
+    expect((await post('/v1/inputs', { ...body, title: '[marks6]' })).body.error).toBe('id_conflict');
+    expect((await post('/v1/inputs', { ...body, title: undefined })).body.error).toBe('id_conflict');
+    expect((await post('/v1/inputs', { ...body, sessionId: chatSession })).status).toBe(400);
+  });
+
+  it('renames existing sessions without changing worker ownership or accepting invalid fields', async () => {
+    const route = '/v1/sessions/' + chatSession + '/rename';
+    const first = await post(route, { title: '[*coo]' });
+    expect(first.status).toBe(200);
+    expect(first.body).toEqual({ sessionId: chatSession, title: '[*coo]' });
+    expect((await post(route, { title: '[*coo]' })).status).toBe(200);
+    expect((await post(route, { title: '[marks1]', extra: true })).status).toBe(400);
+    expect((await post('/v1/sessions/missing-session/rename', { title: 'X' })).status).toBe(404);
+    const worker = await makeSession('Worker', 'worker-control-rename', { kind: 'worker', fromSessionId: chatSession, agentId: 'worker-1', task: 't' });
+    expect((await post('/v1/sessions/' + worker + '/rename', { title: 'Spoof' })).body.error).toBe('session_not_controllable');
+  });
+
+  it('refuses a standalone ChatGPT model change without claiming browser control', async () => {
+    const route = `/v1/sessions/${chatSession}/model`;
+    expect((await post(route, { model: 'gpt-6', reasoningEffort: 'high' })).body.error)
+      .toBe('model_change_requires_browser');
+    expect((await post(route, { reasoningEffort: 'invalid' })).status).toBe(400);
+    expect((await post(route, {})).status).toBe(400);
+  });
+
   it('admits a message to an existing chat through the desktop send path and reports only what the row proves', async () => {
     const id = randomUUID();
     const reply = await post('/v1/inputs', { id, sessionId: chatSession, text: '  Keep going, check the last commit.  ' });
@@ -1291,6 +1360,15 @@ describe('stopping an answer', () => {
 });
 
 describe('worker cleanup and session archive action gates', () => {
+  it('returns a specific 409 when active source work prevents archiving', async () => {
+    const session = await createSession({ conversationId: 'chat-busy-archive-' + randomUUID() });
+    await appendEvent(session.id, { source: 'extension', kind: 'turn_start',
+      time: Date.now(), turnId: 'active-owner-turn' });
+    const refused = await post('/v1/sessions/' + session.id + '/archive', {});
+    expect(refused.status).toBe(409);
+    expect(refused.body).toMatchObject({ error: 'archive_blocked' });
+    expect(refused.body.detail).toContain('active or unresolved');
+  });
   it('rejects owner archive without Allow actions and refuses extra body fields', async () => {
     const owner = randomUUID();
     gate.actions = false;

@@ -261,8 +261,9 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   };
   const alwaysAnswer = answer('always', () => t('Approve and don\'t ask again in this chat'));
   const prefixAnswer = answer('prefix', () => t('Approve this command family for the session'));
+  const denyAnswer = answer('deny', () => t('Deny'));
   alwaysAnswer.addEventListener('click', event => { if (engineOf() === 'claude') { event.stopImmediatePropagation(); event.preventDefault(); } }, { capture: true });
-  actions.append(answer('approve', () => t('Approve'), true), answer('deny', () => t('Deny')), alwaysAnswer, prefixAnswer);
+  actions.append(answer('approve', () => t('Approve'), true), denyAnswer, alwaysAnswer, prefixAnswer);
   const revokePrefixes = document.createElement('button');
   revokePrefixes.id = 'apiChatRevokeCodexPrefixes';
   revokePrefixes.type = 'button';
@@ -858,8 +859,14 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     cardSummary.textContent = pending.summary;
     cardFiles.replaceChildren(...pending.files.map(file => Object.assign(document.createElement('li'), { textContent: file })));
     cardFiles.hidden = !pending.files.length;
+    cardSummary.textContent = pending.suspicious
+      ? `${pending.summary}\n${t('Suspicious — approve in the original chat. Remote and automatic approval are blocked.')}`
+      : pending.summary;
     prefixAnswer.title = pending.codexPrefix ? `Somente nesta sessão: ${pending.codexPrefix}` : '';
-    for (const button of actions.querySelectorAll('button')) button.disabled = answering;
+    for (const button of actions.querySelectorAll('button')) {
+      const action = (button as HTMLButtonElement);
+      action.disabled = answering || !!pending.suspicious && action !== denyAnswer;
+    }
   }
   revokePrefixes.addEventListener('click', () => void change({ codexRevokePrefixes: true }));
 
@@ -868,6 +875,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     const id = shownFor;
     const approvalId = card.dataset.approvalId;
     if (!id || !approvalId || answering) return;
+    if (decision !== 'deny' && view?.pending?.approvalId === approvalId && view.pending.suspicious) return;
     answering = true;
     paint();
     try {

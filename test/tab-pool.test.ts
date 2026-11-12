@@ -14,6 +14,16 @@ function open(tabs: PoolTab[], target: string, max: number, evictable: (id: stri
 }
 
 describe('one page per conversation', () => {
+  it('a marked successor URL gets a page of its own even when the source chat already has one', () => {
+    const tabs: PoolTab[] = [{ id: 1, url: url('source-chat'), lastAccessed: 1, active: true }];
+    const marked = `${url('source-chat')}?clf=abc&clf_project=1#clf=abc`;
+    expect(planTabOpen({ url: marked, tabs, max: 16, evictable: () => true }).reuse).toBe(1);
+    expect(planTabOpen({ url: marked, tabs, max: 16, evictable: () => true, forceNew: true })).toEqual({ reuse: null, evict: [] });
+    const full: PoolTab[] = [{ id: 1, url: url('source-chat'), lastAccessed: 9, active: true },
+      { id: 2, url: url('quiet'), lastAccessed: 1, active: false }];
+    expect(planTabOpen({ url: marked, tabs: full, max: 2, evictable: () => true, forceNew: true })).toEqual({ reuse: null, evict: [2] });
+  });
+
   it('five recoveries of the same worker leave one page', () => {
     const tabs: PoolTab[] = [];
     const ids = [1, 2, 3, 4, 5].map(n => open(tabs, url('worker-chat-1'), 16, () => true, n));

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { makeTempDir, removeTempDir, writeTree } from './helpers.js';
 import {
   CLAUDE_DIRECT_SETTINGS, CLAUDE_FLAG_SETTINGS, CLAUDE_ROUTER_ENV_KEYS, claudeRouteSettings, codexRouteOverrides, detectClaudeRouter,
-  CODEX_OFFICIAL_BASE_URLS, CODEX_OFFICIAL_CATALOG, codexOfficialBaseUrl, detectCodexRouter, effectiveRoute, localProxyAnswers, type RoutingEnvironment
+  CODEX_OFFICIAL_BASE_URLS, CODEX_OFFICIAL_CATALOG, codexOfficialBaseUrl, detectCodexRouter, codexProviderWarning, effectiveRoute, localProxyAnswers, type RoutingEnvironment
 } from '../src/main/agent-engine/router.js';
 import { codexServerArgv } from '../src/main/agent-engine/codex-protocol.js';
 import net from 'node:net';
@@ -83,6 +83,17 @@ describe('Claude Code Router detection: Claude Code', () => {
 });
 
 describe('Claude Code Router detection: Codex', () => {
+  it('reports configured CCR or an incompatible provider without editing or exposing the TOML', async () => {
+    const file = path.join(home, '.codex', 'config.toml');
+    await writeTree(home, { '.codex/config.toml': CCR_CODEX_CONFIG });
+    expect(codexProviderWarning(environment())).toBe('ccr');
+    expect(await fs.readFile(file, 'utf8')).toBe(CCR_CODEX_CONFIG);
+    await writeTree(home, { '.codex/config.toml': 'model_provider = "private-vendor"\n# private token synthetic\n' });
+    expect(codexProviderWarning(environment())).toBe('incompatible');
+    expect(await fs.readFile(file, 'utf8')).toContain('private token synthetic');
+    await writeTree(home, { '.codex/config.toml': 'model_provider = "openai"\n' });
+    expect(codexProviderWarning(environment())).toBeNull();
+  });
   it('detects CCR as the provider and uses the built-in provider and Codex\'s official catalog directly', async () => {
     await writeTree(home, { '.codex/config.toml': CCR_CODEX_CONFIG });
     const detection = detectCodexRouter(environment());

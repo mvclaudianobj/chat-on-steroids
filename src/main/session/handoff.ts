@@ -19,6 +19,7 @@ import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
 import { remoteModeInstructions } from '../remote/mode.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt, userPromptText } from '../../shared/user-prompt.js';
 import type { AgentPlan } from '../../shared/agent-plan.js';
+import { COMPANY_WORKERS_PREAMBLE } from '../../shared/company.js';
 
 export interface PrepareHandoffInput {
   sessionId: string;
@@ -35,6 +36,8 @@ export interface PrepareHandoffInput {
   sourceTurnId?: string | null;
   /** Only the app's own recovery text assembled from durable session records may bypass the model-brief floor. */
   durableFallback?: boolean;
+  /** Saved-brief recreation must preserve the entire source, without middle truncation. */
+  requireWholeBrief?: boolean;
 }
 
 /**
@@ -180,6 +183,7 @@ export function resumeBootstrapText(summary: string, token = ''): string {
   const identity = destinationContinuationMarker(token);
   return (
     (identity ? `${identity}\n\n` : '') +
+    COMPANY_WORKERS_PREAMBLE +
     'Continuing a Chat Marks session that was compacted. This is the brief the previous chat wrote about ' +
     'its own work; carry on from it rather than starting again.\n\n' +
     summary
@@ -222,9 +226,15 @@ export function resumeBootstrapMatches(recorded: string, summary: string): boole
     return marker?.kind === 'RESUME' && prompt === prompt.trimStart() && prompt.slice(end, end + 2) === '\n\n'
       ? prompt.slice(end + 2) : prompt;
   };
-  const expected = canonical(resumeBootstrapText(summary));
+  // Keep recognizing already recorded pre-upgrade continuations; matching is provenance,
+  // not permission to rewrite a message the browser previously accepted.
+  const expected = strip(canonical(resumeBootstrapText(summary)));
+  const previous = expected.startsWith(COMPANY_WORKERS_PREAMBLE)
+    ? expected.slice(COMPANY_WORKERS_PREAMBLE.length) : expected;
   const normalized = canonical(recorded);
-  return strip(normalized) === expected || strip(unescapeMarkdown(normalized)) === expected;
+  const literal = strip(normalized);
+  const escaped = strip(unescapeMarkdown(normalized));
+  return literal === expected || escaped === expected || literal === previous || escaped === previous;
 }
 
 /**
@@ -300,6 +310,11 @@ export async function prepareHandoff(input: PrepareHandoffInput): Promise<Handof
   const bootstrap = resumeBootstrapText('', input.continuationToken);
   const framedBootstrap = marks ? prependUserPrompt(bootstrap, marks) : bootstrap;
   const overhead = (remote ? remote + '\n\n' : '').length + framedBootstrap.length + planNotice.length;
+  // A saved-brief recreation may never silently omit its middle to fit a fresh prompt.
+  // Ordinary first captures retain the legacy bounded-document behavior.
+  if (input.requireWholeBrief && text.length + overhead > MAX_CHATGPT_MESSAGE_CHARS) {
+    throw new Error('The saved briefing does not fit in the replacement chat message');
+  }
   text = boundBrief(text, MAX_CHATGPT_MESSAGE_CHARS - overhead);
   // Checked again here, and not only at the bridge route that can word the refusal well,
   // because this is the one function that writes a handoff to disk. A stub that reaches the

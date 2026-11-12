@@ -721,6 +721,8 @@ export interface BridgeStatus {
    * this app process, which is why "no extension version" never means "outdated extension".
    */
   extensionVersion: string | null;
+  /** Live companions reporting conflicting versions or builds, without browser identifiers. */
+  extensionConflict?: Array<{ version: string; build: string | null; host: 'cos' | 'browser' | 'unknown'; engine?: 'gecko' }> | null;
   /**
    * `gecko` when the browser that reported `extensionVersion` is Firefox, whose signed add-on
    * Firefox updates itself. With several browsers connected, that version is the oldest of them.
@@ -956,6 +958,8 @@ export interface AppState {
   recordingStorageFull?: boolean;
   /** True when the saved keys exist but working secure storage could not read them; saves fail until the person starts fresh. */
   credentialsUnreadable?: boolean;
+  /** Only opaque names of preserved credential backups, never values. */
+  preservedSecretCandidates?: string[];
   platform: PlatformInfo;
   /** Main-process compatibility decision for Marks-owned features. */
   marksCompatibility?: import('./marks-platform-compat.js').MarksCompatibility;

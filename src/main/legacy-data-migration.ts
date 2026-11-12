@@ -30,7 +30,7 @@ const EXCLUDED_TOP = new Set([
 const destinationRel = (sourceRel: string): string =>
   sourceRel === 'secrets.bin' ? 'secrets.legacy-encrypted.bin' : sourceRel;
 
-interface FileEntry { rel: string; bytes: number; sha256: string }
+interface FileEntry { rel: string; bytes: number; sha256: string; link?: string }
 interface MigrationState {
   version: 1;
   phase: 'staging' | 'swapping' | 'done';
@@ -97,6 +97,49 @@ async function hashFile(file: string): Promise<{ bytes: number; sha256: string }
   } finally { await handle.close(); }
 }
 
+/** Only relative links whose resolved target stays inside this profile are portable. */
+async function internalLink(root: string, file: string): Promise<string> {
+  const link = await fs.readlink(file);
+  if (!link || path.isAbsolute(link) || link.includes('\0')) throw Error('Migration refuses external symbolic links');
+  const target = path.resolve(path.dirname(file), link);
+  if (!target.startsWith(path.resolve(root) + path.sep)) throw Error('Migration refuses external symbolic links');
+  const actual = await fs.realpath(file);
+  if (!actual.startsWith(path.resolve(root) + path.sep)) throw Error('Migration refuses external symbolic links');
+  const stat = await fs.stat(file);
+  if (!stat.isFile() && !stat.isDirectory()) throw Error('Migration refuses symbolic links to special files');
+  return link;
+}
+
+function rebaseConfig(value: unknown, oldRoot: string, newRoot: string): unknown {
+  if (typeof value === 'string') {
+    const old = path.resolve(oldRoot);
+    return value === old ? newRoot : value.startsWith(old + path.sep)
+      ? newRoot + value.slice(old.length) : value;
+  }
+  if (Array.isArray(value)) return value.map(item => rebaseConfig(item, oldRoot, newRoot));
+  if (value && typeof value === 'object')
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rebaseConfig(item, oldRoot, newRoot)]));
+  return value;
+}
+
+async function projectedConfig(file: string, oldRoot: string, newRoot: string): Promise<Buffer> {
+  const original = await fs.readFile(file);
+  if (original.length > 8 * 1024 * 1024) throw Error('Migration config is too large to rewrite safely');
+  let value: unknown;
+  try { value = JSON.parse(original.toString('utf8')); }
+  catch { return original; } // Preserve unreadable legacy settings for the normal config recovery owner.
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return original;
+  const mapped = rebaseConfig(value, oldRoot, newRoot);
+  if (JSON.stringify(mapped) === JSON.stringify(value)) return original;
+  return Buffer.from(JSON.stringify(mapped, null, 2) + '\n');
+}
+
+async function projectedEntry(file: FileEntry, sourceRoot: string, targetRoot: string): Promise<FileEntry> {
+  if (file.rel !== 'config.json') return { ...file, rel: destinationRel(file.rel) };
+  const transformed = await projectedConfig(within(sourceRoot, file.rel), sourceRoot, targetRoot);
+  return { rel: file.rel, bytes: transformed.length, sha256: createHash('sha256').update(transformed).digest('hex') };
+}
+
 async function filesIn(root: string, excluded = false): Promise<FileEntry[]> {
   const files: FileEntry[] = [];
   let total = 0;
@@ -106,8 +149,11 @@ async function filesIn(root: string, excluded = false): Promise<FileEntry[]> {
       const rel = prefix ? `${prefix}/${name}` : name;
       const file = within(root, rel);
       const stat = await fs.lstat(file);
-      if (stat.isSymbolicLink()) throw Error('Migration refuses symbolic links');
-      if (stat.isDirectory()) await visit(file, rel);
+      if (stat.isSymbolicLink()) {
+        const link = await internalLink(root, file);
+        files.push({ rel, bytes: 0, sha256: createHash('sha256').update(link).digest('hex'), link });
+      }
+      else if (stat.isDirectory()) await visit(file, rel);
       else if (stat.isFile()) {
         const hashed = await hashFile(file);
         total += hashed.bytes;
@@ -124,7 +170,7 @@ function inventoryDigest(files: FileEntry[]): string {
   return createHash('sha256').update(JSON.stringify(files)).digest('hex');
 }
 const equals = (a: FileEntry, b: FileEntry): boolean =>
-  a.rel === b.rel && a.bytes === b.bytes && a.sha256 === b.sha256;
+  a.rel === b.rel && a.bytes === b.bytes && a.sha256 === b.sha256 && a.link === b.link;
 
 /**
  * Staging renames the old OS-key ciphertext to an inert filename. The existing
@@ -134,9 +180,11 @@ const equals = (a: FileEntry, b: FileEntry): boolean =>
 async function verifyTree(root: string, files: FileEntry[], layout: 'staging' | 'original'): Promise<void> {
   await plainDirectory(root);
   const present = await filesIn(root);
-  const expected = files.map(file => layout === 'staging'
-    ? { ...file, rel: destinationRel(file.rel) }
-    : file).sort((a, b) => a.rel.localeCompare(b.rel));
+  const parent = path.basename(root) === 'staging' ? path.dirname(path.dirname(root)) : path.dirname(root);
+  const expected = await Promise.all(files.map(file => layout === 'staging'
+    ? projectedEntry(file, path.join(parent, LEGACY_PROFILE_NAME), path.join(parent, CHATMARKS_PROFILE_NAME))
+    : file));
+  expected.sort((a, b) => a.rel.localeCompare(b.rel));
   const sortedPresent = present.sort((a, b) => a.rel.localeCompare(b.rel));
   if (sortedPresent.length !== expected.length || sortedPresent.some((file, i) => !equals(file, expected[i]!)))
     throw Error(layout === 'staging'
@@ -234,11 +282,12 @@ async function loadState(root: string): Promise<MigrationState | null> {
     !(value.previousFiles === null || (Array.isArray(value.previousFiles) &&
       value.previousFiles.length <= MAX_FILES &&
       value.previousFiles.every(file => safeRel(file.rel) && Number.isSafeInteger(file.bytes) && file.bytes >= 0 &&
-        /^[a-f0-9]{64}$/.test(file.sha256)))) ||
+        /^[a-f0-9]{64}$/.test(file.sha256) && (file.link === undefined || typeof file.link === 'string')))) ||
     (value.archive !== null && (typeof value.archive !== 'string' ||
       !/^chatmarks\.before-migration-[a-f0-9-]{36}$/.test(value.archive))) ||
     value.files.some(file => !safeRel(file.rel) || !Number.isSafeInteger(file.bytes) || file.bytes < 0 ||
-      !/^[a-f0-9]{64}$/.test(file.sha256)) || inventoryDigest(value.files) !== value.sourceDigest)
+      !/^[a-f0-9]{64}$/.test(file.sha256) || (file.link !== undefined &&
+      (typeof file.link !== 'string' || !file.link || path.isAbsolute(file.link)))) || inventoryDigest(value.files) !== value.sourceDigest)
     throw Error('Invalid migration state; existing data was not touched');
   return value;
 }
@@ -331,16 +380,34 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
   if (!(await plainDirectory(staging, true))) await fs.mkdir(staging, { mode: 0o700 });
   for (const file of sourceFiles) {
     const dest = await ensurePlainParents(staging, destinationRel(file.rel));
+    const expected = await projectedEntry(file, legacy, current);
     const existing = await fs.lstat(dest).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return null;
       throw error;
     });
+    if (file.link !== undefined) {
+      if (existing) {
+        if (!existing.isSymbolicLink() || await fs.readlink(dest) !== file.link)
+          throw Error('Migration staging link changed unexpectedly');
+        continue;
+      }
+      await fs.symlink(file.link, dest);
+      await options.testHook?.('copied-file');
+      continue;
+    }
     if (existing && (!existing.isFile() || existing.isSymbolicLink()))
       throw Error('Migration staging contains an unsafe entry');
-    if (existing && existing.size === file.bytes &&
-      (await hashFile(dest)).sha256 === file.sha256) continue;
+    if (existing && existing.size === expected.bytes &&
+      (await hashFile(dest)).sha256 === expected.sha256) continue;
     if (existing) throw Error('Migration staging file changed unexpectedly; manual review required');
     await copyChecked(within(legacy, file.rel), dest, file, work);
+    if (file.rel === 'config.json' && expected.sha256 !== file.sha256) {
+      const rewritten = await projectedConfig(within(legacy, file.rel), legacy, current);
+      // The source is immutable. Only the staged copy receives rewritten profile paths.
+      const sourceNow = await hashFile(within(legacy, file.rel));
+      if (sourceNow.sha256 !== file.sha256) throw Error('Migration config changed during rewrite');
+      await fs.writeFile(dest, rewritten, { mode: 0o600 });
+    }
     await options.testHook?.('copied-file');
   }
   await verifyTree(staging, sourceFiles, 'staging');

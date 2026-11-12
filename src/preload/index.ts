@@ -41,6 +41,7 @@ import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
 import type { ScheduledRunListItem, ScheduleRepeat } from '../shared/schedule.js';
 import { BRAIN_IMPORT_ACTIONS } from '../shared/brain-import-actions.js';
+import { SESSION_IMPORT_ACTIONS } from '../shared/session-import-actions.js';
 import type { BrainImportProgress } from '../shared/brain-import.js';
 import type {
   Handoff,
@@ -128,6 +129,9 @@ export interface SessionDetail {
 const api = {
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
+  companyChatLinkView: (sessionId: string) => call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: 'view', sessionId }),
+  companyChatLinkSet: (sessionId: string, principal: string, mode: 'link' | 'unlink') =>
+    call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: mode, sessionId, principal }),
   companyBlanketStatus: () => call<{
     targets: import('../main/approval-blanket.js').CompanyBlanketTarget[];
     grants: import('../main/approval-blanket.js').ApprovalBlanketGrant[];
@@ -337,6 +341,13 @@ const api = {
   importSettingsBackup: (token: string, includeKeys: boolean, passphrase?: string) =>
     // `warnings`: what went wrong after the settings were written, each a sentence of its own.
     call<{ state: AppState; changedCount: number; keyCount: number; warnings?: string[] }>('settings:importApply', { token, includeKeys, ...(passphrase !== undefined ? { passphrase } : {}) }),
+  /** Local data backup (Settings > Backup and restore). Restoring is confirmed by a native dialog in the main process. */
+  dataBackupState: () => call<import('../main/data-backup-ipc.js').DataBackupState>('dataBackup:state'),
+  dataBackupSave: (settings: { enabled: boolean; time: string; directory: string; retention: number }) => call<import('../main/data-backup-ipc.js').DataBackupState>('dataBackup:save', settings),
+  dataBackupChooseFolder: () => call<import('../main/data-backup-ipc.js').DataBackupState>('dataBackup:chooseFolder'),
+  dataBackupNow: () => call<import('../main/data-backup-ipc.js').DataBackupState>('dataBackup:now'),
+  dataBackupVerify: (name: string) => call<{ ok: boolean; state: import('../main/data-backup-ipc.js').DataBackupState }>('dataBackup:verify', { name }),
+  dataBackupRestore: (name: string) => call<{ restored: boolean }>('dataBackup:restore', { name }),
   testPhonePush: () => call<void>('phonePush:test', undefined),
   connectTelegram: (token: string) => call<AppState>('telegram:connect', { token }),
   disconnectTelegram: () => call<AppState>('telegram:disconnect', undefined),
@@ -442,8 +453,7 @@ const api = {
   },
   /** Dedicated session import with fixed actions; renderer never names an arbitrary file path. */
   sessionImport: (action: string, payload: Record<string, unknown> = {}) => {
-    const allowed = ['databases', 'targets', 'sessions', 'preview', 'send', 'exportOpenCode'];
-    if (!allowed.includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown session import action' });
+    if (!(SESSION_IMPORT_ACTIONS as readonly string[]).includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown session import action' });
     return call<unknown>('marksSessionImport:request', { action, ...payload });
   },
   /** Chat Marks H2: copy, index and import progress of old history. */
@@ -494,6 +504,7 @@ const api = {
   resetPluginRefresh: () => call<AppState>('plugin-refresh:reset'),
   /** Sets an unreadable credentials file aside (kept as a backup) so keys can be saved again. */
   startFreshCredentials: () => call<{ state: AppState; setAside: boolean }>('credentials:start-fresh'),
+  recoverPreservedCredentials: (name: string) => call<AppState>('credentials:recover-preserved', { name }),
   saveSettings: (patch: SettingsPatch, base: SettingsPatch) => call<AppState>('settings:save', { patch, base }),
   addRoot: () => call<AppState>('roots:add'),
   /** A folder dropped on the window; only the preload can learn a dropped File's path. */
@@ -554,6 +565,9 @@ const api = {
   // there is nothing here to choose - the main process knows what is staged.
   modulesStatus: () => call<MarksModuleState[]>('modules:status'),
   localLlmPreflight: () => call<import('../shared/local-llm.js').LocalLlmStatus>('localLlm:preflight'),
+  marksLlmStatus: () => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:status'),
+  marksLlmRequestDownload: () => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:requestDownload'),
+  marksLlmAction: (action: import('../main/marksllm-runtime.js').MarksLlmAction, payload?: import('../main/marksllm-runtime.js').MarksLlmPayload) => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:action', {action,payload}),
   moduleAction: (id: MarksModuleState['id'], action: MarksModuleAction, managementUrl?: string) => call<MarksModuleState[]>('modules:action', { id, action, managementUrl }),
   // Chat Marks: CLIProxyAPI management. The password only travels in; API keys come back masked.
   cliProxyStatus: (refresh = false) => call<import('../shared/cliproxy.js').CliProxyManageStatus>('marksCliProxy:request', { action: 'status', refresh }),
@@ -623,6 +637,8 @@ const api = {
   resumeAllUnfinished: () =>
     call<{attempted:number;succeeded:number;failures:number;deferred:number;openedIds:string[];queuedIds:string[]}>('sessions:resumeAllUnfinished'),
   listProjects: () => call<LocalProject[]>('projects:list'),
+  projectTaskPoolLoopStatus: (projectId: string) => call<{ enabled: boolean; intervalMinutes: 5 | 10; lastCheckAt: number | null; nextCheckAt: number | null; inFlight?: boolean; waitReason: 'active-turn' | 'queued-input' | null; waitSince: number | null; waitDetail: string | null }>('projectTaskPoolLoop:request', { action: 'status', projectId }),
+  projectTaskPoolLoopSet: (projectId: string, enabled: boolean, intervalMinutes: 5 | 10) => call<{ enabled: boolean; intervalMinutes: 5 | 10; lastCheckAt: number | null; nextCheckAt: number | null; inFlight?: boolean; waitReason: 'active-turn' | 'queued-input' | null; waitSince: number | null; waitDetail: string | null }>('projectTaskPoolLoop:request', { action: 'set', projectId, enabled, intervalMinutes }),
   renameProject: (id: string, name: string) => call<LocalProject>('projects:rename', { id, name }),
   // `chatgpt: 'later'`: the person picks a new or an existing ChatGPT Project next (#1756).
   addProject: (options?: { chatgpt?: 'later' }) => call<LocalProject | null>('projects:add', options ?? {}),
@@ -745,6 +761,13 @@ const api = {
   openSessionChat: (id: string) => call<boolean>('sessions:openChat', { id }),
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
+  approvalExactRules: () => call<import('../main/approval-exact-rules.js').ApprovalExactRule[]>('sessions:approvalExactRules'),
+  createExactApprovalRule: (id:string,cardId:string) => call<import('../main/approval-exact-rules.js').ApprovalExactRule>('sessions:createExactRule',{id,cardId}),
+  revokeExactApprovalRule: (id:string) => call<boolean>('sessions:revokeExactRule',{id}),
+  approvalBatchCount: (originSessionId?:string) => call<number>('sessions:approvalBatchCount',originSessionId?{originSessionId}:{}),
+  approveSafeBatch: (originSessionId?:string) => call<{approved:number;excluded:number}>('sessions:approveSafeBatch',originSessionId?{originSessionId}:{}),
+  approvalAllCount: (originSessionId?:string) => call<number>('sessions:approvalAllCount',originSessionId?{originSessionId}:{}),
+  approveAllCeo: (originSessionId?:string) => call<{approved:number;excluded:number}>('sessions:approveAllCeo',originSessionId?{originSessionId}:{}),
   approvalBlanket: (id: string) => call<ApprovalBlanketGrant | null>('sessions:approvalBlanket', { id }),
   approvalBlanketDiagnosis: (id: string, cardId: string) => call<import('../main/approval-blanket.js').ApprovalBlanketDiagnosis | null>(
     'sessions:approvalBlanketDiagnosis', { id, cardId }),

@@ -145,7 +145,7 @@ describe('local control API listener', () => {
     const health = await request(port, '/v1/health', { headers: auth });
     expect(health.body).toMatchObject({
       protocol: 1,
-      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview']
+      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview', '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config']
     });
   });
 
@@ -235,6 +235,7 @@ describe('status projection', () => {
   it('publishes only allowlisted fields, so owners can grow secrets without leaking them', () => {
     const projected = controlApi.projectStatus({
       connection,
+      browser: 'firefox',
       bridge,
       plugins,
       update,
@@ -249,6 +250,8 @@ describe('status projection', () => {
       { id: 'core', state: 'live', available: true, optional: false, detail: 'Published', tools: 2, lastRequestAt: 6, lastToolCallAt: 7 }
     ]);
     expect(projected.connection.tunnel).toEqual(connection.health);
+    expect(projected.browser).toEqual({ selected: 'firefox' });
+    expect(projected.bridge.extensionEngine).toBeNull();
     expect(projected.plugins).toEqual([
       { id: 'p1', name: 'Plugin', enabled: true, status: 'error', enabledTools: 1, error: 'request failed with token sk-***' }
     ]);

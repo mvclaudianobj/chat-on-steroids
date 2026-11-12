@@ -1,50 +1,78 @@
 /** No source database is opened for writing; the renderer only chooses opaque IDs. */
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redactPersonalText, redactSecretText } from '../redaction.js';
 import { redactVaultText } from '../marks-vault-redaction.js';
 import { SESSION_IMPORT_PAGE_SIZE, type SessionImportDatabase, type SessionImportPage, type SessionImportRow } from '../../shared/session-import.js';
 import { listTranscriptSessions, listTranscriptSources, transcriptSourceKind } from './transcripts.js';
+import { authorizedImportRoot, selectedImportFolders } from './selected-sources.js';
 
 const MAX_DATABASES = 48;
-const MAX_DB_BYTES = 8 * 1024 * 1024 * 1024;
-let testDirectories: string[] | null = null;
-export function configureSessionImportDirectoriesForTests(folders: string[] | null): void { testDirectories = folders; }
+/** Snapshot is intentionally bounded by disk usage; read-only SQLite handles larger files in place. */
+const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024 * 1024;
+const MAX_READ_DB_BYTES = 128 * 1024 * 1024 * 1024;
+let beforeSecureOpenForTests: (() => void) | null = null;
+export function setBeforeImportSqliteOpenForTests(hook: (() => void) | null): void { beforeSecureOpenForTests = hook; }
+let beforeImportSnapshotForTests: (() => void) | null = null;
+export function setBeforeImportSnapshotForTests(hook: (() => void) | null): void { beforeImportSnapshotForTests = hook; }
+export function configureSessionImportDirectoriesForTests(_folders: string[] | null): void {
+  // Test candidates do not grant read permission; only the explicit selected source does.
+}
 
 export const redactImportText = (value: string): string =>
   redactPersonalText(redactVaultText(redactSecretText(value)));
 
 function directories(): string[] {
-  if (testDirectories) return [...testDirectories];
-  const roots = [process.env.XDG_DATA_HOME, path.join(homedir(), '.local', 'share')]
-    .filter((value): value is string => !!value && path.isAbsolute(value));
-  // Other installations can keep their data outside XDG (including a shared drive).
-  // Locations are chosen by the desktop owner, never supplied by the renderer or imported text.
-  const extras = (process.env.CHAT_MARKS_SESSION_IMPORT_DIRS ?? '').split(path.delimiter)
-    .filter(folder => folder && path.isAbsolute(folder)).slice(0, 32);
-  const installed = [process.env.MARKSCODE_DATA_DIR, process.env.OPENCODE_DATA_DIR]
-    .filter((value): value is string => !!value && path.isAbsolute(value));
-  return [...new Set([...roots.flatMap(root => [path.join(root, 'markscode'), path.join(root, 'opencode')]),
-    ...installed, ...extras.flatMap(folder => [folder, path.join(folder, 'markscode'), path.join(folder, 'opencode')])])];
+  // Discovery never scans the current user's XDG/config locations, CLI state or
+  // environment-configured directories until their exact root is approved.
+  // Test overrides are only candidates: they do not bypass authorization.
+  return selectedImportFolders('database');
 }
 function regular(file: string): boolean {
-  try { const stat = lstatSync(file); return stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= MAX_DB_BYTES; }
+  try { const stat = lstatSync(file); return stat.isFile() && !stat.isSymbolicLink(); }
   catch { return false; }
 }
 function candidates(): string[] {
   const found: string[] = [];
+  let inspected = 0;
   for (const folder of directories()) {
     try {
       if (!lstatSync(folder).isDirectory() || lstatSync(folder).isSymbolicLink()) continue;
-      for (const name of readdirSync(folder).filter(value => value.endsWith('.db')).sort()) {
-        const file = path.join(folder, name);
-        if (regular(file) && !found.includes(file)) found.push(file);
-        if (found.length >= MAX_DATABASES) return found;
+      // Only the named source root is enumerated. We never traverse another
+      // person's home or follow links, even when an explicit source was chosen.
+      const queue: Array<{ dir: string; depth: number }> = [{ dir: folder, depth: 0 }];
+      while (queue.length && inspected < 5000 && found.length < MAX_DATABASES) {
+        const { dir, depth } = queue.shift()!;
+        let entries;
+        try {
+          if (!safeWithinRoot(folder, dir) || !authorizedImportRoot(folder, 'database')) continue;
+          // A directory can become a symlink *after* lstat. Resolve the actual
+          // opened directory fd, and enumerate through that pinned inode.
+          if (process.platform !== 'linux') continue; // Fail closed until dirfd traversal is available.
+          const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | (constants.O_NOFOLLOW ?? 0));
+          try {
+            if (!fstatSync(fd).isDirectory() ||
+                realpathSync(`/proc/self/fd/${fd}`) !== path.resolve(dir) ||
+                !authorizedImportRoot(folder, 'database')) continue;
+            entries = readdirSync(`/proc/self/fd/${fd}`, { withFileTypes: true }).slice(0, 500);
+          } finally { closeSync(fd); }
+        }
+        catch { continue; }
+        for (const entry of entries) {
+          if (++inspected > 5000) break;
+          if (entry.isSymbolicLink()) continue;
+          const file = path.join(dir, entry.name);
+          if (!safeWithinRoot(folder, file)) continue;
+          if (entry.isFile() && entry.name.endsWith('.db') && regular(file) && !found.includes(file)) found.push(file);
+          else if (entry.isDirectory() && depth < 2 && queue.length < 200) queue.push({ dir: file, depth: depth + 1 });
+          if (found.length >= MAX_DATABASES) break;
+        }
       }
     } catch { /* Missing directories are legitimate on a new installation. */ }
+    if (found.length >= MAX_DATABASES || inspected >= 5000) break;
   }
   return found;
 }
@@ -56,34 +84,134 @@ function tables(db: DatabaseSync): Set<string> {
 function fields(db: DatabaseSync, table: string): Set<string> {
   return new Set((db.prepare(`PRAGMA table_info(${ident(table)})`).all() as Array<{ name: string }>).map(row => row.name));
 }
-function openReadOnly(file: string): DatabaseSync {
-  if (!regular(file)) throw new Error('Source database is unavailable or has changed type');
-  const db = new DatabaseSync(file, { readOnly: true });
-  try { db.exec('PRAGMA query_only=ON'); return db; }
-  catch (error) { db.close(); throw error; }
+function safeWithinRoot(root: string, file: string): boolean {
+  try {
+    const relative = path.relative(root, file);
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+    const segments = relative.split(path.sep).filter(Boolean);
+    let current = root;
+    if (realpathSync(root) !== path.resolve(root)) return false;
+    for (const segment of segments) {
+      current = path.join(current, segment);
+      const stat = lstatSync(current);
+      if (stat.isSymbolicLink() || realpathSync(current) !== path.resolve(current)) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
+/** Open the actual database inode, never a pathname supplied to SQLite later.
+ * VACUUM INTO produces one SQLite-consistent snapshot including committed WAL
+ * frames; copying the db, WAL and SHM files one at a time is not atomic. */
+function snapshotVerifiedDatabase(file: string, root: string, dest: string): void {
+  if (!authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file))
+    throw new Error('Source database is no longer available or has escaped its approved folder');
+  if (process.platform !== 'linux') throw new Error('Secure import snapshot is unavailable on this platform');
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const before = fstatSync(fd);
+    const named = lstatSync(file);
+    if (!before.isFile() || before.size <= 0 || before.size > MAX_SNAPSHOT_BYTES ||
+        before.dev !== named.dev || before.ino !== named.ino ||
+        !authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file))
+      throw new Error('Source database changed identity before read');
+    const inodePath = `/proc/self/fd/${fd}`;
+    if (realpathSync(inodePath) !== path.resolve(file))
+      throw new Error('Source database moved outside its approved folder');
+    // SQLite's online VACUUM reads a stable transaction through the pinned DB
+    // inode and its associated WAL, rather than copying uncoordinated sidecars.
+    // The resulting self-contained file is the only path later opened for import.
+    const source = new DatabaseSync(inodePath, { readOnly: true });
+    try {
+      beforeImportSnapshotForTests?.();
+      if (realpathSync(inodePath) !== path.resolve(file) || !authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file))
+        throw new Error('Source database escaped its approved folder before snapshot');
+      source.exec(`VACUUM INTO '${dest.replaceAll("'", "''")}'`);
+    } finally { source.close(); }
+    const after = fstatSync(fd);
+    if (after.dev !== before.dev || after.ino !== before.ino ||
+        realpathSync(inodePath) !== path.resolve(file) ||
+        !authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file))
+      throw new Error('Source database moved during snapshot');
+  } finally { closeSync(fd); }
+}
+
+function openReadOnly<T>(file: string, action: (db: DatabaseSync) => T): T {
+  const root = directories().find(candidate => path.relative(candidate, file) !== '..' &&
+    !path.relative(candidate, file).startsWith(`..${path.sep}`));
+  if (!root) throw new Error('Source database is no longer available');
+  beforeSecureOpenForTests?.();
+  if (!authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file))
+    throw new Error('Source database is no longer available or has escaped its approved folder');
+  if (process.platform !== 'linux') throw new Error('Secure import is unavailable on this platform');
+  const sourceFd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(sourceFd);
+    const named = lstatSync(file);
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino ||
+        !authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file) ||
+        realpathSync(`/proc/self/fd/${sourceFd}`) !== path.resolve(file))
+      throw new Error('Source database changed identity before read');
+    if (opened.size <= 0) throw new Error('Source database is empty');
+    if (opened.size > MAX_READ_DB_BYTES)
+      throw new Error('Database too large (128 GiB limit)');
+    if (opened.size > MAX_SNAPSHOT_BYTES) {
+      // The SQLite handle resolves the pinned inode rather than reopening an attacker-
+      // replaceable pathname. Read-only mode never writes to the original database.
+      const db = new DatabaseSync(`/proc/self/fd/${sourceFd}`, { readOnly: true });
+      try {
+        db.exec('PRAGMA query_only=ON');
+        if (!authorizedImportRoot(root, 'database') || !safeWithinRoot(root, file) ||
+            realpathSync(`/proc/self/fd/${sourceFd}`) !== path.resolve(file))
+          throw new Error('Source database changed identity during read');
+        return action(db);
+      } finally { db.close(); }
+    }
+  } finally { closeSync(sourceFd); }
+  // Snapshot into a private directory and always dispose it. Opening SQLite at
+  // the original path would reintroduce the TOCTOU window after validation.
+  const privateFolder = mkdtempSync(path.join(tmpdir(), 'chatmarks-import-'));
+  const snapshot = path.join(privateFolder, 'source.db');
+  try {
+    snapshotVerifiedDatabase(file, root, snapshot);
+    const db = new DatabaseSync(snapshot, { readOnly: true });
+    try { db.exec('PRAGMA query_only=ON'); return action(db); }
+    finally { db.close(); }
+  } finally { rmSync(privateFolder, { recursive: true, force: true }); }
 }
 export function withSessionSource<T>(sourceId: string, action: (db: DatabaseSync, file: string) => T): T {
   const file = candidates().find(item => idFor(item) === sourceId);
   if (!file) throw new Error('Source database is no longer available');
-  const db = openReadOnly(file);
-  try {
+  return openReadOnly(file, db => {
     if (!tables(db).size) throw new Error('This database has no supported sessions');
     return action(db, file);
-  } finally { db.close(); }
+  });
 }
 
 export function listSessionImportDatabases(): SessionImportDatabase[] {
   const found: SessionImportDatabase[] = [];
   for (const file of candidates()) {
+    let size = 0;
+    try { size = lstatSync(file).size; }
+    catch { continue; }
+    const base = { id: idFor(file), name: redactImportText(path.basename(file)),
+      folder: redactImportText(path.basename(path.dirname(file))), path: file, size };
     try {
-      const db = openReadOnly(file);
-      try {
+      openReadOnly(file, db => {
         const available = tables(db);
-        if (!available.size) continue;
+        if (!available.size) {
+          found.push({ ...base, count: 0, error: 'No supported sessions' });
+          return;
+        }
         const count = Math.max(...[...available].map(table => Number((db.prepare(`SELECT count(*) AS n FROM ${ident(table)}`).get() as { n: number }).n)));
-        found.push({ id: idFor(file), name: path.basename(file), folder: redactImportText(path.basename(path.dirname(file))), count });
-      } finally { db.close(); }
-    } catch { /* Non-session or inaccessible SQLite files do not become options. */ }
+        found.push({ ...base, count, ...(count ? {} : { error: 'No supported sessions' }) });
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Database unavailable';
+      found.push({ ...base, count: 0, error: /EACCES|EPERM/i.test(reason) ? 'Permission denied' :
+        /Database too large/.test(reason) ? reason :
+        /no such table|not a database/i.test(reason) ? 'No supported sessions' : 'Database unavailable' });
+    }
   }
   return [...found, ...listTranscriptSources()];
 }

@@ -5,7 +5,7 @@ import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { getCompany, mutateCompany as persistCompanyMutation } from './company-store.js';
 import { localCompanyWorkerBackend, createCompanyBroker, type CompanyWorkerBackend } from './company-broker.js';
 import type { CompanyRequest, CompanySnapshot } from '../shared/company.js';
-import { companyRoleInstructions, resolveCompanyRole } from '../shared/company.js';
+import { COMPANY_WORKERS_PREAMBLE, companyRoleInstructions, resolveCompanyRole } from '../shared/company.js';
 
 /** Check authorization synchronously on every orchestrator state transition,
  * including those reached after an asynchronous status, receipt or spawn. */
@@ -39,7 +39,7 @@ export function createCompanyOrchestrator(backend:CompanyWorkerBackend=localComp
     if (!reviewer) {
       const role=resolveCompanyRole(snapshot.company.roleAssignments,'marks-cto');
       const guidance=companyRoleInstructions('marks-cto', snapshot.company.rolePrompts);
-      const task=`You are ${role}, the independent CTO reviewer for Company request ${id}. `+
+      const task=COMPANY_WORKERS_PREAMBLE + `You are ${role}, the independent CTO reviewer for Company request ${id}. `+
         'Review broker evidence against acceptance criteria. Do not implement the work or publish a release. '+
         'For each child reply with COMPANY_REVIEW:<childId>:approved or COMPANY_REVIEW:<childId>:rejected. '+
         'Only report approval after examining the verified evidence.\n' +
@@ -175,7 +175,7 @@ export function createCompanyOrchestrator(backend:CompanyWorkerBackend=localComp
     const snapshot=await getCompany();const request=root(snapshot,id);
     if (request.workflow!.planner) return advance(id);
     await backend.status(id);
-    const task=`You are marks-coo, the planning and review worker for Company request ${id}. `+
+    const task=COMPANY_WORKERS_PREAMBLE + `You are marks-coo, the planning and review worker for Company request ${id}. `+
       `Split this request into EXACTLY two independent workers from configured seats: ${snapshot.company.seats.join(', ')}. `+
       `Title: ${request.title}. Acceptance: ${request.acceptance}. Project: ${request.project}. `+
       `Send your prime a single authenticated message in this precise format: COMPANY_PLAN:${id}:`+

@@ -30,6 +30,10 @@ import type { InputEntry } from './session/input.js';
 import { readSession, readSessionEvents, readSessionList, sessionListCursorSchema } from './session/read-model.js';
 import { apiChatLive, apiChatState, isApiChat, withApiChatEngine } from './control-api-chats.js';
 import { automationStatusIndex, attachAutomationSummary } from './automation-status.js';
+import { serveProjectRead } from './control-project-actions.js';
+import { listNotificationInbox } from './control-notification-inbox.js';
+import { companyBindingRead } from './control-company-bindings.js';
+import { companyConfigRead } from './control-company-config.js';
 
 /**
  * The read routes of the local control API: sessions, their events, the input outbox, agents
@@ -171,6 +175,7 @@ export function projectSession(summary: SessionSummary): ControlApiSession {
     activeTurnId: summary.activeTurnId ?? null,
     // A model picked in an earlier chat of this session says nothing about the attached one.
     model: summary.selectedModel?.conversationId === summary.conversationId ? summary.selectedModel?.model ?? null : null,
+    reasoningEffort: summary.selectedModel?.conversationId === summary.conversationId ? summary.selectedModel?.reasoningEffort ?? null : null,
     agents: [...summary.agents],
     origin: summary.origin
       ? {
@@ -566,6 +571,14 @@ const SESSION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})(\/events)?$/;
  * that ignore case, so only the exact spelling is a route.
  */
 export async function serveRead(route: string, params: URLSearchParams): Promise<unknown | undefined> {
+  if (route === '/v1/company/config') return companyConfigRead(params);
+  if (route === '/v1/company/bindings') return companyBindingRead(params);
+  if (route === '/v1/notifications') {
+    const { limit } = parseQuery(params, { limit: integer(1, 50).optional() });
+    return listNotificationInbox(limit ?? 50);
+  }
+  const projects = await serveProjectRead(route, params);
+  if (projects !== undefined) return projects;
   if (route === '/v1/session-import/sources') {
     parseQuery(params, {});
     const { listSessionImportDatabases } = await import('./session-import/catalog.js');

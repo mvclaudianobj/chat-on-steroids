@@ -14,6 +14,24 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.52': {
+    lead: () => t("A list of your scheduled messages, and search through whole long chats."),
+    highlights: [
+      { icon: 'i-clock', title: () => t("Scheduled"), text: () => t("One list of every scheduled message, where you can pause, run or delete each.") },
+      { icon: 'i-search', title: () => t("Search whole chats"), text: () => t("Search now reads the whole history of very long chats.") },
+      { icon: 'i-retry', title: () => t("Compact & Resume holds up"), text: () => t("A page reload in a Project no longer makes it fail every time.") },
+      { icon: 'i-skill', title: () => t("Skills only when wanted"), text: () => t("A Skill is not chosen when you say not to use it.") }
+    ]
+  },
+  '2.1.51.10': {
+    lead: () => t("Safer chat recovery, profile moves and clearer controls."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Recover long chats"), text: () => t("Compact & Resume is more reliable, with earlier compaction and session imports.") },
+      { icon: 'i-folder', title: () => t("Protect and move your data"), text: () => t("Backup, restore and migrate profiles with safer paths and vault handling.") },
+      { icon: 'i-lock', title: () => t("Safer CLI controls"), text: () => t("See CLI chat permission notices and Codex/CCR configuration warnings.") },
+      { icon: 'i-check-circle', title: () => t("Company and setup improvements"), text: () => t("Company settings gain tabs, plus local MCP and default-browser diagnostics.") }
+    ]
+  },
   '2.1.51.9': {
     lead: () => t("Move your data to the ChatMarks directory safely."),
     highlights: [

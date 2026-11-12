@@ -1999,6 +1999,18 @@ var CLF_DOM = (() => {
     }, false);
   }
 
+  /** Why the editor is not ready to send, for the failure report: which single condition held it back. */
+  function composerNotReadyReason() {
+    return safe(() => {
+      const box = composer();
+      if (!box?.isConnected) return 'missing';
+      if (!composerWritable()) return 'readonly';
+      if (generating() || stopButton()) return 'generating';
+      if (editorText(box).trim() !== '') return 'has-text';
+      return '';
+    }, '');
+  }
+
   /**
    * The closing sentence every worker wake ends with (src/main/agents.ts planRevivalText), compared
    * without whitespace: ProseMirror's textContent drops the paragraph break before it.
@@ -2024,9 +2036,15 @@ var CLF_DOM = (() => {
 
   /**
    * How every Compact & Resume brief begins (src/main/session/handoff.ts resumeBootstrapText),
-   * compared without whitespace: its marker, then either product's fixed first sentence.
+   * compared without whitespace: its marker, the optional fixed Company workers preamble,
+   * then either product's fixed first sentence. The prefix is exact after compactDraft;
+   * only text typed by this document can be cleared (typedBriefs below).
    */
-  const RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\]\]Continuinga(?:ChatMarks|ChatOnSteroids)sessionthatwascompacted\./i;
+  const RESUME_WORKERS_PREAMBLE = 'REGRAFIXADOCEO:Useosworkers/subagentesdisponiveisateolimiteconfiguradoparaexecutarfrentesindependentesemparalelo.' +
+    'Delegueescoposclaros,recebaapenasresumosderesultados,provasebloqueios,reutilizeworkerslivresemantenhaocontextoprincipalenxuto.';
+  const RESUME_RESIDUE = new RegExp('^\\[\\[CLF-RESUME:[A-Za-z0-9_-]{8,64}\\]\\](?:' +
+    RESUME_WORKERS_PREAMBLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')?' +
+    'Continuinga(?:ChatMarks|ChatOnSteroids)sessionthatwascompacted\\.', 'i');
 
   /**
    * Empties a Project home editor that holds only an earlier Compact & Resume brief (#2068).
@@ -3692,7 +3710,7 @@ var CLF_DOM = (() => {
    * User input still cancels at once; only the native transition keeps the short deadline.
    */
   const PROJECT_SOURCE_READY_MS = 60_000;
-  const PROJECT_TRANSITION_MS = 12_000;
+  const PROJECT_TRANSITION_MS = 30_000;
   /** Clicks again after ChatGPT's own route rewrite drops the first one; two rewrites are seen. */
   const PROJECT_RECLICKS = 2;
 
@@ -3743,7 +3761,8 @@ var CLF_DOM = (() => {
           if (!composer()?.isConnected || !composerSubmitReady()) {
             // An earlier brief of the app's own that ChatGPT kept in this Project home (#2068).
             if (!residueCleared && clearResumeResidue()) { residueCleared = true; return check(); }
-            lastObservation = 'composer-not-ready';
+            const why = composerNotReadyReason();
+            lastObservation = why ? 'composer-not-ready:' + why : 'composer-not-ready';
             return;
           }
           if (turns().some(turn => !onKeptPage(turn.node))) {
@@ -3984,6 +4003,7 @@ var CLF_DOM = (() => {
     temporaryChatSurface,
     branchInNewChat,
     openQuestionEdit,
+    rememberTypedBrief,
     projectCreateControl,
     projectCreateForm,
     revealSidebar,

@@ -30,6 +30,7 @@ import { connectorsSharingTunnel, type ConnectorTunnelIds } from '../shared/tunn
 import { surfaceIsUseful } from './mcp/surfaces.js';
 import { refreshMacOSDesktopAccess } from './computer/index.js';
 import { workerLoopRejectionDiagnostics } from './worker-loop-breaker.js';
+import { inspectDefaultBrowser } from './linux-default-browser.js';
 
 async function fetchJson(
   url: string,
@@ -336,6 +337,7 @@ export function describeConnectorTunnels(surfaces: ReadonlyArray<Pick<SurfaceSta
 
 export async function runDiagnostics(): Promise<Diagnosis> {
   const checks: Check[] = [];
+  if (process.platform === 'linux') checks.push(await inspectDefaultBrowser());
   const config = getConfig();
   const caps = effectiveCapabilities(config);
   const status = getStatus();

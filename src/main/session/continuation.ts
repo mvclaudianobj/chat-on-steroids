@@ -683,7 +683,7 @@ export function failedResumeForSession(sessionId: string): ContinuationView | nu
   if ([...byToken.values()].some(entry => entry.sessionId === sessionId && isOpen(entry))) return null;
   const failed = [...byToken.values()].reverse().find(entry =>
     entry.sessionId === sessionId && entry.state === 'aborted' &&
-    entry.openingFailures >= 3 && !!entry.handoffId &&
+    entry.openingFailures >= 2 && !!entry.handoffId &&
     entry.destinationSend.state === 'not-attempted' && !principalUnknown(entry));
   return failed ? view(failed) : null;
 }
@@ -692,10 +692,11 @@ export function failedResumeForSession(sessionId: string): ContinuationView | nu
 export function failedResumesAwaitingRecreation(): ContinuationView[] {
   sweep();
   return [...byToken.values()].filter(entry =>
-    entry.state === 'aborted' && !entry.recreatedFrom &&
-    entry.openingFailures >= 3 && !!entry.handoffId &&
+    entry.state === 'aborted' && !entry.recreatedFrom && !!entry.handoffId &&
     entry.destinationSend.state === 'not-attempted' &&
-    entry.error?.includes('browser never picked up the saved handoff') &&
+    // Two missing pickups, or one page that proved nothing was sent (the Project could not be entered).
+    ((entry.openingFailures >= 2 && !!entry.error?.includes('browser never picked up the saved handoff')) ||
+      (entry.openingFailures >= 1 && !!entry.error?.includes('the browser could not start the chat'))) &&
     !principalUnknown(entry) &&
     ![...byToken.values()].some(other => other.sessionId === entry.sessionId &&
       (isOpen(other) || other.recreatedFrom === entry.token))).map(view);
@@ -1443,7 +1444,7 @@ export async function bindContinuationDestinationMessageNow(
  * the retry carries the identical text or a re-observed variant of it: there is one brief for
  * this compaction, and it is the one already stored.
  */
-export async function attachSummary(token: string, text: string): Promise<Handoff | null> {
+export async function attachSummary(token: string, text: string, requireWholeBrief = false): Promise<Handoff | null> {
   const brief = text.trim();
   if (!brief) return null;
   return capture(token, brief, async (entry) =>
@@ -1452,7 +1453,8 @@ export async function attachSummary(token: string, text: string): Promise<Handof
       text: brief,
       continuationToken: entry.token,
       sourceConversationId: entry.from,
-      sourceTurnId: entry.sourceTurnId
+      sourceTurnId: entry.sourceTurnId,
+      requireWholeBrief
     })
   );
 }
@@ -1518,20 +1520,30 @@ export async function savedSummaryUsable(sessionId: string, handoffId: string): 
   return (await usableSummary(sessionId, handoffId)) !== null;
 }
 
+/** The exact saved text for the alternative, outbox-backed new-chat recovery.
+ * Reuse the same current-session, provenance and plan-tail checks as the native
+ * continuation instead of copying an unverified handoff from disk. */
+export async function savedBriefForNewChat(sessionId: string, handoffId: string): Promise<string | null> {
+  return (await usableSummary(sessionId, handoffId))?.brief ?? null;
+}
+
 /**
  * A captured brief is only a safe source for automatic recreation while A has
  * produced no new work since that exact handoff. Notes and failed browser
  * attempts are administrative; new turns, content and tool calls are not.
  * Read failures or missing source evidence refuse the operation.
  */
+/** How long the source chat must show no activity before it counts as settled for recreation or archive. */
+const SOURCE_IDLE_MS = 3 * 60_000;
 export async function recreationSourceQuiet(
   sessionId: string, sourceConversationId: string, handoffId: string,
-  afterRebind = false, currentHandoffId = handoffId, destinationMessageId: string | null = null
+  afterRebind = false, currentHandoffId = handoffId, destinationMessageId: string | null = null,
+  expectedArchiveAt: number | null = null
 ): Promise<boolean> {
-  const sourceLive = (): boolean => liveConversations().some(row =>
+  const liveSource = () => liveConversations().filter(row =>
     row.conversationId === sourceConversationId && (row.generating || !!row.activeTurnId));
   const eligible = (session: Awaited<ReturnType<typeof getSession>>): boolean =>
-    !!session && !session.archivedAt && !sourceLive() &&
+    !!session && (expectedArchiveAt === null ? !session.archivedAt : session.archivedAt === expectedArchiveAt) &&
     (afterRebind
       ? session.conversationId !== sourceConversationId &&
         session.chatIds.includes(sourceConversationId) &&
@@ -1548,7 +1560,7 @@ export async function recreationSourceQuiet(
     if (!marker) return false;
     const options = {
       from: marker.seq + 1,
-      kinds: ['turn_start', 'user_message', 'assistant_message', 'tool_call'] as const
+      kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message', 'tool_call'] as const
     };
     let changes = await readEvents(sessionId, options);
     const after = await getSession(sessionId);
@@ -1565,8 +1577,47 @@ export async function recreationSourceQuiet(
     // are legitimate even before asynchronous cleanup runs. Every event
     // beyond the exact bootstrap must prove B ownership; a late A event or
     // unknown origin refuses to archive A. Never infer ownership from time.
+    // The source generation can report its final `turn_end` *after* the handoff
+    // has already been published. This happened on 2026-11-10 in edd3f020:
+    // handoff seq 1359, completed end seq 1361. A late end is not new work.
+    // Prove its start precedes the handoff; an end of a new generation cannot
+    // certify a stale live recorder's `generating` state as harmless.
+    const finishedSourceTurns = new Set(changes.filter(event =>
+      event.kind === 'turn_end' && event.outcome === 'completed' && !!event.turnId &&
+      !!saved.provenance?.sourceTurnId && event.turnId === saved.provenance.sourceTurnId &&
+      !!before?.timelineTurns?.[event.turnId] &&
+      (before.timelineTurns?.[event.turnId]?.origin ?? Number.POSITIVE_INFINITY) < marker.seq &&
+      (!event.conversationId || event.conversationId === sourceConversationId)
+    ).map(event => event.turnId));
+    if (liveSource().some(row => !row.activeTurnId || !finishedSourceTurns.has(row.activeTurnId))) return false;
+    // CEO policy (2026-11-11): a busy chat must still be recreated and, once it settles, retired. Work the source
+    // did after the saved handoff is tolerated (the new chat carries the brief); what is never tolerated is a live
+    // turn or activity inside the idle window, so a chat paused between two tool calls is not archived under its work.
+    if (!afterRebind) {
+      // The compaction turn that wrote the handoff is the handoff itself, never new work, however late it ends.
+      const handoffTurn = saved.provenance?.sourceTurnId;
+      const newWork = changes.filter(event => !(handoffTurn && event.turnId === handoffTurn &&
+        (event.kind === 'turn_start' || event.kind === 'turn_end' || event.kind === 'assistant_message')));
+      const lastActivity = Math.max(0, ...newWork.map(event => event.time));
+      return eligible(final) && Date.now() - lastActivity >= SOURCE_IDLE_MS;
+    }
     return eligible(final) && changes.every(event => {
-      if (!afterRebind) return false;
+      if (!afterRebind) {
+        // After a reload the recorder may append the same source compaction turn's
+        // start or final assistant message again. These are *the handoff itself*,
+        // not new user work. Match the original generation identity, original
+        // conversation and pre-marker start, not merely a nearby timestamp.
+        if (event.kind === 'turn_end') return !!event.turnId && finishedSourceTurns.has(event.turnId);
+        if (event.kind === 'assistant_message') return !!saved.provenance?.sourceTurnId &&
+          event.turnId === saved.provenance.sourceTurnId &&
+          !!before?.timelineTurns?.[event.turnId] &&
+          (before.timelineTurns[event.turnId]?.origin ?? Number.POSITIVE_INFINITY) < marker.seq &&
+          (!event.conversationId || event.conversationId === sourceConversationId);
+        return event.kind === 'turn_start' && !!saved.provenance?.sourceTurnId &&
+          event.turnId === saved.provenance.sourceTurnId &&
+          (!event.conversationId || event.conversationId === sourceConversationId);
+      }
+      if (event.kind === 'turn_end' && finishedSourceTurns.has(event.turnId)) return true;
       if (event.kind === 'user_message' && !!destinationMessageId &&
           event.messageId === destinationMessageId &&
           (!event.conversationId || event.conversationId === final?.conversationId)) return true;
@@ -1589,6 +1640,7 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string,
   const usable = await usableSummary(sessionId, handoffId);
   if (!usable) return null;
   const { saved, brief } = usable;
+  const recreationText = options.heading ? `${options.heading}\n\n${brief}` : brief;
   // Reading a handoff yields: a different ticket (including an account migration) or an
   // A -> B rebind may have won meanwhile. Never treat openContinuationNow's existing-token
   // return as permission to attach this summary to that other operation.
@@ -1608,9 +1660,14 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string,
     const failed = byToken.get(options.recreatedFrom);
     if (!failed || failed.sessionId !== sessionId || failed.from !== from ||
         failed.state !== 'aborted' || failed.handoffId !== handoffId ||
-        failed.openingFailures < 3 || failed.recreatedFrom ||
+        failed.openingFailures < 2 || failed.recreatedFrom ||
         failed.destinationSend.state !== 'not-attempted' ||
         [...byToken.values()].some(other => other.recreatedFrom === failed.token)) return null;
+    // The estimate is local, but it must exist and still describe the same source.
+    // A restored session with a missing/invalid context counter cannot authorize
+    // an unattended re-creation solely on an old saved summary.
+    if (!Number.isFinite(current.contextTokens) || current.contextTokens < 0 ||
+        !Number.isFinite(saved.sourceTokens) || saved.sourceTokens < 0) return null;
   }
   if (options.recreatedFrom && !await recreationSourceQuiet(sessionId, from, handoffId)) return null;
   if (openingBySession.has(sessionId) || [...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
@@ -1624,8 +1681,7 @@ export async function reopenWithHandoffNow(sessionId: string, handoffId: string,
     return true;
   });
   if (!marked) return null;
-  const handoff = await attachSummary(entry.token,
-    options.heading ? `${options.heading}\n\n${brief}` : brief);
+  const handoff = await attachSummary(entry.token, recreationText, !!options.recreatedFrom);
   if (!handoff) {
     await abortContinuationNow(entry.token, 'the saved summary could not be stored again');
     return null;

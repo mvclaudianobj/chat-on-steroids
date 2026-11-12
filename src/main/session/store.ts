@@ -2285,6 +2285,61 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   return text?.trim() ? { status: 'complete', text, messageId: final.messageId! } : pending;
 }
 
+/** Evidence that the FIRST outbox-authored message in a new chat received one
+ * unambiguous completed generation. A later Retry/regenerate on the same
+ * question must not be mistaken for the initial Compact & Resume answer. */
+export async function readFirstOutboxAnswer(sessionId: string, conversationId: string,
+  anchorMessageId: string, inputId: string): Promise<{ messageId: string; text: string } | null> {
+  const entry = await ensureOpen(sessionId);
+  await settleSessionWrites(sessionId);
+  const revision = entry.nextSeq;
+  if (entry.summary.conversationId !== conversationId) return null;
+  const [anchor, ...otherQuestions] = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
+    kinds: ['user_message'], orderByOrigin: true
+  });
+  // Later authored questions never erase the proof: what matters is that THIS first input is the
+  // earliest question and that the turn which followed it completed with exactly one final answer.
+  void otherQuestions;
+  if (!anchor || anchor.kind !== 'user_message' || anchor.messageId !== anchorMessageId ||
+      anchor.inputId !== inputId ||
+      (anchor.conversationId && anchor.conversationId !== conversationId)) return null;
+  const allEvents = await readRecentEventsFromDisk(sessionId, MAX_EVENT_TAIL, {
+    kinds: ['turn_start', 'turn_end', 'user_message', 'assistant_message'],
+    after: positionOf(anchor), orderByOrigin: true
+  });
+  if (entry.nextSeq !== revision || entry.summary.conversationId !== conversationId ||
+      allEvents.length >= MAX_EVENT_TAIL) return null;
+  const turns = entry.summary.timelineTurns;
+  const nextQuestion = allEvents.findIndex(event => event.kind === 'user_message' && !injectedUserMessage(event, turns));
+  // Only the answer to the first input counts. A later authored question is judged by where it
+  // falls: before this turn finished it makes the answer ambiguous (the boundaries below then
+  // fail), after it finished it is just the conversation continuing.
+  const events = nextQuestion >= 0 ? allEvents.slice(0, nextQuestion) : allEvents;
+  const generations = new Set<string>();
+  for (const event of events) {
+    if (event.kind === 'user_message') continue;
+    if (event.turnId) generations.add(responseTurnId(turns, event.turnId));
+    else if (event.kind !== 'assistant_message' || event.final) return null;
+  }
+  if (generations.size !== 1) return null;
+  const [generation] = generations;
+  const boundaries = events.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end');
+  const last = boundaries.at(-1);
+  if (!generation || last?.kind !== 'turn_end' || last.outcome !== 'completed' || !last.turnId ||
+      responseTurnId(turns, last.turnId) !== generation) return null;
+  const finals = events.filter((event): event is Extract<SessionEvent, { kind: 'assistant_message' }> =>
+    event.kind === 'assistant_message' && event.final === true && !!event.messageId &&
+    !!event.message.text.trim() && !!event.turnId && responseTurnId(turns, event.turnId) === generation);
+  if (finals.length !== 1) return null;
+  const final = finals[0];
+  if (!final) return null;
+  const text = final.message.truncated
+    ? final.message.assetId ? await readOverflowText(sessionId, final.message.assetId) : null
+    : final.message.text;
+  if (entry.nextSeq !== revision || entry.summary.conversationId !== conversationId) return null;
+  return text?.trim() ? { messageId: final.messageId!, text } : null;
+}
+
 /** Recorded local execution, not a native tool label or a request-id sighting alone. */
 export async function turnHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   assertSessionId(sessionId);

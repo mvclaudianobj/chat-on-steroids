@@ -25,7 +25,8 @@ export const CONTROL_API_ROUTES = [
   '/v1/models',
   '/v1/session-import/sources',
   '/v1/session-import/sessions',
-  '/v1/session-import/preview'
+  '/v1/session-import/preview',
+  '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config'
 ] as const;
 
 /**
@@ -36,6 +37,18 @@ export const CONTROL_API_ACTION_ROUTES = ['POST /v1/inputs', 'POST /v1/inputs/{i
   'POST /v1/company/requests', 'PATCH /v1/company/requests/{id}',
   'POST /v1/workers/{ownerId}/spawn', 'POST /v1/workers/{ownerId}/message', 'POST /v1/workers/{ownerId}/ack',
   'POST /v1/workers/{ownerId}/archive-all', 'POST /v1/sessions/{id}/stop', 'POST /v1/sessions/{id}/archive',
+  'POST /v1/sessions/{id}/rename', 'POST /v1/sessions/{id}/model',
+  'POST /v1/projects', 'POST /v1/projects/{id}/rename', 'POST /v1/projects/{id}/remove',
+  'POST /v1/projects/{id}/groups', 'POST /v1/groups/{id}/rename', 'POST /v1/groups/{id}/remove',
+  'POST /v1/sessions/{id}/move', 'POST /v1/sessions/{id}/unarchive', 'POST /v1/sessions/{id}/pin',
+  'POST /v1/notifications/{id}/ack',
+  'POST /v1/sessions/{id}/automation', 'POST /v1/sessions/{id}/automation/pause',
+  'POST /v1/sessions/{id}/automation/run',
+  'POST /v1/company/bindings/confirm', 'POST /v1/company/bindings/revoke',
+  'POST /v1/company/bindings/role',
+  'POST /v1/company/config/seats', 'POST /v1/company/config/roles',
+  'POST /v1/company/config/limits', 'POST /v1/company/config/goal',
+  'POST /v1/company/config/access',
   'POST /v1/session-import/send', 'POST /v1/session-export/opencode'] as const;
 
 /** Written to `userData/control-api/endpoint.json` while the listener is up. */
@@ -62,6 +75,8 @@ export interface ControlApiHealth {
 
 export interface ControlApiStatus {
   appVersion: string;
+  /** Configured ChatGPT browser, not a claim that its process is running. */
+  browser: { selected: string };
   automations: { activeCount: number; total: number };
   connection: {
     state: string;
@@ -95,6 +110,8 @@ export interface ControlApiStatus {
     present: boolean;
     lastSeenAt: number | null;
     extensionVersion: string | null;
+    extensionEngine: 'gecko' | null;
+    extensionConflict: Array<{ version: string; build: string | null; host: 'cos' | 'browser' | 'unknown'; engine: 'gecko' | null }> | null;
     error: string | null;
   };
   plugins: Array<{ id: string; name: string; enabled: boolean; status: string; enabledTools: number; error: string | null }>;
@@ -140,6 +157,8 @@ export interface ControlApiSession {
   activeTurnId: string | null;
   /** An API chat's model is its ledger record's; a ChatGPT chat's is the one picked for the attached chat. */
   model: string | null;
+  /** Last observed reasoning effort for the attached ChatGPT conversation, or null if unknown. */
+  reasoningEffort?: string | null;
   /**
    * Present only on an API chat (`cosapi-*` conversation): the engine that runs it (`cliproxy`,
    * `opencode`, `codex`, `claude`, `markscode`), fixed when the chat was created.

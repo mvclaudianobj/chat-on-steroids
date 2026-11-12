@@ -11760,8 +11760,9 @@
    * failed the target fence instead of typing into the worker's own chat.
    */
   const OPENED_CONVERSATION = CLF_DOM.conversationFromPath(location.pathname);
-  const OPENED_PROJECT_ENTRY = new URLSearchParams(location.search).get('clf_project') === '1' ||
+  let OPENED_PROJECT_ENTRY = new URLSearchParams(location.search).get('clf_project') === '1' ||
     new URLSearchParams(location.hash.slice(1)).get('clf_project') === '1';
+  let recoveredStartupMarker = null;
 
   /**
    * The command id this page was opened for, from ?clf= or #clf=.
@@ -11775,7 +11776,9 @@
       const fromQuery = new URLSearchParams(location.search).get('clf');
       if (fromQuery) return fromQuery;
       const hash = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
-      return new URLSearchParams(hash).get('clf');
+      return new URLSearchParams(hash).get('clf') ||
+        (OPENED_PROJECT_ENTRY && CLF_DOM.conversationId() === OPENED_CONVERSATION &&
+          /^\/g\/[^/]+\/c\//.test(location.pathname) ? recoveredStartupMarker : null);
     } catch {
       return null;
     }
@@ -12315,6 +12318,9 @@
         )));
       }
       let projectEntryFailure = 'unknown';
+      // A draft of this very brief left in the Project home by an earlier attempt of this ticket is the app's own:
+      // it may be cleared so the editor can be empty. Anything not word for word this brief stays untouched.
+      try { CLF_DOM.rememberTypedBrief(boot.text); } catch { /* optional: older DOM layer */ }
       if (!(await CLF_DOM.enterProject(
         projectEntry,
         () => alive && !attempt?.cancelled,
@@ -14986,12 +14992,42 @@
   // On an ordinary existing chat there is no marker and this resolves immediately, after
   // which the established reload handshake remains unchanged: resumeOpenTurn() is still
   // awaited before the first observe() so a reloaded live turn cannot be duplicated.
+  // In an extension-created Project successor only, recover a lost marker from
+  // the service worker's tab-bound opening receipt. A copied link, ordinary
+  // page, or other browser has no such receipt and cannot inherit the task.
+  const markerRecovered = async () => {
+    const original = markerId();
+    if (!OPENED_CONVERSATION || (original && OPENED_PROJECT_ENTRY) || !/^\/g\/[^/]+\/c\//.test(location.pathname)) return original;
+    const openingRoute = location.pathname;
+    const openingEpoch = epoch;
+    // Chrome may run this document before tabs.create() returns to the service
+    // worker and protectCreatedTab() publishes its custody. Project navigation
+    // has already erased both URL markers, so a single negative lookup loses
+    // the handoff permanently. Recheck only this original document/route, for
+    // a short bounded period; the service worker still requires exact tab proof.
+    for (let attempt = 0; attempt < 10 && epoch === openingEpoch && location.pathname === openingRoute; attempt++) {
+      const reply = await ask({ type: 'startup_marker' }).catch(() => null);
+      if (reply?.ok) {
+        if (typeof reply.id !== 'string' || !reply.projectEntry || (original && original !== reply.id)) return original;
+        recoveredStartupMarker = reply.id;
+        OPENED_PROJECT_ENTRY = true;
+        return reply.id;
+      }
+      if (attempt < 9 && epoch === openingEpoch && location.pathname === openingRoute)
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return original;
+  };
   const startupCommandId = markerId();
   // Fresh worker/resume pages still deliver before status restoration: they own an empty New
   // Chat and need no prior conversation lifecycle. A revival is the opposite. Let the recorder
   // restore this existing chat's durable open turn first, otherwise a reload during a Stop-button
   // flicker could call the page idle before it has learned that the previous turn is still open.
-  const commandStartup = startupCommandId && (!OPENED_CONVERSATION || OPENED_PROJECT_ENTRY) ? runCommand(startupCommandId) : Promise.resolve();
+  const commandStartup = startupCommandId && (!OPENED_CONVERSATION || OPENED_PROJECT_ENTRY)
+    ? runCommand(startupCommandId)
+    : OPENED_CONVERSATION && /^\/g\/[^/]+\/c\//.test(location.pathname)
+      ? markerRecovered().then(id => id && OPENED_PROJECT_ENTRY ? runCommand(id) : undefined)
+      : Promise.resolve();
   // The app's language catalog before the first injected control, so it never paints in Chrome's.
   // Folded into the existing step: without a catalog to wait for, startup keeps its exact order.
   const i18nReady = globalThis.CLF_I18N?.ready;

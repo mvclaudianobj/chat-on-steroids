@@ -16,6 +16,7 @@
  * Real payload captured from codex 0.166 (test/fixtures/agent-engine/codex-mcp-elicitation.json).
  */
 import { readDurable, writeDurableNow } from '../durable.js';
+import { suspiciousApprovalAction } from '../approval-suspicious.js';
 
 export const CODEX_MCP_ELICITATION_METHOD = 'mcpServer/elicitation/request';
 /** The one MCP server name that is Chat Marks' own Core/control surface. No aliases. */
@@ -102,6 +103,11 @@ export function createCodexMcpAutoPolicy(env: McpAutoEnv): {
     async decide(sessionId, request) {
       if (request.serverName !== CHATMARKS_MCP_SERVER || !KNOWN.includes(request.tool)) return { action: 'pass' };
       if (!(await env.isCompanyChat(sessionId))) return { action: 'pass' };
+      // MCP elicitation is also an approval path. A verified Company identity
+      // never authorizes suspicious send/new-chat arguments automatically.
+      // Return a reason without exposing text or target credentials in logs.
+      if (suspiciousApprovalAction(`${request.tool}\n${canon(request.args)}`))
+        return { action: 'decline', reason: 'suspicious request requires CEO approval in its originating chat' };
       if ((CHATMARKS_READ_TOOLS as readonly string[]).includes(request.tool)) return { action: 'accept' };
       if (request.tool === 'chatmarks_new_chat') {
         const project = request.args.projectId;

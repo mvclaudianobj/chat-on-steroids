@@ -569,7 +569,13 @@ const uncommittedCompletedReportAcks = new Set<Agent>();
 /** An ACK first crosses a durable inbox write without close authority, then a second barrier publishes it. */
 const preparedCompletedReportAcks = new Set<Agent>();
 /** Local archive transactions temporarily fence new work for one exact prime conversation. */
-const ownedWorkerArchiveReservations = new Map<string, symbol>();
+const ownedWorkerArchiveReservations = new Map<string, { token: symbol; expiresAt: number }>();
+const OWNED_ARCHIVE_RESERVATION_TTL_MS = 10 * 60_000;
+function expireOwnedArchiveReservations(now = Date.now()): void {
+  for (const [owner, reservation] of ownedWorkerArchiveReservations) {
+    if (reservation.expiresAt <= now) ownedWorkerArchiveReservations.delete(owner);
+  }
+}
 
 // ------------------------------------------------------------------ listeners
 
@@ -916,6 +922,7 @@ function sameOwnedWorkerArchiveRows(a: readonly OwnedWorkerArchiveSnapshot[], b:
  * crashes; this in-memory reservation closes the ordinary async race inside one process.
  */
 export function reserveOwnedWorkerArchive(ownerConversationId: string): OwnedWorkerArchiveReservation {
+  expireOwnedArchiveReservations();
   if (!ownerConversationId) throw new AgentError('Owner archive requires an exact prime conversation.');
   if (ownedWorkerArchiveReservations.has(ownerConversationId))
     throw new AgentError('Owner archive is already in progress for this prime conversation.');
@@ -933,12 +940,15 @@ export function reserveOwnedWorkerArchive(ownerConversationId: string): OwnedWor
 
   const workers = ownedWorkerArchiveRows(ownerConversationId);
   const token = Symbol(ownerConversationId);
-  ownedWorkerArchiveReservations.set(ownerConversationId, token);
+  ownedWorkerArchiveReservations.set(ownerConversationId, {
+    token, expiresAt: Date.now() + OWNED_ARCHIVE_RESERVATION_TTL_MS
+  });
   let released = false;
   return {
     workers,
     assertCurrent() {
-      if (released || ownedWorkerArchiveReservations.get(ownerConversationId) !== token)
+      expireOwnedArchiveReservations();
+      if (released || ownedWorkerArchiveReservations.get(ownerConversationId)?.token !== token)
         throw new AgentError('Owner archive lost its broker reservation; refresh and retry.');
       const currentFamilies = allFamilies().filter(owner => owner.primeConversationId === ownerConversationId);
       if (currentFamilies.some(owner => owner.transfer !== null || unpublishedRuns.has(owner as Run) ||
@@ -951,7 +961,7 @@ export function reserveOwnedWorkerArchive(ownerConversationId: string): OwnedWor
     release() {
       if (released) return;
       released = true;
-      if (ownedWorkerArchiveReservations.get(ownerConversationId) === token)
+      if (ownedWorkerArchiveReservations.get(ownerConversationId)?.token === token)
         ownedWorkerArchiveReservations.delete(ownerConversationId);
     }
   };
@@ -959,6 +969,7 @@ export function reserveOwnedWorkerArchive(ownerConversationId: string): OwnedWor
 
 /** Whether a prime/worker conversation belongs to a family currently crossing local archive. */
 export function isOwnedWorkerArchiveReserved(conversationId: string): boolean {
+  expireOwnedArchiveReservations();
   if (!conversationId) return false;
   if (ownedWorkerArchiveReservations.has(conversationId)) return true;
   return allFamilies().some(owner => ownedWorkerArchiveReservations.has(owner.primeConversationId ?? '') &&

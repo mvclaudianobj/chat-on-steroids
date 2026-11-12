@@ -60,6 +60,8 @@ interface FamilyArchiveBatch {
 interface FamilyArchiveLedger { version: 1; nextSequence: number; batches: FamilyArchiveBatch[] }
 interface ArchiveGuardOptions {
   allowPrimeOwner?: boolean;
+  /** Recovery from a separately answered B hides only A; broker inbox and worker history survive. */
+  allowResumedPrimeSource?: boolean;
   familyReservationOwner?: string;
   reservation?: OwnedWorkerArchiveReservation;
   expected?: Pick<SessionSummary, 'conversationId' | 'updatedAt' | 'archivedAt'>;
@@ -191,7 +193,7 @@ async function archiveBlocker(summary: SessionSummary, options: ArchiveGuardOpti
       if (!isOwnedWorkerArchiveReserved(chatId) || options.familyReservationOwner !== chatId)
         return 'The owner family has no current archive reservation';
       if (agent.pending > 0 || agent.awaitingAck > 0) return 'Owner inbox or acknowledgements are still pending';
-    } else if (agent?.role === 'prime') {
+    } else if (agent?.role === 'prime' && !options.allowResumedPrimeSource) {
       return 'Owner archive requires the complete family operation';
     }
     if (summary.origin?.kind === 'worker') {
@@ -265,14 +267,16 @@ async function rollbackFamilyBatch(batch: FamilyArchiveBatch): Promise<void> {
     try {
       const current = await getSession(item.sessionId);
       if (!current) { failures.push(`${item.sessionId}: session is missing`); continue; }
+      if (current.conversationId !== item.conversationId) {
+        failures.push(`${item.sessionId}: conversation ownership changed`); continue;
+      }
       if (current.archivedAt === undefined) { item.restored = true; await persistFamilyLedger(); continue; }
-      if (item.archivedAtAfter !== undefined && current.archivedAt !== item.archivedAtAfter) {
-        failures.push(`${item.sessionId}: a newer archive replaced this batch's archive`); continue;
+      // A crash before archiving the receipt leaves no proof that the archive
+      // currently seen belongs to this batch. Never undo a later user archive.
+      if (item.archivedAtAfter === undefined || current.archivedAt !== item.archivedAtAfter) {
+        failures.push(`${item.sessionId}: archive ownership cannot be proven`); continue;
       }
-      if (item.archivedAtAfter === undefined && current.archivedAt < batch.createdAt) {
-        failures.push(`${item.sessionId}: archive timestamp predates this transaction`); continue;
-      }
-      const restored = await compareAndSetSessionArchived(item.sessionId, current.archivedAt, false);
+      const restored = await compareAndSetSessionArchived(item.sessionId, item.archivedAtAfter, false);
       if (!restored) { failures.push(`${item.sessionId}: archive changed during rollback`); continue; }
       item.restored = true;
       await persistFamilyLedger();
@@ -318,6 +322,9 @@ async function restoreFamilyBatch(batch: FamilyArchiveBatch, queueProvider: bool
       const current = await getSession(item.sessionId);
       assertAuthorized();
       if (!current) { failures.push(`${item.sessionId}: session is missing`); continue; }
+      if (current.conversationId !== item.conversationId) {
+        failures.push(`${item.sessionId}: conversation ownership changed`); continue;
+      }
       if (current.archivedAt === undefined) { item.restored = true; await persistFamilyLedger(); continue; }
       if (item.archivedAtAfter === undefined || current.archivedAt !== item.archivedAtAfter) {
         failures.push(`${item.sessionId}: the current archive is not the one created by this family operation`); continue;
@@ -445,6 +452,16 @@ async function archiveOwnedFamily(ownerSessionId: string, assertAuthorized: () =
     throw new Error('This session is not an exact, locally recorded prime owner');
   return withOwnerOperation(ownerConversationId, async () => {
     const previous = latestFamilyBatch(ownerSessionId);
+    // Startup may have hit a transient disk failure while replaying the WAL.
+    // Retry that same receipt before accepting any new family operation; never
+    // expire or discard an applying transaction that might have hidden sessions.
+    if (previous && (['applying', 'rolling-back'].includes(previous.state) ||
+        (previous.state === 'recovery-required' && previous.recoveryMode !== 'restore'))) {
+      await rollbackFamilyBatch(previous);
+    } else if (previous && (previous.state === 'restoring' ||
+        (previous.state === 'recovery-required' && previous.recoveryMode === 'restore'))) {
+      await restoreFamilyBatch(previous, false);
+    }
     if (previous && ['applying', 'rolling-back', 'restoring', 'recovery-required'].includes(previous.state))
       throw new Error(`A previous owner archive transaction needs recovery (${previous.id})`);
     if (previous?.state === 'committed') {
@@ -625,7 +642,8 @@ async function restoreOwnedFamily(ownerSessionId: string, assertAuthorized: () =
 }
 
 export async function archiveSessionLocally(id: string, archived: boolean,
-  assertAuthorized: () => void = () => undefined): Promise<SessionSummary> {
+  assertAuthorized: () => void = () => undefined,
+  expected?: Pick<SessionSummary, 'conversationId' | 'updatedAt' | 'archivedAt'>): Promise<SessionSummary> {
   assertAuthorized();
   const summary = await getSession(id);
   assertAuthorized();
@@ -634,6 +652,10 @@ export async function archiveSessionLocally(id: string, archived: boolean,
   const familyReceipt = latestFamilyBatch(id);
   if (archived && familyReceipt && agent?.role !== 'prime' && !hasPrimeWorkerFamily(chatId ?? ''))
     throw new Error('A prior owner-family receipt exists, but the broker no longer proves this chat is its prime; refusing an owner-only archive');
+  // A recovery archive is a single-session compare-and-set, never an implicit
+  // archive of the prime's entire worker family.
+  if (expected && archived && chatId && hasPrimeWorkerFamily(chatId))
+    throw new Error('Resume cannot archive a live prime family without an authorized transfer');
   if (archived && chatId && hasPrimeWorkerFamily(chatId)) return archiveOwnedFamily(id, assertAuthorized);
   if (!archived && (agent?.role === 'prime' || familyReceipt)) {
     const restored = await restoreOwnedFamily(id, assertAuthorized);
@@ -641,5 +663,22 @@ export async function archiveSessionLocally(id: string, archived: boolean,
   }
   if (chatId && isOwnedWorkerArchiveReserved(chatId))
     throw new Error('This worker belongs to a prime family currently crossing archive/restore; retry after it settles');
-  return archiveOneSessionLocally(id, archived, { assertAuthorized });
+  return archiveOneSessionLocally(id, archived, { assertAuthorized, expected });
+}
+
+/** The outbox rescue already proved B's first answer and A's unchanged lineage.
+ * Preserve the prime's pending reports/ACKs in the broker for later handover;
+ * do not run owner-family retirement just to hide the completed source chat.
+ * All other archive safety guards (activity, sends, Company and CAS) still apply. */
+export async function archiveAnsweredResumeSourceLocally(id: string,
+  expected: Pick<SessionSummary, 'conversationId' | 'updatedAt' | 'archivedAt'>): Promise<SessionSummary> {
+  const source = await getSession(id);
+  if (!source?.conversationId || source.conversationId !== expected.conversationId ||
+      (source.archivedAt ?? null) !== (expected.archivedAt ?? null))
+    throw new Error('The resumed source changed before archive');
+  const agent = !isApiConversationId(source.conversationId)
+    ? agentInfoForOwnedConversation(source.conversationId) : null;
+  if (agent?.role === 'worker' || (hasPrimeWorkerFamily(source.conversationId) && agent?.role !== 'prime'))
+    throw new Error('The resumed source has ambiguous broker ownership');
+  return archiveOneSessionLocally(id, true, { expected, allowResumedPrimeSource: agent?.role === 'prime' });
 }

@@ -65,6 +65,18 @@ describe('Codex MCP elicitation parsing (real 0.166 payload)', () => {
 });
 
 describe('Codex MCP auto policy', () => {
+  it('holds suspicious automation even when the Company identity and destination are valid', async () => {
+    const p = createCodexMcpAutoPolicy(env().base);
+    for (const request of [
+      parsed('chatmarks_new_chat', { text: 'rm -rf /tmp/old' }),
+      parsed('chatmarks_send', { sessionId: 'w1', text: 'git push marks main --force' }),
+      parsed('chatmarks_ask', { sessionId: 'w2', text: 'cat .env' }),
+      parsed('chatmarks_read', { paths: ['/work/.env'] })
+    ]) {
+      expect(await p.decide('coo', request)).toMatchObject({ action: 'decline', reason: expect.stringContaining('suspicious') });
+    }
+    expect(await p.decide('coo', parsed('chatmarks_send', { sessionId: 'w1', text: 'git status --short' }))).toEqual({ action: 'accept' });
+  });
   it('always accepts the read tools in a Company chat', async () => {
     const p = createCodexMcpAutoPolicy(env().base);
     for (const tool of CHATMARKS_READ_TOOLS) expect(await p.decide('me', parsed(tool))).toEqual({ action: 'accept' });

@@ -4,7 +4,7 @@ import type { MarksModuleId, MarksModuleState } from '../shared/modules.js';
 import { t } from './i18n.js';
 import { askConfirm } from './ask-dialog.js';
 
-const external = ['firefox-vpn', 'twindesk', 'voice-studio', 'mesh-llm'] as const;
+const external: readonly MarksModuleId[] = ['firefox-vpn', 'twindesk', 'voice-studio'];
 export function createExternalModulesUi(api: AppApi, parent: Element): { refresh(): Promise<void>; applyStatuses(modules: MarksModuleState[]): void } {
   const elements = new Map<string, { badge: HTMLElement; detail: HTMLElement; buttons: HTMLButtonElement[]; error: HTMLElement }>();
   let busy = false;

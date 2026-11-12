@@ -63,9 +63,27 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   const content = $('companyDialogContent');
   const actions = $('companyDialogActions');
   const title = $('companyDialogTitle');
+  let settingsOpener: HTMLElement | null = null;
+  const settingsTabs = ['Team', 'Links', 'Approvals', 'Operations', 'Audit'] as const;
+  type SettingsTab = typeof settingsTabs[number];
+  const savedSettingsTab = (): SettingsTab => {
+    try { const value = localStorage.getItem('company:settings-tab'); return settingsTabs.find(tab => tab === value) ?? 'Team'; }
+    catch { return 'Team'; }
+  };
+  let selectedSettingsTab: SettingsTab = savedSettingsTab();
   function close(): void { dialog.close(); }
+  dialog.addEventListener('close', () => {
+    // A settings shortcut can immediately open another mode of this same dialog.
+    if (dialog.open) return;
+    if (settingsOpener?.isConnected) settingsOpener.focus();
+    settingsOpener = null;
+  });
   $('companyClose').addEventListener('click', close);
-  function open(heading: string): void { title.textContent = t(heading); content.replaceChildren(); actions.replaceChildren(); dialog.showModal(); }
+  function open(heading: string): void {
+    title.textContent = t(heading);
+    dialog.classList.toggle('company-dialog-settings', heading === 'Company settings');
+    content.replaceChildren(); actions.replaceChildren(); dialog.showModal();
+  }
   /**
    * Only `get` and the link confirmations project the chat catalog; other replies are the stored
    * Company alone. Keep the last projection for them, or every seat card read "No chat" until the
@@ -270,6 +288,10 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     coo.id = 'companyCooHost';
     content.append(coo);
     mountCooHostApproval(coo, snapshot, request => void change(request));
+    if (!snapshot.demo) coo.append(button('Authorize COO FULL for safe Company tool prompts', () => void change({
+      action:'cooHostPolicy',payload:{ enabled:true,mode:'broad',riskTerms:[...(snapshot?.cooHostApproval.riskTerms ?? [])] }
+    })));
+    coo.append(el('p','company-dialog-hint',t('COO FULL covers only confirmed Company chats and safe tool prompts. Suspicious actions stay for the CEO in the original chat.')));
     if (!snapshot.demo) {
       const blanket = el('section', 'company-coo-host');
       blanket.id = 'companyBlanket';
@@ -363,6 +385,118 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     local.id = 'companyLocalGrants';
     content.append(local);
     mountCompanyLocalGrants(local, api, snapshot);
+
+    // Reparent the existing settings controls after their handlers have been installed.
+    // The dialog's other modes and each Company mutation retain their original owners.
+    const children = Array.from(content.children);
+    const at = (node: Element | undefined): number => node ? children.indexOf(node) : -1;
+    const bindingsAt = at(bindings);
+    const approvalsAt = at(children.find(node => node.tagName === 'H3' && node.textContent === t('Operational approvals')));
+    const auditAt = at(children.find(node => node.tagName === 'H4' && node.textContent === t('Delegation audit')));
+    const cooAt = at(coo);
+    if (bindingsAt < 0 || approvalsAt < 0 || auditAt < 0 || cooAt < 0) throw new Error('Company settings sections unavailable');
+    const sections: Record<SettingsTab, Element[]> = {
+      Team: children.slice(0, bindingsAt),
+      Links: children.slice(bindingsAt, approvalsAt),
+      Approvals: [...children.slice(approvalsAt, auditAt), ...children.slice(cooAt)],
+      Operations: [],
+      Audit: children.slice(auditAt, cooAt)
+    };
+    const exactRules=el('section','company-exact-approval-rules');
+    exactRules.id='companyExactApprovalRules';
+    exactRules.append(el('h3','',t('Always allow — exact rules')),
+      el('p','company-dialog-hint',t('Only the CEO can create rules by native confirmation. Suspicious requests are excluded.')));
+    const ruleList=el('div','company-exact-rules-list');exactRules.append(ruleList);
+    const listRules=async()=>{
+      const response=typeof api.approvalExactRules==='function' ? await api.approvalExactRules().catch(()=>null) : null;
+      if(!ruleList.isConnected)return;
+      ruleList.replaceChildren();
+      if(!response?.ok){ruleList.append(el('p','company-dialog-hint',t('Approval rules unavailable')));return;}
+      if(response.data.length===0)ruleList.append(el('p','company-dialog-hint',t('No exact rules saved')));
+      for(const rule of response.data){
+        const row=el('div','company-role-row');
+        const text=el('span','company-dialog-hint',`${rule.tool} · ${rule.command} · ${rule.scope}: ${rule.workdir}`);
+        const revoke=button('Revoke exact rule',()=>void(async()=>{
+          const result=await api.revokeExactApprovalRule(rule.id);
+          if(result.ok&&result.data)await listRules();
+        })());
+        row.append(text,revoke);ruleList.append(row);
+      }
+    };
+    sections.Approvals.push(exactRules);
+    void listRules();
+    const operations = el('div', 'company-settings-operations');
+    operations.append(el('h3', '', t('Worker observability')));
+    const states = observed?.seats ?? [];
+    if (!states.length) operations.append(el('p', 'company-dialog-hint', t('Observation unavailable')));
+    for (const worker of states) {
+      operations.append(button(`${display(worker.seat)} · ${t(worker.state)}`, () => workerInspector(worker.seat)));
+    }
+    operations.append(el('h3', '', t('Worker timeline')));
+    const timeline = el('ol', 'company-observe-events');
+    timeline.setAttribute('aria-label', t('Worker timeline'));
+    for (const event of (observed?.events ?? []).slice(-8).reverse())
+      timeline.append(el('li', '', `${new Date(event.at).toLocaleString()} · ${display(event.seat)} · ${t(event.kind)}`));
+    if (!timeline.childElementCount) timeline.append(el('li', '', t('Observation unavailable')));
+    operations.append(timeline, el('h3', '', t('Last report')));
+    const reports = snapshot.requests.filter(request => !!request.execution?.result).slice(-5).reverse();
+    for (const report of reports) operations.append(button(report.title, () => detail(report.id)));
+    if (!reports.length) operations.append(el('p', 'company-dialog-hint', t('Unavailable')));
+    operations.append(el('h3', '', t('Meeting room')));
+    for (const meeting of snapshot.meetings.slice(-5).reverse())
+      operations.append(button(meeting.title, () => meetingDetail(meeting.id)));
+    operations.append(button('Convene all workers', () => { close(); newMeeting(); }));
+    sections.Operations.push(operations);
+
+    const tablist = el('div', 'company-settings-tabs');
+    tablist.setAttribute('role', 'tablist');
+    tablist.setAttribute('aria-label', t('Company settings'));
+    const tabs = new Map<SettingsTab, HTMLButtonElement>();
+    const panels = new Map<SettingsTab, HTMLElement>();
+    const existingActions = Array.from(actions.children) as HTMLElement[];
+    const choose = (tab: SettingsTab, focus = false): void => {
+      selectedSettingsTab = tab;
+      for (const [index, action] of existingActions.entries()) action.hidden = index === 0 ? tab !== 'Team' : tab !== 'Approvals';
+      try { localStorage.setItem('company:settings-tab', tab); } catch { /* Visual preference only. */ }
+      for (const name of settingsTabs) {
+        const active = name === tab;
+        tabs.get(name)!.setAttribute('aria-selected', String(active));
+        tabs.get(name)!.tabIndex = active ? 0 : -1;
+        panels.get(name)!.hidden = !active;
+      }
+      if (focus) tabs.get(tab)!.focus();
+      if (typeof tabs.get(tab)!.scrollIntoView === 'function') tabs.get(tab)!.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    };
+    for (const [index, tab] of settingsTabs.entries()) {
+      const id = `company-settings-${tab.toLowerCase()}`;
+      const control = el('button', 'company-settings-tab', t(tab === 'Operations' ? 'Operation' : tab));
+      control.type = 'button';
+      control.id = `${id}-tab`;
+      control.setAttribute('role', 'tab');
+      control.setAttribute('aria-controls', `${id}-panel`);
+      control.addEventListener('click', () => choose(tab));
+      control.addEventListener('keydown', event => {
+        let next = index;
+        if (event.key === 'ArrowRight') next = (index + 1) % settingsTabs.length;
+        else if (event.key === 'ArrowLeft') next = (index + settingsTabs.length - 1) % settingsTabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = settingsTabs.length - 1;
+        else return; // Escape retains the native dialog close behavior.
+        event.preventDefault();
+        choose(settingsTabs[next]!, true);
+      });
+      tabs.set(tab, control);
+      tablist.append(control);
+      const panel = el('section', 'company-settings-panel');
+      panel.id = `${id}-panel`;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', control.id);
+      panel.tabIndex = 0;
+      panel.append(...sections[tab]);
+      panels.set(tab, panel);
+    }
+    content.replaceChildren(tablist, ...settingsTabs.map(tab => panels.get(tab)!));
+    choose(selectedSettingsTab, true);
   }
   function detail(id: string): void {
     const request = snapshot?.requests.find(row => row.id === id); if (!request || !snapshot) return;
@@ -912,7 +1046,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   if (Observer) new Observer(updateVisibility).observe(companyPanel,{attributes:true,attributeFilter:['class']});
   $('companyNewRequest').addEventListener('click', newRequest);
   $('companyMeetingCreate').addEventListener('click', newMeeting);
-  $('companySettings').addEventListener('click', settings);
+  $('companySettings').addEventListener('click', () => { settingsOpener = $('companySettings'); settings(); });
   $('companyLoadDemo').addEventListener('click', () => void change({ action: 'demo' }));
   $('companyBoardTab').addEventListener('click', () => switchView('board'));
   $('companyOfficeTab').addEventListener('click', () => switchView('office'));

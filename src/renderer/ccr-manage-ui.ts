@@ -24,6 +24,8 @@ export function ccrErrorText(code: string | undefined): string {
     case 'native_failed': return t('The native part of Claude Code Router (better-sqlite3) did not load, so nothing was changed.');
     case 'external_not_writable': return t('The installed copy cannot be updated without administrator rights. Update it yourself, or install the copy Chat Marks manages.');
     case 'not_installed': return t('Claude Code Router is not installed.');
+    case 'codex_config_backup_failed': return t('Codex configuration backup failed. Router start was cancelled.');
+    case 'ccr_profile_consent_required': return t('Confirm the Codex configuration backup before starting the router.');
     case 'start_failed': return t('Claude Code Router did not start. Open a terminal and run "ccr start" to see why.');
     case 'stop_failed': return t('Claude Code Router did not stop.');
     case 'ui_unavailable': return t('The router UI is not available. Start Claude Code Router first.');
@@ -134,6 +136,12 @@ export function createCcrManageUi(api: AppApi, parent: Element, onChanged: () =>
       ? t('Configured for {0}. Their chats can use "Via Claude Code Router".', [targets.join(', ')])
       : installed ? t('Not configured for Claude Code or Codex yet. Set them up in the router UI; the route appears in their chats once it is.') : '';
     configuredLine.hidden = !configuredLine.textContent;
+    if (s?.codexProviderWarning) {
+      configuredLine.textContent += ` ${s.codexProviderWarning === 'ccr'
+        ? t('Codex config.toml selects Claude Code Router. Chat Marks will not overwrite it.')
+        : t('Codex config.toml selects a different model provider. Review it before routing; Chat Marks will not overwrite it.')}`;
+      configuredLine.hidden = false;
+    }
     autoConfigLine.textContent = s?.autoConfig === 'configured' ? t('CLIProxy Local routes configured in CCR (backup saved).')
       : s?.autoConfig === 'unchanged' ? t('CLIProxy Local routes already configured in CCR.')
         : s?.autoConfig === 'key_missing' ? t('CLIProxy key is not configured yet.')

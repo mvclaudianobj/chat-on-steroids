@@ -318,6 +318,9 @@ describe('Claude Code Router status', () => {
       return run(file, args);
     });
     expect(await service.ccrAutoStartEnabled()).toBe(false);
+    await durable.writeDurableNow('marks-ccr-autostart', { enabled: true });
+    // An old saved autostart choice predates the explicit Codex-profile consent.
+    expect(await service.ccrAutoStartEnabled()).toBe(false);
     await service.startCcrOnLaunch();
     expect(runs.filter(call => call.args.some(arg => arg === 'start'))).toHaveLength(0);
     await service.ccrInstall('install', '3.1.3');
@@ -328,6 +331,23 @@ describe('Claude Code Router status', () => {
     expect(runs.filter(call => call.args.some(arg => arg === 'start'))).toHaveLength(1);
     await service.setCcrAutoStart(false);
     expect((await service.ccrStatus()).autoStart).toBe(false);
+  });
+
+  it.skipIf(IS_WINDOWS)('backs up an existing Codex profile before CCR runs and keeps original bytes', async () => {
+    const config = path.join(home, '.codex', 'config.toml');
+    const original = 'model_provider = "openai"\n# synthetic user choice\n';
+    await writeTree(home, { '.codex/config.toml': original });
+    useHost();
+    const backup = await service.backupCodexConfigBeforeStart();
+    expect(backup).toMatch(/config\.toml\.chatmarks-before-ccr-.*\.bak$/);
+    expect(await fs.readFile(backup!, 'utf8')).toBe(original);
+    expect(await fs.readFile(config, 'utf8')).toBe(original);
+    const status = await fs.stat(backup!);
+    expect(status.mode & 0o777).toBe(0o600);
+    await fs.rm(backup!);
+    await fs.rm(config);
+    await fs.symlink(path.join(home, 'other.toml'), config);
+    await expect(service.backupCodexConfigBeforeStart()).rejects.toThrow('codex_config_backup_failed');
   });
 
   it.skipIf(IS_WINDOWS)('restarts after an update only when no routed turn runs', async () => {

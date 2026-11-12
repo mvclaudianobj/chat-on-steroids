@@ -35,6 +35,36 @@ beforeEach(async () => {
 afterEach(async () => { await fs.rm(parent, { recursive: true, force: true }); });
 
 describe('legacy profile migration', () => {
+  it('preserves 48 internal relative links and rewrites only old-profile paths in config', async () => {
+    const oldRoot = legacy(), newRoot = current();
+    const config = { roots: [path.join(oldRoot, 'remote-marks1'), '/tmp/elsewhere'],
+      nested: { workspace: path.join(oldRoot, 'sessions/s1'), unchanged: 'chat-on-steroids is a name' } };
+    await put(oldRoot, 'config.json', JSON.stringify(config));
+    await put(oldRoot, 'storage/data.txt', 'preserved');
+    for (let i = 0; i < 48; i++) {
+      await fs.mkdir(path.join(oldRoot, `group-${i}`), { recursive: true });
+      await fs.symlink('../storage/data.txt', path.join(oldRoot, `group-${i}/link.txt`));
+    }
+    expect(await run()).toBe('migrated');
+    for (let i = 0; i < 48; i++) {
+      expect(await fs.readlink(path.join(newRoot, `group-${i}/link.txt`))).toBe('../storage/data.txt');
+      expect(await bytes(newRoot, `group-${i}/link.txt`)).toEqual(Buffer.from('preserved'));
+    }
+    expect(JSON.parse(await fs.readFile(path.join(newRoot, 'config.json'), 'utf8'))).toEqual({
+      roots: [path.join(newRoot, 'remote-marks1'), '/tmp/elsewhere'],
+      nested: { workspace: path.join(newRoot, 'sessions/s1'), unchanged: 'chat-on-steroids is a name' }
+    });
+    expect(JSON.parse(await fs.readFile(path.join(oldRoot, 'config.json'), 'utf8'))).toEqual(config);
+    expect(await run()).toBe('already-migrated');
+  });
+
+  it('rejects a relative link escaping the profile without creating the destination', async () => {
+    await put(legacy(), 'config.json', '{}');
+    await fs.symlink('../outside.txt', path.join(legacy(), 'escape'));
+    await put(parent, 'outside.txt', 'external');
+    await expect(run()).rejects.toThrow('external symbolic links');
+    await expect(fs.stat(current())).rejects.toThrow();
+  });
   it('has independent startup messages for all 12 supported locales', () => {
     expect(MIGRATION_LOCALES).toHaveLength(12);
     for (const locale of MIGRATION_LOCALES) {

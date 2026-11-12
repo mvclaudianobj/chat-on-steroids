@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { COMPANY_ROLES, COMPANY_ROLE_DEFAULT_INSTRUCTIONS, companyRoleInstructions,
+import { COMPANY_ROLES, COMPANY_ROLE_DEFAULT_INSTRUCTIONS, COMPANY_WORKERS_PREAMBLE, companyRoleInstructions,
   companySeatRoleInstructions, companySnapshotSchema, emptyCompany } from '../src/shared/company.js';
 import { companyIpcSchema } from '../src/main/company-ipc.js';
 import { getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } from '../src/main/company-store.js';
@@ -98,6 +98,10 @@ describe('Company role instructions', () => {
     expect(task).toContain('You are marks1');
     expect(task).toContain('marks-cto: Check independent test proof.');
     expect(task).toContain('does not grant permissions');
+    expect(task.startsWith(COMPANY_WORKERS_PREAMBLE)).toBe(true);
+    expect(task.indexOf('Company ticket')).toBeGreaterThan(COMPANY_WORKERS_PREAMBLE.length - 1);
+    expect(task.indexOf('Task: Review patch')).toBeLessThan(task.indexOf('marks-cto: Check independent test proof.'));
+    expect(task.length).toBeLessThanOrEqual(4000);
     expect((await getCompany()).requests[0]?.execution?.phase).toBe('admitted');
   });
 
@@ -123,6 +127,10 @@ describe('Company role instructions', () => {
     expect(task).toContain('COO role guidance');
     expect(task).toContain('Keep the full CEO task.');
     expect(task).toContain('COMPANY_PLAN:');
+    expect(task.startsWith(COMPANY_WORKERS_PREAMBLE)).toBe(true);
+    expect(task.indexOf('Title: Split two tasks')).toBeGreaterThan(COMPANY_WORKERS_PREAMBLE.length - 1);
+    expect(task.indexOf('COO role guidance')).toBeGreaterThan(task.indexOf('Title: Split two tasks'));
+    expect(task.length).toBeLessThanOrEqual(4000);
     expect((await getCompany()).company.roles).toEqual(COMPANY_ROLES);
   });
 
@@ -144,6 +152,40 @@ describe('Company role instructions', () => {
     await expect(createCompanyOrchestrator(backend).start(id)).rejects.toThrow(/4000-character worker task limit/);
     expect(spawned).toBe(0);
     expect((await getCompany()).requests[0]?.workflow?.planner).toBeNull();
+  });
+
+  it('keeps the fixed preamble outside editable role prompts', async () => {
+    expect(COMPANY_WORKERS_PREAMBLE.length).toBeLessThanOrEqual(300);
+    const roleText = 'My edited role definition';
+    await mutateCompany('rolePrompt', { role: 'marks-coo', prompt: roleText });
+    expect(companyRoleInstructions('marks-coo', (await getCompany()).company.rolePrompts)).toBe(roleText);
+    expect(companyRoleInstructions('marks-coo')).not.toContain(COMPANY_WORKERS_PREAMBLE);
+    expect((await getCompany()).company.rolePrompts['marks-coo']).not.toContain(COMPANY_WORKERS_PREAMBLE);
+  });
+
+  it('counts the preamble in the broker limit before reserving a seat worker', async () => {
+    let spawns = 0;
+    const backend: CompanyWorkerBackend = {
+      async spawn() { spawns++; return { runId: '00000000-0000-4000-8000-000000000205', workerId: 'worker-4' }; },
+      async status() { return { runId: null, workers: [] }; },
+      async reports() { return []; },
+      async send() { return 'queue-1'; },
+      async ack() {}
+    };
+    const id = (await mutateCompany('create', {
+      title: 'Verify budget', project: 'Example', owner: 'marks-coo', origin: 'ceo',
+      acceptance: 'Signed evidence', engine: 'chatgpt', model: 'fixture',
+      tokenBudget: 1000, timeBudgetMinutes: 20, dueAt: null
+    })).requests[0]!.id;
+    await mutateCompany('seat', { id, seat: 'marks1' });
+    await mutateCompany('move', { id, status: 'assigned' });
+    await mutateCompany('roleAssignment', { role: 'marks-cto', assignment: {
+      primary: 'marks1', substitute: 'marks-cqo', awayFrom: null, awayUntil: null
+    } });
+    await mutateCompany('rolePrompt', { role: 'marks-cto', prompt: 'x'.repeat(4000) });
+    await expect(createCompanyBroker(backend).dispatch(id)).rejects.toThrow(/4000-character worker task limit/);
+    expect(spawns).toBe(0);
+    expect((await getCompany()).requests[0]?.execution).toBeFalsy();
   });
 
   it('has complete translated controls in all 12 Company languages', async () => {

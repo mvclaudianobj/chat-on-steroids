@@ -325,7 +325,7 @@ describe('broad mode in the approver', () => {
   });
   afterEach(() => resetApprovalWaits());
 
-  it.each([APPROVED[0]!, APPROVED[2]!, 'git push marks fix/marks-coo-broad-mode'])('allows %s from a confirmed seat and audits the mode', async command => {
+  it.each([APPROVED[0]!, APPROVED[2]!])('allows %s from a confirmed seat and audits the mode', async command => {
     const approver = createCooHostApprover(deps);
     await show(live(command));
     await approver.consider(WORKER_CHAT);
@@ -335,11 +335,11 @@ describe('broad mode in the approver', () => {
   });
 
   it.each([
-    ['a disaster in a chain', live('npm test && git reset --hard'), 'broad: maximum risk (git reset --hard)'],
-    ['a secret', live('cat .env'), 'broad: reads a secret'],
+    ['a disaster in a chain', live('npm test && git reset --hard'), 'suspect:destructive'],
+    ['a secret', live('cat .env'), 'suspect:secrets'],
     ['read_file', ['Tool: read_file', 'path: src/index.ts'], 'read_file target is not a verified workspace file'],
     ['a cut-off card', ['Tool: exec_command', `cmd: npm test ${'x'.repeat(295)}`], 'the card text may be cut off'],
-    ['a CEO risk term', live('git push marks feature'), 'matches CEO risk term "git push"']
+    ['a CEO risk term', live('git push marks feature'), 'suspect:publication']
   ])('holds %s for the CEO', async (label, lines, reason) => {
     if (label === 'a CEO risk term') snapshot = company('broad', ['git push']);
     const approver = createCooHostApprover(deps);

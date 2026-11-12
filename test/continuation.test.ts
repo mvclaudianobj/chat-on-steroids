@@ -450,15 +450,15 @@ describe('reopening from a saved summary (#1215)', () => {
     return { sessionId, token, handoffId };
   }
 
-  it('recreates only once after three lost pre-Send pickups, preserving project and lineage across restart', async () => {
+  it('recreates only once after two lost pre-Send pickups, preserving project and lineage across restart', async () => {
     const { sessionId, token } = await readyContinuation();
     const savedId = (await getSession(sessionId))!.lastHandoffId!;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const failed = await failResumeOpeningNow(token, 'lost-browser', 'extension missing', false, 3, [0, 0]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failed = await failResumeOpeningNow(token, 'lost-browser', 'extension missing', false, 2, [0, 0]);
       expect(failed?.failures).toBe(attempt + 1);
     }
-    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 3 attempts')).toBe(true);
-    expect(failedResumeForSession(sessionId)).toMatchObject({ token, openingFailures: 3 });
+    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 2 attempts')).toBe(true);
+    expect(failedResumeForSession(sessionId)).toMatchObject({ token, openingFailures: 2 });
     expect(failedResumesAwaitingRecreation().some(row => row.token === token)).toBe(true);
     const reopened = await reopenWithHandoffNow(sessionId, savedId, {
       recreatedFrom: token, heading: '[marks2] Continue from briefing'
@@ -480,15 +480,42 @@ describe('reopening from a saved summary (#1215)', () => {
   async function failedPickup(): Promise<{ sessionId: string; token: string; handoffId: string }> {
     const { sessionId, token } = await readyContinuation();
     const handoffId = (await getSession(sessionId))!.lastHandoffId!;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      expect(await failResumeOpeningNow(token, 'missing-page', 'no extension pickup', false, 3, [0, 0]))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await failResumeOpeningNow(token, 'missing-page', 'no extension pickup', false, 2, [0, 0]))
         .toMatchObject({ failures: attempt + 1 });
     }
-    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 3 attempts')).toBe(true);
+    expect(await abortContinuationNow(token, 'browser never picked up the saved handoff after 2 attempts')).toBe(true);
     return { sessionId, token, handoffId };
   }
 
-  it('refuses a saved-brief recreation when A begins a turn after three missed pickups, including after restart', async () => {
+  it('refuses automatic recreation if the saved briefing cannot fit intact in the next chat', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const original = store.readHandoff;
+    const read = vi.spyOn(store, 'readHandoff').mockImplementation(async (...args) => {
+      const handoff = await original(...args);
+      return handoff && args[1] === handoffId
+        ? { ...handoff, text: `${handoff.text}\n${'Preserve the middle. '.repeat(6_000)}` }
+        : handoff;
+    });
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(continuationForSession(sessionId)).toBeNull();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+    read.mockRestore();
+  });
+
+  it('refuses a saved briefing recreated with no trustworthy context measurement', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    const original = store.getSession;
+    const read = vi.spyOn(store, 'getSession').mockImplementation(async (...args) => {
+      const current = await original(...args);
+      return current?.id === sessionId ? { ...current, contextTokens: Number.NaN } : current;
+    });
+    expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
+    expect(continuationForSession(sessionId)).toBeNull();
+    read.mockRestore();
+  });
+
+  it('refuses a saved-brief recreation when A begins a turn after two missed pickups, including after restart', async () => {
     const { sessionId, token, handoffId } = await failedPickup();
     await store.appendEvent(sessionId, {
       time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'source-active'
@@ -515,6 +542,92 @@ describe('reopening from a saved summary (#1215)', () => {
     });
     expect(await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token })).toBeNull();
     expect(continuationForSession(sessionId)).toBeNull();
+  });
+
+  it('ignores administrative resume notes while retaining the real source-work fence', async () => {
+    const { sessionId, token, handoffId } = await failedPickup();
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'app', kind: 'note',
+      message: { text: 'Retrying saved browser handoff', chars: 29, truncated: false }, continuation: token });
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId)).toBe(true);
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId, { recreatedFrom: token });
+    expect(reopened).not.toBeNull();
+  });
+
+  it('recreates the real 2026-11-10 sequence: saved briefing then late completion of its source turn', async () => {
+    const summary = await createSession({ title: '513k-token original', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: 1794319480000, source: 'extension',
+      kind: 'turn_start', turnId: 'g-5lwn9r16614yj-0-1', conversationId: CHAT_A });
+    const opened = await openContinuationNow(summary.id, CHAT_A);
+    await attachSummary(opened.token, SAMPLE_BRIEF);
+    const handoffId = (await getSession(summary.id))!.lastHandoffId!;
+    await store.appendEvent(summary.id, { time: 1794319490238, source: 'extension',
+      kind: 'turn_end', turnId: 'g-5lwn9r16614yj-0-1', conversationId: CHAT_A, outcome: 'completed' });
+    await store.appendEvent(summary.id, { time: 1794319500000, source: 'app', kind: 'note',
+      message: { text: 'Resume pickup retry', chars: 19, truncated: false }, continuation: opened.token });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await failResumeOpeningNow(opened.token, 'missing-page', 'no extension picked up task', false, 2, [0, 0]))
+        .toMatchObject({ failures: attempt + 1 });
+    }
+    expect(await abortContinuationNow(opened.token, 'browser never picked up saved handoff')).toBe(true);
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(true);
+    expect(await reopenWithHandoffNow(summary.id, handoffId, { recreatedFrom: opened.token })).not.toBeNull();
+  });
+
+  it('accepts the handoff turn finalizing after capture and a later message once the source has been idle, but refuses one inside the idle window', async () => {
+    const summary = await createSession({ title: 'source A', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: 1, source: 'extension', kind: 'turn_start',
+      turnId: 'handoff-turn', conversationId: CHAT_A });
+    const opened = await openContinuationNow(summary.id, CHAT_A);
+    await attachSummary(opened.token, SAMPLE_BRIEF);
+    const handoffId = (await getSession(summary.id))!.lastHandoffId!;
+    await store.appendEvent(summary.id, { time: 2, source: 'extension', kind: 'assistant_message',
+      turnId: 'handoff-turn', conversationId: CHAT_A, messageId: 'handoff-answer',
+      message: { text: SAMPLE_BRIEF, chars: SAMPLE_BRIEF.length, truncated: false }, final: true });
+    await store.appendEvent(summary.id, { time: 3, source: 'extension', kind: 'turn_end',
+      turnId: 'handoff-turn', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(true);
+    await store.appendEvent(summary.id, { time: 4, source: 'extension', kind: 'user_message',
+      conversationId: CHAT_A, messageId: 'user-after-handoff',
+      message: { text: 'A new instruction after compact', chars: 31, truncated: false } });
+    // Work done long ago no longer blocks recreation: the CEO wants busy chats recreated once they settle.
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(true);
+    await store.appendEvent(summary.id, { time: Date.now(), source: 'extension', kind: 'user_message',
+      conversationId: CHAT_A, messageId: 'user-just-now',
+      message: { text: 'Fresh instruction', chars: 17, truncated: false } });
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(false);
+  });
+
+  it('checks the exact local archive timestamp while still rejecting source activity', async () => {
+    const { sessionId, handoffId } = await failedPickup();
+    const archived = await store.setSessionArchived(sessionId, true);
+    expect(archived.archivedAt).toBeDefined();
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId)).toBe(false);
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId,
+      false, handoffId, null, archived.archivedAt!)).toBe(true);
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId,
+      false, handoffId, null, archived.archivedAt! + 1)).toBe(false);
+    await store.appendEvent(sessionId, {
+      time: Date.now(), source: 'extension', kind: 'user_message', conversationId: CHAT_A,
+      messageId: 'new-after-archive',
+      message: { text: 'New source work', chars: 15, truncated: false }
+    });
+    expect(await recreationSourceQuiet(sessionId, CHAT_A, handoffId,
+      false, handoffId, null, archived.archivedAt!)).toBe(false);
+  });
+
+  it('tolerates a second source generation that finished before the idle window and rejects one inside it', async () => {
+    const summary = await createSession({ title: 'work', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: 1, source: 'extension', kind: 'turn_start', turnId: 'old', conversationId: CHAT_A });
+    const opened = await openContinuationNow(summary.id, CHAT_A);
+    await attachSummary(opened.token, SAMPLE_BRIEF);
+    const handoffId = (await getSession(summary.id))!.lastHandoffId!;
+    await store.appendEvent(summary.id, { time: 2, source: 'extension', kind: 'turn_end', turnId: 'old', conversationId: CHAT_A, outcome: 'completed' });
+    await store.appendEvent(summary.id, { time: 3, source: 'extension', kind: 'turn_start', turnId: 'new', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: 4, source: 'extension', kind: 'turn_end', turnId: 'new', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(true);
+    await store.appendEvent(summary.id, { time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'newer', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: Date.now() + 1, source: 'extension', kind: 'turn_end', turnId: 'newer', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await recreationSourceQuiet(summary.id, CHAT_A, handoffId)).toBe(false);
   });
 
   it('refuses source activity arriving while the handoff is being read', async () => {
@@ -736,6 +849,29 @@ describe('capturing the brief', () => {
     expect(store.autoCompactionReady({ ...restored, contextTokens: 1_000_000 })).toBe(false);
     await store.appendEvent(summary.id, { time: 2, source: 'extension', kind: 'turn_start', turnId: 'next' });
     expect(store.autoCompactionReady({ ...(await getSession(summary.id))!, contextTokens: 1_000_000 })).toBe(true);
+  });
+
+  it('rearms an oversized source on a new turn after two failed replacement pickups', async () => {
+    const summary = await createSession({ title: 'oversized source', conversationId: CHAT_A });
+    await store.appendEvent(summary.id, { time: 1, source: 'extension', kind: 'turn_start', turnId: 'source-turn' });
+    const ticket = await openContinuationNow(summary.id, CHAT_A, true);
+    await attachSummary(ticket.token, SAMPLE_BRIEF);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await failResumeOpeningNow(ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0]))
+        .toMatchObject({ failures: attempt + 1 });
+    }
+    expect(await abortContinuationNow(ticket.token,
+      'browser never picked up the saved handoff after 2 attempts; source chat is available again')).toBe(true);
+    await store.flushSessions();
+    await resetSessionStoreForTests();
+    const abandoned = (await getSession(summary.id))!;
+    expect(abandoned.autoCompactionRefusal?.turnId).toBe('source-turn');
+    expect(store.autoCompactionReady({ ...abandoned, contextTokens: 754_909 })).toBe(false);
+    await store.appendEvent(summary.id, { time: 2, source: 'extension', kind: 'turn_end',
+      turnId: 'source-turn', outcome: 'completed' });
+    expect(store.autoCompactionReady({ ...(await getSession(summary.id))!, contextTokens: 754_909 })).toBe(false);
+    await store.appendEvent(summary.id, { time: 3, source: 'extension', kind: 'turn_start', turnId: 'new-user-turn' });
+    expect(store.autoCompactionReady({ ...(await getSession(summary.id))!, contextTokens: 754_909 })).toBe(true);
   });
 
   it.each([false, true])('keeps an explicit automatic cancellation after a handoff turn across restart (handoff=%s)', async handoffStarted => {
@@ -1941,6 +2077,15 @@ describe('a brief that cannot be the whole handoff', () => {
     const measured = await getSession(summary.id);
     expect(prepared.sourceTokens).toBe(measured?.estimatedTokens);
     expect(resumeBootstrapText(prepared.text, token).length).toBeLessThanOrEqual(MAX_CHATGPT_MESSAGE_CHARS);
+  });
+
+  it('refuses a recreated briefing larger than its framed destination budget', async () => {
+    const summary = await createSession({ title: 'oversize saved briefing', conversationId: CHAT_A });
+    const text = `TASK\n${'Keep exact user changes. '.repeat(5_000)}`;
+    await expect(prepareHandoff({ sessionId: summary.id, text,
+      continuationToken: '1234567890abcdef', sourceConversationId: CHAT_A, requireWholeBrief: true }))
+      .rejects.toThrow(/does not fit/i);
+    expect(await handoffCount(summary.id)).toBe(0);
   });
 
   it('refuses nothing at all', () => {

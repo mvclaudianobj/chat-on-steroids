@@ -5,8 +5,8 @@ import { t } from './i18n.js';
 export type CooHostPolicyChange = { action: 'cooHostPolicy'; payload: { enabled: boolean; riskTerms: string[]; categories?: Record<CooRiskCategory, boolean>; mode?: CooHostApprovalMode } };
 
 const modeHelp: Record<CooHostApprovalMode, [string, string]> = {
-  strict: ['Strict — only recognized commands', 'marks-coo approves only a short list of recognized reads, tests and pushes. Anything else waits for you. Default.'],
-  broad: ['Broad — everything except maximum risk', 'marks-coo approves any command from a confirmed seat, chains and unknown programs included. Deleting, losing, locking or freezing (rm, git reset --hard, force push, kill, shutdown, DROP…), secrets, read_file, cut-off cards, your risk terms and hidden commands (eval, $(…)) always wait for you.']
+  strict: ['Strict — only recognized commands', 'marks-coo approves only a short list of recognized reads and tests. Anything else waits for you. Default.'],
+  broad: ['Broad — everything except maximum risk', 'marks-coo reviews ordinary tools of confirmed seats and workers; suspicious or uncertain commands remain for the CEO. Deleting, losing, locking or freezing (rm, git reset --hard, force push, kill, shutdown, DROP…), secrets, read_file, cut-off cards, your risk terms and hidden commands (eval, $(…)) always wait for you.']
 };
 
 const categoryHelp: Record<CooRiskCategory, [string, string]> = {
@@ -74,7 +74,7 @@ export function mountCooHostApproval(host: HTMLElement, snapshot: CompanySnapsho
   // Revocation never waits for the rest of the form: one click, effective at once.
   if (policy.enabled) row.append(button('Revoke COO host approvals now', () => change({ action: 'cooHostPolicy', payload: { enabled: false, riskTerms: policy.riskTerms } })));
   const legacy = node('p', t('Legacy risk list applies until categories are saved.'), 'company-dialog-hint');
-  const broadTerms = node('p', t('Broad mode still holds every card matching the CEO risk list. Remove terms such as "git push" that marks-coo may approve.'), 'company-dialog-hint');
+  const broadTerms = node('p', t('Broad mode still holds every card matching the CEO risk list. Suspicious commands (including git push) are never covered, even if you remove a risk term.'), 'company-dialog-hint');
   // Categories only refine strict mode; broad mode shows the risk list, which still applies.
   const layout = () => {
     controls.hidden = mode === 'broad';

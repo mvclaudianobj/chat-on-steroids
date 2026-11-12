@@ -92,13 +92,22 @@ export function initUnfinishedResumeModal(api:RecoveryApi):{check:(reason?:Check
       const title=document.createElement('strong');title.textContent=row.title;
       const task=document.createElement('p');task.className='resume-unfinished-task';task.textContent=t('Task: {0}',[row.task]);
       const meta=document.createElement('small');meta.textContent=`${relative(row.stoppedAt)} · ${reason(row)}`;
+      const pickup=document.createElement('small');
+      pickup.className='resume-unfinished-pickup';
+      const observed=row.pickup;
+      pickup.textContent=observed
+        ? `${t('Browser pickup')}: ${observed.route==='extension'
+            ? observed.host==='cos'?t('Chat Marks browser (built-in)'):t('Browser extension')
+            : t('System browser opener')} ${observed.version??''} ${observed.build?`(${observed.build})`:''} · ${observed.state==='claimed'
+            ? t('Claimed by page'):observed.state==='offered'?t('Opened, awaiting page pickup'):t('Waiting for extension')}`
+        : t('Browser pickup not yet confirmed');
       const actions=document.createElement('div');actions.className='resume-unfinished-row-actions';
       const waiting=row.reason==='history-wait';
       const unavailable=busy||waiting||slots===0||queued.has(row.id);
       actions.append(button('Resume',()=>void requestOne(row,'resume'),unavailable));
       if(row.retry)actions.append(button('Try again',()=>void requestOne(row,'retry'),unavailable));
       if(row.recreate)actions.append(button('Recreate from brief',()=>void requestOne(row,'recreate'),unavailable));
-      card.append(title,task,meta,actions);rowsEl.append(card);
+      card.append(title,task,meta,pickup,actions);rowsEl.append(card);
     }
     if(!visible.length) {
       const empty=document.createElement('p');empty.textContent=t('No unfinished chats need reopening.');rowsEl.append(empty);

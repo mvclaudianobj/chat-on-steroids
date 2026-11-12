@@ -4561,6 +4561,32 @@ function approvalQuery(message) {
 }
 
 const HANDLERS = {
+  // ChatGPT sometimes rewrites /c/A into its Project route before document_idle,
+  // removing BOTH URL copies of clf. Only the exact tab this worker created
+  // can recover its inert marker, and only while still showing the exact source
+  // conversation under a Project route. Redeem at the app remains mandatory.
+  async startup_marker(_message, sender, source) {
+    if (!ownsDocument(source) || sender?.frameId !== 0) return { ok: false };
+    const opening = discardProtectedTabs[String(source.tab)];
+    if (!opening || opening === true || !commandMarkerId(opening.commandId) ||
+        !Number.isFinite(opening.at) || Date.now() - opening.at > 90_000) return { ok: false };
+    const original = typeof opening.url === 'string' ? opening.url : '';
+    let initial, actual;
+    try {
+      initial = new URL(original);
+      const tab = await chrome.tabs.get(source.tab);
+      actual = new URL(tab.url || sender.url);
+    } catch { return { ok: false }; }
+    const expected = conversationFromUrl(initial.href);
+    if (!expected || !initial.searchParams.has('clf_project') ||
+        initial.searchParams.get('clf_project') !== '1' ||
+        initial.searchParams.get('clf') !== opening.commandId ||
+        actual.origin !== initial.origin ||
+        !/^\/g\/[^/]+\/c\//.test(actual.pathname) ||
+        conversationFromUrl(actual.href) !== expected ||
+        (sender.url && conversationFromUrl(sender.url) !== expected)) return { ok: false };
+    return { ok: true, id: opening.commandId, projectEntry: true };
+  },
   // Only the tab this worker opened for that exact request may report on it. Creating the Project
   // navigates that tab to the Project's own page, which drops the marker, so the owner is kept.
   async project_create(message, _sender, source) {
@@ -5652,6 +5678,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   const owned = new Set([
+    'startup_marker',
     'stop_redeem',
     'stop_ack',
     'desktop_input',

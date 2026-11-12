@@ -22,8 +22,16 @@ import { queueWorkerArchives } from './worker-archive.js';
 import { getCompany, recordLiveDelegation, updateLiveDelegation } from './company-store.js';
 import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { companySeatSchema, companyStateNameSchema } from '../shared/company.js';
-import { getSession } from './session/store.js';
+import { getSession, renameSession } from './session/store.js';
 import { AGENT_ENGINE_IDS } from '../shared/agent-engine.js';
+import { engineForChat } from './agent-engine/registry.js';
+import { storedChatRecord } from './agent-engine/ledger.js';
+import { controlModelId, verifyControlModel } from './control-model-validation.js';
+import { isProjectActionPath, serveProjectAction } from './control-project-actions.js';
+import { acknowledgeNotification } from './control-notification-inbox.js';
+import { isAutomationActionPath, serveAutomationAction } from './control-automation-actions.js';
+import { isCompanyBindingActionPath, serveCompanyBindingAction } from './control-company-bindings.js';
+import { isCompanyConfigActionPath, serveCompanyConfigAction } from './control-company-config.js';
 import { apiChatEffort, apiChatSendKnown, createApiChatAndSend, isApiChat, sendToApiChat, stopApiChatTurn } from './control-api-chats.js';
 
 /**
@@ -75,12 +83,12 @@ const sendBody = z
     reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
     // A new API chat on this engine instead of a ChatGPT chat; `model` is then the engine's own id.
     engine: z.enum(AGENT_ENGINE_IDS).optional(),
-    // A new API chat's title; a ChatGPT chat names itself.
+    // Explicit name for the new local chat, independent of the first message.
     title: z.string().trim().min(1).max(160).optional()
   })
   .strict()
   .refine((body) => body.engine === undefined || body.sessionId === undefined, { path: ['engine'], message: 'an engine belongs to a new chat' })
-  .refine((body) => body.engine !== undefined || body.title === undefined, { path: ['title'], message: 'a title belongs to a new API chat' })
+  .refine((body) => body.sessionId === undefined || body.title === undefined, { path: ['title'], message: 'a title belongs to a new chat' })
   .refine((body) => body.engine === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'an API chat cannot be temporary' })
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
   .refine((body) => body.sessionId === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'a temporary chat must be new' })
@@ -95,6 +103,13 @@ const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
 const CANCEL_ROUTE = /^\/v1\/inputs\/([0-9a-f-]{36})\/cancel$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/stop$/;
 const ARCHIVE_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/archive$/;
+const RENAME_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/rename$/;
+const MODEL_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/model$/;
+const NOTIFICATION_ACK_ROUTE = /^\/v1\/notifications\/([0-9a-f-]{36})\/ack$/;
+const renameBody = z.object({ title: z.string().trim().min(1).max(160) }).strict();
+const modelBody = z.object({ model: controlModelId.optional(),
+  reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional() }).strict()
+  .refine(value => value.model !== undefined || value.reasoningEffort !== undefined, 'model or reasoningEffort is required');
 const COMPANY_TICKET_ROUTE = /^\/v1\/company\/requests\/([0-9a-f-]{36})$/;
 const companyCreateBody=z.object({ id:lowerUuid, seat:companySeatSchema,
   title:z.string().trim().min(1).max(160), sessionId:z.string().regex(/^[0-9a-z-]{8,64}$/).nullable().optional(),
@@ -104,9 +119,12 @@ const companyUpdateBody=z.object({status:companyStateNameSchema,
 
 /** Every path an action can arrive on, whatever the id, so one gate can refuse them all alike. */
 export function isActionPath(route: string): boolean {
-  return route === '/v1/inputs' || route === '/v1/session-import/send' || route === '/v1/session-export/opencode' ||
+  return isProjectActionPath(route) || isAutomationActionPath(route) || isCompanyBindingActionPath(route) ||
+    isCompanyConfigActionPath(route) ||
+    /^\/v1\/notifications\/[^/]+\/ack$/.test(route) ||
+    route === '/v1/inputs' || route === '/v1/session-import/send' || route === '/v1/session-export/opencode' ||
     /^\/v1\/inputs\/[^/]+\/cancel$/.test(route) || /^\/v1\/workers\/[^/]+\/(spawn|message|ack|archive-all)$/.test(route) ||
-    /^\/v1\/sessions\/[^/]+\/(stop|archive)$/.test(route) || route==='/v1/company/requests' ||
+    /^\/v1\/sessions\/[^/]+\/(stop|archive|rename|model)$/.test(route) || route==='/v1/company/requests' ||
     /^\/v1\/company\/requests\/[^/]+$/.test(route);
 }
 
@@ -205,7 +223,8 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     if (existing.purpose === 'decision' || existing.sessionId !== (body.sessionId ?? body.id) ||
         (queuedPart ? queuedPart.text !== text : existing.text !== text) ||
         existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort ||
-        (existing.temporaryChat === true) !== (body.temporaryChat === true)) {
+        (existing.temporaryChat === true) !== (body.temporaryChat === true) ||
+        (existing.openingTitle ?? undefined) !== body.title) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
     const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true, ...(queuedPart ? { requestId: body.id } : {}) };
@@ -247,6 +266,7 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     sessionId: body.sessionId ?? null,
     ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
     ...(body.temporaryChat === true ? { temporaryChat: true as const } : {}),
+    ...(body.title !== undefined ? { openingTitle: body.title } : {}),
     text,
     mode: queued ? 'after-turn' : 'auto',
     dueAt: Date.now(),
@@ -396,7 +416,77 @@ export async function serveAction(method: string, route: string, body: unknown):
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
   });
   if (worker) return worker;
+  const projectAction = await serveProjectAction(route, body, () => {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  });
+  if (projectAction) return projectAction;
+  const automation = await serveAutomationAction(route, body, () => {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  });
+  if (automation) return automation;
+  const companyBinding = await serveCompanyBindingAction(route, body, () => {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  });
+  if (companyBinding) return companyBinding;
+  const companyConfiguration = await serveCompanyConfigAction(route, body, () => {
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+  });
+  if (companyConfiguration) return companyConfiguration;
+  const notification = NOTIFICATION_ACK_ROUTE.exec(route);
+  if (notification) {
+    parse(cancelBody, body);
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    const acknowledged = await acknowledgeNotification(notification[1]!);
+    logInfo('control API: notification acknowledged ' + notification[1]);
+    return { status: 200, body: acknowledged };
+  }
   if (route === '/v1/inputs') return send(body);
+  const modelMatch = MODEL_ROUTE.exec(route);
+  if (modelMatch) {
+    const request = parse(modelBody, body);
+    const sessionId = modelMatch[1]!;
+    const session = await readSession(sessionId);
+    if (!session) throw new RequestError(404, 'session_not_found');
+    await controllable(sessionId);
+    if (!isApiChat(session)) {
+      throw new RequestError(409, 'model_change_requires_browser',
+        'ChatGPT model and effort can be requested on the next input; the control API cannot prove a browser selection change');
+    }
+    const effort = request.reasoningEffort === null ? null : apiChatEffort(request.reasoningEffort);
+    const owner = await engineForChat(sessionId).catch(() => { throw new RequestError(409, 'engine_unavailable'); });
+    const current = await owner.view(sessionId).catch(() => { throw new RequestError(409, 'engine_unavailable'); });
+    if (current.running) throw new RequestError(409, 'busy');
+    if (request.model !== undefined) {
+      // An id the caller invents must never become persisted engine state. Query
+      // the exact engine and route of this chat, not ChatGPT's unrelated picker.
+      const record = await storedChatRecord(sessionId);
+      if (!record) throw new RequestError(409, 'engine_unavailable');
+      await verifyControlModel(request.model, query => owner.models(query), record.route);
+    }
+    if (request.model === undefined && effort === undefined ||
+        (request.model === undefined || request.model === current.model) && (effort === undefined || effort === current.effort)) {
+      return { status: 200, body: { sessionId, model: current.model, reasoningEffort: current.effort, replayed: true } };
+    }
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    const updated = await owner.setChatSettings(sessionId, {
+      ...(request.model !== undefined ? { model: request.model } : {}),
+      ...(effort !== undefined ? { effort } : {})
+    }).catch(() => { throw new RequestError(409, 'model_change_refused'); });
+    logInfo('control API: model settings updated for API chat ' + sessionId);
+    return { status: 200, body: { sessionId, model: updated.model, reasoningEffort: updated.effort, replayed: false } };
+  }
+  const renameMatch = RENAME_ROUTE.exec(route);
+  if (renameMatch) {
+    const { title } = parse(renameBody, body);
+    const sessionId = renameMatch[1]!;
+    const session = await readSession(sessionId);
+    if (!session) throw new RequestError(404, 'session_not_found');
+    await controllable(sessionId);
+    if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
+    await renameSession(sessionId, title, 'manual');
+    logInfo('control API: renamed session ' + sessionId);
+    return { status: 200, body: { sessionId, title: (await readSession(sessionId))?.title } };
+  }
   const match = CANCEL_ROUTE.exec(route);
   if (match) return cancel(match[1]!, body);
   const stopMatch = STOP_ROUTE.exec(route);
@@ -406,7 +496,13 @@ export async function serveAction(method: string, route: string, body: unknown):
     parse(cancelBody, body);
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
     if (!await readSession(archiveMatch[1]!)) throw new RequestError(404, 'session_not_found');
-    const summary = await archiveSessionLocally(archiveMatch[1]!, true);
+    let summary;
+    try {
+      summary = await archiveSessionLocally(archiveMatch[1]!, true);
+    } catch (error) {
+      throw new RequestError(409, 'archive_blocked',
+        error instanceof Error ? error.message.slice(0, 240) : 'Archive conditions changed');
+    }
     if (summary.conversationId) queueWorkerArchives([summary.conversationId], Date.now(), 0, true);
     return { status: 200, body: { sessionId: summary.id, archived: Boolean(summary.archivedAt) } };
   }

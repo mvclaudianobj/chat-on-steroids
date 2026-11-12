@@ -339,6 +339,18 @@ it('treats only known resume-bootstrap formatting artifacts as provenance-equiva
   expect(resumeBootstrapMatches(`${bootstrap} `, handoff)).toBe(false);
 });
 
+it('precedes the Compact & Resume briefing with fixed worker guidance while recognizing historical receipts', async () => {
+  const { COMPANY_WORKERS_PREAMBLE } = await import('../src/shared/company.js');
+  const brief = 'Continue the original CEO task and preserve its acceptance evidence.';
+  const prompt = resumeBootstrapText(brief, 'token_0123456789abcdef');
+  expect(prompt).toContain(COMPANY_WORKERS_PREAMBLE);
+  expect(prompt.indexOf(COMPANY_WORKERS_PREAMBLE)).toBeLessThan(prompt.indexOf(brief));
+  expect(prompt.split(COMPANY_WORKERS_PREAMBLE)).toHaveLength(2);
+  expect(resumeBootstrapMatches(prompt, brief)).toBe(true);
+  const old = prompt.replace(COMPANY_WORKERS_PREAMBLE, '');
+  expect(resumeBootstrapMatches(old, brief)).toBe(true);
+});
+
 it('accepts the resume bootstrap after ChatGPT escaped it as Markdown', () => {
   // 2026-09-16: the composer began round-tripping inserted text through ChatGPT's own Markdown
   // serializer before sending it, which escapes ASCII punctuation. These three renderings are

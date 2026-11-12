@@ -5,6 +5,7 @@ import { initBrowserSetup } from './setup-browser.js';
 import { initPerformancePanel } from './performance-panel.js';
 import { currentLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, setLanguage, type Language } from './i18n.js';
 import { initSettingsBackup } from './settings-backup-dialog.js';
+import { initDataBackupUi } from './data-backup-ui.js';
 import { initLayoutPreviews } from './layout-previews.js';
 import { workerName } from './agent-panel.js';
 import { primaryShiftShortcut, primaryShortcut } from './shortcuts.js';
@@ -178,6 +179,7 @@ initSettingsBackup(api, {
   },
   toast
 });
+initDataBackupUi(api, { toast });
 initPerformancePanel(api, toast);
 initPhonePushSettings(api, { save: () => save(), applied: next => apply(next), toast });
 initJarvis(api, selectedChatSession, { createCliProxyChat: () => marksModulesUi.createJarvisChat(), selectChat: selectChatSession,
@@ -1515,10 +1517,11 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
     bridge.extensionVersion && isNewer(update.current, bridge.extensionVersion)
       ? bridge.extensionVersion
       : null;
+  const conflicting = (bridge.extensionConflict?.length ?? 0) > 1;
   // A mismatched companion can fail the protocol gate before it becomes present.
   // Retain its last observed version until a matching companion actually reports in.
   const missing = !stale && bridge.running && !bridge.present && isRunning(status.state) && browserExtensionRequired(config);
-  if (!stale && !missing && !update.latest && update.stage === 'idle' && !update.checkedAt && !update.notInstalled) return null;
+  if (!stale && !missing && !conflicting && !update.latest && update.stage === 'idle' && !update.checkedAt && !update.notInstalled) return null;
 
   const lines: string[] = [];
   let tone: UpdateTone = 'work';
@@ -1548,7 +1551,7 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
     tone = 'bad';
   } else if (update.stage === 'checking') {
     lines.push(t("Checking for a newer version…"));
-  } else if (!stale && !missing && !update.notInstalled) {
+  } else if (!stale && !missing && !conflicting && !update.notInstalled) {
     const extension = bridge.present && bridge.extensionVersion ? t(" · extension {0}", [bridge.extensionVersion]) : '';
     lines.push(t("Up to date! Chat Marks {0}{1}", [update.current, extension]));
     tone = 'ok';
@@ -1571,8 +1574,13 @@ function updateSummary({ bridge, update, config, status }: AppState): { text: st
     );
     tone = 'bad';
   }
+  if (conflicting) {
+    const versions = [...new Set(bridge.extensionConflict!.map(row => `${row.version}${row.build ? ` (${row.build})` : ''}`))].join(', ');
+    lines.push(t('Multiple browser extensions are connected with different builds: {0}. Reload the older extension before Compact & Resume.', [versions]));
+    tone = 'bad';
+  }
   if (missing) { lines.push(t("Browser extension not connected. Open ChatGPT and check the extension in Setup to load models and send messages.")); tone = 'bad'; }
-  return { text: lines.join(' '), tone, notice: Boolean(update.latest || stale || missing), extensionAction: stale ? t("Update extension") : missing ? t("Check extension") : null };
+  return { text: lines.join(' '), tone, notice: Boolean(update.latest || stale || missing || conflicting), extensionAction: stale || conflicting ? t("Update extension") : missing ? t("Check extension") : null };
 }
 
 /** The header bar, the Activity line and the one notification, from that single sentence. */

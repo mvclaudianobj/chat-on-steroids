@@ -1,6 +1,8 @@
 import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { modulesStatus, moduleAction } from './modules.js';
 import { localLlmPreflight } from './local-llm.js';
+import { initMarksLlm, loadMarksLlmConfig, marksLlmStatus, marksLlmAction, marksLlmRuntimeEnabled, guardedMeshStart, startNativeApprovedMarksLlmDownload } from './marksllm-runtime.js';
+import { requestNativeMarksLlmConsent } from './marksllm-consent.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
@@ -19,7 +21,10 @@ import { logoutMarkspanel } from './markspanel-auth.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { isApiConversationId } from '../shared/api-chat.js';
-import { approvalCardView, approvalCardWaiting, requestApprovalAnswer } from './approval-wait.js';
+import { approvalCardView, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, grantCeoApprovalOverride } from './approval-wait.js';
+import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
+import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
+import { peekSessionApprovalIdentity } from './session/store.js';
 import { recordApprovalDecision } from './approval-card-diagnostics.js';
 import { approvalBlanketFor, approvalBlanketsFor, approvalBlanketDiagnosis, grantApprovalBlanket, revokeApprovalBlanket, type ApprovalBlanketScope } from './approval-blanket.js';
 import { currentRunId } from './agents.js';
@@ -35,6 +40,9 @@ import { registerVaultIpc } from './marks-vault-ipc.js';
 import { registerBrainIpc } from './brain/ipc.js';
 import { registerSessionImportIpc } from './session-import/ipc.js';
 import { registerCompanyIpc } from './company-ipc.js';
+import { registerProjectTaskPoolIpc } from './project-task-pool-ipc.js';
+import { registerCompanyChatLinkMenuIpc } from './company-chat-link-menu.js';
+import { registerDataBackupIpc } from './data-backup-ipc.js';
 import { initializeCompanyObservability } from './company-observability.js';
 import { initCompanyStore } from './company-store.js';
 import { initCompanyLocalGrants } from './company-local-grants.js';
@@ -151,7 +159,7 @@ import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProje
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
-import { hasSecret, isEncryptionAvailable, readSecretsFor, secureStorageStatus, setAsideUnreadableSecrets, setSecret, setSecrets, storedSecretsUnreadable, type SecretKey } from './secrets.js';
+import { hasSecret, isEncryptionAvailable, readSecretsFor, secureStorageStatus, setAsideUnreadableSecrets, setSecret, setSecrets, storedSecretsUnreadable, preservedSecretCandidates, recoverPreservedSecrets, type SecretKey } from './secrets.js';
 import { BackupError, buildBackup, changedSettings, widerAccess, exportableSecret, openSecrets, overlaySettings, passphraseLongEnough, pickByShape, readBackup, settingsForBackup, type ParsedBackup } from './settings-backup.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
 import { addSetupProfile, removeSetupProfile, switchSetupProfile } from './setup-profiles.js';
@@ -784,6 +792,7 @@ async function buildState(): Promise<AppState> {
     telegram: telegramView(),
     // After the reads above: only a read can find the file unreadable.
     credentialsUnreadable: storedSecretsUnreadable(),
+    preservedSecretCandidates: await preservedSecretCandidates(),
     resolvedBinary: resolvedBinary(config),
     bundledTunnelVersion: bundledVersion(),
     appInfo: { version: APP_VERSION, commit: BUILD_COMMIT, arch: process.arch },
@@ -891,6 +900,154 @@ export function personsMessage(entry: InputEntry): boolean {
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
   // Pure read-only preflight. Unlike the other module actions, this channel has
   // no install/start path; only the authenticated app main frame may query it.
+  const approvalBatchCandidates = async (originSessionId?:string, everything=false):Promise<BatchCandidate[]> => {
+    const rows=approvalNoticeChats().slice(0,100);
+    const candidates=await Promise.all(rows.map(async row=>{
+      if(!row.cardId)return null;
+      const summary=await getSession(row.sessionId);
+      const card=approvalCardView(row.conversationId);
+      return summary && (!originSessionId || (summary.origin?.kind==='worker' && summary.origin.fromSessionId===originSessionId)) &&
+        summary.conversationId===row.conversationId && summary.endedAt===null &&
+        card?.id===row.cardId ? {sessionId:row.sessionId,conversationId:row.conversationId,card}:null;
+    }));
+    const found=candidates.filter(item=>item!==null);
+    return everything?eligibleCeoApproveAll(found):eligibleApprovalBatch(found);
+  };
+  const ownerFrame=(event:Electron.IpcMainInvokeEvent)=>{
+    const owner=getWindow();return owner&&!owner.isDestroyed()&&event.sender===owner.webContents&&
+      event.senderFrame===owner.webContents.mainFrame?owner:null;
+  };
+  registerMarkspanelProtectedIpc('sessions:approvalExactRules',async(event,payload:unknown)=>{
+    if(payload!==undefined||!ownerFrame(event))return {ok:false,error:'Window not authorized'};
+    try{return {ok:true,data:await approvalExactRules()};}catch{return {ok:false,error:'Approval rules unavailable'};}
+  });
+  registerMarkspanelProtectedIpc('sessions:createExactRule',async(event,payload:unknown)=>{
+    const owner=ownerFrame(event);
+    const request=sessionIdArg.extend({cardId:z.string().min(8).max(64)}).strict().safeParse(payload);
+    if(!owner||!request.success)return {ok:false,error:'Window not authorized'};
+    const {id,cardId}=request.data;
+    try{
+      const session=await getSession(id);
+      if(!session?.conversationId||session.endedAt!==null)return {ok:false,error:'Session not active'};
+      const identity=peekSessionApprovalIdentity(id);
+      const card=approvalCardView(session.conversationId);
+      if(!identity?.projectId||identity.ended||identity.conversationId!==session.conversationId||
+          card?.id!==cardId||card?.suspicious)return {ok:false,error:'Approval rule is ineligible'};
+      const config=getConfig();
+      const context={projectId:identity.projectId,approvedRoots:config.roots.filter(r=>!r.remote).map(r=>r.path)};
+      const candidate=await exactRuleFromCard(card,context);
+      if(!candidate||!ownerFrame(event))return {ok:false,error:'Approval rule is ineligible'};
+      const {response}=await dialog.showMessageBox(owner,{
+        type:'warning',title:mainText('Always allow this exact rule?'),
+        message:mainText('Authorize this tool and command ONLY in the shown directory?'),
+        detail:`${candidate.tool} · ${candidate.command}\n${candidate.scope}: ${candidate.workdir}\nNão vale para push, segredos, sudo, rede externa ou comandos alterados. Revogável em Configurações da Empresa.`,
+        buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true
+      });
+      if(response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
+      const current=approvalCardView(session.conversationId);
+      const live=peekSessionApprovalIdentity(id);
+      const same=()=>{
+        const next=approvalCardView(session.conversationId!);
+        const proof=peekSessionApprovalIdentity(id);
+        return ownerFrame(event)===owner&&!!proof&&!proof.ended&&proof.projectId===identity.projectId&&
+          proof.conversationId===session.conversationId&&!!next&&next.id===card.id&&!next.suspicious&&
+          next.raw===card.raw&&next.complete===card.complete&&JSON.stringify(next.lines)===JSON.stringify(card.lines);
+      };
+      if(!current||!live||!same())return {ok:false,error:'Approval changed'};
+      const rule=await saveExactRuleNative(card,context,same);
+      return {ok:true,data:rule};
+    }catch{return {ok:false,error:'Approval rule is ineligible'};}
+  });
+  registerMarkspanelProtectedIpc('sessions:revokeExactRule',async(event,payload:unknown)=>{
+    const owner=ownerFrame(event), parsed=z.object({id:z.string().uuid()}).strict().safeParse(payload);
+    if(!owner||!parsed.success)return {ok:false,error:'Window not authorized'};
+    const {response}=await dialog.showMessageBox(owner,{type:'question',title:mainText('Revoke approval rule?'),
+      message:mainText('This rule will stop approving requests automatically.'),
+      buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true});
+    if(response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
+    try{return {ok:true,data:await revokeExactRuleNative(parsed.data.id)};}catch{return {ok:false,error:'Approval rules unavailable'};}
+  });
+  // Read-only count for the in-app notice; approval tokens are NEVER returned here.
+  registerMarkspanelProtectedIpc('sessions:approvalBatchCount',async(event,payload:unknown)=>{
+    const request=z.object({originSessionId:sessionIdArg.shape.id.optional()}).strict().safeParse(payload??{});
+    const owner=getWindow();
+    if(!request.success||!owner||owner.isDestroyed()||event.sender!==owner.webContents||
+      event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Window not authorized'};
+    return {ok:true,data:(await approvalBatchCandidates(request.data.originSessionId)).length};
+  });
+  // Only a native CEO confirmation may apply a multi-card decision. Remote API,
+  // worker and COO do not have a corresponding route.
+  registerMarkspanelProtectedIpc('sessions:approveSafeBatch',async(event,payload:unknown)=>{
+    const request=z.object({originSessionId:sessionIdArg.shape.id.optional()}).strict().safeParse(payload??{});
+    const owner=getWindow();
+    if(!request.success||!owner||owner.isDestroyed()||event.sender!==owner.webContents||
+      event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Window not authorized'};
+    const before=await approvalBatchCandidates(request.data.originSessionId);
+    if(before.length<2)return {ok:false,error:'Not enough safe approvals'};
+    const {response}=await dialog.showMessageBox(owner,{
+      type:'warning',title:mainText('Approve all safe requests?'),
+      message:mainText('Approve the pending safe tool requests?'),
+      detail:`${before.length}\nSomente cartões completos e não suspeitos. Pedidos suspeitos continuam exigindo clique do CEO no chat de origem.`,
+      buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true
+    });
+    if(response!==1||owner.isDestroyed()||getWindow()!==owner||
+      event.sender!==owner.webContents||event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Not approved'};
+    const after=await approvalBatchCandidates(request.data.originSessionId);
+    if(ownerFrame(event)!==owner)return {ok:false,error:'Window not authorized'};
+    const eligible=batchStillCurrent(before,after);
+    if(eligible.length<2)return {ok:false,error:'Approvals changed'};
+    const approved=applyApprovalBatch(eligible,()=>ownerFrame(event)===owner,
+      conversationId=>approvalCardView(conversationId),row=>{
+      const receipt=requestApprovalAnswer(row.conversationId,row.card.id,'allow');
+      if(!receipt.ok)return false;
+      void recordApprovalDecision(row.conversationId,row.card.id,{origin:'desktop',route:'ceo-click',
+        decision:'approved',reason:'batch',by:'ceo'}).catch(()=>undefined);
+      wakeApprovalConversation(row.conversationId);
+      return true;
+    });
+    return {ok:true,data:{approved,excluded:before.length-approved}};
+  });
+  // CEO "approve all": every pending card with Allow enabled, including those the app flags as suspicious.
+  // Only this native-confirmed click can override the suspicious hold, for the exact cards counted in the dialog.
+  registerMarkspanelProtectedIpc('sessions:approvalAllCount',async(event,payload:unknown)=>{
+    const request=z.object({originSessionId:sessionIdArg.shape.id.optional()}).strict().safeParse(payload??{});
+    const owner=getWindow();
+    if(!request.success||!owner||owner.isDestroyed()||event.sender!==owner.webContents||
+      event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Window not authorized'};
+    return {ok:true,data:(await approvalBatchCandidates(request.data.originSessionId,true)).length};
+  });
+  registerMarkspanelProtectedIpc('sessions:approveAllCeo',async(event,payload:unknown)=>{
+    const request=z.object({originSessionId:sessionIdArg.shape.id.optional()}).strict().safeParse(payload??{});
+    const owner=getWindow();
+    if(!request.success||!owner||owner.isDestroyed()||event.sender!==owner.webContents||
+      event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Window not authorized'};
+    const before=await approvalBatchCandidates(request.data.originSessionId,true);
+    if(before.length<2)return {ok:false,error:'Not enough pending approvals'};
+    const summary=ceoApproveAllSummary(before);
+    const {response}=await dialog.showMessageBox(owner,{
+      type:'warning',title:mainText('Approve all pending requests?'),
+      message:mainText('You approve every pending request below, including the ones flagged as suspicious. Only you can do this.'),
+      detail:`${mainText('Pending requests')}: ${summary.total}\n${mainText('Flagged as suspicious')}: ${summary.suspicious}\n${mainText('Cut off or incomplete')}: ${summary.incomplete}`,
+      buttons:[mainText('Cancel'),mainText('Confirm')],defaultId:0,cancelId:0,noLink:true
+    });
+    if(response!==1||owner.isDestroyed()||getWindow()!==owner||
+      event.sender!==owner.webContents||event.senderFrame!==owner.webContents.mainFrame)return {ok:false,error:'Not approved'};
+    const after=await approvalBatchCandidates(request.data.originSessionId,true);
+    if(ownerFrame(event)!==owner)return {ok:false,error:'Window not authorized'};
+    const eligible=batchStillCurrent(before,after);
+    if(eligible.length<1)return {ok:false,error:'Approvals changed'};
+    const approved=applyCeoApproveAll(eligible,()=>ownerFrame(event)===owner,
+      conversationId=>approvalCardView(conversationId),row=>{
+      grantCeoApprovalOverride(row.conversationId,row.card);
+      const receipt=requestApprovalAnswer(row.conversationId,row.card.id,'allow');
+      if(!receipt.ok)return false;
+      void recordApprovalDecision(row.conversationId,row.card.id,{origin:'desktop',route:'ceo-click',
+        decision:'approved',reason:'ceo-all',by:'ceo'}).catch(()=>undefined);
+      wakeApprovalConversation(row.conversationId);
+      return true;
+    });
+    return {ok:true,data:{approved,excluded:before.length-approved}};
+  });
   registerMarkspanelProtectedIpc('localLlm:preflight', async (event, payload: unknown) => {
     const target = getWindow();
     if (!target || target.isDestroyed() || event.sender !== target.webContents ||
@@ -900,11 +1057,64 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     try { return { ok: true, data: await localLlmPreflight() }; }
     catch { return { ok: false, error: 'Local hardware information unavailable' }; }
   });
+  initMarksLlm(app.getPath('userData'));
+  const marksLlmReady = loadMarksLlmConfig();
+  const marksLlmAuthorized = (event: Electron.IpcMainInvokeEvent) => {
+    const owner=getWindow();
+    return !!owner&&!owner.isDestroyed()&&event.sender===owner.webContents&&event.senderFrame===owner.webContents.mainFrame;
+  };
+  registerMarkspanelProtectedIpc('marksLlm:status', async (event, payload:unknown) => {
+    if(!marksLlmAuthorized(event)||payload!==undefined)return {ok:false,error:'Window not authorized'};
+    try{await marksLlmReady;return {ok:true,data:await marksLlmStatus()};}catch{return {ok:false,error:'MarksLLM status unavailable'};}
+  });
+  registerMarkspanelProtectedIpc('marksLlm:action', async (event, payload:unknown) => {
+    if(!marksLlmAuthorized(event))return {ok:false,error:'Window not authorized'};
+    const parsed=z.object({action:z.enum(['enable','disable','configure','test','cancel','open-install','stop-mesh','cancel-download']),payload:z.object({model:z.string().max(128).optional(),role:z.string().max(32).optional(),enabled:z.boolean().optional(),context:z.number().int().optional(),maxTokens:z.number().int().optional(),prompt:z.string().max(1000).optional(),routeByRole:z.boolean().optional()}).strict().optional()}).strict().safeParse(payload);
+    if(!parsed.success)return {ok:false,error:'Invalid MarksLLM request'};
+    try{await marksLlmReady;return {ok:true,data:await marksLlmAction(parsed.data.action,parsed.data.payload)};}catch(e){
+      // Keep filesystem paths, prompts, tokens and unexpected Ollama diagnostics out of the renderer.
+      const safe = new Set(['MarksLLM disabled','MarksLLM busy','Ollama is stopped','Selected model not installed',
+        'Insufficient RAM or VRAM for selected model','Another Ollama model is loaded','Mesh-LLM is running; stop it first',
+        'Ollama model admission unavailable','Model not installed','Model is not selected','Model route unavailable',
+        'Invalid model','Invalid role','Invalid context limit','Invalid token limit','Test prompt too long','Cancelled','Insufficient disk space','Invalid model digest','Download cancelled','Download already running','Explicit model consent required','Ollama pull failed','Invalid pull response','Download integrity unavailable','Download in progress','Stop active inference before download','Download failed: check network and Ollama']);
+      const message = e instanceof Error ? e.message : '';
+      return {ok:false,error:safe.has(message)?message:'MarksLLM unavailable'};
+    }
+  });
+  // Only the app's main frame may request the CEO's *native* confirmation.
+  // The renderer cannot send a consent object; no control/MCP route exposes this channel.
+  registerMarkspanelProtectedIpc('marksLlm:requestDownload', async (event, payload:unknown) => {
+    if(payload!==undefined)return {ok:false,error:'Invalid MarksLLM request'};
+    try{
+      await marksLlmReady;
+      const data=await requestNativeMarksLlmConsent(event,getWindow,async window=>{
+        const { RECOMMENDED_MODEL, RECOMMENDED_ORIGIN, RECOMMENDED_LICENSE, RECOMMENDED_BYTES, REQUIRED_FREE_BYTES } = await import('../shared/marksllm-install.js');
+        const before=await marksLlmStatus();
+        if(before.freeDiskBytes===null||before.freeDiskBytes<REQUIRED_FREE_BYTES)throw Error('Insufficient disk space');
+        if(!marksLlmAuthorized(event)||getWindow()!==window)throw Error('Window not authorized');
+        const {response}=await dialog.showMessageBox(window,{
+          type:'warning',title:mainText('Confirm MarksLLM download'),
+          message:mainText('Confirm download of this specific model?'),
+          detail:`${RECOMMENDED_MODEL}\n${RECOMMENDED_ORIGIN}\n${RECOMMENDED_LICENSE}\n${(RECOMMENDED_BYTES/1e9).toFixed(2)} GB\n${'Espaço mínimo'}: ${(REQUIRED_FREE_BYTES/1e9).toFixed(2)} GB\n${'Espaço disponível'}: ${(before.freeDiskBytes/1e9).toFixed(2)} GB`,
+          buttons:[mainText('Cancel'),mainText('Confirm download')],defaultId:0,cancelId:0,noLink:true
+        });
+        return response===1;
+      },ticket=>{requireMarkspanelAccess();return startNativeApprovedMarksLlmDownload(ticket);});
+      return {ok:true,data};
+    }catch(e){
+      const safe=new Set(['Window not authorized','Native CEO consent required','Insufficient disk space','Download cancelled','Download already running','Invalid model digest','Ollama is stopped','Ollama pull failed','Invalid pull response','Download integrity unavailable','Download in progress','Stop active inference before download','Download failed: check network and Ollama']);
+      const message=e instanceof Error?e.message:'';
+      return {ok:false,error:safe.has(message)?message:'MarksLLM unavailable'};
+    }
+  });
   registerVmsIpc(getWindow);
   initCompanyStore(app.getPath('userData'));
   initCompanyLocalGrants(app.getPath('userData'));
   initializeCompanyObservability(app.getPath('userData'));
   registerCompanyIpc(getWindow);
+  registerProjectTaskPoolIpc(getWindow);
+  registerCompanyChatLinkMenuIpc(getWindow);
+  registerDataBackupIpc(getWindow);
   startSeatTitleSync(id => notifyChanged(id));
   registerNotificationCenterIpc(getWindow);
   registerWorkspaceTerminalIpc(getWindow);
@@ -985,10 +1195,48 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     await resetPluginRefreshLedger();
     return buildState();
   });
-  // The renderer asks the person first. Nothing is set aside when the file can be read after all.
-  handle('credentials:start-fresh', async () => {
+  // Credentials are gated by the authenticated main frame and by fresh main-process consent.
+  // Keep authorization on both sides of the dialog await: sign-out or window replacement revokes it.
+  const credentialWindow = (event: IpcMainInvokeEvent): BrowserWindow => {
+    requireMarkspanelAccess();
+    const window = getWindow();
+    if (!window || window.isDestroyed() || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame) throw new Error('Window not authorized');
+    return window;
+  };
+  const credentialAction = (channel: string, operation: (payload: unknown, event: IpcMainInvokeEvent) => Promise<unknown>): void => {
+    registerMarkspanelProtectedIpc(channel, async (event, payload: unknown) => {
+      try { return { ok: true, data: await operation(payload, event) }; }
+      catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'Credential recovery unavailable' }; }
+    });
+  };
+  credentialAction('credentials:start-fresh', async (payload, event) => {
+    z.object({}).strict().parse(payload === undefined ? {} : payload);
+    const window = credentialWindow(event);
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'warning', title: mainText('Start with empty saved keys?'),
+      message: mainText('Set the unreadable credentials file aside and start with no saved keys?'),
+      detail: mainText('API keys and plugin secrets must be entered again. The original encrypted file will be preserved.'),
+      buttons: [mainText('Cancel'), mainText('Start fresh')], defaultId: 0, cancelId: 0, noLink: true
+    });
+    credentialWindow(event);
+    if (getWindow() !== window || response !== 1) throw new Error('Credential recovery cancelled');
     const setAside = (await setAsideUnreadableSecrets()) !== null;
     return { state: await buildState(), setAside };
+  });
+  credentialAction('credentials:recover-preserved', async (payload, event) => {
+    const parsed = z.object({ name: z.string().regex(/^secrets\.unreadable-\d{8}-\d{6}-\d{3}\.bin$/) }).strict().parse(payload);
+    const window = credentialWindow(event);
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'warning', title: mainText('Recover saved keys?'),
+      message: mainText('Recover saved keys from the preserved encrypted file?'),
+      detail: mainText('Selected file: {0}. The preserved original will remain unchanged. Existing saved keys will not be replaced.').replace('{0}', () => parsed.name),
+      buttons: [mainText('Cancel'), mainText('Recover keys')], defaultId: 0, cancelId: 0, noLink: true
+    });
+    credentialWindow(event);
+    if (getWindow() !== window || response !== 1) throw new Error('Credential recovery cancelled');
+    await recoverPreservedSecrets(parsed.name);
+    return buildState();
   });
   handle('state:get', async () => {
     const state = await buildState();
@@ -2193,6 +2441,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       return modulesStatus();
     }
     if (request.id === 'mesh-llm') {
+      if (marksLlmRuntimeEnabled() && ['start', 'restart'].includes(request.action)) throw new Error('Stop MarksLLM before starting Mesh-LLM.');
       if (!['install', 'update', 'configure', 'start', 'stop', 'restart'].includes(request.action)) throw new Error('Unsupported Mesh-LLM action.');
       if (request.managementUrl !== undefined) throw new Error('Mesh-LLM accepts no renderer-supplied path or external URL.');
       if (request.action === 'configure') {
@@ -2208,7 +2457,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         await meshLlm.action('configure', chosen);
       } else {
         if (request.managementUrl !== undefined) throw new Error('Mesh-LLM does not accept renderer-supplied paths or URLs.');
-        await meshLlm.action(request.action as import('./mesh-llm.js').MeshCommand);
+        if (request.action === 'start' || request.action === 'restart')
+          await guardedMeshStart(() => meshLlm.action(request.action as import('./mesh-llm.js').MeshCommand));
+        else await meshLlm.action(request.action as import('./mesh-llm.js').MeshCommand);
       }
       return modulesStatus();
     }
@@ -2549,7 +2800,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!card) return null;
     // Raw words serve only the main-process authorization veto. Renderer gets
     // the existing bounded display fields, never the unredacted raw payload.
-    return { id: card.id, lines: card.lines, allow: card.allow, answer: card.answer };
+    return { id: card.id, lines: card.lines, allow: card.allow, complete: card.complete, suspicious: card.suspicious, answer: card.answer };
   });
   handle('sessions:approvalBlanket', async (payload) => {
     const { id } = sessionIdArg.parse(payload);

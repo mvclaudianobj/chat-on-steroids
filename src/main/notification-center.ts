@@ -9,6 +9,7 @@ import { sendSmtp } from './notification-smtp.js';
 import { deliveryFailure, describeFailure, failureOf, networkFailureCode, NotificationDeliveryError } from './notification-failure.js';
 import { logInfo, logWarn } from './logger.js';
 import { approvalNoticeRetryDelay, reserveApprovalNotice } from './approval-notice-cooldown.js';
+import { noteNotificationEvent } from './control-notification-inbox.js';
 
 const STATE = 'marks-notification-center';
 const DEFAULT_EVENTS = Object.fromEntries(NOTIFICATION_EVENTS.map(e => [e, false])) as Record<NotificationEvent, boolean>;
@@ -122,6 +123,9 @@ async function approvalReplyLines(number: string, approvals: readonly NoticeAppr
   if (!mintApprovalCode || !approvals?.length) return '';
   const lines: string[] = [];
   for (const card of approvals.slice(0, 5)) {
+    // CLI requests are informational only; WhatsApp must never mint a reply code
+    // that could be mistaken for authority over a native engine's permission.
+    if (card.conversationId.startsWith('cli:')) continue;
     const code = await mintApprovalCode(number, card.conversationId, card.cardId).catch(() => null);
     if (code) lines.push(card.allow ? `Responda: aprovar ${code} ou negar ${code}` : `Responda: negar ${code} (este cartão não permite aprovar)`);
   }
@@ -337,6 +341,7 @@ const LIMIT_PER_HOUR = 30;
 /** Single bounded aggregation owner for bursts of many simultaneous turn completions. */
 const batches = new Map<NotificationEvent, { notices: OutboundNotice[]; timer: ReturnType<typeof setTimeout> }>();
 export async function queueOutboundNotice(notice: OutboundNotice): Promise<void> {
+  await noteNotificationEvent(notice.event).catch(() => logWarn('Notification inbox: event could not be recorded'));
   if (notice.event === 'approval-pending') { await queueApprovalDigest(notice); return; }
   const windowSeconds = (await notificationSettings()).batchWindowSeconds;
   if (!windowSeconds) { await dispatchNotice(notice); return; }

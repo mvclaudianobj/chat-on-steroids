@@ -138,6 +138,7 @@ import { initSharePage } from './share-page.js';
 import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
+import { openCompanyChatLinkDialog } from './company-chat-link-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
@@ -431,6 +432,90 @@ const savingProjectColor = new Set<string>();
 const renamingProjects = new Set<string>();
 const removingProject = new Set<string>();
 
+type ProjectPoolLoopStatus = {
+  enabled: boolean;
+  intervalMinutes: 5 | 10;
+  lastCheckAt: number | null;
+  nextCheckAt: number | null;
+  inFlight?: boolean;
+  waitReason: 'active-turn' | 'queued-input' | null;
+  waitSince: number | null;
+  waitDetail: string | null;
+};
+const projectPoolLoopStatus = new Map<string, ProjectPoolLoopStatus>();
+const projectPoolLoopLoading = new Set<string>();
+const projectPoolLoopSaving = new Set<string>();
+const projectPoolLoopReadFailed = new Set<string>();
+const projectPoolLoopAvailable = () => typeof api.projectTaskPoolLoopStatus === 'function' && typeof api.projectTaskPoolLoopSet === 'function';
+
+function projectPoolLoopTime(timestamp: number | null | undefined): string {
+  return timestamp == null || !Number.isFinite(timestamp) ? t('Never') : new Date(timestamp).toLocaleString(currentLanguage());
+}
+
+function projectPoolLoopItems(id: string): RowMenuItem[] {
+  const status = projectPoolLoopStatus.get(id);
+  const busy = projectPoolLoopSaving.has(id) || projectPoolLoopLoading.has(id);
+  const loading = !projectPoolLoopAvailable() || projectPoolLoopReadFailed.has(id) ? t('Unavailable') : t('Loading…');
+  return [
+    { action: 'pool-loop-status', label: () => t('Status'), disabled: true,
+      detail: () => status ? t(status.enabled ? 'Active · every {0} minutes' : 'Inactive', [status.intervalMinutes]) : loading },
+    { action: 'pool-loop-last', label: () => t('Last check'), disabled: true,
+      hint: () => projectPoolLoopTime(status?.lastCheckAt) },
+    { action: 'pool-loop-next', label: () => t('Next check'), disabled: true,
+      hint: () => status?.enabled ? projectPoolLoopTime(status.nextCheckAt) : t('Not scheduled') },
+    ...(status?.waitReason ? [{ action: 'pool-loop-wait', label: () => t('Waiting'), disabled: true,
+      detail: () => status.waitReason === 'active-turn' ? t('Waiting for the COO to finish the current turn') :
+        t('Queued input pending for {0} min', [Math.max(0, Math.floor((Date.now() - (status.waitSince ?? Date.now())) / 60_000))]),
+      hint: () => status.waitDetail ?? '' } satisfies RowMenuItem] : []),
+    ...([5, 10] as const).map(intervalMinutes => ({
+      action: `pool-loop-${intervalMinutes}`, icon: 'i-clock',
+      label: () => t('Every {0} minutes', [intervalMinutes]), checked: status?.enabled === true && status.intervalMinutes === intervalMinutes,
+      disabled: busy || !status, run: () => void setProjectPoolLoop(id, true, intervalMinutes)
+    } satisfies RowMenuItem)),
+    { action: 'pool-loop-disable', icon: 'i-stop', label: () => t('Deactivate'),
+      disabled: busy || !status?.enabled, separated: true, run: () => void setProjectPoolLoop(id, false, status?.intervalMinutes ?? 5) }
+  ];
+}
+
+async function loadProjectPoolLoop(id: string): Promise<void> {
+  if (!projectPoolLoopAvailable() || !projects.some(project => project.id === id && !project.ungrouped) ||
+    projectPoolLoopLoading.has(id) || projectPoolLoopSaving.has(id)) return;
+  projectPoolLoopLoading.add(id);
+  try {
+    const status = await run(api.projectTaskPoolLoopStatus(id));
+    if (status && projects.some(project => project.id === id && !project.ungrouped)) {
+      projectPoolLoopStatus.set(id, status);
+      projectPoolLoopReadFailed.delete(id);
+    } else {
+      projectPoolLoopStatus.delete(id);
+      projectPoolLoopReadFailed.add(id);
+    }
+  } finally {
+    projectPoolLoopLoading.delete(id);
+    if (rowMenuOpenFor(`project:${id}`)) {
+      // A submenu created during the request captured the old snapshot.
+      closeRowMenu();
+      openRowMenu(projectMenuOptions(id));
+    }
+  }
+}
+
+async function setProjectPoolLoop(id: string, enabled: boolean, intervalMinutes: 5 | 10): Promise<void> {
+  if (!projectPoolLoopAvailable() || !projects.some(project => project.id === id && !project.ungrouped) ||
+    projectPoolLoopSaving.has(id)) return;
+  projectPoolLoopSaving.add(id);
+  try {
+    const status = await run(api.projectTaskPoolLoopSet(id, enabled, intervalMinutes));
+    if (status) {
+      projectPoolLoopStatus.set(id, status);
+      projectPoolLoopReadFailed.delete(id);
+      toast(t(status.enabled ? 'Task pool checking loop enabled' : 'Task pool checking loop deactivated'));
+    }
+  } finally {
+    projectPoolLoopSaving.delete(id);
+  }
+}
+
 /** A project's menu, including New chat; the row keeps the same action as an inline shortcut. */
 function projectMenuItems(id: string): RowMenuItem[] {
   const color = projects.find(row => row.id === id)?.color ?? null;
@@ -467,6 +552,16 @@ function projectMenuItems(id: string): RowMenuItem[] {
       run: () => void syncRemoteMirror(project.id, 'push') }] satisfies RowMenuItem[] : []),
     { action: 'group-new', icon: 'i-group', label: () => t('New group'), title: () => t('Add a group to sort this project\'s chats'),
       run: () => void newChatGroup(id) },
+    ...(project ? [{
+      action: 'project-task-pool-loop', icon: 'i-clock',
+      label: () => t('Task pool checking loop'),
+      detail: () => {
+        const status = projectPoolLoopStatus.get(id);
+        return status ? t(status.enabled ? 'Active · every {0} minutes' : 'Inactive', [status.intervalMinutes])
+          : projectPoolLoopAvailable() && !projectPoolLoopReadFailed.has(id) ? t('Loading…') : t('Unavailable');
+      },
+      submenu: () => projectPoolLoopItems(id)
+    } satisfies RowMenuItem] : []),
     // A project without a ChatGPT Project, or whose creation failed, can take a new or an existing one (#1756).
     ...(!link || link.state === 'failed' || link.state === 'uncertain' ? [{
       action: 'chatgpt-link', icon: 'i-folder',
@@ -1628,6 +1723,12 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   // The ids are shown in the row's tooltip; these copy them (the tooltip itself cannot be clicked).
   items.push({ action: 'copy-id', icon: 'i-copy', separated: true, label: () => t('Copy chat ID'), title: () => t('Copy this chat\'s Chat Marks id'),
     run: async () => { if (await run(api.writeClipboard(summary.id))) toast(t('Chat ID copied')); } });
+  if (!!summary.conversationId && !summary.archivedAt &&
+      summary.origin?.kind !== 'worker' && summary.origin?.kind !== 'helper') {
+    items.push({ action: 'company-chat-link', icon: 'i-group', label: () => t('Link chat to seat & role…'),
+      title: () => t('Choose a Company seat or management role for this chat.'),
+      run: () => void openCompanyChatLinkDialog(api, summary.id, () => rowMenuButton(owner)) });
+  }
   if (summary.conversationId) items.push({ action: 'copy-chatgpt-id', icon: 'i-copy', label: () => t('Copy ChatGPT chat ID'), title: () => t('Copy this chat\'s ChatGPT conversation id'),
     run: async () => { if (await run(api.writeClipboard(summary.conversationId!))) toast(t('Chat ID copied')); } });
   items.push(remove);
@@ -2658,12 +2759,21 @@ function projectMenu(id: string, className: string): { button: HTMLButtonElement
   button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', String(rowMenuOpenFor(owner)));
   ui(button, 'title', () => t('More options'));
   ui(button, 'aria-label', () => t('More options'));
-  const menu = (at?: { x: number; y: number }) => ({
-    owner, at, label: () => projects.find(row => row.id === id)?.name ?? t('Unavailable project'),
-    anchor: () => rowMenuButton(owner), items: () => projectMenuItems(id)
-  });
+  const menu = (at?: { x: number; y: number }) => {
+    queueMicrotask(() => { if (rowMenuOpenFor(owner)) void loadProjectPoolLoop(id); });
+    return projectMenuOptions(id, at);
+  };
   button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); toggleRowMenu(menu()); });
   return { button, menu };
+}
+
+function projectMenuOptions(id: string, at?: { x: number; y: number }): RowMenuOptions {
+  return {
+    owner: `project:${id}`, at,
+    label: () => projects.find(row => row.id === id)?.name ?? t('Unavailable project'),
+    anchor: () => rowMenuButton(`project:${id}`),
+    items: () => projectMenuItems(id)
+  };
 }
 
 /**
@@ -2948,7 +3058,11 @@ function paintSessions(): void {
     if (project) {
       // One button for the project's actions, as in ChatGPT; a right click on the row opens the same menu.
       const { button: more, menu } = projectMenu(id, 'btn row-menu-button project-menu');
-      heading.addEventListener('contextmenu', event => { event.preventDefault(); openRowMenu(menu({ x: event.clientX, y: event.clientY })); });
+      heading.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        openRowMenu(menu({ x: event.clientX, y: event.clientY }));
+        void loadProjectPoolLoop(id);
+      });
       // Keep the project's primary action available directly beside its menu.
       const create = el('button', 'btn row-menu-button project-new') as HTMLButtonElement;
       create.type = 'button'; create.dataset.newProject = id; create.append(icon('i-plus'));
@@ -5523,11 +5637,14 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   chatGrant.type = taskGrant.type = timedGrant.type = seatGrant.type = persistentGrant.type = 'button';
   blanket.append(el('p', 'approval-card-status', () => t('Optional temporary approval. Every new card is checked again; CEO-only actions are never covered.')),
     chatGrant, taskGrant, timedGrant, persistentGrant, seatGrant, blanketStatus);
+  const exactRule=el('button','btn btn-quiet',()=>t('Always allow this exact command in this repository')) as HTMLButtonElement;
+  exactRule.type='button';
+  const exactRuleStatus=el('p','approval-card-status');exactRuleStatus.setAttribute('role','status');
   const deny = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
   const allow = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
   deny.type = allow.type = 'button';
   actions.append(deny, allow);
-  panel.append(words, actions, nativeOptions, blanket, status, denialReason);
+  panel.append(words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
   let card: ApprovalCardView | null = null;
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
@@ -5538,9 +5655,14 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     words.replaceChildren(...next.lines.map((text, index) => el(index === 1 ? 'strong' : 'span', '', text)));
     const pending = next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
     deny.disabled = pending;
-    allow.disabled = pending || !next.allow;
+    allow.disabled = pending || !next.allow || next.suspicious === true;
+    allow.hidden = next.suspicious === true;
+    exactRule.hidden = next.suspicious === true || next.complete !== true || !next.allow;
+    exactRule.disabled = pending || exactRule.hidden;
+    blanket.hidden = next.suspicious === true;
     const outcome = next.answer?.outcome;
-    if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
+    if (next.suspicious) say(() => t('Suspicious — approve in the original chat. Remote and automatic approval are blocked.'));
+    else if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
     else if (next.retry?.state === 'confirmed') say(() => t('Confirmed in ChatGPT'));
     else if (next.retry?.state === 'failed') say(() => t('Not confirmed: click again'));
     else if (pending) say(() => t('Sending your answer to ChatGPT…'));
@@ -5579,6 +5701,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   };
   const answer = async (choice: 'allow' | 'deny'): Promise<void> => {
     if (!card) return;
+    if (choice === 'allow' && card.suspicious) return;
     deny.disabled = allow.disabled = true;
     const reply = await api.answerApproval(sessionId, card.id, choice);
     if (!reply.ok || !reply.data.ok) {
@@ -5607,6 +5730,14 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     if (panel.isConnected && card)
       say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
   };
+  exactRule.addEventListener('click',()=>void(async()=>{
+    if(!card||card.suspicious)return;
+    const id=card.id;exactRule.disabled=true;
+    const result=await api.createExactApprovalRule(sessionId,id).catch(()=>null);
+    exactRuleStatus.textContent=result?.ok?t('Exact approval rule saved. You can revoke it in Settings.'):
+      t('Could not save exact approval rule. Check the command and repository scope.');
+    await refresh();
+  })());
   deny.addEventListener('click', () => void answer('deny'));
   allow.addEventListener('click', () => void answer('allow'));
   const createGrant = async (scope: 'chat' | 'task' | 'four-hours' | 'seat', persistent = false) => {
@@ -5684,6 +5815,36 @@ function paintApprovalGrantsManager(): void {
     };
     manager.addEventListener('toggle', () => { if (manager?.open) refreshApprovalGrantsManager(); });
   }
+  // Live worker approvals are visible inside the originating main chat,
+  // even when their own temporary worker tabs are off-screen.
+  let workersPanel=document.getElementById('originWorkerApprovals') as HTMLElement|null;
+  if(!workersPanel){workersPanel=el('section','origin-worker-approvals');workersPanel.id='originWorkerApprovals';host.prepend(workersPanel);}
+  const workers=approvalNotices.filter(row=>{
+    const session=sessions.find(s=>s.id===row.sessionId&&s.conversationId===row.conversationId);
+    return session?.origin?.kind==='worker'&&session.origin.fromSessionId===selectedId&&approvalChats.has(row.conversationId);
+  });
+  const signature=JSON.stringify([selectedId,...workers.map(w=>[w.sessionId,w.conversationId,w.cardId])]);
+  workersPanel.hidden=workers.length===0;
+  if(workersPanel.dataset.signature!==signature){
+    workersPanel.dataset.signature=signature;workersPanel.replaceChildren();
+    if(workers.length){
+      workersPanel.append(el('h3','',()=>t('Pending worker approvals in this main chat')));
+      const safeBatch=el('button','btn btn-quiet',()=>t('Approve all worker requests')) as HTMLButtonElement;
+      safeBatch.type='button';safeBatch.disabled=true;
+      if(selectedId)void api.approvalAllCount(selectedId).then(reply=>{
+        if(safeBatch.isConnected&&reply.ok)safeBatch.disabled=reply.data<2;
+      }).catch(()=>{});
+      safeBatch.addEventListener('click',()=>void(async()=>{
+        if(!selectedId)return;safeBatch.disabled=true;
+        await api.approveAllCeo(selectedId);refreshApprovalGrantsManager();
+      })());
+      workersPanel.append(safeBatch);
+      for(const worker of workers){
+        workersPanel.append(el('h4','',approvalNoticeName(sessions.find(s=>s.id===worker.sessionId)!)),
+          approvalCardPanel(worker.sessionId));
+      }
+    }
+  }
   const current = selectedId && sessions.find(row => row.id === selectedId)?.conversationId;
   manager.hidden = !current;
   if (current && manager.dataset.sessionId !== selectedId) {
@@ -5752,6 +5913,20 @@ function paintApprovalNotice(): void {
   });
   // Discreet style keeps a small count badge for the cards waiting, even when the text is coalesced.
   box.append(icon('i-lock'), badge, message, open);
+  if(waiting.length>=2){
+    const approveAll=el('button','btn btn-quiet',()=>t('Approve all requests')) as HTMLButtonElement;
+    approveAll.type='button';approveAll.disabled=true;
+    void api.approvalAllCount().then(reply=>{
+      if(approveAll.isConnected&&reply.ok)approveAll.disabled=reply.data<2;
+    }).catch(()=>{});
+    approveAll.addEventListener('click',()=>void(async()=>{
+      approveAll.disabled=true;
+      const result=await api.approveAllCeo().catch(()=>null);
+      if(!result?.ok) {approveAll.disabled=false;return;}
+      paintApprovalNotice();
+    })());
+    box.append(approveAll);
+  }
 }
 
 /**

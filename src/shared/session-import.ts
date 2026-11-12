@@ -6,8 +6,12 @@ export const importedSessionId = z.string().min(1).max(200).regex(/^[A-Za-z0-9_:
 export const importRequestId = z.string().uuid();
 export const SESSION_IMPORT_PAGE_SIZE = 30;
 export const SESSION_IMPORT_BRIEF_LIMIT = 14_000;
+export { SESSION_IMPORT_ACTIONS } from "./session-import-actions.js";
 
-export interface SessionImportDatabase { id: string; name: string; folder: string; count: number }
+export interface SessionImportDatabase { id: string; name: string; folder: string; count: number; size?: number; path?: string; error?: string }
+/** Metadata only. A candidate never grants the ability to enumerate or read sessions. */
+export interface SessionImportCandidate { id: string; path: string; kind: 'database' | 'codex' | 'claude'; size: number; authorized: boolean;
+  databasePath?: string; databaseSize?: number }
 export interface SessionImportRow {
   id: string; title: string; directory: string; updated: number; kind: 'v1' | 'v2' | 'claude' | 'codex'; parentId: string | null;
 }
@@ -22,6 +26,10 @@ export interface SessionImportOutcome {
 }
 
 export const importActionSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('selectFolder'), kind: z.enum(['database', 'codex', 'claude']) }).strict(),
+  z.object({ action: z.literal('authorizeCandidate'), candidateId: importedSourceId }).strict(),
+  z.object({ action: z.literal('candidates') }).strict(),
+  z.object({ action: z.literal('clearFolders') }).strict(),
   z.object({ action: z.literal('databases') }).strict(),
   z.object({ action: z.literal('targets') }).strict(),
   z.object({ action: z.literal('sessions'), sourceId: importedSourceId, page: z.number().int().min(0).max(10000).default(0),

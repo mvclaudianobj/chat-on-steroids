@@ -274,6 +274,19 @@ export function detectCodexRouter(environment: RoutingEnvironment = realEnvironm
   return withAvailability({ detected: true, provider: provider.slice(0, 100), directOverrides: overrides });
 }
 
+/** Read-only status for Settings; never expose config text, provider identifiers or credentials. */
+export function codexProviderWarning(environment: RoutingEnvironment = realEnvironment()): 'ccr' | 'incompatible' | null {
+  if (environment.platform === 'win32') return null;
+  const home = environment.env.CODEX_HOME?.trim() || path.join(environment.home, '.codex');
+  try {
+    const contents = readFileSync(path.join(home, 'config.toml'), 'utf8');
+    const config = parseToml(contents) as Record<string, unknown>;
+    const provider = typeof config.model_provider === 'string' ? config.model_provider : 'openai';
+    if (detectCodexRouter(environment).detected) return 'ccr';
+    return provider === 'openai' ? null : 'incompatible';
+  } catch { return null; }
+}
+
 /**
  * The `-c` values of one route's app-server, after the safe overrides. `proxyDown`: the user's own
  * loopback `openai_base_url` (`localProxy`, no router) did not answer when the server started.

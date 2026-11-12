@@ -14,11 +14,42 @@ let busy = false;
  */
 export function paintCredentialsNotice(
   state: AppState,
-  api: Pick<AppApi, 'startFreshCredentials'>,
+  api: Pick<AppApi, 'startFreshCredentials' | 'recoverPreservedCredentials'>,
   apply: (next: AppState) => void
 ): void {
   const notice = document.getElementById('credentialsUnreadable')!;
   const button = document.getElementById('credentialsStartFresh') as HTMLButtonElement;
+  const preserved = document.getElementById('credentialsRecover')!;
+  const recover = document.getElementById('credentialsRecoverButton') as HTMLButtonElement;
+  const choice = document.getElementById('credentialsRecoverChoice') as HTMLSelectElement;
+  preserved.hidden = !(state.preservedSecretCandidates?.length);
+  const selected = choice.value;
+  choice.replaceChildren(...(state.preservedSecretCandidates ?? []).map(name => {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name;
+    return option;
+  }));
+  if ((state.preservedSecretCandidates ?? []).includes(selected)) choice.value = selected;
+  recover.disabled = busy;
+  recover.onclick = async () => {
+    if (busy || !choice.value) return;
+    const name = choice.value;
+    if (!await askConfirm(t('Confirm'), t('Recover saved keys from this preserved backup? The original file will be kept, and existing saved keys will never be replaced.'))) return;
+    busy = true;
+    recover.disabled = true;
+    try {
+      const reply = await api.recoverPreservedCredentials(name);
+      if (!reply.ok) { toast(t(reply.error)); return; }
+      apply(reply.data);
+      toast(t('The preserved keys were recovered. The original backup remains unchanged.'));
+    } catch {
+      toast(t('Could not recover saved keys with the current operating-system key.'));
+    } finally {
+      busy = false;
+      recover.disabled = false;
+    }
+  };
   notice.hidden = state.credentialsUnreadable !== true;
   button.disabled = busy;
   button.onclick = async () => {

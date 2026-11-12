@@ -43,7 +43,7 @@ export async function unfinishedAtStartup(): Promise<UnfinishedResumeRow[]> {
   const stoppedConversations = new Set(await recoveryStoppedChats(inputs));
   const waiting = new Map<string,number>();
   const stopped = new Set<string>();
-  const jobs = new Map<string,{stage:string;canRetry:boolean;canRecreate?:boolean;destinationUnsent:boolean}>();
+  const jobs = new Map<string,{stage:string;canRetry:boolean;canRecreate?:boolean;destinationUnsent:boolean;pickup?:UnfinishedResumeRow['pickup']}>();
   const objectives = new Map<string,string>();
   for (const session of sessions) {
     if (!session.conversationId || session.archivedAt || session.endedAt !== null) continue;
@@ -53,6 +53,7 @@ export async function unfinishedAtStartup(): Promise<UnfinishedResumeRow[]> {
     const job = resumeJobFor(session.id);
     if (job && job.stage !== 'done') jobs.set(session.id,{stage:job.stage,canRetry:!!job.canRetry,
       ...(job.canRecreate !== undefined ? { canRecreate: !!job.canRecreate } : {}),
+      ...(job.pickup ? { pickup: job.pickup } : {}),
       destinationUnsent:job.destinationSend.state==='not-attempted'});
     const objective = goalObjectiveFor(session.conversationId);
     if(objective) objectives.set(session.id,objective);
