@@ -22,6 +22,8 @@ import { flushLogFile, logFilePath } from './logger.js';
 import { dialogLabel, mainText } from './main-texts.js';
 import { scrubText, type ScrubContext } from './report-scrub.js';
 import { startupLines } from './startup-timing.js';
+import type { HistoryTelemetrySnapshot } from './history-telemetry.js';
+import type { TabWindowCounters } from './cos-browser/tab-pool.js';
 
 /** Enough log for a long run, small enough to attach anywhere. */
 export const REPORT_LOG_BYTES = 3 * 1024 * 1024;
@@ -43,6 +45,9 @@ export interface DiagnosticsReportSources {
   memory?: ProcessMemory[];
   /** Lines from `diagnostics-facts.ts`: numbers, states and option names; error samples are scrubbed here. */
   facts?: { install: string[]; system: string[]; crashes: string[]; errors: string[]; tools: string[]; chats: string[]; startup?: string[] };
+  historyTelemetry?: HistoryTelemetrySnapshot;
+  tabObservability?: { alive: number; configuredMax: number; windows: TabWindowCounters[] } | null;
+  resumeObservability?: { pendingTickets: number; openingFailures: number; ambiguousDestinationSends: number };
   now: number;
 }
 
@@ -225,6 +230,21 @@ export function renderDiagnosticsReport(sources: DiagnosticsReportSources): stri
     section('Settings', reportableSettings(getConfig())),
     ...(sources.memory?.length ? [section('Memory', memoryLines(sources.memory))] : []),
     section('Chats', [`${sources.sessions.length} chat(s), ${ended} ended, ${sources.projects.length} project(s)`]),
+    ...(sources.historyTelemetry ? [section('History recovery measurements', [
+      `In-process event buffer: ${sources.historyTelemetry.retainedEvents}/${sources.historyTelemetry.capacity}; dropped ${sources.historyTelemetry.droppedEvents}`,
+      'Provider HTTP 429 status: not observed by this instrumentation; provider GET count: not observed.',
+      'ChatGPT account and egress IP identity: unknown for every event. Browser installation identity is not account identity.',
+      ...sources.historyTelemetry.windows.map(window =>
+        `${window.minutes} min: governor admitted ${window.governor.admitted}, denied hold/in-flight/bucket ${window.governor.deniedHold}/${window.governor.deniedInFlight}/${window.governor.deniedBucket}, limited/repeated/recovered ${window.governor.limited}/${window.governor.limitedAgain}/${window.governor.recovered}; provider limit notices ${window.provider.limitNotices}, Retry-After observed ${window.provider.retryAtObserved}, distinct conversations ${window.provider.distinctConversations}; browser events embedded/external/unknown ${window.provider.embeddedBrowserEvents}/${window.provider.externalBrowserEvents}/${window.provider.unknownBrowserEvents}, windows known/unknown ${window.provider.windowKnownEvents}/${window.provider.windowUnknownEvents}; account/IP unknown ${window.provider.accountUnknownEvents}/${window.provider.ipUnknownEvents}; resume opening failures ${window.resume.openingFailures}; buffer ${window.retainedEvents}${window.truncated ? ' (truncated)' : ''}`)
+    ])] : []),
+    ...(sources.tabObservability ? [section('Built-in browser tab activity', [
+      `Pages alive: ${sources.tabObservability.alive}; configured page cap: ${sources.tabObservability.configuredMax}`,
+      ...sources.tabObservability.windows.map(window =>
+        `${window.minutes} min: opened ${window.opened}, reopened ${window.reopened}, reused ${window.reused}, evicted ${window.evicted}, closed ${window.closed}; load/navigation/reload requests ${window.loadRequested}/${window.navigateRequested}/${window.reloadRequested}; cap hits ${window.capHits}; events with/without window ${window.eventsWithWindow}/${window.eventsWithoutWindow}${window.truncated ? ' (truncated)' : ''}`)
+    ])] : []),
+    ...(sources.resumeObservability ? [section('Compact & Resume tickets', [
+      `Pending tickets: ${sources.resumeObservability.pendingTickets}; recorded opening failures: ${sources.resumeObservability.openingFailures}; ambiguous destination sends: ${sources.resumeObservability.ambiguousDestinationSends}`
+    ])] : []),
     ...(sources.facts ? [
       section('Active chats', sources.facts.chats.map(scrub)),
       section('Tool calls (last 24 hours)', sources.facts.tools),

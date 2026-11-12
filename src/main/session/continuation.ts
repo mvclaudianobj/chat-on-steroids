@@ -59,6 +59,7 @@ import {
   type AccountMigrationCorrelation
 } from '../../shared/account-migration.js';
 import { logInfo, logWarn } from '../logger.js';
+import { recordHistoryTelemetry } from '../history-telemetry.js';
 import {
   PRIME_ID,
   agentForOwnedConversation,
@@ -1370,6 +1371,7 @@ export async function failResumeOpeningNow(token: string, claimant: string, reas
         (entry.claimedBy !== claimant && entry.claimedBy !== null) ||
         entry.destinationSend.state !== 'not-attempted') return null;
     const failures = entry.openingFailures + 1;
+    recordHistoryTelemetry('resume-opening-failed', { at: Date.now(), conversationId: entry.from });
     const retryAt = failures >= maxAttempts ? null : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!;
     await transitionNow(entry, current => ({ ...current,
       state: 'awaiting-chat', claimedBy: null,

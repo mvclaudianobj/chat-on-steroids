@@ -87,6 +87,38 @@ describe('the diagnostics report', () => {
     expect(report.indexOf('## Startup')).toBeGreaterThan(report.indexOf('## Crashes and restarts'));
   });
 
+  it('reports bounded history evidence while keeping browser, account and network identities private', () => {
+    const report = renderDiagnosticsReport({ ...sources,
+      historyTelemetry: {
+        capacity: 8192, retainedEvents: 2, droppedEvents: 0,
+        windows: [{ minutes: 1, governor: { admitted: 1, deniedHold: 2, deniedInFlight: 3, deniedBucket: 4,
+          limited: 1, limitedAgain: 0, recovered: 0, distinctConversations: 1 },
+          provider: { limitNotices: 1, retryAtObserved: 1, distinctConversations: 1, conversationUnknownEvents: 0,
+            browserKnownEvents: 1, distinctBrowserInstallations: 1, embeddedBrowserEvents: 0, externalBrowserEvents: 1,
+            unknownBrowserEvents: 0, windowKnownEvents: 0, distinctWindows: 0, windowUnknownEvents: 1,
+            accountKnownEvents: 0 as const, accountUnknownEvents: 1, ipKnownEvents: 0 as const, ipUnknownEvents: 1,
+            http429StatusObserved: null, providerGetRequestsObserved: null },
+          resume: { openingFailures: 1, distinctConversations: 1 }, retainedEvents: 2, truncated: false },
+          ...([5, 15, 60] as const).map(minutes => ({ minutes, governor: { admitted: 0, deniedHold: 0, deniedInFlight: 0,
+            deniedBucket: 0, limited: 0, limitedAgain: 0, recovered: 0, distinctConversations: 0 },
+            provider: { limitNotices: 0, retryAtObserved: 0, distinctConversations: 0, conversationUnknownEvents: 0,
+              browserKnownEvents: 0, distinctBrowserInstallations: 0, embeddedBrowserEvents: 0, externalBrowserEvents: 0,
+              unknownBrowserEvents: 0, windowKnownEvents: 0, distinctWindows: 0, windowUnknownEvents: 0,
+              accountKnownEvents: 0 as const, accountUnknownEvents: 0, ipKnownEvents: 0 as const, ipUnknownEvents: 0,
+              http429StatusObserved: null, providerGetRequestsObserved: null },
+            resume: { openingFailures: 0, distinctConversations: 0 }, retainedEvents: 0, truncated: false }))]
+      },
+      tabObservability: { alive: 2, configuredMax: 16, windows: [] },
+      resumeObservability: { pendingTickets: 1, openingFailures: 1, ambiguousDestinationSends: 1 }
+    });
+    expect(report).toContain('governor admitted 1, denied hold/in-flight/bucket 2/3/4');
+    expect(report).toContain('Provider HTTP 429 status: not observed');
+    expect(report).toContain('ChatGPT account and egress IP identity: unknown');
+    expect(report).toContain('Pages alive: 2; configured page cap: 16');
+    expect(report).toContain('Pending tickets: 1');
+    for (const value of personal) expect(report.toLowerCase(), value).not.toContain(value.toLowerCase());
+  });
+
   it('says which browser runs ChatGPT, its tabs by state and which page controls were found', () => {
     const report = renderDiagnosticsReport({ ...sources, extension: { status: {}, environment: {
       browser: { name: 'Google Chrome', version: '154.0.7400.12' },

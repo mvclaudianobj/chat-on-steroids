@@ -248,7 +248,9 @@ import {
   validateCommandAllowlistRule
 } from '../shared/command-allowlist.js';
 import { cosBrowserSignedIn, onCosBrowserSignInChange } from './cos-browser/sign-in.js';
-import { loadCosBrowser, syncCosBrowser } from './cos-browser/selection.js';
+import { loadCosBrowser, loadedCosBrowser, syncCosBrowser } from './cos-browser/selection.js';
+import { historyTelemetrySnapshot } from './history-telemetry.js';
+import { snapshotContinuations } from './session/continuation.js';
 import { onConnectorProofChange } from './connector-proof.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
 import { openInPreferredBrowser } from './browser.js';
@@ -2281,6 +2283,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const now = Date.now();
     const facts = await collectReportFacts({ update: updateStatus(), sessions,
       inputs: await listInputs().catch(() => []), now }).catch(() => undefined);
+    const continuations = snapshotContinuations().entries;
+    const cos = loadedCosBrowser();
+    const historyTelemetry = historyTelemetrySnapshot(now);
     const text = renderDiagnosticsReport({
       app: systemFacts(app), home: app.getPath('home'),
       bridge: await bridgeStatus(), extension: await companionDiagnostics().catch(() => null),
@@ -2293,6 +2298,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       workerTexts: workers.flatMap(worker => [worker.task ?? '', worker.label ?? '', worker.result ?? '']),
       log: await readRecentLog(),
       memory: memoryFacts(getWindow()),
+      historyTelemetry,
+      tabObservability: cos?.running() ? cos.tabObservability() : null,
+      resumeObservability: {
+        pendingTickets: continuations.filter(entry => !['committed', 'aborted'].includes(entry.state)).length,
+        openingFailures: continuations.reduce((total, entry) => total + (entry.openingFailures ?? 0), 0),
+        ambiguousDestinationSends: continuations.filter(entry => ['attempted-unresolved', 'dispatched-unresolved'].includes(entry.destinationSend?.state ?? '')).length
+      },
       ...(facts ? { facts } : {}),
       now
     });

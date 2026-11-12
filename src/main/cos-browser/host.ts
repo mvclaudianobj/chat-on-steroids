@@ -250,6 +250,11 @@ export class CosBrowser {
     return { alive: this.views.size, lastHour: this.counters.lastHour() };
   }
 
+  /** Read-only lifecycle counts for the diagnostics report; raw tab/window ids never leave this owner. */
+  tabObservability(): { alive: number; configuredMax: number; windows: ReturnType<TabCounters['windows']> } {
+    return { alive: this.views.size, configuredMax: Math.max(1, this.tabPolicy.max()), windows: this.counters.windows() };
+  }
+
   onChange(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -983,24 +988,29 @@ export class CosBrowser {
       const url = loadable(requested) ? requested : 'about:blank';
       const frame = this.frames.get(windowId);
       if (!frame || !this.ses) throw new Error(`No window with id: ${windowId}.`);
+      const currentTabs = this.model.query({}).filter(tab => this.views.has(tab.id));
+      const max = this.tabPolicy.max();
       // One page per conversation: a request for a chat that already has a page uses that page.
       const plan = planTabOpen({
-        url, max: this.tabPolicy.max(), evictable: id => !this.generating.has(id) && this.tabPolicy.evictable(id),
+        url, max, evictable: id => !this.generating.has(id) && this.tabPolicy.evictable(id),
         // Compact & Resume and worker successors open a marked URL of a chat that may already have a page.
         forceNew: /[?&#]clf=/.test(url),
-        tabs: this.model.query({}).filter(tab => this.views.has(tab.id)).map(tab => ({ id: tab.id, url: tab.url, lastAccessed: tab.lastAccessed, active: tab.active }))
+        tabs: currentTabs.map(tab => ({ id: tab.id, url: tab.url, lastAccessed: tab.lastAccessed, active: tab.active }))
       });
       if (plan.reuse !== null) {
-        this.counters.record('reused', conversationOfUrl(url));
+        this.counters.record('reused', conversationOfUrl(url), Date.now(), this.model.tab(plan.reuse)?.windowId);
         if (options?.active) this.model.activate(plan.reuse);
         return plan.reuse;
       }
+      if (currentTabs.length + 1 > Math.max(1, max))
+        this.counters.record('cap-hit', conversationOfUrl(url), Date.now(), windowId);
       for (const evicted of plan.evict) {
-        this.counters.record('evicted', conversationOfUrl(this.model.tab(evicted)?.url ?? ''));
+        const oldTab = this.model.tab(evicted);
+        this.counters.record('evicted', conversationOfUrl(oldTab?.url ?? ''), Date.now(), oldTab?.windowId);
         logWarn(`cos browser: page cap reached, retiring the least recently used quiet page`);
         this.control.closeTab(evicted);
       }
-      this.counters.record('opened', conversationOfUrl(url));
+      this.counters.record('opened', conversationOfUrl(url), Date.now(), windowId);
       const view = new WebContentsView({
         webPreferences: { session: this.ses, contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false }
       });
@@ -1014,17 +1024,22 @@ export class CosBrowser {
       if (this.signIn?.windowId === windowId) frame.base.contentView.addChildView(this.signIn.view);
       this.model.addTab(id, windowId, { url, ...options });
       this.layout(windowId);
+      this.counters.record('load-requested', conversationOfUrl(url), Date.now(), windowId);
       void view.webContents.loadURL(url).catch(() => undefined);
       return id;
     },
 
     navigate: (tabId, url) => {
       if (!loadable(url)) return logWarn(`cos browser: refused to navigate a tab to a ${url.split(':')[0]!.slice(0, 20)}: URL`);
-      void this.contentsOf(tabId).loadURL(url).catch(() => undefined);
+      const contents = this.contentsOf(tabId);
+      this.counters.record('navigate-requested', conversationOfUrl(url), Date.now(), this.model.tab(tabId)?.windowId);
+      void contents.loadURL(url).catch(() => undefined);
     },
 
     reload: (tabId, bypassCache) => {
       const contents = this.contentsOf(tabId);
+      this.counters.record('reload-requested', conversationOfUrl(this.model.tab(tabId)?.url ?? ''),
+        Date.now(), this.model.tab(tabId)?.windowId);
       if (bypassCache) contents.reloadIgnoringCache(); else contents.reload();
     },
 
@@ -1032,8 +1047,9 @@ export class CosBrowser {
 
     closeTab: tabId => {
       const view = this.views.get(tabId);
-      if (view) this.counters.record('closed', conversationOfUrl(this.model.tab(tabId)?.url ?? ''));
-      const windowId = this.model.tab(tabId)?.windowId;
+      const tab = this.model.tab(tabId);
+      if (view) this.counters.record('closed', conversationOfUrl(tab?.url ?? ''), Date.now(), tab?.windowId);
+      const windowId = tab?.windowId;
       if (view && windowId !== undefined) this.frames.get(windowId)?.base.contentView.removeChildView(view);
       this.views.delete(tabId);
       // Report the removal before the page is gone, as Chrome does for an extension's tabs.remove.

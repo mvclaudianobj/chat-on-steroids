@@ -10,6 +10,8 @@
  * backoff per chat (longer when the limit answers again after its wait) that always honours the
  * server's own wait, and counters for diagnostics. Clock and randomness are injected for tests.
  */
+import { recordHistoryTelemetry } from './history-telemetry.js';
+
 export type RecoveryPriority = 'coo' | 'cto' | 'employee' | 'worker';
 export const PRIORITY_RANK: Record<RecoveryPriority, number> = { coo: 0, cto: 1, employee: 2, worker: 3 };
 
@@ -120,6 +122,8 @@ export class HistoryReadGovernor {
     this.holds.set(conversationId, { strikes, until: Math.max(until, prior && strikes === prior.strikes ? prior.until : 0), lastAt: now });
     this.stats.limited++;
     if (again) this.stats.limitedAgain++;
+    recordHistoryTelemetry('governor-limited', { at: now, conversationId });
+    if (again) recordHistoryTelemetry('governor-limited-again', { at: now, conversationId });
     return this.holds.get(conversationId)!.until;
   }
 
@@ -135,7 +139,10 @@ export class HistoryReadGovernor {
 
   /** The chat read its history fine: the episode is over. */
   noteRecovered(conversationId: string): void {
-    if (this.holds.delete(conversationId)) this.stats.recovered++;
+    if (this.holds.delete(conversationId)) {
+      this.stats.recovered++;
+      recordHistoryTelemetry('governor-recovered', { at: this.now(), conversationId });
+    }
     this.flights.delete(conversationId);
   }
 
@@ -154,19 +161,26 @@ export class HistoryReadGovernor {
     const now = this.now();
     this.refill(now);
     const hold = this.holdUntil(conversationId, now);
-    if (hold !== null) { this.stats.deniedHold++; return { ok: false, retryAt: hold, reason: 'hold' }; }
+    if (hold !== null) {
+      this.stats.deniedHold++;
+      recordHistoryTelemetry('governor-denied-hold', { at: now, conversationId });
+      return { ok: false, retryAt: hold, reason: 'hold' };
+    }
     const started = this.flights.get(conversationId);
     if (started !== undefined && now - started < this.flightTtlMs) {
       this.stats.deniedInFlight++;
+      recordHistoryTelemetry('governor-denied-in-flight', { at: now, conversationId });
       return { ok: false, retryAt: started + this.flightTtlMs, reason: 'in-flight' };
     }
     if (this.tokens < 1) {
       this.stats.deniedBucket++;
+      recordHistoryTelemetry('governor-denied-bucket', { at: now, conversationId });
       return { ok: false, retryAt: this.refilledAt + this.refillMs, reason: 'bucket' };
     }
     this.tokens -= 1;
     this.flights.set(conversationId, now);
     this.stats.admitted++;
+    recordHistoryTelemetry('governor-admitted', { at: now, conversationId });
     let released = false;
     return { ok: true, release: () => { if (!released) { released = true; if (this.flights.get(conversationId) === now) this.flights.delete(conversationId); } } };
   }

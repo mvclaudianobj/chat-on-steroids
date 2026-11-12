@@ -189,6 +189,7 @@ import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtO
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
 import { historyGovernor } from './history-governor.js';
+import { recordHistoryTelemetry } from './history-telemetry.js';
 import { waitManager } from './wait-manager.js';
 import { compactionRefileBlocked } from './compaction-guard.js';
 import { briefShortfall, durableRecoveryBrief, resumeBootstrapText } from './session/handoff.js';
@@ -4222,7 +4223,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         forgetGoalWatch(id);
         compactionWatch.delete(id);
       } else {
-        await noteRecoveryObservations(id, result.sessionId, observations, result.activity);
+        const extensionHost = req.headers['x-extension-host'];
+        await noteRecoveryObservations(id, result.sessionId, observations, result.activity, {
+          browserId: browserOf(req),
+          browserKind: extensionHost === 'cos' ? 'embedded' : extensionHost === 'browser' ? 'external' : 'unknown'
+        });
       }
       // How full this chat is, measured by the app's own session record rather than by
       // anything the model said about itself, and fed in before the finish reconciliation
@@ -9710,6 +9715,8 @@ function providerHistoryBackoff(conversationId: string, now = Date.now(), recove
 }
 /** When ChatGPT last said it limits this chat's history, for the wake probe. */
 const historyLimitSeenAt = new Map<string, number>();
+/** Last page-observed limit timestamp counted by telemetry, independent of recovery authority. */
+const providerWarningTelemetrySeenAt = new Map<string, number>();
 export function historyLimitSeenSince(conversationId: string, since: number): boolean {
   return (historyLimitSeenAt.get(conversationId) ?? 0) >= since;
 }
@@ -10356,11 +10363,25 @@ async function noteRecoveryObservations(
   conversationId: string,
   sessionId: string | null,
   observations: readonly ChatObservation[],
-  activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; endedTurnId?: string }
+  activity: { meaningful: boolean; working: boolean; terminal: boolean; at?: number; endedTurnId?: string },
+  source: { browserId: string | null; browserKind: 'embedded' | 'external' | 'unknown' }
 ): Promise<void> {
   const accessLimit = (item: ChatObservation): boolean => item.kind === 'chat_error' &&
     (item.blocking === true ||
       /^too many requests\b.*temporarily limited.*access.*few minutes/i.test((item.text ?? '').replace(/\s+/g, ' ')));
+  for (const item of observations) {
+    if (!accessLimit(item) || item.authoredTime === true || !Number.isFinite(item.time)) continue;
+    const seenAt = providerWarningTelemetrySeenAt.get(conversationId) ?? 0;
+    if (item.time <= seenAt) continue;
+    providerWarningTelemetrySeenAt.set(conversationId, item.time);
+    const now = Date.now();
+    recordHistoryTelemetry('provider-limit-observed', {
+      at: now, conversationId, browserId: source.browserId, browserKind: source.browserKind,
+      retryAtObserved: Number.isFinite(item.retryAt) && item.retryAt! > now && item.retryAt! - item.time <= 24 * 60 * 60_000
+    });
+  }
+  if (providerWarningTelemetrySeenAt.size > 500)
+    for (const old of [...providerWarningTelemetrySeenAt.keys()].slice(0, 100)) providerWarningTelemetrySeenAt.delete(old);
   noteProviderHistoryBackoff(conversationId, observations);
   // A second chat limited within ten minutes makes the pause every chat's (#1694, only while that
   // setting is on). Every access-limit notice counts, with or without a retry time, at the time the

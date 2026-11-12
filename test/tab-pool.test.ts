@@ -80,4 +80,17 @@ describe('tab counters', () => {
     expect(counters.lastHour(5000)).toEqual({ opened: 1, reopened: 1, reused: 1, evicted: 1, closed: 1 });
     expect(counters.lastHour(3_600_000 + 2500)).toEqual({ opened: 0, reopened: 0, reused: 1, evicted: 1, closed: 0 });
   });
+
+  it('counts navigation requests and bounded time windows without exposing window ids', () => {
+    const counters = new TabCounters();
+    counters.record('opened', 'chat-a', 1_000, 7);
+    counters.record('load-requested', 'chat-a', 1_100, 7);
+    counters.record('navigate-requested', 'chat-b', 2_000, 8);
+    counters.record('reload-requested', 'chat-b', 3_000);
+    counters.record('cap-hit', 'chat-c', 4_000, 8);
+    const minute = counters.windows(5_000)[0]!;
+    expect(minute).toMatchObject({ minutes: 1, opened: 1, loadRequested: 1, navigateRequested: 1,
+      reloadRequested: 1, capHits: 1, events: 5, eventsWithWindow: 4, eventsWithoutWindow: 1, distinctWindows: 2 });
+    expect(JSON.stringify(minute)).not.toContain('windowId');
+  });
 });
