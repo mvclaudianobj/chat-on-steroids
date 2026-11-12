@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({
   durables: new Map<string, unknown>(),
   failOriginWrite: false,
+  failLedgerWrite: false,
   source: { id: 'source-session', conversationId: 'chat-A', lastHandoffId: 'handoff-1',
     title: 'Original title', projectId: '12345678-1234-4234-8234-123456789abc', archivedAt: undefined as number | undefined },
   destination: null as null | { id: string; conversationId: string | null; projectId: string | null; archivedAt?: number },
@@ -22,6 +23,7 @@ const state = vi.hoisted(() => ({
   providerSuperseded: false,
   companyPrincipal: null as string | null,
   destinationPrincipal: null as string | null,
+  companyUndoReceipt: null as string | null,
   activityDuringArchive: false,
   companyDuringArchive: false,
   rollbacks: [] as string[],
@@ -33,6 +35,8 @@ vi.mock('../src/main/durable.js', () => ({
   writeDurableNow: async (key: string, value: unknown) => {
     if (key === 'resume-newchat-browser-origins' && state.failOriginWrite)
       throw new Error('durable origin fsync refused');
+    if (key === 'resume-newchat-fallback' && state.failLedgerWrite)
+      throw new Error('fallback ledger fsync refused');
     state.durables.set(key, structuredClone(value));
   }
 }));
@@ -96,7 +100,7 @@ vi.mock('../src/main/worker-archive.js', () => ({
 }));
 vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({
   demo: false,
-  company: { seats: ['marks2'], roles: ['marks-coo'] },
+  company: { seats: ['marks1', 'marks2'], roles: ['marks-coo'] },
   chatBindings: {},
   confirmedChatBindings: {
     ...(state.companyPrincipal ? { [state.companyPrincipal]: {
@@ -105,7 +109,8 @@ vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({
     ...(state.destinationPrincipal && state.destination ? { [state.destinationPrincipal]: {
       sessionId: state.destination.id, conversationId: state.destination.conversationId
     } } : {})
-  }
+  },
+  activities: state.companyUndoReceipt ? [{ actor: 'ceo', kind: 'company', message: state.companyUndoReceipt }] : []
 }) }));
 vi.mock('../src/main/company-live.js', () => ({
   companyBoundPrincipal: (_: unknown, sessionId: string) => sessionId === state.source.id
@@ -126,6 +131,7 @@ const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResu
 beforeEach(() => {
   state.durables.clear();
   state.failOriginWrite = false;
+  state.failLedgerWrite = false;
   state.source.lastHandoffId = 'handoff-1';
   state.source.archivedAt = undefined;
   state.destination = null;
@@ -134,6 +140,7 @@ beforeEach(() => {
   state.sent = []; state.archives = []; state.titles = [];
   state.providerQueue = []; state.providerAck = false; state.providerRestoreAck = false;
   state.providerRestores = []; state.providerSuperseded = false; state.companyPrincipal = null; state.destinationPrincipal = null;
+  state.companyUndoReceipt = null;
   state.activityDuringArchive = false; state.companyDuringArchive = false; state.rollbacks = [];
   resetResumeNewChatFallbackForTests();
 });
@@ -141,6 +148,11 @@ beforeEach(() => {
 const start = async () => {
   await persistResumeSourceBrowser('failed-token', 'aaaaaaaaaaaaaaaa');
   return startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1', 'failed-token', 'aaaaaaaaaaaaaaaa');
+};
+const durableCompanyUndo = (id: string, answerId: string): void => {
+  state.companyPrincipal = 'marks2';
+  state.destinationPrincipal = null;
+  state.companyUndoReceipt = `CEO reversed rescue failed-token for marks2: ${id} -> source-session; firstAnswer ${answerId}`;
 };
 
 describe('outbox-backed Compact & Resume fallback', () => {
@@ -432,6 +444,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
   });
 
   it('restores A through provider acknowledgement before a reversible CEO binding undo', async () => {
+    const { RESUME_SEAT_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
     expect(await start()).toBe(true);
     const id = String(state.sent[0]?.id);
     state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
@@ -453,10 +466,78 @@ describe('outbox-backed Compact & Resume fallback', () => {
     state.providerRestoreAck = true;
     await reconcileResumeNewChatFallback();
     expect((await verifiedResumeSeatTransfer('failed-token', id))?.action).toBe('undo');
-    state.companyPrincipal = 'marks2'; state.destinationPrincipal = null;
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(await prepareResumeSeatTransferUndo('failed-token', id, RESUME_SEAT_NATIVE_PROOF)).toBe(true);
+    durableCompanyUndo(id, 'provider-first-answer');
     await finishResumeSeatTransferUndo('failed-token', id);
     expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
     expect(await verifiedResumeSeatTransfer('failed-token', id)).toBeNull();
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('ACK without Company CAS keeps A fenced across restart; crash before and after CAS repairs safely', async () => {
+    const { RESUME_SEAT_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'B respondeu' };
+    state.companyPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    state.companyPrincipal = null; state.destinationPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.source.archivedAt).toBe(123);
+    state.providerAck = true;
+    await reconcileResumeNewChatFallback();
+    expect(await requestResumeSeatTransferRestore('failed-token', id)).toBe(true);
+    state.providerRestoreAck = true;
+    await reconcileResumeNewChatFallback();
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'undo-ready', firstAnswer: { answerMessageId: 'first-answer' } }]
+    });
+    // Provider unarchive ACK does not mean Company has reversed its durable
+    // binding. The old A is barred even with an ACK and after an app restart.
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(await finishResumeSeatTransferUndo('failed-token', id)).toBe(false); // No consent/CAS.
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    resetResumeNewChatFallbackForTests(); // Crash after provider ACK, before CEO CAS.
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect((await verifiedResumeSeatTransfer('failed-token', id))?.action).toBe('undo');
+    // CEO consent is durable first. Even if the app dies after this first
+    // write (or the Company CAS rejects), it cannot free A.
+    expect(await prepareResumeSeatTransferUndo('failed-token', id, RESUME_SEAT_NATIVE_PROOF)).toBe(true);
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'undo-ready', seatUndoAuthorizedAt: expect.any(Number),
+        seatUndoPrincipals: ['marks2'] }]
+    });
+    // Wrong/partial Company identity is not a substitute for the exact CAS.
+    state.companyPrincipal = 'marks2'; state.destinationPrincipal = 'marks1';
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(await finishResumeSeatTransferUndo('failed-token', id)).toBe(false);
+    // The durable Company B->A CAS landed, but the app crashed before
+    // finishResumeSeatTransferUndo could file the final ledger receipt.
+    state.companyPrincipal = 'marks2'; state.destinationPrincipal = null;
+    resetResumeNewChatFallbackForTests();
+    // Identical resulting Company bindings without the matching durable CEO
+    // CAS audit still cannot release the original ticket.
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    durableCompanyUndo(id, 'first-answer');
+    resetResumeNewChatFallbackForTests();
+    state.failLedgerWrite = true; // Company CAS is durable, ledger receipt is not.
+    await expect(resumeNewChatSourceHasRescue('source-session'))
+      .rejects.toThrow('fallback ledger fsync refused');
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'undo-ready', seatUndoAuthorizedAt: expect.any(Number) }]
+    });
+    state.failLedgerWrite = false;
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'restored', seatUndoCompletedAt: expect.any(Number) }]
+    });
     expect(state.sent).toHaveLength(1);
   });
 
@@ -475,7 +556,7 @@ describe('outbox-backed Compact & Resume fallback', () => {
     await reconcileResumeNewChatFallback(id, 'chat-B');
     expect(state.archives).toEqual([]);
     // The Company write lands, then the app crashes before finishResumeSeatTransferUndo().
-    state.destinationPrincipal = null; state.companyPrincipal = 'marks2';
+    durableCompanyUndo(id, 'first-answer');
     resetResumeNewChatFallbackForTests();
     expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
     expect(await verifiedResumeSeatTransfer('failed-token', id)).toBeNull();

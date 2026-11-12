@@ -29,6 +29,26 @@ const chat = 'completed-order-chat';
 const turn = 'completed-order-turn';
 const requestId = 'wfr_completed_order';
 describe('exact first new-chat outbox answer', () => {
+  it('accepts a first user_message without conversationId but rejects a conflicting conversation', async () => {
+    const conversationId = 'first-answer-chat-B';
+    const session = await createSession({ title: 'Rescued chat B', conversationId });
+    const message = (text: string) => ({ text, chars: text.length, truncated: false });
+    const at = Date.now();
+    const append = (event: any) => appendEvent(session.id, { source: 'extension', ...event });
+    // The outbox's native first input can omit conversationId; the session
+    // binding, inputId and first-generation boundaries still prove B.
+    await append({ kind: 'user_message', time: at, messageId: 'first-input-no-chat-id',
+      inputId: 'rescue-outbox-id', message: message('Saved briefing') });
+    await append({ kind: 'turn_start', time: at + 1, conversationId, turnId: 'first-turn' });
+    await append({ kind: 'assistant_message', time: at + 2, conversationId, turnId: 'first-turn',
+      messageId: 'first-answer', final: true, message: message('First response') });
+    await append({ kind: 'turn_end', time: at + 3, conversationId,
+      turnId: 'first-turn', outcome: 'completed' });
+    expect(await readFirstOutboxAnswer(session.id, conversationId,
+      'first-input-no-chat-id', 'rescue-outbox-id')).toMatchObject({ messageId: 'first-answer' });
+    expect(await readFirstOutboxAnswer(session.id, 'another-conversation',
+      'first-input-no-chat-id', 'rescue-outbox-id')).toBeNull();
+  });
   it('keeps the first answer when its canonical text is revised after a later question and restart', async () => {
     const session = await createSession({ title: 'New chat B', conversationId: 'revised-conversation' });
     const id = session.id, conversationId = 'revised-conversation';

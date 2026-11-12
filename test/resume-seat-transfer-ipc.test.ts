@@ -36,7 +36,7 @@ vi.mock('../src/main/resume-newchat-fallback.js', () => ({
     state.proof && token === offer().token && inputId === offer().inputId ? offer() : null,
   requestResumeSeatTransferRestore: vi.fn(async () => true),
   prepareResumeSeatTransferUndo: vi.fn(async () => true),
-  finishResumeSeatTransferUndo: vi.fn(async () => undefined),
+  finishResumeSeatTransferUndo: vi.fn(async () => true),
   reconcileResumeNewChatFallback: vi.fn(async () => { if (state.reconcileFails) throw new Error('archive service offline'); })
 }));
 vi.mock('../src/main/company-store.js', () => ({
@@ -105,7 +105,7 @@ describe('CEO-only native rescue seat transfer', () => {
     state.stage = 'archived'; state.operation = 'restore';
     expect((await invoke()).ok).toBe(true);
     expect(state.calls).toEqual([]);
-    state.stage = 'restored'; state.operation = 'undo';
+    state.stage = 'undo-ready'; state.operation = 'undo';
     expect((await invoke()).ok).toBe(true);
     expect(state.calls[0]?.payload.operation).toBe('undo');
   });

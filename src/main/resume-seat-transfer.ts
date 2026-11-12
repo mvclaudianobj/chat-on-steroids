@@ -114,7 +114,8 @@ export function registerResumeSeatTransferIpc(getWindow: () => BrowserWindow | n
       // must not tell the CEO nothing happened or offer a second transfer.
       let reconciliationPending = false;
       try {
-        if (request.action === 'undo') await finishResumeSeatTransferUndo(request.token, request.inputId);
+        if (request.action === 'undo')
+          reconciliationPending = !await finishResumeSeatTransferUndo(request.token, request.inputId);
         else await reconcileResumeNewChatFallback(before.destinationSessionId, before.destinationConversationId);
       } catch (error) {
         reconciliationPending = true;

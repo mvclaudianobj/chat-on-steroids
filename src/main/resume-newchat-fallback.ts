@@ -16,6 +16,7 @@ import { providerArchiveConfirmed, providerUnarchiveConfirmed, queueWorkerArchiv
 import { resumeBootstrapText } from './session/handoff.js';
 import { logInfo, logWarn } from './logger.js';
 import { onSessionChange } from './session/recorder.js';
+import type { CompanySnapshot } from '../shared/company.js';
 
 const KEY = 'resume-newchat-fallback';
 const ORIGIN_KEY = 'resume-newchat-browser-origins';
@@ -24,13 +25,30 @@ type Fallback = {
   sourceSessionId: string; sourceConversationId: string; handoffId: string;
   failedToken: string; inputId: string; projectId: string | null;
   title: string; acceptedAt: number; sourceBrowserId?: string;
-  stage: 'reserved' | 'orphan-expired' | 'admitted' | 'answered' | 'locally-archived' | 'archived' | 'restore-pending' | 'restored';
+  stage: 'reserved' | 'orphan-expired' | 'admitted' | 'answered' | 'locally-archived' | 'archived' | 'restore-pending' | 'undo-ready' | 'restored';
   /** Durable proof from B's first outbox turn. Later questions and outbox pruning cannot undo it. */
   firstAnswer?: { conversationId: string; inputMessageId: string; answerMessageId: string };
   localArchivedAt?: number;
   /** Native CEO undo intent, durable before the Company binding is reversed. */
   seatUndoAuthorizedAt?: number;
+  /** Exact principals witnessed on B before the durable CEO Company CAS. */
+  seatUndoPrincipals?: string[];
+  /** Only written after durable Company B->A CAS (or no Company seat ever existed). */
+  seatUndoCompletedAt?: number;
 };
+const rescueDone = (job: Fallback): boolean =>
+  job.stage === 'restored' && typeof job.seatUndoCompletedAt === 'number' &&
+  Number.isSafeInteger(job.seatUndoCompletedAt) && job.seatUndoCompletedAt >= 0;
+
+function companyPrincipalsAt(company: CompanySnapshot, sessionId: string, conversationId: string): string[] {
+  return [
+    ...Object.entries(company.confirmedChatBindings).filter(([seat, binding]) =>
+      company.company.seats.includes(seat) && binding.sessionId === sessionId &&
+      binding.conversationId === conversationId).map(([seat]) => seat),
+    ...Object.entries(company.chatBindings).filter(([role, id]) =>
+      company.company.roles.some(value => value === role) && id === sessionId).map(([role]) => role)
+  ].sort();
+}
 let ledger: Fallback[] | null = null;
 let loading: Promise<void> | null = null;
 let writes = Promise.resolve();
@@ -42,7 +60,7 @@ let unwatchSource: (() => void) | null = null;
  * Recheck the same durable evidence on a bounded background cadence rather
  * than archiving on the first ACK or depending on callback arrival order. */
 function monitorUnanswered(): void {
-  const pending = ledger?.some(job => ['admitted', 'answered', 'locally-archived', 'archived', 'restore-pending'].includes(job.stage));
+  const pending = ledger?.some(job => ['admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready'].includes(job.stage));
   if (!pending) {
     if (monitor) clearInterval(monitor);
     monitor = null;
@@ -107,7 +125,7 @@ export async function resumeNewChatFallbackReserved(token: string): Promise<bool
     const jobs = await load();
     await releaseOrphanedReservations(jobs);
     return jobs.some(job => job.failedToken === token &&
-      job.stage !== 'orphan-expired' && job.stage !== 'restored');
+      job.stage !== 'orphan-expired' && !rescueDone(job));
   });
 }
 export type ResumeSeatTransferOffer = {
@@ -150,7 +168,7 @@ export function resumeNewChatRescueInfo(sourceSessionId: string): Promise<{
   destinationSessionId: string; destinationConversationId: string | null; title: string; stage: Fallback['stage']
 } | null> {
   return serialize(async () => {
-    const job = (await load()).find(row => row.sourceSessionId === sourceSessionId && row.stage !== 'restored');
+    const job = (await load()).find(row => row.sourceSessionId === sourceSessionId && !rescueDone(row));
     if (!job) return null;
     const next = await getSession(job.inputId).catch(() => null);
     return { destinationSessionId: job.inputId, destinationConversationId: next?.conversationId ?? null,
@@ -180,7 +198,7 @@ export function verifiedResumeSeatTransfer(token: string, inputId: string): Prom
     const jobs = await load();
     await settleNativeSeatUndo(jobs);
     const job = jobs.find(row => row.failedToken === token && row.inputId === inputId);
-    if (!job || !['answered', 'locally-archived', 'archived', 'restore-pending', 'restored'].includes(job.stage)) return null;
+    if (!job || rescueDone(job) || !['answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready'].includes(job.stage)) return null;
     const { getCompany } = await import('./company-store.js');
     const company = await getCompany();
     const source = await getSession(job.sourceSessionId);
@@ -188,21 +206,15 @@ export function verifiedResumeSeatTransfer(token: string, inputId: string): Prom
         source.lastHandoffId !== job.handoffId || (source.projectId ?? null) !== job.projectId) return null;
     const proof = await provedAnswer(job);
     if (!proof) return null;
-    const principalsAt = (sessionId: string): string[] => [
-      ...Object.entries(company.confirmedChatBindings ?? {}).filter(([seat, binding]) =>
-        company.company.seats.includes(seat) && binding.sessionId === sessionId).map(([seat]) => seat),
-      ...Object.entries(company.chatBindings ?? {}).filter(([role, id]) =>
-        company.company.roles.some(value => value === role) && id === sessionId).map(([role]) => role)
-    ].sort();
-    const from = principalsAt(job.sourceSessionId);
-    const to = principalsAt(job.inputId);
+    const from = companyPrincipalsAt(company, job.sourceSessionId, job.sourceConversationId);
+    const to = companyPrincipalsAt(company, job.inputId, proof.destinationConversationId);
     // Transfer every existing principal on A atomically, so a co-located
     // role cannot strand the old chat after a single seat moves to B.
     if ((from.length === 0) === (to.length === 0)) return null;
     const principals = from.length ? from : to;
     const principal = principals.join(', ');
-    const action: ResumeSeatTransferOffer['action'] = from.length ? 'transfer' :
-      job.stage === 'restore-pending' ? 'pending' :
+    const action: ResumeSeatTransferOffer['action'] = job.stage === 'restore-pending' ? 'pending' :
+      from.length ? 'transfer' :
       source.archivedAt ? 'restore' : 'undo';
     if (action === 'transfer' && (source.archivedAt || job.stage !== 'answered')) return null;
     if (job.seatUndoAuthorizedAt && action === 'transfer') return null;
@@ -215,7 +227,7 @@ export function verifiedResumeSeatTransfer(token: string, inputId: string): Prom
 
 export async function listResumeSeatTransferOffers(): Promise<ResumeSeatTransferOffer[]> {
   const jobs = await serialize(async () => (await load())
-    .filter(row => ['answered', 'locally-archived', 'archived', 'restore-pending', 'restored'].includes(row.stage))
+    .filter(row => ['answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready'].includes(row.stage))
     .map(row => ({ token: row.failedToken, inputId: row.inputId })).slice(-32));
   const results: ResumeSeatTransferOffer[] = [];
   for (const job of jobs) {
@@ -240,21 +252,13 @@ export function requestResumeSeatTransferRestore(token: string, inputId: string)
   });
 }
 
-/** After a native, durable Company undo the job must not fence A's next compaction. */
-export function finishResumeSeatTransferUndo(token: string, inputId: string): Promise<void> {
+/** Release A only after the EXACT durable CEO Company B->A CAS, never from provider ACK. */
+export function finishResumeSeatTransferUndo(token: string, inputId: string): Promise<boolean> {
   return serialize(async () => {
     const job = (await load()).find(row => row.failedToken === token && row.inputId === inputId);
-    if (!job) return;
-    const { getCompany } = await import('./company-store.js');
-    const { companyBoundPrincipal } = await import('./company-live.js');
-    const company = await getCompany();
-    const source = await getSession(job.sourceSessionId);
-    if (source?.archivedAt || companyBoundPrincipal(company, job.sourceSessionId) === null) return;
-    if (job.stage === 'answered' || job.stage === 'restored') {
-      job.stage = 'restored';
-      delete job.seatUndoAuthorizedAt;
-      await persist();
-    }
+    if (!job) return false;
+    await settleNativeSeatUndo([job]);
+    return rescueDone(job);
   });
 }
 
@@ -262,22 +266,47 @@ export function finishResumeSeatTransferUndo(token: string, inputId: string): Pr
  * If Company already moved B->A, this is exactly the durable completion receipt. */
 async function settleNativeSeatUndo(jobs: Fallback[]): Promise<void> {
   const pending = jobs.filter(row => row.seatUndoAuthorizedAt !== undefined &&
-    (row.stage === 'answered' || row.stage === 'restored'));
+    (row.stage === 'answered' || row.stage === 'undo-ready'));
   if (!pending.length) return;
   const { getCompany } = await import('./company-store.js');
-  const { companyBoundPrincipal } = await import('./company-live.js');
   const company = await getCompany();
-  let changed = false;
   for (const job of pending) {
     const source = await getSession(job.sourceSessionId);
+    const destination = await getSession(job.inputId);
+    // Company writes its CEO audit in the SAME durable CAS as the B->A
+    // binding. A matching pair alone could have come from an unrelated edit.
+    const expectedAudit = ('CEO reversed rescue ' + job.failedToken.slice(0, 12) +
+      ' for ' + (job.seatUndoPrincipals ?? []).join(', ') + ': ' +
+      job.inputId + ' -> ' + job.sourceSessionId + '; firstAnswer ' +
+      (job.firstAnswer?.answerMessageId ?? '')).slice(0, 400);
     if (!source || source.archivedAt || source.conversationId !== job.sourceConversationId ||
-        companyBoundPrincipal(company, job.sourceSessionId) === null ||
-        companyBoundPrincipal(company, job.inputId) !== null) continue;
+        (source.projectId ?? null) !== job.projectId ||
+        !destination?.conversationId || destination.conversationId !== job.firstAnswer?.conversationId ||
+        (destination.projectId ?? null) !== job.projectId ||
+        !job.seatUndoPrincipals?.length ||
+        !company.activities.some(activity => activity.actor === 'ceo' &&
+          activity.kind === 'company' && activity.message === expectedAudit) ||
+        JSON.stringify(companyPrincipalsAt(company, job.sourceSessionId, job.sourceConversationId)) !==
+          JSON.stringify(job.seatUndoPrincipals) ||
+        companyPrincipalsAt(company, job.inputId, destination.conversationId).length ||
+        (job.stage === 'undo-ready' &&
+          !providerUnarchiveConfirmed(job.sourceConversationId, `resume:${job.failedToken}:restore`))) continue;
+    const previousStage = job.stage;
+    const previousIntent = job.seatUndoAuthorizedAt;
+    const previousPrincipals = job.seatUndoPrincipals;
     job.stage = 'restored';
     delete job.seatUndoAuthorizedAt;
-    changed = true;
+    delete job.seatUndoPrincipals;
+    job.seatUndoCompletedAt = Date.now();
+    try { await persist(); }
+    catch (error) {
+      job.stage = previousStage;
+      job.seatUndoAuthorizedAt = previousIntent;
+      job.seatUndoPrincipals = previousPrincipals;
+      delete job.seatUndoCompletedAt;
+      throw error;
+    }
   }
-  if (changed) await persist();
 }
 
 /** A trusted native undo first writes this intent; a crash after the Company CAS
@@ -288,10 +317,19 @@ export function prepareResumeSeatTransferUndo(token: string, inputId: string,
     const { RESUME_SEAT_NATIVE_PROOF } = await import('./resume-seat-transfer-proof.js');
     if (proof !== RESUME_SEAT_NATIVE_PROOF) return false;
     const job = (await load()).find(row => row.failedToken === token && row.inputId === inputId);
-    if (!job || !['answered', 'restored'].includes(job.stage)) return false;
+    if (!job || !['answered', 'undo-ready'].includes(job.stage) || rescueDone(job)) return false;
     const source = await getSession(job.sourceSessionId);
     if (!source || source.archivedAt) return false;
+    const destination = await getSession(job.inputId);
+    if (!destination?.conversationId || destination.conversationId !== job.firstAnswer?.conversationId) return false;
+    const { getCompany } = await import('./company-store.js');
+    const company = await getCompany();
+    const held = companyPrincipalsAt(company, job.inputId, destination.conversationId);
+    if (!held.length || companyPrincipalsAt(company, job.sourceSessionId, job.sourceConversationId).length) return false;
+    if (job.stage === 'undo-ready' &&
+        !providerUnarchiveConfirmed(job.sourceConversationId, `resume:${job.failedToken}:restore`)) return false;
     job.seatUndoAuthorizedAt ??= Date.now();
+    job.seatUndoPrincipals ??= held;
     await persist();
     return true;
   });
@@ -307,7 +345,7 @@ export async function resumeNewChatSourceHasRescue(sourceSessionId: string): Pro
     // An expired unadmitted reservation still owns its original failed ticket.
     // The live retry may reclaim its input ID; a new compaction must not
     // supersede that ticket in the gap between expiry and retry.
-    return jobs.some(job => job.sourceSessionId === sourceSessionId && job.stage !== 'restored');
+    return jobs.some(job => job.sourceSessionId === sourceSessionId && !rescueDone(job));
   });
 }
 async function load(): Promise<Fallback[]> {
@@ -320,7 +358,9 @@ async function load(): Promise<Fallback[]> {
       (!job.firstAnswer || (typeof job.firstAnswer.conversationId === 'string' &&
         typeof job.firstAnswer.inputMessageId === 'string' &&
         typeof job.firstAnswer.answerMessageId === 'string')) &&
-      ['reserved', 'orphan-expired', 'admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'restored'].includes(job.stage)).slice(-128) : [];
+      ['reserved', 'orphan-expired', 'admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready', 'restored'].includes(job.stage))
+      .slice(-128).map(job => job.stage === 'restored' && !rescueDone(job)
+        ? { ...job, stage: 'undo-ready' as const } : job) : [];
   })();
   await loading;
   monitorUnanswered();
@@ -430,13 +470,13 @@ export function startResumeNewChatFallback(sourceSessionId: string, sourceConver
         await persist();
         return admit(existing);
       }
-      return existing.stage !== 'restored' &&
+      return !rescueDone(existing) &&
         (existing.stage !== 'reserved' || await admit(existing));
     }
     // One answered rescue owns the source even if a subsequent failed ticket has
     // overwritten lastHandoffId. A new ticket must not create B2 while B1 waits
     // for the owner's inbox/archive to settle.
-    if (jobs.some(job => job.sourceSessionId === sourceSessionId && job.stage !== 'restored')) return false;
+    if (jobs.some(job => job.sourceSessionId === sourceSessionId && !rescueDone(job))) return false;
     const source = await getSession(sourceSessionId);
     if (!source || source.conversationId !== sourceConversationId || source.archivedAt ||
         source.lastHandoffId !== handoffId ||
@@ -483,7 +523,7 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
     const jobs = await load();
     await settleNativeSeatUndo(jobs);
     for (const job of jobs) {
-      if (job.seatUndoAuthorizedAt || job.stage === 'reserved' || job.stage === 'restored' ||
+      if (job.seatUndoAuthorizedAt || job.stage === 'reserved' || job.stage === 'restored' || job.stage === 'undo-ready' ||
           (sessionId && sessionId !== job.inputId && sessionId !== job.sourceSessionId)) continue;
       const archiveKey = `resume:${job.failedToken}`;
       const restoreKey = `${archiveKey}:restore`;
@@ -502,7 +542,16 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
         requestWorkerArchiveRestore([job.sourceConversationId], Date.now(), restoreKey, archiveKey);
         await workerArchiveWritten();
         if (providerUnarchiveConfirmed(job.sourceConversationId, restoreKey)) {
-          job.stage = 'restored';
+          // The remote ACK proves only that ChatGPT unarchived A. If a Company
+          // seat moved to B, B->A still needs the CEO's durable Company CAS.
+          const { getCompany } = await import('./company-store.js');
+          const company = await getCompany();
+          const { companyBoundPrincipal } = await import('./company-live.js');
+          const hasCompanySeat = !!companyBoundPrincipal(company, job.inputId) ||
+            !!companyBoundPrincipal(company, job.sourceSessionId) ||
+            !!job.seatUndoAuthorizedAt;
+          job.stage = hasCompanySeat ? 'undo-ready' : 'restored';
+          if (!hasCompanySeat) job.seatUndoCompletedAt = Date.now();
           await persist();
         }
         continue;
