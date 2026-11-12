@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   HISTORY_HOLD_SPREAD_MS, HistoryReadGovernor
 } from '../src/main/history-governor.js';
@@ -10,6 +10,17 @@ function make(capacity = 2, refillMs = 20_000) {
 }
 
 describe('history read governor', () => {
+  it('uses the current clock for later admissions, including after the clock is replaced', () => {
+    const at = Date.now();
+    const governor = new HistoryReadGovernor({ capacity: 1, refillMs: 20_000 });
+    const original = vi.spyOn(Date, 'now').mockReturnValue(at);
+    try {
+      expect(governor.admit('first').ok).toBe(true);
+      expect(governor.admit('second')).toMatchObject({ ok: false, reason: 'bucket' });
+      original.mockReturnValue(at + 20_001);
+      expect(governor.admit('second').ok).toBe(true);
+    } finally { original.mockRestore(); }
+  });
   it('honours the server wait as a floor and adds jitter on top', () => {
     const { clock, governor } = make();
     const jittered = new HistoryReadGovernor({ now: () => clock.t, random: () => 1 });

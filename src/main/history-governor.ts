@@ -62,7 +62,9 @@ export class HistoryReadGovernor {
   };
 
   constructor(options: GovernorOptions = {}) {
-    this.now = options.now ?? Date.now;
+    // Read the current clock at admission. Capturing Date.now itself bypasses
+    // clocks installed after module initialization (notably bridge restart tests).
+    this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? Math.random;
     this.capacity = Math.max(1, options.capacity ?? 2);
     this.refillMs = Math.max(1, options.refillMs ?? 20_000);

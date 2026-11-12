@@ -13536,6 +13536,44 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('staggers automatic history-loading repair handouts across distinct chats on startup', async () => {
+    await pair();
+    const { historyGovernor } = await import('../src/main/history-governor.js');
+    const chats = [
+      'aa520001-0000-4000-8000-000000000001',
+      'aa520001-0000-4000-8000-000000000002',
+      'aa520001-0000-4000-8000-000000000003'
+    ];
+    const at = Date.now();
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(at);
+      for (const [index, id] of chats.entries()) {
+        const turnId = `startup-history-${index}`;
+        await events(id, [
+          { kind: 'user_message', time: at, messageId: `startup-question-${index}`, text: 'Continue the existing work' },
+          { kind: 'turn_start', time: at + 1, turnId },
+          { kind: 'chat_error', time: at + 2, turnId, text: 'Connection interrupted', recoverable: true }
+        ]);
+      }
+      const first = await maintenanceBatch();
+      expect(first).toHaveLength(2);
+      expect(new Set(first.map(row => row.conversationId)).size).toBe(2);
+      expect(historyGovernor.counters()).toMatchObject({ admitted: 2, deniedBucket: 1 });
+      clock.mockReturnValue(at + 1);
+      // Re-delivering the exact unclaimed handout does not charge another token.
+      const offeredAgain = await maintenanceBatch();
+      expect(offeredAgain.map(row => row.token)).toEqual(first.map(row => row.token));
+      expect(historyGovernor.counters().admitted).toBe(2);
+      // Leave room for the exact handout's existing scheduling floor as well
+      // as the governor's 20-second token refill.
+      clock.mockReturnValue(at + 60_001);
+      const next = await maintenanceBatch();
+      expect(historyGovernor.counters().admitted).toBe(3);
+      expect(next.some(row => !first.some(initial => initial.conversationId === row.conversationId))).toBe(true);
+    } finally { clock.mockRestore(); }
+  });
+
   it('logs a ChatGPT announcement a page closed, once a minute per chat and heading, and refuses any other note (2026-10-30)', async () => {
     vi.useFakeTimers();
     try {

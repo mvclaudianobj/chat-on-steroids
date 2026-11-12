@@ -9,6 +9,9 @@ const state = vi.hoisted(() => ({
   journalQuestions: [] as Array<{ kind: 'user_message'; seq: number; origin?: number; inputId?: string; messageId: string; conversationId: string }>,
   quiet: true,
   answer: null as null | { messageId: string; text: string },
+  answerIsFirst: true,
+  answerReads: 0,
+  rebindDuringAnswer: false,
   sent: [] as Array<Record<string, unknown>>,
   archives: [] as string[],
   providerQueue: [] as string[],
@@ -30,7 +33,11 @@ vi.mock('../src/main/durable.js', () => ({
 vi.mock('../src/main/session/store.js', () => ({
   getSession: async (id: string) => id === state.source.id ? state.source :
     id === state.destination?.id ? state.destination : null,
-  readFirstOutboxAnswer: async () => state.answer,
+  readFirstOutboxAnswer: async () => {
+    state.answerReads++;
+    if (state.rebindDuringAnswer && state.destination) state.destination.conversationId = 'unrelated-chat';
+    return state.answerIsFirst ? state.answer : null;
+  },
   readEvents: async () => state.journalQuestions,
   compareAndSetSessionArchived: async (id: string, expected: number, archived: boolean) => {
     if (state.source.archivedAt !== expected || archived) return null;
@@ -98,6 +105,7 @@ beforeEach(() => {
   state.source.archivedAt = undefined;
   state.destination = null;
   state.rows = []; state.journalQuestions = []; state.quiet = true; state.answer = null;
+  state.answerIsFirst = true; state.answerReads = 0; state.rebindDuringAnswer = false;
   state.sent = []; state.archives = []; state.titles = [];
   state.providerQueue = []; state.providerAck = false; state.providerRestoreAck = false;
   state.providerRestores = []; state.providerSuperseded = false; state.companyPrincipal = null;
@@ -233,6 +241,8 @@ describe('outbox-backed Compact & Resume fallback', () => {
     state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
     state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
     state.answer = { messageId: 'later-reply', text: 'Another response' };
+    // The store owns first-generation proof. This final belongs to the second question.
+    state.answerIsFirst = false;
     state.journalQuestions = [
       { kind: 'user_message', seq: 1, messageId: 'first-input', inputId: id, conversationId: 'chat-B' },
       { kind: 'user_message', seq: 5, messageId: 'later-question', conversationId: 'chat-B' }
@@ -254,6 +264,53 @@ describe('outbox-backed Compact & Resume fallback', () => {
     ] as typeof state.journalQuestions;
     await reconcileResumeNewChatFallback(id, 'chat-B');
     expect(state.archives).toEqual(['source-session']);
+  });
+  it('persists first-answer proof across restart, later messages and outbox pruning', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'Completed' };
+    state.companyPrincipal = 'marks1'; // First answer is valid, but A still owns a CEO-confirmed seat.
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual([]);
+    expect(state.answerReads).toBe(1);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'answered', firstAnswer: {
+        conversationId: 'chat-B', inputMessageId: 'first-input', answerMessageId: 'first-answer'
+      }
+    }] });
+    resetResumeNewChatFallbackForTests();
+    state.companyPrincipal = null;
+    state.answer = null; // The original first final has fallen out of the bounded history page.
+    state.rows = []; // The terminal outbox receipt was pruned.
+    await recoverResumeNewChatFallback();
+    expect(state.answerReads).toBe(1);
+    expect(state.archives).toEqual(['source-session']);
+    expect(state.sent).toHaveLength(1);
+  });
+  it('does not assign an unbound chat to a rescue by matching its title', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    // A provider chat named "Continuar sessao compactada" is not the outbox-owned B.
+    // The exact destination session is still unbound.
+    state.destination = { id, conversationId: null, projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'unbound-native-chat', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'some-answer', text: 'A reply in the unbound chat' };
+    await reconcileResumeNewChatFallback(id, 'unbound-native-chat');
+    expect(state.archives).toEqual([]);
+    expect(state.answerReads).toBe(0);
+  });
+  it('cannot persist proof of a first answer after B changed conversation during the evidence read', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B', messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'Completed' };
+    state.rebindDuringAnswer = true;
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(state.archives).toEqual([]);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
   });
   it('keeps the CEO-confirmed Company seat on A instead of silently archiving its session', async () => {
     expect(await start()).toBe(true);

@@ -9760,7 +9760,8 @@ function noteProviderHistoryBackoff(conversationId: string, observations: readon
         `holding automatic recovery ${Math.ceil((until - item.time) / 60_000)} minutes`);
     }
     providerHistoryStreaks.set(conversationId, { strikes, until: Math.max(streak && strikes ? streak.until : 0, until) });
-    // The shared governor learns the same limit, so wakes (wait-manager.ts) stay spread across chats.
+    // The shared governor spaces wake attempts; the session's visible deadline
+    // retains ChatGPT's exact Retry-After instead of exposing its extra jitter.
     historyGovernor.noteLimited(conversationId, { retryAt: until, at: item.time });
     historyLimitSeenAt.set(conversationId, Math.max(item.time, historyLimitSeenAt.get(conversationId) ?? 0));
     if (historyLimitSeenAt.size > 500) for (const old of [...historyLimitSeenAt.keys()].slice(0, 100)) historyLimitSeenAt.delete(old);
@@ -12633,6 +12634,25 @@ async function takePendingRepairs(
         !stopRequestedFor(conversationId) && !heldByApproval)
       {
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
+        if (repairsInFlight.get(conversationId) !== repair || isChatBlocked(conversationId) ||
+            stopRequestedFor(conversationId)) continue;
+        // A handout can reload an existing ChatGPT conversation. Share one bucket
+        // across automatic chats after startup, before any browser sees the token.
+        // Repeated offers of an unchanged unclaimed token spend no second slot.
+        // A known provider hold already has its own retry deadline and the wait
+        // manager has admitted its wake: preserve that exact historical contract.
+        const priorLimit = providerHistoryStreaks.get(conversationId);
+        if (!unclaimed && !waitManager.isWaiting(conversationId) &&
+            !(priorLimit && Date.now() - priorLimit.until <= PROVIDER_HISTORY_STREAK_RESET_MS)) {
+          const admission = historyGovernor.admit(conversationId);
+          if (!admission.ok) {
+            repair.notBefore = Math.max(repair.notBefore, admission.retryAt);
+            repair.state = 'queued';
+            repair.token = '';
+            continue;
+          }
+          admission.release();
+        }
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),

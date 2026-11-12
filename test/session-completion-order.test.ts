@@ -29,6 +29,27 @@ const chat = 'completed-order-chat';
 const turn = 'completed-order-turn';
 const requestId = 'wfr_completed_order';
 describe('exact first new-chat outbox answer', () => {
+  it('keeps the first answer when its canonical text is revised after a later question and restart', async () => {
+    const session = await createSession({ title: 'New chat B', conversationId: 'revised-conversation' });
+    const id = session.id, conversationId = 'revised-conversation';
+    const at = Date.now();
+    const message = (text: string) => ({ text, chars: text.length, truncated: false });
+    const append = (event: any) => appendEvent(id, { source: 'extension', ...event });
+    await append({ kind: 'user_message', time: at, conversationId, messageId: 'first-input',
+      inputId: 'outbox-B', message: message('Saved briefing') });
+    await append({ kind: 'turn_start', time: at + 1, conversationId, turnId: 'first-turn' });
+    await append({ kind: 'assistant_message', time: at + 2, conversationId, turnId: 'first-turn',
+      messageId: 'answer-B', final: true, message: message('Original first answer') });
+    await append({ kind: 'turn_end', time: at + 3, conversationId, turnId: 'first-turn', outcome: 'completed' });
+    await append({ kind: 'user_message', time: at + 4, conversationId,
+      messageId: 'later-question', message: message('One more thing') });
+    await append({ kind: 'assistant_message', time: at + 5, conversationId, turnId: 'first-turn',
+      messageId: 'answer-B', final: true, message: message('Revised first answer') });
+    await flushSessions();
+    resetSessionStoreForTests();
+    expect(await readFirstOutboxAnswer(id, conversationId, 'first-input', 'outbox-B'))
+      .toMatchObject({ messageId: 'answer-B', text: 'Revised first answer' });
+  });
   it('keeps the proof when the conversation continues after the first answer completed', async () => {
     const session = await createSession({ title: 'New chat B', conversationId: 'continued-conversation' });
     const id = session.id, conversationId = 'continued-conversation';

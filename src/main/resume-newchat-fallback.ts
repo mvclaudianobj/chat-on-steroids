@@ -7,7 +7,7 @@
  */
 import { createHash } from 'node:crypto';
 import { readDurable, writeDurableNow } from './durable.js';
-import { compareAndSetSessionArchived, getSession, readFirstOutboxAnswer, readEvents, renameSession } from './session/store.js';
+import { compareAndSetSessionArchived, getSession, readFirstOutboxAnswer, renameSession } from './session/store.js';
 import { savedBriefForNewChat, recreationSourceQuiet } from './session/continuation.js';
 import { listInputs, type InputEntry } from './session/input.js';
 import { archiveAnsweredResumeSourceLocally } from './session/local-archive.js';
@@ -25,6 +25,8 @@ type Fallback = {
   failedToken: string; inputId: string; projectId: string | null;
   title: string; acceptedAt: number; sourceBrowserId?: string;
   stage: 'reserved' | 'orphan-expired' | 'admitted' | 'answered' | 'locally-archived' | 'archived' | 'restore-pending' | 'restored';
+  /** Durable proof from B's first outbox turn. Later questions and outbox pruning cannot undo it. */
+  firstAnswer?: { conversationId: string; inputMessageId: string; answerMessageId: string };
   localArchivedAt?: number;
 };
 let ledger: Fallback[] | null = null;
@@ -124,6 +126,9 @@ async function load(): Promise<Fallback[]> {
     ledger = saved?.version === 1 && Array.isArray(saved.jobs) ? saved.jobs.filter(job =>
       !!job && typeof job.failedToken === 'string' && typeof job.inputId === 'string' &&
       typeof job.sourceBrowserId === 'string' && /^[a-z0-9]{16,64}$/.test(job.sourceBrowserId) &&
+      (!job.firstAnswer || (typeof job.firstAnswer.conversationId === 'string' &&
+        typeof job.firstAnswer.inputMessageId === 'string' &&
+        typeof job.firstAnswer.answerMessageId === 'string')) &&
       ['reserved', 'orphan-expired', 'admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'restored'].includes(job.stage)).slice(-128) : [];
   })();
   await loading;
@@ -334,32 +339,29 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
       const next = await getSession(job.inputId);
       if (!next?.conversationId || next.archivedAt ||
           (conversationId && next.conversationId !== conversationId) || next.projectId !== job.projectId) continue;
-      const row = (await listInputs()).find(entry => entry.id === job.inputId);
-      if (!row || row.state !== 'sent' || !row.messageId || row.conversationId !== next.conversationId) continue;
-      const answer = await readFirstOutboxAnswer(job.inputId, next.conversationId,
-        row.messageId, job.inputId);
-      if (!answer) continue;
-      // A late unrelated final is not proof that B answered the original
-      // briefing. Require the exact first outbox question in B's canonical
-      // journal and no intervening user question before that final.
-      const questions = (await readEvents(job.inputId, { kinds: ['user_message'] }))
-        .filter((event): event is Extract<typeof event, { kind: 'user_message' }> => event.kind === 'user_message' &&
-          (event.conversationId ?? next.conversationId) === next.conversationId);
-      const own = questions.find(event => event.kind === 'user_message' &&
-        event.messageId === row.messageId && event.inputId === job.inputId);
-      // readFirstOutboxAnswer already scoped the proof to the turn that followed this first input;
-      // questions the conversation received afterwards do not undo it.
-      if (!own) continue;
-      const laterQuestion = questions.filter(event => event !== own && (event.origin ?? event.seq) > (own.origin ?? own.seq))
-        .sort((a, b) => (a.origin ?? a.seq) - (b.origin ?? b.seq))[0];
-      if (laterQuestion) {
-        // The conversation went on: the proof stays only if the exact final that answered the first input
-        // was recorded before that later question.
-        const final = (await readEvents(job.inputId, { kinds: ['assistant_message'] }))
-          .find(event => event.kind === 'assistant_message' && event.messageId === answer.messageId);
-        if (!final || final.seq > laterQuestion.seq) continue;
+      // Freeze B before the journal read: a live summary may be mutated in place while we await.
+      const firstConversationId = next.conversationId;
+      if (job.firstAnswer) {
+        // Never adopt a later B binding as the first chat, even when it has the same title.
+        if (job.firstAnswer.conversationId !== firstConversationId) continue;
+      } else {
+        const row = (await listInputs()).find(entry => entry.id === job.inputId);
+        if (!row || row.state !== 'sent' || !row.messageId || row.conversationId !== firstConversationId) continue;
+        // The session store checks the first authored question, exact input id, one completed
+        // generation and its sole final. It also rejects a newer question before that end.
+        // Re-reading the whole journal here was redundant and could permanently strand a
+        // successful rescue after B had accumulated more history.
+        const answer = await readFirstOutboxAnswer(job.inputId, firstConversationId,
+          row.messageId, job.inputId);
+        if (!answer) continue;
+        const current = await getSession(job.inputId);
+        if (current?.conversationId !== firstConversationId || current.archivedAt ||
+            current.projectId !== job.projectId) continue;
+        job.firstAnswer = { conversationId: firstConversationId,
+          inputMessageId: row.messageId, answerMessageId: answer.messageId };
+        if (job.stage === 'admitted') job.stage = 'answered';
+        await persist();
       }
-      if (job.stage === 'admitted') { job.stage = 'answered'; await persist(); }
       const source = await getSession(job.sourceSessionId);
       if (!source || source.conversationId !== job.sourceConversationId ||
           source.lastHandoffId !== job.handoffId || (source.projectId ?? null) !== job.projectId) continue;
