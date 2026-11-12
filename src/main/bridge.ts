@@ -6314,7 +6314,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const transientFailure = rawDetail === 'transient';
     const projectEntryDetail = /^project-entry:[a-z0-9:=.-]{1,146}$/.test(rawDetail)
       ? rawDetail.slice('project-entry:'.length)
-      : null;
+      // Previously shipped Project pages could include an editor id (#) or a
+      // long label in a typed timeout. Accept only its bounded, known timeout
+      // prefix; never echo the legacy tail or treat another failure as a timeout.
+      : /^project-entry:(source-ready-timeout|transition-timeout):last=(source-not-ready|source-route|source-route-rewritten|source-turns-remain|composer-not-ready|candidate-count-[0-9]{1,3})(?=[:#]|$)/.exec(rawDetail)?.[0]
+        ?.slice('project-entry:'.length).replace(/[:#]$/, '') ?? null;
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
     const conversation = conversationId(body['conversationId']);
     const priorReceipt = receiptFor(id);
@@ -6587,8 +6591,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         };
       } else if (projectEntryDetail && /^(source-ready-timeout|transition-timeout)\b/.test(projectEntryDetail) &&
           continuationByToken(command.spec.token)?.automatic === true &&
-          continuationByToken(command.spec.token)?.destinationSend.state === 'not-attempted' &&
-          await releaseContinuationDestinationSendNow(command.spec.token, command.id)) {
+          continuationByToken(command.spec.token)?.destinationSend.state === 'not-attempted') {
+        if (!await releaseContinuationDestinationSendNow(command.spec.token, command.id)) {
+          // A racing claim transition is not proof that the brief was sent or
+          // that this ticket may be abandoned. Let the command retry its ACK.
+          return json(res, 503, { error: 'resume_project_timeout_release_retryable', retryable: true }, origin);
+        }
         // #1882: ChatGPT did not open the source Project in time (its history limited, a VPN switching
         // regions). Nothing was sent and the brief is fine: an automatic Compact & Resume keeps it, and
         // the next opening pickup opens the replacement chat again, instead of writing a new brief later.

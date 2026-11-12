@@ -635,7 +635,22 @@ describe('native Project entry readiness', () => {
     const entered = api.enterProject(entry, undefined, failure);
     await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=composer-not-ready:has-text:length=39:textContent-length=39:invisible=none:editor=div#prompt-textarea:role=none:label=none:placement=unknown:nodes=div$/));
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:has-text:length=39:textcontent-length=39:invisible=none:editor=div');
+  });
+
+  it('reports long foreign drafts with bridge-safe codes, without leaking IDs, labels or the text', () => {
+    box.id = 'prompt-textarea';
+    box.setAttribute('aria-label', 'private#account');
+    box.className = 'secret-project-name';
+    box.textContent = 'Private#draft'.repeat(40) + '\u200b';
+    const reason = api.composerNotReadyReason();
+    const detail = 'project-entry:transition-timeout:last=composer-not-ready:' + reason;
+    expect(detail).toMatch(/^project-entry:transition-timeout:last=composer-not-ready:has-text:length=[0-9]+:textcontent-length=[0-9]+:invisible=u200b:editor=div$/);
+    expect(detail.length).toBeLessThanOrEqual(146 + 'project-entry:'.length);
+    expect(detail).toMatch(/^project-entry:[a-z0-9:=.-]+$/);
+    expect(detail).not.toContain('Private');
+    expect(detail).not.toContain('account');
+    expect(detail).not.toContain('secret');
   });
 
   // A Project home can retain the previously sent brief; only the exact unchanged

@@ -12,6 +12,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
+import { JSDOM } from 'jsdom';
 import { WebSocket } from 'ws';
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10069,6 +10070,7 @@ describe('targeted open', () => {
   it.each([
     ['source-ready-timeout:last=source-not-ready', true, true],
     ['transition-timeout:last=source-route', true, true],
+    ['transition-timeout:last=composer-not-ready:has-text:length=99999:editor=div#prompt-textarea:label=private'.repeat(3), true, true],
     ['user-interrupted', true, false],
     ['source-ready-timeout:last=source-not-ready', false, false]
   ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
@@ -10092,6 +10094,37 @@ describe('targeted open', () => {
     const second = queueResume(sessionId, token)!;
     expect(second.id).not.toBe(first.id);
     expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
+  });
+
+  it('keeps a Project resume after the extension DOM produces a draft timeout, then retries the same brief', async () => {
+    setBrowserOpener(async url => { opened.push(url); });
+    await pair();
+    const { sessionId, token } = await automaticCompactedSession('68888888-7777-4888-8999-abcdefabcdef', 'the exact preserved Project brief');
+    const first = queueResume(sessionId, token)!;
+    await waitForOpened(1, 10_000);
+    expect((await redeem(first.id, 'draft-project-page')).text).toContain('the exact preserved Project brief');
+    const dom = new JSDOM('<form><div id="prompt-textarea" contenteditable="true" aria-label="private#profile">Foreign#draft</div></form>', {
+      url: 'https://chatgpt.com/', runScripts: 'outside-only', pretendToBeVisual: true
+    });
+    let detail: string;
+    try {
+      dom.window.eval(readFileSync('extension/chatgpt-dom.js', 'utf8'));
+      const api = (dom.window as unknown as { CLF_DOM: { composerNotReadyReason(): string } }).CLF_DOM;
+      detail = 'project-entry:transition-timeout:last=composer-not-ready:' + api.composerNotReadyReason();
+    } finally { dom.window.close(); }
+    expect(detail).toMatch(/^project-entry:[a-z0-9:=.-]{1,146}$/);
+    expect(detail).not.toContain('#');
+    const result = await request('POST', '/commands/ack', { body: {
+      id: first.id, client: 'draft-project-page', status: 'failed',
+      error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail
+    } });
+    expect(result.status).toBe(200);
+    expect(continuationByToken(token)).toMatchObject({
+      state: 'awaiting-chat', destinationSend: { state: 'not-attempted' }
+    });
+    const second = queueResume(sessionId, token)!;
+    expect(second.id).not.toBe(first.id);
+    expect((await redeem(second.id, 'project-retry-page')).text).toContain('the exact preserved Project brief');
   });
 
   // #1882: after its three quick tries, an automatic ticket with a written brief stopped trying to

@@ -2033,20 +2033,14 @@ var CLF_DOM = (() => {
   /** Bounded editor evidence for a readiness refusal; never include the draft's text. */
   function composerTextDiagnostic(box, raw = editorText(box)) {
     const codepoints = new Map();
-    const nodes = new Set();
     const visit = node => {
       if (node.nodeType === 3) {
         const value = node.nodeValue || '';
         if (!value) return;
-        const parent = node.parentElement;
-        if (parent) {
-          const classes = [...parent.classList].filter(name => /^[a-zA-Z0-9_-]{1,48}$/.test(name)).slice(0, 4);
-          nodes.add(parent.tagName.toLowerCase() + (classes.length ? '.' + classes.join('.') : ''));
-        }
         for (const char of value) {
           const point = char.codePointAt(0);
           if (point !== undefined && /[\u0000-\u001f\u007f-\u009f\u00a0\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/u.test(char)) {
-            const key = 'U+' + point.toString(16).toUpperCase().padStart(4, '0');
+            const key = 'u' + point.toString(16).padStart(4, '0');
             codepoints.set(key, (codepoints.get(key) || 0) + 1);
           }
         }
@@ -2057,18 +2051,15 @@ var CLF_DOM = (() => {
       for (const child of node.childNodes) visit(child);
     };
     if (box) visit(box);
-    const invisible = [...codepoints].slice(0, 12).map(([point, count]) => point + (count > 1 ? 'x' + count : '')).join(',');
-    const carriers = [...nodes].slice(0, 6).join(',');
-    const classes = box ? [...box.classList].filter(name => /^[a-zA-Z0-9_-]{1,48}$/.test(name)).slice(0, 6) : [];
-    const identity = box ? box.tagName.toLowerCase() + (box.id ? '#' + box.id : '') +
-      (classes.length ? '.' + classes.join('.') : '') : 'none';
-    const form = box?.closest('form');
-    const placement = form?.getAttribute('data-composer-placement') || 'unknown';
-    const label = box?.getAttribute('aria-label') || 'none';
-    return 'has-text:length=' + raw.length + ':textContent-length=' + String(box?.textContent || '').length +
-      ':invisible=' + (invisible || 'none') + ':editor=' + identity +
-      ':role=' + (box?.getAttribute('role') || 'none') + ':label=' + label +
-      ':placement=' + placement + ':nodes=' + (carriers || identity);
+    // A Project failure crosses /commands/ack's strict 146-character [a-z0-9:=.-]
+    // diagnostic grammar. Native ids, classes, labels and draft text are not evidence
+    // the bridge needs; they made the old report both invalid and potentially private.
+    const invisible = [...codepoints].slice(0, 2)
+      .map(([point, count]) => point + (count > 1 ? 'x' + Math.min(count, 99) : '')).join('.');
+    const editor = (box?.tagName || 'none').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'none';
+    return 'has-text:length=' + Math.min(raw.length, 999999) +
+      ':textcontent-length=' + Math.min((box?.textContent || '').length, 999999) +
+      ':invisible=' + (invisible || 'none') + ':editor=' + editor;
   }
 
   /**
