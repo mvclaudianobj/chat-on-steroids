@@ -588,6 +588,33 @@ it('shows a pending edit or command, answers exactly that approval and switches 
   await vi.waitFor(() => expect(mode.value).toBe('auto'));
 });
 
+it.each(['codex','claude'] as const)('shows complete suspicious %s action and reserves its confirmation for the trusted preload click',async engine=>{
+  const pending={approvalId:'0f1e2d3c-aaaa-4bbb-8ccc-0123456789ab',turnId:'turn-1',toolCallId:'tool-1',
+    tool:engine==='codex'?'exec_command':'Bash',summary:'Dangerous command',files:[],
+    requestedAt:Date.now(),suspicious:true,suspiciousReason:'destructive',
+    suspiciousAction:JSON.stringify({command:'rm -rf /synthetic/test',cwd:'/synthetic'})};
+  const api=apiMock({apiChatChatSettings:vi.fn(async()=>({ok:true,data:{...view({running:true}),engine,pending,approval:'auto'}})),
+    apiChatApprove:vi.fn()});
+  const chats=createApiChatUi(api,{showTab:vi.fn(),workspace:()=>null,selectedChat:()=>({id:'session-api',conversationId:'cosapi-1',engine})});
+  chats.sync();
+  await vi.waitFor(()=>expect($('apiChatApproval').hidden).toBe(false));
+  const card=$('apiChatApproval');
+  expect(card.textContent).toContain('destructive');
+  expect(card.textContent).toContain('rm -rf /synthetic/test');
+  expect(card.textContent).not.toContain('approve in the original chat');
+  const confirmation=$<HTMLButtonElement>('apiChatSuspiciousConfirm');
+  expect(confirmation.hidden).toBe(false);
+  expect(confirmation.disabled).toBe(false);
+  expect(confirmation.dataset).toMatchObject({sessionId:'session-api',approvalId:pending.approvalId});
+  expect(card.querySelector<HTMLButtonElement>('[data-decision="approve"]')!.disabled).toBe(true);
+  expect(card.querySelector<HTMLButtonElement>('[data-decision="always"]')!.disabled).toBe(true);
+  expect(card.querySelector<HTMLButtonElement>('[data-decision="prefix"]')!.disabled).toBe(true);
+  expect(card.querySelector<HTMLButtonElement>('[data-decision="deny"]')!.disabled).toBe(false);
+  confirmation.click();
+  await Promise.resolve();
+  expect(api.apiChatApprove).not.toHaveBeenCalled();
+});
+
 it('does not promise persistent Always approval on a Claude Code card, including after repaint', async () => {
   const cardRequest = { approvalId: 'abc-123', turnId: 'api-1', toolCallId: 'toolu_1', tool: 'Bash',
     summary: 'echo hi', files: [], requestedAt: 1 };

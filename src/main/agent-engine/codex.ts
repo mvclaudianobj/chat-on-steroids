@@ -36,6 +36,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { logInfo, logWarn } from '../logger.js';
+import { CLI_SUSPICIOUS_NATIVE_PROOF, type CliSuspiciousNativeProof } from './approval.js';
 import { getConfig } from '../config.js';
 import { isCompanyOwnedCodexChat } from '../codex-company-fence.js';
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
@@ -1126,7 +1127,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
     return view(session.id);
   }
 
-  async function approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision): Promise<ApiChatView> {
+  async function approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision, proof?: CliSuspiciousNativeProof): Promise<ApiChatView> {
     const session = await codexSession(sessionId);
     const turn = running.get(session.id);
     const gate = (): ApprovalGate | null => {
@@ -1134,6 +1135,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
       return approvals?.has(approvalId) ? approvals : null;
     };
     if (!gate()) throw new Error('This approval is no longer pending');
+    if (proof === CLI_SUSPICIOUS_NATIVE_PROOF && decision !== 'approve') throw new Error('Only one exact action may be confirmed');
     // Codex's native acceptForSession may outlive this exact command family
     // inside its thread. Both persistent-looking UI choices use our bounded
     // local prefix grant and answer the native request only once.
@@ -1154,7 +1156,7 @@ export function createCodexEngine(options: CodexEngineOptions = {}): CodexEngine
       logInfo(`Codex chat ${session.id}: session-prefix approved ${prefix}`);
       return view(session.id);
     }
-    if (!gate()?.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
+    if (!gate()?.answer(approvalId, decision, proof)) throw new Error('This approval is no longer pending');
     return view(session.id);
   }
 

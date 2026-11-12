@@ -41,6 +41,7 @@ import { normalizeEnvironment } from '../env.js';
 import { logInfo, logWarn } from '../logger.js';
 import { redactSecretText } from '../redaction.js';
 import { suspiciousApprovalReason } from '../approval-suspicious.js';
+import { CLI_SUSPICIOUS_NATIVE_PROOF, type CliSuspiciousNativeProof } from './approval.js';
 import { notifyChanged } from '../session/recorder.js';
 import { bindSessionProject, createSession, getSession, readEvents } from '../session/store.js';
 import { ApprovalGate, argsHash, claudeApprovalDecision, type ApprovalOutcome } from './approval.js';
@@ -1181,7 +1182,7 @@ export class ClaudeEngine implements AgentEngine {
     return true;
   }
 
-  async approve(sessionId: string, approvalId: string, decision: 'approve' | 'deny' | 'always'): Promise<ApiChatView> {
+  async approve(sessionId: string, approvalId: string, decision: 'approve' | 'deny' | 'always', proof?: CliSuspiciousNativeProof): Promise<ApiChatView> {
     const chat = await this.chat(sessionId);
     const turn = this.turns.get(chat.id);
     if (!turn?.gate.has(approvalId)) throw new Error('This approval is no longer pending');
@@ -1199,8 +1200,9 @@ export class ClaudeEngine implements AgentEngine {
       argsHash(original.tool, { tool_use_id: original.toolUseId, input: original.input }) === original.hash
     );
     if (!cardIsCurrent()) throw new Error('This approval is no longer pending');
-    if (turn.gate.view()?.approvalId === approvalId && turn.gate.view()?.suspicious && decision !== 'deny')
-      throw new Error('Suspicious — approve in the original chat');
+    if (turn.gate.view()?.approvalId === approvalId && turn.gate.view()?.suspicious &&
+        (decision !== 'approve' || proof !== CLI_SUSPICIOUS_NATIVE_PROOF) && decision !== 'deny')
+      throw new Error('Suspicious action requires native CEO confirmation');
     if (decision === 'always') {
       const requestId = requestIdForCard!;
       const pending = original!;
@@ -1219,7 +1221,7 @@ export class ClaudeEngine implements AgentEngine {
       }
     }
     if (!cardIsCurrent()) throw new Error('This approval is no longer pending');
-    if (!turn.gate.answer(approvalId, decision)) throw new Error('This approval is no longer pending');
+    if (!turn.gate.answer(approvalId, decision, proof)) throw new Error('This approval is no longer pending');
     return this.view(chat.id);
   }
 

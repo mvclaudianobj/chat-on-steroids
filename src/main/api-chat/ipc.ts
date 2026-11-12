@@ -7,7 +7,8 @@ import { registerMarkspanelProtectedIpc } from '../markspanel-ipc-guard.js';
 import { app, dialog, type BrowserWindow } from 'electron';
 import { z } from 'zod';
 import { markspanelAccessBlocked } from '../markspanel-auth.js';
-import { logWarn } from '../logger.js';
+import { logInfo, logWarn } from '../logger.js';
+import { CLI_SUSPICIOUS_NATIVE_PROOF, CLI_SUSPICIOUS_APPROVAL_TTL_MS } from '../agent-engine/approval.js';
 import { API_CHAT_APPROVAL_MODES, API_CHAT_EFFORTS, CODEX_PERMISSION_MODES, isApiConversationId } from '../../shared/api-chat.js';
 import { AGENT_ENGINE_IDS, AGENT_ENGINE_ROUTES, DEFAULT_AGENT_ENGINE, ROUTED_AGENT_ENGINES } from '../../shared/agent-engine.js';
 import { agentEngine, createAgentChat, engineForChat, listAgentEngines, recoverAgentEngines } from '../agent-engine/registry.js';
@@ -38,6 +39,10 @@ const modelId = z.string().min(1).max(200);
 const sessionId = z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i);
 const engine = z.enum(AGENT_ENGINE_IDS);
 const route = z.enum(AGENT_ENGINE_ROUTES);
+const nativeSuspiciousRequest = z.object({
+  sessionId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i),
+  approvalId: z.string().uuid()
+}).strict();
 
 const request = z.discriminatedUnion('action', [
   z.object({ action: z.literal('status') }).strict(),
@@ -236,6 +241,51 @@ export function registerApiChatIpc(getWindow: () => BrowserWindow | null): void 
   // Goal / Loop / Schedule of API/CLI chats: the `app` driver's tick (resumes after a restart from the durable state).
   automationDriver().startDriver();
   app.on('before-quit', () => automationDriver().stopDriver());
+  // Only the isolated preload's trusted-click listener uses this channel. It is not
+  // exposed through AppApi, ordinary approval IPC, API/MCP, or agent dispatch.
+  registerMarkspanelProtectedIpc('marksApiChat:confirmSuspiciousClick', async (event, raw: unknown) => {
+    try {
+      const target = getWindow();
+      if (!target || target.isDestroyed() || event.sender !== target.webContents ||
+          event.senderFrame !== target.webContents.mainFrame) throw new Error('Window not authorized');
+      const { sessionId: chatId, approvalId } = nativeSuspiciousRequest.parse(raw);
+      const owner = await engineForChat(chatId);
+      if (owner.id !== 'codex' && owner.id !== 'claude') throw new Error('Only CLI chats have this confirmation');
+      const before = (await owner.view(chatId)).pending;
+      if (!before || before.approvalId !== approvalId || !before.suspicious ||
+          !before.suspiciousReason || !before.suspiciousAction ||
+          Date.now() < before.requestedAt ||
+          Date.now() - before.requestedAt >= CLI_SUSPICIOUS_APPROVAL_TTL_MS)
+        throw new Error('This suspicious approval is no longer pending');
+      const result = await dialog.showMessageBox(target, {
+        type: 'warning',
+        title: 'Chat Marks — CLI suspicious action',
+        message: 'Approve this exact suspicious action?',
+        detail: `Reason: ${before.suspiciousReason}\n\nTool: ${before.tool}\nFull command/action:\n${before.suspiciousAction}`,
+        buttons: ['Deny / Cancel', 'Approve (I confirm it is suspicious)'],
+        defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (result.response !== 1 || markspanelAccessBlocked() || target.isDestroyed() ||
+          getWindow() !== target || event.sender !== target.webContents ||
+          event.senderFrame !== target.webContents.mainFrame)
+        throw new Error('Suspicious action was not authorized');
+      const after = (await owner.view(chatId)).pending;
+      if (!after || after.approvalId !== approvalId || after.turnId !== before.turnId ||
+          after.toolCallId !== before.toolCallId || after.requestedAt !== before.requestedAt ||
+          !after.suspicious || after.suspiciousReason !== before.suspiciousReason ||
+          after.suspiciousAction !== before.suspiciousAction ||
+          Date.now() < after.requestedAt ||
+          Date.now() - after.requestedAt >= CLI_SUSPICIOUS_APPROVAL_TTL_MS)
+        throw new Error('This suspicious approval is no longer pending');
+      // The engine rechecks live turn, exact action hash and approval id; the gate
+      // accepts this one-shot proof for 'approve' only. No session grant is created.
+      const updated = await owner.approve(chatId, approvalId, 'approve', CLI_SUSPICIOUS_NATIVE_PROOF);
+      logInfo(`CLI suspicious approval confirmed locally: engine=${owner.id}, session=${chatId}, approvalId=${approvalId}, reason=${before.suspiciousReason}`);
+      return { ok: true, data: updated };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
   registerMarkspanelProtectedIpc('marksApiChat:request', async (event, payload: unknown) => {
     try {
       if (markspanelAccessBlocked()) throw new Error('MarksPanel is signing out');

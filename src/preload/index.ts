@@ -62,6 +62,22 @@ type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
 const call = <T>(channel: string, payload?: unknown): Promise<Reply<T>> =>
   ipcRenderer.invoke(channel, payload) as Promise<Reply<T>>;
 
+// Private preload path: only a real user click on the exact, visible app button
+// can request native confirmation. No AppApi method exposes this operation.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#apiChatSuspiciousConfirm') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const sessionId = button.dataset.sessionId, approvalId = button.dataset.approvalId;
+  if (!sessionId || !approvalId) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('marksApiChat:confirmSuspiciousClick', { sessionId, approvalId })
+    .catch(() => undefined)
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
 export interface SettingsPatch {
   capabilities: Capabilities;
   readOnly: boolean;

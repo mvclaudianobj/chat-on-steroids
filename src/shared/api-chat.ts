@@ -132,6 +132,10 @@ export type ApiChatApprovalDecision = 'approve' | 'deny' | 'always' | 'prefix';
 export interface ApiChatPendingApproval {
   /** Main-process risk veto: approval only in the originating native CLI chat. */
   suspicious?: boolean;
+  /** Main's risk classifier, so the CEO sees why this specific action was held. */
+  suspiciousReason?: string;
+  /** Complete canonical action; shown before any exceptional native confirmation. */
+  suspiciousAction?: string;
   approvalId: string;
   turnId: string;
   toolCallId: string;

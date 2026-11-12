@@ -16,6 +16,7 @@ import type {
   ApiChatApprovalDecision, ApiChatApprovalMode, ApiChatEffort, ApiChatModel, ApiChatView, ApiModelModality, CodexPermissionMode
 } from '../../shared/api-chat.js';
 import type { TurnOutcome } from '../../shared/session.js';
+import type { CliSuspiciousNativeProof } from './approval.js';
 
 export interface EngineModelQuery {
   query?: string;
@@ -92,7 +93,7 @@ export interface AgentEngine {
   compact?(sessionId: string): Promise<{ turnId: string }>;
   /** False when no turn of that chat runs in this process. */
   stop(sessionId: string): Promise<boolean>;
-  approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision): Promise<ApiChatView>;
+  approve(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision, proof?: CliSuspiciousNativeProof): Promise<ApiChatView>;
   setChatSettings(sessionId: string, patch: EngineChatSettingsPatch): Promise<ApiChatView>;
   /** Startup: close what the previous process left open. Sends wait for it. */
   recover(): Promise<void>;

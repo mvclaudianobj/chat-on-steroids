@@ -262,8 +262,14 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   const alwaysAnswer = answer('always', () => t('Approve and don\'t ask again in this chat'));
   const prefixAnswer = answer('prefix', () => t('Approve this command family for the session'));
   const denyAnswer = answer('deny', () => t('Deny'));
+  const suspiciousConfirm = document.createElement('button');
+  suspiciousConfirm.id = 'apiChatSuspiciousConfirm';
+  suspiciousConfirm.type = 'button';
+  suspiciousConfirm.className = 'primary';
+  ui(suspiciousConfirm, 'textContent', () => t('Approve (I confirm it is suspicious)'));
+  suspiciousConfirm.hidden = true;
   alwaysAnswer.addEventListener('click', event => { if (engineOf() === 'claude') { event.stopImmediatePropagation(); event.preventDefault(); } }, { capture: true });
-  actions.append(answer('approve', () => t('Approve'), true), denyAnswer, alwaysAnswer, prefixAnswer);
+  actions.append(answer('approve', () => t('Approve'), true), denyAnswer, alwaysAnswer, prefixAnswer, suspiciousConfirm);
   const revokePrefixes = document.createElement('button');
   revokePrefixes.id = 'apiChatRevokeCodexPrefixes';
   revokePrefixes.type = 'button';
@@ -853,18 +859,25 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
 
   function paintApproval(pending: ApiChatView['pending'] | null): void {
     card.hidden = !pending;
-    if (!pending) { delete card.dataset.approvalId; return; }
+    if (!pending) { delete card.dataset.approvalId; delete suspiciousConfirm.dataset.approvalId; delete suspiciousConfirm.dataset.sessionId; return; }
     card.dataset.approvalId = pending.approvalId;
     cardTool.textContent = pending.tool;
     cardSummary.textContent = pending.summary;
     cardFiles.replaceChildren(...pending.files.map(file => Object.assign(document.createElement('li'), { textContent: file })));
     cardFiles.hidden = !pending.files.length;
     cardSummary.textContent = pending.suspicious
-      ? `${pending.summary}\n${t('Suspicious — approve in the original chat. Remote and automatic approval are blocked.')}`
+      ? `${t('Suspicious action requires explicit confirmation in this app.')}\n${t('Reason')}: ${pending.suspiciousReason ?? t('Suspicious action')}\n${t('Full command/action')}:\n${pending.suspiciousAction ?? pending.summary}`
       : pending.summary;
+    const cliSuspect = !!pending.suspicious && (engineOf() === 'codex' || engineOf() === 'claude');
+    suspiciousConfirm.hidden = !cliSuspect;
+    suspiciousConfirm.dataset.sessionId = shownFor ?? '';
+    suspiciousConfirm.dataset.approvalId = pending.approvalId;
+    suspiciousConfirm.disabled = answering || !shownFor || !pending.suspiciousAction ||
+      Date.now() < pending.requestedAt || Date.now() - pending.requestedAt >= 5 * 60 * 1000;
     prefixAnswer.title = pending.codexPrefix ? `Somente nesta sessão: ${pending.codexPrefix}` : '';
     for (const button of actions.querySelectorAll('button')) {
       const action = (button as HTMLButtonElement);
+      if (action === suspiciousConfirm) continue;
       action.disabled = answering || !!pending.suspicious && action !== denyAnswer;
     }
   }

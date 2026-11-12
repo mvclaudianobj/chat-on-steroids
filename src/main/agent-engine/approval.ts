@@ -11,6 +11,11 @@ import { suspiciousApprovalReason } from '../approval-suspicious.js';
 
 const MAX_SUMMARY_CHARS = 600;
 const MAX_FILES = 20;
+const MAX_NATIVE_REVIEW_CHARS = 64 * 1024;
+export const CLI_SUSPICIOUS_APPROVAL_TTL_MS = 5 * 60 * 1000;
+/** Internal main-process proof. Normal API/IPC approvals cannot supply this symbol. */
+export const CLI_SUSPICIOUS_NATIVE_PROOF = Symbol('cli-suspicious-native-proof');
+export type CliSuspiciousNativeProof = typeof CLI_SUSPICIOUS_NATIVE_PROOF;
 
 /** The user's answer, `stop` when the turn ended first, `resolved` when the engine settled it elsewhere (its own TUI). */
 export type ApprovalOutcome = ApiChatApprovalDecision | 'stop' | 'resolved';
@@ -75,11 +80,14 @@ export class ApprovalGate {
     if (duplicate) duplicate.resolve('resolved');
     let settle!: (outcome: ApprovalOutcome) => void;
     const pending = new Promise<ApprovalOutcome>(resolve => { settle = resolve; });
+    const actionJson = canonicalJson(input.action);
+    const reason = suspiciousApprovalReason(`${input.tool}\n${input.summary}\n${actionJson}`);
     const entry: Entry = {
       view: {
         approvalId: randomUUID(), turnId: input.turnId, toolCallId: input.toolCallId, tool: input.tool,
         summary: clip(input.summary, MAX_SUMMARY_CHARS), files: (input.files ?? []).slice(0, MAX_FILES).map(file => clip(file, 300)),
-        suspicious: !!suspiciousApprovalReason(`${input.tool}\n${input.summary}\n${canonicalJson(input.action)}`),
+        suspicious: !!reason,
+        ...(reason ? { suspiciousReason: reason, ...(actionJson.length <= MAX_NATIVE_REVIEW_CHARS ? { suspiciousAction: actionJson } : {}) } : {}),
         requestedAt: now
       },
       hash, identity, pending,
@@ -88,7 +96,7 @@ export class ApprovalGate {
         const index = this.entries.indexOf(entry);
         if (index < 0) return;
         this.entries.splice(index, 1);
-        if (outcome === 'approve' || outcome === 'deny' || outcome === 'always' || outcome === 'prefix') {
+        if (outcome === 'deny' || (!entry.view.suspicious && (outcome === 'approve' || outcome === 'always' || outcome === 'prefix'))) {
           // An engine's retry of the *same* request gets the explicit answer. Never
           // reuse it for a new toolCallId, turn, or changed action.
           this.decided.delete(identity);
@@ -120,10 +128,12 @@ export class ApprovalGate {
   }
 
   /** Answers only that exact id; a stale, answered or unknown id answers false. */
-  answer(approvalId: string, decision: ApiChatApprovalDecision): boolean {
+  answer(approvalId: string, decision: ApiChatApprovalDecision, proof?: CliSuspiciousNativeProof): boolean {
     const entry = this.entries.find(item => item.view.approvalId === approvalId);
     if (!entry) return false;
-    if (entry.view.suspicious && decision !== 'deny') return false;
+    if (entry.view.suspicious && decision !== 'deny' &&
+      (decision !== 'approve' || proof !== CLI_SUSPICIOUS_NATIVE_PROOF ||
+        Date.now() < entry.view.requestedAt || Date.now() - entry.view.requestedAt >= CLI_SUSPICIOUS_APPROVAL_TTL_MS)) return false;
     entry.resolve(decision);
     return true;
   }
