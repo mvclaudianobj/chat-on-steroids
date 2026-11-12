@@ -6367,5 +6367,18 @@
   "General conversation, summarization and classification at modest context sizes.": "Conversas gerais, resumos e classificação com contextos moderados.",
   "Code completion and lightweight assistance; large codebases need stronger models.": "Conclusão de código e ajuda leve; bases de código grandes exigem modelos mais fortes.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Experiências leves de raciocínio; não confie nele para verificações complexas.",
-  "Short classification and extraction; not a reliable autonomous tool operator.": "Classificação e extração curtas; não é um operador autónomo de ferramentas fiável."
+  "Short classification and extraction; not a reliable autonomous tool operator.": "Classificação e extração curtas; não é um operador autónomo de ferramentas fiável.",
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — resolver ticket antigo (CEO)",
+  "Close this ticket without knowing whether ChatGPT received the brief?": "Fechar este ticket sem saber se o ChatGPT recebeu o resumo?",
+  "Session": "Sessão",
+  "Source conversation": "Conversa de origem",
+  "Ticket": "Ticket",
+  "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "Estado: claimed / dispatched-unresolved. Não há prova do resultado do envio.",
+  "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RISCO: o resumo pode já estar numa nova conversa do ChatGPT. Reenviá-lo pode duplicar o trabalho.",
+  "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Esta ação preserva o resumo, regista \"envio não confirmado\" e NÃO autoriza o reenvio automático.",
+  "Keep blocked": "Manter bloqueado",
+  "Close (I accept the risk)": "Fechar (aceito o risco)",
+  "Resolve old ticket (CEO)": "Resolver ticket antigo (CEO)",
+  "Ticket closed: send unconfirmed; brief preserved.": "Ticket fechado: envio não confirmado; resumo preservado.",
+  "Ticket kept: no change was authorized.": "Ticket mantido: não foi autorizada qualquer alteração."
 }

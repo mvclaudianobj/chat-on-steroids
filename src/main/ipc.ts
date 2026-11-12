@@ -942,16 +942,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!source || source.conversationId !== before.from || ownerFrame(event) !== owner)
       return { ok: false, error: 'Sessão alterada' };
     const decision = await dialog.showMessageBox(owner, {
-      type: 'warning', title: 'Chat Marks — resolver ticket antigo (CEO)',
-      message: 'Encerrar este ticket sem esclarecer se o ChatGPT recebeu o briefing?',
+      type: 'warning', title: mainText('Chat Marks — resolve old ticket (CEO)'),
+      message: mainText('Close this ticket without knowing whether ChatGPT received the brief?'),
       detail: [
-        `Sessão: ${id}`, `Conversa de origem: ${before.from}`,
-        `Ticket: ${before.token.slice(0, 12)}…`,
-        'Estado: claimed / dispatched-unresolved. Não existe prova do resultado do Send.',
-        'RISCO: o briefing pode estar num chat novo do ChatGPT. Um novo envio poderia duplicar o trabalho.',
-        'Esta ação preserva o briefing, registra "envio não esclarecido" e NÃO autoriza reenvio automático.'
+        `${mainText('Session')}: ${id}`, `${mainText('Source conversation')}: ${before.from}`,
+        `${mainText('Ticket')}: ${before.token.slice(0, 12)}…`,
+        mainText('State: claimed / dispatched-unresolved. There is no proof of the Send result.'),
+        mainText('RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.'),
+        mainText('This action preserves the brief, records "send unconfirmed" and does NOT authorize automatic resend.')
       ].join('\n'),
-      buttons: ['Manter bloqueado', 'Encerrar (assumo o risco)'],
+      buttons: [mainText('Keep blocked'), mainText('Close (I accept the risk)')],
       defaultId: 0, cancelId: 0, noLink: true
     });
     if (decision.response !== 1 || ownerFrame(event) !== owner)

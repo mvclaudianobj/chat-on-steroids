@@ -6193,5 +6193,18 @@
   "General conversation, summarization and classification at modest context sizes.": "일반 대화, 요약 및 적당한 문맥 길이의 분류에 적합합니다.",
   "Code completion and lightweight assistance; large codebases need stronger models.": "코드 완성과 가벼운 지원용입니다. 대형 코드베이스에는 더 강력한 모델이 필요합니다.",
   "Light reasoning experiments; do not rely on it for complex verification.": "가벼운 추론 실험용입니다. 복잡한 검증에 의존하지 마세요.",
-  "Short classification and extraction; not a reliable autonomous tool operator.": "짧은 분류와 추출용입니다. 자율 도구 운영에는 적합하지 않습니다."
+  "Short classification and extraction; not a reliable autonomous tool operator.": "짧은 분류와 추출용입니다. 자율 도구 운영에는 적합하지 않습니다.",
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 오래된 티켓 해결(CEO)",
+  "Close this ticket without knowing whether ChatGPT received the brief?": "ChatGPT가 인계 요약을 받았는지 모르는 상태에서 이 티켓을 닫을까요?",
+  "Session": "세션",
+  "Source conversation": "원본 대화",
+  "Ticket": "티켓",
+  "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "상태: claimed / dispatched-unresolved. 전송 결과를 확인할 증거가 없습니다.",
+  "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "위험: 인계 요약이 새 ChatGPT 채팅에 있을 수 있습니다. 다시 보내면 작업이 중복될 수 있습니다.",
+  "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "이 작업은 인계 요약을 보존하고 \"전송 확인 안 됨\"을 기록하며 자동 재전송을 허용하지 않습니다.",
+  "Keep blocked": "차단 유지",
+  "Close (I accept the risk)": "닫기(위험 감수)",
+  "Resolve old ticket (CEO)": "오래된 티켓 해결(CEO)",
+  "Ticket closed: send unconfirmed; brief preserved.": "티켓 닫힘: 전송 미확인, 인계 요약 보존됨.",
+  "Ticket kept: no change was authorized.": "티켓 유지: 변경이 승인되지 않았습니다."
 }

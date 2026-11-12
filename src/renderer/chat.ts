@@ -11138,8 +11138,8 @@ export function initChat(next: Deps): void {
   // mutation is inaccessible from the renderer/AppApi and requires isTrusted.
   $('resolveUncertainResume').addEventListener('uncertain-resume-resolution', event => {
     const ok = (event as CustomEvent<{ ok: boolean }>).detail?.ok === true;
-    toast(ok ? 'Ticket encerrado: envio não esclarecido; briefing preservado.' :
-      'Ticket mantido: nenhuma alteração foi autorizada.');
+    toast(ok ? t('Ticket closed: send unconfirmed; brief preserved.') :
+      t('Ticket kept: no change was authorized.'));
     void refreshSessionControls();
   });
   const appendImages = (owner: ComposerDraftOwner, chosen: InputAttachment[] | null | undefined): boolean => {

@@ -6367,5 +6367,18 @@
   "General conversation, summarization and classification at modest context sizes.": "Discussion générale, résumés et classification avec un contexte modéré.",
   "Code completion and lightweight assistance; large codebases need stronger models.": "Complétion de code et aide légère ; les grands projets exigent des modèles plus puissants.",
   "Light reasoning experiments; do not rely on it for complex verification.": "Expériences simples de raisonnement ; ne pas compter dessus pour des vérifications complexes.",
-  "Short classification and extraction; not a reliable autonomous tool operator.": "Classification et extraction courtes ; pas fiable pour piloter des outils de façon autonome."
+  "Short classification and extraction; not a reliable autonomous tool operator.": "Classification et extraction courtes ; pas fiable pour piloter des outils de façon autonome.",
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — résoudre un ancien ticket (PDG)",
+  "Close this ticket without knowing whether ChatGPT received the brief?": "Fermer ce ticket sans savoir si ChatGPT a reçu le résumé ?",
+  "Session": "Session",
+  "Source conversation": "Conversation source",
+  "Ticket": "Ticket",
+  "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "État : claimed / dispatched-unresolved. Aucune preuve du résultat de l’envoi.",
+  "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "RISQUE : le résumé est peut-être déjà dans un nouveau chat ChatGPT. Un renvoi pourrait dupliquer le travail.",
+  "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "Cette action conserve le résumé, note « envoi non confirmé » et N’autorise PAS le renvoi automatique.",
+  "Keep blocked": "Garder bloqué",
+  "Close (I accept the risk)": "Fermer (j’accepte le risque)",
+  "Resolve old ticket (CEO)": "Résoudre un ancien ticket (PDG)",
+  "Ticket closed: send unconfirmed; brief preserved.": "Ticket fermé : envoi non confirmé ; résumé conservé.",
+  "Ticket kept: no change was authorized.": "Ticket conservé : aucune modification autorisée."
 }

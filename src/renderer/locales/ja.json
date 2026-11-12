@@ -6193,5 +6193,18 @@
   "General conversation, summarization and classification at modest context sizes.": "一般的な会話、要約、適度なコンテキストでの分類向け。",
   "Code completion and lightweight assistance; large codebases need stronger models.": "コード補完と軽い支援向け。大規模コードにはより強力なモデルが必要です。",
   "Light reasoning experiments; do not rely on it for complex verification.": "簡単な推論実験向け。複雑な検証には使用しないでください。",
-  "Short classification and extraction; not a reliable autonomous tool operator.": "短い分類と抽出向け。自律的なツール操作には適していません。"
+  "Short classification and extraction; not a reliable autonomous tool operator.": "短い分類と抽出向け。自律的なツール操作には適していません。",
+  "Chat Marks — resolve old ticket (CEO)": "Chat Marks — 古いチケットを解決（CEO）",
+  "Close this ticket without knowing whether ChatGPT received the brief?": "ChatGPTが引き継ぎ文を受信したか不明なまま、このチケットを閉じますか？",
+  "Session": "セッション",
+  "Source conversation": "元の会話",
+  "Ticket": "チケット",
+  "State: claimed / dispatched-unresolved. There is no proof of the Send result.": "状態: claimed / dispatched-unresolved。送信結果を確認できていません。",
+  "RISK: the brief may already be in a new ChatGPT chat. Sending it again could duplicate the work.": "危険: 引き継ぎ文は新しいChatGPTチャットにある可能性があります。再送すると作業が重複します。",
+  "This action preserves the brief, records \"send unconfirmed\" and does NOT authorize automatic resend.": "引き継ぎ文を保持し「送信未確認」と記録します。自動再送は許可しません。",
+  "Keep blocked": "ブロックを維持",
+  "Close (I accept the risk)": "閉じる（リスクを承諾）",
+  "Resolve old ticket (CEO)": "古いチケットを解決（CEO）",
+  "Ticket closed: send unconfirmed; brief preserved.": "チケットを終了: 送信未確認。引き継ぎ文は保持しました。",
+  "Ticket kept: no change was authorized.": "チケットを維持: 変更は承認されませんでした。"
 }

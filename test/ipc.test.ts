@@ -1034,7 +1034,7 @@ it('requires isolated-frame native CEO consent before closing one old ambiguous 
     };
     expect(params.detail).toContain(source.id);
     expect(params.detail).toContain('dispatched-unresolved');
-    expect(params.detail).toContain('duplicar');
+    expect(params.detail).toContain('duplicate');
     expect(params.defaultId).toBe(0);
     expect(params.cancelId).toBe(0);
     expect(tx.continuationByToken(ticket.token)).toMatchObject({ state: 'aborted',
