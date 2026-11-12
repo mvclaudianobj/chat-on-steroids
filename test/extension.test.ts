@@ -5781,8 +5781,88 @@ describe('extension observation journal', () => {
 
     await worker.send({ type: 'events', entries });
     const gaps = journalOf(session).filter((entry) => entry.gap === true && entry.event.kind === 'chat_error');
-    expect(gaps.some((entry) => entry.conversationId === chatA && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
-    expect(gaps.some((entry) => entry.conversationId === chatB && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
+    expect(gaps.some((entry) => entry.conversationId === chatA &&
+      /Foram perdidas \d+ observações.*incluindo 0 respostas finais.*histórico pode estar incompleto/.test(entry.event.text))).toBe(true);
+    expect(gaps.some((entry) => entry.conversationId === chatB &&
+      /Foram perdidas \d+ observações.*incluindo 0 respostas finais.*histórico pode estar incompleto/.test(entry.event.text))).toBe(true);
+  });
+
+  it('compacts streaming revisions by exact route/message ID and preserves final on MV3 restart', async () => {
+    const local = new FakeStorageArea(), session = new FakeStorageArea();
+    const worker = loadWorker({ local, session });
+    const chatA = 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111';
+    const chatB = 'aaaaaaaa-bbbb-4ccc-8ddd-222222222222';
+    const entries = [
+      ...Array.from({ length: 4500 }, (_, i) => ({
+        conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
+          time: Date.now(), text: `progress ${i}`, state: 'streaming' }
+      })),
+      { conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
+        time: Date.now(), text: 'FIM 🧠', state: 'final', final: true } },
+      { conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
+        time: Date.now(), text: 'late partial', state: 'streaming' } },
+      { conversationId: chatA, event: { kind: 'user_message', messageId: 'human-id',
+        time: Date.now(), text: 'user instruction' } },
+      { conversationId: chatB, event: { kind: 'assistant_message', messageId: 'same-native-id',
+        time: Date.now(), text: 'independent', state: 'final', final: true } }
+    ];
+    await worker.send({ type: 'events', entries });
+    const journal = journalOf(session);
+    expect(journal).toHaveLength(3);
+    expect(journal.filter(row => row.conversationId === chatA && row.event.messageId === 'same-native-id'))
+      .toMatchObject([{ event: { text: 'FIM 🧠', final: true } }]);
+    expect(journal.some(row => row.conversationId === chatA && row.event.messageId === 'human-id')).toBe(true);
+    expect(journal.some(row => row.conversationId === chatB && row.event.messageId === 'same-native-id')).toBe(true);
+    const rebooted = loadWorker({ local, session });
+    expect(rebooted).toBeDefined();
+    await rebooted.send({ type: 'events', entries: [] });
+    expect(journalOf(session)).toEqual(journal);
+    expect(Buffer.byteLength(JSON.stringify(journal), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
+  });
+
+  it('retains final answers over progress under UTF-8 saturation, and states any unavoidable loss', async () => {
+    const local = new FakeStorageArea(), session = new FakeStorageArea();
+    const worker = loadWorker({ local, session });
+    const chat = 'ffffffff-1111-4111-8111-111111111111';
+    const final = { conversationId: chat, event: { kind: 'assistant_message',
+      messageId: 'valuable-final', state: 'final', final: true, time: Date.now(),
+      text: '🧠 Resposta definitiva' } };
+    const user = { conversationId: chat, event: { kind: 'user_message',
+      messageId: 'valuable-user', time: Date.now(), text: 'Pergunta do CEO' } };
+    const progress = Array.from({ length: 1500 }, (_, i) => ({ conversationId: chat,
+      event: { kind: 'progress', text: `${i}` + '🧠'.repeat(900), time: Date.now() } }));
+    await worker.send({ type: 'events', entries: [final, user, ...progress] });
+    let stored = journalOf(session);
+    expect(stored.some(row => row.event.messageId === 'valuable-final' && row.event.final === true)).toBe(true);
+    expect(stored.some(row => row.event.messageId === 'valuable-user')).toBe(true);
+    expect(stored.some(row => row.gap === true)).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(stored), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
+    const rebooted = loadWorker({ local, session });
+    expect(rebooted).toBeDefined();
+    await rebooted.send({ type: 'events', entries: [] });
+    stored = journalOf(session);
+    expect(stored.some(row => row.event.messageId === 'valuable-final' && row.event.final === true)).toBe(true);
+    expect(stored.some(row => row.gap === true)).toBe(true);
+  });
+
+  it('counts final answers explicitly in a pt-BR gap if only finals remain under a hard quota', async () => {
+    const local = new FakeStorageArea(), session = new FakeStorageArea();
+    const worker = loadWorker({ local, session });
+    const chat = 'ffffffff-1111-4111-8111-222222222222';
+    const entries = Array.from({ length: 4250 }, (_, i) => ({
+      conversationId: chat,
+      event: { kind: 'assistant_message', state: 'final', final: true,
+        messageId: `native-answer-${i}`, time: Date.now(), text: `resposta ${i}` }
+    }));
+    await worker.send({ type: 'events', entries });
+    const stored = journalOf(session);
+    const gap = stored.find(row => row.gap && row.conversationId === chat &&
+      row.event.kind === 'chat_error');
+    expect(gap).toBeDefined();
+    expect(gap.event.text).toMatch(/Foram perdidas \d+ observações.*incluindo [1-9]\d* respostas finais/);
+    expect(gap.event.text).toContain('O histórico pode estar incompleto');
+    expect(stored.length).toBeLessThanOrEqual(4000);
+    expect(Buffer.byteLength(JSON.stringify(stored), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
   });
 
   it('stays inside the journal byte budget under large observations', async () => {

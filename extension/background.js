@@ -600,6 +600,29 @@ function persistJournal() {
  * be inferred from what surrounds them. A user message cannot be inferred from anything.
  */
 const ESSENTIAL = new Set(['user_message', 'assistant_message', 'chat_error', 'turn_start', 'turn_end']);
+const finalAnswer = entry => entry?.event?.kind === 'assistant_message' &&
+  (entry.event.final === true || entry.event.state === 'final');
+const assistantVersion = entry => entry?.event?.kind === 'assistant_message' &&
+  typeof entry.event.messageId === 'string' && entry.event.messageId.length > 0;
+
+/** Keep the last native observation for each message, but never downgrade a
+ * final answer to a streaming fragment. In-flight rows are immutable: their
+ * exact objects are the transport's successful-ACK removal fence. */
+function compactAssistantVersions() {
+  const seen = new Map();
+  for (let i = journal.length - 1; i >= 0; i--) {
+    const entry = journal[i];
+    if (!assistantVersion(entry) || journalInFlight.has(entry.conversationId)) continue;
+    const key = JSON.stringify([routeKey(entry), entry.event.messageId]);
+    const newer = seen.get(key);
+    if (!newer) { seen.set(key, entry); continue; }
+    if (finalAnswer(entry) && !finalAnswer(newer)) {
+      const newestIndex = journal.indexOf(newer);
+      if (newestIndex >= 0) journal.splice(newestIndex, 1);
+      seen.set(key, entry);
+    } else journal.splice(i, 1);
+  }
+}
 
 /**
  * Cached per-entry serialised size, kept out-of-band so measuring an entry does not
@@ -679,13 +702,25 @@ function gapEntry(source, kind, text) {
  * used when Chrome has already refused a write and the estimate is evidently optimistic.
  */
 function makeRoom(tighten = false) {
+  compactAssistantVersions();
   const countCap = tighten ? Math.floor(MAX_JOURNAL * 0.75) : MAX_JOURNAL;
   const byteCap = tighten ? Math.floor(MAX_JOURNAL_BYTES * 0.75) : MAX_JOURNAL_BYTES;
+  // The other half of the journal is reserved for user messages, final
+  // answers and explicit loss markers. This is a soft cap on disposable rows,
+  // not an increase in Chrome's hard storage quota.
+  const progressCountCap = Math.floor(countCap / 2);
+  const progressByteCap = Math.floor(byteCap / 2);
   // Measure once. sizeOf() is cached, but summing all 4,000 retained entries on every
   // discarded row still made quota compaction quadratic under a long outage.
   let bytes = totalBytes();
   const fits = () => journal.length <= countCap && bytes <= byteCap;
-  if (fits()) return;
+  const disposable = () => journal.filter(entry => !entry.gap && !ESSENTIAL.has(entry.event.kind));
+  const progressFits = () => {
+    const items = disposable();
+    return items.length <= progressCountCap &&
+      items.reduce((sum, row) => sum + sizeOf(row) + 1, 0) <= progressByteCap;
+  };
+  if (fits() && progressFits()) return;
 
   const removeAt = (index) => {
     const before = journal.length;
@@ -712,7 +747,7 @@ function makeRoom(tighten = false) {
   // so pressure can never make the algorithm delete its own evidence of what was lost.
   const progressGaps = new Map();
   let progressAt = 0;
-  while (!fits()) {
+  while (!fits() || !progressFits()) {
     while (
       progressAt < journal.length &&
       (journal[progressAt].gap || ESSENTIAL.has(journal[progressAt].event.kind))
@@ -743,29 +778,38 @@ function makeRoom(tighten = false) {
   // marker naming exactly what kinds disappeared. As above, the marker is present while
   // trimming, which guarantees the final journal is genuinely inside both caps.
   const lossGaps = new Map();
-  let lossAt = 0;
+  // Priority: obsolete/streaming assistant snapshots first, then structural
+  // markers, then authored user messages; final assistant messages are last.
+  // A final may still be lost if the bounded budget genuinely cannot hold it.
+  const lossPriority = entry => entry.event.kind === 'assistant_message'
+    ? (finalAnswer(entry) ? 3 : 0)
+    : entry.event.kind === 'user_message' ? 2 : 1;
   while (!fits()) {
-    while (lossAt < journal.length && journal[lossAt].gap) lossAt++;
-    if (lossAt >= journal.length) break;
-    const index = lossAt;
+    let index = -1, rank = Infinity;
+    for (let i = 0; i < journal.length; i++) {
+      if (journal[i].gap) continue;
+      const current = lossPriority(journal[i]);
+      if (current < rank) { index = i; rank = current; if (rank === 0) break; }
+    }
+    if (index < 0) break;
     const entry = removeAt(index);
     if (!entry) break;
     const key = routeKey(entry);
     let bucket = lossGaps.get(key);
     if (!bucket) {
-      bucket = { gap: gapEntry(entry, 'chat_error', ''), lost: 0, counts: {} };
+      bucket = { gap: gapEntry(entry, 'chat_error', ''), lost: 0, finals: 0, counts: {} };
       lossGaps.set(key, bucket);
       insertAt(index, bucket.gap);
-      lossAt = index + 1;
     }
     bucket.lost++;
+    if (finalAnswer(entry)) bucket.finals++;
     bucket.counts[entry.event.kind] = (bucket.counts[entry.event.kind] || 0) + 1;
     const detail = Object.entries(bucket.counts)
       .map(([kind, count]) => `${count} ${kind}`)
       .join(', ');
     setGapText(
       bucket.gap,
-      `⚠ ${bucket.lost} observation(s) (${detail}) were lost in the browser before the app accepted them: the local journal hit its storage limit while the app was unreachable. This part of the history is incomplete.`
+      `⚠ O aplicativo ficou indisponível e o navegador atingiu o limite de registros. Foram perdidas ${bucket.lost} observações (${detail}), incluindo ${bucket.finals} respostas finais. O histórico pode estar incompleto.`
     );
   }
 }
@@ -773,7 +817,7 @@ function makeRoom(tighten = false) {
 function enqueue(entries) {
   for (const entry of entries) {
     if (!entry || !entry.event || typeof entry.event.kind !== 'string') continue;
-    journal.push({
+    const row = {
       conversationId: typeof entry.conversationId === 'string' ? entry.conversationId : null,
       // Observations made before ChatGPT has assigned a conversation id are held under
       // the tab that saw them; bindProvisional() renames them once the id exists.
@@ -784,7 +828,19 @@ function enqueue(entries) {
       // CoS project linked to it. Read from the tab's URL here, never from the page's report.
       chatgptProject: typeof entry.chatgptProject === 'string' && CHATGPT_PROJECT_ID.test(entry.chatgptProject) ? entry.chatgptProject : null,
       event: entry.event
-    });
+    };
+    // Drop prior unsent streaming snapshots with identical native message ID.
+    // Preserve the observed final even when a late partial revision arrives.
+    if (assistantVersion(row) && !journalInFlight.has(row.conversationId)) {
+      const same = journal.findIndex(held => !held.gap && assistantVersion(held) &&
+        !journalInFlight.has(held.conversationId) && routeKey(held) === routeKey(row) &&
+        held.event.messageId === row.event.messageId);
+      if (same >= 0) {
+        if (finalAnswer(journal[same]) && !finalAnswer(row)) continue;
+        journal.splice(same, 1);
+      }
+    }
+    journal.push(row);
   }
   makeRoom();
 }
