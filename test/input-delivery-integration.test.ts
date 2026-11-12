@@ -39,6 +39,7 @@ const { initDurableStore, flushDurable, resetDurableForTests, writeDurableNow } 
 const { createSession, getSession, rebindSession, initSessionStore, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 const { registerIpc } = await import('../src/main/ipc.js');
 const { bridgePort, startBridge, stopBridge, stopRecoverySweepTimerForTests } = await import('../src/main/bridge.js');
+const { historyGovernor } = await import('../src/main/history-governor.js');
 const input = await import('../src/main/session/input.js');
 const logger = await import('../src/main/logger.js');
 const goal = await import('../src/main/goal.js');
@@ -68,6 +69,10 @@ beforeAll(async () => {
   bearer = paired.body.token;
 });
 beforeEach(async () => {
+  // This suite keeps one bridge process alive for 343 cases. The product's
+  // shared governor is module-scoped; each fixture must start with its own
+  // admission budget, without changing the tests' real recovery deadlines.
+  historyGovernor.resetForTests();
   await writeDurableNow('session-input', []);
   await writeDurableNow('plugin-refresh', []);
   goal.resetGoalStateForTests(); input.resetInputForTests(); pushed.mockClear();

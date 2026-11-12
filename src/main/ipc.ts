@@ -188,6 +188,7 @@ import {
   browserPickupContext
 } from './bridge.js';
 import { automaticClosedTabCounts } from './bridge.js';
+import { forgetHistoryGovernorConversation } from './bridge.js';
 import { closeHeaviestIdleTab, collectPerfSnapshot } from './perf-panel.js';
 import { throttleLeadingTrailing } from './push-throttle.js';
 import { automaticallyClosedConversation, releaseAutomaticallyClosedConversation } from './bridge.js';
@@ -874,6 +875,10 @@ export async function deleteRecordedSession(id: string): Promise<boolean> {
       ...(summary.conversationId ? [summary.conversationId] : []), ...(summary.chatIds ?? [])
     ])]);
     await deleteSession(id);
+    if (summary?.conversationId) {
+      for (const conversationId of new Set([summary.conversationId, ...(summary.chatIds ?? [])]))
+        forgetHistoryGovernorConversation(conversationId);
+    }
     // The ledger goes only after the session did; serialized updates keep a queued turn write
     // from restoring a stale entry.
     if (summary && isApiConversationId(summary.conversationId)) { await forgetChatRecord(id); await automationDriver().forget(id).catch(() => undefined); }

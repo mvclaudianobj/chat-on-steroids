@@ -4160,7 +4160,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const entry = continuationByToken(marker.token);
         const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === marker.token);
         if (resume) retire(resume, 'the recorded replacement message committed the continuation');
-        if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId);
+        if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId, entry.from);
         noticeMarkedReplacement(id, marker.token, 'committed from the durable journal');
         break;
       }
@@ -5267,7 +5267,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         (candidate) => candidate.spec.type === 'resume' && candidate.spec.token === checkpointToken
       );
       if (command) retire(command, 'the marked replacement message committed the continuation');
-      if (result.status === 'committed') armResumedChat(entry.sessionId, result.conversationId);
+      if (result.status === 'committed') armResumedChat(entry.sessionId, result.conversationId, entry.from);
       noticeMarkedReplacement(id, checkpointToken, 'committed');
       return json(
         res,
@@ -6505,7 +6505,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             completedAt: Date.now()
           };
         } else {
-          if (result.status === 'committed') armResumedChat(command.spec.sessionId, result.conversationId);
+          if (result.status === 'committed') armResumedChat(command.spec.sessionId, result.conversationId,
+            continuationByToken(command.spec.token)?.from);
           receipt = {
             id,
             client: client || command.owner,
@@ -9342,7 +9343,11 @@ async function fileSilenceInputTicket(conversationId: string, now: number, liste
  * failing any sign of life at all, what hands it silence's one reload. B's first attributed
  * call or observed turn takes over the clock exactly as for any working chat.
  */
-function armResumedChat(sessionId: string, conversationId: string): void {
+function armResumedChat(sessionId: string, conversationId: string, from?: string): void {
+  // A->B is authoritative only after a committed continuation. Retire A's
+  // per-conversation rate-limit hold/flight when the account/session moves;
+  // never reset the shared bucket, which still protects the provider.
+  if (from && from !== conversationId) historyGovernor.forget(from);
   grantActivity(conversationId, sessionId);
   logInfo(`bridge: resumed chat ${conversationId} armed — expecting its first attributed call`);
 }
@@ -9373,6 +9378,12 @@ function endActivity(conversationId: string): void {
 function forgetActivity(conversationId: string): void {
   activeUntil.delete(conversationId);
   armSilenceSweep();
+}
+
+/** Explicit session deletion retires only that conversation's governor state.
+ * It must not refill the shared budget or release other accounts' holds. */
+export function forgetHistoryGovernorConversation(conversationId: string): void {
+  historyGovernor.forget(conversationId);
 }
 
 /**
@@ -12795,13 +12806,16 @@ async function takePendingRepairs(
         const ownSent = await ownSentResidue(conversationId).catch(() => []);
         if (repairsInFlight.get(conversationId) !== repair || isChatBlocked(conversationId) ||
             stopRequestedFor(conversationId)) continue;
-        // A handout can reload an existing ChatGPT conversation. Share one bucket
-        // across automatic chats after startup, before any browser sees the token.
+        // Only a history-loading repair uses the global read budget. Silence
+        // and Goal pickup recovery use already recorded turn/input state, not a
+        // new provider-history query. Charging their re-offers to the shared
+        // bucket stranded Continue tickets behind unrelated chats.
         // Repeated offers of an unchanged unclaimed token spend no second slot.
         // A known provider hold already has its own retry deadline and the wait
         // manager has admitted its wake: preserve that exact historical contract.
         const priorLimit = providerHistoryStreaks.get(conversationId);
-        if (!unclaimed && !waitManager.isWaiting(conversationId) &&
+        if (repair.reason !== 'silence' && repair.reason !== 'goal' &&
+            !unclaimed && !waitManager.isWaiting(conversationId) &&
             !(priorLimit && Date.now() - priorLimit.until <= PROVIDER_HISTORY_STREAK_RESET_MS)) {
           const admission = historyGovernor.admit(conversationId);
           if (!admission.ok) {
