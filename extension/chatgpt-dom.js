@@ -2032,17 +2032,24 @@ var CLF_DOM = (() => {
 
   /** Bounded editor evidence for a readiness refusal; never include the draft's text. */
   function composerTextDiagnostic(box, raw = editorText(box)) {
-    const codepoints = new Map();
+    let invisible = 'none', carrier = 'na';
     const visit = node => {
       if (node.nodeType === 3) {
         const value = node.nodeValue || '';
         if (!value) return;
+        if (carrier === 'na' && node.parentElement) {
+          const parent = node.parentElement;
+          const tag = parent.tagName.toLowerCase();
+          // The carrier's element kind and the known ProseMirror marker are safe
+          // structural facts. Arbitrary class/id/label values may contain private text.
+          carrier = ['div', 'p', 'span'].includes(tag) ? tag : 'na';
+          if (carrier === 'div' && parent.classList.contains('ProseMirror')) carrier = 'div.pm';
+        }
         for (const char of value) {
           const point = char.codePointAt(0);
-          if (point !== undefined && /[\u0000-\u001f\u007f-\u009f\u00a0\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/u.test(char)) {
-            const key = 'u' + point.toString(16).padStart(4, '0');
-            codepoints.set(key, (codepoints.get(key) || 0) + 1);
-          }
+          if (invisible === 'none' && point !== undefined &&
+              /[\u0000-\u001f\u007f-\u009f\u00a0\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]/u.test(char))
+            invisible = 'u' + point.toString(16).padStart(4, '0');
         }
         return;
       }
@@ -2051,15 +2058,14 @@ var CLF_DOM = (() => {
       for (const child of node.childNodes) visit(child);
     };
     if (box) visit(box);
-    // A Project failure crosses /commands/ack's strict 146-character [a-z0-9:=.-]
-    // diagnostic grammar. Native ids, classes, labels and draft text are not evidence
-    // the bridge needs; they made the old report both invalid and potentially private.
-    const invisible = [...codepoints].slice(0, 2)
-      .map(([point, count]) => point + (count > 1 ? 'x' + Math.min(count, 99) : '')).join('.');
-    const editor = (box?.tagName || 'none').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'none';
+    // With the Project timeout prefix this remains <=146 chars in the bridge's
+    // [a-z0-9:=.-] grammar, even at the maximum numeric lengths.
+    const editor = box?.tagName.toLowerCase() === 'div' ? 'div' : 'na';
+    const placement = box?.closest('form')?.getAttribute('data-composer-placement') === 'home' ? 'home' : 'na';
     return 'has-text:length=' + Math.min(raw.length, 999999) +
       ':textcontent-length=' + Math.min((box?.textContent || '').length, 999999) +
-      ':invisible=' + (invisible || 'none') + ':editor=' + editor;
+      ':invisible=' + invisible + ':editor=' + editor +
+      ':nodes=' + carrier + ':placement=' + placement;
   }
 
   /**

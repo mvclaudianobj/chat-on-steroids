@@ -313,11 +313,14 @@ describe('native Project entry readiness', () => {
     box.setAttribute('aria-label', 'Project home composer');
     box.textContent = 'Private draft\u200b';
     const reason = api.composerNotReadyReason();
-    expect(reason).toContain('has-text:length=14');
-    expect(reason).toContain('U+200B');
-    expect(reason).toContain('nodes=div.ProseMirror');
+    expect(reason).toContain('has-text:length=14:textcontent-length=14');
+    expect(reason).toContain('invisible=u200b');
+    expect(reason).toContain('nodes=div.pm');
     expect(reason).toContain('placement=home');
-    expect(reason).toContain('label=Project home composer');
+    expect(reason).toMatch(/^[a-z0-9:=.-]+$/);
+    expect(('project-entry:transition-timeout:last=composer-not-ready:' + reason).length)
+      .toBeLessThanOrEqual('project-entry:'.length + 146);
+    expect(reason).not.toContain('Project home composer');
     expect(reason).not.toContain('Private draft');
   });
 
@@ -635,7 +638,7 @@ describe('native Project entry readiness', () => {
     const entered = api.enterProject(entry, undefined, failure);
     await vi.advanceTimersByTimeAsync(30_500);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:has-text:length=39:textcontent-length=39:invisible=none:editor=div');
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:has-text:length=39:textcontent-length=39:invisible=none:editor=div:nodes=div:placement=na');
   });
 
   it('reports long foreign drafts with bridge-safe codes, without leaking IDs, labels or the text', () => {
@@ -645,7 +648,7 @@ describe('native Project entry readiness', () => {
     box.textContent = 'Private#draft'.repeat(40) + '\u200b';
     const reason = api.composerNotReadyReason();
     const detail = 'project-entry:transition-timeout:last=composer-not-ready:' + reason;
-    expect(detail).toMatch(/^project-entry:transition-timeout:last=composer-not-ready:has-text:length=[0-9]+:textcontent-length=[0-9]+:invisible=u200b:editor=div$/);
+    expect(detail).toMatch(/^project-entry:transition-timeout:last=composer-not-ready:has-text:length=[0-9]+:textcontent-length=[0-9]+:invisible=u200b:editor=div:nodes=div:placement=na$/);
     expect(detail.length).toBeLessThanOrEqual(146 + 'project-entry:'.length);
     expect(detail).toMatch(/^project-entry:[a-z0-9:=.-]+$/);
     expect(detail).not.toContain('Private');
