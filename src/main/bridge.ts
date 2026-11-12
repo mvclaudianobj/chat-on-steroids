@@ -3010,9 +3010,9 @@ export async function retrySessionResume(sessionId: string): Promise<SessionCont
   const entry = continuationForSession(sessionId);
   if (entry && (migrationPrincipalUnknown(entry.token) || accountMigrationPrincipalBlocked(entry.sessionId, entry.from)))
     throw new Error('principal_unknown: account migration is pending manual review');
-  if (!entry || entry.openingFailures < RESUME_OPEN_MAX_ATTEMPTS ||
+  if (!entry || entry.openingFailures < entry.openingRetryLimit ||
       commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token) ||
-      !await retryResumeOpeningNow(entry.token, RESUME_OPEN_MAX_ATTEMPTS))
+      !await retryResumeOpeningNow(entry.token, entry.openingRetryLimit))
     throw new Error('This resume is no longer waiting for a retry.');
   queueResumeCommand(sessionId, entry.token);
   await deliver();
@@ -6327,6 +6327,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // prefix; never echo the legacy tail or treat another failure as a timeout.
       : /^project-entry:(source-ready-timeout|transition-timeout):last=(source-not-ready|source-route|source-route-rewritten|source-turns-remain|composer-not-ready|candidate-count-[0-9]{1,3})(?=[:#]|$)/.exec(rawDetail)?.[0]
         ?.slice('project-entry:'.length).replace(/[:#]$/, '') ?? null;
+    const projectEntryPreSend = projectEntryDetail !== null &&
+      /^(?:user-interrupted|invalid-entry|current-lost|wrong-route-(?:before|after)-click|(?:source-ready|transition)-timeout:last=[a-z0-9:=.-]+)$/.test(projectEntryDetail);
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
     const conversation = conversationId(body['conversationId']);
     const priorReceipt = receiptFor(id);
@@ -6597,25 +6599,39 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           error: null,
           completedAt: Date.now()
         };
-      } else if (projectEntryDetail && /^(source-ready-timeout|transition-timeout)\b/.test(projectEntryDetail) &&
-          continuationByToken(command.spec.token)?.automatic === true &&
-          continuationByToken(command.spec.token)?.destinationSend.state === 'not-attempted') {
-        if (!await releaseContinuationDestinationSendNow(command.spec.token, command.id)) {
+      } else if (projectEntryPreSend &&
+          ['not-attempted', 'attempted-unresolved'].includes(
+            continuationByToken(command.spec.token)?.destinationSend.state ?? '')) {
+        if (continuationByToken(command.spec.token)?.openingFailureCommandId !== command.id &&
+            !await releaseContinuationDestinationSendNow(command.spec.token, command.id)) {
           // A racing claim transition is not proof that the brief was sent or
           // that this ticket may be abandoned. Let the command retry its ACK.
-          return json(res, 503, { error: 'resume_project_timeout_release_retryable', retryable: true }, origin);
+          return json(res, 503, { error: 'resume_project_entry_release_retryable', retryable: true }, origin);
         }
-        // #1882: ChatGPT did not open the source Project in time (its history limited, a VPN switching
-        // regions). Nothing was sent and the brief is fine: an automatic Compact & Resume keeps it, and
-        // the next opening pickup opens the replacement chat again, instead of writing a new brief later.
-        logInfo(`bridge: ${specKey(command.spec)} — ChatGPT did not open the source Project in time (${projectEntryDetail}); the brief is kept and the new chat is opened again at the next pickup`);
+        // The browser stopped before Send. A human click or keystroke must stop
+        // this page immediately, but must never abandon the exact saved brief.
+        // All Project-entry failures use one bounded, durable three-attempt
+        // budget; only after the third may Edith's exact-source rescue run.
+        const failure = await failResumeOpeningNow(command.spec.token, command.id,
+          'Project entry failed before Send', false, PROJECT_ENTRY_MAX_ATTEMPTS,
+          [PROJECT_ENTRY_QUIET_MS]);
+        if (!failure) return json(res, 503, { error: 'resume_project_entry_not_durable', retryable: true }, origin);
+        const interrupted = projectEntryDetail === 'user-interrupted';
+        const message = interrupted
+          ? 'Você mexeu na aba; tentando de novo após 60 segundos sem interação.'
+          : 'O Project não abriu; tentando novamente após 60 segundos.';
+        // No draft text, raw error or native element identifiers enter logs.
+        logInfo(`bridge: ${specKey(command.spec)} — Project entry pre-Send ${interrupted ? 'user-interrupted' : 'not-ready'} ${failure.failures}/${PROJECT_ENTRY_MAX_ATTEMPTS}; saved brief retained`);
+        void recordNote(command.spec.sessionId, failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS
+          ? 'Compact & Resume: entrada no Project interrompida após 3 tentativas. Resgate do briefing preservado será avaliado.'
+          : message, command.spec.token).catch(() => undefined);
         receipt = {
           id,
           client: client || command.owner,
           conversationId: conversation,
           outcome: 'terminal-failure',
           committed: false,
-          error: 'ChatGPT did not open the source Project in time; the brief is kept and the new chat is opened again later',
+          error: failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS ? 'Project entry exhausted three safe attempts; briefing preserved for rescue' : message,
           completedAt: Date.now()
         };
       } else {
@@ -6727,6 +6743,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // completion.
       return json(res, 503, { error: 'command_receipt_not_durable', retryable: true }, origin);
     }
+    if (status === 'failed' && command.spec.type === 'resume' && projectEntryPreSend)
+      armSilenceSweep();
     // A failed bootstrap/revival can be the transition that frees the final worker slot, and
     // unlike an MCP call there is no dispatcher epilogue after this ACK. Settle the durable
     // command first, then release/park the quiescent active incarnation if no slot is occupied.
@@ -7921,7 +7939,7 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
       ? 'done'
       : entry.state === 'aborted'
         ? 'failed'
-        : entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && !command
+        : entry.openingFailures >= entry.openingRetryLimit && !command && entry.openingRetryAt === null
           ? 'failed'
         : entry.state === 'awaiting-summary'
           ? 'handoff-pending'
@@ -7943,7 +7961,7 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
     openingAttempts: entry.openingFailures,
     retryAt: entry.openingRetryAt,
     canRetry: stage === 'failed' && entry.state !== 'aborted' &&
-      entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && entry.destinationSend.state === 'not-attempted',
+      entry.openingFailures >= entry.openingRetryLimit && entry.destinationSend.state === 'not-attempted',
     canRecreate: entry.destinationSend.state === 'not-attempted' &&
       (entry.state === 'aborted'
         ? !entry.recreatedFrom && preSendAbandonRescuable(entry)
@@ -8246,6 +8264,14 @@ async function askForTheTabToWakeIn(command: Command, lifecycle: number): Promis
 export function queueResume(sessionId: string, token: string): BridgeCommand | null {
   const entry = continuationByToken(token);
   if (entry && (migrationPrincipalUnknown(token) || accountMigrationPrincipalBlocked(entry.sessionId, entry.from))) return null;
+  // Once the Project retries are exhausted, the only next action is a
+  // source-proven fallback after quiet, never a fourth native Project opening.
+  if (entry?.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS &&
+      entry.openingFailures >= PROJECT_ENTRY_MAX_ATTEMPTS) return null;
+  // A prior trusted click/keystroke interrupted Project entry. An explicit
+  // queue request cannot bypass the durable quiet period and open above the CEO.
+  if (entry?.openingRetryAt !== null && entry?.openingRetryAt !== undefined &&
+      entry.openingRetryAt > Date.now()) return null;
   const command = queueResumeCommand(sessionId, token);
   void deliver();
   return describe(command, null);
@@ -9369,8 +9395,11 @@ function armSilenceSweep(now = Date.now()): void {
   // the ordinary silence timer alive. Wake its next backoff without waiting for
   // an unrelated browser poll or a quarter-hour pickup.
   if (compactionWatchFloor !== null) for (const entry of pendingContinuations()) {
-    if (entry.openingRetryAt !== null && entry.openingFailures < RESUME_OPEN_MAX_ATTEMPTS &&
-        !commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token))
+    if (entry.openingRetryAt !== null &&
+        (entry.openingFailures < entry.openingRetryLimit ||
+          entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS) &&
+        !commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token &&
+          command.claimedAt !== null))
       earliest = Math.min(earliest, Math.max(now + 1_000, entry.openingRetryAt));
   }
   // The opening watch is the sole owner of the slow retries; use the existing silence timer
@@ -9430,6 +9459,14 @@ function armSilenceSweep(now = Date.now()): void {
         governorDue = true;
       }
       if (governorDue) wakeBrowserWork();
+      // Project-entry quiet deadlines cannot wait for an unrelated asynchronous
+      // silence-ledger read. This existing timer owns their punctual pickup,
+      // including the final post-interruption rescue gate after restart.
+      if (pendingContinuations().some(entry => entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS &&
+          entry.openingRetryAt !== null && entry.openingRetryAt <= tickAt)) {
+        void runStaleSwarmSweep().catch(error =>
+          logWarn(`resume Project quiet retry sweep failed: ${String(error)}`));
+      }
       // Deliberately the ledger pass alone, not runStaleSwarmSweep(). The maintenance sweep is
       // async and de-duplicated against itself, so a tick that lands while an earlier one is still
       // reading durable state is dropped — and the punctual wake-up would be exactly the tick to
@@ -9438,7 +9475,8 @@ function armSilenceSweep(now = Date.now()): void {
       void inspectSilentChats(Date.now()).then((pass) => {
       wakeDueProviderDeferredRecovery(Date.now());
       if (pendingContinuations().some(entry => entry.openingRetryAt !== null &&
-          entry.openingFailures < RESUME_OPEN_MAX_ATTEMPTS && entry.openingRetryAt <= Date.now()) ||
+          (entry.openingFailures < entry.openingRetryLimit ||
+            entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS) && entry.openingRetryAt <= Date.now()) ||
           [...compactionWatch.values()].some(watch => watch.phase === 'opening' &&
             watch.attempts >= COMPACTION_PICKUPS.opening.attempts && watch.nextAt <= Date.now())) {
         void runStaleSwarmSweep().catch(error => logWarn(`resume opening retry sweep failed: ${String(error)}`));
@@ -11513,9 +11551,11 @@ const COMPACTION_PICKUPS: Record<CompactionPhase, { every: number; attempts: num
   writing: { every: 5 * 60_000, attempts: 3 },
   opening: { every: 15 * 60_000, attempts: 3 }
 };
-/** Two missed pre-Send pickups release the source owner; at most one saved-brief descendant may follow. */
-const RESUME_OPEN_MAX_ATTEMPTS = 2;
+/** Ordinary missing pickups keep their existing two-attempt budget. */
 const RESUME_OPEN_BACKOFF_MS = [1_000, 1_000] as const;
+/** Human interaction cancels native Project entry immediately; retry only after 60s quiet. */
+const PROJECT_ENTRY_MAX_ATTEMPTS = 3;
+const PROJECT_ENTRY_QUIET_MS = 60_000;
 const compactionWatch = new Map<string, { token: string; phase: CompactionPhase; nextAt: number; attempts: number; backoffs?: number; told?: boolean; streamLost?: boolean; continuedFromSaved?: boolean; rescueNextAt?: number }>();
 /**
  * Why the source page last stopped an automatic ticket's attempt before asking (#1643), by token.
@@ -11901,8 +11941,28 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       compactionWatch.set(entry.from, watch);
     }
     const schedule = COMPACTION_PICKUPS[phase];
+    if (phase === 'opening' && entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS &&
+        entry.openingFailures >= PROJECT_ENTRY_MAX_ATTEMPTS) {
+      // Three documented pre-Send failures are not consent to open over the
+      // human who was using the tab. Wait out the last durable quiet deadline,
+      // then retire only this exact ticket before Edith's single-source rescue.
+      if (entry.openingRetryAt === null || now < entry.openingRetryAt ||
+          commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token)) continue;
+      try {
+        if (await abortContinuationNow(entry.token,
+          'the browser could not start the chat — Project entry failed before Send after 3 attempts')) {
+          logWarn(`bridge: Project entry stopped after ${PROJECT_ENTRY_MAX_ATTEMPTS} pre-Send attempts; saved handoff retained for source-proven rescue`);
+          if (entry.automatic && !entry.recreatedFrom)
+            await recreateFailedResume(entry.sessionId, entry.token, true);
+          changed();
+        }
+      } catch (error) {
+        logWarn(`bridge: Project entry exhaustion remains retryable — ${error instanceof Error ? error.message : String(error)}`);
+      }
+      continue;
+    }
     if (phase === 'opening') {
-      if (entry.openingFailures >= RESUME_OPEN_MAX_ATTEMPTS && !entry.automatic) continue;
+      if (entry.openingFailures >= entry.openingRetryLimit && !entry.automatic) continue;
       if (entry.openingRetryAt !== null && watch.attempts < schedule.attempts) watch.nextAt = entry.openingRetryAt;
       else if (watch.attempts === 0) watch.nextAt = Math.min(watch.nextAt, now + 30_000);
     }
@@ -11910,6 +11970,8 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     // briefing is complete, so open it as the one outbox-backed new chat (the route that opens Project chats
     // reliably) and retire the ticket, once, only while no pickup of it is in flight.
     if (phase === 'opening' && entry.automatic && watch.told && now >= (watch.rescueNextAt ?? 0) &&
+        (entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS ||
+          entry.openingFailures >= PROJECT_ENTRY_MAX_ATTEMPTS) &&
         sendUnattempted(entry.destinationSend) &&
         !commands.some((command) => command.spec.type === 'resume' && command.spec.token === entry.token)) {
       watch.rescueNextAt = now + 2 * 60_000; // an unsettled source is asked again, never in a tight loop
@@ -13690,11 +13752,13 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       const failure = entry.destinationSend.state === 'not-attempted'
         ? await failResumeOpeningNow(command.spec.token, command.id, why,
           ['model', 'composer-after-model'].includes(command.progress?.step ?? ''),
-          RESUME_OPEN_MAX_ATTEMPTS, RESUME_OPEN_BACKOFF_MS)
+          entry.openingRetryLimit, entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS
+            ? [PROJECT_ENTRY_QUIET_MS] : RESUME_OPEN_BACKOFF_MS)
         : null;
       // An uncertain Send remains protected; only a proven pre-Send loss can
       // justify typing the same bootstrap into another ChatGPT conversation.
-      if (failure?.failures === RESUME_OPEN_MAX_ATTEMPTS) {
+      if (failure?.failures === entry.openingRetryLimit &&
+          entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS) {
         const reason = `browser never picked up the saved handoff after ${failure.failures} attempts; source chat is available again`;
         if (!await abortContinuationNow(command.spec.token, reason)) {
           throw new Error('resume could not durably release its owner after exhausted browser attempts');
@@ -13704,17 +13768,24 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       if (command.timer) clearTimeout(command.timer);
       command.timer = null;
       commands = commands.filter(candidate => candidate !== command);
-      logWarn(`bridge: released ${specKey(command.spec)} browser attempt${failure?.failures === RESUME_OPEN_MAX_ATTEMPTS ? ' and its failed ticket' : ' without closing its ticket'} — ${why}`);
-      if (failure?.retryAt !== null && failure) {
+      logWarn(`bridge: released ${specKey(command.spec)} browser attempt${failure?.failures === entry.openingRetryLimit &&
+          entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS ? ' and its failed ticket' : ' without closing its ticket'} — ${why}`);
+      if (failure?.retryAt !== null && failure && failure.failures < entry.openingRetryLimit) {
         if (openInBrowser) {
           // The failed command is durably retired before the replacement is queued.
           // This also serves manual resumes, whose source has no automatic sweep.
           queueResumeCommand(entry.sessionId, entry.token);
-          logInfo(`bridge: resume ${entry.token.slice(0, 8)} missed pickup ${failure.failures}/${RESUME_OPEN_MAX_ATTEMPTS}; retrying its saved handoff`);
+          logInfo(`bridge: resume ${entry.token.slice(0, 8)} missed pickup ${failure.failures}/${entry.openingRetryLimit}; retrying its saved handoff`);
         } else {
           armSilenceSweep();
         }
-      } else if (failure?.failures === RESUME_OPEN_MAX_ATTEMPTS) {
+      } else if (failure?.failures === PROJECT_ENTRY_MAX_ATTEMPTS &&
+          entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS) {
+        // The third human interruption is still owed one final quiet window,
+        // including after a browser lease timeout rather than an explicit ACK.
+        armSilenceSweep();
+      } else if (failure?.failures === entry.openingRetryLimit &&
+          entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS) {
         logWarn(`bridge: resume ${entry.token.slice(0, 8)} could not open B after ${failure.failures} attempts; source owner released, saved handoff retained`);
         void recordNote(entry.sessionId, 'Compact & Resume could not open the replacement chat. The old chat is usable again; its saved briefing is available under Retomar não finalizados. An unclaimed browser tab may remain open.').catch(() => undefined);
       } else if (!failure) {
@@ -13724,7 +13795,8 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       changed();
       // The abort and command retirement are both durable before one rescue can
       // open. A recreated descendant cannot spawn another descendant on failure.
-      if (failure?.failures === RESUME_OPEN_MAX_ATTEMPTS && !entry.recreatedFrom) {
+      if (failure?.failures === entry.openingRetryLimit &&
+          entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS && !entry.recreatedFrom) {
         void recreateFailedResume(entry.sessionId, entry.token, true)
           .catch(error => logWarn(`bridge: automatic briefing recreation unavailable for ${entry.sessionId}: ${String(error)}`));
       }
@@ -13860,7 +13932,9 @@ function nextDeliverable(): Command | null {
   if (commandWrites.size > 0) return null;
   // A spent lease stays spent even after its deadline; only expiry settles it.
   return commands.find((command) => command.claimedAt === null &&
-    (command.spec.type === 'worker' || command.spec.type === 'resume')) ?? null;
+    (command.spec.type === 'worker' ||
+      (command.spec.type === 'resume' &&
+        (continuationByToken(command.spec.token)?.openingRetryAt ?? 0) <= Date.now()))) ?? null;
 }
 
 /**

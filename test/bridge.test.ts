@@ -6561,13 +6561,12 @@ describe('delivering a bootstrap', () => {
       id: command.id,
       status: 'failed',
       error: 'tab died',
-      detail: 'project-entry:transition-timeout:last=source-route'
+      detail: 'non-project-terminal-failure'
     } });
     // Gone from the queue, and gone as a transaction: nothing is coming for this session.
     expect(pendingCommands()).toEqual([]);
     expect(continuationByToken(token)?.state).toBe('aborted');
-    expect(getLog().some(entry => entry.message ===
-      `bridge: command ${command.id} failed: project entry transition-timeout:last=source-route`)).toBe(true);
+    expect(getLog().some(entry => entry.message.includes(`resume:${sessionId} completed with terminal-failure`))).toBe(true);
 
     // A second press is a second command — the user's decision, not the app's timer.
     const { sessionId: againId, token: againToken } = await compactedSession(
@@ -10195,8 +10194,8 @@ describe('targeted open', () => {
     ['source-ready-timeout:last=source-not-ready', true, true],
     ['transition-timeout:last=source-route', true, true],
     ['transition-timeout:last=composer-not-ready:has-text:length=99999:editor=div#prompt-textarea:label=private'.repeat(3), true, true],
-    ['user-interrupted', true, false],
-    ['source-ready-timeout:last=source-not-ready', false, false]
+    ['user-interrupted', true, true],
+    ['source-ready-timeout:last=source-not-ready', false, true]
   ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
     setBrowserOpener(async (url) => { opened.push(url); });
     await pair();
@@ -10211,13 +10210,21 @@ describe('targeted open', () => {
     expect(ack.status).toBe(200);
     expect(pendingCommands().some(entry => entry.id === first.id)).toBe(false);
     expect(continuationByToken(token)?.state === 'aborted').toBe(!kept);
-    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('the brief is kept and the new chat is opened again at the next pickup'))).toBe(kept);
+    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('saved brief retained'))).toBe(kept);
     if (!kept) return;
     expect(continuationByToken(token)).toMatchObject({ destinationSend: { state: 'not-attempted' } });
-    // The same brief, not a new one, goes to the next attempt.
-    const second = queueResume(sessionId, token)!;
-    expect(second.id).not.toBe(first.id);
-    expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
+    // The same brief survives, but no new command can open above the human:
+    // the quiet period is a persisted deadline, not a 60-second test sleep.
+    const deadline = continuationByToken(token)!.openingRetryAt!;
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(deadline - 1);
+      expect(queueResume(sessionId, token)).toBeNull();
+      clock.mockReturnValue(deadline);
+      const second = queueResume(sessionId, token)!;
+      expect(second.id).not.toBe(first.id);
+      expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
+    } finally { clock.mockRestore(); }
   });
 
   it('keeps a Project resume after the extension DOM produces a draft timeout, then retries the same brief', async () => {
@@ -10246,14 +10253,90 @@ describe('targeted open', () => {
     expect(continuationByToken(token)).toMatchObject({
       state: 'awaiting-chat', destinationSend: { state: 'not-attempted' }
     });
-    const second = queueResume(sessionId, token)!;
-    expect(second.id).not.toBe(first.id);
-    expect((await redeem(second.id, 'project-retry-page')).text).toContain('the exact preserved Project brief');
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const deadline = continuationByToken(token)!.openingRetryAt!;
+      clock.mockReturnValue(deadline - 1);
+      expect(queueResume(sessionId, token)).toBeNull();
+      clock.mockReturnValue(deadline);
+      const second = queueResume(sessionId, token)!;
+      expect(second.id).not.toBe(first.id);
+      expect((await redeem(second.id, 'project-retry-page')).text).toContain('the exact preserved Project brief');
+    } finally { clock.mockRestore(); }
   });
 
-  // #1882: after its three quick tries, an automatic ticket with a written brief stopped trying to
-  // open its new chat at all, and while open it owns the chat's recovery: the chat stopped for good.
-  it('turns the saved briefing of an automatic Compact & Resume into one outbox new chat once its three pickups failed', async () => {
+  it('keeps an interrupted Project brief for three quiet-spaced attempts and only then permits a proven rescue', async () => {
+    setBrowserOpener(async url => { opened.push(url); });
+    await pair();
+    const { sessionId, token } = await automaticCompactedSession(
+      '68888888-7777-4888-8999-abcdefabcd88', 'the durable Project brief');
+    const rescue = await import('../src/main/resume-newchat-fallback.js');
+    const input = await import('../src/main/session/input.js');
+    await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
+    const before = new Set((await input.listInputs()).map(row => row.id));
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const command = queueResume(sessionId, token)!;
+        expect(command, `attempt ${attempt} must have its original ticket`).not.toBeNull();
+        expect((await redeem(command.id, `project-page-${attempt}`)).text).toContain('the durable Project brief');
+        const ack = await request('POST', '/commands/ack', { body: {
+          id: command.id, client: `project-page-${attempt}`, status: 'failed',
+          error: 'draft secret MUST NOT reach logs', detail: 'project-entry:user-interrupted'
+        } });
+        expect(ack.status).toBe(200);
+        const entry = continuationByToken(token)!;
+        expect(entry).toMatchObject({ state: 'awaiting-chat', openingFailures: attempt,
+          openingRetryLimit: 3, destinationSend: { state: 'not-attempted' } });
+        if (attempt === 1) {
+          // Reboot the WAL while the first human-interrupted quiet window
+          // is pending. The same command receipt must not cost another attempt.
+          const continuation = await import('../src/main/session/continuation.js');
+          const saved = continuation.snapshotContinuations();
+          expect(saved.entries.find(row => row.token === token)).toMatchObject({
+            openingFailures: 1, openingRetryLimit: 3,
+            openingFailureCommandId: command.id, openingRetryAt: entry.openingRetryAt
+          });
+          await continuation.restoreContinuations(saved);
+          const replay = await request('POST', '/commands/ack', { body: {
+            id: command.id, client: 'project-page-1', status: 'failed',
+            detail: 'project-entry:user-interrupted'
+          } });
+          expect(replay.status).toBe(200);
+          expect(continuationByToken(token)?.openingFailures).toBe(1);
+        }
+        expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
+        expect(queueResume(sessionId, token)).toBeNull();
+        expect(getLog().some(row => row.message.includes('draft secret MUST NOT'))).toBe(false);
+        const deadline = entry.openingRetryAt!;
+        clock.mockReturnValue(deadline - 1);
+        expect(queueResume(sessionId, token)).toBeNull();
+        clock.mockReturnValue(deadline);
+        if (attempt < 3) expect(queueResume(sessionId, token)).not.toBeNull();
+      }
+      expect(queueResume(sessionId, token), 'fourth native Project attempt is forbidden').toBeNull();
+      const deadline = continuationByToken(token)!.openingRetryAt!;
+      clock.mockReturnValue(deadline - 1);
+      await sweepStaleSwarm(Date.now());
+      expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+      expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
+      clock.mockReturnValue(deadline + 1);
+      await sweepStaleSwarm(Date.now());
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      expect(queueResume(sessionId, token)).toBeNull();
+      clock.mockReturnValue(deadline + 4 * 60_000);
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      const rescued = (await input.listInputs()).filter(row => !before.has(row.id) && row.opening);
+      expect(rescued).toHaveLength(1);
+      expect(rescued[0]?.text).toContain('the durable Project brief');
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      expect((await input.listInputs()).filter(row => !before.has(row.id) && row.opening)).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  // After three proven Project-entry failures, the next action is one
+  // source-proven outbox rescue, after the last user's 60-second quiet window.
+  it('turns the saved briefing of an automatic Compact & Resume into one outbox new chat after three Project failures', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => { opened.push(url); });
@@ -10271,29 +10354,37 @@ describe('targeted open', () => {
         await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
           error: 'nothing was sent', detail: 'project-entry:transition-timeout:last=composer-not-ready' } });
       };
-      if (resumes().length) await fail();
-      await sweepStaleSwarm(Date.now());
+      if (!resumes().length) queueResume(sessionId, token);
       for (let quick = 0; quick < 3; quick++) {
-        await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
-        await sweepStaleSwarm(Date.now());
+        if (quick) {
+          await vi.advanceTimersByTimeAsync(60_001);
+          await sweepStaleSwarm(Date.now());
+        }
         await fail();
+        expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+        expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
       }
-      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      // The final interrupted page also gets its quiet window before rescue.
+      await vi.advanceTimersByTimeAsync(60_001);
       await sweepStaleSwarm(Date.now());
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      expect(resumes()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
       const rows = (await input.listInputs()).filter(row => !before.has(row.id));
       expect(rows).toHaveLength(1);
       expect(rows[0]?.text).toContain('the rescued brief');
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('queued its saved briefing as one new chat'))).toHaveLength(1);
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
       void sessionId;
     } finally {
       vi.useRealTimers();
     }
   });
-  it('keeps opening the new chat of an automatic Compact & Resume once an hour after its quick tries', async () => {
+  it('does not create a fourth Project chat or switch browser profiles after three interruptions', async () => {
     vi.useFakeTimers();
     try {
-      setBrowserOpener(async (url) => { opened.push(url); });
+      setBrowserOpener(async url => { opened.push(url); });
       await pair();
       const { sessionId, token } = await automaticCompactedSession('69999999-7777-4888-8999-aaaaaaaaaaa1', 'the hourly brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
@@ -10302,38 +10393,29 @@ describe('targeted open', () => {
         expect(command, 'a resume is offered').toBeTruthy();
         expect((await redeem(command!.id, `tab-${command!.id}`)).text).toContain('the hourly brief');
         await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
-          error: 'nothing was sent', detail: 'project-entry:source-ready-timeout:last=source-not-ready' } });
-        expect(resumes()).toHaveLength(0);
+          error: 'nothing was sent', detail: 'project-entry:user-interrupted' } });
       };
-      // Whatever offered the first one, three quick pickups follow, each 15 minutes apart.
-      if (resumes().length) await fail();
-      await sweepStaleSwarm(Date.now()); // the opening phase's clock starts here
+      if (!resumes().length) queueResume(sessionId, token);
       for (let quick = 0; quick < 3; quick++) {
-        await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
-        await sweepStaleSwarm(Date.now());
+        if (quick) {
+          await vi.advanceTimersByTimeAsync(60_001);
+          await sweepStaleSwarm(Date.now());
+        }
         await fail();
+        expect(continuationByToken(token)?.openingFailures).toBe(quick + 1);
       }
-      // Then not every 15 minutes, but once an hour, said once: three hours swept every 5 minutes.
-      const offeredAt: number[] = [];
-      // The source chat keeps working, so its briefing cannot be recreated as a new chat: the hourly retry stays.
-      const conversationId = (await sessionStoreModule.getSession(sessionId))!.conversationId!;
-      for (let step = 0; step < 36; step++) {
-        await vi.advanceTimersByTimeAsync(5 * 60_000);
-        await sessionStoreModule.appendEvent(sessionId, { time: Date.now(), source: 'extension', kind: 'user_message', conversationId,
-          messageId: `still-working-${step}`, message: { text: 'more work', chars: 9, truncated: false } });
-        if (resumes().length) { offeredAt.push(Date.now()); await fail(); }
-      }
-      expect(offeredAt.length).toBeGreaterThanOrEqual(2);
-      expect(offeredAt.length).toBeLessThanOrEqual(3);
-      // Once an hour, give or take one sweep step (the source's own activity can shift an offer by one step).
-      for (let at = 1; at < offeredAt.length; at++) {
-        expect(offeredAt[at]! - offeredAt[at - 1]!).toBeGreaterThanOrEqual(60 * 60_000);
-        expect(offeredAt[at]! - offeredAt[at - 1]!).toBeLessThanOrEqual(70 * 60_000);
-      }
-      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
-      expect(continuationByToken(token)?.state).not.toBe('aborted');
-      expect(getLog().filter(entry => entry.message.includes(token.slice(0, 8)) && entry.message.includes('trying once an hour'))).toHaveLength(1);
-      void sessionId;
+      const oldOpens = opened.length;
+      await vi.advanceTimersByTimeAsync(60_001);
+      await sweepStaleSwarm(Date.now());
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      const fallback = await import('../src/main/resume-newchat-fallback.js');
+      expect(await fallback.resumeNewChatFallbackReserved(token)).toBe(false);
+      // Without a durable source-browser identity, the saved briefing waits.
+      await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
+      expect(resumes()).toHaveLength(0);
+      expect(opened.length).toBe(oldOpens);
+      expect(await fallback.resumeNewChatFallbackReserved(token)).toBe(false);
     } finally {
       vi.useRealTimers();
     }

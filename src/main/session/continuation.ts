@@ -250,6 +250,10 @@ interface Continuation {
   /** Durable count and deadline for replacement pages that never reached Send. */
   openingFailures: number;
   openingRetryAt: number | null;
+  /** Project pre-Send retries use three attempts; old unrelated browser pickups retain two. */
+  openingRetryLimit: number;
+  /** Idempotency fence: a retried Project ACK must not spend a second attempt. */
+  openingFailureCommandId: string | null;
   openingFallbackModel: boolean;
   /** One automatic rescue of a failed browser pickup; never recursively recreate B. */
   recreatedFrom: string | null;
@@ -376,6 +380,8 @@ interface ContinuationRecord {
   briefRetries?: number;
   openingFailures?: number;
   openingRetryAt?: number | null;
+  openingRetryLimit?: number;
+  openingFailureCommandId?: string | null;
   openingFallbackModel?: boolean;
   recreatedFrom?: string | null;
   /** Absent in records written before automatic handovers had a deadline. */
@@ -417,6 +423,8 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     briefRetries: entry.briefRetries,
     openingFailures: entry.openingFailures,
     openingRetryAt: entry.openingRetryAt,
+    openingRetryLimit: entry.openingRetryLimit,
+    openingFailureCommandId: entry.openingFailureCommandId,
     openingFallbackModel: entry.openingFallbackModel,
     recreatedFrom: entry.recreatedFrom,
     askedAt: entry.askedAt,
@@ -495,6 +503,8 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.briefRetries = record.briefRetries ?? 0;
   entry.openingFailures = record.openingFailures ?? 0;
   entry.openingRetryAt = record.openingRetryAt ?? null;
+  entry.openingRetryLimit = record.openingRetryLimit === 3 ? 3 : 2;
+  entry.openingFailureCommandId = record.openingFailureCommandId ?? null;
   entry.openingFallbackModel = record.openingFallbackModel === true;
   entry.recreatedFrom = typeof record.recreatedFrom === 'string' ? record.recreatedFrom : null;
   entry.state = record.state;
@@ -579,6 +589,8 @@ export interface ContinuationView {
   briefRetries: number;
   openingFailures: number;
   openingRetryAt: number | null;
+  openingRetryLimit: number;
+  openingFailureCommandId: string | null;
   openingFallbackModel: boolean;
   recreatedFrom: string | null;
   /** When the brief request first went on its way, or null while it has not. */
@@ -604,6 +616,8 @@ const view = (entry: Continuation): ContinuationView => ({
   briefRetries: entry.briefRetries,
   openingFailures: entry.openingFailures,
   openingRetryAt: entry.openingRetryAt,
+  openingRetryLimit: entry.openingRetryLimit,
+  openingFailureCommandId: entry.openingFailureCommandId,
   openingFallbackModel: entry.openingFallbackModel,
   recreatedFrom: entry.recreatedFrom,
   askedAt: entry.askedAt,
@@ -1006,6 +1020,8 @@ function makeContinuation(
     briefRetries: 0,
     openingFailures: 0,
     openingRetryAt: null,
+    openingRetryLimit: 2,
+    openingFailureCommandId: null,
     openingFallbackModel: false,
     recreatedFrom,
     askedAt: null,
@@ -1379,16 +1395,25 @@ export async function failResumeOpeningNow(token: string, claimant: string, reas
   failedModel: boolean, maxAttempts: number, backoffMs: readonly number[]): Promise<{ failures: number; retryAt: number | null } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
+    // The durable failure precedes the bridge's receipt. HTTP ACK retransmission
+    // after a crash must return the same attempt, including after terminal abort.
+    if (maxAttempts === 3 && entry && !principalUnknown(entry) &&
+        entry.openingFailureCommandId === claimant)
+      return { failures: entry.openingFailures, retryAt: entry.openingRetryAt };
     if (!entry || principalUnknown(entry) || !isOpen(entry) || !['claimed', 'awaiting-chat'].includes(entry.state) ||
         (entry.claimedBy !== claimant && entry.claimedBy !== null) ||
         entry.destinationSend.state !== 'not-attempted') return null;
     const failures = entry.openingFailures + 1;
     recordHistoryTelemetry('resume-opening-failed', { at: Date.now(), conversationId: entry.from });
-    const retryAt = failures >= maxAttempts ? null : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!;
+    // After the third Project failure, give the CEO one final quiet window
+    // before the exact-source rescue may create the fallback chat.
+    const retryAt = failures >= maxAttempts && maxAttempts !== 3 ? null
+      : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!;
     await transitionNow(entry, current => ({ ...current,
       state: 'awaiting-chat', claimedBy: null,
       destinationSend: { state: 'not-attempted', conversationId: null, messageId: null },
-      openingFailures: failures, openingRetryAt: retryAt,
+      openingFailures: failures, openingRetryAt: retryAt, openingRetryLimit: maxAttempts === 3 ? 3 : current.openingRetryLimit,
+      openingFailureCommandId: maxAttempts === 3 ? claimant : current.openingFailureCommandId,
       openingFallbackModel: current.openingFallbackModel || failedModel,
       error: failures >= maxAttempts ? `Resume could not open after ${failures} attempts: ${reason}` : null
     }));
@@ -2519,6 +2544,9 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       briefRetries: Number.isSafeInteger(raw.briefRetries) && raw.briefRetries! >= 0 && raw.briefRetries! <= 8 ? raw.briefRetries! : 0,
       openingFailures: Number.isSafeInteger(raw.openingFailures) && raw.openingFailures! >= 0 && raw.openingFailures! <= 50 ? raw.openingFailures! : 0,
       openingRetryAt: Number.isFinite(raw.openingRetryAt) && raw.openingRetryAt! > 0 ? raw.openingRetryAt! : null,
+      openingRetryLimit: raw.openingRetryLimit === 3 ? 3 : 2,
+      openingFailureCommandId: typeof raw.openingFailureCommandId === 'string' &&
+        /^[a-f0-9]{16}$/.test(raw.openingFailureCommandId) ? raw.openingFailureCommandId : null,
       openingFallbackModel: raw.openingFallbackModel === true,
       recreatedFrom: typeof raw.recreatedFrom === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(raw.recreatedFrom) ? raw.recreatedFrom : null,
       askedAt: null,
