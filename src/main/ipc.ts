@@ -3,6 +3,7 @@ import { modulesStatus, moduleAction } from './modules.js';
 import { localLlmPreflight } from './local-llm.js';
 import { initMarksLlm, loadMarksLlmConfig, marksLlmStatus, marksLlmAction, marksLlmRuntimeEnabled, guardedMeshStart, startNativeApprovedMarksLlmDownload } from './marksllm-runtime.js';
 import { requestNativeMarksLlmConsent } from './marksllm-consent.js';
+import { localLlmDownloadableModel } from '../shared/local-llm.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
@@ -1135,22 +1136,28 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // Only the app's main frame may request the CEO's *native* confirmation.
   // The renderer cannot send a consent object; no control/MCP route exposes this channel.
   registerMarkspanelProtectedIpc('marksLlm:requestDownload', async (event, payload:unknown) => {
-    if(payload!==undefined)return {ok:false,error:'Invalid MarksLLM request'};
+    const selected=z.object({model:z.string().max(128)}).strict().safeParse(payload);
+    // Old clients remain pinned to the existing recommended Qwen model.
+    if(payload!==undefined&&!selected.success)return {ok:false,error:'Invalid MarksLLM request'};
+    const { RECOMMENDED_MODEL } = await import('../shared/marksllm-install.js');
+    const modelName=selected.success?selected.data.model:RECOMMENDED_MODEL;
+    const candidate=localLlmDownloadableModel(modelName);
+    if(!candidate)return {ok:false,error:'Invalid MarksLLM request'};
     try{
       await marksLlmReady;
-      const data=await requestNativeMarksLlmConsent(event,getWindow,async window=>{
-        const { RECOMMENDED_MODEL, RECOMMENDED_ORIGIN, RECOMMENDED_LICENSE, RECOMMENDED_BYTES, REQUIRED_FREE_BYTES } = await import('../shared/marksllm-install.js');
+      const data=await requestNativeMarksLlmConsent(event,getWindow,async (window,details)=>{
         const before=await marksLlmStatus();
-        if(before.freeDiskBytes===null||before.freeDiskBytes<REQUIRED_FREE_BYTES)throw Error('Insufficient disk space');
+        const needed=(candidate.pullBytes??candidate.weightBytes)+1024**3;
+        if(before.freeDiskBytes===null||before.freeDiskBytes<needed)throw Error('Insufficient disk space');
         if(!marksLlmAuthorized(event)||getWindow()!==window)throw Error('Window not authorized');
         const {response}=await dialog.showMessageBox(window,{
           type:'warning',title:mainText('Confirm MarksLLM download'),
           message:mainText('Confirm download of this specific model?'),
-          detail:`${RECOMMENDED_MODEL}\n${RECOMMENDED_ORIGIN}\n${RECOMMENDED_LICENSE}\n${(RECOMMENDED_BYTES/1e9).toFixed(2)} GB\n${'Espaço mínimo'}: ${(REQUIRED_FREE_BYTES/1e9).toFixed(2)} GB\n${'Espaço disponível'}: ${(before.freeDiskBytes/1e9).toFixed(2)} GB`,
+          detail:`${details.model}\n${details.origin}\n${details.license}\n${(details.sizeBytes/1e9).toFixed(2)} GB\n${mainText('Required free disk')}: ${(needed/1e9).toFixed(2)} GB\n${mainText('Available disk')}: ${(before.freeDiskBytes/1e9).toFixed(2)} GB`,
           buttons:[mainText('Cancel'),mainText('Confirm download')],defaultId:0,cancelId:0,noLink:true
         });
         return response===1;
-      },ticket=>{requireMarkspanelAccess();return startNativeApprovedMarksLlmDownload(ticket);});
+      },ticket=>{requireMarkspanelAccess();return startNativeApprovedMarksLlmDownload(ticket);},modelName);
       return {ok:true,data};
     }catch(e){
       const safe=new Set(['Window not authorized','Native CEO consent required','Insufficient disk space','Download cancelled','Download already running','Invalid model digest','Ollama is stopped','Ollama pull failed','Invalid pull response','Download integrity unavailable','Download in progress','Stop active inference before download','Download failed: check network and Ollama']);

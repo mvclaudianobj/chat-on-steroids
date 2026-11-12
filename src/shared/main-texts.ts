@@ -24,6 +24,8 @@ export const MAIN_TEXTS = [
   'Confirm MarksLLM download',
   'Confirm download of this specific model?',
   'Confirm download',
+  'Required free disk',
+  'Available disk',
   'Cancel',
   'Synchronize',
   'SFTP mirror synchronization',

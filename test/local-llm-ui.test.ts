@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { createLocalLlmUi } from '../src/renderer/local-llm-ui.js';
+import { LOCAL_LLM_MODELS } from '../src/shared/local-llm.js';
+import { RECOMMENDED_MODEL } from '../src/shared/marksllm-install.js';
 
 const windows: JSDOM[]=[];
 afterEach(()=>{vi.unstubAllGlobals();windows.splice(0).forEach(w=>w.window.close());});
@@ -36,4 +38,94 @@ it('blocks consent when free disk space is too low',async()=>{
  parent.querySelector<HTMLButtonElement>('#marksLlmDownload')!.click();
  expect(parent.querySelector('[role="alert"]')?.textContent).toContain('Insufficient disk space');
  expect(api.marksLlmAction).not.toHaveBeenCalled();
+});
+it('keeps unsaved values and the authored test prompt when the interface language changes',async()=>{
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:state})),marksLlmAction:vi.fn()};
+ const {parent,ui}=setup(api);await ui.refresh();
+ const context=parent.querySelector<HTMLInputElement>('input[type="number"]')!;
+ const prompt=parent.querySelector<HTMLTextAreaElement>('textarea')!;
+ context.value='2048';prompt.value='Um rascunho meu';
+ const {setLanguage}=await import('../src/renderer/i18n.js');
+ setLanguage('de');
+ expect(context.value).toBe('2048');expect(prompt.value).toBe('Um rascunho meu');
+ setLanguage('en');
+});
+it('keeps the in-progress label instead of showing the previous inference result',async()=>{
+ let finish!:(value:any)=>void;
+ const active={...state,enabled:true,latestTest:{response:'old answer',latencyMs:12,tokensPerSecond:5,ramUsedBytes:null,vramUsedBytes:null}};
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:active})),marksLlmAction:vi.fn(async()=>new Promise(resolve=>{finish=resolve;}))};
+ const {parent,ui}=setup(api);await ui.refresh();
+ parent.querySelector<HTMLButtonElement>('#marksLlmTest')!.click();
+ expect(parent.querySelector('#marksLlmTestResult')?.textContent).toContain('Testing local model');
+ expect(parent.querySelector('#marksLlmTestResult')?.textContent).not.toContain('old answer');
+ finish({ok:true,data:{...active,latestTest:{...active.latestTest,response:'new answer'}}});
+ await vi.waitFor(()=>expect(parent.querySelector('#marksLlmTestResult')?.textContent).toContain('new answer'));
+});
+it('treats denial of the separate native model-download confirmation as a cancellation',async()=>{
+ const initial={...state,ollamaInstalled:true,freeDiskBytes:9_000_000_000,download:{stage:'idle',completed:0,total:4_680_000_000,speedBytesPerSecond:0,digest:null,message:null}};
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:initial})),marksLlmAction:vi.fn(),marksLlmRequestDownload:vi.fn(async()=>({ok:false,error:'Native CEO consent required'}))};
+ const {parent,ui,window}=setup(api);
+ const proto=window.HTMLDialogElement.prototype;
+ proto.showModal=function(){this.open=true;this.setAttribute('open','');};
+ proto.close=function(){this.open=false;this.removeAttribute('open');this.dispatchEvent(new window.Event('close'));};
+ await ui.refresh();parent.querySelector<HTMLButtonElement>('#marksLlmDownload')!.click();
+ const consent=parent.querySelector<HTMLInputElement>('#marksLlmExplicitConsent')!;
+ consent.checked=true;consent.dispatchEvent(new window.Event('change'));
+ parent.querySelector<HTMLButtonElement>('#marksLlmConfirmDownload')!.click();
+ await vi.waitFor(()=>expect(api.marksLlmRequestDownload).toHaveBeenCalledOnce());
+ await vi.waitFor(()=>expect(parent.querySelector('[role="alert"]')?.getAttribute('hidden')).not.toBeNull());
+ expect(parent.querySelector('[role="alert"]')?.textContent).toBe('');
+});
+it('lists only reviewed download candidates and never mistakes catalog entries for installed models',async()=>{
+ const initial={...state,installedModels:[],freeDiskBytes:16_000_000_000,download:{stage:'idle',completed:0,total:0,speedBytesPerSecond:0,digest:null,message:null}};
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:initial})),marksLlmAction:vi.fn(),marksLlmRequestDownload:vi.fn()};
+ const {parent,ui}=setup(api);await ui.refresh();
+ const selector=parent.querySelector<HTMLSelectElement>('#marksLlmDownloadModel')!;
+ expect(selector.options.length).toBeGreaterThan(0);
+ expect(selector.value).toBe(RECOMMENDED_MODEL);
+ expect([...selector.options].every(option=>option.textContent?.includes('Not installed'))).toBe(true);
+ expect([...selector.options].map(option=>option.value)).not.toContain('bonsai-2-27b');
+ const authorized=LOCAL_LLM_MODELS.filter(model=>/^[a-f0-9]{64}$/.test(model.sha256??'')&&
+    /^[a-f0-9]{64}$/.test((model as typeof model&{weightSha256?:string}).weightSha256??'')&&
+    (model as typeof model&{ollamaName?:string}).ollamaName);
+ expect(selector.options.length).toBe(authorized.length||1);
+ expect(parent.querySelector('#marksLlmCandidateDetails')?.textContent).toContain(RECOMMENDED_MODEL);
+ expect(parent.querySelector('#marksLlmCandidateDetails')?.textContent).toContain('Memory fit');
+ expect(api.marksLlmRequestDownload).not.toHaveBeenCalled();
+});
+it('forwards the exact selected tag only after both confirmations and blocks an installed candidate',async()=>{
+ const initial={...state,installedModels:[],ollamaInstalled:true,freeDiskBytes:16_000_000_000,download:{stage:'idle',completed:0,total:0,speedBytesPerSecond:0,digest:null,message:null}};
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:initial})),marksLlmAction:vi.fn(),marksLlmRequestDownload:vi.fn(async()=>({ok:true,data:initial}))};
+ const {parent,ui,window}=setup(api);
+ const proto=window.HTMLDialogElement.prototype;
+ proto.showModal=function(){this.open=true;this.setAttribute('open','');};
+ proto.close=function(){this.open=false;this.removeAttribute('open');this.dispatchEvent(new window.Event('close'));};
+ await ui.refresh();
+ const choice=parent.querySelector<HTMLSelectElement>('#marksLlmDownloadModel')!;
+ choice.value=choice.options[choice.options.length-1]!.value;
+ choice.dispatchEvent(new window.Event('change'));
+ const selected=choice.value;
+ parent.querySelector<HTMLButtonElement>('#marksLlmDownload')!.click();
+ const dialog=parent.querySelector<HTMLDialogElement>('#marksLlmConsentDialog')!;
+ expect(dialog.open).toBe(true);
+ expect(dialog.textContent).toContain(selected);
+ expect(api.marksLlmRequestDownload).not.toHaveBeenCalled();
+ dialog.querySelector<HTMLButtonElement>('#marksLlmDismissDownload')!.click();
+ expect(api.marksLlmRequestDownload).not.toHaveBeenCalled();
+ parent.querySelector<HTMLButtonElement>('#marksLlmDownload')!.click();
+ const check=parent.querySelector<HTMLInputElement>('#marksLlmExplicitConsent')!;
+ check.checked=true;check.dispatchEvent(new window.Event('change'));
+ parent.querySelector<HTMLButtonElement>('#marksLlmConfirmDownload')!.click();
+ await vi.waitFor(()=>expect(api.marksLlmRequestDownload).toHaveBeenCalledWith(selected));
+ expect(api.marksLlmRequestDownload).toHaveBeenCalledTimes(1);
+});
+it('shows measured resident memory separately and never guesses usage when it is absent',async()=>{
+ const status={...state,memoryUsage:null as {model:string;ramUsedBytes:number;vramUsedBytes:number;sampledAt:number}|null};
+ const api={marksLlmStatus:vi.fn(async()=>({ok:true,data:status})),marksLlmAction:vi.fn()};
+ const {parent,ui}=setup(api);await ui.refresh();
+ expect(parent.querySelector('#marksLlmMemoryMeasurement')?.textContent).toContain('not measured');
+ api.marksLlmStatus.mockResolvedValueOnce({ok:true,data:{...status,memoryUsage:{model:'test:1b',ramUsedBytes:2*1024**3,vramUsedBytes:3*1024**3,sampledAt:Date.now()}}});
+ await ui.refresh();
+ expect(parent.querySelector('#marksLlmMemoryMeasurement')?.textContent).toContain('2.00 GiB');
+ expect(parent.querySelector('#marksLlmMemoryMeasurement')?.textContent).toContain('3.00 GiB');
 });

@@ -25,11 +25,13 @@ const ENGINE_ICONS: Readonly<Record<AgentEngineId, string>> = {
   opencode: 'i-engine-opencode',
   markscode: 'i-engine-markscode',
   codex: 'i-engine-codex',
-  claude: 'i-engine-claude'
+  claude: 'i-engine-claude',
+  marksllm: 'i-monitor'
 };
 
 /** The icon name (dom.ts vocabulary) of a chat type. */
 export function chatTypeIcon(type: ChatType): string {
+  if (type === ('marksllm' as ChatType)) return ENGINE_ICONS.marksllm;
   if (type === 'temporary') return 'i-shield';
   if (type === 'chatgpt') return 'i-chat-chatgpt';
   if (type === 'terminal') return 'i-terminal';

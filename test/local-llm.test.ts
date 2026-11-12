@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  LOCAL_LLM_MODELS, localLlmFit, localLlmStatus, type LocalLlmHardware
+  LOCAL_LLM_MODELS, localLlmDownloadableModel, localLlmFit, localLlmStatus, type LocalLlmHardware
 } from '../src/shared/local-llm.js';
 
 const GIB = 1024 ** 3;
@@ -19,29 +19,38 @@ describe('LLM Chat Marks initial catalog and safety fence', () => {
       installationAllowed: false, apiAddress: null
     });
     expect(Object.keys(view)).not.toContain('install');
-    expect(view.models.map(item => item.role)).toEqual(['reviewer', 'programmer', 'operator', 'reasoning']);
+    expect(view.models.map(item => item.role)).toEqual(['reviewer', 'programmer', 'operator', 'reasoning', 'general', 'reasoning', 'operator']);
     for (const item of view.models) {
-      expect(item.sha256).toBeNull();
+      expect(item.downloadable).toBe(Boolean(item.ollamaName));
+      if(item.ollamaName) expect(item.sha256).toMatch(/^[a-f0-9]{64}$/);
+      else expect(item.sha256).toBeNull();
       expect(item.tokensPerSecond).toBeNull();
       expect(item.downloaded).toBe(false);
-      expect(item.source.startsWith('https://huggingface.co/')).toBe(true);
+      expect(item.source.startsWith('https://huggingface.co/')||item.source.startsWith('https://ollama.com/')).toBe(true);
       expect(['Apache-2.0', 'MIT']).toContain(item.license);
     }
   });
 
   it('fits Qwen Q4 in available VRAM but requires hybrid for Bonsai and GPT-OSS', () => {
     expect(localLlmStatus(hardware()).models.map(item => item.fit)).toEqual([
-      'hybrid', 'gpu', 'insufficient', 'hybrid'
+      'hybrid', 'gpu', 'insufficient', 'hybrid',
+      'gpu', 'gpu', 'gpu'
     ]);
     expect(LOCAL_LLM_MODELS[0]?.weightBytes).toBe(5_950_000_000);
   });
 
   it('fails closed on memory pressure and never grants CPU operator before integrity review', () => {
     expect(localLlmStatus(hardware({ ramAvailableBytes: 2 * GIB, vramFreeBytes: 2 * GIB }))
-      .models.map(model => model.fit)).toEqual(['insufficient', 'insufficient', 'insufficient', 'insufficient']);
+      .models.slice(0,4).map(model => model.fit)).toEqual(['insufficient', 'insufficient', 'insufficient', 'insufficient']);
     expect(localLlmFit(LOCAL_LLM_MODELS[2]!, hardware({ ramAvailableBytes: 31 * GIB }))).toBe('insufficient');
     expect(localLlmStatus(hardware({ gpuName: null, vramFreeBytes: null, vramTotalBytes: null, gpuError: 'unavailable' }))
       .models[1]?.fit).toBe('unknown');
+  });
+  it('only admits exact reviewed Ollama tags with full upstream manifests',()=>{
+    expect(localLlmDownloadableModel('qwen3:8b-q4_K_M')?.weightSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(localLlmDownloadableModel('qwen3:8b')).toBeNull();
+    expect(localLlmDownloadableModel('bitnet-2b4t')).toBeNull();
+    expect(localLlmDownloadableModel('gpt-oss-20b')).toBeNull();
   });
 });
 

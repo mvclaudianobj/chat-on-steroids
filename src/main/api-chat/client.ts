@@ -36,6 +36,22 @@ export interface ApiCompletion {
   usage: { promptTokens: number; completionTokens: number } | null;
 }
 
+/** One serializer for the on-wire body and local MarksLLM byte budgeting. */
+export function serializeApiCompletionRequest(request: ApiCompletionRequest): string {
+  const body: Record<string, unknown> = {
+    model: request.model,
+    messages: request.messages,
+    stream: true,
+    stream_options: { include_usage: true }
+  };
+  if (request.tools?.length) {
+    body.tools = request.tools;
+    body.tool_choice = 'auto';
+  }
+  if (request.reasoningEffort) body.reasoning_effort = request.reasoningEffort;
+  return JSON.stringify(body);
+}
+
 const MAX_SSE_RECORD_CHARS = 1_000_000;
 const MAX_TEXT_CHARS = 400_000;
 const MAX_TOOL_CALLS = 32;
@@ -190,17 +206,6 @@ export async function streamCompletion(options: {
   fetchImpl?: typeof fetch;
 }): Promise<ApiCompletion> {
   const { request } = options;
-  const body: Record<string, unknown> = {
-    model: request.model,
-    messages: request.messages,
-    stream: true,
-    stream_options: { include_usage: true }
-  };
-  if (request.tools?.length) {
-    body.tools = request.tools;
-    body.tool_choice = 'auto';
-  }
-  if (request.reasoningEffort) body.reasoning_effort = request.reasoningEffort;
   const response = await (options.fetchImpl ?? fetch)(`${resolveApiChatBaseUrl(options.baseUrl)}/chat/completions`, {
     method: 'POST',
     redirect: 'error',
@@ -209,7 +214,7 @@ export async function streamCompletion(options: {
       accept: 'text/event-stream',
       ...(options.key ? { authorization: `Bearer ${options.key}` } : {})
     },
-    body: JSON.stringify(body),
+    body: serializeApiCompletionRequest(request),
     signal: options.signal
   });
   if (!response.ok) throw new ApiChatHttpError(response.status, await readErrorBody(response));

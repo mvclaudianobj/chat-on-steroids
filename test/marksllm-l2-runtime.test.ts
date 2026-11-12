@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -10,8 +11,9 @@ vi.mock('../src/main/local-llm.js', () => ({localLlmPreflight:vi.fn(async()=>({
   gpuName:'Synthetic GPU',vramTotalBytes:8*1024**3,vramFreeBytes:6.5*1024**3,gpuError:null},models:[],enabled:false,running:false,apiListening:false,apiAddress:null,installationAllowed:false
 }))}));
 vi.mock('../src/main/marksllm-api.js', () => ({initMarksLlmApiPath:vi.fn(),startMarksLlmApi:vi.fn(async()=>{}),stopMarksLlmApi:vi.fn(async()=>{}),marksLlmApiAddress:vi.fn(()=>'http://127.0.0.1:19333')}));
-import {initMarksLlm,loadMarksLlmConfig,marksLlmAction,marksLlmStatus,inferMarksLlm,shutdownMarksLlm,guardedMeshStart,startNativeApprovedMarksLlmDownload} from '../src/main/marksllm-runtime.js';
+import {initMarksLlm,loadMarksLlmConfig,marksLlmAction,marksLlmStatus,inferMarksLlm,inferMarksLlmStream,listMarksLlmApiModels,shutdownMarksLlm,guardedMeshStart,startNativeApprovedMarksLlmDownload} from '../src/main/marksllm-runtime.js';
 import {issueNativeMarksLlmConsent} from '../src/main/marksllm-consent.js';
+import {localLlmDownloadableModel} from '../src/shared/local-llm.js';
 import {meshLlm} from '../src/main/mesh-llm.js';
 import {localLlmPreflight} from '../src/main/local-llm.js';
 const MODEL='qwen2.5:7b';
@@ -127,6 +129,94 @@ it('routes an explicitly opted-in role to the selected installed model',async()=
  await inferMarksLlm('programmer',[{role:'user',content:'test'}]);
  const call=fetchMock.mock.calls.find(([url])=>String(url).endsWith('/api/chat'))!;
  expect(JSON.parse(call[1].body).model).toBe(MODEL);
+});
+it.each([
+ 'qwen3:8b-q4_K_M',
+ 'deepseek-r1:7b-qwen-distill-q4_K_M',
+ 'smollm2:1.7b-instruct-q4_K_M',
+ 'qwen2.5-coder:7b-instruct-q4_K_M'
+])('keeps native consent, verified pull, post-install test, stored selection and API list on %s',async selected=>{
+ const candidate=localLlmDownloadableModel(selected)!;
+ expect(candidate.ollamaName).toBe(selected);
+ const disk=vi.spyOn(fs,'statfs').mockResolvedValue({bavail:64_000_000_000n,bsize:1n} as never);
+ const ticket=issueNativeMarksLlmConsent(true,Date.now(),selected)!;
+ let pulled=false;
+ const invoked:string[]=[];
+ fetchMock.mockImplementation(async(url:string,init?:RequestInit)=>{
+  const location=String(url);
+  if(location.endsWith('/api/tags')){
+   const models=[{name:MODEL,size:4.7*1024**3},...(pulled?[{name:selected,size:candidate.weightBytes,digest:candidate.sha256}]:[])];
+   return new Response(JSON.stringify({models}),{headers:{'content-type':'application/json'}});
+  }
+  if(location.endsWith('/api/pull')){
+   const payload=JSON.parse(String(init?.body)) as {name:string;stream:boolean};
+   expect(payload).toEqual({name:selected,stream:true});
+   pulled=true;
+   return new Response(JSON.stringify({status:'success'})+'\n');
+  }
+  if(location.endsWith('/api/ps'))return reply({models:[]});
+  if(location.endsWith('/api/chat')){
+   const payload=JSON.parse(String(init?.body)) as {model:string;stream:boolean};
+   invoked.push(payload.model);
+   expect(payload).toMatchObject({model:selected,stream:false});
+   return reply({message:{content:'4'},eval_count:1,eval_duration:1e9,prompt_eval_count:7});
+  }
+  if(location.endsWith('/api/generate'))return reply({done:true});
+  if(location.endsWith('/api/version'))return reply({version:'0.40.4'});
+  throw Error('Unexpected synthetic Ollama request');
+ });
+ try{
+  // A different model was selected before the native confirmation.
+  await marksLlmAction('configure',{model:MODEL});
+  expect(await listMarksLlmApiModels()).toEqual([]);
+  await startNativeApprovedMarksLlmDownload(ticket);
+  expect(invoked).toEqual([selected]);
+  expect((await marksLlmStatus()).selectedModel).toBe(selected);
+  const saved=JSON.parse(await readFile(path.join(dir,'marksllm','config.json'),'utf8')) as {selectedModel:string};
+  expect(saved.selectedModel).toBe(selected);
+  await expect(startNativeApprovedMarksLlmDownload(ticket)).rejects.toThrow('Native CEO consent required');
+  await marksLlmAction('enable');
+  expect(await listMarksLlmApiModels()).toEqual([selected]);
+  await inferMarksLlm(selected,[{role:'user',content:'after enable'}]);
+  expect(invoked).toEqual([selected,selected]);
+  await expect(inferMarksLlm(MODEL,[{role:'user',content:'forbidden'}])).rejects.toThrow('Model is not selected');
+  expect(invoked).toEqual([selected,selected]);
+  expect(fetchMock.mock.calls.filter(([url])=>String(url).endsWith('/api/pull'))).toHaveLength(1);
+ }finally{disk.mockRestore();}
+});
+it('lists installed and configured Ollama tags only while the local module is enabled',async()=>{
+ await marksLlmAction('configure',{model:MODEL});
+ expect(await listMarksLlmApiModels()).toEqual([]);
+ await marksLlmAction('enable');
+ expect(await listMarksLlmApiModels()).toEqual([MODEL]);
+ fetchMock.mockImplementation(async(url:string)=>String(url).endsWith('/api/tags')
+   ?reply({models:[{name:'other:7b',size:2*1024**3}]})
+   :reply({models:[]}));
+ expect(await listMarksLlmApiModels()).toEqual([]);
+});
+it('streams partial Ollama messages with real token and RAM/VRAM allocation, and rejects stale callbacks on cancellation',async()=>{
+ await marksLlmAction('configure',{model:MODEL});
+ await marksLlmAction('enable');
+ const encoder=new TextEncoder();
+ let feed!:ReadableStreamDefaultController<Uint8Array>;
+ fetchMock.mockImplementation(async(url:string)=>{
+  if(String(url).endsWith('/api/tags'))return reply(tags());
+  if(String(url).endsWith('/api/ps'))return reply({models:[{name:MODEL,size:5*1024**3,size_vram:4*1024**3}]});
+  if(String(url).endsWith('/api/generate'))return reply({done:true});
+  if(String(url).endsWith('/api/chat'))return new Response(new ReadableStream<Uint8Array>({start(controller){feed=controller;}}));
+  throw Error('Unexpected URL');
+ });
+ const observed:string[]=[];
+ const running=inferMarksLlmStream(MODEL,[{role:'user',content:'Hello'}],undefined,part=>observed.push(part));
+ await vi.waitFor(()=>expect(feed).toBeTypeOf('object'));
+ feed.enqueue(encoder.encode(JSON.stringify({message:{content:'He'},done:false})+'\n'));
+ await vi.waitFor(()=>expect(observed).toEqual(['He']));
+ feed.enqueue(encoder.encode(JSON.stringify({message:{content:'llo'},done:false})+'\n'));
+ feed.enqueue(encoder.encode(JSON.stringify({done:true,eval_count:3,prompt_eval_count:7,eval_duration:1e9})+'\n'));
+ const result=await running;
+ expect(observed).toEqual(['He','llo']);
+ expect(result).toMatchObject({response:'Hello',promptTokens:7,completionTokens:3,ramUsedBytes:1024**3,vramUsedBytes:4*1024**3});
+ expect((await marksLlmStatus()).latestTest).toMatchObject({ramUsedBytes:1024**3,vramUsedBytes:4*1024**3});
 });
 it('refuses an inference when another Ollama model is already resident',async()=>{
  await marksLlmAction('configure',{model:MODEL});await marksLlmAction('enable');

@@ -19,13 +19,15 @@ import {
 } from '../shared/agent-engine.js';
 import { setIcon, toast } from './dom.js';
 import { chatTypeIcon, chatTypeMark, chatTypeOf } from './chat-types.js';
-import { t, ui } from './i18n.js';
+import { t, ui, onLanguageChange } from './i18n.js';
 import type { MixedRuntimeView, MixedSwitchResult } from '../shared/mixed-runtime.js';
 import { MIXED_DEFAULT_ORDER, type MixedModeChat, type MixedModeEngine, type MixedModeStep } from '../shared/mixed-mode.js';
 import type { RowMenuItem } from './row-menu.js';
 import { createSlashMenu } from './slash-menu.js';
 import { isSlashCommandText } from '../shared/slash-commands.js';
 import type { AutomationView } from '../shared/cli-automation.js';
+import { LOCAL_LLM_MODELS } from '../shared/local-llm.js';
+import type { MarksLlmState } from '../main/marksllm-runtime.js';
 
 export interface ApiChatUiHooks {
   showTab(name: string): void;
@@ -55,8 +57,15 @@ const ENGINE_MENU: Readonly<Record<AgentEngineId, { title(): string; project(): 
   opencode: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.opencode]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.opencode]) },
   markscode: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.markscode]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.markscode]) },
   codex: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.codex]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.codex]) },
-  claude: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.claude]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.claude]) }
+  claude: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.claude]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.claude]) },
+  marksllm: { title: () => t('New local model chat'), project: () => t('New local model chat in this project') }
 };
+
+/** MarksLLM is introduced by the server branch. Keep the menu tolerant of either merge order. */
+const LOCAL_ENGINE = 'marksllm';
+const isLocalEngine = (engine: unknown): boolean => engine === LOCAL_ENGINE;
+const LOCAL_USE_NOTICE = 'Local models are initially suitable for summarizing and classifying. They are not recommended for heavy programming.';
+const LOCAL_CONSENT_NOTICE = 'Models run on this computer and use its RAM and VRAM. Select a locally installed model explicitly. No model will be downloaded automatically.';
 
 /**
  * A model as the list and the header show it: the engine's own label with the exact id
@@ -86,12 +95,13 @@ export function offeredEngines(list: unknown): OfferedEngine[] {
   if (!Array.isArray(list)) return [];
   const byId = new Map<AgentEngineId, OfferedEngine>();
   for (const item of list as Partial<AgentEngineInfo>[]) {
-    if (!item || typeof item.id !== 'string' || !AGENT_ENGINE_IDS.includes(item.id) || item.hidden === true) continue;
+    if (!item || typeof item.id !== 'string' || (!(AGENT_ENGINE_IDS as readonly string[]).includes(item.id) && !isLocalEngine(item.id)) || item.hidden === true) continue;
     const available = item.available === true;
-    if (!available && item.enabled !== true) continue;
+    // A local provider remains discoverable while off, with the registry's disabled reason.
+    if (!available && item.enabled !== true && !isLocalEngine(item.id)) continue;
     byId.set(item.id, { id: item.id, available, detail: typeof item.detail === 'string' ? item.detail.slice(0, 200) : '', ...(item.router === true ? { router: true } : {}) });
   }
-  return AGENT_ENGINE_IDS.flatMap(id => byId.get(id) ?? []);
+  return [...AGENT_ENGINE_IDS, ...(AGENT_ENGINE_IDS as readonly string[]).includes(LOCAL_ENGINE) ? [] : [LOCAL_ENGINE as AgentEngineId]].flatMap(id => byId.get(id) ?? []);
 }
 
 /** An engine listed but not usable now: a disabled item that says why (main's redacted, short detail). */
@@ -127,6 +137,11 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   model.setAttribute('translate', 'no');
   ui(model, 'aria-label', () => t('CLIProxy model'));
   ui(model, 'title', () => t('CLIProxy model'));
+  const localNotice = document.createElement('p');
+  localNotice.id = 'apiChatLocalNotice';
+  localNotice.className = 'api-chat-route-notice';
+  localNotice.setAttribute('role', 'status');
+  localNotice.hidden = true;
   const effort = document.createElement('select');
   effort.id = 'apiChatComposerEffort';
   ui(effort, 'aria-label', () => t('Reasoning'));
@@ -353,9 +368,9 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
 
   // A row of the composer dock, like the queue and plan rows: directly above the composer.
   const dockBody = document.querySelector('#composerDock .composer-dock-body');
-  if (dockBody) dockBody.append(card, takeBack, routeNotice);
-  else if (composer) composer.before(card, takeBack, routeNotice);
-  else host.append(card, takeBack, routeNotice);
+  if (dockBody) dockBody.append(card, takeBack, routeNotice, localNotice);
+  else if (composer) composer.before(card, takeBack, routeNotice, localNotice);
+  else host.append(card, takeBack, routeNotice, localNotice);
   const modelMenu = document.getElementById('modelMenu');
   if (modelMenu?.parentElement) modelMenu.before(controls);
   else composer?.querySelector('.composer-toolbar')?.append(controls);
@@ -398,6 +413,79 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   /** The chat's route; null for an engine without routes. */
   const routeOfChat = (): AgentEngineRoute | null => ROUTED_AGENT_ENGINES.has(engineOf()) ? view?.route ?? DEFAULT_AGENT_ENGINE_ROUTE : null;
   const modelsKey = (engine: AgentEngineId, chosen: AgentEngineRoute | null): string => chosen ? `${engine}:${chosen}` : engine;
+  /** Explicit per-chat local selection. The server owns the final allowlist and admission. */
+  function chooseLocalModel(models: ApiChatModel[], state: MarksLlmState): Promise<string | null> {
+    return new Promise(resolve => {
+      type LocalChoice = ApiChatModel & { role?: string; fit?: string };
+      const roleText: Record<string, string> = {
+        general: 'General conversation', chat: 'General conversation', conversation: 'General conversation',
+        programmer: 'Programmer', coding: 'Programmer', reviewer: 'Reviewer',
+        operator: 'CPU operator', light: 'CPU operator', reasoning: 'Reasoning alternative'
+      };
+      const describe = (model: LocalChoice): string => {
+        const role = model.role ?? LOCAL_LLM_MODELS.find(entry => entry.id === model.id || (entry as typeof entry & { ollamaName?: string }).ollamaName === model.id)?.role;
+        return role && roleText[role] ? `${modelText(model)} · ${t(roleText[role])}` : modelText(model);
+      };
+      const selectable = (model: LocalChoice): boolean => model.fit !== 'insufficient' && model.availability?.ok !== false;
+      const dialog = document.createElement('dialog');
+      dialog.className = 'plugin-dialog local-model-dialog';
+      dialog.setAttribute('aria-labelledby', 'localModelChoiceTitle');
+      const title = document.createElement('h2');
+      title.id = 'localModelChoiceTitle';
+      title.textContent = t('Choose a local model');
+      const notice = document.createElement('p');
+      notice.textContent = `${t(LOCAL_USE_NOTICE)} ${t(LOCAL_CONSENT_NOTICE)}`;
+      const field = document.createElement('label');
+      field.textContent = t('Installed local model');
+      const select = document.createElement('select');
+      select.id = 'localChatModelChoice';
+      select.setAttribute('aria-label', t('Installed local model'));
+      const empty = document.createElement('option');
+      empty.value = '';
+      empty.textContent = t('Select a model');
+      select.append(empty);
+      for (const item of models) {
+        const option = document.createElement('option');
+        option.value = item.id;
+        option.textContent = `${describe(item)}${selectable(item) ? '' : ` · ${t('Not available right now')}`}`;
+        option.disabled = !selectable(item);
+        select.append(option);
+      }
+      select.value = '';
+      field.append(select);
+      const purpose = document.createElement('p');
+      purpose.textContent = t('Use locally installed models for short summaries and classification. Performance and memory use depend on the selected model.');
+      const limits = document.createElement('p');
+      limits.className = 'modules-detail';
+      const hardware = state.hardware?.hardware;
+      const gib = (value: number | null | undefined): string => Number.isFinite(value) ? `${(value! / 1024 ** 3).toFixed(1)} GiB` : t('Unavailable');
+      limits.textContent = `${t('RAM available')}: ${gib(hardware?.ramAvailableBytes)} · ${t('VRAM free')}: ${gib(hardware?.vramFreeBytes)} · ${t('Context limit')}: ${state.context ?? t('Unavailable')} · ${t('Max output tokens')}: ${state.maxTokens ?? t('Unavailable')}`;
+      const actions = document.createElement('div');
+      actions.className = 'plugin-dialog-actions';
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = t('Cancel');
+      const confirm = document.createElement('button');
+      confirm.type = 'button';
+      confirm.className = 'btn btn-solid';
+      confirm.textContent = t('Use selected local model');
+      confirm.disabled = true;
+      select.addEventListener('change', () => { confirm.disabled = !models.some(item => item.id === select.value && selectable(item)); });
+      cancel.addEventListener('click', () => dialog.close());
+      confirm.addEventListener('click', () => {
+        if (confirm.disabled) return;
+        selected = select.value;
+        dialog.close();
+      });
+      actions.append(cancel, confirm);
+      dialog.append(title, notice, field, purpose, limits, actions);
+      let selected: string | null = null;
+      dialog.addEventListener('close', () => { dialog.remove(); resolve(selected); }, { once: true });
+      document.body.append(dialog);
+      dialog.showModal();
+      select.focus();
+    });
+  }
   let busy = false;
   let answering = false;
   // Mixed mode (2.1.49.3): every chat's header offers one compact button, and the configuration
@@ -430,7 +518,7 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
   };
   let mixedDialog: { dialog: HTMLDialogElement; render(): void } | null = null;
   const mixedOwnerEngine = (): MixedModeEngine => shownFor ? engineOf() : 'chatgpt';
-  const mixedEngineLabel = (engine: MixedModeEngine): string => engine === 'chatgpt' ? t('ChatGPT web') : AGENT_ENGINE_LABELS[engine];
+  const mixedEngineLabel = (engine: MixedModeEngine): string => engine === 'chatgpt' ? t('ChatGPT web') : isLocalEngine(engine) ? t('MarksLLM (local)') : AGENT_ENGINE_LABELS[engine];
   const mixedSwitchNotice = (runtime: MixedRuntimeView | null): string => runtime?.lastSwitch
     ? `${t('Mixed mode switched from {0} to {1}.', [
       mixedEngineLabel(runtime.lastSwitch.fromEngine as MixedModeEngine),
@@ -720,14 +808,25 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     }
     paintApproval(id ? view?.pending ?? null : null);
     paintTakeBack();
-    if (!id) { routeNotice.hidden = true; return; }
+    if (!id) { routeNotice.hidden = true; localNotice.hidden = true; localNotice.textContent = ''; return; }
     setIcon(labelIcon, chatTypeIcon(engineOf()), 'ico chat-type-icon api-chat-label-icon');
     labelIcon.dataset.chatType = engineOf();
     const chosenRoute = routeOfChat();
     const models = modelsBy.get(modelsKey(engineOf(), chosenRoute)) ?? [];
     const current = view?.model ?? '';
     const shownModel = current ? modelText(models.find(item => item.id === current) ?? { id: current }) : '—';
-    labelText.textContent = `${AGENT_ENGINE_LABELS[engineOf()] ?? AGENT_ENGINE_LABELS.cliproxy} · ${shownModel}${chosenRoute ? ` · ${routeShort(chosenRoute)}` : ''}`;
+    labelText.textContent = `${isLocalEngine(engineOf()) ? t('MarksLLM (local)') : AGENT_ENGINE_LABELS[engineOf()] ?? AGENT_ENGINE_LABELS.cliproxy} · ${shownModel}${chosenRoute ? ` · ${routeShort(chosenRoute)}` : ''}`;
+    if (isLocalEngine(engineOf())) {
+      localNotice.hidden = false;
+      localNotice.textContent = `${t(LOCAL_USE_NOTICE)} ${t(LOCAL_CONSENT_NOTICE)}`;
+      model.setAttribute('aria-label', t('Installed local model'));
+      model.title = t('Installed local model');
+    } else {
+      localNotice.hidden = true;
+      localNotice.textContent = '';
+      model.setAttribute('aria-label', t('CLIProxy model'));
+      model.title = t('CLIProxy model');
+    }
     const options: HTMLOptionElement[] = [];
     const option = (value: string, text: string): HTMLOptionElement => Object.assign(document.createElement('option'), { value, textContent: text });
     if (!current) options.push(option('', '—'));
@@ -784,8 +883,10 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     // Between turns only: the next message runs on the other route.
     route.disabled = !view || busy || view.running;
     model.disabled = !view || busy;
-    effort.disabled = !view || busy;
-    approval.disabled = !view || busy;
+    effort.hidden = isLocalEngine(engineOf());
+    effort.disabled = !view || busy || isLocalEngine(engineOf());
+    approval.hidden = isLocalEngine(engineOf());
+    approval.disabled = !view || busy || isLocalEngine(engineOf());
     // A CLI engine lists each model's own efforts; the ones that model lacks are not offered.
     const efforts = models.find(item => item.id === current)?.efforts;
     for (const choice of effort.options) choice.disabled = !!choice.value && !!efforts?.length && !efforts.includes(choice.value);
@@ -992,6 +1093,35 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
 
   /** `projectId` is the project whose menu was used; New chat uses the selected workspace. */
   async function create(projectId?: string | null, engine: AgentEngineId = DEFAULT_AGENT_ENGINE): Promise<string | null> {
+    if (isLocalEngine(engine)) {
+      // The app owns local admission and credentials. A fresh chat cannot select a model by
+      // merely accepting a provider default: show the installed list and require a click.
+      const status = await api.marksLlmStatus().catch(() => null);
+      if (!status?.ok || !status.data.enabled || !status.data.ollamaRunning || status.data.apiListening === false) {
+        toast(t('MarksLLM is unavailable. Enable it in Settings > Modules.'));
+        return null;
+      }
+      const models = await api.apiChatModels('', 0, 200, false, engine).catch(() => null);
+      const choices = models?.ok ? models.data.models.filter(item => item.modality === 'chat') : [];
+      if (!choices.length) {
+        toast(t('No authorized local model is available. Select and enable one in Settings > Modules.'));
+        return null;
+      }
+      const chosen = await chooseLocalModel(choices, status.data);
+      if (!chosen) return null;
+      const target = projectId === undefined ? hooks.workspace() : projectId;
+      const result = await api.apiChatCreate({ projectId: target, engine, model: chosen });
+      if (!result.ok) { toast(t(result.error)); return null; }
+      created.add(result.data.sessionId);
+      hooks.showTab('chat');
+      await hooks.selectChat?.(result.data.sessionId);
+      shownFor = result.data.sessionId;
+      view = result.data;
+      void loadModels(engine, null);
+      paint();
+      input?.focus();
+      return result.data.sessionId;
+    }
     if (engine === 'cliproxy') {
       // CLIProxy's own setup: a missing key or default model is fixed in Settings > Modules.
       const status = await api.apiChatStatus().catch(() => null);
@@ -1080,15 +1210,17 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     renderMixed();
   }
   void refresh();
+  // Model labels and local usage guidance depend on the selected language.
+  onLanguageChange(paint);
 
   return {
     newChatItems: () => engines.map(({ id, available, detail }): RowMenuItem => ({
-      action: engineMenuAction(id), icon: chatTypeIcon(id), label: () => AGENT_ENGINE_LABELS[id],
-      ...(available ? { title: ENGINE_MENU[id].title } : unavailable(detail)),
+      action: engineMenuAction(id), icon: isLocalEngine(id) ? 'i-monitor' : chatTypeIcon(id), label: () => isLocalEngine(id) ? t('MarksLLM (local)') : AGENT_ENGINE_LABELS[id],
+      ...(available ? { title: isLocalEngine(id) ? () => t('New local model chat') : ENGINE_MENU[id].title } : unavailable(detail)),
       run: () => void create(undefined, id)
     })),
     projectChatItems: projectId => engines.map(({ id, available, detail }): RowMenuItem => ({
-      action: engineMenuAction(id), icon: chatTypeIcon(id), label: ENGINE_MENU[id].project,
+      action: engineMenuAction(id), icon: isLocalEngine(id) ? 'i-monitor' : chatTypeIcon(id), label: isLocalEngine(id) ? () => t('New local model chat in this project') : ENGINE_MENU[id].project,
       ...(available ? {} : unavailable(detail)),
       run: () => void create(projectId, id)
     })),

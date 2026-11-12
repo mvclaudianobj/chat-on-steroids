@@ -45,3 +45,16 @@ it('does not authorize an opaque token fabricated by renderer or API',()=>{
  expect(()=>consumeNativeMarksLlmConsent({purpose:'marksllm-pull'} as never,details)).toThrow('Native CEO consent required');
  expect(issueNativeMarksLlmConsent(false)).toBeNull();
 });
+it('native confirmation freezes the exact selected model even when the caller later names another',async()=>{
+ const {sender,frame,getWindow}=context();
+ const selected='qwen3:8b-q4_K_M';let reviewed:ReturnType<typeof marksLlmConsentDetails>|null=null;
+ let approved:ReturnType<typeof issueNativeMarksLlmConsent>=null;
+ await requestNativeMarksLlmConsent({sender,senderFrame:frame},getWindow,
+  async (_window,details)=>{reviewed=details;return true;},async ticket=>{approved=ticket;},selected);
+ expect(reviewed).toMatchObject({model:selected,license:'Apache-2.0',sizeBytes:5_225_374_496});
+ expect(()=>consumeNativeMarksLlmConsent(approved,details)).toThrow('Native CEO consent required');
+ expect(()=>consumeNativeMarksLlmConsent(approved,marksLlmConsentDetails(selected))).toThrow('Native CEO consent required');
+ const another=issueNativeMarksLlmConsent(true,100,selected)!;
+ expect(consumeNativeMarksLlmConsent(another,undefined,120).model).toBe(selected);
+ expect(()=>issueNativeMarksLlmConsent(true,100,'unreviewed:latest')).toThrow('Native CEO consent required');
+});

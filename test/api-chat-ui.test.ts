@@ -147,6 +147,71 @@ it('offers CLIProxy after ChatGPT in New chat and opens the created API chat in 
   expect($('apiChatLabel').textContent).toBe('CLIProxy · gpt-5');
 });
 
+it('offers an enabled local provider and requires explicit model choice before creating its chat', async () => {
+  installInAppDialog(dom);
+  const local = { id: 'marksllm', label: 'MarksLLM', available: true, enabled: true, hidden: false, detail: '', terminal: null };
+  const api = apiMock({
+    apiChatEngines: vi.fn(async () => ({ ok: true, data: [...engineList(), local] })),
+    marksLlmStatus: vi.fn(async () => ({ ok: true, data: { enabled: true, ollamaRunning: true } })),
+    apiChatModels: vi.fn(async () => ({ ok: true, data: { models: [
+      { id: 'local:small', label: 'Local compact', modality: 'chat', role: 'general' },
+      { id: 'local:large', label: 'Large model', modality: 'chat', role: 'programmer', fit: 'insufficient' },
+      { id: 'local:embedding', label: 'Embeddings', modality: 'embedding' }
+    ] } })),
+    apiChatCreate: vi.fn(async () => ({ ok: true, data: { ...view({ model: 'local:small' }), engine: 'marksllm' } }))
+  });
+  const chat = createApiChatUi(api, { showTab: vi.fn(), workspace: () => null, selectChat: vi.fn(), selectedChat: () => null });
+  await vi.waitFor(() => expect(chat.newChatItems().some(item => item.action === 'new-chat-engine-marksllm')).toBe(true));
+  const pending = chat.create(null, 'marksllm' as never);
+  const selector = await vi.waitFor(() => {
+    const node = dom.window.document.querySelector<HTMLSelectElement>('#localChatModelChoice');
+    expect(node).not.toBeNull();
+    return node!;
+  });
+  expect(api.apiChatCreate).not.toHaveBeenCalled();
+  expect(dom.window.document.querySelector('.local-model-dialog')?.textContent).toContain('heavy programming');
+  expect([...selector.options].map(item => item.value)).toEqual(['', 'local:small', 'local:large']);
+  expect(selector.options[1]?.textContent).toContain('General conversation');
+  expect(selector.options[2]?.disabled).toBe(true);
+  selector.value = 'local:small';
+  selector.dispatchEvent(new dom.window.Event('change'));
+  (dom.window.document.querySelector('.local-model-dialog .btn-solid') as HTMLButtonElement).click();
+  await pending;
+  expect(api.apiChatCreate).toHaveBeenCalledWith({ projectId: null, engine: 'marksllm', model: 'local:small' });
+  expect(dom.window.document.querySelector('.local-model-dialog')).toBeNull();
+  const notice = $('apiChatLocalNotice');
+  expect(notice.hidden).toBe(false);
+  chat.sync();
+  expect(notice.hidden).toBe(true);
+});
+
+it('does not create a local chat when the runtime is disabled or no model is authorized', async () => {
+  const api = apiMock({ marksLlmStatus: vi.fn(async () => ({ ok: true, data: { enabled: false, ollamaRunning: true } })) });
+  const chat = createApiChatUi(api, { showTab: vi.fn(), workspace: () => null, selectedChat: () => null });
+  expect(await chat.create(null, 'marksllm' as never)).toBeNull();
+  expect(api.apiChatCreate).not.toHaveBeenCalled();
+  api.marksLlmStatus.mockResolvedValueOnce({ ok: true, data: { enabled: true, ollamaRunning: true, apiListening: false } });
+  expect(await chat.create(null, 'marksllm' as never)).toBeNull();
+  expect(api.apiChatModels).not.toHaveBeenCalled();
+  api.marksLlmStatus.mockResolvedValueOnce({ ok: true, data: { enabled: true, ollamaRunning: true } });
+  api.apiChatModels.mockResolvedValueOnce({ ok: true, data: { models: [] } });
+  expect(await chat.create(null, 'marksllm' as never)).toBeNull();
+  expect(api.apiChatCreate).not.toHaveBeenCalled();
+});
+
+it('shows disabled MarksLLM in the New chat provider list while the local engine is switched off', async () => {
+  const api = apiMock({
+    apiChatEngines: vi.fn(async () => ({ ok: true, data: [...engineList(),
+      { id: 'marksllm', label: 'MarksLLM', available: false, enabled: false, hidden: false, detail: 'Enable MarksLLM in Modules', terminal: null }
+    ] }))
+  });
+  const chat = createApiChatUi(api, { showTab: vi.fn(), workspace: () => null, selectedChat: () => null });
+  await vi.waitFor(() => expect(chat.newChatItems().some(item => item.action === 'new-chat-engine-marksllm')).toBe(true));
+  const local = chat.newChatItems().find(item => item.action === 'new-chat-engine-marksllm')!;
+  expect(local.disabled).toBe(true);
+  expect(local.detail?.()).toContain('Enable MarksLLM');
+});
+
 it("offers a CLIProxy chat in a project's menu that belongs to that project, not the selected one", async () => {
   const api = apiMock();
   const selectChat = vi.fn();

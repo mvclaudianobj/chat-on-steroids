@@ -6,8 +6,9 @@ import { shell } from 'electron';
 import { localLlmPreflight } from './local-llm.js';
 import { meshLlm } from './mesh-llm.js';
 import { initMarksLlmApiPath, startMarksLlmApi, stopMarksLlmApi, marksLlmApiAddress } from './marksllm-api.js';
-import { consumeNativeMarksLlmConsent, marksLlmConsentDetails, type NativeMarksLlmTicket } from './marksllm-consent.js';
-import { RECOMMENDED_MODEL, marksLlmDownloadProgress, marksLlmFreeDiskBytes, isMarksLlmDownloadActive, startMarksLlmDownload, cancelMarksLlmDownload, resetMarksLlmDownload, type PullProgress } from './marksllm-download.js';
+import { consumeNativeMarksLlmConsent, type NativeMarksLlmTicket } from './marksllm-consent.js';
+import { marksLlmDownloadProgress, marksLlmFreeDiskBytes, isMarksLlmDownloadActive, startMarksLlmDownload, cancelMarksLlmDownload, resetMarksLlmDownload, type PullProgress } from './marksllm-download.js';
+import { localLlmDownloadableModel } from '../shared/local-llm.js';
 
 const OLLAMA = 'http://127.0.0.1:11434';
 const ROLES = ['programmer','reviewer','operator','reasoning'] as const;
@@ -30,7 +31,8 @@ type Role = typeof ROLES[number];
 type Config = { selectedModel: string | null; roles: Record<string,string>; context:number; maxTokens:number; routeByRole:boolean };
 export type MarksLlmAction = 'enable'|'disable'|'configure'|'test'|'cancel'|'open-install'|'stop-mesh'|'cancel-download';
 export type MarksLlmPayload = { model?:string; role?:string; enabled?:boolean; context?:number; maxTokens?:number; prompt?:string; routeByRole?:boolean };
-export type MarksLlmState = { freeDiskBytes:number|null; download:PullProgress; meshRunning:boolean; ollamaInstalled:boolean; ollamaVersion:string|null; enabled:boolean; apiListening:boolean; apiAddress:string|null; ollamaRunning:boolean; installedModels:string[]; selectedModel:string|null; roles:Record<string,string>; context:number; maxTokens:number; routeByRole:boolean; busy:boolean; error:string|null; hardware:Awaited<ReturnType<typeof localLlmPreflight>>; latestTest?:{response:string;latencyMs:number;tokensPerSecond:number;ramUsedBytes:number|null;vramUsedBytes:number|null} };
+export type MarksLlmMemoryUsage = { model:string;ramUsedBytes:number;vramUsedBytes:number;sampledAt:number };
+export type MarksLlmState = { freeDiskBytes:number|null; download:PullProgress; meshRunning:boolean; ollamaInstalled:boolean; ollamaVersion:string|null; enabled:boolean; apiListening:boolean; apiAddress:string|null; ollamaRunning:boolean; installedModels:string[]; selectedModel:string|null; roles:Record<string,string>; context:number; maxTokens:number; routeByRole:boolean; busy:boolean; error:string|null; hardware:Awaited<ReturnType<typeof localLlmPreflight>>; memoryUsage:MarksLlmMemoryUsage|null; latestTest?:{response:string;latencyMs:number;tokensPerSecond:number;ramUsedBytes:number|null;vramUsedBytes:number|null} };
 let root:string|null=null;
 let enabled=false;
 let pendingMeshStarts=0;
@@ -38,6 +40,7 @@ let pendingMarksEnables=0;
 let pendingMarksDownloads=0;
 let downloadEpoch=0;
 let busy=false;
+let activeModel:string|null=null;
 let controller:AbortController|null=null;
 let generation=0;
 let lifecycle:Promise<void>=Promise.resolve();
@@ -55,7 +58,7 @@ async function probe():Promise<{models:{name:string;size:number}[];running:boole
  return {running:true,models};
  }catch{return {running:false,models:[]};}
 }
-export function initMarksLlm(rootPath:string):void {downloadEpoch++;resetMarksLlmDownload();root=path.join(rootPath,'marksllm');initMarksLlmApiPath(rootPath);enabled=false;busy=false;controller=null;generation++;latestTest=undefined;error=null;config={selectedModel:null,roles:{},context:4096,maxTokens:256,routeByRole:false};ready=loadMarksLlmConfig();}
+export function initMarksLlm(rootPath:string):void {downloadEpoch++;resetMarksLlmDownload();root=path.join(rootPath,'marksllm');initMarksLlmApiPath(rootPath);enabled=false;busy=false;activeModel=null;controller=null;generation++;latestTest=undefined;error=null;config={selectedModel:null,roles:{},context:4096,maxTokens:256,routeByRole:false};ready=loadMarksLlmConfig();}
 export async function loadMarksLlmConfig():Promise<void>{if(!root)return;try{const directory=await fs.lstat(root);if(!directory.isDirectory()||directory.isSymbolicLink())return;const st=await fs.lstat(path.join(root,'config.json'));if(!st.isFile()||st.isSymbolicLink()||st.size>4096)return;const data=JSON.parse(await fs.readFile(path.join(root,'config.json'),'utf8')) as Partial<Config>;if(validModel(data.selectedModel))config.selectedModel=data.selectedModel;if(Number.isInteger(data.context)&&data.context!>=256&&data.context!<=8192)config.context=data.context!;if(Number.isInteger(data.maxTokens)&&data.maxTokens!>=16&&data.maxTokens!<=2048)config.maxTokens=data.maxTokens!;if(data.routeByRole===true)config.routeByRole=true;if(data.roles&&typeof data.roles==='object'&&!Array.isArray(data.roles))for(const r of ROLES){if(validModel(data.roles[r]))config.roles[r]=data.roles[r]!;}}catch{ /* Read failure never enables runtime. */ }}
 async function save():Promise<void>{if(!root)throw Error('MarksLLM unavailable');await fs.mkdir(root,{recursive:true,mode:0o700});const directory=await fs.lstat(root);if(!directory.isDirectory()||directory.isSymbolicLink())throw Error('MarksLLM profile unavailable');const file=path.join(root,'config.json');try{const existing=await fs.lstat(file);if(!existing.isFile()||existing.isSymbolicLink())throw Error('MarksLLM profile unavailable');}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}const tmp=path.join(root,`config-${process.pid}-${Date.now()}.tmp`);try{await fs.writeFile(tmp,JSON.stringify(config),{mode:0o600,flag:'wx'});await fs.rename(tmp,file);}finally{await fs.rm(tmp,{force:true}).catch(()=>{});}}
 async function ollamaBinaryInstalled():Promise<boolean>{
@@ -70,22 +73,48 @@ async function ollamaVersion():Promise<string|null>{
  }catch{return null;}
 }
 export function marksLlmRuntimeEnabled():boolean{return enabled||pendingMarksEnables>0||pendingMarksDownloads>0||isMarksLlmDownloadActive();}
+/** Only configured, installed, executable model names are offered by /v1/models. */
+export async function listMarksLlmApiModels():Promise<string[]>{
+ await ready;
+ if(!enabled||!marksLlmApiAddress())return [];
+ const inventory=await probe();
+ if(!inventory.running)return [];
+ const allowed=new Set([config.selectedModel,...(config.routeByRole?Object.values(config.roles):[])].filter((name):name is string=>!!name));
+ return inventory.models.map(item=>item.name).filter(name=>allowed.has(name));
+}
+/** Ollama's actual resident allocation; missing or malformed /api/ps means unavailable. */
+async function residentMemory(model:string):Promise<MarksLlmMemoryUsage|null>{
+ try{
+  const response=await fetch(`${OLLAMA}/api/ps`,{signal:AbortSignal.timeout(1200),redirect:'error'});
+  if(!response.ok)return null;
+  const value=await limitedJson(response,256*1024) as {models?:unknown};
+  if(!Array.isArray(value.models))return null;
+  const row=value.models.find(item=>!!item&&typeof item==='object'&&(item as {name?:unknown}).name===model) as {size?:unknown;size_vram?:unknown}|undefined;
+  if(!row||typeof row.size!=='number'||typeof row.size_vram!=='number'||
+    !Number.isFinite(row.size)||!Number.isFinite(row.size_vram)||row.size<0||row.size>Number.MAX_SAFE_INTEGER||
+    row.size_vram<0||row.size_vram>row.size)return null;
+  return {model,ramUsedBytes:row.size-row.size_vram,vramUsedBytes:row.size_vram,sampledAt:Date.now()};
+ }catch{return null;}
+}
 /** Reserve the legacy Mesh start synchronously, before its asynchronous staging. */
 export async function guardedMeshStart(action:()=>Promise<void>):Promise<void>{
  if(marksLlmRuntimeEnabled())throw Error('Stop MarksLLM before starting Mesh-LLM.');
  pendingMeshStarts++;
  try{await action();}finally{pendingMeshStarts--;}
 }
-export async function marksLlmStatus():Promise<MarksLlmState>{await ready;const [ollama,hardware,installed,version,mesh,freeDiskBytes]=await Promise.all([probe(),localLlmPreflight(),ollamaBinaryInstalled(),ollamaVersion(),meshLlm.status().catch(()=>null),marksLlmFreeDiskBytes()]);return {freeDiskBytes,download:marksLlmDownloadProgress(),meshRunning:mesh?.running??false,ollamaInstalled:installed||ollama.running,ollamaVersion:version,enabled,apiListening:marksLlmApiAddress()!==null,apiAddress:marksLlmApiAddress(),ollamaRunning:ollama.running,installedModels:ollama.models.map(m=>m.name),selectedModel:config.selectedModel,roles:{...config.roles},context:config.context,maxTokens:config.maxTokens,routeByRole:config.routeByRole,busy,error,hardware,latestTest};}
+export async function marksLlmStatus():Promise<MarksLlmState>{await ready;const model=activeModel??config.selectedModel;const epoch=generation;const [ollama,hardware,installed,version,mesh,freeDiskBytes,measured]=await Promise.all([probe(),localLlmPreflight(),ollamaBinaryInstalled(),ollamaVersion(),meshLlm.status().catch(()=>null),marksLlmFreeDiskBytes(),enabled&&busy&&model&&!controller?.signal.aborted?residentMemory(model):Promise.resolve(null)]);const memoryUsage=epoch===generation&&model===(activeModel??config.selectedModel)?measured:null;return {freeDiskBytes,download:marksLlmDownloadProgress(),meshRunning:mesh?.running??false,ollamaInstalled:installed||ollama.running,ollamaVersion:version,enabled,apiListening:marksLlmApiAddress()!==null,apiAddress:marksLlmApiAddress(),ollamaRunning:ollama.running,installedModels:ollama.models.map(m=>m.name),selectedModel:config.selectedModel,roles:{...config.roles},context:config.context,maxTokens:config.maxTokens,routeByRole:config.routeByRole,busy,error,hardware,memoryUsage,latestTest};}
 function assertMemory(size:number,available:number,freeGpu:number|null):void {if(size<=0||!Number.isFinite(size))throw Error('Model size unavailable');const vramBudget=Math.max(0,(freeGpu??0)-GIB);const memoryLeft=Math.max(0,size-vramBudget);if(available-memoryLeft<2*GIB)throw Error('Insufficient RAM or VRAM for selected model');}
 /** The only inference admission lock, used identically by the panel and loopback API. */
-export async function inferMarksLlm(modelName:string,messages:{role:string;content:string}[],signal?:AbortSignal,setupTest=false):Promise<{response:string;latencyMs:number;tokensPerSecond:number;ramUsedBytes:number|null;vramUsedBytes:number|null;promptTokens:number;completionTokens:number}>{
- if(!enabled&&!(setupTest&&modelName===RECOMMENDED_MODEL&&isMarksLlmDownloadActive()))throw Error('MarksLLM disabled');if(busy)throw Error('MarksLLM busy');if(isMarksLlmDownloadActive()&&!setupTest)throw Error('Download in progress');if(!validModel(modelName))throw Error('Invalid model');
+export async function inferMarksLlmStream(modelName:string,messages:{role:string;content:string}[],signal:AbortSignal|undefined,onDelta:(delta:string)=>void){
+ return inferMarksLlm(modelName,messages,signal,false,onDelta);
+}
+export async function inferMarksLlm(modelName:string,messages:{role:string;content:string}[],signal?:AbortSignal,setupTest=false,onDelta?:(delta:string)=>void):Promise<{response:string;latencyMs:number;tokensPerSecond:number;ramUsedBytes:number|null;vramUsedBytes:number|null;promptTokens:number;completionTokens:number}>{
+ if(!enabled&&!(setupTest&&localLlmDownloadableModel(modelName)&&isMarksLlmDownloadActive()))throw Error('MarksLLM disabled');if(busy)throw Error('MarksLLM busy');if(isMarksLlmDownloadActive()&&!setupTest)throw Error('Download in progress');if(!validModel(modelName))throw Error('Invalid model');
  const resolvedModel=config.routeByRole&&Object.hasOwn(config.roles,modelName)?config.roles[modelName]!:modelName;
  if(!config.routeByRole&&resolvedModel!==config.selectedModel)throw Error('Model is not selected');
  if(config.routeByRole&&resolvedModel!==config.selectedModel&&!Object.values(config.roles).includes(resolvedModel))throw Error('Model route unavailable');
  if(!validModel(resolvedModel))throw Error('Invalid model');
- busy=true;const epoch=++generation;const own=new AbortController();controller=own;
+ busy=true;activeModel=resolvedModel;const epoch=++generation;const own=new AbortController();controller=own;
  const abort=()=>own.abort();signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)own.abort();const timeout=setTimeout(abort,60_000);let dispatched=false;
  try{
  const inventory=await probe();if(!inventory.running)throw Error('Ollama is stopped');const model=inventory.models.find(m=>m.name===resolvedModel);if(!model)throw Error('Model not installed');
@@ -99,18 +128,44 @@ export async function inferMarksLlm(modelName:string,messages:{role:string;conte
  if(loaded.models.some(item=>!item||typeof item!=='object'||typeof (item as {name?:unknown}).name!=='string'||(item as {name:string}).name!==resolvedModel))
    throw Error('Another Ollama model is loaded');
  if(own.signal.aborted||epoch!==generation)throw Error('Cancelled');
- const start=performance.now();dispatched=true;const res=await fetch(`${OLLAMA}/api/chat`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:resolvedModel,messages,stream:false,keep_alive:'5s',options:{num_ctx:config.context,num_predict:config.maxTokens}}),signal:own.signal,redirect:'error'});
- if(!res.ok)throw Error('Ollama inference unavailable');const json=await limitedJson(res,128*1024) as {message?:{content?:unknown};eval_count?:number;eval_duration?:number;prompt_eval_count?:number};
+ const start=performance.now();dispatched=true;const res=await fetch(`${OLLAMA}/api/chat`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:resolvedModel,messages,stream:!!onDelta,keep_alive:'5s',options:{num_ctx:config.context,num_predict:config.maxTokens}}),signal:own.signal,redirect:'error'});
+ if(!res.ok)throw Error('Ollama inference unavailable');
+ let json:{message?:{content?:unknown};eval_count?:number;eval_duration?:number;prompt_eval_count?:number};
+ if(onDelta){
+   if(!res.body)throw Error('Ollama returned no stream');
+   const reader=res.body.getReader(),decoder=new TextDecoder();
+   let line='',answer='',done=false,tail:{eval_count?:number;eval_duration?:number;prompt_eval_count?:number}={};
+   const consume=(raw:string):void=>{
+     if(!raw.trim())return;
+     const part=JSON.parse(raw) as {error?:unknown;message?:{content?:unknown};done?:unknown;eval_count?:number;eval_duration?:number;prompt_eval_count?:number};
+     if(part.error)throw Error('Ollama inference unavailable');
+     if(typeof part.message?.content==='string'){
+       const delta=part.message.content;
+       if(answer.length+delta.length>16384)throw Error('Ollama response too large');
+       if(own.signal.aborted||epoch!==generation)throw Error('Cancelled');
+       answer+=delta;if(delta)onDelta(delta);
+     }
+     if(part.done===true){done=true;tail=part;}
+   };
+   try{
+     while(!done){
+       if(own.signal.aborted||epoch!==generation)throw Error('Cancelled');
+       const next=await reader.read();if(next.done)break;
+       line+=decoder.decode(next.value,{stream:true});
+       if(line.length>128*1024)throw Error('Ollama response too large');
+       let index=line.indexOf('\n');
+       while(index>=0){const raw=line.slice(0,index);line=line.slice(index+1);consume(raw);index=line.indexOf('\n');}
+     }
+     if(!done){line+=decoder.decode();consume(line);}
+     if(!done)throw Error('Ollama stream ended without completion');
+     json={message:{content:answer},...tail};
+   }finally{await reader.cancel().catch(()=>{});}
+ }else json=await limitedJson(res,128*1024) as typeof json;
  if(typeof json.message?.content!=='string')throw Error('Ollama returned invalid response');if(epoch!==generation||own.signal.aborted)throw Error('Cancelled');
- let ramUsedBytes:number|null=null,vramUsedBytes:number|null=null;
- // Ollama reports loaded model allocation by CPU/GPU via /api/ps; this is measured usage,
- // not the machine-wide memory delta. Missing metrics stay unavailable instead of guessed.
- try{const ps=await fetch(`${OLLAMA}/api/ps`,{signal:AbortSignal.timeout(1200),redirect:'error'});
- if(ps.ok){const info=await limitedJson(ps,256*1024) as {models?:Array<{name?:string;size?:number;size_vram?:number}>};
- const active=info.models?.find(item=>item.name===resolvedModel);
- if(active&&Number.isFinite(active.size)&&Number.isFinite(active.size_vram)&&active.size!>=active.size_vram!&&active.size_vram!>=0){
- vramUsedBytes=active.size_vram!;ramUsedBytes=active.size!-active.size_vram!;}}
- }catch{ /* Metrics are optional; inference success must stand. */ }
+ // Model residency reports measured CPU/GPU allocation. Hardware reports system RAM
+ // availability and total/free VRAM separately. Neither is a guessed process RSS.
+ const memory=await residentMemory(resolvedModel);
+ const ramUsedBytes=memory?.ramUsedBytes??null,vramUsedBytes=memory?.vramUsedBytes??null;
  if(own.signal.aborted||epoch!==generation)throw Error('Cancelled');
  const latencyMs=Math.round(performance.now()-start);const completionTokens=Number.isFinite(json.eval_count)?Math.max(0,Math.floor(json.eval_count!)):0;
  const tokensPerSecond=json.eval_duration&&json.eval_duration>0?Math.round(completionTokens*1e11/json.eval_duration)/100:0;
@@ -122,7 +177,7 @@ export async function inferMarksLlm(modelName:string,messages:{role:string;conte
  // Never let an unload error hide a completed/cancelled inference.
  if(dispatched)try{await fetch(`${OLLAMA}/api/generate`,{method:'POST',headers:{'content-type':'application/json'},
  body:JSON.stringify({model:resolvedModel,keep_alive:0}),signal:AbortSignal.timeout(2500),redirect:'error'});}catch{}
- if(controller===own)controller=null;busy=false;
+ if(controller===own){controller=null;activeModel=null;busy=false;}
  }
 }
 export async function marksLlmAction(action:MarksLlmAction,payload:MarksLlmPayload={}):Promise<MarksLlmState>{
@@ -154,7 +209,9 @@ export async function shutdownMarksLlm():Promise<void>{downloadEpoch++;cancelMar
 /** Not exposed through marksLlm:action, HTTP control API or MCP.
  * Requires an opaque, one-use ticket generated after main's native CEO confirmation. */
 export async function startNativeApprovedMarksLlmDownload(ticket:NativeMarksLlmTicket):Promise<MarksLlmState>{
- const consent=consumeNativeMarksLlmConsent(ticket,marksLlmConsentDetails());
+ // The opaque one-shot ticket carries the native dialog's exact model identity;
+ // it is never chosen by a separate untrusted input after confirmation.
+ const consent=consumeNativeMarksLlmConsent(ticket);
  const acceptedEpoch=downloadEpoch;
  pendingMarksDownloads++;
  try{
@@ -166,8 +223,8 @@ export async function startNativeApprovedMarksLlmDownload(ticket:NativeMarksLlmT
   if(enabled||busy||pendingMeshStarts>0||pendingMarksEnables>0)throw Error('Stop active inference before download');
   await startMarksLlmDownload(consent,async signal=>{
     if(signal.aborted)throw Error('Cancelled');
-    config={...config,selectedModel:RECOMMENDED_MODEL};await save();
-    await inferMarksLlm(RECOMMENDED_MODEL,[{role:'user',content:'Responda apenas 4: 2 + 2?'}],signal,true);
+    config={...config,selectedModel:consent.model};await save();
+    await inferMarksLlm(consent.model,[{role:'user',content:'Responda apenas 4: 2 + 2?'}],signal,true);
   });
   return marksLlmStatus();
  }finally{pendingMarksDownloads--;}

@@ -159,6 +159,8 @@ export function mainTexts(): Record<MainText, string> {
     'Confirm MarksLLM download': t('Confirm MarksLLM download'),
     'Confirm download of this specific model?': t('Confirm download of this specific model?'),
     'Confirm download': t('Confirm download'),
+    'Required free disk': t('Required free disk'),
+    'Available disk': t('Available disk'),
     'Remove this local project grouping?': t('Remove this local project grouping?'),
     'Delete this chat group?': t('Delete this chat group?'),
     'CEO: change Company seats or name?': t('CEO: change Company seats or name?'),

@@ -585,6 +585,14 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .api-chat-approval[hidden] { display: none; }
 .api-chat-route-notice { margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--edge); color: var(--muted); font-size: calc(13px * var(--text-scale, 1)); }
 .api-chat-route-notice[hidden] { display: none; }
+.local-model-dialog { padding: 20px 24px; }
+.local-model-dialog > h2 { margin: 0 0 12px; font-size: calc(17px * var(--text-scale, 1)); }
+.local-model-dialog > p { margin: 8px 0 16px; color: var(--soft); font-size: calc(13px * var(--text-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; }
+.local-model-dialog > label { display: grid; gap: 8px; color: var(--ink); font-size: calc(13px * var(--text-scale, 1)); }
+.local-model-dialog > label select { width: 100%; min-height: 36px; min-width: 0; }
+.local-model-dialog .plugin-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 8px; }
+.local-model-dialog .plugin-dialog-actions button { min-height: 36px; padding: 8px 14px; }
+.local-model-dialog .plugin-dialog-actions .btn-solid { background: var(--accent); color: var(--on-accent); border-radius: 8px; }
 .api-chat-approval { display: grid; gap: 8px; margin: 0; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--edge); color: var(--ink); font-size: calc(13px * var(--text-scale, 1)); }
 .api-chat-approval-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .api-chat-approval-head code { color: var(--soft); }

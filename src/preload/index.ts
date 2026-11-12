@@ -620,7 +620,7 @@ const api = {
   modulesStatus: () => call<MarksModuleState[]>('modules:status'),
   localLlmPreflight: () => call<import('../shared/local-llm.js').LocalLlmStatus>('localLlm:preflight'),
   marksLlmStatus: () => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:status'),
-  marksLlmRequestDownload: () => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:requestDownload'),
+  marksLlmRequestDownload: (model?:string) => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:requestDownload',model?{model}:undefined),
   marksLlmAction: (action: import('../main/marksllm-runtime.js').MarksLlmAction, payload?: import('../main/marksllm-runtime.js').MarksLlmPayload) => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:action', {action,payload}),
   moduleAction: (id: MarksModuleState['id'], action: MarksModuleAction, managementUrl?: string) => call<MarksModuleState[]>('modules:action', { id, action, managementUrl }),
   // Chat Marks: CLIProxyAPI management. The password only travels in; API keys come back masked.

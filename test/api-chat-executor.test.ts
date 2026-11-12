@@ -11,6 +11,10 @@ vi.mock('../src/main/secrets.js', () => ({
   storedSecretsUnreadable: () => false,
   secretsRevision: () => 1
 }));
+vi.mock('../src/main/marksllm-api.js',()=>({
+  marksLlmApiAddress:()=> 'http://127.0.0.1:19333',
+  marksLlmApiCredential:()=> 'local-rotating-key'
+}));
 
 const { defaultConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { flushDurable, initDurableStore, readDurable, resetDurableForTests, writeDurableNow } = await import('../src/main/durable.js');
@@ -79,6 +83,99 @@ afterAll(async () => {
 });
 
 describe('API chat executor', () => {
+  it('persists a MarksLLM chat engine and sends its selected Ollama tag only to the local authenticated API',async()=>{
+    const model='qwen3:8b-q4_K_M';
+    const chat=await executor.createApiChat({engine:'marksllm',model});
+    expect(chat).toMatchObject({engine:'marksllm',model,effort:null});
+    const fetchImpl=vi.fn(async()=>sse([delta('Local reply')]));
+    const sent=await executor.sendApiChat(chat.sessionId,'Olá',fetchImpl as unknown as typeof fetch,'marksllm');
+    expect(await sent.done).toBe('completed');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url,init]=fetchImpl.mock.calls[0] as unknown as [string,RequestInit];
+    expect(url).toBe('http://127.0.0.1:19333/v1/chat/completions');
+    expect((init.headers as Record<string,string>).authorization).toBe('Bearer local-rotating-key');
+    const body=JSON.parse(init.body as string);
+    expect(body).toMatchObject({model,stream:true,stream_options:{include_usage:true}});
+    expect(body.tools).toBeUndefined();
+    expect(body.reasoning_effort).toBeUndefined();
+    expect((await store.readEvents(chat.sessionId)).some(event=>event.kind==='assistant_message'&&event.message.text==='Local reply')).toBe(true);
+    expect(await readDurable(executor.API_CHAT_SESSIONS_STATE)).toEqual({[chat.sessionId]:{engine:'marksllm',model,effort:null}});
+    await expect(executor.apiChatView(chat.sessionId)).rejects.toThrow('another engine');
+    await expect(executor.apiChatView(chat.sessionId,'marksllm')).resolves.toMatchObject({engine:'marksllm',running:false});
+  });
+  it('fits long multibyte MarksLLM history into the real 64 KiB UTF-8 JSON body and warns without losing the current question', async () => {
+    const model = 'qwen3:8b-q4_K_M';
+    const chat = await executor.createApiChat({ engine:'marksllm', model });
+    for (let index = 0; index < 42; index++) {
+      const content = `old-${String(index).padStart(2, '0')}:` + '🐥'.repeat(2_500);
+      const message = { text: content, truncated: false as const, chars: content.length };
+      if (index % 2) {
+        await store.upsertMessageEvent(chat.sessionId, {
+          time: index + 1, source: 'app', kind: 'assistant_message',
+          turnId: `historical-${index}`, final: true, state: 'final',
+          messageId: `historic-${index}`, message
+        });
+      } else {
+        await store.upsertMessageEvent(chat.sessionId, {
+          time: index + 1, source: 'app', kind: 'user_message',
+          messageId: `historic-${index}`, message
+        });
+      }
+    }
+    const original = await executor.apiChatContext(chat.sessionId);
+    const current = '🐣'.repeat(4_000); // 8,000 UTF-16 units but 16,000 UTF-8 bytes
+    const fetchImpl = vi.fn(async (_url:string, init:RequestInit) => {
+      expect(Buffer.byteLength(init.body as string, 'utf8')).toBeLessThanOrEqual(64 * 1024);
+      return sse([delta('Answer without HTTP 413')]);
+    });
+    const {done} = await executor.sendApiChat(chat.sessionId,current,fetchImpl as unknown as typeof fetch,'marksllm');
+    expect(await done).toBe('completed');
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    const sent = bodyOf(fetchImpl).messages;
+    expect(sent.at(-1)).toEqual({role:'user', content:current});
+    expect(sent[0]?.role).toBe('system');
+    expect(sent.slice(1,-1)).toEqual(original.slice(-(sent.length - 2)));
+    expect(sent.length).toBeLessThanOrEqual(32);
+    expect(sent.length).toBeLessThan(original.length + 2);
+    const notices = (await store.readEvents(chat.sessionId)).filter(event => event.kind === 'note');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.message.text).toMatch(/local request limits.*oldest message\(s\) omitted.*current message was kept/);
+  });
+  it('warns when an oversized historical message is shortened and does not split a surrogate pair', async () => {
+    const chat = await executor.createApiChat({ engine: 'marksllm', model: 'qwen3:8b-q4_K_M' });
+    const historical = 'a'.repeat(8_191) + '🐥'.repeat(500);
+    await store.upsertMessageEvent(chat.sessionId, {
+      time: 1, source: 'app', kind: 'user_message', messageId: 'oversized-history',
+      message: { text: historical, truncated: false, chars: historical.length }
+    });
+    const fetchImpl = vi.fn(async () => sse([delta('done')]));
+    const { done } = await executor.sendApiChat(chat.sessionId, 'Current question', fetchImpl as unknown as typeof fetch, 'marksllm');
+    expect(await done).toBe('completed');
+    const context = bodyOf(fetchImpl).messages;
+    expect(context[1]?.content).toBe('a'.repeat(8_191));
+    expect(context.at(-1)).toEqual({ role: 'user', content: 'Current question' });
+    const notices = (await store.readEvents(chat.sessionId)).filter(event => event.kind === 'note');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.message.text).toMatch(/1 earlier message\(s\) shortened.*current message was kept/);
+  });
+  it('budgets actual serialized escaping, message role, model and streaming overhead', () => {
+    const history = Array.from({length:30},(_,index) => ({
+      role: index % 2 ? 'assistant' as const : 'user' as const,
+      content: `${index}:\\"` + 'é\\\"'.repeat(2_000)
+    }));
+    const current = '🐣'.repeat(4_000);
+    const model = 'local-model-🎯';
+    const bounded = executor.boundedMarksLlmMessages(model,history,current);
+    const serialized = JSON.stringify({
+      model, messages:bounded.messages, stream:true, stream_options:{include_usage:true}
+    });
+    expect(Buffer.byteLength(serialized,'utf8')).toBeLessThanOrEqual(64*1024);
+    expect(bounded.omitted).toBeGreaterThan(0);
+    expect(bounded.messages.at(-1)).toEqual({role:'user',content:current});
+    expect(bounded.messages.slice(1,-1)).toEqual(history.slice(bounded.omitted));
+    const restored = [{role:'system' as const,content:bounded.messages[0]!.content},...history.slice(bounded.omitted-1),{role:'user' as const,content:current}];
+    expect(Buffer.byteLength(JSON.stringify({model,messages:restored,stream:true,stream_options:{include_usage:true}}),'utf8')).toBeGreaterThan(64*1024);
+  });
   it('creates a real session in the cosapi namespace with the default model', async () => {
     const chat = await executor.createApiChat();
     expect(chat.conversationId).toMatch(/^cosapi-[0-9a-f-]{36}$/);
