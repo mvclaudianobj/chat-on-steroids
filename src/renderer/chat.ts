@@ -5630,13 +5630,32 @@ function approvalCardPanel(sessionId: string): HTMLElement {
   let revision = 0;
   const refresh = async (): Promise<ApprovalCardView[]> => {
     const own = ++revision;
-    const reply = await api.approvalCards(sessionId);
-    if (own !== revision || !reply.ok) return [...items.values()].map(item => item.current()).filter(
+    const reply = typeof api.approvalCards === 'function'
+      ? await api.approvalCards(sessionId).catch(() => undefined)
+      : null;
+    if (own !== revision) return [...items.values()].map(item => item.current()).filter(
       (card): card is ApprovalCardView => card !== null);
+    // A failed list read is not proof that any previously observed card ended.
+    // Only an unavailable/legacy list API may use its single-card projection.
+    if (reply === undefined || (reply && (!reply.ok ||
+        (reply.data !== null && !Array.isArray(reply.data)))))
+      return [...items.values()].map(item => item.current()).filter(
+        (card): card is ApprovalCardView => card !== null);
+    // The multi-card endpoint is authoritative when available. Older IPC
+    // consumers expose only the main-owned single-card projection; retain
+    // that exact card identity rather than treating a missing list as empty.
+    let cards: ApprovalCardView[];
+    if (reply?.ok && Array.isArray(reply.data)) cards = reply.data;
+    else {
+      const legacy = await api.approvalCard(sessionId).catch(() => null);
+      if (own !== revision || !legacy?.ok) return [...items.values()].map(item => item.current()).filter(
+        (card): card is ApprovalCardView => card !== null);
+      cards = legacy.data ? [legacy.data] : [];
+    }
     // The main process sends all pending cards, not whichever card was first in the DOM.
     // Do not sort by words: two identical requests have independent consent identities.
     const unique = new Map<string, ApprovalCardView>();
-    for (const card of reply.data) if (!unique.has(card.id)) unique.set(card.id, card);
+    for (const card of cards) if (!unique.has(card.id)) unique.set(card.id, card);
     for (const [id, item] of items) {
       if (!unique.has(id)) { item.element.remove(); items.delete(id); }
     }
@@ -5965,7 +5984,7 @@ function paintUnattributedApprovalCards(host: HTMLElement): void {
     };
     owner.addEventListener('chatmarks:approval-refresh', refresh);
   }
-  section.dispatchEvent(new Event('chatmarks:approval-refresh'));
+  section.dispatchEvent(new section.ownerDocument.defaultView!.Event('chatmarks:approval-refresh'));
 }
 
 function paintApprovalGrantsManager(): void {
@@ -6062,7 +6081,7 @@ function paintApprovalGrantsManager(): void {
   } else if(workersPanel.dataset.cardSignature!==cardSignature){
     workersPanel.dataset.cardSignature=cardSignature;
     workersPanel.querySelectorAll('.approval-card-list').forEach(panel=>
-      panel.dispatchEvent(new Event('chatmarks:approval-refresh')));
+      panel.dispatchEvent(new panel.ownerDocument.defaultView!.Event('chatmarks:approval-refresh')));
   }
   const current = selectedId && sessions.find(row => row.id === selectedId)?.conversationId;
   manager.hidden = !current;
