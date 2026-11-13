@@ -5739,7 +5739,8 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
         el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
       wordsIdentity = nextWordsIdentity;
     }
-    const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) || next.humanConsentFiled===true ||
+    const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) ||
+      next.humanConsentFiled===true ||
       next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
     const requiresCeo=next.route==='held'||next.suspicious===true;
     // Normal cards have exactly two action buttons; the native CEO button is
@@ -5803,16 +5804,19 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
     if (choice === 'allow' && card.suspicious) return;
     const submittedId=initial.id;
     if (submittedCardIds.has(submittedId)) return;
+    // Lock this exact card before crossing async IPC. Any intervening
+    // projection must see the lock and cannot re-enable a second click.
+    submittedCardIds.add(submittedId);
     deny.disabled = allow.disabled = true;
-    const reply = await api.answerApproval(sessionId, submittedId, choice);
-    if (!reply.ok || !reply.data.ok) {
+    say(() => t('Sending your answer to ChatGPT…'));
+    const reply = await api.answerApproval(sessionId, submittedId, choice).catch(() => null);
+    if (!reply?.ok || !reply.data.ok) {
+      submittedCardIds.delete(submittedId);
       await refresh();
-      if (!card || (reply.ok && !reply.data.ok && reply.data.error === 'card_changed'))
+      if (!card || (reply?.ok && !reply.data.ok && reply.data.error === 'card_changed'))
         say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
       return;
     }
-    submittedCardIds.add(submittedId);
-    say(() => t('Sending your answer to ChatGPT…'));
     // A DOM click is only delivery, never proof that ChatGPT accepted the answer.
     // Keep observing the actual card: a re-render or ignored synthetic click can
     // leave the same approval waiting, and must not be shown as completion.

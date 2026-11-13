@@ -240,6 +240,57 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     await waitFor(() => expect(answers).toEqual([['same-words-card-A','allow'],['same-words-card-B','deny']]));
   });
 
+  it('keeps only the clicked card disabled during in-flight IPC and after a stale projection', async () => {
+    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Tool: exec_command'];
+    const cards = [
+      { id:'inflight-card-A', lines:words, allow:true, route:'ceo', answer:null },
+      { id:'inflight-card-B', lines:words, allow:true, route:'ceo', answer:null }
+    ];
+    const answers: string[][] = [];
+    let reads = 0;
+    let resolveFirst!: (value: { ok: boolean }) => void;
+    const firstInFlight = new Promise<{ ok: boolean }>(resolve => { resolveFirst = resolve; });
+    const {w} = await boot([waitingRow], true, [], [], {
+      approvalCards: () => { reads++; return cards; }
+    });
+    // Hold the IPC envelope itself, beyond the harness's ordinary immediate
+    // {ok, data} wrapper, to exercise a real concurrent refresh.
+    (w as any).api.answerApproval = (_id: string, cardId: string, choice: string) => {
+      answers.push([cardId, choice]);
+      return cardId === 'inflight-card-A'
+        ? firstInFlight.then(data => ({ok:true, data}))
+        : Promise.resolve({ok:true, data:{ok:true}});
+    };
+    const timeline = w.document.getElementById('timeline')!;
+    const row = (id: string) => timeline.querySelector<HTMLElement>(`.approval-card[data-card-id="${id}"]`)!;
+    const button = (id: string, index: number) =>
+      row(id).querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[index]!;
+    await waitFor(() => expect(row('inflight-card-A')).toBeTruthy());
+    await waitFor(() => expect(row('inflight-card-B')).toBeTruthy());
+    button('inflight-card-A', 1).click();
+    expect(answers).toEqual([['inflight-card-A', 'allow']]);
+    const beforeRefresh = reads;
+    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
+    await waitFor(() => expect(reads).toBeGreaterThan(beforeRefresh));
+    await Promise.resolve();
+    expect(button('inflight-card-A', 1).disabled).toBe(true);
+    expect(button('inflight-card-B', 1).disabled).toBe(false);
+    button('inflight-card-A', 1).click();
+    expect(answers).toEqual([['inflight-card-A', 'allow']]);
+    resolveFirst({ ok:true });
+    await Promise.resolve();
+    const afterAnswer = reads;
+    // Even a stale main projection with answer:null cannot release an accepted local decision.
+    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
+    await waitFor(() => expect(reads).toBeGreaterThan(afterAnswer));
+    await Promise.resolve();
+    expect(button('inflight-card-A', 1).disabled).toBe(true);
+    expect(button('inflight-card-B', 0).disabled).toBe(false);
+    button('inflight-card-A', 1).click();
+    button('inflight-card-B', 0).click();
+    await waitFor(() => expect(answers).toEqual([['inflight-card-A', 'allow'], ['inflight-card-B', 'deny']]));
+  });
+
   it('keeps a held card separate from a normal card and reserves its Allow for trusted preload', async () => {
     const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Same words for both calls'];
     const cards = [
