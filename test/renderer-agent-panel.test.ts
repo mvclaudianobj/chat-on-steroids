@@ -33,6 +33,38 @@ it('answers a waiting worker inline without opening its chat or nesting action b
   expect(openMain).not.toHaveBeenCalled();
 });
 
+it('keeps an ended worker approval on the shared panel instead of falling back to the old open-only row', () => {
+  dom = new JSDOM('<main></main>');
+  Object.assign(globalThis, { document: dom.window.document });
+  const approvalPanel = vi.fn((id: string) => {
+    const panel = document.createElement('section');
+    panel.className = 'approval-card';
+    panel.dataset.sessionId = id;
+    for (const choice of ['deny', 'allow-once', 'chat', 'project', 'four-hours', 'until-restart', 'global-until-restart']) {
+      const button = document.createElement('button');
+      button.dataset.approvalChoice = choice;
+      button.disabled = true;
+      panel.append(button);
+    }
+    const open = document.createElement('button');
+    open.textContent = 'Open in ChatGPT';
+    panel.append(open);
+    return panel;
+  });
+  const panel = createAgentPanel({ host: document.querySelector('main')!, load: async () => ({ events: [] }),
+    render: () => [], openMain: vi.fn(), working: () => false, approvalPanel });
+  panel.update('prime', [{ id: 'ended-worker-session', title: 'worker-22', conversationId: 'ended-worker-chat',
+    startedAt: 1, updatedAt: 2, endedAt: Date.now(), approvalWaitingAt: Date.now(),
+    origin: { kind: 'worker', fromSessionId: 'prime', agentId: 'worker-22', task: 'Task' } } as SessionSummary]);
+  panel.show();
+  const shared = document.querySelector<HTMLElement>('[data-approval-session="ended-worker-session"] .approval-card')!;
+  expect(shared).toBeTruthy();
+  expect(shared.querySelectorAll('[data-approval-choice]')).toHaveLength(7);
+  expect([...shared.querySelectorAll<HTMLButtonElement>('[data-approval-choice]')].every(button => button.disabled)).toBe(true);
+  expect(shared.textContent).toContain('Open in ChatGPT');
+  expect(approvalPanel).toHaveBeenCalledWith('ended-worker-session');
+});
+
 it('highlights only round workers in the existing overview and loads history on selection', async () => {
   dom = new JSDOM('<main></main>');
   Object.assign(globalThis, { document: dom.window.document });

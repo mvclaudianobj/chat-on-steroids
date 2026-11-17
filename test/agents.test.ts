@@ -36,6 +36,7 @@ const {
   PRIME_ID,
   acknowledgeOffers,
   acknowledgeOffersForConversation,
+  acknowledgeOffersForCallerGuarded,
   bindConversation,
   closableWorkerConversations,
   clearAgent,
@@ -126,7 +127,7 @@ const {
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
-const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
+const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } = await import('../src/main/durable.js');
 const { createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
   '../src/main/session/store.js'
 );
@@ -4034,14 +4035,20 @@ describe('through the MCP endpoint', () => {
   });
 
   it('threads endpoint Setup-profile provenance into the family and fails closed on another profile', async () => {
+    // MCP endpoints freeze their Setup-profile provenance at creation. Changing only the
+    // mutable ToolContext must not impersonate a reconnect from another profile.
+    await endpoint.stop();
     toolContext.setupProfileId = 'profile-a';
+    endpoint = await startMcpServer(() => toolContext);
     const created = await structuredAsChat(PRIME_CHAT, 'spawn', { workers: [{ task: 'profile A work' }] });
     const runId = String(created.run_id);
     expect(runId).toMatch(/^[0-9a-f-]{36}$/i);
     expect(snapshotSwarm()?.activeRuns?.find(owner => owner.runId === runId)?.setupProfileId).toBe('profile-a');
     expect(bindConversation('worker-1', 'c-profile-wire-worker', runId)).toBe(true);
 
+    await endpoint.stop();
     toolContext.setupProfileId = 'profile-b';
+    endpoint = await startMcpServer(() => toolContext);
     const primeRefused = await asChat(PRIME_CHAT, 'status');
     expect(primeRefused).toContain('CONNECTION_PROFILE_MISMATCH');
 
@@ -4059,7 +4066,9 @@ describe('through the MCP endpoint', () => {
     expect(workerRefused).toContain('WORKER_CONNECTION_PROFILE_MISMATCH');
     expect(workerRefused).not.toMatch(REFUSED_ON_ROOTS);
 
+    await endpoint.stop();
     toolContext.setupProfileId = 'profile-a';
+    endpoint = await startMcpServer(() => toolContext);
     expect(await asChat(PRIME_CHAT, 'status')).not.toContain('CONNECTION_PROFILE_MISMATCH');
   });
 
@@ -5843,6 +5852,95 @@ describe('finished worker chats', () => {
     fail = false;
     expect(await persistCompletedReportAcksNow()).toBe(true);
     expect(completedIdleWorkerAssignments()).toHaveLength(1);
+  });
+  it('revokes a guarded ACK during durable persistence and reoffers the worker report', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'revoked report');
+    const offered = offerMessages(PRIME_ID).find(message => message.text.includes('revoked report'))!;
+    expect(offered).toBeDefined();
+    let authorized = true;
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    let writes = 0;
+    let latest: ReturnType<typeof snapshotSwarm> = null;
+    onSwarmPersistNow(async (snapshot, commitAllowed) => {
+      writes++;
+      // The final ACK publication, not the preparatory snapshot, is held.
+      if (writes === 2) {
+        entered();
+        await held;
+      }
+      if (commitAllowed && !await commitAllowed()) return false;
+      latest = snapshot;
+      return true;
+    });
+    const pending = acknowledgeOffersForCallerGuarded(prime, false, offered.offeredAt! + 1,
+      false, async () => authorized);
+    await writing;
+    authorized = false;
+    release();
+    expect(await pending).toBeNull();
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+    expect(offerMessages(PRIME_ID).some(message => message.id === offered.id)).toBe(true);
+    expect(latest).not.toBeNull();
+    const persisted = latest as ReturnType<typeof snapshotSwarm>;
+    const savedRow = [...(persisted?.activeRuns ?? []), ...(persisted?.dormantRuns ?? [])]
+      .flatMap(run => run.agents).flatMap(agent => agent.queue)
+      .find(message => message.id === offered.id);
+    expect(savedRow?.ackedAt).toBeNull();
+    resetAgentsForTests();
+    restoreSwarm(latest);
+    expect(completedIdleWorkerAssignments()).toEqual([]);
+  });
+  it('rejects an ACK restored from rename after revocation and crash, keeping worker open', async () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'report across rename');
+    const offered = offerMessages(PRIME_ID).find(message => message.text.includes('report across rename'))!;
+    let authorized = true;
+    let crashImage: string | null = null;
+    const realRename = fs.rename.bind(fs);
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await realRename(from, to);
+      if (authorized && !crashImage && String(to).endsWith('swarm.json')) {
+        const bytes = await fs.readFile(String(to), 'utf8');
+        const snapshot = JSON.parse(bytes) as ReturnType<typeof snapshotSwarm>;
+        const acked = [...(snapshot?.activeRuns ?? []), ...(snapshot?.dormantRuns ?? [])]
+          .flatMap(run => run.agents).flatMap(agent => agent.queue)
+          .find(message => message.id === offered.id);
+        if (acked?.ackedAt !== null && acked?.ackedAt !== undefined) {
+          authorized = false; // Race: definitive ACK rename already reached disk.
+          crashImage = bytes;
+        }
+      }
+    });
+    onSwarmPersistNow((snapshot, allowed) => allowed
+      ? writeDurableNowIf('swarm', snapshot, allowed)
+      : writeDurableNow('swarm', snapshot));
+    try {
+      expect(await acknowledgeOffersForCallerGuarded(prime, false, offered.offeredAt! + 1,
+        false, async () => authorized)).toBeNull();
+      expect(crashImage).not.toBeNull();
+      const captured = JSON.parse(crashImage!) as ReturnType<typeof snapshotSwarm>;
+      const primeQueue = [...(captured?.activeRuns ?? []), ...(captured?.dormantRuns ?? [])]
+        .flatMap(run => run.agents).flatMap(agent => agent.queue);
+      expect(primeQueue.find(message => message.id === offered.id)).toMatchObject({
+        ackedAt: expect.any(Number), ackAuthorityEpoch: expect.any(String)
+      });
+      // No compensating write from the old process is allowed to be consulted.
+      resetAgentsForTests();
+      initDurableStore(dir);
+      restoreSwarm(captured);
+      expect(completedIdleWorkerAssignments()).toEqual([]);
+      const recovered = snapshotSwarm();
+      const pendingReport = [...(recovered?.activeRuns ?? []), ...(recovered?.dormantRuns ?? [])]
+        .flatMap(run => run.agents).flatMap(agent => agent.queue)
+        .find(message => message.id === offered.id);
+      expect(pendingReport?.ackedAt).toBeNull();
+    } finally { rename.mockRestore(); }
   });
   it('restores the pending ACK guard when a stageMessages wake rolls back during a rejected ACK barrier', async () => {
     startSwarm(1);

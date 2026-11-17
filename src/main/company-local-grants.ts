@@ -32,8 +32,11 @@ export type CompanyLocalGrantsView = Ledger & {
 };
 let directory = '';
 let queue: Promise<unknown> = Promise.resolve();
-export function initCompanyLocalGrants(userData: string): void { directory = path.join(userData, 'company-local-grants'); queue = Promise.resolve(); }
-export function resetCompanyLocalGrantsForTests(): void { directory = ''; queue = Promise.resolve(); }
+// Calls that revoke the same grant concurrently share the exact durable
+// transaction. They acknowledge one result and produce one audit entry.
+const revocationsInFlight = new Map<string, Promise<boolean>>();
+export function initCompanyLocalGrants(userData: string): void { directory = path.join(userData, 'company-local-grants'); queue = Promise.resolve(); revocationsInFlight.clear(); }
+export function resetCompanyLocalGrantsForTests(): void { directory = ''; queue = Promise.resolve(); revocationsInFlight.clear(); }
 const blank = (): Ledger => ({ version: 1, epoch: 0, grants: [], audit: [], requests: [] });
 async function read(): Promise<Ledger> {
   if (!directory) throw new Error('Local Company grants unavailable');
@@ -137,7 +140,10 @@ export async function localGrantDecision(input: { mode: 'task' | 'agent' | 'coo'
   });
 }
 export async function revokeLocalCompanyGrant(id: string): Promise<boolean> {
-  return serialize(async () => {
+  if (!z.string().uuid().safeParse(id).success) return false;
+  const existing = revocationsInFlight.get(id);
+  if (existing) return existing;
+  const operation = serialize(async () => {
     const ledger = await read();
     const found = ledger.grants.find(g => g.id === id);
     if (!found) return false;
@@ -148,6 +154,14 @@ export async function revokeLocalCompanyGrant(id: string): Promise<boolean> {
     await write(ledger);
     return true;
   });
+  revocationsInFlight.set(id, operation);
+  // Keep a failed write retryable; never keep a successful revoke as a cache
+  // that could accidentally acknowledge an unknown or already-removed grant.
+  void operation.then(
+    () => { if (revocationsInFlight.get(id) === operation) revocationsInFlight.delete(id); },
+    () => { if (revocationsInFlight.get(id) === operation) revocationsInFlight.delete(id); }
+  );
+  return operation;
 }
 export async function readLocalCompanyGrants(): Promise<Ledger> { return serialize(read); }
 export async function verifyLocalCompanyGrant(proof: Attestation | null, selected: Scope): Promise<boolean> {

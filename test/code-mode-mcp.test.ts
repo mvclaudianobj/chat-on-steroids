@@ -264,9 +264,11 @@ it('retires session lookup while recording messages, tools and the exact caller 
 
 it('initializes, discovers and executes the actual model-facing MCP contract with parallel filtering and separate recorded children', async () => {
   const initialize = await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'code-mode-contract-test', version: '1' } });
-  expect(initialize.result.instructions).toContain('Code mode:');
+  expect(initialize.result.instructions).not.toContain('Code mode:');
   const declarations = (await rpc('tools/list', {})).result.tools;
   const exec = declarations.find((tool: any) => tool.name === 'exec');
+  expect(exec.description).toContain('JavaScript execution environment');
+  expect(exec.description).not.toMatch(/Promise\.all|await every call|session_finish and agents action=finish must be direct calls/i);
   expect(exec.inputSchema.required).toEqual(['code']);
   expect(exec.inputSchema.additionalProperties).toBe(false);
   expect(declarations.some((tool: any) => tool.name === 'read')).toBe(true);

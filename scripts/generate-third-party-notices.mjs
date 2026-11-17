@@ -73,6 +73,12 @@ for (const [relative, entry] of Object.entries(lock.packages).sort(([a], [b]) =>
     // These MIT npm tarballs omit LICENSE; preserve an explicit MIT supplement.
     files.push(path.join(root, 'docs/licenses/whatsapp-web-MIT-LICENSE'));
   }
+  if (['assert-plus', 'isarray'].includes(manifest.name) && !files.length && manifest.license === 'MIT') {
+    // These transitive npm tarballs declare MIT but omit the license text.
+    // Preserve the generic full MIT grant, with contributors attributed to
+    // their respective upstream packages in the generated package heading.
+    files.push(path.join(root, 'docs/licenses/whatsapp-web-MIT-LICENSE'));
+  }
   if (manifest.name === 'flora-colossus' && !files.length) files.push(path.join(root, 'docs/licenses/flora-colossus-LICENSE'));
   if (manifest.name.startsWith('@napi-rs/canvas-') && !files.length) {
     // Platform binary packages are published from the @napi-rs/canvas repository but omit the

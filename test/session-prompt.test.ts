@@ -5,7 +5,7 @@ import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js
 import { initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { addProject, assignSessionProject } from '../src/main/projects.js';
 import { createSession, initSessionStore, rebindSession, resetSessionStoreForTests } from '../src/main/session/store.js';
-import { fitSessionPrompt, prepareSessionPrompt } from '../src/main/session/prompt.js';
+import { fitSessionPrompt, prepareSessionPrompt, prepareSkillFollowup } from '../src/main/session/prompt.js';
 import { MAX_CHATGPT_MESSAGE_CHARS, prependUserPrompt, userPromptText } from '../src/shared/user-prompt.js';
 import { currentMarksSystemPrompt } from '../src/main/marks-system-prompt.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -73,6 +73,27 @@ it('keeps a shorter AGENTS complete and trims skills in followups without droppi
   const followup = fitSessionPrompt('Task', '', null, { maxChars: 2000, maxBytes: 2500 }, skills);
   expect(followup).toContain('START');
   expect(userPromptText(followup)).toBe('Task');
+});
+
+it('adds factual desktop-control guidance to the exact prepared chat followup', async () => {
+  const text = await prepareSkillFollowup('Desenhe no GIMP', 'Desenhe no GIMP', undefined,
+    { desktopControlMode: 'safe' });
+  expect(text).toContain('controle do desktop está ativo no modo Seguro');
+  expect(text).toContain('linux_observe');
+  expect(text).toContain('linux_act');
+  expect(userPromptText(text)).toBe('Desenhe no GIMP');
+  const combined = await prepareSkillFollowup('Continue', 'Continue', undefined, {
+    additionalInstructions: '[CHAT REMOTE MODE] remote session context',
+    getDesktopControlMode: async () => 'complete'
+  });
+  expect(combined).toContain('[CHAT REMOTE MODE] remote session context');
+  expect(combined).toContain('modo Completo');
+  const revoked = await prepareSkillFollowup('Parado', 'Parado', undefined, {
+    getDesktopControlMode: async () => null
+  });
+  expect(revoked).not.toContain('controle do desktop está ativo');
+  const inactive = await prepareSkillFollowup('Outra conversa', 'Outra conversa');
+  expect(inactive).not.toContain('controle do desktop está ativo');
 });
 beforeEach(async () => {
   directory = await makeTempDir('cos-session-prompt-');

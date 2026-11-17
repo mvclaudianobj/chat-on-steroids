@@ -22,6 +22,7 @@ import { toast } from '../src/renderer/dom.js';
 const sessionId = 'session-current';
 const initial = (): CompanyChatLinkView => ({
   sessionId,
+  selectedTitle: 'Current work chat',
   eligible: true,
   principals: [
     { id: 'marks1', label: 'Engineering seat', kind: 'seat', occupantSessionId: null, occupantTitle: null },
@@ -87,6 +88,14 @@ async function open() {
   return dialog();
 }
 
+it('shows a localized ended-chat warning before opening the modal or requesting consent', async () => {
+  view = { ...view, eligible: false, unavailableReason: 'ended-without-conversation' };
+  await openCompanyChatLinkDialog({ companyChatLinkView: read, companyChatLinkSet: set } as never, sessionId, () => anchor);
+  expect(toast).toHaveBeenCalledWith('This chat has ended without a linked conversation. Send a message to reopen it before linking.');
+  expect(document.querySelector('.company-chat-link-dialog')).toBeNull();
+  expect(set).not.toHaveBeenCalled();
+});
+
 it('lists CEO-configured seats and management roles with their exact ids and current occupants', async () => {
   const box = await open();
   expect(read).toHaveBeenCalledWith(sessionId);
@@ -100,6 +109,17 @@ it('lists CEO-configured seats and management roles with their exact ids and cur
   choose('marks2');
   expect(box.textContent).toContain('Prior work chat (session-previous)');
   expect(box.textContent).toContain('Replacing the link will not delete the previous chat.');
+});
+
+it('shows the selected front nickname beside the chat title and exact session id', async () => {
+  view.principals[0]!.label = 'Jarvis';
+  view.principals[1]!.label = 'Edith';
+  const box = await open();
+  expect(box.textContent).toContain('Chat to link: Current work chat (session-current) · Jarvis (marks1)');
+  choose('marks2');
+  expect(box.textContent).toContain('Chat to link: Current work chat (session-current) · Edith (marks2)');
+  expect(box.textContent).toContain('Currently linked chat: Edith · Prior work chat (session-previous)');
+  expect(select().value).toBe('marks2');
 });
 
 it('links a free seat or role through the API and updates the displayed binding', async () => {

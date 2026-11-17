@@ -41,6 +41,35 @@ it('offers Compact & Resume, saved handoff and exact latest-reply fork from a ch
   closeRowMenus(doc);
 });
 
+it('keeps the move-to-slot submenu compact and exposes the full label as tooltip and aria-label', async () => {
+  const session = { ...projectSidebarFixture().session, id: '77777777-7777-4777-8777-777777777777',
+    title: 'Account-owned chat', slot: 2 };
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => ({ ok: true, data: { sessions: [session], activeId: null, pressure: [], blocked: [], trusted: [] } })
+  });
+  const longLabel = 'Very long slot name that must never affect the row submenu width';
+  mounted.state.config.ui.slots = {
+    1: { slot: 1, label: 'Main', enabled: true },
+    2: { slot: 2, label: longLabel, enabled: true },
+    3: { slot: 3, label: 'Third', enabled: false }
+  };
+  mounted.push(structuredClone(mounted.state));
+  const doc = mounted.window.document;
+  const row = () => doc.querySelector<HTMLElement>(`[data-id="${session.id}"]`)!;
+  await waitFor(() => expect(row()).not.toBeNull());
+  const move = rowMenuItem(row(), 'move-slot');
+  expect(move).not.toBeNull();
+  move!.click();
+  const target = doc.querySelector<HTMLButtonElement>('[data-row-action="slot-2"]')!;
+  expect(target).not.toBeNull();
+  expect(target.querySelector('.row-menu-label')!.textContent).toBe('Slot 2');
+  expect(target.title).toBe(`Slot 2: ${longLabel}`);
+  expect(target.getAttribute('aria-label')).toBe(`Slot 2: ${longLabel}`);
+  expect(target.getAttribute('role')).toBe('menuitemradio');
+  expect(target.getAttribute('aria-checked')).toBe('true');
+  closeRowMenus(doc);
+});
+
 it('branches a resumed chat only from replies whose recorded provider chat is current', async () => {
   const prior = '11111111-1111-4111-8111-111111111111';
   const current = '44444444-4444-4444-8444-444444444444';

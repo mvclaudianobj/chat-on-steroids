@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
+import { createCipheriv, pbkdf2Sync } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { NOTIFICATION_CHANNELS, NOTIFICATION_EVENTS } from '../src/shared/notification-center.js';
@@ -9,6 +10,7 @@ const ipcHandlers = vi.hoisted(() => new Map<string, (
   event: { sender: { isDestroyed(): boolean }; senderFrame: object }, payload: unknown
 ) => Promise<unknown>>());
 const files = vi.hoisted(() => ({ exportFile: '', importFile: '' }));
+const keyring = vi.hoisted(() => ({ available: true, unlockedItems: [] as Array<{ keyringLabel: string; secret: Buffer }> }));
 
 // Run the real secrets.ts file lifecycle against an isolated test cipher, never the host keyring.
 // The cipher is authenticated and opaque; this verifies what is written without storing test
@@ -25,10 +27,12 @@ vi.mock('electron', async () => {
     },
     dialog: {
       showOpenDialog: vi.fn(async () => ({ canceled: !files.importFile, filePaths: files.importFile ? [files.importFile] : [] })),
-      showSaveDialog: vi.fn(async () => ({ canceled: !files.exportFile, filePath: files.exportFile || undefined }))
+      showSaveDialog: vi.fn(async () => ({ canceled: !files.exportFile, filePath: files.exportFile || undefined })),
+      showMessageBox: vi.fn(async () => ({ response: 1, checkboxChecked: false }))
     },
     safeStorage: {
-      isAsyncEncryptionAvailable: async () => true,
+      isAsyncEncryptionAvailable: async () => keyring.available,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
       encryptStringAsync: async (plaintext: string): Promise<Buffer> => {
         const nonce = randomBytes(12);
         const cipher = createCipheriv('aes-256-gcm', key, nonce);
@@ -48,9 +52,21 @@ vi.mock('electron', async () => {
     }
   };
 });
+vi.mock('../src/main/linux-secret-service.js', () => ({
+  readUnlockedSafeStorageItems: vi.fn(async () => keyring.unlockedItems)
+}));
 
 let directory = '';
 const settingsFile = (): string => path.join(directory, 'state', 'marks-notification-center.json');
+
+function encryptLinuxV11(values: Record<string, string>, keyringPassword: string): Buffer {
+  const password = Buffer.from(keyringPassword, 'utf8');
+  const key = pbkdf2Sync(password, Buffer.from('saltysalt', 'ascii'), 1, 16, 'sha1');
+  try {
+    const cipher = createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
+    return Buffer.concat([Buffer.from('v11', 'ascii'), cipher.update(JSON.stringify(values)), cipher.final()]);
+  } finally { password.fill(0); key.fill(0); }
+}
 
 /** Simulates a restart while keeping the actual on-disk JSON and encrypted secret blob. */
 async function boot() {
@@ -81,11 +97,15 @@ function expectSafeDefaults(view: NotificationCenterView): void {
 
 beforeEach(async () => {
   directory = await fs.mkdtemp(path.join(tmpdir(), 'marks-notify-persistence-'));
+  keyring.available = true;
+  keyring.unlockedItems = [];
   ipcHandlers.clear();
   files.exportFile = ''; files.importFile = '';
 });
 
 afterEach(async () => {
+  keyring.available = true;
+  keyring.unlockedItems = [];
   const { resetDurableForTests } = await import('../src/main/durable.js');
   resetDurableForTests();
   await fs.rm(directory, { recursive: true, force: true });
@@ -173,6 +193,121 @@ describe('notification center persistent state', () => {
     expect(restartedView.credentials.telegram).toBe(true);
     expect(JSON.stringify(restartedView)).not.toContain(credential);
     expect(await fs.readFile(settingsFile(), 'utf8')).toBe(durableBefore);
+  });
+
+  it('automatically restores a real Vault K SMTP credential after the keyring is unavailable on cold boot', async () => {
+    const first = await boot();
+    const masterPassword = 'synthetic-only-smtp-master-password';
+    const smtpCredential = 'synthetic-smtp-credential-not-for-network';
+    await first.vault.createVault(masterPassword);
+
+    // Use the same IPC/main-process route as Settings, not a mock of Vault K or
+    // notification credentials. No SMTP request is sent by this test.
+    const sender = { isDestroyed: () => false, mainFrame: {} };
+    const { registerNotificationCenterIpc } = await import('../src/main/notification-ipc.js');
+    registerNotificationCenterIpc(() => ({ webContents: sender, isDestroyed: () => false }) as never);
+    const invoke = ipcHandlers.get('marksNotify:request')!;
+    const saved = await invoke({ sender, senderFrame: sender.mainFrame }, {
+      action: 'credential', channel: 'smtp', credential: smtpCredential, masterPassword
+    });
+    expect(saved).toMatchObject({ ok: true, data: { credentials: { smtp: true } } });
+    expect(JSON.stringify(saved)).not.toContain(smtpCredential);
+    const secretsFile = path.join(directory, 'secrets.bin');
+    const vaultFile = path.join(directory, 'marks-vault.json');
+    const encryptedKey = await fs.readFile(secretsFile);
+    const encryptedVault = await fs.readFile(vaultFile);
+    expect(encryptedKey.includes(Buffer.from(smtpCredential))).toBe(false);
+    expect(encryptedVault.includes(Buffer.from(smtpCredential))).toBe(false);
+
+    // Fresh main-process modules on the same files, before Secret Service is
+    // ready: Vault K cannot unwrap its local key, but the blobs remain intact.
+    keyring.available = false;
+    const restarted = await boot();
+    vi.useFakeTimers();
+    const restored = vi.fn();
+    const unsubscribe = restarted.secrets.onStoredSecretsRestored(restored);
+    try {
+      expect((await restarted.center.notificationView()).credentials.smtp).toBe(false);
+      expect(restarted.secrets.storedSecretsKeyringPending()).toBe(true);
+      expect(restarted.secrets.storedSecretsUnreadable()).toBe(false);
+      const credentials = await import('../src/main/notification-credentials.js');
+      await expect(credentials.withNotificationCredential('smtp', async () => true))
+        .rejects.toThrow(/credential|vault/i);
+      await expect(restarted.secrets.setSecret('bridgeToken', 'must-not-replace-vault-key'))
+        .rejects.toThrow(/unavailable/i);
+      expect(await fs.readFile(secretsFile)).toEqual(encryptedKey);
+      expect(await fs.readFile(vaultFile)).toEqual(encryptedVault);
+
+      keyring.available = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => expect(restored).toHaveBeenCalledOnce());
+      expect(restarted.secrets.storedSecretsKeyringPending()).toBe(false);
+      expect((await credentials.notificationCredentialPresence()).smtp).toBe(true);
+      let used = false;
+      await credentials.withNotificationCredential('smtp', async value => {
+        expect(value).toBe(smtpCredential);
+        used = true;
+        return true;
+      });
+      expect(used).toBe(true);
+      const view = await restarted.center.notificationView();
+      expect(view.credentials.smtp).toBe(true);
+      expect(JSON.stringify(view)).not.toContain(smtpCredential);
+      expect(await fs.readFile(secretsFile)).toEqual(encryptedKey);
+      expect(await fs.readFile(vaultFile)).toEqual(encryptedVault);
+      expect((await fs.readdir(directory)).filter(name => name.startsWith('secrets.unreadable-'))).toEqual([]);
+    } finally {
+      unsubscribe();
+      vi.useRealTimers();
+      keyring.available = true;
+    }
+  });
+
+  it('recovers SMTP through Vault K and the API key together from an old keyring, then keeps the API key after app restart', async () => {
+    const first = await boot();
+    const masterPassword = 'synthetic-only-recovery-master-password';
+    const smtpCredential = 'synthetic-smtp-recovered-through-vault-k';
+    const apiKey = 'synthetic-api-key-recovered-with-smtp';
+    await first.vault.createVault(masterPassword);
+    const notificationCredentials = await import('../src/main/notification-credentials.js');
+    await notificationCredentials.storeNotificationCredential('smtp', smtpCredential, masterPassword);
+    await first.secrets.setSecret('openaiApiKey', apiKey);
+    const wrappedVaultKey = await first.secrets.getSecret('marks:vaultKey');
+    expect(wrappedVaultKey).toBeTruthy();
+
+    // Chromium v11 derives its AES-128 key from the exact Safe Storage bytes;
+    // use a 16-byte synthetic key, matching the historical Linux key length.
+    const oldKeyringPassword = Buffer.from('old-keyring-safe').toString('base64');
+    const backupName = 'secrets.unreadable-20261115-011449-000.bin';
+    const backup = encryptLinuxV11({
+      'marks:vaultKey': wrappedVaultKey!, openaiApiKey: apiKey
+    }, oldKeyringPassword);
+    await fs.writeFile(path.join(directory, backupName), backup, { mode: 0o600 });
+
+    // Login after recovery has already created a new active store containing a fresh session.
+    await first.secrets.deleteAllSecrets();
+    await first.secrets.setSecret('markspanel:session', 'fresh-server-verified-session');
+    keyring.unlockedItems = [{ keyringLabel: 'login_4', secret: Buffer.from(oldKeyringPassword) }];
+
+    const recovery = await import('../src/main/credential-recovery.js');
+    const result = await recovery.recoverPreservedCredentialsWithConsent({ names: [backupName] });
+    expect(result.importedKeys).toEqual(['marks:vaultKey', 'openaiApiKey']);
+    expect(await fs.readFile(path.join(directory, backupName))).toEqual(backup);
+
+    // A new main-process module graph must read the newly sealed API key and use
+    // the restored Vault K key to retrieve the SMTP credential, without real D-Bus.
+    const restarted = await boot();
+    expect(await restarted.secrets.getSecret('markspanel:session')).toBe('fresh-server-verified-session');
+    expect(await restarted.secrets.getSecret('openaiApiKey')).toBe(apiKey);
+    const restartedCredentials = await import('../src/main/notification-credentials.js');
+    let smtpUsed = false;
+    await restartedCredentials.withNotificationCredential('smtp', async value => {
+      expect(value).toBe(smtpCredential);
+      smtpUsed = true;
+      return true;
+    });
+    expect(smtpUsed).toBe(true);
+    expect(await restarted.secrets.pendingPreservedSecretCandidates()).toEqual([]);
   });
 
   it('exports only settings and requires credentials again after importing without a vault', async () => {

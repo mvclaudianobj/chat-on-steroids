@@ -12,8 +12,9 @@
  * The local port is kept the same way (#1550): such a tunnel points at one fixed local address, and
  * a new random port on every start made the kept URL go dead anyway. The port is reused when free.
  */
-import { clearSecret, getSecret, setSecret } from '../secrets.js';
+import { clearSecret, getSecret, setSecret, setSecretWithFence } from '../secrets.js';
 import { SURFACE_IDS, type SurfaceId } from './surfaces.js';
+import { slotTunnelSecretRef } from '../slot-vault-identity.js';
 
 export type SurfaceTokens = Partial<Record<SurfaceId, string>>;
 
@@ -38,6 +39,33 @@ export async function loadSurfaceTokens(): Promise<SurfaceTokens> {
     if (value && TOKEN.test(value)) tokens[id] = value;
   }
   return tokens;
+}
+
+/** F3: secondary routes must never fall back to Slot 1's mcp:path:* tokens.
+ * The native slot owner supplies an exact profile identity; unavailable
+ * secondary credentials yield no retained token, never a legacy token. */
+export async function loadSlotSurfaceTokens(slot: 2 | 3, profileId: string): Promise<SurfaceTokens> {
+  const tokens: SurfaceTokens = {};
+  for (const id of SURFACE_IDS) {
+    const value = await getSecret(slotTunnelSecretRef(slot, profileId, id)).catch(() => null);
+    if (value && TOKEN.test(value)) tokens[id] = value;
+  }
+  return tokens;
+}
+
+/** For use only from an attested secondary endpoint lifecycle with a current
+ * main-owned profile/binding fence. No public renderer or model write route. */
+export async function rememberSlotSurfaceTokens(
+  slot: 2 | 3, profileId: string, urls: Record<SurfaceId, string>, assertCurrent: () => void
+): Promise<boolean> {
+  try {
+    for (const id of SURFACE_IDS) {
+      const token = surfaceTokenOf(urls[id], id);
+      if (!token) continue;
+      await setSecretWithFence(slotTunnelSecretRef(slot, profileId, id), token, assertCurrent);
+    }
+    return true;
+  } catch { return false; }
 }
 
 /** The local port the last kept endpoint listened on, or null. */

@@ -80,6 +80,7 @@ const {
   openContinuationNow,
   releaseContinuationDestinationSendNow,
   reopenWithHandoffNow,
+  sourceAdvancedAfterHandoff,
   recoverContinuationFromRecordedBootstrap,
   recreationSourceQuiet,
   failResumeOpeningNow,
@@ -89,6 +90,8 @@ const {
   releaseUndeliveredSourceDispatchNow,
   retryIncompleteHandoffNow,
   attachDurableFallback,
+  savedSummaryUsable,
+  savedBriefForNewChat,
   accountMigrationContinuationForCorrelation,
   accountMigrationContinuationForSession,
   repairPrimeFromResumeShadow,
@@ -255,6 +258,31 @@ describe('CEO resolution of a dispatched destination with no return receipt', ()
     expect(await sessionForConversation(destinationChat)).toBe(destinationOwner.id);
     expect((await getSession(sessionId))?.conversationId).toBe(sourceChat);
     expect((await getSession(destinationOwner.id))?.conversationId).toBe(destinationChat);
+  });
+});
+
+describe('Compact & Resume preserves the native session slot', () => {
+  it('keeps Slot 2 from A through WAL restore and commits B to the same slot', async () => {
+    const source = await createSession({ title: 'slot-two-source', conversationId: CHAT_A, slot: 2 });
+    const opened = await openContinuationNow(source.id, CHAT_A);
+    expect(snapshotContinuations().entries.find(row => row.token === opened.token)?.sourceSlot).toBe(2);
+    await restoreContinuations(snapshotContinuations());
+    await attachSummary(opened.token, SAMPLE_BRIEF);
+    expect(await claimContinuationNow(opened.token, 'native-slot-two-browser')).not.toBeNull();
+    expect(await commitContinuation(opened.token, CHAT_B)).toBe(true);
+    expect((await getSession(source.id))?.slot).toBe(2);
+    expect((await getSession(source.id))?.conversationId).toBe(CHAT_B);
+  });
+
+  it('refuses a cross-slot move of A while the handoff is pending', async () => {
+    const source = await createSession({ title: 'slot-two-changed', conversationId: CHAT_A, slot: 2 });
+    const opened = await openContinuationNow(source.id, CHAT_A);
+    await attachSummary(opened.token, SAMPLE_BRIEF);
+    await store.moveSessionToSlot(source.id, 2, 1, CHAT_A);
+    expect(await claimContinuationNow(opened.token, 'stale-slot-two-browser')).not.toBeNull();
+    expect(await commitContinuation(opened.token, CHAT_B)).toBe(false);
+    expect((await getSession(source.id))?.conversationId).toBe(CHAT_A);
+    expect((await getSession(source.id))?.slot).toBe(1);
   });
 });
 
@@ -732,7 +760,8 @@ describe('reopening from a saved summary (#1215)', () => {
     await store.appendEvent(sessionId, {
       time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'source-raced-commit'
     });
-    expect(await claimContinuationNow(reopened!.token, 'new-page')).not.toBeNull();
+    // The saved-summary origin is now revalidated at claim, not just at commit.
+    expect(await claimContinuationNow(reopened!.token, 'new-page')).toBeNull();
     expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(false);
     expect(await attachedChat(sessionId)).toBe(CHAT_A);
   });
@@ -801,6 +830,173 @@ describe('reopening from a saved summary (#1215)', () => {
     expect(claim?.summary.trim().startsWith(SAMPLE_BRIEF.trim().slice(0, 60))).toBe(true);
     expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
     expect(await attachedChat(sessionId)).toBe(CHAT_B);
+  });
+
+  it('rejects a captured handoff after a newer completed source turn, including restart', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    expect(await sourceAdvancedAfterHandoff(sessionId, handoffId)).toBe(false);
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', turnId: 'later-work', conversationId: CHAT_A });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'turn_end', turnId: 'later-work', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await sourceAdvancedAfterHandoff(sessionId, handoffId)).toBe(true);
+    expect(await reopenWithHandoffNow(sessionId, handoffId)).toBeNull();
+    const count = await handoffCount(sessionId);
+    resetContinuationsForTests();
+    expect(await reopenWithHandoffNow(sessionId, handoffId)).toBeNull();
+    expect(await handoffCount(sessionId)).toBe(count);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('counts completed work in B after the exact committed bootstrap turn', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId);
+    expect(reopened).not.toBeNull();
+    expect(await claimContinuationNow(reopened!.token, 'page-b')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(reopened!.token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(reopened!.token)).toBe(true);
+    expect(await bindContinuationDestinationMessageNow(reopened!.token, CHAT_B, 'resume-bootstrap-b')).toBe(true);
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(true);
+
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', turnId: 'bootstrap-turn-b', conversationId: CHAT_B });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'user_message', turnId: 'bootstrap-turn-b', conversationId: CHAT_B,
+      messageId: 'resume-bootstrap-b', message: { text: SAMPLE_BRIEF, chars: SAMPLE_BRIEF.length, truncated: false } });
+    await store.appendEvent(sessionId, { time: Date.now() + 2, source: 'extension',
+      kind: 'turn_end', turnId: 'bootstrap-turn-b', conversationId: CHAT_B, outcome: 'completed' });
+    expect(await sourceAdvancedAfterHandoff(sessionId, handoffId)).toBe(false);
+
+    await store.appendEvent(sessionId, { time: Date.now() + 3, source: 'extension',
+      kind: 'turn_start', turnId: 'later-work-b', conversationId: CHAT_B });
+    await store.appendEvent(sessionId, { time: Date.now() + 4, source: 'extension',
+      kind: 'turn_end', turnId: 'later-work-b', conversationId: CHAT_B, outcome: 'completed' });
+    expect(await sourceAdvancedAfterHandoff(sessionId, handoffId)).toBe(true);
+  });
+
+  it('does not exempt a B turn without the exact WAL and recorded-message proof', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', turnId: 'unproven-work-b', conversationId: CHAT_B });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'turn_end', turnId: 'unproven-work-b', conversationId: CHAT_B, outcome: 'completed' });
+    expect(await sourceAdvancedAfterHandoff(sessionId, handoffId)).toBe(true);
+  });
+
+  it('P1-03: refuses an obsolete saved summary when A completes work during async attachSummary', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const originalSave = store.saveHandoff;
+    let entered!: () => void;
+    let release!: () => void;
+    const entering = new Promise<void>(resolve => { entered = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const save = vi.spyOn(store, 'saveHandoff').mockImplementationOnce(async (...args) => {
+      entered();
+      await hold;
+      return originalSave(...args);
+    });
+    const reopening = reopenWithHandoffNow(sessionId, handoffId);
+    try {
+      await entering;
+      await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+        kind: 'turn_start', turnId: 'new-work-during-capture', conversationId: CHAT_A });
+      await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+        kind: 'turn_end', turnId: 'new-work-during-capture', conversationId: CHAT_A, outcome: 'completed' });
+    } finally { release(); save.mockRestore(); }
+    expect(await reopening).toBeNull();
+    const rejected = snapshotContinuations().entries.find(row => row.reusedHandoffId === handoffId);
+    expect(rejected).toMatchObject({ state: 'aborted', reusedHandoffId: handoffId });
+    expect(await claimContinuationNow(rejected!.token, 'late-page-b')).toBeNull();
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('P1-03: claim and Send cannot disclose a reused handoff after newer source work, including restart', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId);
+    expect(reopened?.state).toBe('awaiting-chat');
+    expect(snapshotContinuations().entries.find(row => row.token === reopened!.token)?.reusedHandoffId).toBe(handoffId);
+    const wal = snapshotContinuations();
+    resetContinuationsForTests();
+    await restoreContinuations(wal);
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', turnId: 'new-work-before-claim', conversationId: CHAT_A });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'turn_end', turnId: 'new-work-before-claim', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await claimContinuationNow(reopened!.token, 'late-page-b')).toBeNull();
+    expect(await beginContinuationDestinationSendNow(reopened!.token)).toBeNull();
+    expect(await dispatchContinuationDestinationSendNow(reopened!.token)).toBe(false);
+    expect(continuationByToken(reopened!.token)?.state).toBe('aborted');
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('P1 residual: manual reused handoff cannot commit after A finishes a turn following claim and dispatch', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId);
+    expect(snapshotContinuations().entries.find(row => row.token === reopened!.token)?.reusedHandoffId).toBe(handoffId);
+    expect(await claimContinuationNow(reopened!.token, 'new-page')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(reopened!.token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(reopened!.token)).toBe(true);
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', conversationId: CHAT_A, turnId: 'source-after-dispatch' });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'turn_end', conversationId: CHAT_A, turnId: 'source-after-dispatch', outcome: 'completed' });
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(false);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+    expect(continuationByToken(reopened!.token)?.state).not.toBe('committed');
+  });
+
+  it('P1 residual: manual reuse source fence survives a new turn while awaiting rebind', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId);
+    expect(await claimContinuationNow(reopened!.token, 'new-page')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(reopened!.token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(reopened!.token)).toBe(true);
+    const real = store.rebindSession;
+    let entered!: () => void;
+    let release!: () => void;
+    const atRebind = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const spy = vi.spyOn(store, 'rebindSession').mockImplementation(async (...args) => {
+      entered();
+      await held;
+      return real(...args);
+    });
+    const commit = commitContinuation(reopened!.token, CHAT_B);
+    try {
+      await atRebind;
+      expect(spy.mock.calls[0]?.[4]).toMatchObject({
+        events: expect.any(Number), handoffId: (await getSession(sessionId))!.lastHandoffId
+      });
+      await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+        kind: 'turn_start', conversationId: CHAT_A, turnId: 'during-rebind' });
+      await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+        kind: 'turn_end', conversationId: CHAT_A, turnId: 'during-rebind', outcome: 'completed' });
+    } finally {
+      release();
+    }
+    expect(await commit).toBe(false);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
+  });
+
+  it('P1 residual: recovered committing WAL still fences the source before rebinding', async () => {
+    const { sessionId, handoffId } = await abandonedAfterCapture();
+    const reopened = await reopenWithHandoffNow(sessionId, handoffId);
+    expect(await claimContinuationNow(reopened!.token, 'new-page')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(reopened!.token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(reopened!.token)).toBe(true);
+    const wal = snapshotContinuations();
+    const row = wal.entries.find(item => item.token === reopened!.token)!;
+    expect(row.reusedHandoffId).toBe(handoffId);
+    row.state = 'committing';
+    row.to = CHAT_B;
+    resetContinuationsForTests();
+    await restoreContinuations(wal);
+    await store.appendEvent(sessionId, { time: Date.now(), source: 'extension',
+      kind: 'turn_start', conversationId: CHAT_A, turnId: 'source-after-restart' });
+    await store.appendEvent(sessionId, { time: Date.now() + 1, source: 'extension',
+      kind: 'turn_end', conversationId: CHAT_A, turnId: 'source-after-restart', outcome: 'completed' });
+    expect(await commitContinuation(reopened!.token, CHAT_B)).toBe(false);
+    expect(await attachedChat(sessionId)).toBe(CHAT_A);
   });
 
   it('survives a restart: its handoff belongs to the reopened run', async () => {
@@ -876,13 +1072,45 @@ describe('capturing the brief', () => {
       token = retry!.next!.token;
     }
     expect(await retryIncompleteHandoffNow(token, 'brief still too small', 2)).toMatchObject({ exhausted: true, next: null });
+    // The ticket was opened while A was idle, so its frozen sourceTurnId is null. The
+    // actual compaction generation starts later and can finish after the local fallback
+    // handoff marker without constituting new source work.
+    expect(snapshotContinuations().entries.find(entry => entry.token === token)?.sourceTurnId).toBeNull();
+    await store.appendEvent(session.id, { time: 11, source: 'extension', kind: 'turn_start',
+      turnId: 'local-fallback-compaction-turn', conversationId: CHAT_A });
     const fallback = await durableRecoveryBrief(session.id);
     expect(fallback).toContain('Fix a difficult bug in src/main/bridge.ts');
     expect(fallback).toContain('DURABLE RECOVERY BRIEF');
-    expect(await attachDurableFallback(token, fallback)).not.toBeNull();
+    const saved = await attachDurableFallback(token, fallback);
+    expect(saved).not.toBeNull();
+    await store.appendEvent(session.id, { time: 12, source: 'extension', kind: 'turn_end',
+      turnId: 'local-fallback-compaction-turn', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await savedSummaryUsable(session.id, saved!.id)).toBe(true);
+    expect(await savedBriefForNewChat(session.id, saved!.id)).toContain('DURABLE RECOVERY BRIEF');
     expect(await claimContinuationNow(token, 'fallback-page')).not.toBeNull();
     expect(await commitContinuation(token, CHAT_B)).toBe(true);
     expect(await attachedChat(session.id)).toBe(CHAT_B);
+  });
+
+  it('keeps a local fallback reusable only until new completed source work follows its boundary', async () => {
+    const session = await createSession({ title: 'fallback freshness', conversationId: CHAT_A });
+    const opened = await openContinuationNow(session.id, CHAT_A);
+    await store.appendEvent(session.id, { time: 10, source: 'extension', kind: 'turn_start',
+      turnId: 'fallback-turn', conversationId: CHAT_A });
+    const fallback = await durableRecoveryBrief(session.id);
+    const saved = await attachDurableFallback(opened.token, fallback);
+    expect(saved).not.toBeNull();
+    await store.appendEvent(session.id, { time: 11, source: 'extension', kind: 'turn_end',
+      turnId: 'fallback-turn', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await savedSummaryUsable(session.id, saved!.id)).toBe(true);
+
+    await store.appendEvent(session.id, { time: 12, source: 'extension', kind: 'turn_start',
+      turnId: 'new-source-work', conversationId: CHAT_A });
+    expect(await savedSummaryUsable(session.id, saved!.id)).toBe(false);
+    await store.appendEvent(session.id, { time: 13, source: 'extension', kind: 'turn_end',
+      turnId: 'new-source-work', conversationId: CHAT_A, outcome: 'completed' });
+    expect(await savedSummaryUsable(session.id, saved!.id)).toBe(false);
+    expect(await savedBriefForNewChat(session.id, saved!.id)).toBeNull();
   });
   it('freezes exact source model intent across selection changes and durable restore', async () => {
     const summary = await createSession({ title: 'model transfer', conversationId: CHAT_A });

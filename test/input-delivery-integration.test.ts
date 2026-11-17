@@ -43,7 +43,7 @@ const { historyGovernor } = await import('../src/main/history-governor.js');
 const input = await import('../src/main/session/input.js');
 const logger = await import('../src/main/logger.js');
 const goal = await import('../src/main/goal.js');
-const { makeTempDir, removeTempDir } = await import('./helpers.js');
+const { makeTempDir, removeTempDir, SAMPLE_BRIEF } = await import('./helpers.js');
 let directory: string;
 let bearer: string;
 const pushed = vi.fn();
@@ -77,6 +77,135 @@ beforeEach(async () => {
   await writeDurableNow('plugin-refresh', []);
   goal.resetGoalStateForTests(); input.resetInputForTests(); pushed.mockClear();
   await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, autoContinue: false }, goal: { ...defaultConfig().goal, enabled: false } });
+});
+
+it('carries a controlQueued after-turn instruction across Compact & Resume, after the new summary, exactly once', async () => {
+  const continuation = await import('../src/main/session/continuation.js');
+  const a = randomUUID(), b = randomUUID(), aTurn = randomUUID(), bTurn = randomUUID();
+  const session = await createSession({ title: 'Queued Compact & Resume', conversationId: a });
+  await post('/events', { conversationId: a, events: [
+    { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Original task', time: Date.now() },
+    { kind: 'turn_start', turnId: aTurn, time: Date.now() }
+  ] });
+  const queued = await input.enqueueInput({ ...message(session.id, 'off'),
+    mode: 'after-turn', controlQueued: true, text: 'Queued instruction 1: inspect files after resume' });
+  expect(queued.queuedTurn).toEqual({ conversationId: a, turnId: aTurn });
+  expect((await input.pendingBrowserInputs()).some(row => row.id === queued.id)).toBe(false);
+  const opened = await continuation.openContinuationNow(session.id, a);
+  const handoff = await continuation.attachSummary(opened.token, SAMPLE_BRIEF);
+  expect(handoff).not.toBeNull();
+  expect((await input.listInputs()).find(row => row.id === queued.id)).toMatchObject({ state: 'queued' });
+  expect(await continuation.claimContinuationNow(opened.token, 'resume-page-b')).not.toBeNull();
+  expect(await continuation.commitContinuation(opened.token, b)).toBe(true);
+  expect((await input.pendingBrowserInputs()).some(row => row.id === queued.id)).toBe(false);
+  await post('/events', { conversationId: b, events: [
+    { kind: 'model_selection', model: 'gpt-5.6-sol', time: Date.now() + 1 },
+    { kind: 'user_message', messageId: randomUUID(), text: 'Resume bootstrap summary', time: Date.now() + 2 },
+    { kind: 'turn_start', turnId: bTurn, time: Date.now() + 3 },
+    { kind: 'assistant_message', turnId: bTurn, messageId: randomUUID(), text: 'Summary received', state: 'final', final: true, time: Date.now() + 4 },
+    { kind: 'turn_end', turnId: bTurn, outcome: 'completed', time: Date.now() + 5 }
+  ] });
+  expect((await input.pendingBrowserInputs()).find(row => row.id === queued.id)?.conversationId).toBe(b);
+  const claim = await input.claimBrowserInput(queued.id, 'new-page-b', b, true);
+  expect(claim?.text).toContain('Queued instruction 1');
+  expect(await input.authorizeBrowserInput(queued.id, 'new-page-b', b)).toBe(true);
+  expect(await input.acknowledgeBrowserInput(queued.id, 'new-page-b', b, randomUUID())).toBe(true);
+  // Replayed receipt may be idempotently accepted, but never creates another claim.
+  await input.acknowledgeBrowserInput(queued.id, 'new-page-b', b, randomUUID());
+  input.resetInputForTests();
+  expect((await input.pendingBrowserInputs()).some(row => row.id === queued.id)).toBe(false);
+  expect((await input.listInputs()).filter(row => row.id === queued.id)).toHaveLength(1);
+  expect(await input.claimBrowserInput(queued.id, 'old-page-a', a, true)).toBeNull();
+});
+
+it.each([false, true])('durably fences the CEO-closed unproven rescue outbox without deleting B (claimed=%s)', async claimed => {
+  const { STALE_RESCUE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+  const id = randomUUID();
+  const row = await input.enqueueInput({ id, sessionId: null, text: 'Saved synthetic briefing',
+    mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+  expect(row).toMatchObject({ id, sessionId: id, opening: true, state: 'queued' });
+  if (claimed) {
+    expect(await input.claimBrowserInput(id, 'original-rescue-owner', null, true)).not.toBeNull();
+    expect(await input.authorizeBrowserInput(id, 'original-rescue-owner', null)).toBe(true);
+  }
+  expect(await input.fenceUnprovenRescueInput(id, Symbol('agent'))).toBe(false);
+  expect(await input.fenceUnprovenRescueInput(id, STALE_RESCUE_NATIVE_PROOF)).toBe(true);
+  expect((await input.listInputs()).find(entry => entry.id === id)).toMatchObject({
+    state: 'cancelled', cancelledByUser: true, owner: null
+  });
+  expect(await getSession(id)).not.toBeNull();
+  input.resetInputForTests();
+  expect((await input.listInputs()).find(entry => entry.id === id)?.state).toBe('cancelled');
+  expect(await input.claimBrowserInput(id, 'replacement-browser', null)).toBeNull();
+  if (claimed) expect(await input.authorizeBrowserInput(id, 'original-rescue-owner', null)).toBe(false);
+});
+
+it('persists automatic pre-offer rescue retirement across an outbox restart without replaying Send', async () => {
+  const id = randomUUID();
+  const row = await input.enqueueInput({ id, sessionId: null, text: 'Saved briefing no longer current',
+    mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+  expect(row).toMatchObject({ id, opening: true, state: 'queued' });
+  expect(await input.retireNeverOfferedRescueInput(id)).toBe(true);
+  input.resetInputForTests();
+  expect((await input.listInputs()).find(item => item.id === id)).toMatchObject({
+    state: 'cancelled', autoRescueRetired: true, cancelledByUser: true
+  });
+  expect(await input.retireNeverOfferedRescueInput(id)).toBe(true);
+  expect(await input.claimBrowserInput(id, 'old-browser', null, true)).toBeNull();
+  expect((await input.pendingBrowserInputs()).some(item => item.id === id)).toBe(false);
+
+  const another = await input.enqueueInput({ id: randomUUID(), sessionId: null, text: 'Human-owned unsent message',
+    mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+  expect(await input.cancelInput(another.id)).toBe(true);
+  expect(await input.retireNeverOfferedRescueInput(another.id)).toBe(false);
+});
+
+it.each(['discard', 'move'] as const)('CEO migrated archive %s keeps one durable outbox id and never duplicates its send', async action => {
+  const { MIGRATED_ARCHIVE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+  const a = await createSession({ title: 'Former migrated source A', conversationId: randomUUID() });
+  const b = await createSession({ title: 'New rescued destination B', conversationId: randomUUID() });
+  const original = await input.enqueueInput({ ...message(a.id, 'off'), text: 'Synthetic old pending task',
+    mode: 'auto' });
+  expect((await input.pendingMigratedArchiveInputs(a.id, a.conversationId!)).map(row => row.id))
+    .toContain(original.id);
+  const decisions = [{ id: original.id, action }];
+  expect(await input.decideMigratedArchiveInputs(a.id, a.conversationId!, b.id, b.conversationId!,
+    decisions, Symbol('agent'))).toBe(false);
+  expect(await input.decideMigratedArchiveInputs(a.id, a.conversationId!, b.id, b.conversationId!,
+    decisions, MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(true);
+  expect(await input.pendingMigratedArchiveInputs(a.id, a.conversationId!)).toEqual([]);
+  let rows = await input.listInputs();
+  const committed = rows.find(row => row.id === original.id)!;
+  expect(committed.text).toBe(original.text);
+  expect(rows.filter(row => row.id === original.id)).toHaveLength(1);
+  if (action === 'discard') {
+    expect(committed).toMatchObject({ state: 'cancelled', cancelledByUser: true });
+    expect(await input.claimBrowserInput(original.id, 'late-browser', a.conversationId)).toBeNull();
+  } else {
+    expect(committed).toMatchObject({ state: 'queued', sessionId: b.id,
+      conversationId: b.conversationId });
+  }
+  input.resetInputForTests();
+  rows = await input.listInputs();
+  expect(rows.filter(row => row.id === original.id)).toHaveLength(1);
+  expect(rows.find(row => row.id === original.id)?.state).toBe(action === 'discard' ? 'cancelled' : 'queued');
+});
+
+it('never moves a source message claimed or Send-authorized by a browser', async () => {
+  const { MIGRATED_ARCHIVE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+  const a = await createSession({ title: 'Former A with in-flight message', conversationId: randomUUID() });
+  const b = await createSession({ title: 'New B', conversationId: randomUUID() });
+  const row = await input.enqueueInput({ ...message(a.id, 'off'), text: 'Synthetic in-flight task', mode: 'auto' });
+  expect(await input.claimBrowserInput(row.id, 'browser-old', a.conversationId, true)).not.toBeNull();
+  expect(await input.authorizeBrowserInput(row.id, 'browser-old', a.conversationId)).toBe(true);
+  expect(await input.decideMigratedArchiveInputs(a.id, a.conversationId!, b.id, b.conversationId!,
+    [{ id: row.id, action: 'move' }], MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(false);
+  expect(await input.decideMigratedArchiveInputs(a.id, a.conversationId!, b.id, b.conversationId!,
+    [{ id: row.id, action: 'discard' }], MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(false);
+  expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({
+    state: 'browser', sessionId: a.id, sendAuthorizedAt: expect.any(Number)
+  });
 });
 
 it.each([false, true])('pauses completed queued input at manual close through the final Send fence (claimed: %s)', async claimed => {
@@ -2405,6 +2534,8 @@ describe('IPC input delivery and Goal control integration', () => {
   });
   it('uses one idempotent continuation ticket and permits cancellation while blocked', async () => {
     const { setChatBlocked } = await import('../src/main/session/blocked-chats.js');
+    const logger = await import('../src/main/logger.js');
+    const refusalLog = vi.spyOn(logger, 'logWarn');
     const conversationId = randomUUID();
     const session = await createSession({ title: 'Compact controls', conversationId });
     const first = await handlers.get('sessions:compact')!(null, { id: session.id });
@@ -2414,10 +2545,14 @@ describe('IPC input delivery and Goal control integration', () => {
     expect(repeated.data.job.token).toBe(first.data.job.token);
     setChatBlocked(conversationId, true);
     expect((await handlers.get('sessions:compact')!(null, { id: session.id })).error).toBe('chat_blocked');
+    expect(refusalLog).toHaveBeenCalledWith(
+      `compact: refused session=${session.id} class=Error name=Error message=chat_blocked reason=chat_blocked`
+    );
     expect((await handlers.get('sessions:automation')!(null, { id: session.id, automation: 'goal' })).error).toBe('chat_blocked');
     expect((await handlers.get('sessions:automation')!(null, { id: session.id, automation: 'off' })).ok).toBe(true);
     expect((await handlers.get('sessions:cancelCompaction')!(null, { id: session.id })).ok).toBe(true);
     setChatBlocked(conversationId, false);
+    refusalLog.mockRestore();
   });
   it('fences durable decision helpers from Goal and compaction after reload', async () => {
     const conversationId = randomUUID();

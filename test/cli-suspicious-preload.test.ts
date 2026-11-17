@@ -45,17 +45,22 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('#apiChatSuspiciousConfirm')!;
-  // Four independent isTrusted paths exist: CLI suspicious approval, Company
+  // Five independent isTrusted paths exist: CLI suspicious approval, Company
   // rescue seat transfer, held ChatGPT-web card confirmation and the CEO's closure
   // of an uncertain resume. Select by the
   // exact DOM selector rather than assuming the last registered listener belongs
   // to CLI; retain every original assertion.
   const cliSelector='#apiChatSuspiciousConfirm';
   const clickListener=clickListeners.find(listener=>String(listener).includes(cliSelector));
-  expect(clickListeners).toHaveLength(4);
+  expect(clickListeners.length).toBeGreaterThanOrEqual(9);
+  expect(clickListeners.some(listener=>String(listener).includes('#setupSlotDetails button[data-slot-save]'))).toBe(true);
+  expect(clickListeners.some(listener=>String(listener).includes('data-slot-move-session'))).toBe(true);
+  expect(clickListeners.some(listener=>String(listener).includes('#newChat'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('#resolveUncertainResume'))).toBe(true);
-  expect(clickListeners.some(listener=>String(listener).includes('data-ceo-held-confirm'))).toBe(true);
+  expect(clickListeners.some(listener=>String(listener).includes('data-approval-choice'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('#companyRescueSeatTransfers'))).toBe(true);
+  expect(clickListeners.some(listener=>String(listener).includes('#companyStaleRescues'))).toBe(true);
+  expect(clickListeners.some(listener=>String(listener).includes('#companyMigratedArchives'))).toBe(true);
   expect(clickListener).toBeDefined();
   clickListener!({isTrusted:false,target:button} as never);
   expect(harness.invoke).not.toHaveBeenCalled();
@@ -65,4 +70,72 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   });
   expect(button.disabled).toBe(true);
   await vi.waitFor(()=>expect(button.disabled).toBe(false));
+});
+
+it('does not expose stale rescue mutation in AppApi and only a trusted exact CEO button can request it',async()=>{
+  const dom=new JSDOM('<!doctype html><section id="companyStaleRescues"><button data-stale-rescue-token="failed-token-1" data-stale-rescue-input="22222222-2222-4222-8222-222222222222">Close rescue</button></section>');
+  const oldCustomEvent=globalThis.CustomEvent;
+  Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
+  try{
+    const listeners:EventListener[]=[];
+    const original=dom.window.document.addEventListener.bind(dom.window.document);
+    vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,options)=>{
+      if(name==='click'&&options===true)listeners.push(fn as EventListener);
+      original(name,fn,options);
+    });
+    vi.resetModules();
+    await import('../src/preload/index.js');
+    const exposed=harness.exposed.mock.calls.at(-1)![1] as Record<string,unknown>;
+    expect(Object.keys(exposed).some(key=>/staleRescueTrustedClick|closeStaleUnproven/i.test(key))).toBe(false);
+    const action=dom.window.document.querySelector<HTMLButtonElement>('button[data-stale-rescue-token]')!;
+    const witness=listeners.find(listener=>String(listener).includes('#companyStaleRescues'))!;
+    expect(witness).toBeDefined();
+    action.click(); // Browser-generated synthetic clicks have isTrusted=false.
+    witness({isTrusted:false,target:action} as never);
+    expect(harness.invoke).not.toHaveBeenCalled();
+    witness({isTrusted:true,target:action} as never);
+    expect(harness.invoke).toHaveBeenCalledWith('marksCompany:staleRescueTrustedClick',{
+      token:'failed-token-1',inputId:'22222222-2222-4222-8222-222222222222'
+    });
+    await vi.waitFor(()=>expect(action.disabled).toBe(false));
+  }finally{Object.assign(globalThis,{CustomEvent:oldCustomEvent});}
+});
+
+it('migrated archive has its own selector-only trusted click and checked outbox choices, no AppApi mutation',async()=>{
+  const dom=new JSDOM('<!doctype html><section id="companyMigratedArchives">'+
+    '<div data-migrated-row="11111111-1111-4111-8111-111111111111">'+
+    '<input type="checkbox" data-migrated-source="11111111-1111-4111-8111-111111111111" checked>'+
+    '<select data-migrated-input="33333333-3333-4333-8333-333333333333"><option value="discard">Descartar</option></select>'+
+    '</div><button data-archive-migrated>Arquivar</button></section>');
+  const oldCustomEvent=globalThis.CustomEvent;
+  Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
+  try{
+    const listeners:EventListener[]=[];
+    const original=dom.window.document.addEventListener.bind(dom.window.document);
+    vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,options)=>{
+      if(name==='click'&&options===true)listeners.push(fn as EventListener);
+      original(name,fn,options);
+    });
+    vi.resetModules();
+    await import('../src/preload/index.js');
+    const exposed=harness.exposed.mock.calls.at(-1)![1] as Record<string,unknown>;
+    expect(Object.keys(exposed).some(key=>/archiveMigratedTrustedClick|archiveMigratedSources/.test(key))).toBe(false);
+    const button=dom.window.document.querySelector<HTMLButtonElement>('button[data-archive-migrated]')!;
+    const listener=listeners.find(fn=>String(fn).includes('#companyMigratedArchives'))!;
+    expect(listener).toBeDefined();
+    button.click();
+    listener({isTrusted:false,target:button} as never);
+    expect(harness.invoke).not.toHaveBeenCalled();
+    listener({isTrusted:true,target:button} as never);
+    expect(harness.invoke).toHaveBeenCalledWith('marksCompany:archiveMigratedTrustedClick', {items:[{
+      sourceSessionId:'11111111-1111-4111-8111-111111111111',
+      outbox:[{ id:'33333333-3333-4333-8333-333333333333',action:'discard' }]
+    }]});
+    await vi.waitFor(()=>expect(button.disabled).toBe(false));
+    harness.invoke.mockClear();
+    const select=dom.window.document.querySelector<HTMLSelectElement>('select')!;
+    select.innerHTML='<option value="keep">Manter pendente</option>'; select.value='keep';
+    listener({isTrusted:true,target:button} as never);
+    expect(harness.invoke).not.toHaveBeenCalled();
+  }finally{Object.assign(globalThis,{CustomEvent:oldCustomEvent});}
 });

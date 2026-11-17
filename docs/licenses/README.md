@@ -13,6 +13,9 @@ not a dependency.
 
 Other dependency notices are collected directly from the installed packages. The @img native
 packages publish composite library attribution in their README files; those are also preserved.
+The `assert-plus@1.0.0` and `isarray@1.0.0` transitive npm tarballs declare MIT but omit
+LICENSE files. Their individual package headings and the complete generic MIT permission and
+warranty grant are retained by the notices generator from `whatsapp-web-MIT-LICENSE`.
 The platform-specific `@napi-rs/canvas-*` binary packages declare MIT but omit the repository
 license from their npm tarballs. `napi-rs-canvas-LICENSE` is the complete MIT license shipped by
 their parent `@napi-rs/canvas` package from the same release and repository.

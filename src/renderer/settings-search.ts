@@ -54,6 +54,16 @@ export function collectSettings(root: ParentNode = document): SettingEntry[] {
     if (!page) continue;
     const pageName = tabLabel(button);
     let section = '';
+    // Browser slots live inside Setup rather than on the old standalone Slots page.
+    // Index each real tab and open that slot when the search result is selected.
+    if (tab === 'setup') {
+      for (const slotTab of page.querySelectorAll<HTMLElement>('#setupSlotTabs button[data-setup-slot]')) {
+        if (!offered(slotTab, page)) continue;
+        const title = words(slotTab);
+        if (title) entries.push({ tab, page: pageName, section: '', title,
+          detail: t('Browser slots'), target: slotTab });
+      }
+    }
     // Setup's steps are found by name; opening one goes to that step.
     for (const step of page.querySelectorAll<HTMLElement>('.setup-rail button[data-rail-step]')) {
       const title = words(step.querySelector('.setup-rail-label'));
@@ -143,6 +153,7 @@ export function initSettingsSearch(options: { open(tab: string): void; shown(): 
     reset();
     options.open(entry.tab);
     if (entry.target.matches('[data-rail-step]')) entry.target.click();
+    if (entry.target.matches('[data-setup-slot]')) entry.target.click();
     for (let details = entry.target.parentElement?.closest('details'); details; details = details.parentElement?.closest('details')) details.open = true;
     // The page is laid out once it shows; scroll and focus after that frame.
     window.requestAnimationFrame(() => {

@@ -102,7 +102,14 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
 
 it('finds settings on every settings page by name, description and section, never a row its page hides', () => {
   const entries = collectSettings(document);
-  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'general', 'notifications', 'usage', 'setup', 'settings', 'modules', 'appearance', 'brain', 'remote-hosts', 'jarvis']));
+  // Approvals is its own intentional page; Slots were consolidated into Setup.
+  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'general', 'notifications', 'approvals', 'usage', 'setup', 'settings', 'modules', 'appearance', 'brain', 'remote-hosts', 'jarvis']));
+  expect(searchSettings(entries, 'saved project approvals', 'en').some(entry => entry.tab === 'approvals')).toBe(true);
+  for (const slot of [1, 2, 3]) {
+    expect(searchSettings(entries, `slot ${slot}`, 'en').some(entry =>
+      entry.tab === 'setup' && entry.title === `Slot ${slot}` &&
+      entry.target.matches(`[data-setup-slot="${slot}"]`))).toBe(true);
+  }
   const [finish] = searchSettings(entries, '  SESSION FINISH  ', 'en');
   expect([finish!.title, finish!.page, finish!.section, finish!.tab]).toEqual(['Session finish', 'Agents & automation', 'Keep the turn open', 'settings']);
   expect(finish!.target.contains(document.getElementById('finishTool'))).toBe(true);
@@ -125,6 +132,27 @@ it('finds settings on every settings page by name, description and section, neve
   expect([language.title, language.section]).toEqual(['Language', 'Preferences']);
   expect(searchSettings(entries, 'cliproxyapi', 'en')[0]!.tab).toBe('modules');
   expect(searchSettings(entries, 'management console', 'en')[0]!.target.contains(document.getElementById('moduleCliOpen'))).toBe(true);
+});
+
+it('bounds the new-chat slot picker and row-menu options with ellipsis under long labels', () => {
+  const rule = (selector: string) => {
+    const start = css.indexOf(selector + ' {');
+    expect(start, selector).toBeGreaterThanOrEqual(0);
+    return css.slice(start, css.indexOf('}', start));
+  };
+  const wrapper = rule('.new-chat-slot-choice');
+  expect(wrapper).toContain('max-width: 100%');
+  expect(wrapper).toContain('min-width: 0');
+  expect(wrapper).toContain('box-sizing: border-box');
+  const caption = rule('.new-chat-slot-choice > span');
+  expect(caption).toContain('min-width: 0');
+  expect(caption).toContain('text-overflow: ellipsis');
+  const picker = rule('.new-chat-slot-choice select');
+  expect(picker).toContain('min-width: 0');
+  expect(picker).toContain('max-width: 45%');
+  expect(picker).toContain('text-overflow: ellipsis');
+  expect(rule('.row-menu-item')).toContain('max-width: 100%');
+  expect(rule('.row-menu-label')).toContain('text-overflow: ellipsis');
 });
 
 it('titles every settings page the same way, Activity included', () => {
@@ -533,9 +561,10 @@ describe('the chat panel cards', () => {
 
   it('gives the session card one row per child, including its navigation row', () => {
     const card = document.getElementById('chatBody')!.closest('.card')!;
-    // The chat's header, subhead, scrolling conversation, shared process/plan/queue dock, composer and footer.
+    // The chat's header, Project-draft notice (hidden unless a foreign draft blocks entry), subhead, scrolling
+    // conversation, shared process/plan/queue dock, composer and footer.
     const layoutChildren = [...card.children].filter(child => child.id !== 'chatSettingsBtn');
-    expect(layoutChildren.length).toBe(6);
+    expect(layoutChildren.length).toBe(7);
     expect(layoutChildren[0]!.classList.contains('chat-head')).toBe(true);
     const dockBody = document.getElementById('composerDock')!.firstElementChild!;
     expect(dockBody.classList.contains('composer-dock-body')).toBe(true);

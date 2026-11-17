@@ -13,7 +13,7 @@ import {
 
 } from '../src/main/approval-wait.js';
 import {
-  companyApprovalOwner, cooApprovalCardExcerpt, cooApprovalCardTruncated, cooApprovalRisk, cooApprovalTool, createCooHostApprover, type CooApprovalDeps
+  companyApprovalOwner, companyWorkerInheritsSeat, cooApprovalCardExcerpt, cooApprovalRisk, cooApprovalTool, createCooHostApprover, type CooApprovalDeps
 } from '../src/main/company-coo-approval.js';
 import { companyAuthoritySnapshot, getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } from '../src/main/company-store.js';
 import { companyIpcSchema } from '../src/main/company-ipc.js';
@@ -80,6 +80,34 @@ describe('exact Company ownership', () => {
     sample.suggestedChatBindings={marks2:{sessionId:'session-1',conversationId:OTHER_CHAT}};
     sample.confirmedChatBindings={};
     expect(companyApprovalOwner(sample,OTHER_CHAT)).toBeNull();
+  });
+  it('inherits a CEO-confirmed worker seat across a same-session Compact & Resume rotation',()=>{
+    const snapshot=company(true,[]);
+    snapshot.confirmedChatBindings={marks2:{sessionId:'prime-session',conversationId:'old-prime-chat',confirmedBy:'ceo',confirmedAt:12}};
+    snapshot.suggestedChatBindings={marks2:{sessionId:'prime-session',conversationId:WORKER_CHAT}};
+    const lineage=vi.spyOn(nativeAgents,'workerPrimeOwner').mockReturnValue({
+      owned:true,primeConversationId:WORKER_CHAT,runId:RUN
+    });
+    const worker=vi.spyOn(nativeAgents,'agentInfoForOwnedConversation').mockReturnValue({
+      id:'worker-22',role:'worker',conversationId:OTHER_CHAT,runId:RUN
+    } as AgentInfo);
+    try {
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(true);
+      expect(companyApprovalOwner(snapshot,OTHER_CHAT)).toEqual({kind:'owned',requestId:null,seat:'marks2'});
+
+      snapshot.suggestedChatBindings={marks2:{sessionId:'different-session',conversationId:WORKER_CHAT}};
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(false);
+      snapshot.suggestedChatBindings={marks2:{sessionId:'prime-session',conversationId:'unrelated-prime-chat'}};
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(false);
+      snapshot.suggestedChatBindings={marks2:{sessionId:'prime-session',conversationId:WORKER_CHAT}};
+      worker.mockReturnValue({id:'worker-22',role:'worker',conversationId:OTHER_CHAT,runId:'different-run'} as AgentInfo);
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(false);
+      worker.mockReturnValue({id:'prime-22',role:'worker',conversationId:OTHER_CHAT,runId:RUN} as AgentInfo);
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(false);
+      worker.mockReturnValue({id:'worker-22',role:'worker',conversationId:OTHER_CHAT,runId:RUN} as AgentInfo);
+      snapshot.confirmedChatBindings={};
+      expect(companyWorkerInheritsSeat(snapshot,OTHER_CHAT,'marks2')).toBe(false);
+    } finally { lineage.mockRestore(); worker.mockRestore(); }
   });
   it('owns only the conversation id the broker recorded on one active live ticket', () => {
     expect(companyApprovalOwner(company(), WORKER_CHAT)).toEqual({ kind: 'owned', requestId: TICKET, seat: 'marks1' });
@@ -191,12 +219,10 @@ describe('CEO risk list', () => {
     expect(cooApprovalRisk(['submit the form -r flag'], ['rm -r'])).toBeNull();
     expect(cooApprovalRisk(['DELETED rows'], ['delete'])).toBe('delete');
   });
-  it('treats a card at the page bounds as possibly cut off and names its tool', () => {
-    expect(cooApprovalCardTruncated(SAFE)).toBe(false);
-    expect(cooApprovalCardTruncated(Array.from({ length: 8 }, (_, i) => `line ${i}`))).toBe(true);
-    expect(cooApprovalCardTruncated(['x'.repeat(300)])).toBe(true);
+  it('keeps classification independent from layout bounds and names the tool', () => {
     expect(cooApprovalTool(SAFE)).toBe('exec_command');
     expect(cooApprovalTool(READ)).toBe('read_file');
+    expect(cooApprovalRisk(Array.from({ length: 8 }, (_, i) => `line ${i}`), terms)).toBeNull();
   });
 });
 
@@ -307,8 +333,8 @@ describe('background answer through the existing exact-card path', () => {
   let deps: CooApprovalDeps;
   let testWorkspace: string;
   let authorityRevision: number;
-  const show = (conversationId: string, lines = SAFE, allow = true, id = 'card-0001-abcd') =>
-    noteApprovalCard(conversationId, true, null, waitDeps, Date.now(), { id, lines, allow });
+  const show = (conversationId: string, lines = SAFE, allow = true, id = 'card-0001-abcd', complete = true) =>
+    noteApprovalCard(conversationId, true, null, waitDeps, Date.now(), { id, lines, raw: lines.join('\n'), complete, allow });
   beforeEach(async () => {
     testWorkspace = await mkdtemp(path.join(tmpdir(), 'coo-workspace-'));
     await mkdir(path.join(testWorkspace, 'src'));
@@ -420,7 +446,8 @@ describe('background answer through the existing exact-card path', () => {
 
   it('files Allow once for a REAL parsed card (raw and complete stay in the identity)', async () => {
     const approver = createCooHostApprover(deps);
-    const real = parseApprovalCard(JSON.stringify({ id: 'card-real-0001', allow: true, lines: SAFE, raw: SAFE.join(' '), complete: true }))!;
+    const real = parseApprovalCard(JSON.stringify({ id: 'card-real-0001', allow: true, lines: SAFE, raw: SAFE.join(' '), complete: true,
+      recognized:true,surfaceKind:'tool-approval' }))!;
     expect(real).toMatchObject({ complete: true });
     expect(real.raw).not.toBe('');
     await noteApprovalCard(WORKER_CHAT, true, null, waitDeps, Date.now(), real);
@@ -540,6 +567,25 @@ describe('background answer through the existing exact-card path', () => {
     expect(approvalAnswerPreview(OTHER_CHAT)).toBeNull();
     expect(audit.at(-1)).toMatchObject({seat:'marks2',decision:'held-risk',reason:'read_file target is not a verified workspace file'});
   });
+  it('does not compare a worker session id with its inherited prime seat binding',async()=>{
+    snapshot=company(true,[]);
+    snapshot.suggestedChatBindings={marks2:{sessionId:'prime-session',conversationId:WORKER_CHAT}};
+    snapshot.confirmedChatBindings={marks2:{sessionId:'prime-session',conversationId:'old-prime-chat',confirmedBy:'ceo',confirmedAt:12}};
+    deps.session=async()=> 'worker-session';
+    const lineage=vi.spyOn(nativeAgents,'workerPrimeOwner').mockReturnValue({
+      owned:true,primeConversationId:WORKER_CHAT,runId:RUN
+    });
+    const worker=vi.spyOn(nativeAgents,'agentInfoForOwnedConversation').mockReturnValue({
+      id:'worker-2',role:'worker',conversationId:OTHER_CHAT,runId:RUN
+    } as AgentInfo);
+    try {
+      const approver=createCooHostApprover(deps);
+      await show(OTHER_CHAT,SAFE,true,'worker-seat-card');
+      expect(await approver.consider(OTHER_CHAT)).toBe('coo-auto-approve');
+      expect(approvalAnswerPreview(OTHER_CHAT)).toMatchObject({choice:'allow'});
+      expect(audit).toEqual([expect.objectContaining({seat:'marks2',decision:'allowed',sessionId:'worker-session'})]);
+    } finally { lineage.mockRestore(); worker.mockRestore(); }
+  });
   it('withdraws a pending Allow as soon as the confirmed seat suggests a different session',async()=>{
     snapshot=company(true,[]);
     snapshot.suggestedChatBindings={marks2:{sessionId:'session-1',conversationId:OTHER_CHAT}};
@@ -579,18 +625,28 @@ describe('background answer through the existing exact-card path', () => {
 
   it.each([
     ['eight-line bounded card', ['Tool: exec_command', 'cmd: git push origin feature', '1', '2', '3', '4', '5', '6'], 'suspect:publication'],
-    ['300-character bounded card', ['Tool: exec_command', `cmd: curl https://example.test ${'x'.repeat(290)}`], 'the card text may be cut off'],
+    ['provider-incomplete card', ['Tool: exec_command', 'cmd: npm test'], 'the card text may be cut off', false],
     ['CEO risk term even with category enabled', ['Tool: exec_command', 'cmd: git push origin feature'], 'suspect:publication'],
     ['blocked indirect interpreter', ['Tool: exec_command', 'cmd: python3.12 -c "print(1)"'], 'unrecognized or dynamic command requires CEO inspection']
-  ])('never auto-approves %s despite all six categories being enabled', async (label, lines, reason) => {
+  ])('never auto-approves %s despite all six categories being enabled', async (label, lines, reason, complete = true) => {
     const approver = createCooHostApprover(deps);
     snapshot.cooHostApproval.categories = { network: true, gitPush: true, secrets: true, release: true, remote: true };
     snapshot.cooHostApproval.riskTerms = label === 'CEO risk term even with category enabled' ? ['git push'] : [];
-    await show(WORKER_CHAT, lines);
+    await show(WORKER_CHAT, lines, true, undefined, complete);
     await approver.consider(WORKER_CHAT);
     expect(approvalAnswerPreview(WORKER_CHAT)).toBeNull();
     expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', reason })]);
     expect(notices).toHaveLength(1);
+  });
+
+  it('does not treat a provider-complete card as cut off because of line or character count', async () => {
+    const approver = createCooHostApprover(deps);
+    const lines = ['Tool: exec_command', 'cmd: git status', ...Array.from({ length: 7 }, () => 'x'.repeat(310))];
+    await show(WORKER_CHAT, lines, true, 'long-complete-card', true);
+    await approver.consider(WORKER_CHAT);
+    expect(approvalAnswerPreview(WORKER_CHAT)).toBeNull();
+    expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', cardId: 'long-complete-card',
+      reason: 'unrecognized or dynamic command requires CEO inspection' })]);
   });
 
   it('never allows git push through a category grant, even if the CEO risk list is empty', async () => {

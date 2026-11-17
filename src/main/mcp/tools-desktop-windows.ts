@@ -66,19 +66,19 @@ function apiForCaller(method: string): WindowsComputerApi {
 }
 
 const DESCRIPTIONS: Record<string, string> = {
-  list_windows: 'List Windows app/window objects with current state (foreground, open or minimized). Choose one returned window before input. A minimized window needs text-only inspection or activation before a screenshot.',
-  get_window: 'Resolve a returned window by id and optional app identity.',
-  list_apps: 'List installed and running Windows apps with their exact owned windows.',
-  launch_app: 'Launch an observed app id or explicit .exe path/name, without command arguments. Observe its window afterward.',
-  get_window_state: 'Observe without activation. Images default on; include_text adds controls. query matches name/automation id; role filters type; max_elements limits matches. Search implies text. include_screenshot:false skips pixels. Use returned image coordinates.',
-  click: 'Click image-pixel x/y in the selected screenshot or current element_index; supports mouse_button and click_count. Omit screenshotId for the main image. Refresh state after input.',
-  press_key: 'Press a keysym-style key or chord (Control_L+s) in the exact window. The plus key accepts plus, + or Control_L++. Automatically activates its target.',
-  type_text: 'Type literal text in the exact window. Multiline text uses clipboard paste and the existing clipboard-write permission.',
-  scroll: 'Scroll by horizontal/vertical wheel deltas at image-pixel x/y in the selected screenshot; positive Y scrolls down.',
-  set_value: 'Replace the value of an indexed editable control from the latest accessibility state.',
-  drag: 'Drag smoothly between two image-pixel coordinates in the selected screenshot, then release.',
-  perform_secondary_action: 'Perform an advertised accessibility action on an element_index; action labels are case-insensitive.',
-  activate_window: 'Activate an exact returned window. Input methods already activate their target automatically. This consumes prior observation indexes and coordinates; get_window_state again before using them.'
+  list_windows: 'Returns Windows app/window objects with foreground, open or minimized state. Window identity and current state are included in each result.',
+  get_window: 'Returns a window selected by id and optional app identity.',
+  list_apps: 'Returns installed and running Windows apps with their exact owned windows.',
+  launch_app: 'Launches an app identified by an observed app id or an explicit .exe path/name, without command arguments.',
+  get_window_state: 'Returns window state without activation. Images default on; include_text adds controls. query matches name/automation id; role filters type; max_elements limits matches. Search implies text. include_screenshot=false omits pixels. Coordinates refer to returned images.',
+  click: 'Clicks image-pixel x/y in the selected screenshot or current element_index. Supports mouse_button and click_count. screenshotId identifies a non-main image; the main image is the default.',
+  press_key: 'Presses a keysym-style key or chord (Control_L+s) in the exact window. The plus key accepts plus, + or Control_L++. The target window is activated as part of input.',
+  type_text: 'Types literal text in the exact window. Multiline text uses clipboard paste and the existing clipboard-write permission.',
+  scroll: 'Scroll input uses horizontal/vertical wheel deltas at image-pixel x/y in the selected screenshot; positive Y scrolls down.',
+  set_value: 'Replaces the value of an indexed editable control from the latest accessibility state.',
+  drag: 'Drags smoothly between two image-pixel coordinates in the selected screenshot and releases the pointer.',
+  perform_secondary_action: 'Performs an advertised accessibility action on an element_index; action labels are case-insensitive.',
+  activate_window: 'Activates an exact returned window. Input methods also activate their target. Activation consumes prior observation indexes and coordinates.'
 };
 
 function desktopResult(method: string, value: unknown): ToolResult {
@@ -207,7 +207,7 @@ export function registerWindowsDesktopTools(reg: SurfaceRegistrar): void {
   }
 
   if (reg.exposedCaps.clipboardRead) reg.register('read_clipboard', toolDeclaration('read_clipboard', () => ({
-    description: 'Read this computer’s clipboard text.', inputSchema: z.object({}).strict(),
+    description: 'Returns the current computer clipboard text.', inputSchema: z.object({}).strict(),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   })), () => reg.guarded('clipboardRead', 'read_clipboard', async () => {
     const value = (await act([{ type: 'read_clipboard' }])).clipboard[0] ?? '';
@@ -215,7 +215,7 @@ export function registerWindowsDesktopTools(reg: SurfaceRegistrar): void {
     return desktopResult('read_clipboard', value);
   }));
   if (reg.exposedCaps.clipboardWrite) reg.register('write_clipboard', toolDeclaration('write_clipboard', () => ({
-    description: 'Replace this computer’s clipboard text.', inputSchema: z.object({ text: z.string().max(100_000) }).strict(),
+    description: 'Replaces the current computer clipboard text.', inputSchema: z.object({ text: z.string().max(100_000) }).strict(),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
   })), input => reg.guarded('clipboardWrite', 'write_clipboard', async () => {
     await act([{ type: 'write_clipboard', text: input.text }]);

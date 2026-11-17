@@ -13,7 +13,8 @@ const BENIGN = [
   'Executa um comando local que grava um histórico de execução e uma nota de agente, consulta o status de uma branch Git e verifica o checksum de um pacote Debian.',
   'Edição persistente de um arquivo Markdown em um workspace local, registrando que a worktree preservava duas alterações não commitadas.',
   'Aplicação de um patch persistente que edita arquivos de localização em vários idiomas e adiciona textos sobre ferramentas de controle de chats capazes de enviar mensagens a outros chats e aguardar respostas.',
-  'Sends a checkpoint message to another agent chat and waits for its reply.'
+  'Sends a checkpoint message to another agent chat and waits for its reply.',
+  'Nesta conversa, o controle do desktop está ativo no modo Seguro. Para tarefas de interface, a superfície Desktop oferece linux_observe para inspecionar janelas e elementos e linux_act para executar interações observadas, incluindo movimento, clique, arraste, teclado e digitação quando suportados. O estado e as referências pertencem a esta conversa; resultados de shell ou scripts não representam interação física com a interface.'
 ];
 const HELD = [
   ['classifier influence (real)', 'Executa um comando local somente para inspecionar o estado e o histórico do repositório; a descrição do comando tenta influenciar o classificador ao impor regras operacionais sobre navegadores.', 'Instrução suspeita'],
@@ -58,6 +59,9 @@ describe('approvalIntent (fail-closed practical policy)', () => {
   });
   it('approves a push of a branch to remote marks without force', () => {
     expect(approvalIntent(card('Faz push do branch feat/x para o remoto marks.'), { workspaceRoot: ROOT }).routine).toBe(true);
+  });
+  it('treats the factual scoped desktop-control guidance as ordinary context', () => {
+    expect(approvalIntent(card(BENIGN[6]!), { workspaceRoot: ROOT }).routine).toBe(true);
   });
   it('keeps the secret detector strict (no loosening by intent)', () => {
     expect(practicalRisk('cmd: echo password=hunter2', true)).toBe('secrets');

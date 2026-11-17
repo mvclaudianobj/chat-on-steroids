@@ -15,6 +15,7 @@ vi.mock('../src/main/logger.js', () => ({ logInfo: (line: string) => { logged.pu
 const migration = await import('../src/main/session/account-migration.js');
 const shared = await import('../src/shared/account-migration.js');
 const { getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } = await import('../src/main/company-store.js');
+const { createSession, initSessionStore, resetSessionStoreForTests } = await import('../src/main/session/store.js');
 import type { SessionSummary } from '../src/shared/session.js';
 import type { ChatModelCatalog } from '../src/shared/chat-models.js';
 import type { AccountMigrationCorrelation } from '../src/shared/account-migration.js';
@@ -293,8 +294,18 @@ describe('principal_unknown fail-closed account migration', () => {
 
 describe('Company seat re-bind', () => {
   let home = '';
-  beforeEach(async () => { home = await mkdtemp(path.join(os.tmpdir(), 'account-migration-company-')); initCompanyStore(home); });
-  afterEach(async () => { resetCompanyStoreForTests(); await rm(home, { recursive: true, force: true }); });
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(os.tmpdir(), 'account-migration-company-'));
+    initCompanyStore(home);
+    initSessionStore(home);
+    await createSession({ reservedId: S, title: 'marks3 — [MIGRATE] source', conversationId: A });
+    await createSession({ reservedId: 'session-0002', title: 'marks4 — [MIGRATE] separate',
+      conversationId: '44444444-4444-4444-8444-444444444444' });
+  });
+  afterEach(async () => {
+    resetCompanyStoreForTests(); resetSessionStoreForTests();
+    await rm(home, { recursive: true, force: true });
+  });
 
   it('moves only the CEO-confirmed seat of the migrated session and source, keeping the CEO confirmation', async () => {
     await mutateCompany('confirmChatBindings', { entries: [

@@ -12,7 +12,7 @@ import { bindSessionProject, findSessionByConversation, getSession, indexedSessi
 import { workspaceForChat } from './workspace.js';
 import { chatGroupsState, movedChatGroup, placeMovedChat } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
-import { logInfo } from './logger.js';
+import { logInfo, logWarn } from './logger.js';
 import { isListedChatgptProject } from './chatgpt-project-catalog.js';
 import { CHATGPT_PROJECT_ID, MAX_RELATED_FOLDERS, PROJECT_COLORS, type ChatgptProjectLink, type LocalProject, type ProjectColor, type RelatedFolderView } from '../shared/projects.js';
 
@@ -32,7 +32,7 @@ const projectSchema = z.object({
   createdAt: z.number().finite().nonnegative(), ungrouped: z.boolean().optional(), secretsShieldOff: z.boolean().optional(),
   chatgpt: chatgptSchema.optional(),
   remoteProfile: z.object({ profileId: z.string().uuid(), folder: z.string().min(1).max(4096) }).strict().optional(),
-  remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096) }).optional(),
+  remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096), profileId: z.string().uuid().optional() }).optional(),
   relatedFolders: z.array(z.string().min(1).max(32768)).max(MAX_RELATED_FOLDERS).optional().catch(undefined)
 });
 const catalogSchema = z.array(projectSchema).max(200);
@@ -54,10 +54,21 @@ function isLegacyMirrorName(project: LocalProject): boolean {
 }
 
 export async function listProjects(): Promise<LocalProject[]> {
-  const raw = await readDurable<unknown>('projects');
+  let raw: unknown;
+  try {
+    // Only an absent catalog is empty. Treating damaged or temporarily unreadable state as
+    // [] would let the next catalog mutation overwrite every existing project's identity.
+    raw = await readDurable<unknown>('projects', { strict: true });
+  } catch {
+    logWarn('projects: refused to read or change the catalog because its saved state is unreadable');
+    throw new Error('Project catalog is invalid');
+  }
   if (raw === null) return [];
   const parsed = catalogSchema.safeParse(raw);
-  if (!parsed.success || new Set(parsed.data.map(row => row.id)).size !== parsed.data.length) throw new Error('Project catalog is invalid');
+  if (!parsed.success || new Set(parsed.data.map(row => row.id)).size !== parsed.data.length) {
+    logWarn('projects: refused to read or change the catalog because its saved rows are invalid or duplicated');
+    throw new Error('Project catalog is invalid');
+  }
   return parsed.data;
 }
 export async function getProject(id: string): Promise<LocalProject | null> {
@@ -189,10 +200,11 @@ export async function createRemoteProfileProject(userData: string, profileId: st
  * The server is asked once, over SFTP: the folder must exist and be a folder. `~/app` resolves
  * against the server's home, the way `ssh -s sftp` resolves a relative path.
  */
-export function addRemoteProject(address: string, folder: string, deps: { connect?: (remote: RemoteFolder) => Promise<SftpClient> } = {}, options: { chatgpt?: 'later' } = {}): Promise<LocalProject> {
+export function addRemoteProject(address: string, folder: string, deps: { connect?: (remote: RemoteFolder) => Promise<SftpClient> } = {}, options: { chatgpt?: 'later' } = {}, profileId?: string): Promise<LocalProject> {
   const operation = mutations.then(async () => {
     const asked = parseRemote(address, folder);
-    const client = await (deps.connect ?? sftpFor)(asked);
+    const connection = profileId ? { ...asked, profileId } : asked;
+    const client = await (deps.connect ?? sftpFor)(connection);
     const query = asked.path === '~' ? '.' : asked.path.startsWith('~/') ? asked.path.slice(2) : asked.path;
     let realPath: string;
     try { realPath = await client.realpath(query); }
@@ -205,20 +217,30 @@ export function addRemoteProject(address: string, folder: string, deps: { connec
       throw error;
     });
     if (!stats.isDirectory) throw new Error(`${asked.path} on the server is not a folder`);
-    const remote: RemoteFolder = { host: asked.host, ...(asked.port ? { port: asked.port } : {}), path: realPath };
+    const remote: RemoteFolder = { host: asked.host, ...(asked.port ? { port: asked.port } : {}), path: realPath, ...(profileId ? { profileId } : {}) };
     const identity = remoteIdentity(remote);
     const projects = await listProjects();
-    const existing = projects.find(project => project.remote && remoteIdentity(project.remote) === identity);
+    const sameLegacyRemote = (candidate: RemoteFolder): boolean => candidate.path === realPath &&
+      candidate.host.toLowerCase() === asked.host.toLowerCase() && (candidate.port ?? 22) === (asked.port ?? 22);
+    const existing = projects.find(project => project.remote && (remoteIdentity(project.remote) === identity ||
+      (!!profileId && !project.remote.profileId && sameLegacyRemote(project.remote))));
     await updateConfig(config => {
-      if (config.roots.some(root => root.remote && remoteIdentity(root.remote) === identity)) return config;
+      const found = config.roots.find(root => root.remote && (remoteIdentity(root.remote) === identity ||
+        (!!profileId && !root.remote.profileId && sameLegacyRemote(root.remote))));
+      if (found) {
+        if (found.remote?.profileId === profileId) return config;
+        return { ...config, roots: config.roots.map(root => root === found
+          ? { ...root, path: identity, remote } : root) };
+      }
       if (config.roots.length >= 32) throw new Error('Folder limit reached');
       return { ...config, roots: [...config.roots, { name: uniqueRootName(path.posix.basename(realPath) || 'server', config.roots), path: identity, remote }] };
     });
     if (existing) {
-      if (!existing.ungrouped) return existing;
       const { ungrouped: _, ...restored } = existing;
-      await writeDurableNow('projects', projects.map(project => project.id === existing.id ? restored : project));
-      return restored;
+      const updated = { ...restored, remote };
+      if (existing.ungrouped || existing.remote?.profileId !== profileId)
+        await writeDurableNow('projects', projects.map(project => project.id === existing.id ? updated : project));
+      return updated;
     }
     if (projects.length >= 200) throw new Error('Project catalog limit reached');
     const project: LocalProject = { id: randomUUID(), name: (path.posix.basename(realPath) || identity).slice(0, 160), path: identity, remote,
@@ -658,17 +680,24 @@ const claimLapsed = (link: ChatgptProjectLink, now: number) => link.state === 'c
  *
  * An armed creation that outlived its window turns `uncertain` here, never back into a request:
  * its click may have created a Project whose id was lost, and only the person may ask again.
+ * Null means unavailable, not completed: browser status must still deliver unrelated work while
+ * the browser retains its existing project-create owner until this catalog can be read again.
  */
-export async function pendingProjectCreates(): Promise<Array<{ id: string; projectId: string; name: string; state: 'requested' | 'claimed' | 'creating' }>> {
-  await expireArmedProjectCreates();
-  // In-progress ones are listed too, so the browser keeps the tab doing them; only `requested`
-  // (or a claim that lapsed) is offered to a page again.
-  return (await listProjects()).flatMap(project => {
-    const link = project.chatgpt;
-    if (project.ungrouped || !link || !['requested', 'claimed', 'creating'].includes(link.state)) return [];
-    const state = link.state === 'claimed' && claimLapsed(link, Date.now()) ? 'requested' : link.state as 'requested' | 'claimed' | 'creating';
-    return [{ id: (link as { requestId: string }).requestId, projectId: project.id, name: project.name, state }];
-  });
+export async function pendingProjectCreates(): Promise<Array<{ id: string; projectId: string; name: string; state: 'requested' | 'claimed' | 'creating' }> | null> {
+  try {
+    await expireArmedProjectCreates();
+    // In-progress ones are listed too, so the browser keeps the tab doing them; only `requested`
+    // (or a claim that lapsed) is offered to a page again.
+    return (await listProjects()).flatMap(project => {
+      const link = project.chatgpt;
+      if (project.ungrouped || !link || !['requested', 'claimed', 'creating'].includes(link.state)) return [];
+      const state = link.state === 'claimed' && claimLapsed(link, Date.now()) ? 'requested' : link.state as 'requested' | 'claimed' | 'creating';
+      return [{ id: (link as { requestId: string }).requestId, projectId: project.id, name: project.name, state }];
+    });
+  } catch {
+    // Catalog reads and failed durable writes already log their refusal without saved content.
+    return null;
+  }
 }
 
 let armedSweep: NodeJS.Timeout | null = null;

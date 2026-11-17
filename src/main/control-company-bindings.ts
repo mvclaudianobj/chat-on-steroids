@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { companyRoleSchema, companySeatSchema } from '../shared/company.js';
 import { getCompany, mutateCompany } from './company-store.js';
 import { companySeatCandidates } from './company-live.js';
+import { companyChatLinkEligibility, companyChatSourceEligible } from './company-chat-link-eligibility.js';
 import { cooHostApprover, sweepCooHostApprovals } from './company-coo-approval.js';
 import { confirmControlMutation } from './control-native-consent.js';
 import { RequestError } from './control-request-error.js';
@@ -51,7 +52,7 @@ const seatCandidate = (rows: readonly SessionSummary[], seat: string, id: string
 
 /** A new or retitled seat chat during CEO consent invalidates the previous candidate catalog. */
 export function seatCatalogChanged(before: readonly SessionSummary[], after: readonly SessionSummary[], seat: string): boolean {
-  const named = (rows: readonly SessionSummary[]) => rows.filter(row => row.origin?.kind !== 'helper' &&
+  const named = (rows: readonly SessionSummary[]) => rows.filter(row => companyChatSourceEligible(row) &&
     row.title.toLowerCase().startsWith(`${seat.toLowerCase()} — [`));
   const previous = new Map(named(before).map(row => [row.id, row]));
   return named(after).some(row => !previous.has(row.id) || previous.get(row.id)!.title !== row.title ||
@@ -128,8 +129,8 @@ export async function serveCompanyBindingAction(route: string, raw: unknown, all
   if ((before.chatBindings[principal] ?? null) === selected)
     return { status: 200, body: { principal, sessionId: selected, replayed: true } };
   const candidates = await indexedSessions();
-  const target = selected ? candidates.find(row => row.id === selected && row.conversationId &&
-    !row.archivedAt && row.origin?.kind !== 'worker' && row.origin?.kind !== 'helper') : null;
+  const target = selected ? candidates.find(row => row.id === selected &&
+    companyChatLinkEligibility(row) === 'eligible') : null;
   if (selected && !target) throw new RequestError(409, 'company_chat_candidate_changed');
   await confirmControlMutation('CEO: confirm these chats belong to their seats for COO approvals?',
     `${principal} | ${target?.title ?? 'Unlink'}\nsession ${selected ?? '(none)'}\nconversation ${target?.conversationId ?? '(none)'}`);
@@ -137,7 +138,7 @@ export async function serveCompanyBindingAction(route: string, raw: unknown, all
   const latest = await getCompany();
   const updated = await indexedSessions();
   const still = selected ? updated.find(row => row.id === selected && row.conversationId === target?.conversationId &&
-    !row.archivedAt && row.title === target?.title && row.origin?.kind !== 'worker' && row.origin?.kind !== 'helper') : null;
+    row.title === target?.title && companyChatLinkEligibility(row) === 'eligible') : null;
   if (latest.demo || (latest.chatBindings[principal] ?? null) !== (before.chatBindings[principal] ?? null) ||
       (selected && !still)) throw new RequestError(409, 'company_binding_changed');
   if (principal === 'marks-coo') await cooHostApprover().revoke('CEO changed COO role chat binding');

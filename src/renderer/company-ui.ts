@@ -1,7 +1,8 @@
 import type { AppApi } from '../preload/index.js';
 import { COMPANY_AREAS, COMPANY_ROLES, COMPANY_STATES, companyDisplayLabel, companyRoleInstructions, defaultCompanyRoleAssignments, resolveCompanyRole, companyChangePrincipals, type CompanyRequest, type CompanySeatState, type CompanySnapshot } from '../shared/company.js';
 import type { CompanyObservabilityView } from '../main/company-observability.js';
-import type { ResumeSeatTransferOffer } from '../main/resume-newchat-fallback.js';
+import type { ResumeSeatTransferOffer, StaleUnprovenRescueOffer } from '../main/resume-newchat-fallback.js';
+import type { MigratedArchiveOffer } from '../main/migrated-archive.js';
 import type { AgentInfo, SwarmState } from '../shared/session.js';
 import { t, tn, onLanguageChange } from './i18n.js';
 import { mountCompanyLocalGrants } from './company-local-grants-ui.js';
@@ -38,6 +39,8 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   let observed: CompanyObservabilityView | null = null;
   let nativeHelpers:AgentInfo[]=[];
   let rescueSeatOffers: ResumeSeatTransferOffer[] = [];
+  let staleRescueOffers: StaleUnprovenRescueOffer[] = [];
+  let migratedArchiveOffers: MigratedArchiveOffer[] = [];
   let workerLoopDiagnostics:SwarmState['workerLoopDiagnostics'];
   const helpersFor=(seat:string)=>{
     const confirmed=snapshot?.confirmedChatBindings?.[seat];
@@ -258,15 +261,6 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     content.append(guidance);
     const bindings=el('section','company-roles');bindings.id='companyChatBindings';
     bindings.append(el('h3','',t('Linked work chats')));
-    for(const principal of [...snapshot.company.seats,...COMPANY_ROLES]){
-      const line=el('div','company-role-row');line.dataset.principal=principal;
-      const current=snapshot.chatBindings?.[principal]??'';
-      const chat=input(current);chat.placeholder=t('Session ID (blank for automatic)');
-      line.append(el('h4','',display(principal)),field('Session ID (blank for automatic)',chat),
-        button('Save chat binding',()=>void change({action:'bindChat',payload:{principal:principal as typeof COMPANY_ROLES[number],
-          sessionId:chat.value.trim()||null}})));
-      bindings.append(line);
-    }
     content.append(bindings);
     if(!snapshot.demo)content.append(chatBindingConfirmation(snapshot));
     content.append(el('h3','',t('Operational approvals')),el('p','company-dialog-hint',
@@ -882,7 +876,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   function switchView(next:'board'|'office'|'rpg'):void{view=next;try{localStorage.setItem('company:view',view);}catch{}paint();}
   function paint(): void {
     if (!snapshot) return;
-    const signature=JSON.stringify([view,snapshot,observed,nativeHelpers,workerLoopDiagnostics,rescueSeatOffers]);
+    const signature=JSON.stringify([view,snapshot,observed,nativeHelpers,workerLoopDiagnostics,rescueSeatOffers,staleRescueOffers,migratedArchiveOffers]);
     if(signature===renderedSignature)return;
     renderedSignature=signature;
     $('companyTitle').textContent = snapshot.company.name;
@@ -955,6 +949,91 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       }
       ceo.append(transfers);
     }
+    if (!snapshot.demo && staleRescueOffers.length) {
+      const section = el('section', 'company-roles'); section.id = 'companyStaleRescues';
+      section.append(el('h3', '', t('Unproven Compact & Resume rescues')),
+        el('p', 'company-dialog-hint', t('Only your real click and native CEO confirmation can release an old rescue. B may already have received the briefing.')));
+      for (const offer of staleRescueOffers) {
+        const row = el('div', 'company-role-row');
+        row.append(el('strong', '', offer.sourceTitle),
+          el('p', 'company-dialog-hint', 'A: ' + offer.sourceSessionId + ' / ' + offer.sourceConversationId),
+          el('p', 'company-dialog-hint', 'B: ' + offer.destinationTitle + ' / ' + offer.destinationSessionId +
+            ' / ' + (offer.destinationConversationId ?? '—')),
+          el('p', 'company-dialog-hint', t('Original outbox is unproven; the current Company binding stays on A.')),
+          el('p', 'company-dialog-hint', t('Review possible duplicate work before releasing the old Compact fence.')));
+        const action = el('button', 'btn', t('Close old rescue (CEO confirmation)'));
+        action.type = 'button';
+        action.dataset.staleRescueToken = offer.token;
+        action.dataset.staleRescueInput = offer.inputId;
+        action.addEventListener('stale-rescue-result', () => void refresh());
+        // No renderer click handler: only the isolated preload witnesses isTrusted.
+        row.append(action);
+        section.append(row);
+      }
+      ceo.append(section);
+    }
+
+    if (!snapshot.demo && migratedArchiveOffers.length) {
+      const section = el('section', 'company-roles'); section.id = 'companyMigratedArchives';
+      section.append(el('h3', '', t('Archive migrated sources (CEO)')),
+        el('p', 'company-dialog-hint', t('Select old chats and choose how to handle each pending source outbox message.')));
+      for (const offer of migratedArchiveOffers) {
+        const row = el('div', 'company-role-row'); row.dataset.migratedRow = offer.sourceSessionId;
+        const heading = el('label', 'company-dialog-hint');
+        const selection = document.createElement('input'); selection.type = 'checkbox';
+        selection.dataset.migratedSource = offer.sourceSessionId;
+        selection.disabled = offer.blockers.length > 0;
+        heading.append(selection, document.createTextNode(' ' + offer.sourceTitle +
+          ' · ' + fmt(offer.contextTokens) + '/' + fmt(offer.autoTokens)));
+        row.append(heading,
+          el('p', 'company-dialog-hint', 'A: ' + offer.sourceSessionId + ' / ' + offer.sourceConversationId),
+          el('p', 'company-dialog-hint', 'B: ' + (offer.destinationTitle ?? '—') +
+            ' / ' + (offer.destinationSessionId ?? '—') +
+            ' · ' + (offer.firstAnswerMessageId ? t('First answer proven') : t('Migration not proven'))),
+          el('p', 'company-dialog-hint', t('Workers to archive') + ': ' + offer.workers.length +
+            ' · ' + offer.workers.map(worker => worker.id + ' (' + worker.state + ')').join(', ')));
+        for (const problem of offer.blockers) {
+          const explanation = problem.kind === 'worker'
+            ? t('Worker {0} must finish and have its report acknowledged before the family can be archived.').replace('{0}', problem.workerId ?? '—')
+            : problem.kind === 'outbox-uncertain'
+              ? t('The source outbox has a send with an uncertain result. It cannot be moved or discarded safely.')
+              : problem.kind === 'destination-missing'
+                ? t('The rescued destination B is missing or belongs to another project.')
+                : problem.kind === 'proof-mismatch'
+                  ? t('The first-answer proof no longer matches destination B.')
+                  : t('This source belongs to a worker, not to the original prime.');
+          row.append(el('p', 'company-error', explanation));
+        }
+        for (const pending of offer.outbox) {
+          const label = el('label', 'company-dialog-hint');
+          label.append(document.createTextNode(t('Pending source outbox') + ': ' + pending.id +
+            ' (' + pending.state + ') · ' + pending.preview + ' '));
+          const choice = document.createElement('select'); choice.dataset.migratedInput = pending.id;
+          for (const [name, value, permitted] of [
+            [t('Keep pending'), 'keep', true],
+            [t('Discard this pending message'), 'discard', pending.canDiscard],
+            [t('Move this unsent message to B'), 'move', pending.canMove]
+          ] as const) {
+            const option = document.createElement('option'); option.textContent = name;
+            option.value = value; option.disabled = !permitted; choice.append(option);
+          }
+          label.append(choice);
+          row.append(label);
+        }
+        section.append(row);
+      }
+      const archive = el('button', 'btn', t('Archive selected chats (I confirm)'));
+      archive.type = 'button'; archive.dataset.archiveMigrated = 'true';
+      archive.addEventListener('migrated-archive-result', event => {
+        const result = (event as CustomEvent<{ ok: boolean; error: string | null }>).detail;
+        if (result?.error) window.alert(result.error === 'archive_selection_incomplete'
+          ? t('Select at least one chat and choose Discard or Move for every pending message.')
+          : result.error);
+        void refresh();
+      });
+      section.append(archive);
+      ceo.append(section);
+    }
 
     if (!snapshot.demo && workerLoopDiagnostics && workerLoopDiagnostics.total > 0) {
       const alert = el('section', 'company-error');
@@ -1002,6 +1081,10 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       snapshot = reply.data;
       try { const offers=await api.companyResumeSeatOffers?.(); rescueSeatOffers=offers?.ok?offers.data:[]; }
       catch { rescueSeatOffers=[]; }
+      try { const offers=await api.companyStaleRescueOffers?.(); staleRescueOffers=offers?.ok?offers.data:[]; }
+      catch { staleRescueOffers=[]; }
+      try { const offers=await api.companyMigratedArchiveOffers?.(); migratedArchiveOffers=offers?.ok?offers.data:[]; }
+      catch { migratedArchiveOffers=[]; }
       if(generation!==snapshotGeneration)return;
       try { const swarm=await api.getSwarm();nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined; }
       catch {nativeHelpers=[];workerLoopDiagnostics=undefined;}
@@ -1034,6 +1117,10 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
       snapshot=result.data;
       try { const offers=await api.companyResumeSeatOffers?.(); rescueSeatOffers=offers?.ok?offers.data:[]; }
       catch { rescueSeatOffers=[]; }
+      try { const offers=await api.companyStaleRescueOffers?.(); staleRescueOffers=offers?.ok?offers.data:[]; }
+      catch { staleRescueOffers=[]; }
+      try { const offers=await api.companyMigratedArchiveOffers?.(); migratedArchiveOffers=offers?.ok?offers.data:[]; }
+      catch { migratedArchiveOffers=[]; }
       if(generation!==snapshotGeneration)return;
       try { const swarm=await api.getSwarm(); if(generation!==snapshotGeneration)return;
         nativeHelpers=swarm.ok?swarm.data.agents:[];workerLoopDiagnostics=swarm.ok?swarm.data.workerLoopDiagnostics:undefined;

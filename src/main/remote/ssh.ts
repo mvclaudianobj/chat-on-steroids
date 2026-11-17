@@ -38,14 +38,14 @@ export function parseRemote(address: string, folder: string): RemoteFolder {
 
 /** The identity a server folder is stored under, in its root and project: `host[:port]:/path`. */
 export function remoteIdentity(remote: RemoteFolder): string {
-  return `${remote.host}${remote.port ? `:${remote.port}` : ''}:${remote.path}`;
+  return remote.profileId ? `profile:${remote.profileId}:${remote.path}` : `${remote.host}${remote.port ? `:${remote.port}` : ''}:${remote.path}`;
 }
 
 /** Arguments for `ssh`: options, then `--`, the host and the remote part. */
 export function sshArgs(remote: RemoteFolder, options: string[], rest: string[]): string[] {
   const masterKey = path.join(os.homedir(), '.ssh', 'marks-key-mestra');
   return [
-    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+    '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
     ...(existsSync(masterKey) && !options.includes('-i') ? ['-i', masterKey] : []),
     ...(remote.port ? ['-p', String(remote.port)] : []), ...options, '--', remote.host, ...rest
   ];
@@ -172,6 +172,7 @@ const sessionKey = (remote: RemoteFolder) => `${remote.host}\u0000${remote.port 
 
 /** The shared SFTP session for this address, opened on first use and again after it closed. */
 export function sftpFor(remote: RemoteFolder, options: SshOptions = {}): Promise<SftpClient> {
+  if (remote.profileId) return sftpForProfile(remote, options);
   const key = sessionKey(remote);
   const known = sessions.get(key);
   if (known) return known.then(client => client.closed ? (sessions.delete(key), sftpFor(remote, options)) : client);
@@ -179,6 +180,35 @@ export function sftpFor(remote: RemoteFolder, options: SshOptions = {}): Promise
   sessions.set(key, opening);
   opening.catch(() => { if (sessions.get(key) === opening) sessions.delete(key); });
   return opening;
+}
+
+async function sftpForProfile(remote: RemoteFolder, options: SshOptions): Promise<SftpClient> {
+  const { listRemoteHosts, endpointHost, hostAttemptOrder, assertSameTrustedHost, retryableRemoteTransportError } = await import('./hosts.js');
+  const profile = (await listRemoteHosts()).find(row => row.id === remote.profileId && row.type === 'ssh');
+  if (!profile) throw new SftpError('ENOENT', 'The SSH host profile for this project is unavailable');
+  const order = hostAttemptOrder(profile);
+  for (let index = 0; index < order.length; index++) {
+    const address = order[index]!;
+    const endpoint = endpointHost(profile, address);
+    try {
+      return await sftpFor({ ...remote, host: `${endpoint.user}@${endpoint.host}`, port: endpoint.port, profileId: undefined }, options);
+    } catch (error) {
+      if (index + 1 >= order.length || !retryableRemoteTransportError(error instanceof Error ? error.message : String(error))) throw error;
+      await assertSameTrustedHost(profile);
+    }
+  }
+  throw new SftpError('ECONNREFUSED', 'No trusted SSH endpoint is reachable');
+}
+
+/** Resolves a profile-bound remote folder immediately before opening a human SSH terminal. */
+export async function resolveRemoteEndpoint(remote: RemoteFolder): Promise<RemoteFolder> {
+  if (!remote.profileId) return remote;
+  const { listRemoteHosts, endpointHost, executeRemoteHostWithAddress } = await import('./hosts.js');
+  const profile = (await listRemoteHosts()).find(row => row.id === remote.profileId && row.type === 'ssh');
+  if (!profile) throw new Error('The SSH host profile for this project is unavailable');
+  const probe = await executeRemoteHostWithAddress(profile, 'true');
+  const endpoint = endpointHost(profile, probe.address);
+  return { ...remote, host: `${endpoint.user}@${endpoint.host}`, port: endpoint.port, profileId: undefined };
 }
 
 /** Closes every SFTP session and ends the ssh processes behind them (quit, tests). */

@@ -4,8 +4,8 @@ import { promises as fs } from 'node:fs';
 import { getConfig } from '../config.js';
 import { getProject } from '../projects.js';
 import { resolvePath } from '../sandbox.js';
-import { listRemoteHosts } from './hosts.js';
-import { parseRemote, sftpFor } from './ssh.js';
+import { listRemoteHosts, openRemoteProfileSftp } from './hosts.js';
+import { sftpFor } from './ssh.js';
 import type { SftpClient } from './sftp.js';
 
 const MAX_FILES = 300;
@@ -24,8 +24,8 @@ export async function syncRemoteProfileProject(projectId: string, direction: 'pu
   if (!profile) throw new Error('SSH profile not found');
   const localRoot = (await resolvePath(getConfig().roots, project.path)).real;
   if (localRoot !== project.path || !(await fs.stat(localRoot)).isDirectory()) throw new Error('Mirror folder is no longer approved');
-  const remote = parseRemote(`${profile.user}@${profile.host}:${profile.port}`, project.remoteProfile.folder);
-  const client: SftpClient = await (deps.connect ?? sftpFor)(remote);
+  const { remote, client }: { remote: ReturnType<typeof import('./ssh.js').parseRemote>; client: SftpClient } =
+    await openRemoteProfileSftp(profile, project.remoteProfile.folder, deps.connect ?? sftpFor);
   const query = remote.path === '~' ? '.' : remote.path.startsWith('~/') ? remote.path.slice(2) : remote.path;
   const remoteRoot = await client.realpath(query);
   if (!(await client.stat(remoteRoot)).isDirectory) throw new Error('Remote mirror folder is not a directory');

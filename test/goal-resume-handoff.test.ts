@@ -108,6 +108,7 @@ it('sends the Compact & Resume handoff to Goal as chat B actually received it', 
     reason: 'compact and resume'
   });
   expect(await rebindSession(session.id, from, to, handoff.id)).toBe(true);
+  expect((await getSession(session.id))?.committedResumeHandoffBySource?.[from]).toMatchObject({ to, handoffId: handoff.id, retiredAt: expect.any(Number) });
   const bootstrap = resumeBootstrapText(handoff.text);
   // Successful resume observation normally records the actual user row too. Goal must not emit
   // both this row and its structured handoff fallback as two copies of one bootstrap.
@@ -284,6 +285,7 @@ it('recovers a pre-provenance resumed session only from its exact durable bootst
   // Old-build shape: conversation lineage moved, but no committed-resume field was written.
   expect(await rebindSession(session.id, from, to)).toBe(true);
   expect((await getSession(session.id))?.lastCommittedResumeHandoffId).toBeNull();
+  expect((await getSession(session.id))?.committedResumeHandoffBySource?.[from]).toBeUndefined();
   const bootstrap = resumeBootstrapText(handoff.text);
   // Exact live 2026-08-26 artifact: DOM text surfaced an indentation NBSP as the literal
   // mojibake pair U+00C2 U+00A0. It is still the same authored bootstrap, and only that known
@@ -403,9 +405,11 @@ it('does not publish committed-resume provenance when the durable rebind write f
   const live = await getSession(session.id);
   expect(live?.conversationId).toBe(from);
   expect(live?.lastCommittedResumeHandoffId).toBeNull();
+  expect(live?.committedResumeHandoffBySource?.[from]).toBeUndefined();
   const durable = JSON.parse(await fs.readFile(metaPath, 'utf8')) as Record<string, unknown>;
   expect(durable['conversationId']).toBe(from);
   expect(durable['lastCommittedResumeHandoffId'] ?? null).toBeNull();
+  expect((durable['committedResumeHandoffBySource'] as Record<string, unknown> | undefined)?.[from]).toBeUndefined();
 });
 
 it('normalizes pre-provenance session metadata to an explicit null', async () => {
@@ -421,4 +425,28 @@ it('normalizes pre-provenance session metadata to an explicit null', async () =>
   resetSessionStoreForTests();
   initSessionStore(dir);
   expect((await getSession(session.id))?.lastCommittedResumeHandoffId).toBeNull();
+});
+
+it('P2 lineage: only the exact confirmed A to B edge survives a later B to C commit and restart', async () => {
+  const a = 'e1111111-1111-4111-8111-111111111111';
+  const b = 'e2222222-2222-4222-8222-222222222222';
+  const c = 'e3333333-3333-4333-8333-333333333333';
+  const d = 'e4444444-4444-4444-8444-444444444444';
+  const first = await createSession({ title: 'confirmed first edge', conversationId: a });
+  const h1 = 'handoff-a-b-0001';
+  const h2 = 'handoff-b-c-0002';
+  expect(await rebindSession(first.id, a, b, h1)).toBe(true);
+  const edge = (await getSession(first.id))!.committedResumeHandoffBySource?.[a];
+  expect(edge).toMatchObject({ to: b, handoffId: h1, retiredAt: expect.any(Number) });
+  expect(await rebindSession(first.id, b, c, h2)).toBe(true);
+  expect((await getSession(first.id))?.committedResumeHandoffBySource?.[a]).toEqual(edge);
+  const unproved = await createSession({ title: 'unproved first edge', conversationId: a });
+  expect(await rebindSession(unproved.id, a, b)).toBe(true);
+  expect(await rebindSession(unproved.id, b, d, h2)).toBe(true);
+  expect((await getSession(unproved.id))?.committedResumeHandoffBySource?.[a]).toBeUndefined();
+  resetSessionStoreForTests();
+  initSessionStore(dir);
+  expect((await getSession(first.id))?.committedResumeHandoffBySource?.[a]).toEqual(edge);
+  expect((await getSession(unproved.id))?.committedResumeHandoffBySource?.[a]).toBeUndefined();
+  expect((await getSession(unproved.id))?.committedResumeHandoffBySource?.[b]?.handoffId).toBe(h2);
 });

@@ -26,6 +26,8 @@ vi.mock('../src/main/session/recorder.js', () => ({ noteChatOrigin: vi.fn(async 
 const openings = vi.hoisted(() => new Map<string, { id: string; conversationId: string | null; origin: { kind: string } }>());
 const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[] }));
 vi.mock('../src/main/session/store.js', () => ({
+  onSessionSlotAuthorityChanged: () => () => undefined,
+  sessionSlotAuthorityRevision: () => 0,
   sessionsRoot: () => path.join(directory, 'sessions'),
   listUsageSessions: vi.fn(async () => []),
   sessionDirectoryMissing: vi.fn(async () => false),
@@ -174,6 +176,67 @@ describe('durable user input ownership', () => {
       error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
     // A finished row is never marked held again.
     expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBeNull();
+  });
+  it('does not persist a revoked native-generation claim and lets its successor collect it once after restart', async () => {
+    const row = await enqueueInput(input());
+    let generation: 'old' | 'new' = 'old';
+    let entered!: () => void;
+    const writeEntered = new Promise<void>(resolve => { entered = resolve; });
+    let resume!: () => void;
+    const writeGate = new Promise<void>(resolve => { resume = resolve; });
+    const writeFile = fs.writeFile.bind(fs);
+    const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
+      if (String(args[0]).endsWith('session-input.json.tmp')) {
+        entered();
+        await writeGate;
+      }
+      return (writeFile as any)(...args);
+    });
+    const oldClaim = claimBrowserInput(row.id, 'old-worker-page', binding.conversationId, false, {
+      bindingId: '11111111-1111-4111-8111-111111111111', isCurrent: () => generation === 'old'
+    });
+    await writeEntered;
+    // The temp snapshot is on disk, but the durable rename has not happened.
+    generation = 'new';
+    resume();
+    expect(await oldClaim).toBeNull();
+    spy.mockRestore();
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
+
+    // Simulate a fresh main-process input ledger after restart. The uncommitted
+    // old-generation snapshot must not reappear as a claimed browser message.
+    resetInputForTests();
+    resetDurableForTests();
+    initDurableStore(directory);
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
+    const successor = await claimBrowserInput(row.id, 'new-worker-page', binding.conversationId, false, {
+      bindingId: '22222222-2222-4222-8222-222222222222', isCurrent: () => generation === 'new'
+    });
+    expect(successor).toMatchObject({ id: row.id, state: 'browser', owner: 'new-worker-page',
+      claimBindingId: '22222222-2222-4222-8222-222222222222' });
+    expect(await claimBrowserInput(row.id, 'duplicate-page', binding.conversationId, false, {
+      bindingId: '22222222-2222-4222-8222-222222222222', isCurrent: () => generation === 'new'
+    })).toBeNull();
+
+    // Also cover the harder crash boundary: the old claim did reach disk,
+    // but the process died before the page could authorize Send. A new process
+    // must retire that orphaned generation claim and hand it to the successor.
+    expect(await cancelInput(row.id)).toBe(true);
+    const crashRow = await enqueueInput(input({ text: 'Recover committed but unhanded claim' }));
+    expect(await claimBrowserInput(crashRow.id, 'old-process-page', binding.conversationId, true, {
+      bindingId: '33333333-3333-4333-8333-333333333333', isCurrent: () => true
+    })).toMatchObject({ id: crashRow.id, state: 'browser', owner: 'old-process-page' });
+    resetInputForTests();
+    resetDurableForTests();
+    initDurableStore(directory);
+    const afterCrash = await claimBrowserInput(crashRow.id, 'restarted-new-page', binding.conversationId, true, {
+      bindingId: '44444444-4444-4444-8444-444444444444', isCurrent: () => true
+    });
+    expect(afterCrash).toMatchObject({ id: crashRow.id, state: 'browser', owner: 'restarted-new-page',
+      claimBindingId: '44444444-4444-4444-8444-444444444444' });
+    expect(await claimBrowserInput(crashRow.id, 'duplicate-after-restart', binding.conversationId, false, {
+      bindingId: '44444444-4444-4444-8444-444444444444', isCurrent: () => true
+    })).toBeNull();
   });
   it('tells the window again only every 45 seconds, and takes a hold only from the message\'s own chat (CodeRabbit on #2054)', async () => {
     binding.finishEnabled = false;
@@ -694,6 +757,73 @@ describe('durable user input ownership', () => {
     expect(rows.find(row => row.id === nextStage.id)?.state).toBe('queued');
     expect(await hasEligibleToolInput(sessionId)).toBe(false);
     expect(await hasEligibleToolInput(sessionId, true)).toBe(true);
+  });
+  it('restores an offered tool input when slot authorization is revoked during durable ACK write', async () => {
+    const previous = await enqueueInput(input({ text: 'Must remain offered' }));
+    await offerToolInput(sessionId, binding.conversationId, 'same-server-request', now);
+    now += 1;
+    const originalRename = fs.rename.bind(fs);
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    let first = true;
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (first && String(to).endsWith('session-input.json')) {
+        first = false;
+        entered();
+        await held;
+      }
+      return originalRename(from, to);
+    });
+    let authorized = true;
+    try {
+      const pending = acknowledgeToolInput(sessionId, binding.conversationId,
+        'same-server-request', now, async () => authorized);
+      await writing;
+      authorized = false;
+      release();
+      await pending;
+      expect((await listInputs()).find(row => row.id === previous.id)?.state).toBe('tool');
+      resetInputForTests();
+      expect((await listInputs()).find(row => row.id === previous.id)?.state).toBe('tool');
+    } finally {
+      release();
+      renameSpy.mockRestore();
+    }
+  });
+  it('rejects an ACK that reached rename during revocation and survived a crash before compensation', async () => {
+    const previous = await enqueueInput(input({ text: 'Receipt must be replayable after crash' }));
+    await offerToolInput(sessionId, binding.conversationId, 'same-server-request', now);
+    now += 1;
+    let authorized = true;
+    let crashImage: string | null = null;
+    const originalRename = fs.rename.bind(fs);
+    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await originalRename(from, to);
+      if (!crashImage && String(to).endsWith('session-input.json')) {
+        // Disk rename completed, but the awaited operation has not resumed.
+        // Simulate authority loss here and a crash before its rollback write.
+        authorized = false;
+        crashImage = await fs.readFile(String(to), 'utf8');
+      }
+    });
+    try {
+      await acknowledgeToolInput(sessionId, binding.conversationId, 'next-request', now,
+        async () => authorized);
+      expect(crashImage).not.toBeNull();
+      expect(JSON.parse(crashImage!) as unknown[]).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: previous.id, state: 'sent', ackAuthorityEpoch: expect.any(String) })
+      ]));
+      // Reinstall exactly the disk bytes a process dying inside fs.rename leaves.
+      // The compensation in the old process is intentionally excluded.
+      await fs.writeFile(path.join(directory, 'state', 'session-input.json'), crashImage!, 'utf8');
+      resetInputForTests();
+      initDurableStore(directory); // Fresh process: native browser authority is gone.
+      const restored = (await listInputs()).find(row => row.id === previous.id);
+      expect(restored).toMatchObject({ state: 'tool' });
+      expect(restored?.messageId).toBeUndefined();
+    } finally { rename.mockRestore(); }
   });
 
   it.each([3, 5])('adds the configured %s-minute reminder once per delivery, preserving each authored message and staged boundary', async lead => {

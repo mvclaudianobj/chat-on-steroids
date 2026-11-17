@@ -42,6 +42,24 @@ export type CooApprovalOwner =
   | { kind: 'owned'; requestId: string | null; seat: string | null }
   | { kind: 'ambiguous'; reason: string; requestId: string | null; seat: string | null };
 
+/** An inherited worker seat is bound by the broker lineage, not by the worker's session id. */
+export function companyWorkerInheritsSeat(snapshot: CompanySnapshot, conversationId: string, seat: string | null): boolean {
+  if (!seat || !snapshot.company.seats.includes(seat)) return false;
+  const lineage = workerPrimeOwner(conversationId);
+  const agent = agentInfoForOwnedConversation(conversationId);
+  if (!lineage.owned || !lineage.primeConversationId || !lineage.runId ||
+      agent?.role !== 'worker' || agent.conversationId !== conversationId || !agent.id?.startsWith('worker-') ||
+      agent.runId !== lineage.runId) return false;
+  const binding = snapshot.confirmedChatBindings[seat];
+  const suggested = snapshot.suggestedChatBindings?.[seat];
+  return !!binding && !!suggested && binding.confirmedBy === 'ceo' &&
+    // Compact & Resume rotates the prime conversation A→B without changing its
+    // CEO-confirmed local session. The persisted binding may therefore still name
+    // A; only the current suggestion must match the exact live prime lineage.
+    binding.sessionId === suggested.sessionId &&
+    suggested.conversationId === lineage.primeConversationId;
+}
+
 /** Which Company record owns this exact conversation; null when none names it. */
 export function companyApprovalOwner(snapshot: CompanySnapshot, conversationId: string, now = Date.now()): CooApprovalOwner | null {
   if (snapshot.demo || !conversationId) return null;
@@ -108,11 +126,6 @@ export function cooApprovalRisk(lines: readonly string[], terms: readonly string
     }
   }
   return null;
-}
-
-/** The page keeps at most 8 lines of 300 characters: a card at either bound may hide its words. */
-export function cooApprovalCardTruncated(lines: readonly string[]): boolean {
-  return lines.length === 0 || lines.length >= 8 || lines.some(line => line.length >= 300);
 }
 
 export function cooApprovalFingerprint(lines: readonly string[], allow = true, raw?: string, complete?: boolean): string {
@@ -421,13 +434,17 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
     const tier = mode === 'broad'
       ? classifyCooRiskBroad(card.lines, { workspace: await deps.workspace(conversationId).catch(() => null), home: deps.home?.() ?? homedir() })
       : classifyCooRisk(card.lines);
-    const practical = card.complete === false ? 'card_truncated' :
-      card.raw !== undefined ? practicalRisk(card.raw, !cooApprovalCardTruncated(card.lines)) : null;
+    const practical = card.complete !== true ? 'card_truncated' :
+      card.raw !== undefined ? practicalRisk(card.raw, card.complete === true) : null;
     const practicalUnknownAllowed = mode === 'broad' && card.complete === true && practical === null &&
       tier.reason === 'broad: command could not be read with certainty';
     const exactSession=(await deps.session(conversationId).catch(()=>null))?.slice(0,160)??null;
     const directBinding=owner.kind==='owned'&&owner.seat&&!owner.requestId?snapshot.confirmedChatBindings[owner.seat]:undefined;
-    const confirmedSessionChanged=!!directBinding&&directBinding.sessionId!==exactSession;
+    // A worker's session is intentionally distinct from its confirmed prime. Its current
+    // lineage is rechecked by companyApprovalOwner across every async boundary below.
+    const inheritedWorker=owner.kind==='owned'&&owner.requestId===null&&
+      companyWorkerInheritsSeat(snapshot,conversationId,owner.seat);
+    const confirmedSessionChanged=!!directBinding&&!inheritedWorker&&directBinding.sessionId!==exactSession;
     const entry: CooHostApprovalAudit = {
       at: Date.now(), actor: actingCoo, conversationId: conversationId.slice(0, 160),
       sessionId: exactSession,
@@ -440,7 +457,7 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
     const risk = cooApprovalRisk(card.lines, policy.riskTerms);
     const operand = cooReadFileOperand(card.lines);
     let unverifiedRead = false;
-    if (operand !== null && owner.kind === 'owned' && card.allow && !risk && !cooApprovalCardTruncated(card.lines)) {
+    if (operand !== null && owner.kind === 'owned' && card.allow && !risk && card.complete === true) {
       const root = await deps.workspace(conversationId).catch(() => null);
       // Shell reads only: no symlink component, inside the workspace, not sensitive.
       unverifiedRead = !root || !(await cooReadPathVerified(root, operand));
@@ -462,7 +479,7 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
       : practical === 'card_truncated' ? { decision: 'held-risk' as const, reason: 'the card text may be cut off' }
       : practical === 'secrets' ? { decision: 'held-risk' as const, reason: 'card may contain secret material' }
       : practical === 'disaster' ? { decision: 'held-risk' as const, reason: 'maximum-risk operation requires CEO' }
-      : cooApprovalCardTruncated(card.lines) ? { decision: 'held-risk' as const, reason: 'the card text may be cut off' }
+      : card.complete !== true ? { decision: 'held-risk' as const, reason: 'the card text may be cut off' }
       : tier.level === 'disaster' && !practicalUnknownAllowed ? { decision: 'held-risk' as const, reason: tier.reason }
       : risk ? { decision: 'held-risk' as const, reason: `matches CEO risk term "${risk}"` }
       : unverifiedRead ? { decision: 'held-risk' as const, reason: 'file target is unresolved, sensitive or outside the workspace' }

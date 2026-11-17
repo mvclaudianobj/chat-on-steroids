@@ -238,7 +238,10 @@ export function createAgentPanel(options: {
         body.append(row);
         // Keep the approval controls outside the row button: nested buttons are invalid
         // and otherwise the first click opens the worker instead of answering the card.
-        if (!done && worker.approvalWaitingAt != null && options.approvalPanel && worker.conversationId) {
+        // An ended worker can still have an unanswered ChatGPT approval card.
+        // Keep routing it through the same shared panel; that panel receives
+        // actionable=false from IPC and disables every decision until reopened.
+        if (worker.approvalWaitingAt != null && options.approvalPanel && worker.conversationId) {
           const approval = el('div', 'agent-panel-approval');
           approval.dataset.approvalSession = worker.id;
           approval.append(options.approvalPanel(worker.id));

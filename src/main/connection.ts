@@ -18,11 +18,21 @@ import { lastToolCallAt } from './mcp/tools.js';
 import { SURFACE_LIST, configuredConnectorName, liveConnectorName, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
 import { getSecret } from './secrets.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
+import { activeSlotSetupProblem } from './slot-setup-profiles.js';
 import { startTunnel, TunnelError, type TunnelHandle } from './tunnel/index.js';
 import { tunnelRouteSettlingUntil } from './tunnel/route-settle.js';
 import { desktopAutomationSupported } from './platform.js';
 import { publishPluginSurface, unpublishPluginSurface, pluginRefreshPublications } from './plugin-refresh.js';
 import { pluginManager } from './plugins/manager.js';
+import type { ChatSlot } from '../shared/slots.js';
+import {
+  startIsolatedSecondarySlot, stopIsolatedSecondarySlot,
+  isolatedSecondarySlotActive, secondarySlotRouteSignature,
+  retireSecondarySlotRoute,
+  getSecondarySlotConnectionState, testSecondarySlot,
+  secondarySlotConfigured,
+  onSlotRuntimeChanged, type SlotRuntimeState
+} from './slot-runtime.js';
 
 let endpoint: McpEndpoint | null = null;
 /** Retain custody while draining so final shutdown can bound that same stop. */
@@ -283,7 +293,7 @@ function describeSurfaces(): SurfaceStatus[] {
 
 function desktopUnavailableDetail(id: SurfaceId): string {
   if (id === 'desktop' && !desktopAutomationSupported()) {
-    return 'Browser screen and input remain available through the companion extension. Native desktop input requires Windows, supported macOS, or an available Linux X11 display with XTest.';
+    return 'Browser screen and input remain available through the companion extension. Linux keeps read-only screenshot capture and authorized AT-SPI ref actions; physical mouse and keyboard input are disabled.';
   }
   return id === 'desktop'
     ? 'Turn on "See the screen", "Control mouse and keyboard" or a clipboard permission to use this connector.'
@@ -395,6 +405,12 @@ async function connectImpl(current: () => boolean = () => true): Promise<void> {
   const generation = ++connectionGeneration;
 
   const config = getConfig();
+  const slotSetupProblem = activeSlotSetupProblem(config);
+  if (slotSetupProblem) {
+    // Check before starting the MCP endpoint or any tunnels. Never log IDs.
+    setStatus({ state: 'disconnected', detail: slotSetupProblem });
+    return;
+  }
   // The endpoint generation belongs to the Setup profile selected when it was created. Keep
   // this immutable while live config remains dynamic for permissions/roots: a profile switch
   // commits config before the old endpoint has fully drained, so reading getConfig() inside a
@@ -660,6 +676,9 @@ async function applySettingsImpl(): Promise<void> {
 
 /** Applies a settings change to a live connection. Safe to call while disconnected. */
 export function applySettings(): Promise<void> {
+  // Never let a secondary profile/epoch change restart the global Slot 1
+  // listener, even when its own connector is already processing tools.
+  refreshSecondarySlotSettings();
   return enqueueLifecycle(async () => { await applySettingsImpl(); for (const surface of SURFACE_LIST) refreshPluginPublication(surface.id); });
 }
 
@@ -721,6 +740,89 @@ export function connect(current?: () => boolean): Promise<void> {
   return enqueueLifecycle(() => connectImpl(current));
 }
 
+/** Main-only control for a specific slot; renderer cannot select an endpoint by
+ * supplying a tunnel ID, URL or key. Slot 1 keeps its existing lifecycle. */
+export function getSlotConnectionState(slot: ChatSlot): SlotRuntimeState {
+  if (slot !== 1) return getSecondarySlotConnectionState(slot);
+  const projected = (id: 'core' | 'desktop' | 'plugins') => {
+    const surface = status.surfaces.find(row => row.id === id);
+    return { state: (surface?.state === 'live' ? 'connected' :
+      surface?.state === 'starting' ? 'starting' : surface?.state === 'error' ? 'error' : 'off') as
+      SlotRuntimeState['tunnels']['core']['state'], detail: surface?.detail ?? '', lastChangeAt: null };
+  };
+  return { slot, setupProfileId: getConfig().tunnel.profileId ?? 'default', connectionGeneration: null, revision: 0,
+    tunnels: { core: projected('core'), desktop: projected('desktop'), plugins: projected('plugins') },
+    account: { state: 'unverified', identity: null, bindingEpoch: null, verifiedAt: null, expiresAt: null },
+    plugin: { state: 'unverified', identity: null, bindingEpoch: null, verifiedAt: null, expiresAt: null },
+    lastTest: null };
+}
+export { onSlotRuntimeChanged };
+const isolatedSlotQueue = new Map<2 | 3, Promise<void>>();
+const secondarySettingsFingerprint = new Map<2 | 3, string>();
+const secondaryIntentEpoch = new Map<2 | 3, number>();
+function nextSecondaryIntent(slot: 2 | 3): number {
+  const epoch = (secondaryIntentEpoch.get(slot) ?? 0) + 1;
+  secondaryIntentEpoch.set(slot, epoch);
+  return epoch;
+}
+function queueSlotAction(slot: 2 | 3, action: () => Promise<void>): Promise<void> {
+  const previous = isolatedSlotQueue.get(slot) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(action);
+  isolatedSlotQueue.set(slot, next);
+  void next.finally(() => { if (isolatedSlotQueue.get(slot) === next) isolatedSlotQueue.delete(slot); }).catch(() => undefined);
+  return next;
+}
+export function connectSlot(slot: ChatSlot): Promise<void> {
+  if (slot === 1) return connect();
+  if (shutdownRequested) return Promise.resolve();
+  const epoch = nextSecondaryIntent(slot);
+  return queueSlotAction(slot, async () => {
+    if (secondaryIntentEpoch.get(slot) !== epoch) return;
+    if (!secondarySlotConfigured(slot))
+      throw new Error('Slot requires an enabled, unique Setup profile and tunnel IDs');
+    if (shutdownRequested) throw new Error('Runtime shutting down');
+    await startIsolatedSecondarySlot(slot,
+      () => !shutdownRequested && secondaryIntentEpoch.get(slot) === epoch);
+  });
+}
+export function disconnectSlot(slot: ChatSlot): Promise<void> {
+  if (slot === 1) return disconnect();
+  nextSecondaryIntent(slot);
+  retireSecondarySlotRoute(slot);
+  return queueSlotAction(slot, () => stopIsolatedSecondarySlot(slot));
+}
+/** Secondary Setup changes reconfigure only the affected secondary listener.
+ * Called independently from the legacy applySettings lifecycle. */
+export function refreshSecondarySlotSettings(): void {
+  const config = getConfig();
+  for (const slot of [2, 3] as const) {
+    const signature = secondarySlotRouteSignature(config, slot);
+    if (secondarySettingsFingerprint.get(slot) === signature) continue;
+    secondarySettingsFingerprint.set(slot, signature);
+    const epoch = nextSecondaryIntent(slot);
+    if (isolatedSecondarySlotActive(slot)) {
+      retireSecondarySlotRoute(slot);
+      void queueSlotAction(slot, async () => {
+        await stopIsolatedSecondarySlot(slot);
+        if (shutdownRequested || secondaryIntentEpoch.get(slot) !== epoch ||
+            secondarySlotRouteSignature(getConfig(), slot) !== signature || !secondarySlotConfigured(slot)) return;
+        await startIsolatedSecondarySlot(slot, () => !shutdownRequested &&
+          secondaryIntentEpoch.get(slot) === epoch);
+      }).catch(() => logWarn(`slot ${slot} Setup reconfiguration failed`));
+    } else if (secondarySlotConfigured(slot) && config.ui.autoConnect) {
+      void queueSlotAction(slot, async () => {
+        if (shutdownRequested || secondaryIntentEpoch.get(slot) !== epoch ||
+            secondarySlotRouteSignature(getConfig(), slot) !== signature) return;
+        await startIsolatedSecondarySlot(slot, () => !shutdownRequested &&
+          secondaryIntentEpoch.get(slot) === epoch);
+      }).catch(() => logWarn(`slot ${slot} automatic connection unavailable`));
+    }
+  }
+}
+export function testSlot(slot: ChatSlot): Promise<SlotRuntimeState> {
+  return slot === 1 ? Promise.resolve(getSlotConnectionState(slot)) : testSecondarySlot(slot);
+}
+
 export function disconnect(): Promise<void> {
   if (pendingDisconnect) return pendingDisconnect;
   connectionGeneration += 1;
@@ -742,6 +844,7 @@ export function shutdownConnection(options: { strict?: boolean } = {}): Promise<
   // Invalidate reports/publication immediately rather than after the lifecycle queue catches up.
   // Ordinary disconnect does not set this flag, so Settings can still disconnect/reconnect.
   shutdownRequested = true;
+  const isolatedDrains = ([2, 3] as const).map(slot => disconnectSlot(slot));
   connectionGeneration += 1;
   retireConnectionLossReporters();
   // Do not enqueue the force deadline behind the ordinary drain it must bound.
@@ -751,8 +854,8 @@ export function shutdownConnection(options: { strict?: boolean } = {}): Promise<
   // Quit is terminal: it must not inherit an unfinished startup/keychain wait.
   // Join the whole teardown if it is already running, not just its HTTP drain.
   const drained = disconnectImpl(30_000);
-  if (!options.strict) { void forcedDrain; return drained; }
-  return Promise.all([drained, forcedDrain]).then(() => {
+  if (!options.strict) { void forcedDrain; return Promise.all([drained, ...isolatedDrains]).then(() => undefined); }
+  return Promise.all([drained, forcedDrain, ...isolatedDrains]).then(() => {
     if (startupUncertain || teardownUncertain || endpoint || tunnel || optionalTunnels.size > 0 ||
         status.state !== 'disconnected') {
       throw new Error('Protected connection teardown not proven; recovery must terminate the process');

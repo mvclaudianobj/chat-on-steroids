@@ -15,8 +15,8 @@ afterEach(()=>{
   Object.assign(globalThis,original);
   harness.invoke.mockClear();harness.exposed.mockClear();
 });
-it('does not expose a held-card authorization method or accept synthetic button clicks',async()=>{
-  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
+it('does not expose an approval API or accept synthetic button clicks',async()=>{
+  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-approval-choice="allow-once" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
   vi.resetModules();
   await import('../src/preload/index.js');
@@ -25,8 +25,8 @@ it('does not expose a held-card authorization method or accept synthetic button 
   dom.window.document.querySelector<HTMLButtonElement>('button')!.click();
   expect(harness.invoke).not.toHaveBeenCalled();
 });
-it('isolated preload forwards only a real visible-button trusted gesture to the native dialog channel',async()=>{
-  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
+it('isolated preload forwards the trusted choice and consumes renderer click handlers',async()=>{
+  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-approval-choice="project" data-session-id="session-123" data-card-id="held-123456">Permitir</button></div>');
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
   const add=dom.window.document.addEventListener.bind(dom.window.document);
   // The preload registers several independent isTrusted listeners (CLI suspicious
@@ -40,12 +40,15 @@ it('isolated preload forwards only a real visible-button trusted gesture to the 
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('button')!;
-  const listener=clickListeners.find(item=>String(item).includes('data-ceo-held-confirm'))??null;
+  const listener=clickListeners.find(item=>String(item).includes('data-approval-choice'))??null;
   expect(listener).not.toBeNull();
   listener!({isTrusted:false,target:button} as never);
   expect(harness.invoke).not.toHaveBeenCalled();
-  listener!({isTrusted:true,target:button} as never);
-  expect(harness.invoke).toHaveBeenCalledWith('sessions:confirmHeldCard',{id:'session-123',cardId:'held-123456'});
+  const event={isTrusted:true,target:button,preventDefault:vi.fn(),stopImmediatePropagation:vi.fn()};
+  listener!(event as never);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(event.stopImmediatePropagation).toHaveBeenCalledOnce();
+  expect(harness.invoke).toHaveBeenCalledWith('sessions:confirmHeldCard',{id:'session-123',cardId:'held-123456',choice:'project'});
   expect(button.disabled).toBe(true);
   await vi.waitFor(()=>expect(button.disabled).toBe(false));
   button.hidden=true;
@@ -53,7 +56,7 @@ it('isolated preload forwards only a real visible-button trusted gesture to the 
   expect(harness.invoke).toHaveBeenCalledTimes(1);
 });
 it('requires an isolated trusted gesture for an unattributed exact conversation and card',async()=>{
-  const dom=new JSDOM('<!doctype html><div class="approval-card"><button data-ceo-held-confirm="true" data-conversation-id="chat-unknown-123" data-card-id="card-second-123">Permitir</button></div>');
+  const dom=new JSDOM('<!doctype html><div class="approval-inbox-card"><button data-approval-choice="deny" data-conversation-id="chat-unknown-123" data-card-id="card-second-123">Negar</button></div>');
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element,CustomEvent:dom.window.CustomEvent});
   const listeners:EventListener[]=[];
   const add=dom.window.document.addEventListener.bind(dom.window.document);
@@ -64,14 +67,14 @@ it('requires an isolated trusted gesture for an unattributed exact conversation 
   vi.resetModules();
   await import('../src/preload/index.js');
   const button=dom.window.document.querySelector<HTMLButtonElement>('button')!;
-  const listener=listeners.find(fn=>String(fn).includes('data-ceo-held-confirm'))!;
+  const listener=listeners.find(fn=>String(fn).includes('data-approval-choice'))!;
   expect(listener).toBeDefined();
   button.click();
-  listener({isTrusted:false,target:button} as never);
+  listener({isTrusted:false,target:button,preventDefault:vi.fn(),stopImmediatePropagation:vi.fn()} as never);
   expect(harness.invoke).not.toHaveBeenCalled();
-  listener({isTrusted:true,target:button} as never);
+  listener({isTrusted:true,target:button,preventDefault:vi.fn(),stopImmediatePropagation:vi.fn()} as never);
   expect(harness.invoke).toHaveBeenCalledWith('sessions:confirmHeldCard',{
-    conversationId:'chat-unknown-123',cardId:'card-second-123'
+    conversationId:'chat-unknown-123',cardId:'card-second-123',choice:'deny'
   });
   await vi.waitFor(()=>expect(button.disabled).toBe(false));
 });

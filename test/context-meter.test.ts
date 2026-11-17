@@ -40,6 +40,16 @@ it('fills toward the compaction point while auto-compaction is on, never toward 
   doc.getElementById('contextDisplay')!.click();
   expect(doc.getElementById('contextMeterCompact')?.textContent).toBe('100K / 150K');
 });
+it('updates the live meter to 400000 on a settings state push, without reopening the chat', () => {
+  const doc = setup('gpt-5.6-sol-high');
+  const session = { conversationId: 'chat', contextTokens: 100000 } as SessionSummary;
+  const config = { sessions: { advisoryTokens: 250000, limitTokens: 333333 },
+    compaction: { auto: true, autoTokens: 400000 } } as Config;
+  paintContextMeter(session, config);
+  expect(doc.getElementById('contextPercent')?.textContent).toBe('25%');
+  expect(doc.getElementById('contextThreshold')?.textContent).toBe('400K');
+  expect(doc.getElementById('contextMeterButton')?.getAttribute('aria-label')).toContain('400,000');
+});
 it('fills toward the large-chat warning, and names it so, while auto-compaction is off (#1806)', () => {
   const doc = setup('gpt-5.6-sol-high', 'high', false);
   expect(doc.getElementById('contextMeterButton')?.getAttribute('aria-label')).toContain('50% of the large-chat warning');

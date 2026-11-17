@@ -269,6 +269,52 @@ describe('OpenAI tunnel process ownership', () => {
     }
   });
 
+  it('explains a rejected Slot API key separately from an inactive organization context', async () => {
+    vi.useFakeTimers();
+    const reports: any[] = [];
+    const keyHandle = await startTunnel({ localUrl: 'http://127.0.0.1:1234/secret', settings, apiKey: 'test',
+      label: 'slot 2 core', report: report => reports.push(report) });
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      fixture.children[0].stdout.emit('data', Buffer.from(JSON.stringify({ level: 'WARN',
+        msg: 'poll failed; backing off', status_code: 401, error: 'invalid_api_key: Unauthorized' }) + '\n'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reports.at(-1)).toMatchObject({ state: 'auth-failed',
+        detail: expect.stringContaining('OpenAI rejected this slot API key') });
+      expect(reports.at(-1).detail).toContain('same organization/project as the tunnels');
+    } finally { await keyHandle.stop(); }
+
+    reports.length = 0;
+    const organizationHandle = await startTunnel({ localUrl: 'http://127.0.0.1:1234/secret', settings, apiKey: 'test',
+      label: 'slot 2 plugins', report: report => reports.push(report) });
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      fixture.children[1].stdout.emit('data', Buffer.from(JSON.stringify({ level: 'WARN',
+        msg: 'poll failed; backing off', status_code: 403,
+        error: 'tunnel_active_organization_required: Access denied: this tunnel requires an active organization context' }) + '\n'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reports.at(-1)).toMatchObject({ state: 'auth-failed',
+        detail: expect.stringContaining('active organization context') });
+      expect(reports.at(-1).detail).toContain('paste its ID into the Tunnel step');
+    } finally { await organizationHandle.stop(); }
+  });
+
+  it('explains the active-organization requirement for a Slot Plugins tunnel', async () => {
+    vi.useFakeTimers();
+    const reports: any[] = [];
+    const handle = await startTunnel({ localUrl: 'http://127.0.0.1:1234/secret', settings, apiKey: 'test', report: r => reports.push(r) });
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      fixture.children[0].stdout.emit('data', Buffer.from(JSON.stringify({
+        level: 'WARN', msg: 'poll failed; backing off', status_code: 401,
+        error: 'tunnel_active_organization_required: Access denied: this tunnel requires an active organization context'
+      }) + '\n'));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reports.at(-1)).toMatchObject({ state: 'auth-failed', detail: expect.stringContaining('same organization as the key') });
+      expect(reports.at(-1).detail).toContain('Tunnel step');
+    } finally { await handle.stop(); }
+  });
+
   // 2026-10-15 from 17:17 UTC on two machines: OpenAI's tunnel service answered every poll with
   // 503/504 and the app said "No internet" while this computer's internet worked.
   it('says OpenAI\'s tunnel service is down, not the internet, when the control plane answers with 5xx', async () => {

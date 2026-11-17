@@ -59,18 +59,22 @@ describe('Marks platform compatibility', () => {
     expect(headless['linux-clipboard'].status).toBe('unavailable');
   });
 
-  it('reports Linux screen and input as X11-only with an explicit Wayland explanation', () => {
+  it('reports X11 physical input and screenshot capture as separate Linux capabilities', () => {
     const linux = (distroId: string, session: 'x11' | 'wayland' | 'other' | null) =>
       resolveMarksCompatibility({ os: 'linux', distroId, distroVersion: '24.04', session });
-    const supported = linux('ubuntu', 'x11')['linux-screen-input'];
-    expect(supported.status).toBe('verified');
-    expect(supported.name).toContain('Linux X11 only');
-    expect(supported.verifiedOn).toContain('Linux X11 only');
+    const input = linux('ubuntu', 'x11')['linux-screen-input'];
+    expect(input.status).toBe('verified');
+    expect(input.name).toContain('mouse and keyboard');
     expect(linux('fedora', 'x11')['linux-screen-input'].status).toBe('experimental');
-    const wayland = linux('ubuntu', 'wayland')['linux-screen-input'];
+    const capture = linux('ubuntu', 'x11')['linux-screen-capture'];
+    expect(capture.status).toBe('verified');
+    expect(capture.name).toContain('Linux X11');
+    expect(linux('fedora', 'x11')['linux-screen-capture'].status).toBe('experimental');
+    const wayland = linux('ubuntu', 'wayland')['linux-screen-capture'];
     expect(wayland.status).toBe('unavailable');
-    expect(wayland.reason).toMatch(/Wayland.*X11.*portal/i);
+    expect(wayland.reason).toMatch(/composer screenshot.*X11.*Wayland/i);
     expect(linux('ubuntu', null)['linux-screen-input'].status).toBe('unavailable');
+    expect(linux('ubuntu', null)['linux-screen-capture'].status).toBe('unavailable');
     expect(resolveMarksCompatibility({ os: 'win32', distroId: null, distroVersion: null, session: null })['linux-screen-input'].status).toBe('unavailable');
     expect(linux('ubuntu', 'wayland')['linux-clipboard'].status).toBe('verified');
   });

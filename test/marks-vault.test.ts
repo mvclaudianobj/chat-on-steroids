@@ -3,16 +3,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  configureVaultForTests, createVault, vaultStatus, listVault, putVault, useVault, revealVault,
+  configureVaultForTests, createVault, vaultStatus, listVault, putVault, useVault, useVaultForSlot, revealVault,
   removeVault, recoverVault, changeVaultPassword, exportVault, importVault, importEntries
 } from '../src/main/marks-vault.js';
 import { parseGpgVault } from '../src/main/marks-vault-gpg.js';
 import { redactVaultText, replaceVaultRedactionEntries, redactVaultValues } from '../src/main/marks-vault-redaction.js';
 import { redactCredentialText } from '../src/main/redaction.js';
-import { decideVaultApproval, onVaultApprovalsChanged, requestVaultApproval, resetVaultApprovals, revokeVaultChat, vaultApprovals } from '../src/main/marks-vault-approval.js';
+import { decideVaultApproval, onVaultApprovalsChanged, requestVaultApproval, requestSlotVaultApproval,
+  resetVaultApprovals, revokeVaultChat, revokeSlotVaultGrants, slotVaultRevocationFence,
+  vaultApprovals } from '../src/main/marks-vault-approval.js';
+import { slotPluginSecretRef, type SlotVaultGrantIdentity } from '../src/main/slot-vault-identity.js';
 let directory: string, stored: string | null, file: string;
 const master = 'an example strong master passphrase';
 const example = { name: 'service/token', value: 'secret-value-is-never-public', origin: 'https://service.example', header: 'Authorization' };
+function slotIdentity(slot: 1 | 2 | 3 = 2, chat = 'slot-test-chat'): SlotVaultGrantIdentity {
+  return { requestId: 'native-req-1', sessionId: 'session-1', conversationId: chat, slot,
+    bindingId: 'binding-1', bindingEpoch: 1, profileId: 'profile-1',
+    secretRef: slotPluginSecretRef(slot, 'profile-1', 'plugin-1', 'api'),
+    operation: 'read credential', policyEpoch: 1 };
+}
 beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'marks-vault-'));
   stored = null; file = path.join(directory, 'vault.json');
@@ -101,6 +110,45 @@ it('requires a live human decision and scopes session grants to the chat plus na
   const again = requestVaultApproval('chat-1', 'token', 'GET /');
   expect(vaultApprovals()).toHaveLength(1);
   resetVaultApprovals(); expect(await again).toBe(false);
+});
+
+it('invalidates a resolved once grant on chat retirement, slot rebind and approval reset', async () => {
+  const identity = slotIdentity();
+  const original = slotVaultRevocationFence(identity);
+  const request = requestSlotVaultApproval(identity, () => true);
+  expect(decideVaultApproval(vaultApprovals()[0]!.id, 'once')).toBe(true);
+  await expect(request).resolves.toBe(true);
+  expect(original()).toBe(true);
+  revokeVaultChat(identity.conversationId);
+  expect(original()).toBe(false);
+
+  const newChatEpoch = slotVaultRevocationFence(identity);
+  expect(newChatEpoch()).toBe(true);
+  revokeSlotVaultGrants(identity.slot);
+  expect(newChatEpoch()).toBe(false);
+
+  const newSlotEpoch = slotVaultRevocationFence(identity);
+  expect(newSlotEpoch()).toBe(true);
+  resetVaultApprovals();
+  expect(newSlotEpoch()).toBe(false); // Clearing generation maps cannot reauthorize A→B→A.
+});
+
+it('stops a slot vault operation before an external effect when a chat retires after native approval', async () => {
+  const identity = slotIdentity(3);
+  await createVault(master);
+  await putVault({ ...example, name: identity.secretRef }, master);
+  let effectCount = 0;
+  const requested = useVaultForSlot(identity, () => true, async (entry, assertBeforeEffect) => {
+    await Promise.resolve(); // Executor resumed after a revoked native approval.
+    revokeVaultChat(identity.conversationId);
+    assertBeforeEffect();
+    effectCount += 1;
+    return entry.value;
+  });
+  expect(vaultApprovals()).toHaveLength(1);
+  expect(decideVaultApproval(vaultApprovals()[0]!.id, 'once')).toBe(true);
+  await expect(requested).rejects.toThrow('Slot vault authority revoked');
+  expect(effectCount).toBe(0);
 });
 
 describe('vault approval change events', () => {

@@ -98,6 +98,8 @@ export interface RemoteFolder {
   /** As the person typed it: an ssh config alias or `user@host`; never starts with "-". */
   host: string;
   port?: number;
+  /** Stable SSH host profile identity; when present, host/port are only a legacy display fallback. */
+  profileId?: string;
   /** Absolute (`/srv/app`) or home-relative (`~/app`) folder on the server; absolute once resolved. */
   path: string;
 }
@@ -147,6 +149,8 @@ export const CHAT_BROWSERS = ['chrome', 'edge', 'brave', 'firefox', 'cos'] as co
 export type ChatBrowser = (typeof CHAT_BROWSERS)[number];
 
 export interface UiPrefs {
+  /** Three local browser slots; absence on disk is migrated from legacy slot-1 choices. */
+  slots?: Record<import('./slots.js').ChatSlot, import('./slots.js').SlotConfig>;
   /** Short general Marks persona prompt, enabled for new chats unless explicitly disabled. */
   marksSystemPromptEnabled?: boolean;
   /** How Marks should address the person; no personal name is inferred when absent. */
@@ -173,6 +177,13 @@ export interface UiPrefs {
   tabsToKeepOpen?: number;
   /** Close verified idle app-owned chat pages after this many minutes; null means never. */
   closeIdleTabsMinutes?: number | null;
+  /** Periodically clear only the built-in browser's HTTP and V8 code caches. */
+  cosBrowserCacheCleanupEnabled?: boolean;
+  /** Minimum whole days between successful built-in browser cache cleanups. */
+  cosBrowserCacheCleanupIntervalDays?: number;
+  /** Required OS idle time before a scheduled cache cleanup may run. */
+  cosBrowserCacheIdleMinutes?: number;
+  cosBrowserCacheLastClearedAt?: Partial<Record<import('./slots.js').ChatSlot, number>>;
   finishTool?: boolean;
   planBackend?: 'chatgpt' | 'api';
   finishAction?: 'notify' | 'goal';
@@ -241,6 +252,10 @@ export interface UiPrefs {
   rotateStopFallback?: boolean;
   /** The default-on stop fallback was applied to this config once (2.1.49). */
   rotateStopFallbackAdopted?: boolean;
+  /** One-time context-threshold defaults migration; saves never reinterpret user choices. */
+  contextThresholdMigrationAdopted?: boolean;
+  /** One-time repair for Slot 2/3 bindings inherited from Slot 1. */
+  secondarySetupOwnershipMigrationAdopted?: boolean;
   /** Usage › Other apps: read Codex's and Claude Code's local logs (numbers only). Missing means on. */
   localAppUsage?: boolean;
   /** New Claude Code chats may opt into the CLI's own cron /loop. Existing chats keep their own choice; default off. */
@@ -956,8 +971,10 @@ export interface AppState {
   pluginRefreshUnreadable?: boolean;
   /** True while the 2 GiB recording store refuses new images and long texts. */
   recordingStorageFull?: boolean;
-  /** True when the saved keys exist but working secure storage could not read them; saves fail until the person starts fresh. */
+  /** A decryptable store has an invalid payload or insecure format; saves fail until recovery. */
   credentialsUnreadable?: boolean;
+  /** An existing encrypted store is intact, but the OS keyring is temporarily unavailable. */
+  credentialsKeyringPending?: boolean;
   /** Only opaque names of preserved credential backups, never values. */
   preservedSecretCandidates?: string[];
   platform: PlatformInfo;
@@ -1081,7 +1098,10 @@ export function capabilityTools(capability: Capability, platform?: PlatformFamil
   if (platform === 'linux') {
     if (capability === 'clipboardRead') return ['read_clipboard'];
     if (capability === 'clipboardWrite') return ['write_clipboard'];
-    return [...browser, ...(nativeDesktopAvailable ? capability === 'screen' ? ['observe'] : capability === 'control' ? ['computer'] : [] : [])];
+    // Linux exposes its native AT-SPI and X11/XTest actions only after its separate opt-in.
+    return [...browser, ...(nativeDesktopAvailable
+      ? capability === 'screen' ? ['linux_observe'] : capability === 'control' ? ['linux_act', 'linux_open'] : []
+      : [])];
   }
   if (platform !== 'windows') return browser;
   switch (capability) {

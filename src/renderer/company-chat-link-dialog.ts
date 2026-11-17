@@ -11,7 +11,12 @@ export async function openCompanyChatLinkDialog(api: Pick<AppApi, 'companyChatLi
   const initial = await api.companyChatLinkView(sessionId);
   if (!initial.ok) { toast(initial.error); return; }
   let view: LinkView = initial.data;
-  if (!view.eligible) { toast(t('This chat cannot be linked to a Company seat or role.')); return; }
+  if (!view.eligible) {
+    toast(t(view.unavailableReason === 'ended-without-conversation'
+      ? 'This chat has ended without a linked conversation. Send a message to reopen it before linking.'
+      : 'This chat cannot be linked to a Company seat or role.'));
+    return;
+  }
 
   const box = document.createElement('dialog');
   box.className = 'file-entry-dialog company-chat-link-dialog';
@@ -29,6 +34,7 @@ export async function openCompanyChatLinkDialog(api: Pick<AppApi, 'companyChatLi
   label.append(selected);
   const description = el('p', 'company-dialog-hint');
   description.setAttribute('aria-live', 'polite');
+  const candidate = el('p', 'company-dialog-hint');
   const current = el('p', 'company-dialog-hint');
   const warning = el('p', 'company-dialog-hint');
   warning.setAttribute('role', 'status');
@@ -42,7 +48,7 @@ export async function openCompanyChatLinkDialog(api: Pick<AppApi, 'companyChatLi
   const confirm = el('button', 'btn btn-solid', () => t('Link chat')) as HTMLButtonElement;
   confirm.type = 'submit';
   actions.append(cancel, unlink, confirm);
-  form.append(title, help, label, current, description, warning, problem, actions);
+  form.append(title, help, label, candidate, current, description, warning, problem, actions);
   box.append(form);
   document.body.append(box);
   let saving = false;
@@ -61,9 +67,10 @@ export async function openCompanyChatLinkDialog(api: Pick<AppApi, 'companyChatLi
     if (view.principals.some(row => row.id === priorSelection)) selected.value = priorSelection;
     const principal = view.principals.find(row => row.id === selected.value);
     const occupant = principal?.occupantSessionId;
+    candidate.textContent = `${t('Chat to link')}: ${view.selectedTitle ?? t('Unnamed chat')} (${view.sessionId}) · ${principal ? `${principal.label} (${principal.id})` : t('None')}`;
     current.textContent = `${t('Current links for this chat')}: ${view.currentPrincipals.length ? view.currentPrincipals.join(', ') : t('None')}`;
     description.textContent = !principal ? t('No Company seat or role is available.') : occupant
-      ? `${t('Currently linked chat')}: ${principal.occupantTitle ?? t('Unnamed chat')} (${occupant})`
+      ? `${t('Currently linked chat')}: ${principal.label} · ${principal.occupantTitle ?? t('Unnamed chat')} (${occupant})`
       : t('No chat linked to this seat or role.');
     const occupiedByOther = !!occupant && occupant !== sessionId;
     warning.textContent = occupiedByOther ? t('This seat or role is already linked. Replacing the link will not delete the previous chat.') : '';

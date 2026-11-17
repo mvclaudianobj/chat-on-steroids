@@ -21,8 +21,10 @@ describe('practical deny-list checks the raw card, not the parsed command', () =
 
 describe('transport integrity gates irreversible approval', () => {
   const base = { id: '12345678-abcd', allow: true, lines: ['Tool: exec_command', 'cmd: git status'], raw: 'Tool: exec_command cmd: git status', complete: true };
+  // Current extensions identify the provider surface; legacy cards fail closed.
+  const modern = { ...base, recognized: true, surfaceKind: 'tool-approval' };
   it('retains full-word evidence for a complete card', () => {
-    expect(parseApprovalCard(JSON.stringify(base))).toMatchObject({ complete: true, raw: base.raw });
+    expect(parseApprovalCard(JSON.stringify(modern))).toMatchObject({ complete: true, raw: base.raw });
   });
   it('rejects legacy, malformed, oversized, clipped or structurally inconsistent card evidence', () => {
     for (const changed of [
@@ -37,7 +39,7 @@ describe('transport integrity gates irreversible approval', () => {
     }
   });
   it('detects a dangerous suffix beyond the displayed lines', () => {
-    const card = parseApprovalCard(JSON.stringify({ ...base, raw: base.raw + ' token=private' }));
+    const card = parseApprovalCard(JSON.stringify({ ...modern, raw: base.raw + ' token=private' }));
     expect(practicalRisk(card?.raw ?? '', card?.complete === true)).toBe('secrets');
   });
 });

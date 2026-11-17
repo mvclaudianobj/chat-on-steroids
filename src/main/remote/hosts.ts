@@ -7,18 +7,66 @@ import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { spawn as spawnPty } from 'node-pty';
-import { parseRemote, sshArgs, sshProgram, sshFailure } from './ssh.js';
+import { parseRemote, sshArgs, sshProgram, sshFailure, sftpFor } from './ssh.js';
+import type { SftpClient } from './sftp.js';
 import { redactVaultText } from '../marks-vault-redaction.js';
 import { useVault, vaultStatus } from '../marks-vault.js';
 import { putVaultLocal } from '../marks-vault.js';
 import { isReservedCompanyHostName, RESERVED_HOST_NAME_MESSAGE } from '../../shared/remote-host-names.js';
 import { requireMarkspanelAccess } from '../markspanel-ipc-guard.js';
+import { logInfo, logWarn } from '../logger.js';
 
 export type HostType = 'ssh' | 'winrm' | 'powershell' | 'whm' | 'custom';
-export interface HostProfile { id: string; name: string; type: HostType; host: string; port: number; user: string; credential?: string }
+export interface HostProfile { id: string; name: string; type: HostType; host: string; port: number; user: string;
+  internalHost?: string; preferredAddress?: 'external' | 'internal'; credential?: string }
 const TYPES: HostType[] = ['ssh', 'winrm', 'powershell', 'whm', 'custom'];
 const execFileAsync = promisify(execFile);
 const activeRemoteCommands = new Set<() => void>();
+const activeByProfile = new Map<string, Set<() => void>>();
+const activeInstalls = new Map<string, { cancelled: boolean; stop?: () => void }>();
+const lastConnectedAddresses = new Map<string, HostAddress>();
+export function lastRemoteAddress(profile: HostProfile): HostAddress {
+  return lastConnectedAddresses.get(profile.id) ?? hostAttemptOrder(profile)[0]!;
+}
+export interface RemoteHostOperationEvent { profileId: string; state: string; address: 'external' | 'internal'; deadlineAt?: number }
+const operationListeners = new Set<(event: RemoteHostOperationEvent) => void>();
+export function onRemoteHostOperation(listener: (event: RemoteHostOperationEvent) => void): () => void {
+  operationListeners.add(listener); return () => operationListeners.delete(listener);
+}
+function reportOperation(profile: HostProfile, state: string, address: 'external' | 'internal' = 'external', deadlineAt?: number): void {
+  // Deliberately log no addresses, user names, keys, commands, or credentials.
+  logInfo(`remote-host flow ${state} endpoint=${address}`);
+  for (const listener of operationListeners) listener({ profileId: profile.id, state, address, ...(deadlineAt ? { deadlineAt } : {}) });
+}
+function track(profile: HostProfile, stop: () => void, operationId?: string): () => void {
+  activeRemoteCommands.add(stop);
+  const entries = activeByProfile.get(profile.id) ?? new Set<() => void>();
+  entries.add(stop); activeByProfile.set(profile.id, entries);
+  if (operationId) {
+    const operation = activeInstalls.get(operationId);
+    if (operation) {
+      operation.stop = stop;
+      if (operation.cancelled) stop();
+    }
+  }
+  return () => { activeRemoteCommands.delete(stop); entries.delete(stop); if (!entries.size) activeByProfile.delete(profile.id);
+    if (operationId) {
+      const operation = activeInstalls.get(operationId);
+      if (operation?.stop === stop) operation.stop = undefined;
+    }
+  };
+}
+export function cancelRemoteHostOperation(operationId: string): boolean {
+  const operation = activeInstalls.get(operationId);
+  if (!operation) return false;
+  operation.cancelled = true;
+  operation.stop?.();
+  logWarn('remote-host flow cancelled');
+  return true;
+}
+function assertInstallActive(operationId?: string): void {
+  if (operationId && activeInstalls.get(operationId)?.cancelled) throw new Error('Remote operation cancelled');
+}
 /** Cancels SSH commands and PTYs on auth loss. Any in-flight operation makes in-process
  * recovery uncertain: remote effects/children cannot be rolled back or attested. */
 export function abortRemoteHostCommands(): boolean {
@@ -37,12 +85,21 @@ export function normalizeHost(input: unknown): HostProfile {
   const row = input as Partial<HostProfile>;
   if (!row || !TYPES.includes(row.type!) || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 80 ||
     typeof row.host !== 'string' || typeof row.user !== 'string' || !Number.isInteger(row.port) || row.port! < 1 || row.port! > 65535 ||
-    (row.credential !== undefined && (typeof row.credential !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/.test(row.credential)))) throw new Error('Invalid host profile');
+    (row.credential !== undefined && (typeof row.credential !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/.test(row.credential))) ||
+    (row.internalHost !== undefined && typeof row.internalHost !== 'string') ||
+    (row.preferredAddress !== undefined && row.preferredAddress !== 'external' && row.preferredAddress !== 'internal')) throw new Error('Invalid host profile');
   // Reuse the existing SSH address validator, including the guard against option injection.
   parseRemote(`${row.user}@${row.host}`, '/');
+  if (row.internalHost?.trim()) {
+    parseRemote(`${row.user}@${row.internalHost.trim()}`, '/');
+    if (row.internalHost.trim().toLowerCase() === row.host.toLowerCase()) throw new Error('Alternate host address must differ');
+  } else if (row.preferredAddress === 'internal') throw new Error('Preferred internal address is missing');
   if (row.type === 'ssh' && row.credential) throw new Error('SSH profiles use a key or agent');
   return { id: typeof row.id === 'string' && /^[a-f0-9-]{36}$/.test(row.id) ? row.id : randomUUID(),
-    name: row.name.trim(), type: row.type!, host: row.host, port: row.port!, user: row.user, ...(row.credential ? { credential: row.credential } : {}) };
+    name: row.name.trim(), type: row.type!, host: row.host, port: row.port!, user: row.user,
+    ...(row.internalHost?.trim() ? { internalHost: row.internalHost.trim() } : {}),
+    ...(row.preferredAddress ? { preferredAddress: row.preferredAddress } : {}),
+    ...(row.credential ? { credential: row.credential } : {}) };
 }
 async function read(): Promise<HostProfile[]> {
   if (!filename) throw new Error('Host catalog is not initialized');
@@ -93,6 +150,10 @@ const retained = (entry: RemovedHost, now: number): boolean =>
 const sameEndpoint = (a: HostProfile, b: HostProfile): boolean =>
   a.type === b.type && a.host.toLowerCase() === b.host.toLowerCase() &&
   a.user === b.user && a.port === b.port;
+const sharedAddress = (a: HostProfile, b: HostProfile): boolean =>
+  a.type === b.type && a.user === b.user && a.port === b.port &&
+  [a.host, a.internalHost].filter(Boolean).some(address =>
+    [b.host, b.internalHost].filter(Boolean).some(other => address!.toLowerCase() === other!.toLowerCase()));
 export function listRemovedHosts(now = Date.now()): Promise<RemovedHost[]> {
   return serial.then(async () => {
     const active = new Set((await read()).map(row => row.id));
@@ -114,6 +175,8 @@ export function saveRemoteHost(input: unknown): Promise<HostProfile> {
       throw new Error('Restore the removed host identity before creating this endpoint');
     if (removed && !sameEndpoint(removed.profile, host)) throw new Error('Restored host identity must match its original address');
     if (rows.some(row => row.name.toLowerCase() === host.name.toLowerCase() && row.id !== host.id)) throw new Error('Host name already exists');
+    if (rows.some(row => row.id !== host.id && (row.internalHost || host.internalHost) && sharedAddress(row, host)))
+      throw new Error('SSH address already belongs to another host profile');
     const next = rows.filter(row => row.id !== host.id);
     if (next.length >= 200) throw new Error('Host limit reached');
     await write([...next, host]);
@@ -141,6 +204,8 @@ export function restoreRemoteHost(id: string, now = Date.now()): Promise<HostPro
     if (!removed) throw new Error('Removed host is no longer available for recovery');
     if (rows.some(row => row.id === id || row.name.toLowerCase() === removed.profile.name.toLowerCase()))
       throw new Error('Host name or identity already exists');
+    if (rows.some(row => (row.internalHost || removed.profile.internalHost) && sharedAddress(row, removed.profile)))
+      throw new Error('SSH address already belongs to another host profile');
     if (rows.length >= 200) throw new Error('Host limit reached');
     await write([...rows, removed.profile]);
     await writeTrash(trash.filter(entry => entry.profile.id !== id && retained(entry, now)));
@@ -159,10 +224,10 @@ export async function saveRemoteHostWithPassword(input: unknown, password?: stri
   return profile;
 }
 
-export async function installMasterKeyFromVault(profile: HostProfile): Promise<void> {
+export async function installMasterKeyFromVault(profile: HostProfile, operationId?: string): Promise<void> {
   await useVault(`ssh/${profile.id}/password`, async entry => {
     requireMarkspanelAccess();
-    await installMasterKeyWithPassword(profile, entry.value);
+    await installMasterKeyWithPassword(profile, entry.value, {}, operationId);
     return 'installed';
   });
 }
@@ -174,11 +239,15 @@ export function importRemoteHosts(input: readonly HostProfile[]): Promise<HostPr
     const removed = (await readTrash()).filter(entry => retained(entry, Date.now()));
     if (rows.length + incoming.length > 200) throw new Error('Host limit reached');
     const names = new Set(rows.map(row => row.name.toLowerCase()));
+    const admitted = [...rows];
     for (const row of incoming) {
       if (removed.some(entry => sameEndpoint(entry.profile, row)))
         throw new Error('Restore the removed host identity before importing this endpoint');
       if (names.has(row.name.toLowerCase())) throw new Error('Host name already exists');
+      if (admitted.some(other => (other.internalHost || row.internalHost) && sharedAddress(other, row)))
+        throw new Error('SSH address already belongs to another host profile');
       names.add(row.name.toLowerCase());
+      admitted.push(row);
       row.id = randomUUID();
     }
     await write([...rows, ...incoming]);
@@ -202,6 +271,7 @@ export function parseRemoteTargets(text: string): HostProfile[] {
     const type = item.type ?? item.protocol ?? 'ssh';
     if (!TYPES.includes(type as HostType)) throw new Error('Unsupported remote type');
     return normalizeHost({ name: item.name, type, host: item.host, user: item.user,
+      internalHost: item.internalHost, preferredAddress: item.preferredAddress,
       port: item.port ?? (type === 'whm' ? 2087 : type === 'ssh' || type === 'custom' ? 22 : 5986) });
   });
   if (new Set(profiles.map(row => row.name.toLowerCase())).size !== profiles.length) throw new Error('Duplicate host names');
@@ -220,18 +290,69 @@ export function buildSshHostArgs(profile: HostProfile, command: string): string[
   return sshArgs({ host: `${profile.user}@${profile.host}`, port: profile.port, path: '/' },
     ['-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes', '-i', path.join(os.homedir(), '.ssh', 'marks-key-mestra')], [command]);
 }
+export type HostAddress = 'internal' | 'external';
+export function endpointHost(profile: HostProfile, address: HostAddress): HostProfile {
+  if (address === 'internal' && !profile.internalHost) throw new Error('Alternate address unavailable');
+  return { ...profile, host: address === 'internal' ? profile.internalHost! : profile.host };
+}
+export function hostAttemptOrder(profile: HostProfile): HostAddress[] {
+  if (!profile.internalHost) return ['external'];
+  return profile.preferredAddress === 'internal' ? ['internal', 'external'] : ['external', 'internal'];
+}
+export function retryableRemoteTransportError(text: string): boolean {
+  // Never retry after authentication, host-key rejection or remote command failure.
+  return /(?:Connection timed out|Operation timed out|No route to host|Network is unreachable|Connection refused|Could not resolve hostname|Name or service not known|Temporary failure in name resolution|server did not answer in time|server refused the connection|server was not found)/i.test(text) &&
+    !/host key|IDENTIFICATION HAS CHANGED|Permission denied|Authentication failed/i.test(text);
+}
+type RemoteTransportError = Error & { retryableRemote?: boolean };
+function remoteError(reason: string, retryable = false): RemoteTransportError {
+  return Object.assign(new Error(reason), { retryableRemote: retryable });
+}
+function canFallback(error: unknown): boolean {
+  return error instanceof Error && (error as RemoteTransportError).retryableRemote === true;
+}
+const knownAddress = (profile: HostProfile): string =>
+  profile.port === 22 ? profile.host : `[${profile.host}]:${profile.port}`;
+const keyMaterial = (output: string): Set<string> => new Set(output.split('\n')
+  .filter(line => line && !line.startsWith('#')).map(line => line.trim().split(/\s+/))
+  .filter(parts => parts.length >= 3 && /^(ssh-|ecdsa-)/.test(parts[1]!))
+  .map(parts => `${parts[1]} ${parts[2]}`));
+async function trustedKeyMaterial(profile: HostProfile): Promise<Set<string>> {
+  try {
+    const result = await execFileAsync('ssh-keygen', ['-F', knownAddress(profile), '-f', path.join(os.homedir(), '.ssh', 'known_hosts')],
+      { timeout: 5000, maxBuffer: 16384 });
+    return keyMaterial(result.stdout);
+  } catch { return new Set(); }
+}
+export async function assertPeerHostKey(profile: HostProfile, address: HostAddress, proposedKeys: string): Promise<void> {
+  if (!profile.internalHost) return;
+  const peer = await trustedKeyMaterial(endpointHost(profile, address === 'internal' ? 'external' : 'internal'));
+  if (!peer.size) return;
+  const offered = keyMaterial(proposedKeys);
+  if (!offered.size || [...offered].some(key => !peer.has(key))) throw new Error('Alternate SSH host key differs');
+}
+export async function assertSameTrustedHost(profile: HostProfile): Promise<void> {
+  if (!profile.internalHost) return;
+  const [outside, inside] = await Promise.all([
+    trustedKeyMaterial(endpointHost(profile, 'external')),
+    trustedKeyMaterial(endpointHost(profile, 'internal'))
+  ]);
+  if (!outside.size || !inside.size) throw new Error('Both host addresses require SSH fingerprint trust');
+  if (outside.size !== inside.size || [...outside].some(key => !inside.has(key))) throw new Error('Alternate SSH host key differs');
+}
 /** Read the system trust store first. A scan is untrusted until the person confirms its fingerprint. */
 export async function hostKeyCandidate(profile: HostProfile): Promise<{ fingerprint: string; keys: string; known: boolean }> {
   if (profile.type !== 'ssh') throw new Error('SSH only');
-  const address = profile.port === 22 ? profile.host : `[${profile.host}]:${profile.port}`;
-  const knownHosts = path.join(os.homedir(), '.ssh', 'known_hosts');
-  try {
-    const { stdout } = await execFileAsync('ssh-keygen', ['-F', address, '-f', knownHosts], { timeout: 5000, maxBuffer: 16384 });
-    if (stdout.trim()) return { known: true, fingerprint: '', keys: '' };
-  } catch { /* No matching key, or no known_hosts file. */ }
+  const address = knownAddress(profile);
+  const trusted = await trustedKeyMaterial(profile);
   const { stdout: keys } = await execFileAsync('ssh-keyscan', ['-T', '5', '-p', String(profile.port), profile.host], { timeout: 10000, maxBuffer: 32768 });
   const lines = keys.split('\n').filter(line => line && !line.startsWith('#'));
   if (!lines.length || lines.some(line => !line.startsWith(`${address} `) || !/^\S+ (?:ssh-ed25519|ecdsa-sha2-nistp256|rsa-sha2-\d+|ssh-rsa) [A-Za-z0-9+/=]+$/.test(line))) throw new Error('Invalid server key');
+  const scanned = keyMaterial(lines.join('\n'));
+  if (trusted.size) {
+    if (!scanned.size || [...scanned].some(key => !trusted.has(key))) throw new Error('SSH host key changed');
+    return { known: true, fingerprint: '', keys: '' };
+  }
   const fingerprints = await Promise.all(lines.map(line => new Promise<string>((resolve, reject) => {
     const child = spawn('ssh-keygen', ['-lf', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
     let output = '';
@@ -265,12 +386,13 @@ export function installKeyCommand(publicKey: string): string {
   return `umask 077; mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && { grep -qxF -- ${quoted} ~/.ssh/authorized_keys || printf '%s\\n' ${quoted} >> ~/.ssh/authorized_keys; }`;
 }
 /** Password bootstrap through a private PTY. The password is never persisted or returned. */
-export async function installMasterKeyWithPassword(profile: HostProfile, password: string, deps: {
+async function installMasterKeyWithPasswordOnce(profile: HostProfile, password: string, deps: {
   publicKey?: () => Promise<string>; spawn?: typeof spawnPty;
-} = {}): Promise<void> {
+} = {}, address: HostAddress = 'external', operationId?: string): Promise<void> {
   if (profile.type !== 'ssh') throw new Error('SSH only');
   if (!password || password.length > 4096 || /[\r\n\0]/.test(password)) throw new Error('Invalid server password');
   const command = installKeyCommand(await (deps.publicKey ?? masterPublicKey)());
+  assertInstallActive(operationId);
   requireMarkspanelAccess();
   const args = [
     '-tt', '-p', String(profile.port), '-o', 'BatchMode=no', '-o', 'ConnectTimeout=15',
@@ -283,14 +405,18 @@ export async function installMasterKeyWithPassword(profile: HostProfile, passwor
     let seenPrompt = false, finished = false, tail = '';
     let revoked = false;
     const stop = (): void => { revoked = true; try { pty.kill(); } catch { /* fail closed */ } };
-    activeRemoteCommands.add(stop);
-    const timer = setTimeout(() => end(new Error('SSH password installation timed out')), 30_000);
+    const release = track(profile, stop, operationId);
+    const deadlineAt = Date.now() + 30_000;
+    reportOperation(profile, 'running', address, deadlineAt);
+    const timer = setTimeout(() => end(new Error('SSH password installation timed out')), Math.max(0, deadlineAt - Date.now()));
     const end = (error?: Error): void => {
       if (finished) return;
       finished = true; clearTimeout(timer);
-      if (error) { stop(); reject(error); }
+      release();
+      if (error) { stop(); reportOperation(profile, 'failed', address); reject(error); }
       else { try { requireMarkspanelAccess(); if (revoked) throw new Error('revoked'); resolve(); }
         catch { reject(new Error('MarksPanel session revoked during SSH key installation')); } }
+      if (!error) reportOperation(profile, 'completed', address);
     };
     pty.onData(chunk => {
       try { requireMarkspanelAccess(); }
@@ -298,14 +424,43 @@ export async function installMasterKeyWithPassword(profile: HostProfile, passwor
       tail = (tail + chunk).slice(-1024);
       if (!seenPrompt && /(?:password|passwort|senha|contrase(?:ñ|n)a)\s*:\s*$/i.test(tail.replace(/\x1b\[[0-9;]*[a-z]/gi, ''))) {
         seenPrompt = true;
+        reportOperation(profile, 'awaiting-password', address, deadlineAt);
         try { requireMarkspanelAccess(); pty.write(password + '\r'); }
         catch { end(new Error('MarksPanel session revoked before SSH password admission')); }
       }
     });
-    pty.onExit(({ exitCode }) => { activeRemoteCommands.delete(stop);
+    pty.onExit(({ exitCode }) => {
       end(revoked ? new Error('MarksPanel session revoked during SSH key installation') :
-        exitCode === 0 && seenPrompt ? undefined : new Error('SSH refused the server password or key installation failed')); });
+        exitCode === 0 && seenPrompt ? undefined :
+          retryableRemoteTransportError(tail) ? remoteError(sshFailure(tail), true) :
+            new Error('SSH refused the server password or key installation failed')); });
   });
+}
+export async function installMasterKeyWithPassword(profile: HostProfile, password: string, deps: {
+  publicKey?: () => Promise<string>; spawn?: typeof spawnPty;
+} = {}, operationId?: string): Promise<void> {
+  const id = operationId ?? randomUUID();
+  if (activeInstalls.has(id)) throw new Error('Remote operation ID is already active');
+  activeInstalls.set(id, { cancelled: false });
+  try {
+    const order = hostAttemptOrder(profile);
+    for (const [index, address] of order.entries()) {
+      assertInstallActive(id);
+      reportOperation(profile, 'connecting', address);
+      try {
+        await installMasterKeyWithPasswordOnce(endpointHost(profile, address), password, deps, address, id);
+        assertInstallActive(id);
+        reportOperation(profile, 'completed', address);
+        return;
+      } catch (error) {
+        assertInstallActive(id);
+        if (index + 1 >= order.length || !canFallback(error)) throw error;
+        await assertSameTrustedHost(profile);
+        assertInstallActive(id);
+        reportOperation(profile, 'retrying-alternate', order[index + 1]!);
+      }
+    }
+  } finally { activeInstalls.delete(id); }
 }
 /** The secret stays in the main process; ssh-add receives it through a private PTY. */
 export async function unlockMasterKeyFromVault(): Promise<void> {
@@ -349,7 +504,7 @@ export async function unlockMasterKeyFromVault(): Promise<void> {
   });
 }
 /** Bounded process: output is redacted before any result or error reaches the caller. */
-export async function executeRemoteHost(profile: HostProfile, command: string): Promise<string> {
+async function executeRemoteHostOnce(profile: HostProfile, command: string): Promise<string> {
   requireMarkspanelAccess();
   if (!command || command.length > 8192) throw new Error('Invalid remote command');
   if (profile.type !== 'ssh') throw new Error('This remote type is not available yet');
@@ -359,7 +514,7 @@ export async function executeRemoteHost(profile: HostProfile, command: string): 
     const child = spawn(sshProgram(), args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let output = '', error = '', size = 0, stopped = false;
     const stop = (): void => { stopped = true; try { child.kill(); } catch { /* fail closed */ } };
-    activeRemoteCommands.add(stop);
+    const release = track(profile, stop);
     const timer = setTimeout(stop, 30_000);
     const collect = (chunk: Buffer, stderr: boolean) => {
       size += chunk.length; if (size > 65536) { stopped = true; child.kill(); return; }
@@ -371,10 +526,58 @@ export async function executeRemoteHost(profile: HostProfile, command: string): 
     // `close` so auth recovery remains terminal if a child may still be live.
     child.once('error', () => { clearTimeout(timer); reject(new Error('System SSH unavailable')); });
     child.once('close', code => { clearTimeout(timer);
-      activeRemoteCommands.delete(stop);
+      release();
       if (stopped) reject(new Error('Remote command exceeded its time or output limit'));
-      else if (code !== 0) reject(new Error(redactVaultText(sshFailure(error))));
+      else if (code !== 0) reject(remoteError(redactVaultText(sshFailure(error)), retryableRemoteTransportError(error)));
       else resolve(redactVaultText(output + error));
     });
   });
+}
+export async function executeRemoteHostWithAddress(profile: HostProfile, command: string): Promise<{ output: string; address: HostAddress }> {
+  const order = hostAttemptOrder(profile);
+  for (const [index, address] of order.entries()) {
+    reportOperation(profile, 'connecting', address);
+    let beforeCommand = true;
+    try {
+      const endpoint = endpointHost(profile, address);
+      // Fallback is decided only by a harmless connectivity probe. A command
+      // may have executed before SSH reports an error, so never replay it.
+      if (command !== 'true') await executeRemoteHostOnce(endpoint, 'true');
+      beforeCommand = command === 'true';
+      const output = await executeRemoteHostOnce(endpoint, command);
+      lastConnectedAddresses.set(profile.id, address);
+      reportOperation(profile, 'completed', address);
+      return { output, address };
+    } catch (error) {
+      logWarn('remote-host flow failed');
+      if (index + 1 >= order.length || !canFallback(error) || !beforeCommand) throw error;
+      await assertSameTrustedHost(profile);
+      reportOperation(profile, 'retrying-alternate', order[index + 1]!);
+    }
+  }
+  throw new Error('Remote operation failed');
+}
+export async function executeRemoteHost(profile: HostProfile, command: string): Promise<string> {
+  return (await executeRemoteHostWithAddress(profile, command)).output;
+}
+/** Select one trusted endpoint before any SFTP side effects (including mirror push). */
+export async function openRemoteProfileSftp(profile: HostProfile, folder: string,
+  opener: typeof sftpFor = sftpFor): Promise<{ client: SftpClient; remote: ReturnType<typeof parseRemote> }> {
+  const order = hostAttemptOrder(profile);
+  for (const [index, address] of order.entries()) {
+    const endpoint = endpointHost(profile, address);
+    const remote = parseRemote(`${endpoint.user}@${endpoint.host}:${endpoint.port}`, folder);
+    reportOperation(profile, 'connecting', address);
+    try {
+      const client = await opener(remote);
+      lastConnectedAddresses.set(profile.id, address);
+      reportOperation(profile, 'completed', address);
+      return { client, remote };
+    } catch (error) {
+      if (index + 1 >= order.length || !retryableRemoteTransportError(String(error))) throw error;
+      await assertSameTrustedHost(profile);
+      reportOperation(profile, 'retrying-alternate', order[index + 1]!);
+    }
+  }
+  throw new Error('Remote SFTP connection unavailable');
 }

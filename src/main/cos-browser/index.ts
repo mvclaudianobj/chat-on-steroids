@@ -10,7 +10,12 @@ import { getConfig, updateConfig } from '../config.js';
 import { logWarn } from '../logger.js';
 import { mainText } from '../main-texts.js';
 import { liveConversations, onSessionChange } from '../session/recorder.js';
+import { pendingBrowserInputs } from '../session/input.js';
+import { approvalWaitingChats } from '../approval-wait.js';
+import { runningToolCalls } from '../mcp/call-context.js';
 import { CosBrowser } from './host.js';
+import { getConfiguredSlotBrowserConfig, getSlotRoutingConfig, owningSlot, slotRoutingReady } from '../slot-routing.js';
+import { observedEmbeddedSlotConnection } from '../bridge.js';
 
 // From the app root, not this file: loaded on demand, this module is a chunk in out/main/chunks,
 // where `../preload` would name a folder that does not exist.
@@ -24,7 +29,68 @@ export const cosBrowser = new CosBrowser({
   minimizeTo: () => getConfig().ui.cosBrowserMinimize === 'tray' ? 'tray' : 'taskbar'
 });
 
-cosBrowser.setTabPolicy({ max: () => getConfig().ui.tabsToKeepOpen ?? 16, evictable: tabEvictable });
+cosBrowser.setTabPolicy({
+  max: () => getSlotRoutingConfig(1)?.tabsToKeepOpen ?? 16,
+  idleMs: () => Math.max(120_000, (getSlotRoutingConfig(1)?.closeIdleTabsMinutes ?? 30) * 60_000),
+  workIdle: async () => {
+    if (liveConversations().some(chat => chat.generating || chat.activeTurnId) ||
+        approvalWaitingChats().length > 0 || runningToolCalls(null) > 0 ||
+        (await pendingBrowserInputs()).length > 0) return false;
+    return true;
+  },
+  evictable: tabEvictable
+});
+
+/** Created only AFTER native CEO consent. Never started by sync, a worker or
+ * loading the module. Each object owns a separate partition, model and worker. */
+const extraBrowsers = new Map<2 | 3, CosBrowser>();
+
+function activeBrowsers(): CosBrowser[] {
+  return [cosBrowser, ...extraBrowsers.values()];
+}
+
+export function loadedAdditionalCosBrowser(slot: 2 | 3): CosBrowser | null {
+  return extraBrowsers.get(slot) ?? null;
+}
+
+/** Main-process operation reached only after a trusted native UI gesture and
+ * CEO confirmation. It is never exposed as a direct renderer or model API. */
+export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean = () => true): Promise<void> {
+  if (!stillAllowed()) throw new Error('Application is shutting down');
+  if (!slotRoutingReady())
+    throw new Error(mainText('Slot routing is unavailable; the isolated browser will remain closed.'));
+  const configured = getConfiguredSlotBrowserConfig(slot);
+  if (!configured || configured.browser !== 'cos')
+    throw new Error(mainText('Configure this slot to use the built-in browser before opening it.'));
+  let browser = extraBrowsers.get(slot);
+  if (!browser) {
+    browser = new CosBrowser({
+      slot,
+      preloadDir: path.join(out, 'preload'),
+      rendererDir: path.join(out, 'renderer'),
+      rendererUrl: () => process.env.ELECTRON_RENDERER_URL ?? null,
+      onUserHide: showTrayHint,
+      minimizeTo: () => getConfig().ui.cosBrowserMinimize === 'tray' ? 'tray' : 'taskbar'
+    });
+    browser.setTabPolicy({
+      max: () => getSlotRoutingConfig(slot)?.tabsToKeepOpen ?? 16,
+      idleMs: () => Math.max(120_000, (getSlotRoutingConfig(slot)?.closeIdleTabsMinutes ?? 30) * 60_000),
+      workIdle: async () => {
+        if (liveConversations().some(chat => chat.generating || chat.activeTurnId) ||
+            approvalWaitingChats().length > 0 || runningToolCalls(null) > 0 ||
+            (await pendingBrowserInputs()).length > 0) return false;
+        return true;
+      },
+      evictable: tabEvictable
+    });
+    extraBrowsers.set(slot, browser);
+  }
+  if (!stillAllowed()) throw new Error('Application is shutting down');
+  browser.activateByOwner();
+  await browser.show(); // The native-CEO-confirmed action, never startup.
+  paintCompanion();
+  paintGenerating();
+}
 
 /**
  * The first time the user closes or minimizes the CoS browser, says where it went: it hides to the
@@ -48,25 +114,43 @@ function showTrayHint(): void {
 /** The dot on the toolbar's companion button: does its extension reach the app right now. */
 function paintCompanion(): void {
   void bridgeStatus().then(status => cosBrowser.setAppConnected(status.present === true)).catch(() => undefined);
+  for (const [slot, browser] of extraBrowsers) {
+    if (browser.running()) browser.setAppConnected(observedEmbeddedSlotConnection(slot).state === 'connected');
+  }
 }
 
 /** The pulse on a tab whose chat is answering. */
 function paintGenerating(): void {
-  cosBrowser.setGeneratingConversations(new Set(liveConversations().filter(chat => chat.generating).map(chat => chat.conversationId)));
+  const live = liveConversations().filter(chat => chat.generating);
+  // Slot 1 keeps its historical projection until canonical store integration.
+  if (!slotRoutingReady()) {
+    cosBrowser.setGeneratingConversations(new Set(live.map(chat => chat.conversationId)));
+    return;
+  }
+  void Promise.all(live.map(async row => ({
+    row, slot: await owningSlot(row.sessionId)
+  }))).then(rows => {
+    for (const browser of activeBrowsers()) {
+      if (!browser.running()) continue;
+      browser.setGeneratingConversations(new Set(rows.filter(({ slot }) => slot === browser.slot)
+        .map(({ row }) => row.conversationId)));
+    }
+  }).catch(() => undefined);
 }
 
 // Hooks for the running browser only; while it is stopped they do no work.
-onBridgeChange(() => { if (cosBrowser.running()) paintCompanion(); });
-onSessionChange(() => { if (cosBrowser.running()) paintGenerating(); });
+onBridgeChange(() => { if (activeBrowsers().some(browser => browser.running())) paintCompanion(); });
+onSessionChange(() => { if (activeBrowsers().some(browser => browser.running())) paintGenerating(); });
 ipcMain.on('cos-browser:toolbar', (event, action: unknown, tabId: unknown) => {
   if (markspanelAccessBlocked()) return;
-  if (cosBrowser.running() && typeof action === 'string') cosBrowser.toolbarAction(event.sender, action, tabId);
+  if (typeof action === 'string') for (const browser of activeBrowsers())
+    if (browser.running()) browser.toolbarAction(event.sender, action, tabId);
 });
 ipcMain.on('cos-browser:sign-in', (event, action: unknown, value: unknown) => {
   if (markspanelAccessBlocked()) return;
-  if (cosBrowser.running() && (action === 'choose' || action === 'reopen' || action === 'back' || action === 'cancel')) {
-    cosBrowser.signInAction(event.sender, action, value);
-  }
+  if (action === 'choose' || action === 'reopen' || action === 'back' || action === 'cancel')
+    for (const browser of activeBrowsers())
+      if (browser.running()) browser.signInAction(event.sender, action, value);
 });
 
 /** Starts the CoS browser when it is the selected browser and stops it when it no longer is. */

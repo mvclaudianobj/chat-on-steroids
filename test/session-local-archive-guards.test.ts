@@ -34,6 +34,7 @@ vi.mock('../src/main/session/input.js', () => ({
   listInputs: async () => fixture.inputs
 }));
 vi.mock('../src/main/session/store.js', () => ({
+  onSessionSlotAuthorityChanged: vi.fn(() => () => undefined),
   getSession: async (id: string) => id === fixture.summary.id ? { ...fixture.summary } : null,
   setSessionArchived: async (_id: string, archived: boolean, guard: (s: Record<string, unknown>) => Promise<string | null>) => {
     if (archived) {

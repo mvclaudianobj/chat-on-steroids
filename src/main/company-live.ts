@@ -6,6 +6,7 @@ import type { SessionEvent, SessionSummary } from '../shared/session.js';
 import { indexedSessions, readRecentEvents, sessionsRoot } from './session/store.js';
 import { getCompany, recordLiveDelegation } from './company-store.js';
 import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { companyChatLinkEligibility, companyChatSourceEligible } from './company-chat-link-eligibility.js';
 
 export const MARKS_CHAT_NAME = /^(marks(?:[1-9]\d?|-(?:coo|cto|cqo|cio|cpo|cko|cco)))\s*[—–-]\s*/i;
 // Real assignments use labels such as [B3-CONT] and [I18N-21484], not only [TAREFA].
@@ -58,11 +59,11 @@ const CANDIDATE_LIMIT=6;
 function seatChats(sessions:readonly SessionSummary[],seat:string):SessionSummary[]{
   // Local archive is an explicit revocation of this chat's current seat candidacy.
   // A chat left in the historical catalog must never reappear as a COO approval owner.
-  return sessions.filter(s=>!s.archivedAt&&s.origin?.kind!=='helper'&&marksChatPrincipal(s.title)===seat)
+  return sessions.filter(s=>companyChatSourceEligible(s)&&marksChatPrincipal(s.title)===seat)
     .sort((a,b)=>b.updatedAt-a.updatedAt||b.startedAt-a.startedAt);
 }
 export function companySeatCandidates(sessions:readonly SessionSummary[],seat:string):SessionSummary[]{
-  return seatChats(sessions,seat).filter(s=>!!s.conversationId).slice(0,CANDIDATE_LIMIT);
+  return seatChats(sessions,seat).filter(s=>companyChatLinkEligibility(s)==='eligible').slice(0,CANDIDATE_LIMIT);
 }
 /**
  * The CEO's confirmation for a seat while it still holds: no chat titled for the seat was started
@@ -75,12 +76,12 @@ function heldConfirmation(company:CompanySnapshot,sessions:readonly SessionSumma
   const confirmed=company.company.seats.includes(seat)?company.confirmedChatBindings?.[seat]:undefined;
   if(!confirmed)return null;
   if(seatChats(sessions,seat).some(s=>s.id!==confirmed.sessionId&&s.startedAt>confirmed.confirmedAt))return null;
-  const session=sessions.find(s=>s.id===confirmed.sessionId&&s.origin?.kind!=='helper');
-  if(session?.archivedAt)return null;
+  const session=sessions.find(s=>s.id===confirmed.sessionId);
+  if(session&&!companyChatSourceEligible(session))return null;
   return {confirmed,session:session?.conversationId?session:undefined};
 }
 export function companyLinkedSessions(company:CompanySnapshot,sessions:readonly SessionSummary[]):Record<string,SessionSummary>{
-  const ordered=[...sessions].filter(s=>s.conversationId&&!s.archivedAt&&s.origin?.kind!=='helper')
+  const ordered=[...sessions].filter(s=>companyChatLinkEligibility(s)==='eligible')
     .sort((a,b)=>b.startedAt-a.startedAt||b.updatedAt-a.updatedAt);
   const byId=new Map(ordered.map(s=>[s.id,s]));
   const result:Record<string,SessionSummary>={};
@@ -153,7 +154,7 @@ export function companyDelegationsFromEvents(session:SessionSummary,events:reado
  * This is needed for historic employee chats whose task was recorded in the title
  * rather than as a "marksN — [TAREFA]" user message in another session. */
 export function companyTaskFromTitle(session:SessionSummary) {
-  if(!session.conversationId || session.origin?.kind==='helper')return null;
+  if(companyChatLinkEligibility(session)!=='eligible')return null;
   const task=TASK.exec(session.title.trim());
   if(!task)return null;
   return {sourceKey:`title:${session.id}`,seat:task[1]!.toLowerCase(),
@@ -178,7 +179,7 @@ export function reconcileCompanyChats():Promise<CompanySnapshot>{
     if(company.demo)return company;
     const root=sessionsRoot();
     if(root!==cachedRoot){messageCache.clear();cachedRoot=root;}
-    const all=(await indexedSessions()).filter(s=>!!s.conversationId && s.origin?.kind!=='helper');
+    const all=(await indexedSessions()).filter(s=>companyChatLinkEligibility(s)==='eligible');
     const linked=companyLinkedSessions(company,all);
     const ordered=[...all].sort((a,b)=>b.updatedAt-a.updatedAt);
     // Always include employee/management chats even when 500+ unrelated sessions

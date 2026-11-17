@@ -1,0 +1,69 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { bindEmbeddedSlotBrowser, rebindEmbeddedSlotBrowser, successorEmbeddedBrowser,
+  clearEmbeddedSlotBrowser, nativeEmbeddedSlotBinding,
+  resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
+import { nativeSlotRequestProof, observeNativeSlotRequest,
+  resetNativeSlotRequestProofsForTests } from '../src/main/slot-request-proof.js';
+
+const browserA = 'aaaaaaaaaaaaaaaa';
+const browserB = 'bbbbbbbbbbbbbbbb';
+
+beforeEach(() => { resetEmbeddedSlotBindingsForTests(); resetNativeSlotRequestProofsForTests(); });
+
+describe('main-owned slot provenance', () => {
+  it('binds a native partition incarnation, and revocation never reinstates its previous epoch', () => {
+    expect(bindEmbeddedSlotBrowser(2, browserA, false)).toBe(false);
+    expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+    const first = nativeEmbeddedSlotBinding(2, browserA)!;
+    expect(first).toMatchObject({ slot: 2, browserId: browserA, bindingEpoch: 1 });
+    expect(bindEmbeddedSlotBrowser(3, browserA, true)).toBe(false);
+    clearEmbeddedSlotBrowser(2);
+    expect(nativeEmbeddedSlotBinding(2, browserA)).toBeNull();
+    expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+    const second = nativeEmbeddedSlotBinding(2, browserA)!;
+    expect(second.bindingEpoch).toBe(2);
+    expect(second.bindingId).not.toBe(first.bindingId);
+  });
+
+  it('invalidates old request proof after native rebind and never lets a different slot adopt a superseded browserId', () => {
+    expect(bindEmbeddedSlotBrowser(1, browserA, true)).toBe(true);
+    const initial = nativeEmbeddedSlotBinding(1, browserA)!;
+    const first = { requestId: 'wfr_reload_slot1', slot: 1 as const, browserId: browserA,
+      conversationId: 'conversation-A', sessionId: 'session-A',
+      bindingId: initial.bindingId, bindingEpoch: initial.bindingEpoch };
+    expect(observeNativeSlotRequest(first)).toBe(true);
+    expect(rebindEmbeddedSlotBrowser(1, browserB, true)).toBe(true);
+    const next = nativeEmbeddedSlotBinding(1, browserB)!;
+    expect(nativeEmbeddedSlotBinding(1, browserA)).toBeNull();
+    expect(next.bindingEpoch).toBe(initial.bindingEpoch + 1);
+    expect(next.bindingId).not.toBe(initial.bindingId);
+    expect(successorEmbeddedBrowser(1, browserA)).toBe(browserB);
+    expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(false);
+    // The same native requestId cannot be reassigned to a different binding epoch.
+    expect(observeNativeSlotRequest({ ...first, browserId: browserB,
+      bindingId: next.bindingId, bindingEpoch: next.bindingEpoch })).toBe(false);
+    expect(nativeSlotRequestProof(first.requestId)).toBeNull();
+    clearEmbeddedSlotBrowser(1);
+    expect(successorEmbeddedBrowser(1, browserA)).toBeNull();
+    expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+  });
+
+  it('does not let the same provider request ID replay from a different slot, session or binding', () => {
+    const a = { requestId: 'wfr_original', slot: 2 as const,
+      browserId: browserA, conversationId: 'conversation-A', sessionId: 'session-A',
+      bindingId: '00000000-0000-4000-8000-000000000001', bindingEpoch: 1 };
+    expect(observeNativeSlotRequest(a)).toBe(true);
+    expect(observeNativeSlotRequest(a)).toBe(true); // Native workflow repeats this ID legitimately.
+    expect(observeNativeSlotRequest({ ...a, slot: 3, browserId: browserB })).toBe(false);
+    expect(nativeSlotRequestProof(a.requestId)).toBeNull(); // Poison, never reassign.
+    expect(observeNativeSlotRequest(a)).toBe(false);
+  });
+
+  it('refuses malformed or user-supplied identity without a main-owned browser witness', () => {
+    const base = { requestId: 'wfr_noprov', slot: 2 as const, browserId: browserB,
+      conversationId: 'conversation-B', sessionId: 'session-B', bindingId: null, bindingEpoch: null };
+    expect(observeNativeSlotRequest({ ...base, bindingId: 'garbage', bindingEpoch: 1 })).toBe(false);
+    expect(nativeSlotRequestProof('wfr_noprov')).toBeNull();
+    expect(observeNativeSlotRequest(base)).toBe(true); // Stored witness alone is NOT endpoint authorization.
+  });
+});

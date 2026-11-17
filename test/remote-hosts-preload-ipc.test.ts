@@ -1,3 +1,4 @@
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: async () => [] }));
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -111,10 +112,11 @@ it('IPC install with remember persists existing legacy profile identity before r
   await writeFile(path.join(dir,'remote-hosts.json'),JSON.stringify([legacy]));
   installHarness.ready=true;
   const api=await ipcApi();
-  const result=await api.remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true});
+  const result=await api.remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true,operationId:'11111111-1111-4111-8111-111111111111'});
   expect(result).toMatchObject({ok:true,data:true});
   expect(installHarness.calls).toEqual(['vault-write','remote-install']);
-  expect(installHarness.install).toHaveBeenCalledWith(expect.objectContaining({id:legacy.id,name:legacy.name}),'fixture-password');
+  expect(installHarness.install).toHaveBeenCalledWith(expect.objectContaining({id:legacy.id,name:legacy.name}),
+    'fixture-password', {}, '11111111-1111-4111-8111-111111111111');
   expect(await listRemoteHosts()).toEqual([legacy]);
 });
 it('does not install an SSH key after MarksPanel proof is lost while saving a remembered password',async()=>{
@@ -125,7 +127,7 @@ it('does not install an SSH key after MarksPanel proof is lost while saving a re
   installHarness.vaultGate=new Promise<void>(resolve=>{release=resolve;});
   const reached=new Promise<void>(resolve=>{entered=resolve;});
   installHarness.vaultReached.mockImplementationOnce(()=>entered());
-  const operation=(await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true});
+  const operation=(await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true,operationId:'11111111-1111-4111-8111-111111111111'});
   await reached;
   installHarness.blocked=true;
   release();
@@ -136,7 +138,7 @@ it('does not install an SSH key after MarksPanel proof is lost while saving a re
 });
 it('IPC install with remember refuses locked Cofre before any remote change',async()=>{
   await writeFile(path.join(dir,'remote-hosts.json'),JSON.stringify([legacy]));
-  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true});
+  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true,operationId:'11111111-1111-4111-8111-111111111111'});
   expect(result).toMatchObject({ok:false});
   expect(installHarness.calls).toEqual([]);
   expect(await listRemoteHosts()).toEqual([legacy]);
@@ -145,14 +147,14 @@ it('IPC install with remember refuses a vault write failure before remote change
   await writeFile(path.join(dir,'remote-hosts.json'),JSON.stringify([legacy]));
   installHarness.ready=true;
   installHarness.writeFails=true;
-  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true});
+  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:true,operationId:'11111111-1111-4111-8111-111111111111'});
   expect(result).toMatchObject({ok:false});
   expect(installHarness.calls).toEqual(['vault-write']);
   expect(await listRemoteHosts()).toEqual([legacy]);
 });
 it('IPC install without remember still permits one-time password with Cofre locked',async()=>{
   await writeFile(path.join(dir,'remote-hosts.json'),JSON.stringify([legacy]));
-  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:false});
+  const result=await (await ipcApi()).remoteHosts('install',{name:legacy.name,password:'fixture-password',remember:false,operationId:'11111111-1111-4111-8111-111111111111'});
   expect(result).toMatchObject({ok:true,data:true});
   expect(installHarness.calls).toEqual(['remote-install']);
   expect(await listRemoteHosts()).toEqual([legacy]);

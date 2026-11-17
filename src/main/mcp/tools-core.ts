@@ -30,7 +30,7 @@ import { z } from 'zod';
 import { DEFAULT_READ_BYTES, MAX_READ_BYTES, formatBytes } from '../fsops.js';
 import { BinaryReadError, listDirectoryLevel, readTextFile, statInfo, walkFiles } from '../codex/read-backend.js';
 import { fsForRoot, localFs, type ProjectFs } from '../remote/project-fs.js';
-import { remoteCommand, sshArgs, sshProgram } from '../remote/ssh.js';
+import { remoteCommand, resolveRemoteEndpoint, sshArgs, sshProgram } from '../remote/ssh.js';
 import os from 'node:os';
 import {
   VIEW_IMAGE_DESCRIPTION,
@@ -219,7 +219,7 @@ const unifiedExecOutputSchema = z
       .number()
       .optional()
       .describe('Session ID while running.'),
-    completed_session_id: z.number().optional().describe('Use as write_stdin session_id to reread completed output.'),
+    completed_session_id: z.number().optional().describe('Session identifier for a completed command; accepted by write_stdin.'),
     expected_exit: z.boolean().optional().describe('Non-zero exit is an expected result, not a failure.'),
     output_replayed: z.boolean().optional().describe('Retained output; command was not run again.'),
     original_token_count: z.number().optional().describe('Approximate token count before output truncation.'),
@@ -276,7 +276,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
   registerBrainTools(reg, brainAudience);
   if (exposedCaps.command) reg.register('remote_exec', toolDeclaration('remote_exec', () => ({
     title: 'Run command on named SSH host',
-    description: 'Execute a command on a saved SSH profile. The app displays the exact host and command for approval before execution. Output and time are bounded.',
+    description: 'Executes a command through a saved SSH profile. The approval view contains the host and command. Output size and execution time are bounded.',
     inputSchema: z.object({ name: z.string().min(1).max(80), command: z.string().min(1).max(8192) }).strict(),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
   })), async ({ name, command }) => guard('remote_exec', async () => {
@@ -356,15 +356,15 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
   const virtualRoots = ctx.roots.map((root) => `/${root.name}`);
   const readPathDescription =
     virtualRoots.length > 0
-      ? `Paths inside the live approved roots: ${virtualRoots.join(', ')}. A root is an approved folder, usually a parent of the project rather than the project itself, so name every folder between the root and the file — the same path exec_command takes as workdir. Reading a root lists it one level deep. ` +
-        'Absolute native paths copied from command output are also accepted when they resolve inside one of these roots; globs work in either spelling.'
-      : 'Paths require an approved virtual root in the form /<root>/...; no root is currently approved. Globs are supported after a root is approved.';
+      ? `Paths inside the live approved roots: ${virtualRoots.join(', ')}. A root may be a parent of the project and its workdir; paths include intermediate folders between a root and a file. A root listing contains one directory level. ` +
+        'Absolute native paths are also accepted when they resolve inside an approved root; glob patterns work with either path form.'
+      : 'Paths use approved virtual roots in the form /<root>/...; no root is currently approved. Glob patterns are supported within approved roots.';
 
   // The vault never returns a value to the model: the main process applies it to an
   // administrator-configured exact HTTPS origin only after a live per-chat approval.
   if (exposedCaps.command) reg.register('vault_use', toolDeclaration('vault_use', () => ({
     title: 'Use a named secret',
-    description: 'Send an authenticated request with a named vault secret, without receiving its value. The app asks the person to approve once or until this chat session ends. The HTTP host is fixed by the administrator, not by this tool. Returns only HTTP status and a generic [secret:name] receipt.',
+    description: 'Sends an authenticated request using a named vault secret without returning its value. Approval is scoped to one operation or the current chat session. The HTTP host is administrator-configured. The result contains the HTTP status and a generic [secret:name] receipt.',
     inputSchema: z.object({ name: z.string().min(1).max(80), path: z.string().max(300).default('/'), method: z.enum(['GET','POST']).default('GET') }).strict(),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   })), async ({ name, path: requestPath, method }) => guard('vault_use', async () => {
@@ -408,12 +408,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
       toolDeclaration('read', () => ({
         title: 'Read files and folders',
         description:
-          'Read what is at one or more paths. A folder is listed one level deep, a text file comes back as numbered lines, ' +
-          'a PNG/JPEG/GIF/WebP comes back as an image, and anything else returns its metadata and why it was not decoded. ' +
-          'Paths may contain * ? and ** and are expanded here. Every result starts with a header giving size, timestamps and line count. ' +
-          `The line-number prefix is display metadata, not file content — strip it before quoting text into apply_patch. ` +
-          `start_line/end_line apply to every file the call resolves to; a path may instead carry its own range as path:12-40 or path:12, so several ranges of one file fit in one call. A typical 1,500-line source file fits in the default read: do not pre-paginate it. ` +
-          `Batch related paths in one call; only continue from a line when the returned header says more lines follow. Text is bounded at about ${formatBytes(MAX_READ_BYTES)}; images have a separate ${MAX_READ_IMAGES}-image, ${formatBytes(MAX_READ_IMAGE_BYTES)} base64 budget and view_image's per-file validation.`,
+          'Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response. Text is bounded at about ' + formatBytes(MAX_READ_BYTES) + '; images have a separate ' + MAX_READ_IMAGES + '-image, ' + formatBytes(MAX_READ_IMAGE_BYTES) + ' base64 budget and view_image per-file validation.',
         inputSchema: z
           .object({
             paths: z
@@ -423,10 +418,10 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
               .describe(readPathDescription),
             start_line: lineNumberArg
               .optional()
-              .describe('First line, 1-based. Applied to every file the call reads, so prefer one path when the range is file-specific.'),
+              .describe('First line, 1-based, applied to every file in the request.'),
             end_line: lineNumberArg
               .optional()
-              .describe('Last line, inclusive. Applied to every file the call reads, so prefer one path when the range is file-specific.'),
+              .describe('Last line, inclusive, applied to every file in the request.'),
             max_bytes: z
               .number()
               .int()
@@ -434,7 +429,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
               .max(MAX_READ_BYTES)
               .optional()
               .describe(
-                `Per-text-file payload cap. Default ${formatBytes(DEFAULT_READ_BYTES)}; maximum ${formatBytes(MAX_READ_BYTES)}. Omit it for ordinary source files.`
+                `Optional per-text-file payload cap. Default ${formatBytes(DEFAULT_READ_BYTES)}; maximum ${formatBytes(MAX_READ_BYTES)}.`
               )
           })
           .strict(),
@@ -607,14 +602,13 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
     reg.register(
       'save_image',
       toolDeclaration('save_image', () => ({
-        description: 'Save the original file of an image ChatGPT generated in this chat (not a screenshot or preview) to a new file in an approved folder. ' +
-          'Never replaces an existing file. The chat must be open in the browser with the image on its page.',
+        description: 'Saves the original file of an image generated by ChatGPT in this chat, excluding screenshots and previews, to a new file in an approved folder. Existing files are not replaced. The chat page containing the image is required.',
         inputSchema: z
           .object({
             path: z.string().describe('New file path in an approved folder, for example /workspace/images/logo.png. Without an extension the image\'s own (.png, .jpg or .webp) is added.'),
             // A number, not a name: ChatGPT fills a string here with the picture's `file_…` id and then
             // fails the call internally before it reaches the app (measured live 2026-10-05).
-            nth: z.number().int().min(1).max(100).optional().describe('Which image, counting back from the newest generated in this chat: 1 (the default) is the latest, 2 the one before, and so on.')
+            nth: z.number().int().min(1).max(100).optional().describe('Image index counted backward from the newest image generated in this chat; 1 is the latest.')
           })
           .strict()
       })),
@@ -684,7 +678,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
       toolDeclaration('find', () => ({
         title: 'Find files or text',
         description:
-          'Find files by name, or find text inside files, without running a command. ' +
+          'Searches for files by name or text inside files without running a command. ' +
           `Content matches come back as path:line: text; files over ${formatBytes(MAX_CONTENT_FILE_BYTES)} are skipped rather than loaded into search. ` +
           'Build and dependency folders are skipped unless you pass your own exclude list.',
         inputSchema: z
@@ -703,7 +697,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
               .array(excludeFolderPattern)
               .max(50)
               .optional()
-              .describe('Folder names to skip; trailing * is a prefix match. Replaces the defaults — pass [] to search everywhere.'),
+              .describe('Folder names to skip; trailing * is a prefix match. The supplied list replaces the defaults; an empty list disables exclusions.'),
             case_sensitive: z.boolean().optional().describe('Default false.'),
             regex: z.boolean().optional().describe('Content mode only: treat query as a regex. Default false.'),
             max_results: z.number().int().min(1).max(500).optional().describe('Default 50.')
@@ -1105,8 +1099,9 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
             const ripgrep = server ? null : locateRipgrep();
             // A server command is one ssh connection of its own; the folder and login shell are
             // set up on the server by `remoteCommand`, so the local side only needs somewhere to run.
-            const executionCommand = server
-              ? [sshProgram(), ...sshArgs(server, [(input.tty ?? DEFAULT_TTY) ? '-tt' : '-T'], [remoteCommand(dir.real, boundCommand)])]
+            const executionRemote = server ? await resolveRemoteEndpoint(server) : null;
+            const executionCommand = executionRemote
+              ? [sshProgram(), ...sshArgs(executionRemote, [(input.tty ?? DEFAULT_TTY) ? '-tt' : '-T'], [remoteCommand(dir.real, boundCommand)])]
               : deriveExecArgs(shell,
                 withPosixPathPrefix(boundCommand, shell.shellType, ripgrep ? nodePath.dirname(ripgrep) : null), useLoginShell);
             await validatedWorkspace();
@@ -1328,7 +1323,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
   }
   if (reg.ctx.exposedFinishTool ?? getConfig().ui.finishTool === true) {
     reg.register('session_finish', toolDeclaration('session_finish', () => ({
-      description: 'Only when explicitly requested by a user prompt, with any model. Call near actual completion, after implementing the requested work. Receives queued instructions; complete and verify them before calling again. Do not use for progress updates or queue collection. While HELD with no work remaining, call to wait. Each call waits at most 25 seconds.',
+      description: 'Session completion control for user-requested finish holds. The request includes a completion summary; queued instructions are delivered with the result. A held session can remain open for up to 25 seconds per call.',
       inputSchema: z.object({ summary: z.string().min(1).max(1000) }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
     })), async ({ summary }) => {
@@ -1349,7 +1344,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
   // `read`, offered only while a reading permission is on.
   if (exposedCaps.read || exposedCaps.browse || exposedCaps.metadata) reg.register('usage', toolDeclaration('usage', () => ({
     title: 'Usage and limits',
-    description: 'Only when the user asks about their usage, limits or quota. Read-only: ChatGPT\'s and Codex\'s reported limits, and tokens counted from Codex\'s and Claude Code\'s local logs, each with source and age. Report missing figures as not reported; never estimate.',
+    description: 'Read-only usage and quota information. Includes reported ChatGPT and Codex limits, plus token counts from local Codex and Claude Code logs. Each figure includes its source and age; unavailable figures are identified as not reported.',
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   })), async () => guard('usage', async () => {
@@ -1387,42 +1382,40 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
     toolDeclaration('agents', () => ({
       title: 'Multi-agent run',
       description:
-        'Runs ChatGPT workers. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
-        'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-        'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
+        'Coordinates ChatGPT worker runs through spawn, message, status and finish actions. Sleeping workers are eligible for message-based revival. Results include worker status and reports.',
       inputSchema: z.object({
-        action: z.enum(['spawn', 'message', 'status', 'finish']).describe('What to do.'),
-        run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
+        action: z.enum(['spawn', 'message', 'status', 'finish']).describe('Worker action: spawn, message, status or finish.'),
+        run_id: z.string().uuid().optional().describe('Worker family identifier returned by status; scoped to the current caller.'),
         context: z
           .string()
           .max(4000)
           .optional()
           .describe(
-            'spawn: shared instructions prepended to every task, e.g. repo, conventions, edit limits and validation.'
+            'spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.'
           ),
         workers: z
           .array(
             z.object({
-              label: z.string().max(60).optional().describe('Name its job in 1-3 words, e.g. "Tests"; shown to the user.'),
+              label: z.string().max(60).optional().describe('Short worker role label, shown to the user.'),
               task: z
                 .string()
                 .min(1)
                 .max(4000)
                 .describe(
-                  'This worker\'s job: objective, relevant files, constraints and expected handoff.'
+                  'Worker task objective, scope, files, constraints and expected handoff.'
                 ),
               model: z
                 .string()
                 .max(80)
                 .optional()
                 .describe(
-                  'Only for a model the user asked for; app settings supply the default. An exact account-observed model id or provider alias. Invalid overrides return observed ids before opening; the browser checks availability before Send.'
+                  'Optional exact model id or provider alias; app settings supply the default.'
                 ),
               reasoning_effort: z
                 .enum(REASONING_EFFORTS)
                 .optional()
                 .describe(
-                  'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
+                  'Optional reasoning effort; app settings supply the default. This field does not select a model.'
                 ),
               temporary_chat: z.boolean().optional().describe('A temporary ChatGPT chat has no provider history.')
             }).strict()
@@ -1431,42 +1424,42 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           .max(8)
           .optional()
           .describe(
-            'spawn: fresh workers; status lists sleeping workers that message can revive instead.'
+            'spawn: new worker definitions. Status includes sleeping workers eligible for revival.'
           ),
         messages: z
           .array(
             z.object({
-              to: z.string().min(1).max(40).describe('Recipient.'),
-              text: z.string().min(1).max(4000).describe('What to say.'),
-              label: z.string().trim().min(1).max(60).optional().describe('New job name when waking.')
+              to: z.string().min(1).max(40).describe('Worker recipient identifier.'),
+              text: z.string().min(1).max(4000).describe('Message content.'),
+              label: z.string().trim().min(1).max(60).optional().describe('Label for revived worker.')
             }).strict()
           )
           .min(1)
           .max(16)
           .optional()
           .describe(
-            'message: atomic batch for several recipients in one call.'
+            'message: atomic batch of messages for multiple recipients.'
           ),
         to: z
           .string()
           .min(1)
           .max(40)
           .optional()
-          .describe('message: one recipient; messaging a sleeping worker wakes it.'),
+          .describe('message: one worker recipient; sleeping workers are revived on message.'),
         target_run_id: z
           .string()
           .min(1)
           .max(36)
           .optional()
-          .describe('message: existing prime run id; prime-only, no worker/status access.'),
-        text: z.string().min(1).max(4000).optional().describe('message: what to say.'),
+          .describe('message: existing prime run identifier, available to prime callers.'),
+        text: z.string().min(1).max(4000).optional().describe('message: message content.'),
         result: z
           .string()
           .min(1)
           .max(4000)
           .optional()
           .describe(
-            'finish: factual handoff under RESULT / CHANGES / VALIDATION / BLOCKERS.'
+            'finish: worker report, conventionally organized as RESULT / CHANGES / VALIDATION / BLOCKERS.'
           )
       })
       .superRefine((input, ctx) => {

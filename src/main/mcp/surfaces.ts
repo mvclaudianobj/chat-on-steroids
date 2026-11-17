@@ -100,16 +100,10 @@ const CORE: SurfaceDefinition = {
   id: 'core',
   serverName: 'chat-on-steroids-core',
   connectorName: `${CONNECTOR_BRAND} Core`,
-  description:
-    'Read and edit code and text files on this computer, and run commands in a real terminal. ' +
-    'Use for: opening and reading files, searching a repository, applying patches, creating, renaming and deleting files, ' +
-    'running builds, tests, linters, git, npm and shell commands, continuing long-running or interactive terminal sessions, ' +
-    'and saving images and files ChatGPT generates onto this computer. ' +
-    'Also displays task plans and — when the user has ' +
-    'enabled it — spawns and coordinates worker agents, subagents or a parallel swarm across several ChatGPT conversations.',
+  description: 'Local files, repository search, patch editing, terminal commands, retained command sessions, generated-file export, task plans and optional worker coordination.',
   cardSummary: 'Files, patches and terminal.',
   required: true,
-  tools: ['read', 'view_image', 'find', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'vault_use', 'memory_search', 'memory_save', 'remote_exec', 'chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'exec']
+  tools: ['read', 'view_image', 'find', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'vault_use', 'memory_search', 'memory_save', 'remote_exec', 'chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'linux_observe', 'linux_act', 'exec']
 };
 
 /**
@@ -126,15 +120,11 @@ const DESKTOP: SurfaceDefinition = {
   id: 'desktop',
   serverName: 'chat-on-steroids-desktop',
   connectorName: `${CONNECTOR_BRAND} Desktop`,
-  description:
-    'Control browser tabs in the background and this computer desktop, including its clipboard. ' +
-    'Attach existing Chrome/Edge/Brave tabs or open new tabs; inspect DOM refs, page screenshots, JavaScript, console errors and network requests; click, fill forms and navigate without foreground activation. ' +
-    'Use for: listing and launching apps, taking background window screenshots, reading what is on screen, listing and finding windows, inspecting buttons, fields and other UI controls, ' +
-    'clicking, typing, pressing keys, scrolling and dragging in native applications, ' +
-    'and reading the clipboard or copying and pasting text between programs.',
+  description: 'Background browser tabs, DOM snapshots, screenshots, console and network diagnostics, native desktop observation and input, application windows and clipboard access. Linux physical tools are conditionally exposed with Linux Desktop and live Screen or Control permissions.',
   cardSummary: 'Browser and desktop apps.',
   required: false,
-  tools: [...BROWSER_TOOLS, ...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'observe', 'computer', 'exec']
+  tools: [...BROWSER_TOOLS, ...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard',
+    'observe', 'computer', 'linux_observe', 'linux_act', 'linux_open', 'exec']
 };
 
 const PLUGINS: SurfaceDefinition = {
@@ -178,7 +168,7 @@ export function liveConnectorName(id: SurfaceId): string {
 /** Platform/capability projection used by setup; each registrar enforces the same split. */
 export function desktopToolNames(caps: Capabilities, platform: NodeJS.Platform = process.platform): string[] {
   const browser = [...(caps.screen ? BROWSER_READ_TOOLS : []), ...(caps.control ? BROWSER_WRITE_TOOLS : [])];
-  if (platform === 'linux') return [...browser, ...(getConfig().ui.linuxDesktopEnabled === true ? [...(caps.screen ? ['linux_observe'] : []), ...(caps.control ? ['linux_act'] : [])] : []), ...(caps.clipboardRead ? ['read_clipboard'] : []), ...(caps.clipboardWrite ? ['write_clipboard'] : [])];
+  if (platform === 'linux') return [...browser, ...(getConfig().ui.linuxDesktopEnabled === true ? [...(caps.screen ? ['linux_observe'] : []), ...(caps.screen && caps.control ? ['linux_act', 'linux_open'] : [])] : []), ...(caps.clipboardRead ? ['read_clipboard'] : []), ...(caps.clipboardWrite ? ['write_clipboard'] : [])];
   if (!desktopAutomationSupported(platform)) return browser;
   if (platform !== 'win32') return [...browser, ...(caps.screen ? ['observe'] : []), ...(caps.control || caps.clipboardRead || caps.clipboardWrite ? ['computer'] : [])];
   return [

@@ -14,6 +14,32 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.52.2': {
+    lead: () => t("Project resume can recover without deleting your own text."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Restore Project drafts safely"), text: () => t("Compact & Resume clears the exact first message restored by a Project home, up to 3 times. Text you added stays untouched, and resume stops safely.") },
+      { icon: 'i-check-circle', title: () => t("Close a stuck rescue"), text: () => t("A rescue without proof of sending can block compaction. Only your click and native confirmation can safely close that rescue.") },
+      { icon: 'i-folder', title: () => t("Archive migrated source"), text: () => t("Select migrated source chats in a batch: your click and native confirmation archive them with idle or finished workers and safely handle old pending messages. Active workers block this; archives follow 30-day retention.") }
+    ]
+  },
+  '2.1.53.1': {
+    lead: () => t("Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Compact & Resume in Projects"), text: () => t("It works in a Project that already holds chats started through the app.") },
+      { icon: 'i-agents', title: () => t("Goal chats keep going"), text: () => t("A Goal chat no longer stops for good after a Continue that failed.") },
+      { icon: 'i-lock', title: () => t("Safer saves over SSH"), text: () => t("If a save fails, your original file stays as it was.") },
+      { icon: 'i-chat', title: () => t("Write mid-answer in any language"), text: () => t("A message sent while ChatGPT is answering now goes out on pages in every language.") }
+    ]
+  },
+  '2.1.51': {
+    lead: () => t("Steps for you, a limit on busy chats, and Telegram notifications."),
+    highlights: [
+      { icon: 'i-terminal', title: () => t("Steps for you"), text: () => t("When ChatGPT needs something only you can do, it hands you the step. You run it and mark it done.") },
+      { icon: 'i-agents', title: () => t("A limit on busy chats"), text: () => t("Choose how many chats may work at once. Your own messages always go out.") },
+      { icon: 'i-phone', title: () => t("Telegram notifications"), text: () => t("Link your own bot to get a message when a chat finishes or needs you, and stop or pause it from your phone.") },
+      { icon: 'i-stop', title: () => t("Stop works all the way"), text: () => t("After a Stop, a chat no longer stays busy, and your next message goes out.") }
+    ]
+  },
   '2.1.52.1': {
     lead: () => t("Project recovery, safer approvals, clearer diagnostics and local models."),
     highlights: [
@@ -185,7 +211,7 @@ const RELEASES: Readonly<Record<string, Release>> = {
       { icon: 'i-lock', title: () => t("Company confirmed seats"), text: () => t("Confirm each seat and chat for COO approvals; read_file, secrets and disasters stay with the CEO.") },
       { icon: 'i-image', title: () => t("Paste clipboard images"), text: () => t("Paste an image with Ctrl+V or the menu, including alongside text.") },
       { icon: 'i-camera', title: () => t("Capture screen"), text: () => t("Screen capture is available only on Linux X11.") },
-      { icon: 'i-monitor', title: () => t("Linux X11 screen and input"), text: () => t("Native screen and input work only on Linux X11; Wayland is unavailable without its portal backend.") },
+      { icon: 'i-monitor', title: () => t("Linux X11 screen capture"), text: () => t("Composer screenshots are available on Linux X11; physical mouse and keyboard input are disabled.") },
       { icon: 'i-chat', title: () => t("Jarvis speech controls"), text: () => t("Listen uses the speech queue; typed questions and chat switches do not cut off playback.") },
       { icon: 'i-search', title: () => t("Brain automatic memories"), text: () => t("Opt-in capture avoids sensitive information and respects daily limits.") },
       { icon: 'i-lock', title: () => t("Recover saved SSH hosts"), text: () => t("Confirm host removal, undo it and preserve the original identity.") },

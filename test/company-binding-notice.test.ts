@@ -24,7 +24,7 @@ function snapshot(): CompanySnapshot {
   return data;
 }
 
-async function mount(data: CompanySnapshot, offers: unknown[] = []) {
+async function mount(data: CompanySnapshot, offers: unknown[] = [], archivedOffers: unknown[] = []) {
   dom = new JSDOM(readFileSync('src/renderer/index.html', 'utf8'), { url: 'https://company.test/' });
   const w = dom.window;
   for (const name of ['window', 'document', 'Node', 'Element', 'HTMLElement', 'HTMLButtonElement', 'HTMLDialogElement', 'MutationObserver', 'localStorage'] as const)
@@ -33,6 +33,7 @@ async function mount(data: CompanySnapshot, offers: unknown[] = []) {
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   const company = vi.fn(async (_request: { action: string }) => ({ ok: true as const, data }));
   const api = { company, companyResumeSeatOffers: async () => ({ ok: true as const, data: offers }),
+    companyMigratedArchiveOffers: async () => ({ ok: true as const, data: archivedOffers }),
     companyObserve: async () => ({ ok: false as const, error: 'none' }), onCompanyChanged: () => () => undefined,
     onSwarmChanged: () => () => undefined, onSessionChanged: () => () => undefined, archiveFinishedWorkers: vi.fn() };
   const { initCompanyUi } = await import('../src/renderer/company-ui.js');
@@ -66,6 +67,41 @@ it('shows how many seats lack a confirmed link and opens the exact pairs to conf
   confirmAll.click();
   await vi.waitFor(() => expect(company).toHaveBeenCalledWith({ action: 'confirmChatBindings',
     payload: { entries: [{ seat: 'marks2', sessionId: 'session-b', conversationId: CHAT_B }] } }));
+});
+
+it('renders a separate checkbox per eligible migrated source, outbox decision and disabled busy family', async () => {
+  const base = {
+    sourceSessionId: CHAT_A, sourceConversationId: 'chat-a', sourceTitle: 'Edith A',
+    contextTokens: 1_200_000, autoTokens: 300_000, sourceUpdatedAt: 12,
+    destinationSessionId: CHAT_B, destinationConversationId: 'chat-b', destinationTitle: 'Edith B',
+    firstAnswerMessageId: 'proved-first-B', token: 'rescue-token', stage: 'answered', projectId: null,
+    workers: [{ id: 'worker-1', state: 'finished', runId: 'r', conversationId: 'w', pending: 0,
+      awaitingAck: 0, completedReportId: 'ack', completedReportAckedAt: 10 }],
+    outbox: [{ id: CHAT_C, state: 'queued', preview: 'Tarefa de loop ainda pendente',
+      canDiscard: true, canMove: true }],
+    principals: ['marks2'], blockers: [], family: true
+  };
+  const { w, company } = await mount(snapshot(), [], [
+    base, { ...base, sourceSessionId: '44444444-4444-4444-8444-444444444444',
+      sourceTitle: 'CTO still busy', blockers: [{ kind: 'worker', workerId: 'worker-2' }] }
+  ]);
+  const section = w.document.getElementById('companyMigratedArchives')!;
+  expect(section).not.toBeNull();
+  const checks = section.querySelectorAll<HTMLInputElement>('input[data-migrated-source]');
+  expect(checks).toHaveLength(2);
+  expect(checks[0]!.disabled).toBe(false);
+  expect(checks[1]!.disabled).toBe(true);
+  expect(section.textContent).toContain('First answer proven');
+  expect(section.textContent).toContain('Tarefa de loop ainda pendente');
+  const chooser = section.querySelector<HTMLSelectElement>('select[data-migrated-input]')!;
+  expect([...chooser.options].map(option => option.value)).toEqual(['keep', 'discard', 'move']);
+  expect(chooser.value).toBe('keep');
+  const original = company.mock.calls.length;
+  section.querySelector<HTMLButtonElement>('button[data-archive-migrated]')!.click();
+  expect(company).toHaveBeenCalledTimes(original); // UI has no archive click handler.
+  const preload = readFileSync('src/preload/index.ts', 'utf8');
+  expect(preload).toContain('#companyMigratedArchives button[data-archive-migrated]');
+  expect(preload).toContain('if (!event.isTrusted) return;');
 });
 
 it('marks every seat card with its link status and hides the notice once all are confirmed', async () => {

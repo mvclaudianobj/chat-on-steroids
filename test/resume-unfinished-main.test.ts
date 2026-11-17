@@ -11,6 +11,8 @@ const fake=vi.hoisted(()=>({
   cancels:vi.fn(async()=>true),
   replaces:vi.fn(async()=> 'new-ticket'),
   adopts:vi.fn(async()=>true),
+  savedBrief:vi.fn(async():Promise<string|null>=> 'saved handoff text'),
+  summaryUsable:vi.fn(async()=> true),
   queues:vi.fn(()=>({id:'queued'})),
   wake:vi.fn()
 }));
@@ -32,7 +34,9 @@ vi.mock('../src/main/bridge.js',()=>({
 }));
 vi.mock('../src/main/session/continuation.js',()=>({
   continuationForSession:(id:string)=>fake.continuations.get(id)??null,
-  accountMigrationContinuationForSession:()=>null
+  accountMigrationContinuationForSession:()=>null,
+  savedBriefForNewChat:fake.savedBrief,
+  savedSummaryUsable:fake.summaryUsable
 }));
 vi.mock('../src/main/recovery-coordinator.js',()=>({localRecoveryBrief:async()=> 'durable local brief'}));
 vi.mock('../src/main/browser-wake.js',()=>({wakeBrowserWork:fake.wake}));
@@ -84,13 +88,14 @@ describe('startup recovery main-process fences',()=>{
     expect(fake.retries).toHaveBeenCalledOnce();
     expect(open).not.toHaveBeenCalled();
   });
-  it('recreates only a provably unsent continuation from a local brief',async()=>{
+  it('recreates only a provably unsent continuation from its exact saved brief',async()=>{
     fake.jobs.set(id,{stage:'failed',canRetry:true,destinationSend:{state:'not-attempted'}});
     fake.continuations.set(id,{token:'saved-token',from:id,to:null,state:'awaiting-chat',handoffId:'brief',destinationSend:{state:'not-attempted'}});
     const open=vi.fn(async()=>undefined);
     await resumeUnfinishedOne(id,'recreate',open);
     expect(fake.cancels).toHaveBeenCalledWith(id,{token:'saved-token',from:id});
-    expect(fake.replaces).toHaveBeenCalledWith(id,id,'durable local brief',null);
+    expect(fake.savedBrief).toHaveBeenCalledWith(id,'brief');
+    expect(fake.replaces).toHaveBeenCalledWith(id,id,'saved handoff text',null);
     expect(open).not.toHaveBeenCalled();
     fake.continuations.set(id,{token:'changed',from:id,to:'other-destination',state:'claimed',handoffId:'brief',destinationSend:{state:'sent'}});
     fake.jobs.set(id,{stage:'failed',canRetry:false,destinationSend:{state:'not-attempted'}});
@@ -98,5 +103,27 @@ describe('startup recovery main-process fences',()=>{
     await expect(resumeUnfinishedOne(id,'recreate',open)).rejects.toThrow(/safely recreated/);
     expect(fake.cancels).not.toHaveBeenCalled();
     expect(fake.replaces).not.toHaveBeenCalled();
+  });
+  it('does not cancel an open ticket when its saved handoff is no longer fresh',async()=>{
+    fake.jobs.set(id,{stage:'opening',canRetry:false,destinationSend:{state:'not-attempted'}});
+    fake.continuations.set(id,{token:'saved-token',from:id,to:null,state:'awaiting-chat',handoffId:'brief',destinationSend:{state:'not-attempted'}});
+    fake.savedBrief.mockResolvedValueOnce(null);
+    await expect(resumeUnfinishedOne(id,'recreate',async()=>undefined)).rejects.toThrow(/no longer safe to reuse/i);
+    expect(fake.cancels).not.toHaveBeenCalled();
+    expect(fake.replaces).not.toHaveBeenCalled();
+  });
+  it('does not open a new chat if the saved handoff becomes stale after ticket cancellation',async()=>{
+    fake.jobs.set(id,{stage:'opening',canRetry:false,destinationSend:{state:'not-attempted'}});
+    fake.continuations.set(id,{token:'saved-token',from:id,to:null,state:'awaiting-chat',handoffId:'brief',destinationSend:{state:'not-attempted'}});
+    fake.summaryUsable.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    fake.savedBrief.mockImplementationOnce(async()=>await fake.summaryUsable()?'saved handoff text':null);
+    expect((await unfinishedAtStartup())[0]).toMatchObject({ recreate: true, reason: 'resume-pending' });
+    const open=vi.fn(async()=>undefined);
+    await expect(resumeUnfinishedOne(id,'recreate',open)).rejects.toThrow(/became stale/i);
+    expect(fake.savedBrief).toHaveBeenCalledWith(id,'brief');
+    expect(fake.summaryUsable).toHaveBeenCalledTimes(3);
+    expect(fake.cancels).toHaveBeenCalledOnce();
+    expect(fake.replaces).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
   });
 });

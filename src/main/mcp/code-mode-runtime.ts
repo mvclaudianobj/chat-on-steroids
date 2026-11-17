@@ -12,7 +12,7 @@ export const CODE_MODE_LIMITS = Object.freeze({
   textBytes: 40_000, images: 4, activeRuns: 4
 });
 export const codeModeSchema = z.object({ code: z.string().min(1).max(CODE_MODE_LIMITS.codeChars)
-  .describe('Raw JavaScript source with top-level await. Emit results with text(...) or image(...).') }).strict();
+  .describe('Raw JavaScript source with top-level await. The runtime can return text and image content.') }).strict();
 export type CodeModeTool = { name: string; description: string };
 export type CodeModeOptions = { windowsDesktop?: boolean; surface?: import('./surfaces.js').SurfaceId };
 const requireRuntime = createRequire(typeof __filename === 'string' ? __filename : import.meta.url);

@@ -18,6 +18,8 @@ export const APPROVAL_TEXTS = [APPROVAL_WAITING_TEXT, APPROVAL_ANSWERED_TEXT] as
 
 /** ChatGPT's approval card as the app shows it, with the last answer the person gave there. */
 export interface ApprovalCardView {
+  /** False when the owning local session ended; keep the card visible but do not offer decisions. */
+  actionable?: boolean;
   /** Main-process veto: open the original ChatGPT card; no app/auto Allow. */
   suspicious?: boolean;
   suspiciousReason?: string;
@@ -29,16 +31,34 @@ export interface ApprovalCardView {
   /** Exact card already had a human Allow: never present a second Allow after UI remount. */
   humanConsentFiled?: boolean;
   id: string;
+  /** Optional provider-owned request ID. A missing ID never proves ownership;
+   * native CEO consent instead fences the exact live browser cardId and node. */
+  nativeRequestId?: string;
+  /** Exact native approval's structured identity, not its descriptive lines. */
+  structuredTool?: {connector:string;tool:string;action?:string;command?:string;argsDigest?:string};
   lines: string[];
   allow: boolean;
+  /** Native page's real Allow button state. Undefined means not observed, never disabled. */
+  /** null = native button could not be identified, not provider-disabled. */
+  allowEnabled?: boolean | null;
   /** Page-supplied complete, bounded raw words; never render or persist without redaction. */
   raw?: string;
   complete?: boolean;
+  /** False means a visible provider surface was captured but its approval layout is unknown. */
+  recognized?: boolean;
+  surfaceKind?: 'tool-approval' | 'second-step' | 'data-sharing' | 'unknown';
   /** Human Allow already filed for this unresolved consent episode. */
   awaitingConfirmation?: boolean;
-  answer: { choice: 'allow' | 'deny'; outcome: 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | null } | null;
+  answer: { choice: 'allow' | 'deny'; outcome: 'clicked' | 'dismissed' | 'allowed' | 'waiting-second-step' | 'needs-ceo' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | null } | null;
   /** Approve-until-confirmed progress: the same approval is being re-applied to an identical card. */
   retry?: { attempt: number; max: number; state: 'retrying' | 'confirmed' | 'failed' };
+}
+
+/** One visible provider approval in the central Approvals page. Raw text never crosses IPC. */
+export interface ApprovalInboxEntry {
+  conversationId: string;
+  sessionId: string | null;
+  card: ApprovalCardView;
 }
 
 /** A CEO/held notice target projected from the existing approval wait ledger. */

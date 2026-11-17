@@ -6,7 +6,8 @@ import { isReservedCompanyHostName, RESERVED_HOST_NAME_MESSAGE, LEGACY_HOST_NAME
 import { askConfirm, askFields } from './ask-dialog.js';
 import { createDecisionModal, presentDecisionModal } from './decision-modal.js';
 
-interface Host { id: string; name: string; type: string; host: string; port: number; user: string }
+interface Host { id: string; name: string; type: string; host: string; port: number; user: string;
+  internalHost?: string; preferredAddress?: 'internal' | 'external' }
 interface RemovedHost { profile: Host; removedAt: number }
 interface HostImpact { profile: Host; projects: number; passwordSaved: boolean | null }
 interface Reply { ok: boolean; data?: unknown; error?: string }
@@ -48,6 +49,36 @@ export function initRemoteHostsUi(api: AppApi): void {
   let editingHostId: string | null = null;
   let editingHost: Host | null = null;
   let busy = false;
+  let shownTab = false;
+  let installingHost: Host | null = null;
+  let installCancelled = false;
+  let installOperationId: string | null = null;
+  let deadlineTimer: ReturnType<typeof setInterval> | null = null;
+  let operationDeadlineAt: number | null = null;
+  const operationState = root.querySelector<HTMLElement>('#remoteOperationState');
+  const operationDeadline = root.querySelector<HTMLElement>('#remoteOperationDeadline');
+  const cancelOperation = root.querySelector<HTMLButtonElement>('#remoteOperationCancel');
+  function status(value: string): void {
+    if (operationState) operationState.textContent = t(value);
+    if (cancelOperation) cancelOperation.hidden = !installingHost;
+  }
+  function clearDeadline(): void {
+    if (deadlineTimer) clearInterval(deadlineTimer);
+    deadlineTimer = null; operationDeadlineAt = null;
+    if (operationDeadline) operationDeadline.textContent = '';
+  }
+  function showDeadline(deadlineAt?: number): void {
+    clearDeadline();
+    if (!deadlineAt || !Number.isFinite(deadlineAt)) return;
+    operationDeadlineAt = deadlineAt;
+    const paint = (): void => {
+      if (!operationDeadlineAt || !operationDeadline) return;
+      const remaining = Math.max(0, Math.ceil((operationDeadlineAt - Date.now()) / 1000));
+      operationDeadline.textContent = remaining ? t('Deadline in {0}s', [remaining]) : t('Deadline reached');
+      if (!remaining && deadlineTimer) { clearInterval(deadlineTimer); deadlineTimer = null; }
+    };
+    paint(); deadlineTimer = setInterval(paint, 250);
+  }
   const formTitle = root.querySelector<HTMLElement>('#remoteFormTitle')!;
   const newHost = root.querySelector<HTMLButtonElement>('#remoteNew')!;
   function paintFormMode(): void {
@@ -59,6 +90,8 @@ export function initRemoteHostsUi(api: AppApi): void {
     editingHostId = null; editingHost = null;
     for (const field of ['remoteName', 'remoteAddress', 'remoteUser', 'remotePassword']) input(field).value = '';
     input('remoteType').value = 'ssh'; input('remotePort').value = '22';
+    const internal = root!.querySelector<HTMLInputElement>('#remoteInternalAddress'); if (internal) internal.value = '';
+    const preferred = root!.querySelector<HTMLSelectElement>('#remotePreferredAddress'); if (preferred) preferred.value = 'external';
     paintFormMode();
   }
   newHost.addEventListener('click', () => { resetForm(); input('remoteName').focus(); });
@@ -73,28 +106,66 @@ export function initRemoteHostsUi(api: AppApi): void {
   };
   const installFlow = async (host: Host): Promise<boolean> => {
     if (!await askConfirm(t('Confirm'), t('Install the master public key on this SSH host?'))) return false;
-    let result = await call('install', { name: host.name });
-    if (result.ok) return true;
+    if (installingHost) return false;
+    installCancelled = false;
+    installingHost = host;
+    installOperationId = crypto.randomUUID();
+    status('Remote operation running');
+    const install = (extra?: object): Promise<Reply> => installCancelled
+      ? Promise.resolve({ ok: false, error: 'Remote operation cancelled' })
+      : call('install', { name: host.name, operationId: installOperationId, ...extra });
+    let succeeded = false;
+    try {
+    let result = await install();
+    if (installCancelled) return false;
+    if (result.ok) { succeeded = true; return true; }
     // Polkit always obtains its own independent OS approval; this confirmation is
     // not permission to bypass the root authenticator.
     if (await askConfirm(t('Create master key'), t('Prepare or synchronize the master key for this user and root?'))) {
+      if (installCancelled) return false;
       const answer = await askFields(t('Create master key'), [
         { label: t('Optional master key passphrase'), type: 'password', optional: true }
       ]);
-      if (answer) {
+      if (answer && !installCancelled) {
+        status('Remote operation running');
         const prepared = await call('prepareKey', { confirmed: true, ...(answer[0] ? { passphrase: answer[0] } : {}) });
-        if (prepared.ok) result = await call('install', { name: host.name });
+        if (installCancelled) return false;
+        if (prepared.ok) result = await install();
       }
     }
-    if (result.ok) return true;
+    if (installCancelled) return false;
+    if (result.ok) { succeeded = true; return true; }
+    status('Remote operation awaiting password');
     const answer = await askFields(t('SSH password'), [
       { label: t('Server password'), type: 'password' },
       { label: t('Save password in Cofre K'), type: 'checkbox', optional: true }
     ]);
-    if (!answer) return false;
-    result = await call('install', { name: host.name, password: answer[0], remember: answer[1] === 'true' });
-    return result.ok;
+    if (!answer || installCancelled) return false;
+    status('Remote operation running');
+    result = await install({ password: answer[0], remember: answer[1] === 'true' });
+    succeeded = result.ok && !installCancelled;
+    return succeeded;
+    } finally {
+      installingHost = null;
+      installOperationId = null;
+      clearDeadline();
+      status(succeeded ? 'Remote operation completed' : installCancelled ? 'Remote operation cancelled' : 'Remote operation failed');
+    }
   };
+  cancelOperation?.addEventListener('click', () => {
+    if (!installingHost) return;
+    installCancelled = true;
+    const operationId = installOperationId;
+    if (!operationId) return;
+    status('Cancelling remote operation');
+    void call('cancel', { operationId });
+  });
+  const offOperation = api.onRemoteHostOperation?.(event => {
+    if (installingHost && event.profileId !== installingHost.id) return;
+    status(`Remote operation ${event.state}`);
+    showDeadline(event.deadlineAt);
+    if (operationState) operationState.textContent = `${t(`Remote operation ${event.state}`)} · ${t(event.address === 'internal' ? 'Internal / VPN' : 'External')}`;
+  });
   async function refresh(): Promise<void> {
     const list = await call('list'); rows.replaceChildren();
     const hosts = list.ok && Array.isArray(list.data) ? list.data as Host[] : [];
@@ -104,7 +175,7 @@ export function initRemoteHostsUi(api: AppApi): void {
     for (const host of hosts) {
       const row = document.createElement('div'); row.className = 'setting';
       const label = document.createElement('span'); label.className = 'setting-text';
-      label.textContent = `${host.name} · ${host.type.toUpperCase()} · ${host.user}@${host.host}:${host.port}`;
+      label.textContent = `${host.name} · ${host.type.toUpperCase()} · ${host.user}@${host.host}:${host.port}${host.internalHost ? ` · ${t('Internal / VPN')} ${host.internalHost}` : ''}`;
       if (isReservedCompanyHostName(host.name)) {
         const notice = document.createElement('small');
         notice.setAttribute('role', 'status');
@@ -117,6 +188,8 @@ export function initRemoteHostsUi(api: AppApi): void {
           input('remoteName').value = host.name;
           input('remoteType').value = host.type;
           input('remoteAddress').value = host.host;
+          const internal = root!.querySelector<HTMLInputElement>('#remoteInternalAddress'); if (internal) internal.value = host.internalHost ?? '';
+          const preferred = root!.querySelector<HTMLSelectElement>('#remotePreferredAddress'); if (preferred) preferred.value = host.preferredAddress ?? 'external';
           input('remotePort').value = String(host.port);
           input('remoteUser').value = host.user;
           input('remotePassword').value = '';
@@ -124,19 +197,23 @@ export function initRemoteHostsUi(api: AppApi): void {
       }));
       if (host.type === 'ssh') {
         row.append(button('Test connection', () => void (async () => {
-          let result = await call('test', { name: host.name });
-          if (!result.ok && await installFlow(host)) result = await call('test', { name: host.name });
-          message.textContent = result.ok ? t('Remote operation completed.') : t('Remote operation failed. Check SSH trust and key.');
+          const result = await call('test', { name: host.name });
+          // A network or host-key failure is never permission to install keys.
+          // The separate Install button provides that explicit user choice.
+          message.textContent = result.ok ? t('Remote operation completed.') : t(result.error ?? 'Remote operation failed. Check SSH trust and key.');
           await refresh();
         })()));
-        row.append(button('Trust host fingerprint', () => void (async () => {
-          const result = await call('fingerprint', { name: host.name });
-          if (!result.ok) { message.textContent = t('Could not read the server fingerprint.'); return; }
-          const candidate = result.data as { known: boolean; fingerprint: string };
+        const trustAddress = (address: 'external' | 'internal'): void => void (async () => {
+          const result = await call('fingerprint', { name: host.name, address });
+          if (!result.ok) { message.textContent = t(result.error ?? 'Could not read the server fingerprint.'); return; }
+          const candidate = result.data as { known: boolean; fingerprint: string; address?: 'internal' | 'external' };
           if (candidate.known) { message.textContent = t('This host is already trusted.'); return; }
-          if (!await askConfirm(t('Confirm'), t('Confirm the host fingerprint for {0}?\n{1}', [`${host.host}:${host.port}`, candidate.fingerprint]))) return;
-          await action(() => call('trust', { name: host.name, fingerprint: candidate.fingerprint }));
-        })()));
+          const chosen = address === 'internal' ? host.internalHost : host.host;
+          if (!await askConfirm(t('Confirm'), t('Confirm the host fingerprint for {0}?\n{1}', [`${chosen}:${host.port}`, candidate.fingerprint]))) return;
+          await action(() => call('trust', { name: host.name, address: candidate.address, fingerprint: candidate.fingerprint }));
+        })();
+        row.append(button('Trust host fingerprint', () => trustAddress('external')));
+        if (host.internalHost) row.append(button('Trust internal / VPN fingerprint', () => trustAddress('internal')));
         row.append(button('Install master key on this host', () => void (async () => {
           const ok = await installFlow(host);
           message.textContent = ok ? t('Remote operation completed.') : t('Remote operation failed. Check SSH trust and key.');
@@ -191,10 +268,10 @@ export function initRemoteHostsUi(api: AppApi): void {
     const approvals = await call('pending');
     if (!approvals.ok || !Array.isArray(approvals.data)) return;
     const signature = JSON.stringify(approvals.data);
-    // Escape dismisses only the presentation, not the pending remote approval.
-    // With identical data, present it again without rebuilding or duplicating rows.
+    // Pending approvals remain visible but never steal the cursor or open a
+    // modal on a passive status push. The person chooses when to review them.
     if (pending.dataset.signature === signature) {
-      presentDecisionModal(floating, approvals.data.length > 0);
+      if (!approvals.data.length && floating.open) floating.close();
       return;
     }
     pending.dataset.signature = signature;
@@ -210,7 +287,10 @@ export function initRemoteHostsUi(api: AppApi): void {
       floating.append(row);
     }
     pending.textContent = approvals.data.length ? t('Remote command approvals') : '';
-    presentDecisionModal(floating, approvals.data.length > 0);
+    if (approvals.data.length) pending.append(button('Review pending remote approvals', () => {
+      presentDecisionModal(floating, true);
+    }));
+    else if (floating.open) floating.close();
   }
   root.querySelector('#remoteSave')!.addEventListener('click', () => void (async () => {
     if (busy) return;
@@ -219,12 +299,15 @@ export function initRemoteHostsUi(api: AppApi): void {
     const name=input('remoteName').value.trim(), type=input('remoteType').value;
     if (isReservedCompanyHostName(name)) { message.textContent=t(RESERVED_HOST_NAME_MESSAGE); return; }
     const address=input('remoteAddress').value, port=Number(input('remotePort').value), user=input('remoteUser').value;
+    const internalHost=root!.querySelector<HTMLInputElement>('#remoteInternalAddress')?.value.trim() || undefined;
+    const preferredAddress=(root!.querySelector<HTMLSelectElement>('#remotePreferredAddress')?.value || 'external') as 'external' | 'internal';
     const list=await call('list');
     if (!list.ok || !Array.isArray(list.data)) { message.textContent=t('Could not check host names. Nothing was saved.'); return; }
     if ((list.data as Host[]).some(row=>row.name.toLocaleLowerCase()===name.toLocaleLowerCase() && row.id!==editingHostId)) {
       message.textContent=t('Host name already exists'); return;
     }
-    if (editingHost && (editingHost.host!==address || editingHost.port!==port || editingHost.user!==user || editingHost.type!==type)) {
+    if (editingHost && (editingHost.host!==address || editingHost.port!==port || editingHost.user!==user || editingHost.type!==type ||
+        editingHost.internalHost !== internalHost || (editingHost.preferredAddress ?? 'external') !== preferredAddress)) {
       const question=t('You are changing the address of {0} from {1}@{2}:{3} to {4}@{5}:{6}. Existing projects and saved credentials will use the new destination. Continue?',
         [editingHost.name,editingHost.user,editingHost.host,editingHost.port,user,address,port]);
       if(!await askConfirm(t('Confirm address change'),question,t('Save host'),{danger:true,initialFocus:'cancel'}))return;
@@ -245,7 +328,7 @@ export function initRemoteHostsUi(api: AppApi): void {
     const password = input('remotePassword').value;
     input('remotePassword').value = '';
     const result=await call('save', {
-      name, type, host: address, port, user,
+      name, type, host: address, port, user, ...(internalHost ? { internalHost } : {}), preferredAddress,
       ...(editingHostId || restoreId ? { id: editingHostId ?? restoreId } : {}),
       ...(password ? { password } : {})
     });
@@ -276,10 +359,10 @@ export function initRemoteHostsUi(api: AppApi): void {
   onLanguageChange(() => { paintFormMode(); delete pending.dataset.signature; void refresh(); });
   document.addEventListener('chatmarks:tab-shown',(event)=>{
     const tab=(event as CustomEvent<string>).detail;
-    if(tab!=='remote-hosts')resetForm();
-    else { resetForm(); void refresh(); }
+    if(tab!=='remote-hosts') { shownTab = false; if (floating.open) floating.close(); }
+    else if (!shownTab) { shownTab = true; void refresh(); }
   });
   const unsubscribe = api.onRemoteApprovalsChanged(() => { void refreshPending(); });
-  window.addEventListener('beforeunload', () => { unsubscribe(); offCredentials(); offMasterKey(); }, { once: true });
+  window.addEventListener('beforeunload', () => { unsubscribe(); offCredentials(); offMasterKey(); offOperation?.(); }, { once: true });
   paintFormMode();void refresh();
 }

@@ -2,12 +2,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
   handler: null as null | ((event: any, payload: unknown) => Promise<any>),
+  handlers: new Map<string, (event: any, payload: unknown) => Promise<any>>(),
   nativeChoice: 1,
   frame: {} as object,
   destroyed: false,
   proof: true,
   changedAfterDialog: false,
   calls: [] as Array<{ action: string; payload: any }>,
+  discardCalls: [] as Array<{ sourceSessionId: string; proof: symbol }>,
   reconcileFails: false, stage: 'answered',
   operation: 'transfer' as 'transfer' | 'restore' | 'undo',
   company: { demo: false, chatBindings: {}, confirmedChatBindings: {
@@ -28,7 +30,7 @@ vi.mock('electron', () => ({
   }) }
 }));
 vi.mock('../src/main/markspanel-ipc-guard.js', () => ({
-  registerMarkspanelProtectedIpc: (_: string, handler: any) => { state.handler = handler; },
+  registerMarkspanelProtectedIpc: (channel: string, handler: any) => { state.handler = handler; state.handlers.set(channel, handler); },
   requireMarkspanelAccess: () => undefined
 }));
 vi.mock('../src/main/resume-newchat-fallback.js', () => ({
@@ -37,7 +39,14 @@ vi.mock('../src/main/resume-newchat-fallback.js', () => ({
   requestResumeSeatTransferRestore: vi.fn(async () => true),
   prepareResumeSeatTransferUndo: vi.fn(async () => true),
   finishResumeSeatTransferUndo: vi.fn(async () => true),
-  reconcileResumeNewChatFallback: vi.fn(async () => { if (state.reconcileFails) throw new Error('archive service offline'); })
+  reconcileResumeNewChatFallback: vi.fn(async () => { if (state.reconcileFails) throw new Error('archive service offline'); }),
+  resumeNewChatRescueInfo: async (_sourceSessionId: string) => state.proof ? ({
+    destinationSessionId: '22222222-2222-4222-8222-222222222222', destinationConversationId: 'chat-B',
+    title: 'Edith B', stage: 'answered', canDiscard: true, sourceConversationId: 'chat-A', destinationArchived: true
+  }) : null,
+  discardAnsweredResumeNewChatRescue: async (sourceSessionId: string, _expected: unknown, proof: symbol) => {
+    state.discardCalls.push({ sourceSessionId, proof }); return state.proof;
+  }
 }));
 vi.mock('../src/main/company-store.js', () => ({
   getCompany: async () => structuredClone(state.company),
@@ -46,6 +55,7 @@ vi.mock('../src/main/company-store.js', () => ({
   }
 }));
 vi.mock('../src/main/session/store.js', () => ({
+  onSessionSlotAuthorityChanged: vi.fn(() => () => undefined),
   getSession: async (id: string) => ({
     id, title: id === 'source-session' ? 'Edith A' : 'Edith B',
     conversationId: id === 'source-session' ? 'chat-A' : 'chat-B'
@@ -56,6 +66,7 @@ vi.mock('../src/main/company-coo-approval.js', () => ({
 }));
 vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: () => undefined }));
 const { registerResumeSeatTransferIpc } = await import('../src/main/resume-seat-transfer.js');
+const { ANSWERED_RESCUE_DISCARD_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
 
 describe('CEO-only native rescue seat transfer', () => {
   const window = { isDestroyed: () => state.destroyed,
@@ -65,9 +76,9 @@ describe('CEO-only native rescue seat transfer', () => {
       sender: window.webContents, senderFrame: trustedFrame ? window.webContents.mainFrame : {}
     }, { token, inputId, action });
   beforeEach(() => {
-    state.handler = null; state.nativeChoice = 1; state.frame = {}; state.destroyed = false;
+    state.handler = null; state.handlers.clear(); state.nativeChoice = 1; state.frame = {}; state.destroyed = false;
     state.proof = true; state.changedAfterDialog = false; state.reconcileFails = false;
-    state.calls = []; state.stage = 'answered'; state.operation = 'transfer';
+    state.calls = []; state.discardCalls = []; state.stage = 'answered'; state.operation = 'transfer';
     registerResumeSeatTransferIpc(() => window);
   });
   it('does not transfer without a human native confirmation', async () => {
@@ -108,5 +119,19 @@ describe('CEO-only native rescue seat transfer', () => {
     state.stage = 'undo-ready'; state.operation = 'undo';
     expect((await invoke()).ok).toBe(true);
     expect(state.calls[0]?.payload.operation).toBe('undo');
+  });
+  it('requires a native CEO confirmation and exact revalidation to discard an answered rescue', async () => {
+    const handler = state.handlers.get('marksCompany:answeredRescueDiscardTrustedClick')!;
+    const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
+    state.nativeChoice = 0;
+    expect((await handler(event, { sourceSessionId: 'source-session' })).ok).toBe(false);
+    expect(state.discardCalls).toHaveLength(0);
+    state.nativeChoice = 1;
+    state.changedAfterDialog = true;
+    expect((await handler(event, { sourceSessionId: 'source-session' })).ok).toBe(false);
+    expect(state.discardCalls).toHaveLength(0);
+    state.changedAfterDialog = false; state.proof = true;
+    expect((await handler(event, { sourceSessionId: 'source-session' })).ok).toBe(true);
+    expect(state.discardCalls).toEqual([{ sourceSessionId: 'source-session', proof: ANSWERED_RESCUE_DISCARD_NATIVE_PROOF }]);
   });
 });

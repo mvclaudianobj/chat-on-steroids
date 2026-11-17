@@ -57,7 +57,7 @@ const MODEL_REQUEST_TIMEOUT_MS = 190_000;
 /** The reason a deadline aborts with, so it is a fact the caller can act on rather than prose. */
 const TIMED_OUT = 'the app took too long to answer';
 /** Bumped only when the request/response shape changes; the app compares it. */
-const BRIDGE_PROTOCOL = 14;
+const BRIDGE_PROTOCOL = 15;
 /** Browser-owned presentation preferences also exposed by the popup. */
 const RENDER_STREAM_KEY = 'renderStreamEnabled';
 const SHOW_TIMES_KEY = 'showStreamTimes';
@@ -388,6 +388,31 @@ async function loadOnce() {
     browserId = [...globalThis.crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
     await chrome.storage.local.set({ browserId });
   }
+  // Each embedded partition gets its own chrome.storage.local browserId. The
+  // native worker IPC binds that id to its exact host slot, independently of
+  // the bridge's shared appInstance and HTTP pairing token. No credentials.
+  if (globalThis.__cosBrowserWorker && browserId) {
+    // The service worker can execute as soon as loadExtension() resolves, before
+    // Electron has emitted its running event and ExtensionWorkerLink has installed
+    // the IPC handler. Do not silently continue into /hello and /pair without the
+    // native custody proof: retry the first bind while the host finishes attaching.
+    let lastError = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        const issued = await globalThis.__cosBrowserWorker.call('app.slotBinding', [browserId]);
+        if (typeof issued === 'string' && /^[A-Za-z0-9_-]{43}$/.test(issued)) {
+          nativeSlotProof = issued;
+          lastError = null;
+          break;
+        }
+        lastError = new Error('The embedded browser did not authorize its native slot binding.');
+      } catch (error) {
+        lastError = error instanceof Error ? error : new Error(String(error));
+      }
+      if (attempt < 4) await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (lastError) throw new Error(`Native slot binding failed: ${lastError.message}`);
+  }
   token = typeof stored.token === 'string' ? stored.token : null;
   appInstance = cleanInstance(stored.appInstance);
   // Deliberately in `local` rather than `session`: a choice to disconnect that a browser
@@ -448,6 +473,7 @@ async function loadOnce() {
       typeof row.documentId === 'string' && row.documentId.length > 0 && row.documentId.length <= 160 &&
       Number.isSafeInteger(row.navigationEpoch) && row.navigationEpoch >= 0 &&
       typeof row.observationGeneration === 'string' && /^[0-9a-f-]{36}$/i.test(row.observationGeneration) &&
+      (row.slot === undefined || [1, 2, 3].includes(row.slot)) &&
       Number.isSafeInteger(row.observationSequence) && row.observationSequence > 0).slice(-200)
     : [];
   tabRemovals = Object.fromEntries(Object.entries(
@@ -1225,6 +1251,8 @@ async function hello(candidate) {
  */
 let workerStampValue = '';
 let browserId = '';
+// Issued only by the current Electron partition worker; never stored in chrome.storage.
+let nativeSlotProof = '';
 const workerStampReady = (async () => {
   try {
     const stamped = await (await fetch(chrome.runtime.getURL('build-stamp.txt'))).text();
@@ -1247,6 +1275,7 @@ function versionHeaders() {
     'x-extension-protocol': String(BRIDGE_PROTOCOL),
     ...(workerStampValue ? { 'x-extension-build': workerStampValue } : {}),
     ...(browserId ? { 'x-extension-browser': browserId } : {}),
+    ...(globalThis.__cosBrowserWorker && nativeSlotProof ? { 'x-extension-slot-proof': nativeSlotProof } : {}),
     // The app tells the person's own browser apart from the CoS browser's copy of this extension.
     'x-extension-host': globalThis.__cosBrowserWorker ? 'cos' : 'browser',
     // Firefox updates its add-on itself; the app neither offers its folder nor asks for a reload.
@@ -1389,6 +1418,7 @@ function forgetPort() {
  * not user intent to reconnect. Only an explicit successful pair clears the local latch.
  */
 async function latchAppDisconnect() {
+  clearDesktopInputRetries();
   closeWakeSocket();
   void getBrowserController().then(controller => controller?.revoke()).catch(() => undefined);
   token = null;
@@ -1412,7 +1442,8 @@ async function call(path, init = {}, retried = false) {
     const got = await provision();
     if (!got.ok) return { ok: false, status: 401, error: got.error || 'not_paired' };
   }
-  const { timeoutMs = REQUEST_TIMEOUT_MS, ...rest } = init;
+  const { timeoutMs = REQUEST_TIMEOUT_MS, isCurrent, ...rest } = init;
+  if (isCurrent && !isCurrent()) return { ok: false, status: 0, error: 'stale_document' };
   try {
     const response = await fetchBounded(
       `http://127.0.0.1:${found.port}${path}`,
@@ -1557,7 +1588,9 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
 async function redeemCommand(id, client, conversationId = null, projectEntry = false) {
   await load();
   if (!id || settled.includes(id)) return { ok: true, command: null };
-  const body = { id, client };
+  // The current native service worker will explicitly accept the response before exposing
+  // the payload to any page. External/older bridges ignore this optional protocol flag.
+  const body = { id, client, nativeDeliveryAck: true };
   if (projectEntry === true) body.projectEntry = true;
   if (typeof conversationId === 'string' && conversationId) body.conversationId = conversationId;
   const result = await call('/commands/redeem', { method: 'POST', body: JSON.stringify(body) });
@@ -1573,6 +1606,19 @@ async function redeemCommand(id, client, conversationId = null, projectEntry = f
     retryable: result.status === 0 || result.status === 429 || result.status >= 500
   };
   const command = result.data && result.data.command ? result.data.command : null;
+  if (command && result.data?.nativeDeliveryPending === true) {
+    // A 200 redeem is NOT acceptance: it only reached this background worker. Rebind
+    // between the two HTTP requests must prevent this worker from releasing the text.
+    const accepted = await call('/commands/accept', {
+      method: 'POST', body: JSON.stringify({ id, client })
+    });
+    if (accepted.status === 404 || accepted.status === 409)
+      return { ok: true, command: null, gone: true };
+    if (!accepted.ok) return {
+      ok: false, error: accepted.error || `HTTP ${accepted.status}`,
+      retryable: accepted.status === 0 || accepted.status === 429 || accepted.status >= 500
+    };
+  }
   // A tab the app opened runs its command before its first status reply. Without this install's
   // names it would take the plain "Chat Marks Core" for its own, which on a computer with a
   // suffix is the other computer's, and mention that Core in the bootstrap.
@@ -2481,11 +2527,88 @@ function prepareDesktopInputReceipt(tabId, id, documentId) {
   return tabReply(tabId, { type: 'clf-prepare-desktop-input', id }, { documentId }, 15000);
 }
 
+const DESKTOP_INPUT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+const desktopInputOfferRetries = new Map();
+
+function clearDesktopInputRetry(id, expectedTabId) {
+  const state = desktopInputOfferRetries.get(id);
+  if (!state) return;
+  if (expectedTabId !== undefined && state.tabId !== expectedTabId) return;
+  if (state.timer !== null) clearTimeout(state.timer);
+  desktopInputOfferRetries.delete(id);
+}
+
+function clearDesktopInputRetries() {
+  for (const id of [...desktopInputOfferRetries.keys()]) clearDesktopInputRetry(id);
+}
+
+function resumeDeferredDesktopInputRetries() {
+  if (!token || disconnected || extensionReloadPending) return;
+  let resume = false;
+  for (const [id, state] of [...desktopInputOfferRetries.entries()]) {
+    if (!state.deferredWhileReloading) continue;
+    state.deferredWhileReloading = false;
+    if (inputOpenings[id]?.tab !== state.tabId) {
+      clearDesktopInputRetry(id, state.tabId);
+      continue;
+    }
+    resume = true;
+  }
+  if (resume) void maintain(true).catch(() => undefined);
+}
+
+function scheduleDesktopInputRetry(id, tabId, reason) {
+  if (!token || disconnected) return;
+  if (inputOpenings[id]?.tab !== tabId) { clearDesktopInputRetry(id, tabId); return; }
+  const existing = desktopInputOfferRetries.get(id);
+  const state = existing && existing.tabId === tabId
+    ? existing
+    : { tabId, attempts: 0, timer: null, exhaustedLogged: false, deferredWhileReloading: false };
+  if (existing && existing !== state && existing.timer !== null) clearTimeout(existing.timer);
+  if (state.timer !== null) return;
+  if (state.attempts >= DESKTOP_INPUT_RETRY_DELAYS_MS.length) {
+    if (!state.exhaustedLogged) {
+      state.exhaustedLogged = true;
+      console.info(`desktop input ${id}: fast retries exhausted on tab ${tabId} (${reason}); waiting for next alarm or page event`);
+    }
+    desktopInputOfferRetries.set(id, state);
+    return;
+  }
+  const delayMs = DESKTOP_INPUT_RETRY_DELAYS_MS[state.attempts];
+  state.attempts += 1;
+  state.deferredWhileReloading = false;
+  console.info(`desktop input ${id}: retry ${state.attempts} scheduled in ${delayMs} ms (tab ${tabId} ${reason})`);
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (!token || disconnected) return;
+    if (inputOpenings[id]?.tab !== tabId) { clearDesktopInputRetry(id, tabId); return; }
+    if (extensionReloadPending) {
+      state.deferredWhileReloading = true;
+      return;
+    }
+    void maintain(true).catch(() => undefined);
+  }, delayMs);
+  desktopInputOfferRetries.set(id, state);
+}
+
 function offerDesktopInput(tabId, message) {
+  const election = inputOpenings[message.id];
   // The reply is not a delivery receipt: the content script synchronously owns
   // one desktopInputBusy slot, then the app's durable browser claim and one-time
   // sendAuthorizedAt fence every later offer. Waiting here only starves repairs.
-  void chrome.tabs.sendMessage(tabId, message).catch(() => undefined);
+  // If the page is still hydrating or busy, schedule a bounded fast retry instead
+  // of leaving the message unclaimed until the 30-second maintenance alarm.
+  void chrome.tabs.sendMessage(tabId, message).then(
+    reply => {
+      if (!election || inputOpenings[message.id] !== election || election.tab !== tabId) return;
+      if (reply?.ok === true) { clearDesktopInputRetry(message.id, tabId); return; }
+      if (reply?.ok === false) scheduleDesktopInputRetry(message.id, tabId, 'declined');
+    },
+    () => {
+      if (!election || inputOpenings[message.id] !== election || election.tab !== tabId) return;
+      scheduleDesktopInputRetry(message.id, tabId, 'unreachable');
+    }
+  );
 }
 
 // Missing-tab reports only expose a pre-claim failure in main; they never
@@ -2521,9 +2644,16 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
   if (Array.isArray(activeIds)) {
     const active = new Set(activeIds);
     for (const id of Object.keys(inputOpenings)) if (!active.has(id)) delete inputOpenings[id];
+    for (const id of [...desktopInputOfferRetries.keys()]) if (!active.has(id)) clearDesktopInputRetry(id);
     await persistLive();
+  } else {
+    const offered = new Set(inputs.map(input => input?.id).filter(Boolean));
+    for (const id of [...desktopInputOfferRetries.keys()]) if (!offered.has(id)) clearDesktopInputRetry(id);
   }
-  if (!inputs.length) return;
+  if (!inputs.length) {
+    clearDesktopInputRetries();
+    return;
+  }
   let tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
   const elections = inputOpenings;
   const elect = async (id, record) => {
@@ -2648,6 +2778,7 @@ async function deliverDesktopInputs(inputs, background, reusableConversations = 
     // Losing it never authorizes another creation or a transfer to a different chat.
     if (tab && !elected) await elect(input.id, { tab: tab.id, stage: 'ready', conversationId: target });
     if (!tab) {
+      clearDesktopInputRetry(input.id);
       // Handout is opening authority, not a missing delivery receipt. A closed or
       // unresponsive elected document never grants another opening attempt.
       if (elections[input.id] && !recoveredReuse) {
@@ -2862,13 +2993,15 @@ let projectCreateFlight = null;
 /** A helper the person closed is opened again, but not more often than this. */
 const PROJECT_CREATE_REOPEN_MS = 120_000;
 function inspectProjectCreates(requests) {
+  // An unavailable catalog is not an empty/completed list. Keep the current helper and owner.
+  if (!Array.isArray(requests)) return;
   if (projectCreateFlight) return projectCreateFlight;
   // A page that just finished a creation answers after the app has already asked for the next pass,
   // which this flight then turned away; so a flight that asked a page runs one more pass itself, or a
   // second project added right after the first waited for an unrelated wake (measured 2026-10-10).
   let asked = false;
   projectCreateFlight = (async () => {
-    const list = (Array.isArray(requests) ? requests : [])
+    const list = requests
       .filter(request => request && /^[a-f0-9-]{36}$/i.test(String(request.id)) && typeof request.name === 'string' && request.name);
     const owner = (await chrome.storage.session.get('projectCreateOwner')).projectCreateOwner;
     if (owner && !list.some(request => request.id === owner.id)) {
@@ -3260,6 +3393,7 @@ function automaticCloseId() {
 
 async function stageAutomaticTabClose(conversationId, reason, epoch, source, policy) {
   if (!['archived', 'worker-finished', 'idle'].includes(reason) ||
+      (policy?.tabPolicySlot !== undefined && ![1, 2, 3].includes(policy.tabPolicySlot)) ||
       !Number.isSafeInteger(epoch) || epoch < 0 ||
       !Number.isInteger(source.tab) || source.tab < 0 ||
       typeof source.documentId !== 'string' || !source.documentId ||
@@ -3270,6 +3404,7 @@ async function stageAutomaticTabClose(conversationId, reason, epoch, source, pol
   if (!removalId) return null;
   const entry = { conversationId, reason, epoch, removalId, tabId: source.tab,
     documentId: source.documentId, navigationEpoch: source.navigationEpoch, removed: false,
+    ...(policy.tabPolicySlot !== undefined ? { slot: policy.tabPolicySlot } : {}),
     observationGeneration: policy.tabObservationGeneration, observationSequence: policy.tabObservationSequence };
   try {
     // Before chrome.tabs.remove: if this fails, do not close a tab without custody.
@@ -3327,6 +3462,7 @@ async function drainAutomaticTabCloses() {
       const result = await call('/tabs/closed-automatically', { method: 'POST',
         body: JSON.stringify({ conversationId: entry.conversationId, reason: entry.reason,
           epoch: entry.epoch, removalId: entry.removalId, tabId: entry.tabId,
+          ...(entry.slot !== undefined ? { slot: entry.slot } : {}),
           documentId: entry.documentId, navigationEpoch: entry.navigationEpoch,
           observationGeneration: entry.observationGeneration, observationSequence: entry.observationSequence }) });
       if (result.ok || result.status === 409) {
@@ -3358,7 +3494,10 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     if (tab.active) return true;
     const age = Date.now() - tab.lastAccessed;
     return Number.isFinite(tab.lastAccessed) && tab.lastAccessed > 0 && age >= 0 &&
-      Number.isFinite(policy.idleCloseAfterMs) && policy.idleCloseAfterMs > 0 && age < policy.idleCloseAfterMs;
+      // A page-cap eviction is still an automatic close. Never let "Never" disable
+      // the human-read protection: that setting disables idle cleanup, not custody.
+      age < Math.max(120_000, Number.isFinite(policy.idleCloseAfterMs) && policy.idleCloseAfterMs > 0
+        ? policy.idleCloseAfterMs : 120_000);
   };
   const candidates = ordered.filter(owned).sort((a, b) =>
     Number(keeper.get(conversationForTab(b)) !== b.id) - Number(keeper.get(conversationForTab(a)) !== a.id) ||
@@ -3370,6 +3509,8 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     const breakerClose = reason === 'worker-loop-breaker';
     if (!Number.isInteger(tab.id) || (tab.pinned && !breakerClose) || (tab.active && !breakerClose)) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
+    // A queued input is an absolute keep-open fence, including while the wait
+    // manager holds provider history. The wake path owns reopening after the wait.
     if (protectedChats.has(conversationId)) continue;
     // App policy can release an idle page without retiring its durable worker/chat.
     // Keep a selected or recently read page; terminal/duplicate cleanup keeps its own rules.
@@ -3385,7 +3526,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     if (cancelledClaims.length && !cancelledDecisions.length) continue;
     try {
       const current = await chrome.tabs.get(tab.id);
-      if ((current.pinned && !breakerClose) || (current.active && !breakerClose) || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
+      if (current.pinned || current.active || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
 
       const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId,
         ...(cancelledDecisions.length ? { cancelledDecisions } : {}) }, { documentId: source.documentId });
@@ -3401,7 +3542,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       if (reason && (!Number.isSafeInteger(epoch) || epoch < 0)) continue;
       const removed = await serializeTab(tab.id, async () => {
         const latest = await chrome.tabs.get(tab.id);
-        if ((latest.pinned && !breakerClose) || (latest.active && !breakerClose) || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (latest.pinned || latest.active || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
         const receipt = reason ? await stageAutomaticTabClose(conversationId, reason, epoch, source, policy) : null;
         if (reason && !receipt) return false;
         try { await chrome.tabs.remove(tab.id); }
@@ -3413,6 +3554,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
         return true;
       });
       if (removed) {
+        console.info(`tab hygiene: closed conversation ${conversationId}; reason=${reason || (duplicate ? 'duplicate' : 'page-cap')}`);
         remaining = remaining.filter(other => other.id !== tab.id);
         if (reason) void drainAutomaticTabCloses().catch(() => undefined);
       }
@@ -3818,6 +3960,7 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
     }
   }
   extensionReloadPending = true;
+  let reloading = false;
   try {
     const prepared = await call('/extension/update', { method: 'POST',
       body: JSON.stringify(busyFor ? { pastBusyChatsMs: busyFor } : {}) });
@@ -3828,9 +3971,12 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
     if (!prepared.ok || prepared.data?.ready !== true || prepared.data.build !== offer.build) { extensionUpdateHold = 'folder-not-ready'; return; }
     extensionUpdateHold = null;
     await chrome.storage.local.set({ extensionReloadAttempt: attempt });
+    if (typeof clearDesktopInputRetries === 'function') clearDesktopInputRetries();
+    reloading = true;
     chrome.runtime.reload();
   } finally {
     extensionReloadPending = false;
+    if (!reloading && typeof resumeDeferredDesktopInputRetries === 'function') resumeDeferredDesktopInputRetries();
   }
 }
 
@@ -4008,7 +4154,8 @@ async function maintainOnce() {
   const closable = new Set(
     (Array.isArray(reply.data.closableConversations) ? reply.data.closableConversations : [])
       .map(cleanConversationId)
-      .filter((conversationId) => conversationId && !nonDiscardable.has(conversationId))
+      .filter((conversationId) => conversationId &&
+        (!nonDiscardable.has(conversationId) || reply.data.closureReasons?.[conversationId] === 'wait-manager'))
   );
   const managedWork = Array.isArray(reply.data.managedConversations) && reply.data.managedConversations.length > 0;
   if (!protectionWork && !managedWork && closable.size === 0 && repairs.length === 0) return clearRetryIfIdle();
@@ -4533,6 +4680,7 @@ const COMPACT_CHECKPOINT_FLAGS = [
   'sourceDeferred',
   'destinationAttempt',
   'destinationDispatch',
+  'destinationPreClick',
   'destinationLost'
 ];
 const COMPACT_CHECKPOINT_TEXT = ['summary', 'sourceMessageId', 'destinationMessageId', 'sourceError', 'sourceErrorCode', 'before', 'newestUserMessage'];
@@ -4566,6 +4714,36 @@ function serializeTab(tab, operation) {
   });
   tabOperationQueues.set(tab, tracked);
   return tracked;
+}
+
+/** Best-effort telemetry: one HTTP flight and one coalesced successor per tab, never tab-queue I/O. */
+const modelDiagnosticFlights = new Map();
+function queueModelDiagnostic(body, source) {
+  if (!ownsDocument(source)) return false;
+  const report = { body, source, intent: connectionEpoch }, active = modelDiagnosticFlights.get(source.tab);
+  if (active) {
+    const prior = active.next || active.current, before = prior.body.modelSelection, after = body.modelSelection;
+    if (prior.intent === report.intent && prior.source.documentId === source.documentId &&
+        prior.source.navigationEpoch === source.navigationEpoch && prior.body.id === body.id && prior.body.client === body.client &&
+        before && after && (before.attempt > after.attempt ||
+          (before.attempt === after.attempt && before.outcome !== 'pending' && after.outcome === 'pending'))) return true;
+    active.next = report;
+    return true;
+  }
+  const flight = { current: null, next: report };
+  modelDiagnosticFlights.set(source.tab, flight);
+  void (async () => {
+    try {
+      while (flight.next) {
+        const next = flight.current = flight.next;
+        flight.next = null;
+        const isCurrent = () => next.intent === connectionEpoch && !disconnected && ownsDocument(next.source);
+        if (!isCurrent()) continue;
+        await call('/commands/step', { method: 'POST', body: JSON.stringify(next.body), isCurrent });
+      }
+    } finally { modelDiagnosticFlights.delete(source.tab); }
+  })().catch(() => undefined);
+  return true;
 }
 
 async function currentConversationDocument(source, conversationId) {
@@ -4605,13 +4783,26 @@ async function bindPendingInputProject(message, source, conversationId) {
  */
 function approvalQuery(message) {
   let query = '';
+  // A page-scoped reread acknowledgement is NEVER a decision token.
+  if (typeof message.approvalRereadAck === 'string' && /^[0-9a-f-]{36}$/i.test(message.approvalRereadAck))
+    query += `&approvalRereadAck=${encodeURIComponent(message.approvalRereadAck)}`;
   const compact = card => card && typeof card === 'object' && typeof card.id === 'string' &&
       /^[a-z0-9-]{8,64}$/i.test(card.id) && Array.isArray(card.lines)
-    ? { id: card.id, lines: card.lines.filter(line => typeof line === 'string').slice(0, 8).map(line => line.slice(0, 300)),
+    ? { id: card.id, lines: card.lines.filter(line => typeof line === 'string').slice(0, 32).map(line => line.slice(0, 300)),
         raw: typeof card.raw === 'string' ? card.raw.slice(0, 4000) : '',
-        complete: card.complete === true, allow: card.allow === true }
+        complete: card.complete === true, allow: card.allow === true,
+        recognized:card.recognized===true,
+        surfaceKind:['tool-approval','second-step','data-sharing','unknown'].includes(card.surfaceKind)?card.surfaceKind:'unknown',
+        ...(card.allowEnabled === null || typeof card.allowEnabled === 'boolean'
+          ? { allowEnabled: card.allowEnabled } : {}),
+        ...(typeof card.nativeRequestId === 'string' && /^[a-zA-Z0-9:_-]{8,128}$/.test(card.nativeRequestId)
+          ? { nativeRequestId: card.nativeRequestId,
+            ...(card.structuredTool && typeof card.structuredTool === 'object' &&
+              typeof card.structuredTool.connector === 'string' &&
+              typeof card.structuredTool.tool === 'string' ? {structuredTool:card.structuredTool} : {}) } : {}) }
     : null;
-  const inaccessible = card => ({ id: card.id, lines: [], raw: '', complete: false, allow: false });
+  const inaccessible = card => ({ id: card.id, lines: [], raw: '', complete: false, allow: false,
+    recognized:false,surfaceKind:'unknown',allowEnabled:false });
   const encoded = value => encodeURIComponent(JSON.stringify(value));
   const single = compact(message.approvalCard);
   if (single) {
@@ -4996,6 +5187,7 @@ const HANDLERS = {
     await load();
     closeWakeSocket();
     if (browserController) await (await browserController).revoke();
+    clearDesktopInputRetries();
     // Invalidate any `/pair` already on the wire before changing the visible/persisted state.
     connectionEpoch++;
     token = null;
@@ -5230,12 +5422,20 @@ const HANDLERS = {
         !(await currentConversationDocument(source, conversationId))) return { ok: false, accepted: false };
     const card = message.card;
     if (typeof card.id !== 'string' || card.id.length > 64 || !Array.isArray(card.lines) ||
-        card.lines.length > 8 || card.lines.some(line => typeof line !== 'string' || line.length > 300) ||
+        card.lines.length > 32 || card.lines.some(line => typeof line !== 'string' || line.length > 300) ||
         typeof card.allow !== 'boolean' || typeof card.raw !== 'string' ||
-        card.raw.length > 4000 || card.complete !== true) return { ok: false, accepted: false };
+        card.raw.length > 4000 || typeof card.complete !== 'boolean' ||
+        (card.nativeRequestId !== undefined &&
+          (typeof card.nativeRequestId !== 'string' || !/^[a-zA-Z0-9:_-]{8,128}$/.test(card.nativeRequestId))))
+      return { ok: false, accepted: false };
     const result = await call('/approval/claim', { method: 'POST', body: JSON.stringify({
       conversationId, token: message.token, card: { id: card.id, lines: card.lines,
-        raw: card.raw, complete: card.complete, allow: card.allow }
+        raw: card.raw, complete: card.complete, allow: card.allow,
+        ...(typeof card.allowEnabled === 'boolean' || card.allowEnabled === null ? {allowEnabled:card.allowEnabled} : {}),
+        ...(typeof card.recognized === 'boolean' ? {recognized:card.recognized} : {}),
+        ...(card.surfaceKind ? {surfaceKind:card.surfaceKind} : {}),
+        ...(card.nativeRequestId ? { nativeRequestId: card.nativeRequestId } : {}),
+        ...(card.structuredTool ? {structuredTool:card.structuredTool} : {}) }
     }) });
     if (!(await currentConversationDocument(source, conversationId))) return { ok: false, accepted: false };
     return { ok: result.ok, accepted: result.ok && result.data?.accepted === true };
@@ -5344,7 +5544,8 @@ const HANDLERS = {
         cancel: message.cancel === true,
         ticket: message.ticket === true,
         automatic: message.automatic === true,
-        ...((message.destinationAttempt === true || message.destinationDispatch === true || message.destinationLost === true)
+        ...((message.destinationAttempt === true || message.destinationDispatch === true ||
+             message.destinationPreClick === true || message.destinationLost === true)
           ? { commandId: String(message.commandId || ''), client: String(message.client || '') } : {}),
         // The capture. `token` names the transaction the page was given when it marked the
         // compaction turn, and `summary` is that turn's own answer. Both are forwarded
@@ -5569,18 +5770,81 @@ const HANDLERS = {
         'recovery-question-unreadable', 'recovery-not-ready'].includes(message.reason) &&
         typeof message.inputId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(message.inputId)) {
       body = { note: 'input-held', reason: message.reason, inputId: message.inputId, conversationId };
+    } else if (message?.note === 'send-dom-diagnostic') {
+      const ev = message.evidence;
+      const short = (value, limit) => typeof value === 'string' && value.length <= limit && !/[\r\n\u0000-\u001f]/.test(value);
+      const stages = ['authorize-before', 'authorize-after', 'preclick-before', 'preclick-after', 'click-before', 'click-after', '22s', '30s', 'form-before', 'form-after', 'finish'];
+      if (typeof message.commandId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(message.commandId) &&
+          ev && typeof ev === 'object' && stages.includes(ev.stage) && short(ev.result, 40) &&
+          ['visible', 'hidden'].includes(ev.visibility) &&
+          ['project', 'hidden', 'editorFocused', 'editorConnected', 'sendEnabled', 'formPresent'].every(key => typeof ev[key] === 'boolean') &&
+          ['editorLength', 'expectedLength', 'sendCandidates', 'formSubmits'].every(key => Number.isInteger(ev[key]) && ev[key] >= 0 && ev[key] <= 120000) &&
+          (ev.clickAt === null || (Number.isInteger(ev.clickAt) && ev.clickAt >= 0 && ev.clickAt <= 9999999999999)) &&
+          (ev.clickControl === null || (ev.clickControl && typeof ev.clickControl === 'object' &&
+            ['label', 'testid', 'type'].every(key => short(ev.clickControl[key], 80)) && typeof ev.clickControl.inForm === 'boolean')) &&
+          Array.isArray(ev.candidates) && ev.candidates.length <= 8 && ev.candidates.every(row =>
+            row && typeof row === 'object' && ['label', 'testid', 'type'].every(key => short(row[key], 80)) &&
+            ['disabled', 'ariaDisabled', 'inForm', 'enabled'].every(key => typeof row[key] === 'boolean')) &&
+          Array.isArray(ev.alerts) && ev.alerts.length <= 3 && ev.alerts.every(value => short(value, 120))) {
+        body = { note: 'send-dom-diagnostic', commandId: message.commandId, evidence: {
+          stage: ev.stage, result: ev.result, project: ev.project, hidden: ev.hidden, visibility: ev.visibility,
+          clickAt: ev.clickAt, clickControl: ev.clickControl === null ? null : {
+            label: ev.clickControl.label, testid: ev.clickControl.testid,
+            type: ev.clickControl.type, inForm: ev.clickControl.inForm },
+          editorFocused: ev.editorFocused, editorConnected: ev.editorConnected,
+          editorLength: ev.editorLength, expectedLength: ev.expectedLength, sendCandidates: ev.sendCandidates,
+          sendEnabled: ev.sendEnabled, formPresent: ev.formPresent, formSubmits: ev.formSubmits,
+          candidates: ev.candidates.map(row => ({ label: row.label, testid: row.testid, type: row.type,
+            disabled: row.disabled, ariaDisabled: row.ariaDisabled, inForm: row.inForm, enabled: row.enabled })),
+          alerts: ev.alerts.slice()
+        } };
+      }
+    } else if (message?.note === 'app-draft-typed') {
+      // Hashes are computed by the app from the text it handed out; the page only says it typed it here.
+      if (typeof message.handoutId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(message.handoutId) &&
+          (message.project === undefined || (typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project))) &&
+          (message.mention === undefined || (typeof message.mention === 'string' && message.mention.length <= 80 &&
+            !/[\r\n\u0000-\u001f]/.test(message.mention)))) {
+        body = { note: 'app-draft-typed', handoutId: message.handoutId,
+          ...(message.project ? { project: message.project } : {}), ...(message.mention ? { mention: message.mention } : {}) };
+      }
+    } else if (message?.note === 'project-draft-evidence') {
+      const ev = message.evidence;
+      const counts = ['contextDeclaredChars', 'contextChars', 'briefChars', 'totalChars',
+        'frameChars', 'matchingOwners', 'appDraftHashes', 'resumeHashes', 'totalHashes'];
+      if (ev && typeof ev === 'object' &&
+          ['blocked', 'inserting'].includes(message.stage) &&
+          typeof message.commandId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(message.commandId) &&
+          counts.every(key => Number.isInteger(ev[key]) && ev[key] >= 0 && ev[key] <= 999999) &&
+          typeof ev.contextVerified === 'boolean' &&
+          ['framed-resume', 'cos-context', 'resume', 'none'].includes(ev.marker) &&
+          ['empty', 'app-owned-same-scope', 'app-owned-prior-scope', 'marker-unproved', 'foreign'].includes(ev.classification) &&
+          typeof ev.ownerScope === 'string' &&
+          (/^(?:none|multiple)$/.test(ev.ownerScope) ||
+            /^(?:session|ticket):[A-Za-z0-9_-]{8,128}$/.test(ev.ownerScope))) {
+        body = { note: 'project-draft-evidence', stage: message.stage,
+          commandId: message.commandId, evidence: Object.fromEntries([
+            ...counts.map(key => [key, ev[key]]),
+            ['contextVerified', ev.contextVerified], ['marker', ev.marker],
+            ['classification', ev.classification], ['ownerScope', ev.ownerScope]
+          ]) };
+      }
     }
     if (!body) return { ok: false };
     // Best effort, and never in the tab's queue: a claim or receipt behind it must not wait on a log line.
     void call('/page-note', { method: 'POST', body: JSON.stringify(body) }).catch(() => undefined);
     return { ok: true };
   },
-  async command_step(message) {
+  async command_step(message, _sender, source) {
     const id = typeof message.id === 'string' ? message.id.slice(0, 128) : '';
     const step = typeof message.step === 'string' ? message.step.slice(0, 32) : '';
     if (!id || !step) return { ok: false };
-    const result = await call('/commands/step', { method: 'POST',
-      body: JSON.stringify({ id, client: String(message.client || '').slice(0, 64), step }) });
+    const body = { id, client: String(message.client || '').slice(0, 64), step,
+      // The app validates the fixed diagnostic shape; old apps ignore this optional field.
+      ...(message.modelSelection && typeof message.modelSelection === 'object' && JSON.stringify(message.modelSelection).length <= 8192
+        ? { modelSelection: message.modelSelection } : {}) };
+    if (step === 'model-diagnostic') return { ok: queueModelDiagnostic(body, source) };
+    const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
     return { ok: result.ok === true };
   },
   /** The marked page asking for the one command it was opened for. */
@@ -5855,7 +6119,7 @@ function conversationForTab(tab) {
 
 // Document unload is not conversation lifetime. A real tab close is: reload keeps the
 // same tab id, while closing it wakes the service worker and retires only that tab's claim.
-chrome.tabs.onRemoved.addListener((id) => {
+chrome.tabs.onRemoved.addListener((id, removedInfo = {}) => {
   void activeTabs?.navigation(id).catch(() => undefined);
   clearDeferredRevivalOffersForTab(id);
   if (discardProtectedTabs[String(id)]) {
@@ -5865,8 +6129,8 @@ chrome.tabs.onRemoved.addListener((id) => {
   void serializeTab(id, async () => {
     await load();
     const key = String(id), removal = tabRemovals[key];
-    const byExtension = Boolean(removal && removal.documentId === tabDocuments[key] &&
-      removal.navigationEpoch === tabEpochs[key] && removal.conversationId === tabConversations[key]);
+    const byExtension = Boolean(removedInfo?.appInitiated === true || (removal && removal.documentId === tabDocuments[key] &&
+      removal.navigationEpoch === tabEpochs[key] && removal.conversationId === tabConversations[key]));
     const documentId = await markTerminal(id);
     const result = await releaseTab(id, null, documentId, null, byExtension);
     if (removal && tabRemovals[key] === removal) {

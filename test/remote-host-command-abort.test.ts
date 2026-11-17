@@ -1,3 +1,4 @@
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: async () => [] }));
 import { expect, it, vi } from 'vitest';
 
 const fixture = vi.hoisted(() => ({ kills: 0, started: 0, blocked: false, lastChild: null as unknown }));
@@ -51,4 +52,21 @@ it('cancels an admitted remote command and refuses a successful result after pro
   expect(fixture.kills).toBe(1);
   expect(abortRemoteHostCommands()).toBe(false);
   fixture.blocked = false;
+});
+
+it('does not replay a mutating command when remote stderr resembles a transport failure', async () => {
+  fixture.blocked = false;
+  fixture.started = 0;
+  const host = normalizeHost({ name: 'synthetic', type: 'ssh', host: 'external.invalid',
+    internalHost: 'internal.invalid', port: 22, user: 'worker' });
+  const running = executeRemoteHost(host, 'touch /tmp/synthetic-side-effect');
+  const probe = fixture.lastChild as import('node:events').EventEmitter;
+  probe.emit('close', 0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const mutation = fixture.lastChild as import('node:events').EventEmitter & { stderr: import('node:events').EventEmitter };
+  expect(mutation).not.toBe(probe);
+  mutation.stderr.emit('data', Buffer.from('Connection refused'));
+  mutation.emit('close', 1);
+  await expect(running).rejects.toThrow();
+  expect(fixture.started).toBe(2);
 });

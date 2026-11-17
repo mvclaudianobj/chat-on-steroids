@@ -5,11 +5,18 @@ const state = vi.hoisted(() => ({
   failOriginWrite: false,
   failLedgerWrite: false,
   source: { id: 'source-session', conversationId: 'chat-A', lastHandoffId: 'handoff-1',
-    title: 'Original title', projectId: '12345678-1234-4234-8234-123456789abc', archivedAt: undefined as number | undefined },
+    title: 'Original title', updatedAt: 100, contextTokens: 0,
+    projectId: '12345678-1234-4234-8234-123456789abc', archivedAt: undefined as number | undefined,
+    chatIds: ['chat-A'], retiredChatAt: {} as Record<string, number>,
+    committedResumeHandoffBySource: {} as Record<string, { to: string; handoffId: string; retiredAt: number }>,
+    lastCommittedResumeHandoffId: null as string | null },
   destination: null as null | { id: string; conversationId: string | null; projectId: string | null; archivedAt?: number },
-  rows: [] as Array<{ id: string; state: string; conversationId: string | null }>,
+  rows: [] as Array<{ id: string; state: string; conversationId: string | null; sessionId?: string; opening?: boolean;
+    messageId?: string; owner?: string | null; offeredAt?: number; sendAuthorizedAt?: number;
+    deliveredAt?: number; cancelledByUser?: boolean; autoRescueRetired?: true; error?: string }>,
   journalQuestions: [] as Array<{ kind: 'user_message'; seq: number; origin?: number; inputId?: string; messageId: string; conversationId: string }>,
   quiet: true,
+  verifiedNewWork: false,
   answer: null as null | { messageId: string; text: string },
   answerIsFirst: true,
   answerReads: 0,
@@ -25,6 +32,7 @@ const state = vi.hoisted(() => ({
   destinationPrincipal: null as string | null,
   companyUndoReceipt: null as string | null,
   activityDuringArchive: false,
+  archiveFailure: false,
   companyDuringArchive: false,
   rollbacks: [] as string[],
   titles: [] as Array<[string, string]>
@@ -41,8 +49,11 @@ vi.mock('../src/main/durable.js', () => ({
   }
 }));
 vi.mock('../src/main/session/store.js', () => ({
+  onSessionSlotAuthorityChanged: () => () => undefined,
+  withSessionMutationFence: async (id: string, operation: (summary: typeof state.source) => Promise<unknown>) =>
+    id === state.source.id ? operation(state.source) : null,
   getSession: async (id: string) => id === state.source.id ? state.source :
-    id === state.destination?.id ? state.destination : null,
+    id === state.destination?.id ? { ...state.destination, updatedAt: 200, title: 'Rescue B' } : null,
   readFirstOutboxAnswer: async () => {
     state.answerReads++;
     if (state.rebindDuringAnswer && state.destination) state.destination.conversationId = 'unrelated-chat';
@@ -59,6 +70,7 @@ vi.mock('../src/main/session/store.js', () => ({
 }));
 vi.mock('../src/main/session/continuation.js', () => ({
   savedBriefForNewChat: async () => 'Full recorded original briefing',
+  sourceAdvancedAfterHandoff: async () => state.verifiedNewWork,
   recreationSourceQuiet: async () => state.quiet
 }));
 vi.mock('../src/main/session/recorder.js', () => ({ onSessionChange: () => () => undefined }));
@@ -70,7 +82,7 @@ vi.mock('../src/main/session/start-input.js', () => ({
     state.sent.push(entry);
     const id = String(entry.id);
     state.destination = { id, conversationId: null, projectId: String(entry.projectId) };
-    state.rows = [{ id, state: 'queued', conversationId: null }];
+    state.rows = [{ id, sessionId: id, opening: true, state: 'queued', conversationId: null }];
     return { id, state: 'queued' };
   },
   retryNeverOfferedResumeOpening: async (id: string) => {
@@ -81,9 +93,32 @@ vi.mock('../src/main/session/start-input.js', () => ({
     return row;
   }
 }));
-vi.mock('../src/main/session/input.js', () => ({ listInputs: async () => state.rows }));
+vi.mock('../src/main/session/input.js', () => ({
+  listInputs: async () => state.rows,
+  retireNeverOfferedRescueInput: async (id: string) => {
+    const row = state.rows.find(item => item.id === id);
+    if (!row || row.conversationId || row.messageId || row.owner || row.offeredAt !== undefined ||
+        row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined) return false;
+    if (row.state === 'cancelled') return row.cancelledByUser === true &&
+      row.autoRescueRetired === true;
+    if (row.state !== 'queued') return false;
+    row.state = 'cancelled';
+    row.cancelledByUser = true;
+    row.autoRescueRetired = true;
+    return true;
+  },
+  fenceUnprovenRescueInput: async (id: string, proof: symbol) => {
+    const { STALE_RESCUE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+    const row = state.rows.find(item => item.id === id);
+    if (!row || proof !== STALE_RESCUE_NATIVE_PROOF) return false;
+    if (row.state === 'queued' || row.state === 'browser') row.state = 'cancelled';
+    return ['sent', 'failed', 'cancelled'].includes(row.state);
+  }
+}));
+vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ compaction: { autoTokens: 300_000 }, ui: {} }) }));
 vi.mock('../src/main/session/local-archive.js', () => ({
   archiveAnsweredResumeSourceLocally: async (id: string) => {
+    if (state.archiveFailure) throw new Error('The chat has pending outbox messages or sends without confirmation');
     state.archives.push(id); state.source.archivedAt = 123;
     if (state.activityDuringArchive) state.quiet = false;
     if (state.companyDuringArchive) state.companyPrincipal = 'marks1';
@@ -116,7 +151,8 @@ vi.mock('../src/main/company-live.js', () => ({
   companyBoundPrincipal: (_: unknown, sessionId: string) => sessionId === state.source.id
     ? state.companyPrincipal : sessionId === state.destination?.id ? state.destinationPrincipal : null
 }));
-vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: () => undefined }));
+vi.mock('../src/main/logger.js', () => ({ logInfo: vi.fn(), logWarn: vi.fn() }));
+const logger = await import('../src/main/logger.js');
 
 const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResumeNewChatFallback,
   resumeNewChatBrowserAllowed, resumeNewChatPinnedToBrowser,
@@ -124,25 +160,43 @@ const { startResumeNewChatFallback, resumeNewChatFallbackReserved, reconcileResu
   untransferredResumeSeatContext,
   listResumeSeatTransferOffers, verifiedResumeSeatTransfer,
   requestResumeSeatTransferRestore, prepareResumeSeatTransferUndo, finishResumeSeatTransferUndo,
-  persistResumeSourceBrowser, readResumeSourceBrowser,
+  listStaleUnprovenRescueOffers, closeStaleUnprovenRescue, discardAnsweredResumeNewChatRescue,
+  persistResumeSourceBrowser, readResumeSourceBrowser, readResumeSourceSlot,
   resetResumeNewChatFallbackForTests, recoverResumeNewChatFallback } =
   await import('../src/main/resume-newchat-fallback.js');
+const { migratedRescueEvidence, finalizeMigratedRescueArchive } =
+  await import('../src/main/resume-newchat-fallback.js');
+const { STALE_RESCUE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+const { ANSWERED_RESCUE_DISCARD_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+const { MIGRATED_ARCHIVE_NATIVE_PROOF } = await import('../src/main/resume-seat-transfer-proof.js');
+const slotRouting = await import('../src/main/slot-routing.js');
 
 beforeEach(() => {
   state.durables.clear();
   state.failOriginWrite = false;
   state.failLedgerWrite = false;
+  state.source.conversationId = 'chat-A';
+  state.source.chatIds = ['chat-A'];
+  state.source.retiredChatAt = {};
+  state.source.committedResumeHandoffBySource = {};
+  state.source.lastCommittedResumeHandoffId = null;
   state.source.lastHandoffId = 'handoff-1';
+  state.source.contextTokens = 0;
+  state.source.updatedAt = 100;
   state.source.archivedAt = undefined;
   state.destination = null;
   state.rows = []; state.journalQuestions = []; state.quiet = true; state.answer = null;
+  state.verifiedNewWork = false;
   state.answerIsFirst = true; state.answerReads = 0; state.rebindDuringAnswer = false;
   state.sent = []; state.archives = []; state.titles = [];
   state.providerQueue = []; state.providerAck = false; state.providerRestoreAck = false;
   state.providerRestores = []; state.providerSuperseded = false; state.companyPrincipal = null; state.destinationPrincipal = null;
   state.companyUndoReceipt = null;
   state.activityDuringArchive = false; state.companyDuringArchive = false; state.rollbacks = [];
+  state.archiveFailure = false;
+  vi.mocked(logger.logWarn).mockClear();
   resetResumeNewChatFallbackForTests();
+  slotRouting.resetSlotRoutingForTests();
 });
 
 const start = async () => {
@@ -156,6 +210,355 @@ const durableCompanyUndo = (id: string, answerId: string): void => {
 };
 
 describe('outbox-backed Compact & Resume fallback', () => {
+  it('P1: an admitted A with uncertain Send still blocks while A is current, even with pruned input', async () => {
+    expect(await start()).toBe(true);
+    state.destination = null;
+    state.rows = [];
+    state.source.lastHandoffId = 'later-handoff-in-A';
+    state.verifiedNewWork = true;
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    expect(await resumeNewChatRescueInfo(state.source.id)).not.toBeNull();
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('P1: an unproven conversation change does not retire an admitted rescue', async () => {
+    expect(await start()).toBe(true);
+    state.source.conversationId = 'chat-C';
+    state.source.chatIds.push('chat-B', 'chat-C');
+    state.destination = null;
+    state.rows = [];
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    state.source.retiredChatAt['chat-A'] = Date.now() + 1000;
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    // A retired timestamp predating this rescue cannot prove a later commit.
+    state.source.lastCommittedResumeHandoffId = 'earlier-commit';
+    state.source.retiredChatAt['chat-A'] = 1;
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    state.source.retiredChatAt['chat-A'] = Date.now() + 1000;
+    // Confirmed B→C cannot retroactively prove an unrelated A→B rebind.
+    state.source.committedResumeHandoffBySource['chat-B'] = { to: 'chat-C', handoffId: 'committed-B-C', retiredAt: Date.now() + 1000 };
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+  });
+
+  it('P1: a durable continuation A to B to C supersedes old admitted A without resending A', async () => {
+    expect(await start()).toBe(true);
+    const oldInputId = state.sent[0]!.id;
+    // Provider Send for A's rescue is unknown: neither B nor the old outbox
+    // record survived. Later native Compact & Resume commits retired A and B.
+    state.destination = null;
+    state.rows = [];
+    state.source.conversationId = 'chat-B';
+    state.source.chatIds.push('chat-B');
+    state.source.retiredChatAt['chat-A'] = Date.now() + 1000;
+    state.source.committedResumeHandoffBySource['chat-A'] = { to: 'chat-B', handoffId: 'committed-A-B', retiredAt: state.source.retiredChatAt['chat-A']! };
+    state.source.lastCommittedResumeHandoffId = 'committed-A-B';
+    state.source.conversationId = 'chat-C';
+    state.source.chatIds.push('chat-C');
+    state.source.retiredChatAt['chat-B'] = Date.now() + 2000;
+    state.source.committedResumeHandoffBySource['chat-B'] = { to: 'chat-C', handoffId: 'committed-B-C', retiredAt: state.source.retiredChatAt['chat-B']! };
+    state.source.lastCommittedResumeHandoffId = 'committed-B-C';
+    state.source.lastHandoffId = 'handoff-C';
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(await resumeNewChatRescueInfo(state.source.id)).toBeNull();
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'superseded-by-continuation', inputId: oldInputId,
+        sourceConversationId: 'chat-A' }]
+    });
+    resetResumeNewChatFallbackForTests(); // Durable recovery does not resurrect A.
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(await resumeNewChatRescueInfo(state.source.id)).toBeNull();
+    await persistResumeSourceBrowser('failed-C-token', 'aaaaaaaaaaaaaaaa');
+    expect(await startResumeNewChatFallback(state.source.id, 'chat-C', 'handoff-C',
+      'failed-C-token', 'aaaaaaaaaaaaaaaa')).toBe(true);
+    expect(state.sent).toHaveLength(2);
+    expect(state.sent[0]!.id).toBe(oldInputId);
+    expect(state.sent[1]!.id).not.toBe(oldInputId);
+  });
+
+  it('P1: failed ledger fsync leaves superseded admitted A blocked across restart', async () => {
+    expect(await start()).toBe(true);
+    state.source.conversationId = 'chat-C';
+    state.source.chatIds = ['chat-A', 'chat-B', 'chat-C'];
+    state.source.retiredChatAt = { 'chat-A': Date.now() + 1000, 'chat-B': Date.now() + 2000 };
+    state.source.committedResumeHandoffBySource = {
+      'chat-A': { to: 'chat-B', handoffId: 'committed-A-B', retiredAt: state.source.retiredChatAt['chat-A']! },
+      'chat-B': { to: 'chat-C', handoffId: 'committed-B-C', retiredAt: state.source.retiredChatAt['chat-B']! }
+    };
+    state.source.lastCommittedResumeHandoffId = 'committed-B-C';
+    state.failLedgerWrite = true;
+    await expect(resumeNewChatSourceHasRescue(state.source.id))
+      .rejects.toThrow('fallback ledger fsync refused');
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+    state.failLedgerWrite = false;
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'superseded-by-continuation' }]
+    });
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('P1-01: missing admitted B and pruned input are unknown Send, never absence-of-send proof', async () => {
+    expect(await start()).toBe(true);
+    state.rows = [];
+    state.destination = null;
+    state.verifiedNewWork = true;
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+  });
+
+  it.each(['reserved', 'orphan-expired'] as const)(
+    'P1-01: %s pre-admission reservation with no input or B may be released', async stage => {
+      expect(await start()).toBe(true);
+      const saved = state.durables.get('resume-newchat-fallback') as { jobs: Array<{ stage: string }> };
+      saved.jobs[0]!.stage = stage;
+      state.rows = [];
+      state.destination = null;
+      state.verifiedNewWork = true;
+      resetResumeNewChatFallbackForTests();
+      expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+      expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+        jobs: [{ stage: 'superseded-unoffered' }]
+      });
+    });
+
+  it('P1-02: crash after durable cancellation but before fallback fsync repairs on restart', async () => {
+    expect(await start()).toBe(true);
+    state.verifiedNewWork = true;
+    state.failLedgerWrite = true;
+    await expect(resumeNewChatSourceHasRescue(state.source.id)).rejects.toThrow('fallback ledger fsync refused');
+    expect(state.rows[0]).toMatchObject({
+      state: 'cancelled', cancelledByUser: true, autoRescueRetired: true
+    });
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'admitted' }] });
+    state.failLedgerWrite = false;
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'superseded-unoffered' }] });
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it('P1-02: unrelated human cancellation is not a replayable automatic cancellation', async () => {
+    expect(await start()).toBe(true);
+    state.verifiedNewWork = true;
+    state.rows[0]!.state = 'cancelled';
+    state.rows[0]!.cancelledByUser = true;
+    state.rows[0]!.error = 'Human cancelled an uncertain delivery';
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+  });
+
+  it('retires a never-offered obsolete rescue after newer source work and allows a fresh ticket across restart', async () => {
+    expect(await start()).toBe(true);
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    state.verifiedNewWork = true;
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.rows[0]?.state).toBe('cancelled');
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ stage: 'superseded-unoffered' }]
+    });
+    resetResumeNewChatFallbackForTests();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.sent).toHaveLength(1);
+  });
+
+  it.each(['browser', 'sent', 'answered'] as const)(
+    'preserves the old rescue fence if B is %s and provider Send may have happened', async stage => {
+      expect(await start()).toBe(true);
+      state.verifiedNewWork = true;
+      state.rows[0]!.state = stage === 'answered' ? 'sent' : stage;
+      if (stage !== 'browser') {
+        state.rows[0]!.conversationId = 'chat-B';
+        state.destination = { ...state.destination!, conversationId: 'chat-B' };
+      }
+      expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+      expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+        jobs: [{ stage: 'admitted' }]
+      });
+    });
+
+  it('only exact family archivedAt + CEO-native proof release migrated fallback; firstAnswer and B survive restart', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, sessionId: id, opening: true, state: 'sent',
+      conversationId: 'chat-B', messageId: 'first-input' };
+    state.answer = { messageId: 'provider-first-answer', text: 'B finished' };
+    state.companyPrincipal = 'marks2';
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect((await migratedRescueEvidence())[0]).toMatchObject({
+      sourceSessionId: state.source.id, firstAnswerMessageId: 'provider-first-answer'
+    });
+    state.companyPrincipal = null; // Seat was moved by the exact native Company CAS.
+    state.destinationPrincipal = 'marks2';
+    state.source.archivedAt = 777;
+    expect(await finalizeMigratedRescueArchive('failed-token', state.source.id, 777,
+      Symbol('COO/API'))).toBe(false);
+    expect(await finalizeMigratedRescueArchive('failed-token', state.source.id, 778,
+      MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(false);
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(true);
+    expect(await finalizeMigratedRescueArchive('failed-token', state.source.id, 777,
+      MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(true);
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'migrated-archived', migratedArchivedAt: 777, migratedUnproven: false,
+      firstAnswer: { answerMessageId: 'provider-first-answer' }
+    }] });
+    resetResumeNewChatFallbackForTests();
+    await recoverResumeNewChatFallback();
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.sent).toHaveLength(1);
+  });
+  it('keeps unproven B, unchanged briefing and a durable migration-unproven receipt', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.source.archivedAt = 543;
+    expect(await finalizeMigratedRescueArchive('failed-token', state.source.id, 543,
+      MIGRATED_ARCHIVE_NATIVE_PROOF)).toBe(true);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'migrated-archived', migratedUnproven: true
+    }] });
+    expect(await resumeNewChatSourceHasRescue(state.source.id)).toBe(false);
+    expect(state.destination?.conversationId).toBe('chat-B');
+    expect(state.sent).toHaveLength(1);
+  });
+  it('rate-limits the identical 15-second archive blocker but reports a new failure', async () => {
+    expect(await start()).toBe(true);
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, state: 'sent', conversationId: 'chat-B',
+      messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'Done' };
+    state.archiveFailure = true;
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(vi.mocked(logger.logWarn).mock.calls.some(args =>
+      String(args[0]).includes('pending outbox messages'))).toBe(true);
+    const count = vi.mocked(logger.logWarn).mock.calls.length;
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    await reconcileResumeNewChatFallback(id, 'chat-B');
+    expect(vi.mocked(logger.logWarn).mock.calls.length).toBe(count);
+    expect(state.archives).toEqual([]); // Never bypassed the safety guard.
+  });
+  it('does not release an oversized admitted A without the native CEO proof', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 1_200_000;
+    state.companyPrincipal = 'marks2';
+    const offers = await listStaleUnprovenRescueOffers();
+    expect(offers).toHaveLength(1);
+    expect(offers[0]).toMatchObject({ sourceSessionId: 'source-session',
+      sourceConversationId: 'chat-A', destinationConversationId: null,
+      stage: 'admitted', reason: 'context', outboxState: 'queued', principals: ['marks2'] });
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(await closeStaleUnprovenRescue('failed-token', offers[0]!.inputId,
+      offers[0]!, Symbol('agent/COO'))).toBe(false);
+    expect(await closeStaleUnprovenRescue('wrong-token', offers[0]!.inputId,
+      offers[0]!, STALE_RESCUE_NATIVE_PROOF)).toBe(false);
+    expect(state.rows[0]?.state).toBe('queued');
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+  });
+  it('offers a legacy answered job lacking firstAnswer after hours, never solely for its age', async () => {
+    expect(await start()).toBe(true);
+    const saved = structuredClone(state.durables.get('resume-newchat-fallback')) as {
+      version: number; jobs: Array<{ stage: string; acceptedAt: number }>
+    };
+    saved.jobs[0]!.stage = 'answered'; // Old persisted release had no firstAnswer.
+    saved.jobs[0]!.acceptedAt = Date.now() - 3 * 60 * 60_000;
+    state.durables.set('resume-newchat-fallback', saved);
+    resetResumeNewChatFallbackForTests();
+    state.source.contextTokens = 0;
+    const offer = (await listStaleUnprovenRescueOffers())[0]!;
+    expect(offer).toMatchObject({ stage: 'answered', reason: 'age', outboxState: 'queued' });
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    expect(await closeStaleUnprovenRescue(offer.token, offer.inputId,
+      offer, STALE_RESCUE_NATIVE_PROOF)).toBe(true);
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+  });
+  it('CEO retires an unproven old B without moving its chair, deleting history or re-sending', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 1_200_000;
+    state.companyPrincipal = 'marks2';
+    const originalB = state.destination;
+    const offer = (await listStaleUnprovenRescueOffers())[0]!;
+    expect(await closeStaleUnprovenRescue(offer.token, offer.inputId,
+      offer, STALE_RESCUE_NATIVE_PROOF)).toBe(true);
+    expect(state.rows[0]?.state).toBe('cancelled');
+    expect(state.destination).toBe(originalB);
+    expect(state.companyPrincipal).toBe('marks2');
+    expect(state.archives).toEqual([]);
+    expect(state.sent).toHaveLength(1);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'stale-unproven', staleUnprovenBy: 'ceo' }] });
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+    expect(await resumeNewChatRescueInfo('source-session')).toBeNull();
+    resetResumeNewChatFallbackForTests();
+    await recoverResumeNewChatFallback();
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+    expect(state.archives).toEqual([]);
+    expect(state.sent).toHaveLength(1);
+  });
+  it('CEO may release the old rescue fence while A is active, without archiving A or initiating Compact', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 1_000_000;
+    state.quiet = false; // Archiving remains unsafe; no archive is requested.
+    state.companyPrincipal = 'marks2';
+    const offered = (await listStaleUnprovenRescueOffers())[0]!;
+    expect(offered).toBeDefined();
+    expect(await closeStaleUnprovenRescue(offered.token, offered.inputId,
+      offered, STALE_RESCUE_NATIVE_PROOF)).toBe(true);
+    expect(state.source.archivedAt).toBeUndefined();
+    expect(state.companyPrincipal).toBe('marks2');
+    expect(state.archives).toEqual([]);
+    expect(state.sent).toHaveLength(1);
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(false);
+  });
+  it('keeps A fenced when the WAL fails after B is durably canceled', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 900_000;
+    const offer = (await listStaleUnprovenRescueOffers())[0]!;
+    state.failLedgerWrite = true;
+    await expect(closeStaleUnprovenRescue(offer.token, offer.inputId,
+      offer, STALE_RESCUE_NATIVE_PROOF)).rejects.toThrow('fallback ledger fsync refused');
+    expect(state.rows[0]?.state).toBe('cancelled');
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+    resetResumeNewChatFallbackForTests();
+    state.failLedgerWrite = false;
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+  });
+  it('recovers a legacy B firstAnswer through the canonical exact first-turn proof instead of stale release', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 1_100_000;
+    state.companyPrincipal = 'marks2';
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, sessionId: id, opening: true, state: 'sent', conversationId: 'chat-B',
+      messageId: 'first-input' } as typeof state.rows[number];
+    state.answer = { messageId: 'first-answer', text: 'Work complete' };
+    expect(await listStaleUnprovenRescueOffers()).toEqual([]);
+    expect((await listResumeSeatTransferOffers())[0]).toMatchObject({
+      answerMessageId: 'first-answer', action: 'transfer' });
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+  });
+  it('a first answer arriving during native consent wins over a stale closure', async () => {
+    expect(await start()).toBe(true);
+    state.source.contextTokens = 1_100_000;
+    const id = String(state.sent[0]?.id);
+    state.destination = { id, conversationId: 'chat-B', projectId: state.source.projectId };
+    state.rows[0] = { id, sessionId: id, opening: true, state: 'sent', conversationId: 'chat-B',
+      messageId: 'first-input' } as typeof state.rows[number];
+    const offer = (await listStaleUnprovenRescueOffers())[0]!;
+    state.answer = { messageId: 'new-first-answer', text: 'Finished while dialog open' };
+    expect(await closeStaleUnprovenRescue(offer.token, offer.inputId,
+      offer, STALE_RESCUE_NATIVE_PROOF)).toBe(false);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'answered', firstAnswer: { answerMessageId: 'new-first-answer' } }] });
+    expect(await resumeNewChatSourceHasRescue('source-session')).toBe(true);
+  });
   it('labels admitted B with its still-confirmed old seat A without assigning a new grant', async () => {
     expect(await start()).toBe(true);
     const id = String(state.sent[0]?.id);
@@ -186,6 +589,71 @@ describe('outbox-backed Compact & Resume fallback', () => {
     resetResumeNewChatFallbackForTests();
     expect(await readResumeSourceBrowser(id)).toBe('aaaaaaaaaaaaaaaa');
   });
+  it('inherits a proven source slot for the deterministic B before one outbox send', async () => {
+    const id = 'aaaaaaaaaaaaaaaa';
+    const owner = 'source-session';
+    const staged: Array<{ source: string; destination: string; slot: number }> = [];
+    const connected: Record<number, string | null> = { 1: 'bbbbbbbbbbbbbbbb', 2: id, 3: null };
+    const config = (slot: 1 | 2 | 3) => ({
+      slot, label: 'Slot ' + slot, browser: 'chrome' as const, profileId: 'slot-' + slot,
+      tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 3,
+      // Slots 2 and 3 are off until the CEO enables them; this case needs slot 2 live.
+      enabled: true
+    });
+    slotRouting.installSlotRoutingBackend({
+      getSlotConfig: config,
+      slotOfSession: async sessionId => sessionId === owner ? 2 :
+        staged.some(row => row.destination === sessionId) ? 2 : null,
+      connection: slot => ({ slot, state: connected[slot] ? 'connected' : 'disconnected',
+        browserId: connected[slot] ?? null, seenAt: connected[slot] ? Date.now() : null }),
+      prepareRescueDestinationSlot: async (source, destination, slot) => {
+        staged.push({ source, destination, slot }); return true;
+      }
+    });
+    // Browser origin is not inferred from Chrome selection or another slot.
+    await persistResumeSourceBrowser('failed-token', id, 2);
+    expect(await readResumeSourceSlot('failed-token')).toBe(2);
+    expect(await startResumeNewChatFallback(owner, 'chat-A', 'handoff-1',
+      'failed-token', id)).toBe(true);
+    expect(staged).toHaveLength(1);
+    expect(staged[0]).toMatchObject({ source: owner, slot: 2 });
+    const destination = String(state.sent[0]?.id);
+    expect(staged[0]?.destination).toBe(destination);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({
+      jobs: [{ sourceSlot: 2, sourceBrowserId: id, inputId: destination }]
+    });
+    expect(await resumeNewChatBrowserAllowed(destination, connected[1] ?? null)).toBe(false);
+    expect(await resumeNewChatBrowserAllowed(destination, id)).toBe(true);
+    // Same browser ID in two supposedly independent slots is not proof of either.
+    connected[1] = id;
+    expect(await resumeNewChatBrowserAllowed(destination, id)).toBe(false);
+    connected[1] = 'bbbbbbbbbbbbbbbb';
+    resetResumeNewChatFallbackForTests();
+    expect(await readResumeSourceSlot('failed-token')).toBe(2);
+    expect(await resumeNewChatBrowserAllowed(destination, id)).toBe(true);
+  });
+
+  it('refuses a cross-slot durable origin or unavailable slot before outbox admission', async () => {
+    const id = 'aaaaaaaaaaaaaaaa';
+    slotRouting.installSlotRoutingBackend({
+      getSlotConfig: slot => ({
+        slot, label: 'Slot ' + slot, browser: 'chrome', profileId: 'profile-' + slot,
+        tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 3
+      }),
+      slotOfSession: async () => 2,
+      connection: slot => ({
+        slot, state: 'disconnected', browserId: null, seenAt: null
+      })
+      // Missing the durable staging operation is itself a hard block.
+    });
+    await persistResumeSourceBrowser('failed-token', id, 1);
+    expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
+      'failed-token', id)).toBe(false);
+    await expect(persistResumeSourceBrowser('failed-token', id, 2))
+      .rejects.toThrow(/outro slot/);
+    expect(state.sent).toHaveLength(0);
+  });
+
   it('persists the exact originating browser across ticket retirement and app restart', async () => {
     const token = 'resume-token-durable';
     const browser = 'aaaaaaaaaaaaaaaa';
@@ -766,5 +1234,48 @@ describe('outbox-backed Compact & Resume fallback', () => {
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'different-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
     } finally { vi.restoreAllMocks(); }
+  });
+  it('CEO can discard only an answered rescue with archived B and durably retired source, preserving both sessions', async () => {
+    const inputId = 'answered-rescue-B';
+    state.source.conversationId = 'chat-C';
+    state.source.chatIds.push('chat-B', 'chat-C');
+    state.source.retiredChatAt['chat-A'] = 200;
+    state.destination = { id: inputId, conversationId: 'chat-B', projectId: state.source.projectId, archivedAt: 300 };
+    state.durables.set('resume-newchat-fallback', { version: 1, jobs: [{
+      sourceSessionId: state.source.id, sourceConversationId: 'chat-A', handoffId: 'handoff-1',
+      failedToken: 'answered-rescue-token', inputId, projectId: state.source.projectId,
+      sourceBrowserId: 'aaaaaaaaaaaaaaaa', title: 'Original title', acceptedAt: 100, stage: 'answered',
+      firstAnswer: { conversationId: 'chat-B', inputMessageId: 'question-1', answerMessageId: 'answer-1' }
+    }] });
+    const offer = await resumeNewChatRescueInfo(state.source.id);
+    expect(offer).toMatchObject({ destinationSessionId: inputId, destinationConversationId: 'chat-B',
+      stage: 'answered', canDiscard: true, destinationArchived: true });
+    expect(await discardAnsweredResumeNewChatRescue(state.source.id, offer!, Symbol('forged'))).toBe(false);
+    state.failLedgerWrite = true;
+    await expect(discardAnsweredResumeNewChatRescue(state.source.id, offer!, ANSWERED_RESCUE_DISCARD_NATIVE_PROOF))
+      .rejects.toThrow('fallback ledger fsync refused');
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{ stage: 'answered' }] });
+    state.failLedgerWrite = false;
+    expect(await discardAnsweredResumeNewChatRescue(state.source.id, offer!, ANSWERED_RESCUE_DISCARD_NATIVE_PROOF)).toBe(true);
+    expect(state.durables.get('resume-newchat-fallback')).toMatchObject({ jobs: [{
+      stage: 'discarded-by-ceo', discardedBy: 'ceo', firstAnswer: { answerMessageId: 'answer-1' }
+    }] });
+    expect(state.destination).toMatchObject({ id: inputId, conversationId: 'chat-B', archivedAt: 300 });
+    expect(state.source.conversationId).toBe('chat-C');
+    expect(state.sent).toHaveLength(0);
+    expect(await resumeNewChatRescueInfo(state.source.id)).toBeNull();
+  });
+  it('does not offer CEO discard while the answered destination is not archived', async () => {
+    state.source.conversationId = 'chat-C';
+    state.source.chatIds.push('chat-C');
+    state.source.retiredChatAt['chat-A'] = 200;
+    state.destination = { id: 'answered-rescue-B', conversationId: 'chat-B', projectId: state.source.projectId };
+    state.durables.set('resume-newchat-fallback', { version: 1, jobs: [{
+      sourceSessionId: state.source.id, sourceConversationId: 'chat-A', handoffId: 'handoff-1',
+      failedToken: 'answered-rescue-token', inputId: 'answered-rescue-B', projectId: state.source.projectId,
+      sourceBrowserId: 'aaaaaaaaaaaaaaaa', title: 'Original title', acceptedAt: 100, stage: 'answered',
+      firstAnswer: { conversationId: 'chat-B', inputMessageId: 'question-1', answerMessageId: 'answer-1' }
+    }] });
+    expect(await resumeNewChatRescueInfo(state.source.id)).toMatchObject({ stage: 'answered', canDiscard: false });
   });
 });

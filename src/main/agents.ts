@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { AgentInfo, AgentMessage, AgentState, ReasoningEffort, SwarmState } from '../shared/session.js';
+import { currentAckAuthorityEpoch } from './durable.js';
 import { REASONING_EFFORTS, isReasoningEffort } from '../shared/session.js';
 import { getConfig } from './config.js';
 import { setWorkerSlotSource, workerSlotsRefusal } from './chats-at-once.js';
@@ -148,7 +149,8 @@ export class NoChatError extends AgentsBusyError {
         '(a client such as Codex sends every tool call as a new request). A sub-agent run belongs to the chat, or the ' +
         'single request, that started it, so this call cannot reach a run started by another call. Do not call agents ' +
         'action=spawn again: a new run would be just as unreachable. Sub-agents work from a ChatGPT chat in the browser; ' +
-        'if this is one, the app may identify it in a moment.'
+        'if this is one, the app may identify it in a moment. If the chat is open in another computer\'s browser, call ' +
+        'that computer\'s Core instead: only the computer whose browser holds the chat can identify it.'
     );
   }
 }
@@ -433,7 +435,7 @@ const retireListeners = new Set<(conversationIds: readonly string[]) => void>();
 const finishListeners = new Set<(conversationId: string) => void>();
 const loopBreakerListeners = new Set<(incident: WorkerLoopRejection) => void>();
 let persist: (() => void) | null = null;
-let persistNow: ((snapshot: SwarmSnapshot | null) => Promise<void>) | null = null;
+let persistNow: ((snapshot: SwarmSnapshot | null, commitAllowed?: () => boolean | Promise<boolean>, synchronousCommit?: boolean) => Promise<void | boolean>) | null = null;
 let criticalMutationRevision = 0;
 let persistedCriticalRevision = 0;
 let criticalPersistFlight: Promise<boolean> | null = null;
@@ -568,6 +570,14 @@ const activeFinishStages = new Map<Agent, FinishStageState>();
 const uncommittedCompletedReportAcks = new Set<Agent>();
 /** An ACK first crosses a durable inbox write without close authority, then a second barrier publishes it. */
 const preparedCompletedReportAcks = new Set<Agent>();
+/** MCP receipts under a conditional durable grant remain re-offerable in every
+ * unguarded snapshot, including background writes racing the ACK fsync. */
+const guardedAckIds = new Set<string>();
+/** Extra persistence-only witness; never a model/tool argument. Acked messages
+ * with this witness remain in snapshots so recovery can reoffer after a restart. */
+type AuthorityStampedAgentMessage = AgentMessage & { ackAuthorityEpoch?: string };
+type AuthorityStampedWorkerInfo = AgentInfo & { completedReportAckAuthorityEpoch?: string };
+let capturingGuardedAck = false;
 /** Local archive transactions temporarily fence new work for one exact prime conversation. */
 const ownedWorkerArchiveReservations = new Map<string, { token: symbol; expiresAt: number }>();
 const OWNED_ARCHIVE_RESERVATION_TTL_MS = 10 * 60_000;
@@ -607,7 +617,7 @@ export function onSwarmPersist(handler: (() => void) | null): void {
  * persistence adapter re-reading mutable broker state after an await and accidentally claiming
  * a different generation durable.
  */
-export function onSwarmPersistNow(handler: ((snapshot: SwarmSnapshot | null) => Promise<void>) | null): void {
+export function onSwarmPersistNow(handler: ((snapshot: SwarmSnapshot | null, commitAllowed?: () => boolean | Promise<boolean>, synchronousCommit?: boolean) => Promise<void | boolean>) | null): void {
   persistNow = handler;
 }
 
@@ -616,8 +626,29 @@ export function onSwarmPersistNow(handler: ((snapshot: SwarmSnapshot | null) => 
  * Returns false when the host has not wired an immediate persistence sink yet; it never
  * silently treats the debounced callback as an fsync-equivalent barrier.
  */
-export async function persistCriticalSwarmNow(): Promise<boolean> {
+export async function persistCriticalSwarmNow(
+  commitAllowed?: () => boolean | Promise<boolean>,
+  synchronousCommit = false
+): Promise<boolean> {
   if (!persistNow) return false;
+  if (commitAllowed) {
+    // A protected ACK must use its own exact snapshot and conditional sink,
+    // never join an unrelated persistence flight admitted by another caller.
+    if (criticalPersistFlight) await criticalPersistFlight;
+    if (synchronousCommit) {
+      const allowed = commitAllowed();
+      if (typeof allowed !== 'boolean' || !allowed) return false;
+    } else if (!await commitAllowed()) return false;
+    const targetRevision = criticalMutationRevision;
+    const snapshot = snapshotSwarmIncludingUnpublished(true);
+    const accepted = await persistNow(snapshot, commitAllowed, synchronousCommit);
+    // In synchronous mode the sink has already checked the capability in the same event-loop
+    // turn as its atomic rename. A later revocation cannot retroactively invalidate that commit.
+    if (accepted === false || (!synchronousCommit && !await commitAllowed())) return false;
+    persistedCriticalRevision = Math.max(persistedCriticalRevision, targetRevision);
+    void archiveWorkerAssignments(snapshot);
+    return true;
+  }
   if (persistedCriticalRevision >= criticalMutationRevision) return true;
   if (!criticalPersistFlight) {
     criticalPersistFlight = (async () => {
@@ -901,6 +932,13 @@ function ownedWorkerArchiveRows(ownerConversationId: string): OwnedWorkerArchive
         state: agent.info.state, result: agent.info.result, completedReportId: agent.info.completedReportId ?? null,
         completedReportAckedAt: agent.info.completedReportAckedAt ?? null, pending: agent.info.pending,
         awaitingAck: agent.info.awaitingAck, silenceParked: agent.info.silenceParked === true })));
+}
+
+/** Read-only archive preview. Never reserves a family, and never treats a
+ * title or a worker alias as proof of ownership. The archive transaction
+ * takes its own fresh reservation and rechecks all these rows. */
+export function previewOwnedWorkerArchive(ownerConversationId: string): OwnedWorkerArchiveSnapshot[] {
+  return ownedWorkerArchiveRows(ownerConversationId).map(row => ({ ...row }));
 }
 
 function sameOwnedWorkerArchiveRows(a: readonly OwnedWorkerArchiveSnapshot[], b: readonly OwnedWorkerArchiveSnapshot[]): boolean {
@@ -3096,7 +3134,7 @@ function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX
   const waiting: AgentMessage[] = [];
   let offeredChars = 0;
   for (const message of agent.queue) {
-    if (message.ackedAt !== null || message.offeredViaRevival || unpublishedMessages.has(message)) continue;
+    if (message.ackedAt !== null || message.offeredViaRevival || message.revivalDeliveryUncertainCommandId || unpublishedMessages.has(message)) continue;
     if (offeredChars + message.text.length > maxChars) break;
     waiting.push(message);
     offeredChars += message.text.length;
@@ -3195,6 +3233,10 @@ function acknowledgeAgentOffers(
   );
   if (offered.length === 0) return [];
   const now = Date.now();
+  if (capturingGuardedAck) for (const message of offered) {
+    guardedAckIds.add(message.id);
+    (message as AuthorityStampedAgentMessage).ackAuthorityEpoch = currentAckAuthorityEpoch();
+  }
   for (const message of offered) message.ackedAt = now;
   agent.info.delivered += offered.length;
   recount(agent);
@@ -3207,6 +3249,8 @@ function acknowledgeAgentOffers(
       if (!worker.info.completedReportId || message.id !== worker.info.completedReportId ||
           worker.info.runId !== agent.info.runId) continue;
       worker.info.completedReportAckedAt = now;
+      if (capturingGuardedAck)
+        (worker.info as AuthorityStampedWorkerInfo).completedReportAckAuthorityEpoch = currentAckAuthorityEpoch();
       uncommittedCompletedReportAcks.add(worker);
       preparedCompletedReportAcks.delete(worker);
       completedReportAcknowledged = true;
@@ -3219,7 +3263,8 @@ function acknowledgeAgentOffers(
 }
 
 /** The caller must await this fsync-equivalent fence before any worker tab can retire. */
-export async function persistCompletedReportAcksNow(): Promise<boolean> {
+export async function persistCompletedReportAcksNow(commitAllowed?: () => Promise<boolean>): Promise<boolean> {
+  if (commitAllowed && !await commitAllowed()) return false;
   if (uncommittedCompletedReportAcks.size === 0) return true;
   const currentProofs = () => [...uncommittedCompletedReportAcks].map(agent => ({ agent,
     reportId: agent.info.completedReportId, ackedAt: agent.info.completedReportAckedAt }))
@@ -3237,6 +3282,7 @@ export async function persistCompletedReportAcksNow(): Promise<boolean> {
   const unprepared = pending.filter(({ agent }) => !preparedCompletedReportAcks.has(agent));
   if (unprepared.length > 0) {
     if (!(await persistCriticalSwarmNow())) return false;
+    if (commitAllowed && !await commitAllowed()) return false;
     let preparedAny = false;
     for (const { agent, reportId, ackedAt } of unprepared) {
       if (!uncommittedCompletedReportAcks.has(agent) || agent.info.completedReportId !== reportId ||
@@ -3250,7 +3296,9 @@ export async function persistCompletedReportAcksNow(): Promise<boolean> {
     uncommittedCompletedReportAcks.has(agent) && preparedCompletedReportAcks.has(agent) &&
     agent.info.completedReportId === reportId && agent.info.completedReportAckedAt === ackedAt);
   if (ready.length === 0) return true;
-  if (!(await persistCriticalSwarmNow())) return false;
+  if (commitAllowed && !await commitAllowed()) return false;
+  if (!(await persistCriticalSwarmNow(commitAllowed))) return false;
+  if (commitAllowed && !await commitAllowed()) return false;
   for (const { agent, reportId, ackedAt } of ready) {
     if (agent.info.completedReportId === reportId && agent.info.completedReportAckedAt === ackedAt) {
       uncommittedCompletedReportAcks.delete(agent);
@@ -3297,6 +3345,68 @@ export function acknowledgeOffersForCaller(
     acknowledgeAgentOffers(owner.agents.get(PRIME_ID)!, byFinish, callStartedAt)) };
   if (caller.runId && !selectedFamily(caller)) return null;
   return acknowledgeOffersForConversation(caller.conversationId, byFinish, callStartedAt, allowDormantWorkerFinishRetry);
+}
+
+/** Roll back only this exact acknowledgement, without touching later offers or
+ * a concurrent receipt. Used if slot authority expires during durability. */
+function undoGuardedOffers(messages: readonly AgentMessage[]): void {
+  let changedAny = false;
+  for (const receipt of messages) {
+    for (const family of allFamilies()) {
+      for (const agent of family.agents.values()) {
+        const message = agent.queue.find(row => row.id === receipt.id && row.ackedAt === receipt.ackedAt);
+        if (!message || message.ackedAt === null) continue;
+        message.ackedAt = null;
+        delete (message as AuthorityStampedAgentMessage).ackAuthorityEpoch;
+        agent.info.delivered = Math.max(0, agent.info.delivered - 1);
+        recount(agent);
+        changedAny = true;
+        if (agent.info.role !== 'prime') continue;
+        const worker = family.agents.get(message.from);
+        if (!worker || worker.info.completedReportId !== message.id ||
+            worker.info.completedReportAckedAt !== receipt.ackedAt) continue;
+        worker.info.completedReportAckedAt = null;
+        delete (worker.info as AuthorityStampedWorkerInfo).completedReportAckAuthorityEpoch;
+        uncommittedCompletedReportAcks.delete(worker);
+        preparedCompletedReportAcks.delete(worker);
+      }
+    }
+  }
+  if (changedAny) changed('critical');
+}
+
+/** MCP-only guarded ACK. The decision is repeated INSIDE durability, rather
+ * than relying on the kernel's earlier delivery fence. */
+export async function acknowledgeOffersForCallerGuarded(
+  input: Caller, byFinish: boolean, callStartedAt: number,
+  allowDormantWorkerFinishRetry: boolean, commitAllowed: () => Promise<boolean>
+): Promise<{ agentId: string; messages: AgentMessage[] } | null> {
+  if (!await commitAllowed()) return null;
+  capturingGuardedAck = true;
+  let accepted: { agentId: string; messages: AgentMessage[] } | null;
+  try {
+    accepted = acknowledgeOffersForCaller(input, byFinish, callStartedAt, allowDormantWorkerFinishRetry);
+  } finally {
+    capturingGuardedAck = false;
+  }
+  if (!accepted?.messages.length) return accepted;
+  for (const message of accepted.messages) guardedAckIds.add(message.id);
+  try {
+    if (await commitAllowed() && await persistCompletedReportAcksNow(commitAllowed) &&
+        await commitAllowed() && await persistCriticalSwarmNow(commitAllowed) && await commitAllowed()) {
+      for (const message of accepted.messages) guardedAckIds.delete(message.id);
+      return accepted;
+    }
+  } catch (error) {
+    undoGuardedOffers(accepted.messages);
+    for (const message of accepted.messages) guardedAckIds.delete(message.id);
+    await persistCriticalSwarmNow().catch(() => false);
+    throw error;
+  }
+  undoGuardedOffers(accepted.messages);
+  for (const message of accepted.messages) guardedAckIds.delete(message.id);
+  await persistCriticalSwarmNow().catch(() => false);
+  return null;
 }
 
 /** Explicit local receipts retire only report ids the caller says it consumed. */
@@ -4048,6 +4158,64 @@ export function workerRevivalDeliveredSince(
   );
 }
 
+/** Exact durable positive Send evidence for an accepted command restored from the WAL.
+ * Unlike workerRevivalDeliveredSince(), this intentionally has no time-based legacy
+ * fallback: an unrelated later revival offer must not acquit an unconfirmed Send. The
+ * marker survives even when the worker consumed all payload rows and the queue snapshot
+ * no longer contains their ids. */
+export function workerRevivalCommandConfirmed(
+  id: string, conversationId: string, commandId: string, runId?: string
+): boolean {
+  const agent = scopedRun(runId)?.agents.get(id);
+  return Boolean(commandId && agent?.info.conversationId === conversationId &&
+    agent.info.lastRevivalCommandId === commandId);
+}
+
+/** An accepted browser wake can have reached ChatGPT even when its ACK is missing.
+ * This is not a sent receipt; it is an unresolved, durable no-replay fence for the
+ * exact inbox rows whose text could have escaped through this command. */
+export function noteWorkerRevivalDeliveryUncertain(
+  id: string, conversationId: string, messageIds: readonly string[], commandId: string, runId?: string
+): boolean {
+  const agent = scopedRun(runId)?.agents.get(id);
+  if (!agent || agent.info.conversationId !== conversationId || !commandId) return false;
+  const wanted = new Set(messageIds);
+  let updated = false;
+  let matched = 0;
+  for (const message of agent.queue) {
+    if (!wanted.has(message.id)) continue;
+    matched += 1;
+    if (message.ackedAt !== null || message.offeredViaRevival) continue;
+    if (message.revivalDeliveryUncertainCommandId && message.revivalDeliveryUncertainCommandId !== commandId) continue;
+    if (message.revivalDeliveryUncertainCommandId !== commandId) {
+      message.revivalDeliveryUncertainCommandId = commandId;
+      updated = true;
+    }
+  }
+  if (updated) { recount(agent); changed('critical'); }
+  // Never confirm an accepted payload whose exact broker rows disappeared before this
+  // barrier. An ACK-reconciled row is safe, but an unknown row has no durable replay fence.
+  return matched === wanted.size;
+}
+
+/** Release an uncertain delivery only on a positively established pre-Send refusal.
+ * Callers must persist the broker revision BEFORE accepting the failed browser ACK. */
+export function clearWorkerRevivalDeliveryUncertain(
+  id: string, conversationId: string, commandId: string, runId?: string
+): boolean {
+  const agent = scopedRun(runId)?.agents.get(id);
+  if (!agent || agent.info.conversationId !== conversationId || !commandId) return false;
+  let changedRows = false;
+  for (const message of agent.queue) {
+    if (message.revivalDeliveryUncertainCommandId !== commandId) continue;
+    if (message.offeredViaRevival || message.ackedAt !== null) return false;
+    message.revivalDeliveryUncertainCommandId = null;
+    changedRows = true;
+  }
+  if (changedRows) { recount(agent); changed('critical'); }
+  return true;
+}
+
 /**
  * The user message the extension types into a woken worker's chat.
  *
@@ -4066,7 +4234,7 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
     // the worker's next authenticated call proves receipt, but it must never be typed again by
     // a later revival in the meantime. This matters especially across feature-disable parking:
     // an active revived worker can be put back to sleep before it makes another tool call.
-    if (message.ackedAt !== null || message.offeredViaRevival || unpublishedMessages.has(message)) continue;
+    if (message.ackedAt !== null || message.offeredViaRevival || message.revivalDeliveryUncertainCommandId || unpublishedMessages.has(message)) continue;
     if (waiting.length > 0 && chars + message.text.length > MAX_INBOX_OFFER_CHARS) break;
     waiting.push(message);
     chars += message.text.length;
@@ -4109,7 +4277,7 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   // report in the prime's existing inbox/history; status carries only a bounded task preview.
   if (label !== undefined) agent.info.label = label;
   agent.info.task = agent.queue
-    .filter((message) => message.ackedAt === null && !message.offeredViaRevival)
+    .filter((message) => message.ackedAt === null && !message.offeredViaRevival && !message.revivalDeliveryUncertainCommandId)
     .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
   agent.info.result = null;
   agent.info.completedReportAckedAt = null;
@@ -4172,6 +4340,7 @@ export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string
       (message) =>
         message.ackedAt === null &&
         message.offeredAt === null &&
+        !message.revivalDeliveryUncertainCommandId &&
         !unpublishedMessages.has(message)
     );
     if (!hasUnseen || freeWorkerSlots(run.runId) <= 0 || globalFreeWorkerSlots() <= 0) continue;
@@ -4258,12 +4427,19 @@ export function noteWorkerRevived(
   agent.info.result = null;
   if (commandId) agent.info.lastRevivalCommandId = commandId;
   const offered = new Set(messageIds);
+  // The current pending plan intentionally excludes rows already fenced as uncertain.
+  // A delayed positive ACK may therefore supply no ids; the immutable command marker
+  // on those exact broker rows is sufficient to resolve this *same* accepted wake.
+  if (commandId) for (const message of agent.queue) {
+    if (message.revivalDeliveryUncertainCommandId === commandId) offered.add(message.id);
+  }
   for (const message of agent.queue) {
     if (message.ackedAt !== null || !offered.has(message.id)) continue;
     message.offeredAt = now;
     message.offers += 1;
     message.offeredOnFinish = false;
     message.offeredViaRevival = true;
+    message.revivalDeliveryUncertainCommandId = null;
   }
   recount(agent);
   logInfo(`multi-agent: revival message reached ${id} in conversation ${conversationId}; waiting for worker liveness`);
@@ -4366,12 +4542,27 @@ const transientWakeRetries = new Map<string, number>();
  * moment ago — so it returns to `sleeping` and the prime can try again. The prime is told,
  * because it is holding a message it believes was delivered.
  */
-export function failWorkerRevival(id: string, why: string, runId?: string, options: { transient?: boolean } = {}): AgentMessage | null {
+export function failWorkerRevival(id: string, why: string, runId?: string, options: { transient?: boolean; deliveryUncertain?: boolean } = {}): AgentMessage | null {
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || agent.info.state !== 'waking') return null;
   if (isOwnedWorkerArchiveReserved(run?.primeConversationId ?? '')) return null;
   const chat = agent.info.conversationId ?? id;
+  if (options.deliveryUncertain) {
+    // A timed-out ACK does not prove Send failed. Preserve the exact accepted rows,
+    // return the slot to sleeping, and do not count an unproven delivery as a failed
+    // ChatGPT conversation eligible for terminal failure or an automatic retry.
+    const terminal = returnWakingWorkerToStopped(agent, Date.now(), why);
+    const prime = primeAgent(run);
+    const report = terminal ?? newMessage(id, PRIME_ID,
+      `[${id} delivery uncertain] The browser accepted this wake, but its Send result was not confirmed. ` +
+      'The original messages are protected from automatic replay, including after restart. ' +
+      'Inspect the worker conversation before deciding how to proceed.');
+    if (!terminal) prime.queue.push(report);
+    recount(prime);
+    changed('critical');
+    return report;
+  }
   if (options.transient) {
     const retries = (transientWakeRetries.get(chat) ?? 0) + 1;
     if (retries <= TRANSIENT_WAKE_RETRIES) {
@@ -5784,8 +5975,8 @@ export async function archiveWorkerAssignments(snapshot: SwarmSnapshot | null): 
  * this helper private makes that distinction structural rather than a convention callers can
  * accidentally bypass.
  */
-function snapshotSwarmIncludingUnpublished(): SwarmSnapshot | null {
-  return buildSwarmSnapshot(true);
+function snapshotSwarmIncludingUnpublished(includeGuardedAcks = false): SwarmSnapshot | null {
+  return buildSwarmSnapshot(true, includeGuardedAcks);
 }
 
 /**
@@ -5801,7 +5992,7 @@ function savedFormerRunIds(saved: unknown, current: string): string[] | undefine
   return bounded.length ? bounded : undefined;
 }
 
-function buildSwarmSnapshot(includeUnpublished: boolean): SwarmSnapshot | null {
+function buildSwarmSnapshot(includeUnpublished: boolean, includeGuardedAcks = false): SwarmSnapshot | null {
   const stageEligible = (run: Run): boolean => {
     const stage = activeSpawnStages.get(run);
     return !stage || stage.durableReady;
@@ -5817,18 +6008,18 @@ function buildSwarmSnapshot(includeUnpublished: boolean): SwarmSnapshot | null {
   const snapshot: SwarmSnapshot = { version: 7, savedAt: Date.now(), runId: sole?.runId ?? null,
     ...(sole?.setupProfileId ? { setupProfileId: sole.setupProfileId } : {}),
     primeConversationId: sole?.primeConversationId ?? null, startedAt: sole?.startedAt ?? null,
-    agents: sole ? serializeAgents(sole.agents, includeUnpublished) : [],
+    agents: sole ? serializeAgents(sole.agents, includeUnpublished, includeGuardedAcks) : [],
     activeRuns: active.map(r => ({ runId: r.runId, ...(r.formerRunIds?.length ? { formerRunIds: r.formerRunIds } : {}),
       ...(r.setupProfileId ? { setupProfileId: r.setupProfileId } : {}), primeConversationId: r.primeConversationId,
       primeRequestId: r.primeRequestId,
       localOwnerId: r.localOwnerId,
-      startedAt: r.startedAt, agents: serializeAgents(r.agents, includeUnpublished) })),
+      startedAt: r.startedAt, agents: serializeAgents(r.agents, includeUnpublished, includeGuardedAcks) })),
     ...(retiredManagedWorkerConversations.size ? { managedRetiredConversations: [...retiredManagedWorkerConversations] } : {}),
     dormantRuns: dormant.map(h => ({ ...(h.formerRunIds?.length ? { formerRunIds: h.formerRunIds } : {}),
       ...(h.setupProfileId ? { setupProfileId: h.setupProfileId } : {}), primeConversationId: h.primeConversationId, startedAt: h.startedAt,
       primeRequestId: h.primeRequestId,
       localOwnerId: h.localOwnerId,
-      parkedAt: h.parkedAt, agents: serializeAgents(h.agents, includeUnpublished) })) };
+      parkedAt: h.parkedAt, agents: serializeAgents(h.agents, includeUnpublished, includeGuardedAcks) })) };
   const offers = collectManagedWorktreeCleanupOffers([
     ...(snapshot.activeRuns ?? []).map(run => run.agents),
     ...(snapshot.dormantRuns ?? []).map(run => run.agents)
@@ -5837,7 +6028,7 @@ function buildSwarmSnapshot(includeUnpublished: boolean): SwarmSnapshot | null {
   return snapshot;
 }
 
-function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean): SerializedAgent[] {
+function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean, includeGuardedAcks = false): SerializedAgent[] {
   const stage = [...activeSpawnStages.values()].find(candidate => candidate.run.agents === agents && !candidate.settled);
   const stagedEligible = !stage || stage.durableReady;
   const stagedFinishes =
@@ -5866,6 +6057,15 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
           : { ...agent.info };
       if (uncommittedCompletedReportAcks.has(agent) && (!includeUnpublished || !preparedCompletedReportAcks.has(agent)))
         info.completedReportAckedAt = null;
+      if (!includeGuardedAcks && info.completedReportId && guardedAckIds.has(info.completedReportId))
+        info.completedReportAckedAt = null;
+      if (!includeGuardedAcks) info.delivered = Math.max(0, info.delivered -
+        agent.queue.filter(message => guardedAckIds.has(message.id) && message.ackedAt !== null).length);
+      if (!includeGuardedAcks) {
+        const pendingGuarded = agent.queue.filter(message => guardedAckIds.has(message.id) && message.ackedAt !== null);
+        info.pending += pendingGuarded.length;
+        info.awaitingAck += pendingGuarded.filter(message => message.offeredAt !== null).length;
+      }
       const finishAcknowledged =
         includeUnpublished && finish && !finish.settled && finish.run.agents === agents
           ? new Set(finish.acknowledgedMessageIds)
@@ -5879,11 +6079,13 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
       const queue = agent.queue
         .filter(
           (message) =>
-            message.ackedAt === null &&
+            (message.ackedAt === null || (!includeGuardedAcks && guardedAckIds.has(message.id)) ||
+              Boolean((message as AuthorityStampedAgentMessage).ackAuthorityEpoch)) &&
             (!finishAcknowledged || !finishAcknowledged.has(message.id)) &&
             (includeUnpublished || !unpublishedMessages.has(message))
         )
-        .map((message) => ({ ...message }));
+        .map((message) => ({ ...message,
+          ...(!includeGuardedAcks && guardedAckIds.has(message.id) ? { ackedAt: null } : {}) }));
       if (finishAcknowledged) {
         info.pending = queue.length;
         info.awaitingAck = queue.filter((message) => message.offeredAt !== null).length;
@@ -5919,6 +6121,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
   activeFinishStages.clear();
   uncommittedCompletedReportAcks.clear();
   preparedCompletedReportAcks.clear();
+  guardedAckIds.clear();
   criticalMutationRevision = 0;
   persistedCriticalRevision = 0;
   criticalPersistFlight = null;
@@ -6128,6 +6331,7 @@ export function restoreSwarm(snapshot: SwarmSnapshot | null): void {
 function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number): { agents: Map<string, Agent>; repaired: boolean } {
   const agents = new Map<string, Agent>();
   let repaired = false;
+  const revokedReceiptIds = new Set<string>();
   for (const entry of entries) {
     if (!entry?.info?.id || agents.has(entry.info.id)) {
       repaired = true;
@@ -6165,15 +6369,26 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
             : null,
         silenceParked: entry.info.silenceParked === true
       },
-      queue: (Array.isArray(entry.queue) ? entry.queue : []).map((message) => ({
-        ...message,
-        offeredAt:
-          message.offeredViaRevival === true && typeof message.offeredAt === 'number' && Number.isFinite(message.offeredAt)
-            ? message.offeredAt
-            : null,
-        offeredOnFinish: message.offeredOnFinish ?? false,
-        offeredViaRevival: message.offeredViaRevival === true
-      }))
+      queue: (Array.isArray(entry.queue) ? entry.queue : []).map((message) => {
+        const stamp = (message as AuthorityStampedAgentMessage).ackAuthorityEpoch;
+        const revoked = typeof stamp === 'string' && stamp !== currentAckAuthorityEpoch();
+        if (revoked) {
+          repaired = true;
+          revokedReceiptIds.add(message.id);
+        }
+        return {
+          ...message,
+          ...(revoked ? { ackedAt: null, ackAuthorityEpoch: undefined } : {}),
+          offeredAt:
+            !revoked && message.offeredViaRevival === true && typeof message.offeredAt === 'number' && Number.isFinite(message.offeredAt)
+              ? message.offeredAt
+              : null,
+          offeredOnFinish: message.offeredOnFinish ?? false,
+          offeredViaRevival: message.offeredViaRevival === true,
+          revivalDeliveryUncertainCommandId: typeof message.revivalDeliveryUncertainCommandId === 'string'
+            ? message.revivalDeliveryUncertainCommandId : null
+        };
+      })
     };
     if (agent.info.role === 'worker') {
       if (agent.info.state === 'invited' && agent.info.conversationId) {
@@ -6204,9 +6419,29 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
         repaired = true;
       }
     }
+    if (agent.info.role === 'prime') agent.info.delivered =
+      Math.max(0, agent.info.delivered - agent.queue.filter(message => revokedReceiptIds.has(message.id)).length);
     recount(agent);
     agents.set(entry.info.id, agent);
     if (agent.info.role === 'worker' && agent.info.managedWorktree) managedWorktreeHistoryPossible = true;
+  }
+  // The terminal worker's close authority lives on its OWN row, whereas the
+  // receipt was attached to the prime's queue. Both must roll back together.
+  for (const agent of agents.values()) {
+    if (agent.info.role === 'worker' && agent.info.completedReportId &&
+        revokedReceiptIds.has(agent.info.completedReportId)) {
+      agent.info.completedReportAckedAt = null;
+      repaired = true;
+    }
+    if (agent.info.role === 'worker') {
+      const info = agent.info as AuthorityStampedWorkerInfo;
+      if (info.completedReportAckAuthorityEpoch &&
+          info.completedReportAckAuthorityEpoch !== currentAckAuthorityEpoch()) {
+        info.completedReportAckedAt = null;
+        delete info.completedReportAckAuthorityEpoch;
+        repaired = true;
+      }
+    }
   }
   return { agents, repaired };
 }
@@ -6216,6 +6451,7 @@ export function resetAgentsForTests(): void {
   clearWorkerLoopRejections();
   uncommittedCompletedReportAcks.clear();
   preparedCompletedReportAcks.clear();
+  guardedAckIds.clear();
   ownedWorkerArchiveReservations.clear();
   requestOwnerEpoch++;
   requestOwnerRecovery = null;

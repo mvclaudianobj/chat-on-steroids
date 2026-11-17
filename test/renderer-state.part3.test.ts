@@ -147,10 +147,10 @@ it('keeps secret-key input on secure-storage failure', async () => {
 
 it('never lets an older secret save erase a newer value typed while IPC is in flight', async () => {
   let releaseGoal!: (value: any) => void;
-  let releaseApi!: (value: any) => void;
+  const untrustedApi = vi.fn();
   const deferred = await mountChat({}, [], {
     setGoalKey: () => new Promise((resolve) => (releaseGoal = resolve)),
-    setApiKey: () => new Promise((resolve) => (releaseApi = resolve))
+    setApiKey: untrustedApi
   });
   const goal = deferred.window.document.getElementById('goalKey') as HTMLInputElement;
   goal.value = 'sk-or-v1-old';
@@ -162,11 +162,16 @@ it('never lets an older secret save erase a newer value typed while IPC is in fl
   api.value = 'sk-new';
 
   releaseGoal({ ok: true, data: { ...deferred.state, hasGoalKey: true } });
-  releaseApi({ ok: true, data: { ...deferred.state, hasApiKey: true } });
+  deferred.window.document.dispatchEvent(new deferred.window.CustomEvent('secret:setup:trusted-result', {
+    detail: { ok: true, state: { ...deferred.state, hasApiKey: true },
+      profileId: deferred.state.config.tunnel.profileId ?? 'default',
+      removed: false, draftUnchanged: false }
+  }));
   await settle();
   await settle();
   expect(goal.value).toBe('sk-or-v1-new');
   expect(api.value).toBe('sk-new');
+  expect(untrustedApi).not.toHaveBeenCalled();
 });
 
 it('does not turn whitespace in the OpenRouter key field into a remove-key request', async () => {

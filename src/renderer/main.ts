@@ -42,6 +42,8 @@ import { initTour } from './tour.js';
 import { playSoundCue } from './sound-cues.js';
 import { inQuietHours } from '../shared/phone-push.js';
 import { collectSettings, initSettingsSearch, searchSettings } from './settings-search.js';
+import { initSlots } from './slots.js';
+import { initProjectApprovalGrantsUi } from './approval-grants-ui.js';
 import { matchesWords } from './palette.js';
 import { installNotificationCenter } from './notification-center.js';
 import { initJarvis } from './jarvis.js';
@@ -78,7 +80,7 @@ import {
 } from '../shared/types.js';
 import type { SwarmState } from '../shared/session.js';
 import { $, ago, disclosureChevron, el, elapsedDurationText, icon, paintWhenShown, run, shortAgo, toast } from './dom.js';
-import { chatApply, chatSettingsPatch, chatVisible, initChat, openChatSearch, openChatView, openFeedback, openScheduledChat, selectedChatWorkspaceId, selectChatSession, selectedChatSession } from './chat.js';
+import { chatApply, chatSettingsPatch, chatVisible, initChat, approvalCardPanel, openChatSearch, openChatView, openFeedback, openScheduledChat, selectedChatWorkspaceId, selectChatSession, selectedChatSession } from './chat.js';
 import { publishStopNoticeTexts } from './stop-notices.js';
 import { publishMainTexts } from './main-texts.js';
 import { paintSharedTunnel } from './tunnel-warning.js';
@@ -91,6 +93,7 @@ import { mountBrainImport } from './brain-import-ui.js';
 import { initRemoteHostsUi } from './remote-hosts.js';
 import { paintMarksCompatibility } from './platform-compat-ui.js';
 import { initAboutCopy, paintAbout } from './about-ui.js';
+import { initApprovalInbox } from './approval-inbox.js';
 
 declare global {
   interface Window {
@@ -188,6 +191,38 @@ const settingsSearch = initSettingsSearch({
   open: tab => showTab(tab),
   shown: () => document.querySelector<HTMLElement>('.app')!.dataset.screen === 'settings'
 });
+let wizardOwnerSlot = 1;
+const slotsUi = initSlots(api, { toast, selectedSetupSlot: slot => {
+  wizardOwnerSlot = slot;
+  const slotOne = slot === 1;
+  // UI ownership is a human tab choice, not part of an incoming state snapshot.
+  // This attribute also fail-closes the global wizard in CSS during a repaint.
+  document.querySelector<HTMLElement>('.panel[data-panel="setup"]')?.setAttribute('data-setup-owner-slot', String(slot));
+  // These existing wizard actions currently persist through the active
+  // global Setup. They must remain exclusive to Slot 1 until F3/slot-aware
+  // connection handlers can reuse them without writing its credentials.
+  $('wizard').hidden = !slotOne;
+  const track = document.querySelector<HTMLElement>('.setup-track');
+  if (track) track.hidden = !slotOne;
+} });
+// The canonical Setup controls retain Slot 1-only main handlers (including
+// API key blur, connect and diagnostics). Merely hiding a node is NOT a
+// security boundary: suppress every UI event when secondary Setup is shown.
+// Secondary wizard controls have separate trusted preload witnesses.
+for (const type of ['click', 'change', 'input', 'blur', 'focusout', 'keydown', 'submit']) {
+  $('wizard').addEventListener(type, event => {
+    if (wizardOwnerSlot === 1) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+}
+const globalSetupRail = document.querySelector<HTMLElement>('.setup-track > .setup-rail');
+globalSetupRail?.addEventListener('click', event => {
+  if (wizardOwnerSlot !== 1) { event.preventDefault(); event.stopImmediatePropagation(); }
+}, true);
+initProjectApprovalGrantsUi(api);
+document.addEventListener('slots:open-settings', () => showTab('setup'));
+$('openSlotsSettings').addEventListener('click', () => showTab('setup'));
 initSetupGuide();
 const browserSetup = initBrowserSetup({
   choose: chooseChatBrowser,
@@ -254,9 +289,13 @@ let applying = false;
  * its `change` event saves it. Only that exact dirty case is protected; an idle/focused-but-clean
  * field still follows persisted state normally.
  */
+const paintedFieldValues = new WeakMap<HTMLElement, string | boolean>();
 function applyValue(control: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, next: string, previous?: string): void {
-  const dirty = (document.activeElement === control || requestedSettings !== null) && previous !== undefined && control.value !== previous;
-  if (!dirty) control.value = next;
+  const baseline = paintedFieldValues.get(control) ?? previous;
+  if (baseline === undefined || control.value === baseline || control.value === next) {
+    control.value = next;
+    paintedFieldValues.set(control, next);
+  }
 }
 
 /**
@@ -264,8 +303,11 @@ function applyValue(control: HTMLInputElement | HTMLSelectElement | HTMLTextArea
  * older state push must not reset it, or the next save reads the reset value back (#1443 review).
  */
 function applyChecked(control: HTMLInputElement, next: boolean, previous?: boolean): void {
-  const dirty = (document.activeElement === control || requestedSettings !== null) && previous !== undefined && control.checked !== previous;
-  if (!dirty) control.checked = next;
+  const baseline = paintedFieldValues.get(control) ?? previous;
+  if (baseline === undefined || control.checked === baseline || control.checked === next) {
+    control.checked = next;
+    paintedFieldValues.set(control, next);
+  }
 }
 /** The one expanded permission group, or null. One at a time keeps the layout still. */
 let openGroup: string | null = null;
@@ -311,8 +353,11 @@ function placePermissions(tab: string): void {
 
 /** Set once the tour exists (below); leaving the chat screen ends a running tour quietly. */
 let stopTour: () => void = () => undefined;
+let refreshApprovalInbox: () => void = () => undefined;
 function showTab(name: string): void {
   name = marksModulesUi.normalizeTab(name);
+  if (name === 'slots') name = 'setup'; // Existing deep links remain valid, without a second Slots page.
+  if (name === 'setup') void slotsUi.refresh(true);
   if (name === 'company') void companyUi.refresh();
   if (name === 'brain') { void brainUi.refresh(); void brainImportUi.refresh(); }
   if (name !== 'chat') stopTour();
@@ -330,6 +375,7 @@ function showTab(name: string): void {
   $('workspaceSettings').classList.toggle('is-sel', settings);
   if (name === 'usage') void refreshUsage();
   if (name === 'scheduled') void scheduled.refresh();
+  if (name === 'approvals') refreshApprovalInbox();
   if (name === 'settings') void paintRecordingStorageUsage();
   marksModulesUi.onTabOpening(name);
   $('tabs').hidden = !settings;
@@ -339,6 +385,7 @@ function showTab(name: string): void {
   $('backToChat').hidden = !settings;
   document.querySelector<HTMLElement>('.sidebar-sessions')!.hidden = settings;
   $('newChat').hidden = settings;
+  $('newChatSlotChoice').hidden = settings || $<HTMLSelectElement>('newChatSlot').options.length <= 1;
 
   for (const tab of document.querySelectorAll<HTMLElement>('nav button')) {
     tab.classList.toggle('is-sel', tab.dataset.tab === name);
@@ -362,6 +409,15 @@ function showTab(name: string): void {
   // opens on the newest line rather than on whatever was oldest in the buffer.
   for (const id of FEEDS) stickToNewest(id);
 }
+
+refreshApprovalInbox = initApprovalInbox(api, entry => {
+  if (entry.sessionId) {
+    showTab('chat');
+    void selectChatSession(entry.sessionId).then(() => api.openSessionChat(entry.sessionId!));
+  } else {
+    void run(api.openLink(`https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}`, { external: true }));
+  }
+}, (sessionId,cardId) => approvalCardPanel(sessionId,cardId));
 
 /** The last painted connection state; null before the first paint, so startup never "connects". */
 let previousConnectionState: AppState['status']['state'] | null = null;
@@ -813,7 +869,10 @@ function paintGroups(): void {
     root.hidden = false;
     root.classList.toggle('is-open', openGroup === group.id);
 
-    const names = [...new Set(group.caps.flatMap((cap) => capabilityTools(cap, state!.platform?.family, desktopSupported)))];
+    const nativeDesktopAvailable = state.platform?.family === 'linux'
+      ? state.config.ui.linuxDesktopEnabled === true
+      : desktopSupported;
+    const names = [...new Set(group.caps.flatMap((cap) => capabilityTools(cap, state!.platform?.family, nativeDesktopAvailable)))];
     if (group.id === 'desktop' && names.length > 0) names.push('exec');
     const namesRow = root.querySelector<HTMLElement>('.tool-names')!;
     if (Array.from(namesRow.children, child => child.textContent).join('\n') !== names.join('\n')) {
@@ -1064,6 +1123,8 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
   if (requestedSettings === patch) requestedSettings = null;
   if (next) {
     apply(next);
+    if (previous.compaction.autoTokens !== patch.compaction.autoTokens &&
+        next.config.compaction.autoTokens === patch.compaction.autoTokens) toast(t('Saved'));
     if (previous.multiAgent.enabled && !patch.multiAgent.enabled) {
       // A cached snapshot keeps offering the `agents` tool until the connector is
       // reloaded. Say so plainly rather than letting it look sticky.
@@ -1076,6 +1137,15 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     return true;
   } else {
     await refresh();
+    // A refused save is not a passive observation: the persisted value wins
+    // even when this switch still has focus. Do not clobber a newer user edit
+    // or a later queued save that changed the requested value in the meantime.
+    const sounds = $<HTMLInputElement>('soundCues');
+    if (state && sounds.checked === patch.ui.sounds &&
+        (!requestedSettings || requestedSettings.ui.sounds === patch.ui.sounds)) {
+      sounds.checked = state.config.ui.sounds === true;
+      paintedFieldValues.set(sounds, sounds.checked);
+    }
     // A rejected select remains focused. Restore it even though ordinary pushes protect dirty
     // controls, unless a later save explicitly requested a different port. Unchanged queued
     // snapshots keep their original base so main's three-way merge cannot retry this rejection.
@@ -1643,6 +1713,7 @@ function paintSetupProfiles(next: AppState): void {
     select.dataset.profiles = signature;
   }
   $('setupProfileCurrent').textContent = profiles[0]!.name;
+  select.dataset.setupOwner = tunnel.profileId ?? 'default';
   select.disabled = setupProfileBusy;
   for (const button of menu.querySelectorAll<HTMLButtonElement>('button')) {
     button.disabled = setupProfileBusy || (button.dataset.removeProfileId !== undefined && profiles.length === 1);
@@ -1651,6 +1722,7 @@ function paintSetupProfiles(next: AppState): void {
   $<HTMLInputElement>('setupProfileName').disabled = setupProfileBusy;
   for (const id of ['tunnelId', 'desktopTunnelId']) $<HTMLInputElement>(id).disabled = setupProfileBusy;
   $<HTMLInputElement>('apiKey').disabled = setupProfileBusy || next.secureStorage?.available === false;
+  $<HTMLButtonElement>('saveApiKey').disabled = setupProfileBusy || next.secureStorage?.available === false;
   $<HTMLButtonElement>('removeApiKey').disabled = setupProfileBusy || next.secureStorage?.available === false;
 }
 
@@ -1684,6 +1756,48 @@ $('setupProfileAdd').addEventListener('click', () => {
   $<HTMLDialogElement>('setupProfileDialog').showModal();
   $('setupProfileName').focus();
 });
+// The isolated preload owns real-click admission and native confirmation. The
+// renderer only paints the redacted result; it never receives the key value.
+document.addEventListener('setup:profile:trusted-result', event => {
+  const result = (event as CustomEvent<{ action: string; ok: boolean; state: AppState | null; error?: string }>).detail;
+  if (!result.ok || !result.state) { toast(t(result.error ?? 'Setup profile change refused')); return; }
+  requestedSettings = null;
+  $<HTMLInputElement>('apiKey').value = '';
+  if (result.action === 'add') {
+    $<HTMLInputElement>('setupProfileName').value = '';
+    $<HTMLDialogElement>('setupProfileDialog').close();
+  }
+  $('setupProfileMenu').hidePopover();
+  setupOpenStep = null;
+  apply(result.state);
+});
+document.addEventListener('secret:setup:trusted-result', event => {
+  const result = (event as CustomEvent<{ ok: boolean; state: AppState | null; error?: string;
+    removed: boolean; profileId?: string; draftUnchanged?: boolean }>).detail;
+  // A DOM CustomEvent is not a capability: it can be forged by a renderer.
+  // Ignore the supplied AppState and re-read main's authoritative state.
+  // No event in this renderer may authorize a key write or start a connection.
+  if (result.profileId && result.profileId !== $('setupProfile').dataset.setupOwner) return;
+  if (!result.ok) { toast(t(result.error ?? 'Setup key change refused')); return; }
+  void api.getState().then(reply => {
+    if (!reply.ok) { toast(t(reply.error)); return; }
+    if (result.profileId && result.profileId !== $('setupProfile').dataset.setupOwner) return;
+    const draft = $<HTMLInputElement>('apiKey').value;
+    apply(reply.data);
+    if (result.draftUnchanged === false && draft)
+      $<HTMLInputElement>('apiKey').value = draft;
+    toast(t(result.removed ? 'API key removed' : 'API key stored'));
+  }).catch(() => toast(t('Setup key change refused')));
+});
+// This is only a status notification. The trusted preload itself invokes
+// connection:connect after its native key IPC succeeded; a forged event
+// cannot dispatch any connection or credentials operation.
+document.addEventListener('setup:connect:verified-result', event => {
+  const result = (event as CustomEvent<{ok:boolean;error?:string}>).detail;
+  if (!result?.ok) { toast(t(result?.error ?? 'Connection failed')); return; }
+  void api.getState().then(reply => { if (reply.ok) apply(reply.data); })
+    .catch(() => undefined);
+});
 $('setupProfileCancel').addEventListener('click', () => $<HTMLDialogElement>('setupProfileDialog').close());
 $('setupProfileForm').addEventListener('submit', event => { event.preventDefault(); void changeSetupProfile('add'); });
 
@@ -1711,6 +1825,7 @@ function paintConnectButtons(next: AppState): void {
   const missing = currentSetupMissingStep(next);
   for (const id of ['connectionPopoverToggle', 'wizConnect']) {
     const button = $<HTMLButtonElement>(id);
+    button.dataset.connectionRunning = String(running);
     button.disabled = disconnecting || (!running && missing !== null);
     button.title = !running && missing ? missing.text : '';
   }
@@ -1748,12 +1863,23 @@ function presentedStatus(status: AppState['status']): AppState['status'] {
   return status;
 }
 
-function apply(next: AppState): void {
+function apply(next: AppState, passive = false): void {
   // An older key/status response must not restore a profile retired by a newer switch.
   if ((next.config.tunnel.profileEpoch ?? 0) < (state?.config.tunnel.profileEpoch ?? 0)) return;
   applyPluginsState(next);
   const previousState = state;
   state = next;
+  // Live pushes still paint connection, permissions and health. Each editor must
+  // independently preserve dirty controls and open menus instead of freezing apply().
+  // A status push must never re-admit Slot 1's global controls while the CEO
+  // is viewing another Setup slot, including before the async slots refresh.
+  if (wizardOwnerSlot !== 1) {
+    $('wizard').hidden = true;
+    const track = document.querySelector<HTMLElement>('.setup-track');
+    if (track) track.hidden = true;
+  }
+  slotsUi.syncConfigured(next.config.ui.slots);
+  if (document.querySelector('.panel[data-panel="setup"].is-active')) void slotsUi.refresh(false);
   applying = true;
   const { config } = next;
   const status = presentedStatus(next.status);
@@ -1955,7 +2081,8 @@ function apply(next: AppState): void {
   paintDesktopAccessNotice(next, { repair: () => void repairDesktopAccess(), open: () => showTab('home') });
 
   // ---- folders
-  paintRoots(config.roots);
+  if (!passive || !previousState || JSON.stringify(previousState.config.roots) !== JSON.stringify(config.roots))
+    paintRoots(config.roots);
   $('rootsEmpty').hidden = config.roots.length > 0;
 
   // ---- nav badge
@@ -1983,7 +2110,7 @@ function apply(next: AppState): void {
   applyChecked($<HTMLInputElement>('desktopUnattributed'), config.ui.desktopUnattributed === true, previousState?.config.ui.desktopUnattributed === true);
   // The system says when it was last used only on macOS and Windows; elsewhere nothing would ask.
   ($('desktopAsk').closest('.desktop-ask-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
-  // Native Linux X11 screen/input uses the same fail-closed caller gate.
+  // Linux physical mouse/keyboard input is unavailable; screenshot capture has its own capability.
   ($('desktopUnattributed').closest('.desktop-unattributed-row') as HTMLElement).hidden = !['macos', 'windows', 'linux'].includes(next.platform?.family ?? 'macos');
   applyChecked($<HTMLInputElement>('linuxDesktopEnabled'), config.ui.linuxDesktopEnabled === true, previousState?.config.ui.linuxDesktopEnabled === true);
   // The optional native approval row is available on Linux too; the gate
@@ -2225,7 +2352,12 @@ function apply(next: AppState): void {
           : t("ChatGPT ran a tool {0} — the whole chain works.", [ago(ranAt)]));
 
   const cards = $('connectorCards');
-  paintWhenShown(cards, () => cards.replaceChildren(...connectorCards(next)));
+  // A passive status observation must not close a dropdown or replace the card
+  // currently receiving keyboard input. Other live indicators still repaint.
+  if (!passive || !(cards.contains(document.activeElement) ||
+      cards.querySelector('details[open], [aria-expanded="true"]'))) {
+    paintWhenShown(cards, () => cards.replaceChildren(...connectorCards(next)));
+  }
 
   // Step marks: everything before the first unfinished step counts as done.
   const order = ['browser', 'folder', 'access', 'tunnel', 'key', 'connect', 'chatgpt'];
@@ -2280,7 +2412,7 @@ function apply(next: AppState): void {
     if (mark) mark.dataset.number = String(path.indexOf(name) + 1);
   }
   step('ready').classList.toggle('is-done', allSet);
-  for (const button of document.querySelectorAll<HTMLButtonElement>('.setup-rail [data-rail-step]')) {
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.setup-track > .setup-rail [data-rail-step]')) {
     const name = button.dataset.railStep!;
     const item = button.closest('li')!;
     item.hidden = !path.includes(name);
@@ -2549,7 +2681,8 @@ function paintClock(): void {
 window.setInterval(paintClock, 1000);
 
 function step(name: string): HTMLElement {
-  return document.querySelector<HTMLElement>(`[data-step="${name}"]`)!;
+  // Only Slot 1 owns the global wizard's progress and credential handlers.
+  return document.querySelector<HTMLElement>(`#wizard > .step[data-step="${name}"]`)!;
 }
 
 /** What each finished step proves, in the words Ready reads them back with. */
@@ -2896,6 +3029,10 @@ async function toggleConnection(): Promise<void> {
 
 /** Runs the main-process self-test and lists a line per link in the chain. */
 async function runChecks(): Promise<void> {
+  // Workspace Health is a legacy Slot 1 test. While a secondary Setup tab is
+  // selected, it must not be mistaken for that slot's connection check—even
+  // when a hidden button is invoked programmatically.
+  if (wizardOwnerSlot !== 1 && document.querySelector('.panel[data-panel="setup"].is-active')) return;
   const button = $<HTMLButtonElement>('runChecks');
   button.disabled = true;
   ui($('runChecksLabel'), 'textContent', () => t("Checking…"));
@@ -3152,55 +3289,55 @@ $('copyLogJson').addEventListener('click', async () => {
   if (copied) toast(t('Activity JSON copied'));
 });
 
-// The API key is written on blur so it is not saved keystroke by keystroke.
+// Changing the API key requires the explicit native CEO click in the isolated preload.
 for (const id of ['tunnelId', 'desktopTunnelId', 'apiKey']) $(id).addEventListener('input', paintSetupFields);
-function storeSetupApiKeyDraft(): Promise<boolean> {
-  const input = $<HTMLInputElement>('apiKey');
-  const submitted = input.value;
-  if (submitted === '') return Promise.resolve(true);
-  const owner = state?.config.tunnel.profileId;
-  setupKeySave = (async () => {
-    const next = await run(api.setApiKey(submitted, owner));
-    if (next) {
-    // Do not erase a newer value typed while safeStorage/IPC was still resolving the previous
-    // blur. On failure keep the submitted value too, so the user can retry instead of losing it.
-      if (state?.config.tunnel.profileId === owner) {
-        if (input.value === submitted) input.value = '';
-        apply(next);
-      }
-      toast(t('API key stored'));
-    }
-    return next !== null;
-  })();
-  return setupKeySave;
-}
-$('apiKey').addEventListener('blur', () => { void storeSetupApiKeyDraft(); });
+// F3: blur is not a CEO click or consent to replace a credential. Use Save.
 
 /**
  * Store the Tunnel ID and API key still typed into Setup before connecting. Blur and change are
  * conveniences; a Connect click must work without them.
  */
 async function persistSetupDraftsForConnection(): Promise<boolean> {
-  if (!state) return false;
-  await settingsSaveQueue;
-  if (!state) return false;
-  if ($<HTMLInputElement>('tunnelId').value.trim() !== state.config.tunnel.tunnelId) await save();
-  await settingsSaveQueue;
-  if (!state || $<HTMLInputElement>('tunnelId').value.trim() !== state.config.tunnel.tunnelId) return false;
-  // A blur right before the click may already own this write; drain it, then store a newer draft.
+  if (!(await persistSetupTunnelDraftForConnection())) return false;
+  // The key is never sent through the old renderer-facing secret:set API.
+  // A native Connect click with an unsaved key uses the isolated preload
+  // witness and a separate verified CEO confirmation before retrying Connect.
   await setupKeySave;
-  if ($<HTMLInputElement>('apiKey').value !== '' && !(await storeSetupApiKeyDraft())) return false;
-  await setupKeySave;
+  if ($<HTMLInputElement>('apiKey').value !== '') {
+    $<HTMLInputElement>('apiKey').focus();
+    return false;
+  }
   return state !== null && missingStep(state) === null;
 }
 
-$('removeApiKey').addEventListener('click', async () => {
-  const next = await run(api.setApiKey('', state?.config.tunnel.profileId));
-  if (next) {
-    apply(next);
-    toast(t('API key removed'));
+async function persistSetupTunnelDraftForConnection(): Promise<boolean> {
+  if (!state) return false;
+  const owner = state.config.tunnel.profileId ?? 'default';
+  await settingsSaveQueue;
+  if (!state || (state.config.tunnel.profileId ?? 'default') !== owner) return false;
+  if ($<HTMLInputElement>('tunnelId').value.trim() !== state.config.tunnel.tunnelId &&
+      !(await save())) return false;
+  await settingsSaveQueue;
+  return state !== null && (state.config.tunnel.profileId ?? 'default') === owner &&
+    $<HTMLInputElement>('tunnelId').value.trim() === state.config.tunnel.tunnelId;
+}
+
+// The isolated preload captures the genuine Connect click BEFORE this
+// renderer receives it. Its native key confirmation waits for this ordinary
+// (non-secret) Setup draft to be saved, preserving settings → key → connect.
+document.addEventListener('setup:connect:prepare', event => {
+  const detail = (event as CustomEvent<{ ready: Promise<boolean> | null }>).detail;
+  if (!detail || detail.ready !== null) return;
+  if (wizardOwnerSlot !== 1 &&
+      document.querySelector('.panel[data-panel="setup"].is-active')) {
+    detail.ready = Promise.resolve(false);
+    return;
   }
+  detail.ready = persistSetupTunnelDraftForConnection();
 });
+
+// #removeApiKey is intentionally owned only by the isolated preload's
+// isTrusted witness. Never revive the legacy renderer-facing secret:set path.
 
 for (const id of [
   'autoConnect',
@@ -3301,7 +3438,7 @@ $('updateExtension').addEventListener('click', () => {
   openSetupStep('browser');
 });
 
-api.onStateChanged(apply);
+api.onStateChanged(next => apply(next, true));
 // Lines logged while the startup snapshot loads arrive live and are in the snapshot too. Hold
 // them until it lands, so each shows once and after the lines that came before it.
 let heldLogLines: LogEntry[] | null = [];

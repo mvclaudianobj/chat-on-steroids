@@ -1,13 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
-const store = vi.hoisted(() => ({ rows: null as unknown }));
-vi.mock('../src/main/durable.js', () => ({
-  readDurable: vi.fn(async () => store.rows),
-  writeDurableNow: vi.fn(async (_key, rows) => { store.rows = rows; })
+// This ring audits redacted card facts, not the OS keychain. Keep its unit
+// harness independent of optional Linux dbus-next integration.
+vi.mock('../src/main/linux-secret-service.js', () => ({
+  secretServiceAvailable: vi.fn(async () => false)
 }));
-import { approvalCardDiagnostics, approvalDecisionSummary, copyableApprovalCardDiagnostics, recordApprovalCardDiagnostic, recordApprovalDecision, resetApprovalCardDiagnosticsForTests } from '../src/main/approval-card-diagnostics.js';
+const store = vi.hoisted(() => ({ rows: null as unknown, lifecycle: null as unknown, failWrites: 0 }));
+vi.mock('../src/main/durable.js', () => ({
+  readDurable: vi.fn(async (key: string) => key === 'approval-approval-lifecycle' ? store.lifecycle : store.rows),
+  writeDurableNow: vi.fn(async (key: string, rows) => {
+    if (store.failWrites > 0) { store.failWrites--; throw new Error('synthetic durable write failure'); }
+    if (key === 'approval-approval-lifecycle') store.lifecycle = rows;
+    else store.rows = rows;
+  })
+}));
+import { approvalCardDiagnostics, approvalDecisionSummary, approvalLifecycleEvents, copyableApprovalCardDiagnostics, recordApprovalCardDiagnostic, recordApprovalDecision, recordApprovalGrantDiagnostic, recordApprovalRuleDiagnostic, recordApprovalLifecycleEvent, resetApprovalCardDiagnosticsForTests } from '../src/main/approval-card-diagnostics.js';
 const chat = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-beforeEach(() => { store.rows = null; resetApprovalCardDiagnosticsForTests(); });
+beforeEach(() => { store.rows = null; store.lifecycle = null; store.failWrites = 0; resetApprovalCardDiagnosticsForTests(); });
 describe('bounded approval-card diagnostic ring', () => {
   it('retains the last 200 and deduplicates repeated observations', async () => {
     const card = { id: 'card-0001', lines: ['Tool: exec_command', 'cmd: git status'], raw: 'Tool: exec_command cmd: git status', allow: true, complete: true };
@@ -29,14 +38,59 @@ describe('bounded approval-card diagnostic ring', () => {
     }
     expect((await approvalCardDiagnostics())[0]).toMatchObject({ allow: false, status: 'secrets' });
   });
+  it('records a worker principal, hashed prime, layout and rule result without raw conversation IDs', async () => {
+    const prime = 'bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const card = { id: 'worker-card-0001', lines: ['Tool: exec_command', 'cmd: git status'],
+      raw: 'Tool: exec_command cmd: git status', allow: true, complete: true,
+      structuredTool: { connector: 'chat-marks-core-marcos', tool: 'exec_command', command: 'git status' } };
+    await recordApprovalCardDiagnostic(chat, card, { principal: 'worker', primeConversationId: prime });
+    await recordApprovalRuleDiagnostic(chat, card.id, 'blanket', 'no-match', 'grant-not-matched');
+    const row = (await approvalCardDiagnostics())[0]!;
+    expect(row).toMatchObject({ principal: 'worker', prime: expect.stringMatching(/^[a-f0-9]{12}$/),
+      layout: 'structured', rule: 'blanket', ruleResult: 'no-match', ruleReason: 'grant-not-matched' });
+    const serialized = JSON.stringify(store.rows);
+    expect(serialized).not.toContain(chat);
+    expect(serialized).not.toContain(prime);
+  });
   it('marks malformed and clipped observations as truncated', async () => {
     await recordApprovalCardDiagnostic(chat, null);
     await recordApprovalCardDiagnostic(chat, { id: 'card-0002', lines: ['cmd: git status'], allow: true, complete: false, raw: 'cmd: git status' });
     expect((await approvalCardDiagnostics()).map(row => row.status)).toEqual(['truncated', 'truncated']);
   });
+  it('records only a hashed grant scope and a specific miss reason for a real-format pt-BR card', async () => {
+    const card = {id:'card-ptbr-0001',nativeRequestId:'provider-ptbr-0001',
+      lines:['Chat Marks Core (marcos)','Permitir que o ChatGPT use Chat Marks Core (marcos)?',
+        'Executa uma operação local; detalhes do comando não estão na descrição.'],
+      raw:'Permitir que o ChatGPT use Chat Marks Core (marcos)?',complete:true,allow:true,
+      structuredTool:{connector:'chat-marks-core-marcos',tool:'exec_command',command:'git status'}};
+    const scope = {projectId:'11111111-1111-4111-8111-111111111111',agent:'seat-marks2',
+      connector:'chat-marks-core-marcos',tool:'exec_command',action:'git-status'};
+    await recordApprovalCardDiagnostic(chat,card);
+    await recordApprovalGrantDiagnostic(chat,card.id,scope,'suspicious-not-opted');
+    const row = (await approvalCardDiagnostics())[0]!;
+    expect(row).toMatchObject({tool:'exec_command',connector:'chat-marks-core-marcos',
+      grantReason:'suspicious-not-opted',grantKey:expect.stringMatching(/^[a-f0-9]{12}$/),
+      actionHash:expect.stringMatching(/^[a-f0-9]{12}$/)});
+    const serialized=JSON.stringify(store.rows);
+    const copy=await copyableApprovalCardDiagnostics();
+    for(const forbidden of [scope.projectId,card.nativeRequestId,'git status']) {
+      expect(serialized).not.toContain(forbidden);
+      expect(copy).not.toContain(forbidden);
+    }
+  });
 });
 describe('per-card decision record and the Company summary', () => {
   const card = (id: string) => ({ id, lines: ['Tool: exec_command', 'cmd: git status'], raw: 'Tool: exec_command cmd: git status', allow: true, complete: true });
+  it('fails closed and retries a CEO audit after its first durable write fails', async () => {
+    const decision = { origin: 'desktop' as const, route: 'ceo-click' as const,
+      decision: 'approved' as const, reason: 'suspicious-ceo-native', by: 'ceo' as const };
+    store.failWrites = 1;
+    await expect(recordApprovalDecision(chat, 'card-audit-p1', decision))
+      .rejects.toThrow('synthetic durable write failure');
+    expect(await approvalCardDiagnostics()).toHaveLength(0);
+    await recordApprovalDecision(chat, 'card-audit-p1', decision);
+    expect((await approvalCardDiagnostics())[0]?.decision).toMatchObject(decision);
+  });
   it('records origin, route, decision, reason, by and at once per card (repeated polls do not duplicate)', async () => {
     const now = 1_800_000_000_000;
     await recordApprovalCardDiagnostic(chat, card('card-0001'));
@@ -65,4 +119,46 @@ describe('per-card decision record and the Company summary', () => {
     await recordApprovalDecision(chat, 'card-zz-0001', { origin: 'desktop', route: 'ceo-click', decision: 'declined', reason: 'ceo', by: 'ceo' }, 1_800_000_000_000);
     expect(await approvalCardDiagnostics()).toHaveLength(1);
   });
+});
+
+it('P2 records separate durable CEO consent, emitted token and confirmed browser dismissal without raw secrets', async () => {
+  const card='native-card-001';
+  await recordApprovalLifecycleEvent(chat,card,'consent','accepted','ceo',1_800_000_000_000,'project');
+  await recordApprovalLifecycleEvent(chat,card,'token','issued','ceo',1_800_000_000_001,'project');
+  await recordApprovalLifecycleEvent(chat,card,'click','dismissed','other',1_800_000_000_100);
+  expect((await approvalLifecycleEvents()).map(row=>[row.phase,row.outcome,row.choice]))
+    .toEqual([['consent','accepted','project'],['token','issued','project'],['click','dismissed',undefined]]);
+  expect(JSON.stringify(store.lifecycle)).not.toContain(chat);
+  expect(JSON.stringify(store.lifecycle)).not.toContain(card);
+  expect((await copyableApprovalCardDiagnostics())).toContain('consentimento != token != clique');
+});
+
+it('records the exact temporary grant scope and whether four hours survive restart', async () => {
+  await recordApprovalLifecycleEvent(chat,'native-card-002','consent','accepted','ceo',1_800_000_000_000,
+    'four-hours',true);
+  await recordApprovalLifecycleEvent(chat,'native-card-002','token','issued','ceo',1_800_000_000_001,
+    'four-hours',true);
+  expect((await approvalLifecycleEvents()).map(row=>[row.phase,row.choice,row.persistent]))
+    .toEqual([['consent','four-hours',true],['token','four-hours',true]]);
+});
+
+it('audits global approval consent, each issued token and later revocation without persisting identities',async()=>{
+  const card='global-card-0001';
+  await recordApprovalLifecycleEvent(chat,card,'consent','accepted','ceo',1_800_000_000_000,
+    'global-until-restart',false);
+  await recordApprovalLifecycleEvent(chat,card,'token','issued','grant',1_800_000_000_001,
+    'global-until-restart',false);
+  await recordApprovalLifecycleEvent(chat,card,'revoke','accepted','ceo',1_800_000_000_002,
+    'global-until-restart',false);
+  await recordApprovalLifecycleEvent(chat,card,'revoke','revoked','ceo',1_800_000_000_003,
+    'global-until-restart',false);
+  expect((await approvalLifecycleEvents()).map(row=>[row.phase,row.outcome,row.actor,row.choice,row.persistent]))
+    .toEqual([
+      ['consent','accepted','ceo','global-until-restart',false],
+      ['token','issued','grant','global-until-restart',false],
+      ['revoke','accepted','ceo','global-until-restart',false],
+      ['revoke','revoked','ceo','global-until-restart',false]
+    ]);
+  expect(JSON.stringify(store.lifecycle)).not.toContain(chat);
+  expect(JSON.stringify(store.lifecycle)).not.toContain(card);
 });

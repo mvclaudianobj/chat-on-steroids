@@ -10,6 +10,59 @@ function make(capacity = 2, refillMs = 20_000) {
 }
 
 describe('history read governor', () => {
+  it('keeps the legacy slot 1 bucket at two admissions per 20 seconds, independent from slot 2', () => {
+    const { governor, clock } = make();
+    const a = governor.admit('legacy-a');
+    const b = governor.admit('legacy-b');
+    expect(a.ok).toBe(true);
+    expect(b.ok).toBe(true);
+    a.ok && a.release();
+    b.ok && b.release();
+    expect(governor.admit('legacy-c')).toMatchObject({ ok: false, reason: 'bucket' });
+    const other = governor.admit('secondary-a', 2, 1);
+    expect(other.ok).toBe(true);
+    other.ok && other.release();
+    expect(governor.admit('secondary-b', 2, 1)).toMatchObject({ ok: false, reason: 'bucket' });
+    expect(governor.countersBySlot()[1].admitted).toBe(2);
+    expect(governor.countersBySlot()[2].admitted).toBe(1);
+    clock.t += 20_000;
+    expect(governor.admit('legacy-c').ok).toBe(true);
+    expect(governor.admit('secondary-b', 2, 1)).toMatchObject({ ok: false, reason: 'bucket' });
+    clock.t += 40_001;
+    expect(governor.admit('secondary-b', 2, 1).ok).toBe(true);
+    expect(governor.counters().admitted).toBe(5);
+  });
+
+  it('denies a third globally concurrent read without spending either slot budget', () => {
+    const { governor } = make();
+    const a = governor.admit('a', 2, 3), b = governor.admit('b', 3, 3);
+    expect(a.ok && b.ok).toBe(true);
+    expect(governor.admit('c', 1, 6)).toMatchObject({ ok: false, reason: 'in-flight' });
+    a.ok && a.release();
+    expect(governor.admit('c', 1, 6).ok).toBe(true);
+    b.ok && b.release();
+  });
+
+  it('also counts two legacy slot-1 flights when a secondary slot first appears', () => {
+    const { governor } = make();
+    const a = governor.admit('legacy-a'), b = governor.admit('legacy-b');
+    expect(a.ok && b.ok).toBe(true);
+    const denied = governor.admit('slot-two', 2, 2);
+    expect(denied).toMatchObject({ ok: false, reason: 'in-flight' });
+    expect(denied.ok ? 0 : Number.isFinite(denied.retryAt)).toBe(true);
+    a.ok && a.release();
+    b.ok && b.release();
+    expect(governor.admit('slot-two', 2, 2).ok).toBe(true);
+  });
+
+  it('resets secondary slot holds and counters without leaking state between harness fixtures', () => {
+    const { governor } = make();
+    governor.noteLimited('a', {}, 2);
+    expect(governor.admit('a', 2, 3)).toMatchObject({ ok: false, reason: 'hold' });
+    governor.resetForTests();
+    expect(governor.countersBySlot()[2].limited).toBe(0);
+    expect(governor.admit('a', 2, 3).ok).toBe(true);
+  });
   it('uses the current clock for later admissions, including after the clock is replaced', () => {
     const at = Date.now();
     const governor = new HistoryReadGovernor({ capacity: 1, refillMs: 20_000 });

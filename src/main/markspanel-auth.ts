@@ -36,9 +36,14 @@ export function setMarkspanelLogoutRemoteAbort(abort: (() => void) | null): void
   cancelRemoteCommandsOnLogout = abort;
 }
 let nextServerRetryAt = 0;
+/** True when a server-verified login could not be durably saved by the OS keyring. */
+let loginStorageFailure = false;
+export function markspanelLoginStorageFailure(): boolean { return loginStorageFailure; }
 export function markspanelRetryDelayMs(now = Date.now()): number { return Math.max(0, nextServerRetryAt - now); }
 /** Close admissions synchronously while logout or loss of server proof shuts down the app. */
 export function markspanelAccessBlocked(): boolean { return accessClosing || logoutInFlight !== null; }
+/** Synchronous login-generation proof; an old CEO challenge cannot inherit a later login. */
+export function markspanelAdmissionEpoch(): number { return sessionEpoch; }
 class AuthRejected extends Error {}
 class AuthUnavailable extends Error {}
 class AuthInvalid extends Error {}
@@ -56,6 +61,14 @@ function requireShutdown(onAccessLost: ((reason: MarkspanelAccessLoss) => void) 
 type Tokens = { access_token: string; refresh_token: string; expires_in: number };
 type Saved = { access: string; refresh: string; expiry: number; email: string; id?: string; authenticatedAt: number };
 type Profile = { id: string; email: string };
+export type MarkspanelLoginOptions = {
+  loginPage: string;
+  loginUrl?: string;
+  preload: string;
+  forceLogin?: boolean;
+  expectedIdentity?: Readonly<Profile>;
+  isQuitting?: () => boolean;
+};
 let verifiedIdentity: Readonly<Profile> | null = null;
 /** Validated server identity, never an access token or an unverified stored claim. */
 export function markspanelVerifiedIdentity(): Readonly<Profile> | null { return verifiedIdentity; }
@@ -410,7 +423,8 @@ export function startMarkspanelSessionMonitor(options: {
   return stop;
 }
 
-export async function requireMarkspanelLogin(options: { loginPage: string; loginUrl?: string; preload: string; forceLogin?: boolean; expectedIdentity?: Readonly<Profile>; isQuitting?: () => boolean }): Promise<boolean> {
+export async function requireMarkspanelLogin(options: MarkspanelLoginOptions): Promise<boolean> {
+  loginStorageFailure = false;
   if (options.isQuitting?.()) return false;
   if (!options.forceLogin && await restore()) return true;
   if (options.isQuitting?.()) return false;
@@ -536,7 +550,13 @@ export async function requireMarkspanelLogin(options: { loginPage: string; login
             try { await setSecret(STORE, ''); } catch { /* No workspace access is granted. */ }
             resolve(false);
           } else resolve(true);
-        }, () => resolve(false));
+        }, () => {
+          // Authentication succeeded, but no workspace may open until its session is
+          // durably stored. Let startup offer keyring recovery instead of quitting silently.
+          loginStorageFailure = true;
+          logWarn('MarksPanel login was verified but its session could not be saved in secure credential storage');
+          resolve(false);
+        });
       });
       win.once('ready-to-show', () => {
         if (appearanceDeadline) clearTimeout(appearanceDeadline);

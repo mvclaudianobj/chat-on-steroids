@@ -116,6 +116,7 @@ export const APP_COMMANDS = [
   { command: 'init', name: 'Init', description: 'Ask for an AGENTS.md that describes this project.', glyph: 'i-file-text' },
   { command: 'usage', name: 'Usage', description: 'Open usage and token statistics.', glyph: 'i-chart' },
   { command: 'plugins', name: 'Plugins', description: 'Open the plugins and their status.', glyph: 'i-plug' },
+  { command: 'controlar-maquina', name: 'Control computer', description: 'Enable desktop control in this chat; add "completo" to request access to any window.', glyph: 'i-monitor' },
   { command: 'pet', name: 'Pet', description: 'Open the pets.', glyph: 'i-paw' },
   { command: 'feedback', name: 'Feedback', description: 'Report a problem.', glyph: 'i-warning' },
   // The open chat's answer copy, Markdown export, web page to share and Find in chat.

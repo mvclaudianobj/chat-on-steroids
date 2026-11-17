@@ -10,6 +10,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { getSecret, setSecret } from './secrets.js';
 import { replaceVaultRedactionEntries } from './marks-vault-redaction.js';
+import { requestSlotVaultApproval, slotVaultRevocationFence } from './marks-vault-approval.js';
+import { validSlotVaultIdentity, type SlotVaultGrantIdentity } from './slot-vault-identity.js';
 
 const SLOT = 'marks:vaultKey';
 const MAX_FILE = 3 * 1024 * 1024;
@@ -233,6 +235,28 @@ export async function useVault(name: string, operation: (entry: VaultEntry) => P
     if (!entry) throw new Error('Secret not found');
     return operation(entry);
   })); }
+/** Slot-scoped request: approval and effect share an exact, generation-fenced identity. */
+export async function useVaultForSlot(identity: SlotVaultGrantIdentity | null,
+  assertCurrent: () => boolean,
+  operation: (entry: VaultEntry, assertBeforeEffect: () => void) => Promise<string>): Promise<string> {
+  if (!validSlotVaultIdentity(identity) || !assertCurrent()) throw new Error('Slot vault identity unavailable');
+  const stillAuthorized = slotVaultRevocationFence(identity);
+  const live = () => stillAuthorized() && assertCurrent();
+  if (!await requestSlotVaultApproval(identity, live) || !live()) throw new Error('Slot vault approval unavailable');
+  return serialize(() => withCatalog(undefined, async (_file, _key, data) => {
+    if (!live()) throw new Error('Slot vault authority revoked');
+    const entry = data.entries.find(item => item.name === identity.secretRef);
+    if (!entry) throw new Error('Secret not found');
+    // A provider promise may have suspended between grant and effect.
+    if (!live()) throw new Error('Slot vault authority revoked');
+    // The effect-owning caller must fence immediately before its network/send
+    // boundary. An old 'once' approval is invalid after chat retirement/reset.
+    const assertBeforeEffect = () => { if (!live()) throw new Error('Slot vault authority revoked'); };
+    const result = await operation(entry, assertBeforeEffect);
+    if (!live()) throw new Error('Slot vault result withdrawn after revocation');
+    return result;
+  }));
+}
 export async function changeVaultPassword(oldPassword: string, newPassword: string): Promise<void> { return serialize(async () => {
   await withCatalog(oldPassword, async (file, key) => {
     const salt = encoded(randomBytes(16)), master = await masterKey(newPassword, salt);

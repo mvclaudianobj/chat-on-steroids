@@ -23,8 +23,13 @@ import { initBrowserProofPath, loadBrowserProof } from './browser-proof.js';
 import { enrolledPluginSurfaces } from './plugin-refresh.js';
 import {
   connect,
+  connectSlot,
   disconnect,
+  disconnectSlot,
+  getSlotConnectionState,
   getStatus,
+  onSlotRuntimeChanged,
+  refreshSecondarySlotSettings,
   onStatusChange,
   resumeConnectionLossNotices,
   setConnectionLossNotifier,
@@ -61,14 +66,16 @@ import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTrans
 import { isMainText } from '../shared/main-texts.js';
 import { executableFingerprint, initKeychainNotice } from './keychain-notice.js';
 import { pluginManager } from './plugins/manager.js';
+import { reconcilePendingSlotVaultRetirements } from './slot-vault-retirement.js';
 import { installAccountMigration } from './account-migration-wiring.js';
+import { installProductionSlotRouting } from './slots-bootstrap.js';
 import { installResumeRecreationLifecycle, reconcileResumeRecreationLifecycle } from './resume-recreation-lifecycle.js';
 import { installRecovery, stopRecovery } from './recovery-coordinator.js';
 import { reserveApprovalNotice, silenceApprovalNoticesForHour } from './approval-notice-cooldown.js';
 import { cliApprovalPending, setCliApprovalNotifier } from './agent-engine/approval-notifications.js';
 import { recordApprovalDecision } from './approval-card-diagnostics.js';
 import { installMixedRuntime } from './mixed-mode/runtime-host.js';
-import { onSessionAutomationChange, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
+import { onSessionAutomationChange, sessionActiveTurnFor, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
 import { flushSessions, getSession, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
@@ -121,7 +128,7 @@ import {
   type RetiredWorkersSnapshot,
   type SwarmSnapshot
 } from './agents.js';
-import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
+import { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } from './durable.js';
 import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
 import { loadConnectorIdentity } from './connector-identity.js';
@@ -167,7 +174,8 @@ import { setUpdateProgressStep, showUpdateProgress, untilInstallerTakesOver } fr
 import { resumeUpdateRefresh } from './update-all.js';
 import { UI_BASE_ZOOM, windowLayoutForDisplays, windowPlacementWasMaximized, titleBarOverlayForTheme, windowBackgroundForTheme } from './window-layout.js';
 import { openInPreferredBrowser } from './browser.js';
-import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser } from './cos-browser/selection.js';
+import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser, openConfirmedSlotBrowser } from './cos-browser/selection.js';
+import { getSlotRoutingConfig, slotRoutingReady } from './slot-routing.js';
 import {
   applyLoginStartup,
   isBackgroundLaunch,
@@ -188,6 +196,7 @@ import { connectionLossLine, showConnectionLossNotice } from './connection-loss-
 import { markspanelAccessBlocked, markspanelRetryDelayMs, markspanelVerifiedIdentity, requireMarkspanelLogin, recheckMarkspanelForRestart, setMarkspanelLogoutRemoteAbort, startMarkspanelSessionMonitor, type MarkspanelAccessLoss } from './markspanel-auth.js';
 import { markspanelRecoveryCopy } from './markspanel-recovery-copy.js';
 import { drainMarkspanelProtectedIpc } from './markspanel-ipc-guard.js';
+import { requireMarkspanelLoginWithRecovery } from './markspanel-startup-login.js';
 
 /** Durable state file holding the multi-agent run. Hashes only, never credentials. */
 const SWARM_STATE = 'swarm';
@@ -675,6 +684,70 @@ function refreshTray(): void {
           else void cosBrowser.show().catch(error => logWarn(`cos browser: could not show: ${error instanceof Error ? error.message : String(error)}`));
         }
       }] : []),
+      // Native tray actions are real user clicks, not renderer/API/worker
+      // requests. Additional partitions are never started on app startup.
+      ...([2, 3] as const).map(slot => ({
+        label: mainText('Open slot {0} browser').replace('{0}', String(slot)),
+        click: () => { void (async () => {
+          if (quitting || markspanelAccessBlocked()) return;
+          if (!slotRoutingReady()) {
+            await dialog.showMessageBox({ type: 'warning',
+              message: mainText('Slot routing is unavailable; the isolated browser will remain closed.'),
+              buttons: [mainText('OK')], noLink: true });
+            return;
+          }
+          const current = getSlotRoutingConfig(slot);
+          if (current?.browser !== 'cos') {
+            await dialog.showMessageBox({
+              type: 'info',
+              message: mainText('Configure this slot to use the built-in browser before opening it.'),
+              buttons: [mainText('OK')], noLink: true
+            });
+            return;
+          }
+          const owner = window && !window.isDestroyed() ? window : undefined;
+          const confirmation = {
+            type: 'question' as const,
+            title: mainText('Open isolated browser for slot {0}?').replace('{0}', String(slot)),
+            message: mainText('Open isolated browser for slot {0}?').replace('{0}', String(slot)),
+            detail: mainText('This browser has separate ChatGPT storage. Sign in yourself; Chat Marks does not need your password. Each open page may use about 650 MB of memory.'),
+            buttons: [mainText('Keep closed'), mainText('Open isolated browser')],
+            defaultId: 0, cancelId: 0, noLink: true
+          };
+          const { response } = owner
+            ? await dialog.showMessageBox(owner, confirmation)
+            : await dialog.showMessageBox(confirmation);
+          if (response !== 1 || quitting || markspanelAccessBlocked() ||
+              getSlotRoutingConfig(slot)?.browser !== 'cos') return;
+          await openConfirmedSlotBrowser(slot);
+        })().catch(error => logWarn(`cos browser: slot ${slot} was not opened: ${error instanceof Error ? error.message : String(error)}`)); }
+      })),
+      ...([2, 3] as const).filter(slot => getConfig().ui.slots?.[slot]?.enabled === true).map(slot => {
+        const running = (['connected', 'starting', 'offline'] as const).includes(
+          getSlotConnectionState(slot).tunnels.core.state as 'connected' | 'starting' | 'offline');
+        return {
+          label: `${mainText(running ? 'Disconnect' : 'Connect')} · Slot ${slot}`,
+          click: () => { void (async () => {
+            if (quitting || markspanelAccessBlocked()) return;
+            const before = getConfig().ui.slots?.[slot];
+            const owner = window && !window.isDestroyed() ? window : undefined;
+            const question = {
+              type: 'question' as const,
+              title: mainText('Chat Marks browser — slot {0}').replace('{0}', String(slot)),
+              message: mainText('Confirm {0} for browser slot {1}?')
+                .replace('{0}', mainText(running ? 'Disconnect' : 'Connect')).replace('{1}', String(slot)),
+              detail: mainText('Only this slot is selected. A connected tunnel does not verify its account or plugin.'),
+              buttons: [mainText('Cancel'), mainText(running ? 'Disconnect' : 'Connect')],
+              defaultId: 0, cancelId: 0, noLink: true
+            };
+            const choice = owner ? await dialog.showMessageBox(owner, question) : await dialog.showMessageBox(question);
+            if (choice.response !== 1 || quitting || markspanelAccessBlocked() ||
+                JSON.stringify(before) !== JSON.stringify(getConfig().ui.slots?.[slot])) return;
+            if (running) await disconnectSlot(slot);
+            else await connectSlot(slot);
+          })().catch(() => logWarn(`slot ${slot} tunnel action failed`)); }
+        };
+      }),
       {
         label: mainText(running ? 'Disconnect' : 'Connect'),
         click: () => void (running ? disconnect() : connect())
@@ -837,6 +910,9 @@ void app.whenReady().then(async () => {
   await restoreChatModels();
   if (windowActivation.isDisabled()) return;
   await loadConfig();
+  // Restore/recovery and all bridge sends must see the same durable slot owner.
+  // This is earlier than the first startBridge(), including IPC-triggered starts.
+  installProductionSlotRouting();
   markStartup('config');
   // The login page opens before the ordinary renderer CSP/permissions setup.
   // It never requires OS permissions; deny them before creating that window.
@@ -847,7 +923,7 @@ void app.whenReady().then(async () => {
   let loginApproved = false;
   completingMarkspanelLogin = true;
   try {
-    loginApproved = await requireMarkspanelLogin({
+    loginApproved = await requireMarkspanelLoginWithRecovery({
       loginPage: path.join(__dirname, '../renderer/markspanel-login.html'),
       ...(process.env.ELECTRON_RENDERER_URL ? {
         loginUrl: new URL('/markspanel-login.html', process.env.ELECTRON_RENDERER_URL).toString()
@@ -902,7 +978,10 @@ void app.whenReady().then(async () => {
   await loadBrowserProof();
   // Plugins ChatGPT already showed the refresh feature are created: Setup need not wait for a call.
   for (const surface of await enrolledPluginSurfaces()) notePluginInstalled(surface);
+  // MCP server bootstrap installs the single composed native verifier. Until
+  // that listener is live plugin calls remain conservatively denied.
   await pluginManager.initialize(userData);
+  await reconcilePendingSlotVaultRetirements();
   // Codex's "Prevent sleep while running": a sleeping computer stops a long run (#1086).
   const keepAwake = createKeepAwake({
     sessions: async () => (await listSessions()).map(summary => ({ ...summary, activityExpiresAt: sessionActivityExpiresAt(summary) })),
@@ -1136,7 +1215,9 @@ void app.whenReady().then(async () => {
   // keeping both sinks wired from startup guarantees the first spawn can cross its durable
   // acceptance barrier even when this launch began with multi-agent disabled.
   onSwarmPersist(() => writeDurableSoon(SWARM_STATE, snapshotSwarm()));
-  onSwarmPersistNow((snapshot) => writeDurableNow(SWARM_STATE, snapshot));
+  onSwarmPersistNow((snapshot, commitAllowed, synchronousCommit) => commitAllowed
+    ? writeDurableNowIf(SWARM_STATE, snapshot, commitAllowed, synchronousCommit)
+    : writeDurableNow(SWARM_STATE, snapshot));
 
   // A multi-agent run outlives this process. Restoring it before the bridge starts
   // means a worker that never joined gets its chat re-requested through the same queue
@@ -1199,7 +1280,8 @@ void app.whenReady().then(async () => {
   // have to finish publishing the prime transfer that was frozen in that snapshot.
   setContinuationRecoveryHooks({
     repairPrimeTransfer: repairPrimeConversationAfterRecovery,
-    hasPrimeFleet: primeFleetIn
+    hasPrimeFleet: primeFleetIn,
+    isTurnLive: session => !!sessionActiveTurnFor(session) || sessionHoldsTurn(session)
   });
   const savedContinuations = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
   if (windowActivation.isDisabled()) return;
@@ -1364,7 +1446,8 @@ void app.whenReady().then(async () => {
     () => {
       quitting = true;
       app.quit();
-    }
+    },
+    () => quitting
   );
   // Company storage is initialized by registerIpc above; only start Company-bound
   // background work after that authority has a configured userData root.
@@ -1393,6 +1476,7 @@ void app.whenReady().then(async () => {
   tray.on('click', windowActivation.request);
   refreshTray();
   onStatusChange(refreshTray);
+  onSlotRuntimeChanged(refreshTray);
   // The built-in browser's own hooks live in its module, which loads only once it is selected.
   onCosBrowserLoaded(cosBrowser => { cosBrowser.onChange(refreshTray); refreshTray(); });
   onMainTextsChange(refreshTray);
@@ -1495,7 +1579,12 @@ void app.whenReady().then(async () => {
         logWarn('mobile panel unavailable; check opt-in listener or TLS settings');
       });
   }
-  if (getConfig().ui.autoConnect) void connect();
+  if (getConfig().ui.autoConnect) {
+    // Separate listeners/queues: a failed or stalled primary key/tunnel cannot
+    // prevent either secondary account from starting its own transport.
+    void connect();
+    refreshSecondarySlotSettings();
+  }
   void trackAuthTask(resumeUpdateRefresh()).catch((error: Error) => logWarn(`update refresh did not resume: ${error.message}`));
 
   // Never awaited: an unreachable GitHub, a slow download or a broken release must not delay a

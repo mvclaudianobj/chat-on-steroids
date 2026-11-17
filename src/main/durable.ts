@@ -13,7 +13,7 @@
  * can require strict reads: unreadable state must not become a fresh grant.
  */
 
-import { constants, promises as fs } from 'node:fs';
+import { constants, promises as fs, renameSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { logWarn } from './logger.js';
@@ -22,6 +22,14 @@ const WRITE_DELAY_MS = 300;
 const RETRY_MAX_MS = 5_000;
 
 let root = '';
+/** Every process startup invalidates unproven MCP receipt authority. The
+ * generation is written WITH guarded ACKs in their own durable snapshots.
+ * A reboot never resumes the browser binding that authorized the old ACK:
+ * recovery must therefore reoffer rather than accept an orphaned receipt.
+ * This deliberately favors at-least-once delivery over closing a worker whose
+ * ACK could have raced an interrupted fs.rename(). */
+let ackAuthorityEpoch = randomUUID();
+export function currentAckAuthorityEpoch(): string { return ackAuthorityEpoch; }
 let revision = 0;
 const revisions = new Map<string, number>();
 /** Process-local invalidation for projections owned by a named ledger. */
@@ -32,6 +40,11 @@ export function durableRevision(name: string): number {
 interface PendingWrite {
   generation: number;
   value: unknown;
+  /** A caller-owned authority fence checked immediately before the atomic rename. */
+  beforeCommit?: () => boolean | Promise<boolean>;
+  /** Use a same-turn rename for generation capabilities that can be revoked in-process. */
+  synchronousCommit?: boolean;
+  cancelled?: boolean;
   snapshot?: () => unknown;
   background?: boolean;
   work?: Promise<void>;
@@ -39,12 +52,15 @@ interface PendingWrite {
 
 const pending = new Map<string, PendingWrite>();
 const timers = new Map<string, NodeJS.Timeout>();
+/** When each timer fires, so a nearer deadline can pull a later one forward. Read only while its timer exists. */
+const timerDue = new Map<string, number>();
 const retryAttempts = new Map<string, number>();
 const inFlight = new Map<string, Promise<void>>();
 let nextGeneration = 1;
 
 export function initDurableStore(userDataDir: string): void {
   root = path.join(userDataDir, 'state');
+  ackAuthorityEpoch = randomUUID();
   revisions.clear(); revision++;
 }
 
@@ -122,7 +138,15 @@ function enqueueSlot(name: string, slot: PendingWrite): Promise<void> {
 }
 
 function schedule(name: string, delay: number): void {
-  if (timers.has(name) || !pending.has(name)) return;
+  if (!pending.has(name)) return;
+  const existing = timers.get(name);
+  if (existing) {
+    // A booked later save does not hold back an earlier one: the nearer deadline wins.
+    if ((timerDue.get(name) ?? 0) <= Date.now() + delay) return;
+    clearTimeout(existing);
+    timers.delete(name);
+  }
+  timerDue.set(name, Date.now() + delay);
   const timer = setTimeout(() => {
     timers.delete(name);
     const slot = pending.get(name);
@@ -157,7 +181,30 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
       await fs.rm(target, { force: true });
     } else {
       await fs.writeFile(tmp, JSON.stringify(slot.value), 'utf8');
-      await fs.rename(tmp, target);
+      if (slot.beforeCommit && slot.synchronousCommit) {
+        // Keep the final authority check and rename in one main-thread turn.
+        // An async rename would yield after the check and let revocation race
+        // the durable commit it was meant to fence.
+        const allowed = slot.beforeCommit();
+        if (typeof allowed !== 'boolean') {
+          throw new Error('Synchronous durable commit guard must return a boolean');
+        }
+        if (!allowed) {
+          slot.cancelled = true;
+          await fs.rm(tmp, { force: true });
+          if (pending.get(name) === slot) pending.delete(name);
+          return;
+        }
+        renameSync(tmp, target);
+      } else {
+        if (slot.beforeCommit && !await slot.beforeCommit()) {
+          slot.cancelled = true;
+          await fs.rm(tmp, { force: true });
+          if (pending.get(name) === slot) pending.delete(name);
+          return;
+        }
+        await fs.rename(tmp, target);
+      }
     }
   } catch (err) {
     logWarn(`could not save ${name} state: ${(err as Error).message}`);
@@ -182,10 +229,11 @@ export function writeDurableSoon(name: string, value: unknown): void {
 }
 
 /** Coalesces background projections before allocating a snapshot. Never use for a commit barrier. */
-export function writeDurableSnapshotSoon(name: string, snapshot: () => unknown): void {
+export function writeDurableSnapshotSoon(name: string, snapshot: () => unknown, delayMs = WRITE_DELAY_MS): void {
   if (!root) return;
   pending.set(name, { ...nextWrite(undefined), snapshot, background: true });
-  schedule(name, WRITE_DELAY_MS);
+  // A longer delay is for a change that only refreshes a timestamp; a later short one still saves sooner.
+  schedule(name, delayMs);
 }
 
 /**
@@ -217,6 +265,25 @@ export async function writeDurableNow(name: string, value: unknown): Promise<voi
   }
 }
 
+/** Conditionally commit a durable generation. A revoked authority cannot rename
+ * a prepared temporary file into the live ledger. Existing writes remain intact. */
+export async function writeDurableNowIf(
+  name: string, value: unknown, beforeCommit: () => boolean | Promise<boolean>, synchronousCommit = false
+): Promise<boolean> {
+  if (!root) return false;
+  const timer = timers.get(name);
+  if (timer) { clearTimeout(timer); timers.delete(name); }
+  const slot: PendingWrite = { ...nextWrite(value), beforeCommit, synchronousCommit };
+  pending.set(name, slot);
+  try {
+    await enqueueSlot(name, slot);
+    return slot.cancelled !== true;
+  } catch (error) {
+    scheduleRetry(name);
+    throw error;
+  }
+}
+
 /** Writes everything queued right now. Called before the app quits, and by tests. */
 export async function flushDurable(): Promise<void> {
   for (const [name, timer] of timers) {
@@ -240,6 +307,7 @@ export async function flushDurable(): Promise<void> {
 
 /** Test seam: drops queued writes without touching disk. */
 export function resetDurableForTests(): void {
+  ackAuthorityEpoch = randomUUID();
   revisions.clear(); revision++;
   for (const timer of timers.values()) clearTimeout(timer);
   timers.clear();

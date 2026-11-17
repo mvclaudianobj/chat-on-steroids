@@ -28,6 +28,7 @@ const { MAX_MCP_INSTRUCTIONS_CHARS, defaultConfig, getConfig, initConfigPath, sa
   '../src/main/config.js'
 );
 const { serverInstructions } = await import('../src/main/mcp/instructions.js');
+const { CODE_MODE_INSTRUCTIONS } = await import('../src/main/mcp/code-mode-tool.js');
 const { makeTempDir, removeTempDir } = await import('./helpers.js');
 const { CAPABILITIES } = await import('../src/shared/types.js');
 type Capabilities = import('../src/shared/types.js').Capabilities;
@@ -71,6 +72,12 @@ afterEach(() => {
 });
 
 describe('the user’s own connector instructions', () => {
+  it('describes the JavaScript code mode on Core and Desktop surfaces', () => {
+    for (const surface of ['core', 'desktop'] as const) {
+      expect(serverInstructions(ctx, surface, 'linux')).toContain(CODE_MODE_INSTRUCTIONS);
+    }
+  });
+
   it.each([
     [true, true, false, 'file writing and exec_command'],
     [true, false, false, 'file writing'],
@@ -92,10 +99,10 @@ describe('the user’s own connector instructions', () => {
     expect(text).toContain('completed_session_id');
     // write_stdin has one id argument. completed_session_id is an exec_command result field that
     // goes into it; read as a second argument, the strict schema refuses the call.
-    expect(text).toContain("pass a finished command's completed_session_id as session_id");
+    expect(text).toContain('completed_session_id is accepted by write_stdin as session_id');
     expect(text).toContain('expected_exit');
     expect(text).not.toContain('benign');
-    expect(text).toContain('without rerunning work');
+    expect(text).toContain('without rerunning the command');
     if (platform !== 'win32') {
       expect(text).toContain('normal POSIX shell');
       expect(text).not.toContain('Pipe foreach output');
@@ -104,18 +111,18 @@ describe('the user’s own connector instructions', () => {
   it('starts with the coding guidance and explains connectors once beside the local tools without a setup link', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
     expect(text.startsWith('You are a coding agent working with the user through Chat Marks.')).toBe(true);
-    const intro = text.split('\n').find(line => line.startsWith('Use the connected tools as needed:'))!;
-    expect(intro).toContain('Chat Marks Core for files');
-    expect(intro).toContain('Chat Marks Desktop for background browser tabs');
-    expect(intro).toContain('Chat Marks Plugins for enabled external apps');
-    expect(text.indexOf(intro)).toBeGreaterThan(text.indexOf('# Local tools'));
+    const intro = text.split('\n').find(line => line.startsWith('Connectors:'))!;
+    expect(intro).toContain('Chat Marks Core exposes files');
+    expect(intro).toContain('Chat Marks Desktop exposes browser');
+    expect(intro).toContain('Chat Marks Plugins exposes enabled external integrations');
+    expect(text.indexOf(intro)).toBeGreaterThan(text.indexOf('# Core connector'));
     expect(text).not.toMatch(/This is Chat Marks|https:\/\/chatgpt.com\/#settings\/Plugins/);
     expect(serverInstructions(ctx, 'core', 'linux')).toContain('Chat Marks Desktop');
   });
   it('routes Linux browser users to Core for files without advertising native desktop tools', () => {
     const text = serverInstructions(ctx, 'desktop', 'linux');
     expect(text).toContain('browser_snapshot');
-    expect(text).toContain('Files, patches and shell commands live in the separate "Chat Marks Core" connector.');
+    expect(text).toContain('Files, patches and shell commands are exposed by the separate "Chat Marks Core" connector.');
     expect(text).not.toContain('get_window_state');
     expect(text).not.toContain('Do not poll with a batch that only waits');
   });
@@ -127,7 +134,8 @@ describe('the user’s own connector instructions', () => {
     expect(text).toContain('/skills/<id>/SKILL.md');
     expect(text).not.toContain('Use update_plan');
     const recorded = serverInstructions({ ...ctx, sessionTools: true }, 'core', 'win32');
-    expect(recorded).toContain('Use update_plan');
+    expect(recorded).toContain('task plans');
+    expect(recorded).not.toContain('Use update_plan');
     expect(recorded).not.toMatch(/session action=|update_cursor|recorded history/);
     const withoutCommands = serverInstructions({ ...ctx, caps: { ...ctx.caps, command: false } }, 'core', 'linux');
     expect(withoutCommands).toContain('find searches');
@@ -154,19 +162,19 @@ describe('the user’s own connector instructions', () => {
       expect(text).not.toMatch(/authority|guards? decide|under current guards|polic(y|ies)|\btrusted\b|succeeds when made again|changes no tool permission/i);
       // The facts the lines carried are still there.
       expect(text).toMatch(/Enabled in Core: .*command=on/);
-      expect(text).toContain('comes from ChatGPT before the call reaches CoS, so CoS neither ran nor refused it.');
-      expect(text).toContain('COMMAND_NOT_ALLOWED is a refusal by those rules: the program was not started.');
+      expect(text).toContain('is generated by ChatGPT before the call reaches CoS.');
+      expect(text).toContain('COMMAND_NOT_ALLOWED indicates that a program was not started.');
     } finally { await saveConfig(config); }
   });
 
   it('explains the transient ChatGPT safety refusal and offers session_finish to any model', () => {
     // #555: a benign call was blocked once by ChatGPT and succeeded unchanged on retry.
     const text = serverInstructions({ ...ctx, exposedFinishTool: true }, 'core', 'win32');
-    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches CoS');
+    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." is generated by ChatGPT before the call reaches CoS.');
     // The fact stays; the nudge to repeat a call ChatGPT's check blocked does not (2026-10-24).
     expect(text).not.toContain('the same call often succeeds when made again');
     // #556: the tool is exposed by the finish setting, not by model; Sol users were told "Astra only".
-    expect(text).toContain('Use session_finish only when the user prompt explicitly requests it, with any model.');
+    expect(text).toContain('Session completion hold is available for user-requested finish control.');
     expect(text).not.toMatch(/Astra only/);
   });
 

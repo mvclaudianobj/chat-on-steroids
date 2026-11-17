@@ -115,15 +115,15 @@ function desktopImageResult(text: string, data: string): { content: ToolContent[
 }
 
 const computerActionArg = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('click_ref'), ref: z.string().min(1).max(64) }).strict().describe('Click a control by ref from observe.'),
+  z.object({ type: z.literal('click_ref'), ref: z.string().min(1).max(64) }).strict().describe('Clicks a control identified by a ref from observe.'),
   z
     .object({ type: z.literal('set_value'), ref: z.string().min(1).max(64), text: z.string().max(20_000) })
     .strict()
-    .describe('Set a text control’s value directly by ref.'),
+    .describe('Sets a text control value identified by ref.'),
   z
     .object({ type: z.literal('click'), x: imageCoordinateArg, y: imageCoordinateArg, button: mouseButtonArg.optional() })
     .strict()
-    .describe('Click at image coordinates.'),
+    .describe('Clicks at image coordinates.'),
   z
     .object({
       type: z.literal('double_click'),
@@ -132,12 +132,12 @@ const computerActionArg = z.discriminatedUnion('type', [
       button: mouseButtonArg.optional()
     })
     .strict()
-    .describe('Double-click at image coordinates.'),
-  z.object({ type: z.literal('move'), x: imageCoordinateArg, y: imageCoordinateArg }).strict().describe('Move the pointer.'),
+    .describe('Double-clicks at image coordinates.'),
+  z.object({ type: z.literal('move'), x: imageCoordinateArg, y: imageCoordinateArg }).strict().describe('Pointer movement to the specified coordinates.'),
   z
     .object({ type: z.literal('drag'), path: z.array(pointArg).min(2).max(64), button: mouseButtonArg.optional() })
     .strict()
-    .describe('Press, follow the path, release.'),
+    .describe('Pointer drag along the supplied path, with button release at completion.'),
   z
     .object({
       type: z.literal('scroll'),
@@ -147,21 +147,21 @@ const computerActionArg = z.discriminatedUnion('type', [
       scroll_y: z.number().int().min(-10_000).max(10_000).optional()
     })
     .strict()
-    .describe('Scroll at a point.'),
-  z.object({ type: z.literal('type'), text: z.string().max(4000) }).strict().describe('Type text into whatever has focus.'),
+    .describe('Scroll input at the specified point.'),
+  z.object({ type: z.literal('type'), text: z.string().max(4000) }).strict().describe('Types literal text into the currently focused control.'),
   z
     .object({ type: z.literal('keypress'), keys: z.array(z.string().max(20)).min(1).max(6) })
     .strict()
     .describe(
       'Press keys together, e.g. ["ctrl","s"] (Windows) or ["command","s"] (macOS). Browser tab/window management chords are refused; address-bar focus chords and set_value support authorized navigation.'
     ),
-  z.object({ type: z.literal('focus'), window: windowIdArg }).strict().describe('Bring a window to the front.'),
-  z.object({ type: z.literal('wait'), ms: z.number().int().min(0).max(10_000).optional() }).strict().describe('Pause.'),
-  z.object({ type: z.literal('read_clipboard') }).strict().describe('Return the clipboard text.'),
+  z.object({ type: z.literal('focus'), window: windowIdArg }).strict().describe('Activates the specified window.'),
+  z.object({ type: z.literal('wait'), ms: z.number().int().min(0).max(10_000).optional() }).strict().describe('Wait duration in milliseconds.'),
+  z.object({ type: z.literal('read_clipboard') }).strict().describe('Returns the clipboard text.'),
   z
     .object({ type: z.literal('write_clipboard'), text: z.string().max(100_000) })
     .strict()
-    .describe('Replace the clipboard text; paste with command+v on macOS or ctrl+v on Windows/Linux.')
+    .describe('Replaces clipboard text; paste shortcuts are command+v on macOS and ctrl+v on Windows/Linux.')
 ]);
 
 const verificationArg = z
@@ -186,19 +186,19 @@ export function registerMacOSDesktopTools(reg: SurfaceRegistrar): void {
       toolDeclaration('observe', () => ({
         title: 'Look at the desktop',
         description:
-          'Look at the desktop without touching it. With no arguments, returns the foreground window, its picture and snapshot-scoped UI controls. ' +
+          'Returns desktop observations without input. With no arguments, the result contains the foreground window, its screenshot and snapshot-scoped UI controls. ' +
           'what=windows lists windows; what=window inspects one; what=ui returns controls; wait_for waits for a title. ' +
-          'Pass refs to computer click_ref/set_value and screenshot frameId with pixel coordinates. ' +
+          'Observation refs are compatible with computer click_ref/set_value; screenshot frameId identifies pixel coordinates. ' +
           'Window capture never focuses; a labeled visible-screen fallback may be occluded.',
         inputSchema: z
           .object({
             what: z
               .enum(['active', 'windows', 'window', 'ui'])
               .optional()
-              .describe('Default active: the foreground window, its screenshot and its controls.'),
+              .describe('Default active value: foreground window, screenshot and controls.'),
             window: windowIdArg.optional().describe('Window id for what=window or what=ui.'),
             match: z.string().max(300).optional().describe('Filter: title/process for windows, control name/role for ui.'),
-            wait_for: z.string().min(1).max(300).optional().describe('Wait until a window with this title substring exists.'),
+            wait_for: z.string().min(1).max(300).optional().describe('Window title substring used by wait_for.'),
             timeout_ms: z.number().int().min(0).max(60_000).optional().describe('With wait_for. Default 10000.'),
             screenshot: z.boolean().optional().describe('Include a picture. Default true for active and window.'),
             max_width: z
@@ -389,8 +389,8 @@ export function registerMacOSDesktopTools(reg: SurfaceRegistrar): void {
       toolDeclaration('computer', () => ({
         title: 'Control mouse and keyboard',
         description:
-          'Run ordered desktop actions. Prefer refs from observe; pixels require frameId and target geometry is rechecked. ' +
-          'verify waits for a postcondition. Capture and clipboard steps stay in the batch.',
+          'Runs ordered desktop actions. Refs originate from observe; pixel coordinates require frameId and target geometry is rechecked. ' +
+          'verify represents a postcondition wait. Capture and clipboard steps are supported in the action batch.',
         inputSchema: z
           .object({
             actions: z.array(computerActionArg).min(1).max(20),

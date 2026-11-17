@@ -8,7 +8,7 @@
  * simply never shown: nothing appears in a taskbar or dock on any platform.
  */
 import { conversationOfUrl, planTabOpen, TabCounters } from './tab-pool.js';
-import { BaseWindow, BrowserWindow, WebContentsView, app, nativeImage, session, shell, type NativeImage, type Session, type WebContents } from 'electron';
+import { BaseWindow, BrowserWindow, WebContentsView, app, nativeImage, powerMonitor, session, shell, type NativeImage, type Session, type WebContents } from 'electron';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultAppearance, paletteTokens } from '../../shared/appearance.js';
@@ -16,22 +16,29 @@ import { getConfig } from '../config.js';
 import { extensionDir } from '../extension-path.js';
 import { bridgeInstance } from '../bridge-instance.js';
 import { logInfo, logWarn } from '../logger.js';
+import { createCacheMaintenance } from './cache-maintenance.js';
 import { callChromeApi, type BrowserControl, type DebuggerTarget } from './chrome-api.js';
-import { ExtensionWorkerLink, type WorkerRegistry } from './extension-worker.js';
+import { ExtensionWorkerLink, type NativeWorkerOrigin, type WorkerRegistry, type WorkerStatus } from './extension-worker.js';
 import { CHATGPT_SESSION_COOKIE, cosBrowserSignedIn, setCosBrowserSignedIn, isGoogleSignIn } from './sign-in.js';
 import { cosSignInTransfer, SignInTransferError, type SignInCookie } from './sign-in-transfer.js';
 import { EXTERNAL_BROWSER_LABELS, installedSignInBrowsers, openBrowserSignIn, type ExternalChatBrowser } from '../browser.js';
 import { opensInCosBrowser } from '../../shared/cos-browser-sites.js';
 import { TabModel, WINDOW_ID_NONE, type ModelEvent, type WindowState } from './tab-model.js';
 import { shownTheme } from '../theme.js';
+import type { ChatSlot } from '../../shared/slots.js';
+import { cosPartitionForSlot, cosToolbarPartitionForSlot, additionalCosSlot } from './slot-partitions.js';
+import { bindEmbeddedSlotBrowser, clearEmbeddedSlotBrowser, embeddedBrowserBindingMatches,
+  embeddedSlotBindingRefusalReason, nativeEmbeddedSlotClaimProof,
+  rebindEmbeddedSlotBrowser, suspendEmbeddedSlotClaimProof } from './slot-connection.js';
+import { mainText } from '../main-texts.js';
+import { installEmbeddedSlotSignInProbe, observeEmbeddedSlotSignIn, clearEmbeddedSlotSignInObservation, clearNativeSlotAccount } from '../slot-native-account.js';
+import { boundEmbeddedBrowser } from './slot-connection.js';
 
-const PARTITION = 'persist:cos-browser';
 /**
  * The toolbar's and sign-in card's own session. Chromium keeps zoom per origin and session: in the
  * app's default session these pages share an origin with the main window (the dev server), whose
  * zoom then scaled the bar and pushed the companion button under the caption controls.
  */
-const UI_PARTITION = 'cos-browser-ui';
 const TOOLBAR_HEIGHT = 40;
 const HOME_URL = 'https://chatgpt.com/';
 const LOGIN_URL = 'https://chatgpt.com/auth/login';
@@ -52,6 +59,13 @@ const SIGN_IN_DONE_MS = 1100;
 const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
 /** COS_BROWSER_TRACE=1 logs every extension call and event: names, ids and errors, never page content. */
 const TRACE = process.env.COS_BROWSER_TRACE === '1';
+
+/** Host-only diagnostic projection: strips path, query, fragment, credentials and ports. */
+function safeHost(raw: string | undefined | null): string {
+  if (!raw) return 'none';
+  try { return new URL(raw).hostname.toLowerCase().slice(0, 180) || 'none'; }
+  catch { return 'invalid'; }
+}
 
 function traceIds(args: unknown[]): string {
   return args.map(arg => typeof arg === 'number' ? String(arg)
@@ -162,11 +176,16 @@ export class CosBrowser {
   private readonly frames = new Map<number, Frame>();
   private readonly views = new Map<number, WebContentsView>();
   private link: ExtensionWorkerLink | null = null;
+  /** Last accepted native worker generation in this exact partition/host. */
+  private bindingWorkerVersionId: number | null = null;
+  private bindingWorkerIncarnation: number | null = null;
   /** The session outlives a stop: its preload and listeners are installed once per process. */
   private configured: Session | null = null;
   private readonly listeners = new Set<() => void>();
   private popup: BrowserWindow | null = null;
   private readonly favicons = new Map<number, string>();
+  /** Worker lifecycle can race loadExtension(); replay statuses after the IPC link exists. */
+  private readonly pendingWorkerStatuses = new Map<number, WorkerStatus>();
   /** Favicons as data URLs by source URL: the toolbar has no network access of its own. */
   private readonly faviconCache = new Map<string, string | null>();
   private appConnected: boolean | null = null;
@@ -182,18 +201,32 @@ export class CosBrowser {
   private signIn: SignInPanel | null = null;
   private browserEpoch = 0;
   private importingSignIn = false;
+  /** Slots 2/3 cannot be started by startup/automation; a confirmed human
+   * action has to unlock THIS host in this process, not another slot. */
+  private ownerActivated = false;
   private readonly counters = new TabCounters();
   /** Installed by the app: the page cap and which conversations' pages it may retire to stay under it. */
-  private tabPolicy: { max(): number; evictable(conversationId: string): boolean } = { max: () => 16, evictable: () => false };
+  private tabPolicy: { max(): number; idleMs(): number; evictable(conversationId: string): boolean; workIdle(): Promise<boolean> } = {
+    max: () => 16, idleMs: () => 30 * 60_000, evictable: () => false, workIdle: async () => false
+  };
+  private cacheMaintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly assets: {
     preloadDir: string; rendererUrl: () => string | null; rendererDir: string;
+    slot?: ChatSlot;
     /** The user closed or minimized a shown window: it hides to the tray and goes on running. */
     onUserHide?: () => void;
     /** Where a window the user minimizes goes: the taskbar or Dock (default), or the tray. */
     minimizeTo?: () => 'taskbar' | 'tray';
   }) {
-    cosSignInTransfer.onChange(change => this.signInEnded(change));
+    if (this.slot === 1) cosSignInTransfer.onChange(change => this.signInEnded(change));
+  }
+
+  get slot(): ChatSlot { return this.assets.slot ?? 1; }
+  get partition(): string { return cosPartitionForSlot(this.slot); }
+  /** Called only after the main window's trusted-click/native-CEO-confirm gate. */
+  activateByOwner(): void {
+    if (additionalCosSlot(this.slot)) this.ownerActivated = true;
   }
 
   running(): boolean {
@@ -243,7 +276,9 @@ export class CosBrowser {
     return rows;
   }
 
-  setTabPolicy(policy: { max(): number; evictable(conversationId: string): boolean }): void { this.tabPolicy = policy; }
+  setTabPolicy(policy: { max(): number; idleMs?(): number; evictable(conversationId: string): boolean; workIdle?(): Promise<boolean> }): void {
+    this.tabPolicy = { ...policy, idleMs: policy.idleMs ?? (() => 30 * 60_000), workIdle: policy.workIdle ?? (async () => false) };
+  }
 
   /** Pages alive now and the last hour's opens, reopens, reuses, evictions and closes. */
   tabStats(): { alive: number; lastHour: ReturnType<TabCounters['lastHour']> } {
@@ -262,6 +297,8 @@ export class CosBrowser {
 
   /** Loads the extension into the browser's own session. Idempotent while running. */
   start(): Promise<void> {
+    if (additionalCosSlot(this.slot) && !this.ownerActivated)
+      return Promise.reject(new Error(mainText('This slot browser needs your confirmation before opening.')));
     this.startPromise ??= this.boot().catch(error => {
       this.startPromise = null;
       throw error;
@@ -270,24 +307,45 @@ export class CosBrowser {
   }
 
   private async boot(): Promise<void> {
+    if (this.quitting) throw new Error('The app is shutting down.');
     const dir = extensionDir();
     if (!dir) throw new Error('The CoS browser needs the bundled extension folder, which is missing from this installation.');
     this.stopping = false;
-    this.browserEpoch++;
-    const ses = session.fromPartition(PARTITION);
+    this.bindingWorkerVersionId = null;
+    this.bindingWorkerIncarnation = null;
+    const epoch = ++this.browserEpoch;
+    const ses = session.fromPartition(this.partition);
     this.configure(ses);
     this.ses = ses;
     const extension = await ses.extensions.loadExtension(dir);
+    // Extension loading is asynchronous. Stop/quit may have retired this boot
+    // while Electron was loading it; never let that stale generation create a
+    // browser window or install its worker hooks afterward.
+    if (this.quitting || this.stopping || this.browserEpoch !== epoch || this.ses !== ses) {
+      try { await ses.extensions.removeExtension(extension.id); } catch { /* stale extension may already be gone */ }
+      throw new Error('Browser start was cancelled during shutdown.');
+    }
     this.extensionId = extension.id;
     try { this.companionIcon = `data:image/png;base64,${readFileSync(path.join(dir, 'icons', 'icon32.png')).toString('base64')}`; }
     catch { this.companionIcon = null; }
     this.link = new ExtensionWorkerLink(ses.serviceWorkers as unknown as WorkerRegistry, `chrome-extension://${extension.id}/`,
-      (name, args) => this.answer(name, args), logWarn);
+      (name, args, origin) => this.answer(name, args, origin),
+      message => logWarn(`cos browser: slot ${this.slot} ${message}`), ses,
+      () => suspendEmbeddedSlotClaimProof(this.slot));
+    for (const [versionId, status] of this.pendingWorkerStatuses) this.link.statusChanged(versionId, status);
+    this.pendingWorkerStatuses.clear();
     // Chrome tells an extension the browser started; Electron loads it without that event, and
     // the companion first looks for the app on it.
     this.toWorker('runtime.onStartup', []);
-    logInfo(`cos browser: started with extension ${extension.version} from ${dir}`);
-    void this.readSignIn(ses);
+    logInfo(`cos browser: slot ${this.slot} started with bundled extension ${extension.version}`);
+    // Setup's legacy indicator is slot 1 only. Secondary slots keep a separate
+    // native, cookie-name-only session observation; it never identifies the account.
+    if (this.slot === 1) void this.readSignIn(ses);
+    else {
+      const slot = this.slot as 2 | 3;
+      installEmbeddedSlotSignInProbe(slot, () => this.readSignIn(ses));
+      void this.readSignIn(ses);
+    }
     this.notify();
   }
 
@@ -298,9 +356,18 @@ export class CosBrowser {
     try {
       const cookies = await ses.cookies.get({ url: HOME_URL });
       if (this.ses === ses && epoch === this.browserEpoch && !this.importingSignIn) {
-        setCosBrowserSignedIn(cookies.some(cookie => CHATGPT_SESSION_COOKIE.test(cookie.name)));
+        const signedIn = cookies.some(cookie => CHATGPT_SESSION_COOKIE.test(cookie.name));
+        if (this.slot === 1) setCosBrowserSignedIn(signedIn);
+        else {
+          observeEmbeddedSlotSignIn(this.slot as 2 | 3, boundEmbeddedBrowser(this.slot), signedIn);
+          this.notify(); // Sign-in/out is a browser-state change, not a tunnel change.
+        }
       }
     } catch {
+      if (this.ses === ses && epoch === this.browserEpoch && this.slot !== 1) {
+        clearEmbeddedSlotSignInObservation(this.slot as 2 | 3);
+        this.notify();
+      }
       logWarn('cos browser: could not read the ChatGPT sign-in');
     }
   }
@@ -309,18 +376,90 @@ export class CosBrowser {
     if (this.configured === ses) return;
     this.configured = ses;
     app.once('before-quit', () => { this.quitting = true; });
+    const maintenance = createCacheMaintenance({
+      session: ses,
+      config: () => {
+        const ui = getConfig().ui;
+        return { enabled: ui.cosBrowserCacheCleanupEnabled !== false,
+          intervalDays: ui.cosBrowserCacheCleanupIntervalDays ?? 1,
+          idleMinutes: ui.cosBrowserCacheIdleMinutes ?? 10,
+          lastClearedAt: ui.cosBrowserCacheLastClearedAt?.[this.slot] ?? null };
+      },
+      systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+      appWorkIdle: () => this.tabPolicy.workIdle(),
+      persistLastCleared: async at => {
+        const { updateConfig } = await import('../config.js');
+        await updateConfig(config => ({ ...config, ui: { ...config.ui,
+          cosBrowserCacheLastClearedAt: { ...config.ui.cosBrowserCacheLastClearedAt, [this.slot]: at } } }));
+      },
+      log: message => logInfo(message)
+    });
+    if (!this.cacheMaintenanceTimer) {
+      this.cacheMaintenanceTimer = setInterval(() => {
+        if (this.quitting || this.ses !== ses) return;
+        void maintenance.tick();
+      }, 60_000);
+      this.cacheMaintenanceTimer.unref?.();
+      app.once('before-quit', () => {
+        if (this.cacheMaintenanceTimer) clearInterval(this.cacheMaintenanceTimer);
+        this.cacheMaintenanceTimer = null;
+      });
+    }
     ses.setUserAgent(chromiumUserAgent(app.userAgentFallback));
-    ses.setPermissionRequestHandler((_contents, permission, callback) => callback(ALLOWED_PERMISSIONS.has(permission)));
-    ses.setPermissionCheckHandler((_contents, permission) => ALLOWED_PERMISSIONS.has(permission));
+    ses.setPermissionRequestHandler((_contents, permission, callback, details) => {
+      const allowed = ALLOWED_PERMISSIONS.has(permission);
+      if (this.slot !== 1 && !allowed) logWarn(`cos browser: slot ${this.slot} permission denied type=${permission} host=${safeHost(details.requestingUrl)} reason=not-allowed`);
+      callback(allowed);
+    });
+    ses.setPermissionCheckHandler((_contents, permission, requestingOrigin, _details) => {
+      const allowed = ALLOWED_PERMISSIONS.has(permission);
+      if (this.slot !== 1 && !allowed) logWarn(`cos browser: slot ${this.slot} permission check denied type=${permission} host=${safeHost(requestingOrigin)} reason=not-allowed`);
+      return allowed;
+    });
+    // Bounded diagnostics for isolated slots only.
+    // Electron 44.3 exposes subframes but no explicit serviceWorker resourceType;
+    // service-worker lifecycle is logged separately below. Never log URL paths,
+    // query, headers, cookies, upload data or response bodies.
+    if (this.slot !== 1) {
+      const filter = { urls: ['<all_urls>'] };
+      ses.webRequest.onBeforeRequest(filter, (details, callback) => {
+        logInfo(`cos browser: slot ${this.slot} request type=${details.resourceType} host=${safeHost(details.url)}`);
+        callback({});
+      });
+      ses.webRequest.onBeforeRedirect(filter, details => {
+        logInfo(`cos browser: slot ${this.slot} redirect type=${details.resourceType} status=${details.statusCode} from=${safeHost(details.url)} to=${safeHost(details.redirectURL)}`);
+      });
+      ses.webRequest.onCompleted(filter, details => {
+        logInfo(`cos browser: slot ${this.slot} response type=${details.resourceType} status=${details.statusCode} host=${safeHost(details.url)}`);
+      });
+      ses.webRequest.onErrorOccurred(filter, details => {
+        const reason = /^net::ERR_[A-Z_]+$/.test(details.error) ? details.error : 'request-failed';
+        logWarn(`cos browser: slot ${this.slot} request error type=${details.resourceType} host=${safeHost(details.url)} reason=${reason}`);
+      });
+    }
     ses.registerPreloadScript({ type: 'service-worker', filePath: path.join(this.assets.preloadDir, 'cos-browser-worker.js') });
     // Signing in or out of ChatGPT, read again from the jar rather than from the one event: the
     // session cookie comes in numbered chunks, and replacing one removes it before setting it.
     ses.cookies.on('changed', (_event, cookie) => {
-      if (/(^|\.)chatgpt\.com$/.test(cookie.domain ?? '') && CHATGPT_SESSION_COOKIE.test(cookie.name)) void this.readSignIn(ses);
+      if (/(^|\.)chatgpt\.com$/.test(cookie.domain ?? '') && CHATGPT_SESSION_COOKIE.test(cookie.name)) {
+        if (this.slot !== 1) {
+          clearNativeSlotAccount(this.slot as 2 | 3);
+          // Even if a session cookie is replaced without a logged-out frame,
+          // old plugin leases cannot be reused by a potentially new account.
+          suspendEmbeddedSlotClaimProof(this.slot);
+          this.toWorker('runtime.onStartup', []);
+        }
+        void this.readSignIn(ses);
+      }
     });
     ses.serviceWorkers.on('running-status-changed', ({ versionId, runningStatus }) => {
-      if (TRACE) logInfo(`cos browser trace: worker ${versionId} ${runningStatus}`);
-      this.link?.statusChanged(versionId, runningStatus);
+      if (this.slot !== 1) logInfo(`cos browser: slot ${this.slot} request type=service-worker status=${runningStatus}`);
+      if (this.ses !== ses || this.stopping) return;
+      if (this.link) this.link.statusChanged(versionId, runningStatus);
+      else {
+        this.pendingWorkerStatuses.set(versionId, runningStatus);
+        if (this.slot !== 1) logInfo(`cos browser: slot ${this.slot} service-worker status queued until native IPC link is ready`);
+      }
     });
     if (TRACE) {
       ses.serviceWorkers.on('console-message', (_event, details) => {
@@ -330,10 +469,67 @@ export class CosBrowser {
   }
 
   /** One `chrome.*` call from the extension worker. */
-  private async answer(name: string, args: unknown): Promise<unknown> {
+  private async answer(name: string, args: unknown, origin?: NativeWorkerOrigin): Promise<unknown> {
     // Not a chrome.* API: the companion asks which app it belongs to, so it pairs with this
     // app's bridge and never with another profile's on an earlier port (bridge-instance.ts).
     if (name === 'app.bridgeInstance') return { ok: true, value: await bridgeInstance() };
+    // Received through THIS partition's extension worker IPC, not an HTTP
+    // x-extension-slot header. Never use a profile label as browser ownership.
+    if (name === 'app.slotBinding') {
+      const browserId = Array.isArray(args) ? args[0] : null;
+      // No browserId or HTTP request is a custody proof. Reject old worker
+      // generations even when their scope-checked IPC handler is still alive.
+      if (!origin) {
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=worker-origin-missing`);
+        return { ok: true, value: false };
+      }
+      const originRefusal = origin.refusalReason();
+      if (originRefusal !== null) {
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=${originRefusal} worker-version=${origin?.versionId ?? 'unknown'} incarnation=${origin?.incarnation ?? 'unknown'}`);
+        return { ok: true, value: false };
+      }
+      if (this.bindingWorkerVersionId !== null && origin.versionId < this.bindingWorkerVersionId) {
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=worker-version-regressed worker-version=${origin.versionId} version-floor=${this.bindingWorkerVersionId}`);
+        return { ok: true, value: false };
+      }
+      const id = typeof browserId === 'string' ? browserId : null;
+      const rotated = this.bindingWorkerIncarnation !== null &&
+        (origin.incarnation !== this.bindingWorkerIncarnation ||
+          (embeddedBrowserBindingMatches(this.slot, id) &&
+            nativeEmbeddedSlotClaimProof(this.slot, id) === null));
+      const mode = rotated ? 'rebind' : 'bind';
+      const running = this.running();
+      const refusal = embeddedSlotBindingRefusalReason(this.slot, id, running, mode);
+      if (refusal) {
+        const browserIdShape = typeof id === 'string' && /^[a-z0-9]{16,64}$/.test(id) ? 'valid-format' : 'missing-or-invalid';
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=${refusal} mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation} host-running=${running} browser-id=${browserIdShape}`);
+        return { ok: true, value: null };
+      }
+      const accepted = rotated
+        ? rebindEmbeddedSlotBrowser(this.slot, id, running)
+        : bindEmbeddedSlotBrowser(this.slot, id, running);
+      if (accepted) {
+        this.bindingWorkerVersionId = origin.versionId;
+        this.bindingWorkerIncarnation = origin.incarnation;
+        this.link?.authorize(origin.versionId);
+        if (this.slot !== 1 && this.ses) void this.readSignIn(this.ses);
+      }
+      const proof = accepted ? nativeEmbeddedSlotClaimProof(this.slot, id) : null;
+      if (!accepted) {
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=binding-state-changed mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation}`);
+      } else if (!proof) {
+        logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=native-proof-not-issued mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation}`);
+      } else {
+        logInfo(`cos browser: slot ${this.slot} app.slotBinding accepted mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation} proof=issued`);
+      }
+      return { ok: true, value: proof };
+    }
+    // Every chrome.* IPC call is gated on the exact worker generation, not
+    // just app.slotBinding. An old worker cannot create/close/move tabs after
+    // a successor attaches, even when both share a persisted browserId.
+    if (!origin?.isCurrent() || this.bindingWorkerVersionId !== origin.versionId ||
+        this.bindingWorkerIncarnation !== origin.incarnation)
+      return { ok: false, message: 'Stale embedded extension worker generation.' };
     const label = TRACE ? `${name}(${Array.isArray(args) ? traceIds(args) : ''})` : '';
     const late = TRACE ? setTimeout(() => logWarn(`cos browser trace: ${label} still pending after 10 s`), 10_000) : null;
     try {
@@ -348,20 +544,33 @@ export class CosBrowser {
   /** Closes every window and unloads the extension. Chats in it end, as when Chrome quits. */
   stop(): void {
     if (!this.ses) return;
+    const bootPending = this.startPromise !== null && !this.extensionId;
     this.stopping = true;
     this.browserEpoch++;
     this.closeSignIn();
-    cosSignInTransfer.cancel();
+    if (this.slot === 1) cosSignInTransfer.cancel();
     for (const id of [...this.frames.keys()]) this.control.closeWindow(id);
     this.popup?.destroy();
     this.popup = null;
     this.link?.close();
     this.link = null;
+    this.pendingWorkerStatuses.clear();
+    this.bindingWorkerVersionId = null;
+    this.bindingWorkerIncarnation = null;
+    clearEmbeddedSlotBrowser(this.slot);
+    if (this.slot !== 1) {
+      installEmbeddedSlotSignInProbe(this.slot as 2 | 3, null);
+      clearNativeSlotAccount(this.slot as 2 | 3);
+    }
     try { if (this.extensionId) this.ses.extensions.removeExtension(this.extensionId); } catch { /* already gone */ }
+    this.extensionId = '';
     this.ses = null;
-    this.startPromise = null;
-    setCosBrowserSignedIn(null);
-    logInfo('cos browser: stopped');
+    // Keep an in-flight boot promise until its post-await generation fence
+    // cleans up the extension. A new start must not race that cleanup.
+    if (!bootPending) this.startPromise = null;
+    if (this.slot === 1) setCosBrowserSignedIn(null);
+    logInfo(`cos browser: slot ${this.slot} stopped`);
+    if (additionalCosSlot(this.slot)) this.ownerActivated = false;
     this.notify();
   }
 
@@ -389,6 +598,8 @@ export class CosBrowser {
   /** Tray "Show browser": the last used window, or a new one on ChatGPT for signing in. */
   async show(): Promise<void> {
     await this.start();
+    if (this.quitting || this.stopping || !this.ses)
+      throw new Error('Browser show was cancelled during shutdown.');
     const windowId = this.frames.has(this.model.lastFocusedWindow()) ? this.model.lastFocusedWindow() : [...this.frames.keys()].at(-1);
     if (windowId === undefined) this.control.createWindow({ url: HOME_URL, focused: true, state: 'normal', type: 'normal' });
     else this.showWindow(windowId, true);
@@ -400,7 +611,7 @@ export class CosBrowser {
    */
   async showSignIn(): Promise<void> {
     await this.start();
-    if (cosBrowserSignedIn() === true) return this.show();
+    if (this.slot === 1 && cosBrowserSignedIn() === true) return this.show();
     const tab = this.model.query({}).find(candidate => /^https:\/\/(chatgpt\.com|auth\.openai\.com)\//.test(candidate.url || candidate.pendingUrl || ''));
     if (!tab) { this.control.createWindow({ url: LOGIN_URL, focused: true, state: 'normal', type: 'normal' }); return; }
     this.control.navigate(tab.id, LOGIN_URL);
@@ -454,9 +665,13 @@ export class CosBrowser {
   // ---- windows -------------------------------------------------------------------------------
 
   private createFrame(id: number): Frame {
+    if (this.quitting || this.stopping || !this.ses)
+      throw new Error('Browser window creation is unavailable during shutdown.');
     const tokens = barTokens();
     const base = new BaseWindow({
-      width: 1180, height: 820, minWidth: 480, minHeight: 360, show: false, title: 'Chat Marks browser',
+      width: 1180, height: 820, minWidth: 480, minHeight: 360, show: false,
+      title: this.slot === 1 ? 'Chat Marks browser' :
+        mainText('Chat Marks browser — slot {0}').replace('{0}', String(this.slot)),
       backgroundColor: tokens['--page'],
       // The tab strip is the title bar, as in the app's own window: no native title row above it.
       titleBarStyle: 'hidden',
@@ -467,7 +682,7 @@ export class CosBrowser {
     if (process.platform !== 'darwin') base.removeMenu();
     const toolbar = new WebContentsView({
       webPreferences: {
-        partition: UI_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true,
+        partition: cosToolbarPartitionForSlot(this.slot), contextIsolation: true, nodeIntegration: false, sandbox: true,
         preload: path.join(this.assets.preloadDir, 'cos-browser.js')
       }
     });
@@ -612,7 +827,9 @@ export class CosBrowser {
     frame.toolbar.webContents.send('cos-browser:state', state);
     if (frame.base.isDestroyed()) return;
     const active = tabs.find(tab => tab.active);
-    frame.base.setTitle(active ? `${active.title} — Chat Marks browser` : 'Chat Marks browser');
+    const browserTitle = this.slot === 1 ? 'Chat Marks browser'
+      : mainText('Chat Marks browser — slot {0}').replace('{0}', String(this.slot));
+    frame.base.setTitle(active ? `${active.title} — ${browserTitle}` : browserTitle);
     if (process.platform !== 'darwin' && frame.overlay !== tokens['--page']) {
       frame.overlay = tokens['--page']!;
       frame.base.setTitleBarOverlay({ color: tokens['--page']!, symbolColor: tokens['--ink']!, height: TOOLBAR_HEIGHT });
@@ -646,7 +863,11 @@ export class CosBrowser {
     this.popup = popup;
     popup.on('blur', () => { if (!popup.isDestroyed()) popup.destroy(); });
     popup.on('closed', () => { if (this.popup === popup) this.popup = null; });
-    popup.webContents.setWindowOpenHandler(({ url }) => { void shell.openExternal(url); return { action: 'deny' }; });
+    popup.webContents.setWindowOpenHandler(({ url }) => {
+      if (this.slot === 1) void shell.openExternal(url);
+      // Extra slots never launch a global profile through popup links.
+      return { action: 'deny' };
+    });
     // The companion's own page, not a website: it stays put, as the app-wide guard keeps every other.
     popup.webContents.on('will-navigate', event => event.preventDefault());
     popup.webContents.on('will-redirect', event => event.preventDefault());
@@ -659,6 +880,7 @@ export class CosBrowser {
   private wire(contents: WebContents): void {
     const id = contents.id;
     const externalSignIn = (event: Electron.Event & { isMainFrame?: boolean }, url: string) => {
+      if (this.slot !== 1) return; // No cross-profile Google cookie import.
       if (event.isMainFrame === false || !isGoogleSignIn(url)) return;
       event.preventDefault();
       this.googleSignIn(contents);
@@ -672,6 +894,10 @@ export class CosBrowser {
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => { if (isMainFrame) this.model.sameDocumentNavigated(id, url); });
     contents.on('did-stop-loading', () => this.model.loadingStopped(id));
     contents.on('page-title-updated', (_event, title) => this.model.titleChanged(id, title));
+    if (this.slot !== 1) contents.on('console-message', (_event, level, message, lineNumber) => {
+      if (level >= 2 && /auth\.openai\.com|accounts\.google\.com|turnstile|arkose|challenge|captcha/i.test(message))
+        logWarn(`cos browser: slot ${this.slot} auth console level=${level} line=${lineNumber} ${message.slice(0, 240)}`);
+    });
     contents.on('page-favicon-updated', (_event, favicons) => {
       const source = favicons.find(url => /^(https:|data:image\/)/.test(url));
       if (!source) return;
@@ -689,14 +915,24 @@ export class CosBrowser {
       if (!this.stopping) this.model.removeTab(id);
     });
     contents.setWindowOpenHandler(({ url }) => {
-      if (isGoogleSignIn(url)) this.googleSignIn(contents);
-      else if (opensInCosBrowser(url)) {
+      if (this.slot === 1 && isGoogleSignIn(url)) this.googleSignIn(contents);
+      else if (this.slot !== 1 && (opensInCosBrowser(url) || isGoogleSignIn(url))) {
+        // OAuth/challenge popups must remain real child windows: replacing window.open
+        // with tabs.create loses window.opener and the provider's postMessage callback.
+        // Electron inherits the opener's Session; pin it explicitly to this slot's jar.
+        return { action: 'allow', overrideBrowserWindowOptions: {
+          webPreferences: { session: this.ses!, contextIsolation: true, nodeIntegration: false, sandbox: true }
+        } };
+      } else if (opensInCosBrowser(url)) {
         // ChatGPT, OpenAI and sign-in links open as tabs of this browser, beside their opener.
+        // For additional slots, Google's login never escapes into a global
+        // external profile or imports cookie data from another browser.
         const windowId = this.model.tab(id)?.windowId;
         if (windowId !== undefined) this.control.createTab(windowId, url, { active: true, openerTabId: id });
-      } else if (/^https?:/i.test(url)) void shell.openExternal(url);
+      } else if (this.slot === 1 && /^https?:/i.test(url)) void shell.openExternal(url);
       return { action: 'deny' };
     });
+    if (this.slot !== 1) contents.on('did-create-window', child => this.wireAuthPopup(child.webContents));
     contents.debugger.on('message', (_event, method, params, sessionId) => {
       this.toWorker('debugger.onEvent', [{ tabId: id, ...(sessionId ? { sessionId } : {}) }, method, params]);
     });
@@ -725,7 +961,7 @@ export class CosBrowser {
     }
     const view = new WebContentsView({
       webPreferences: {
-        partition: UI_PARTITION, contextIsolation: true, nodeIntegration: false, sandbox: true,
+        partition: cosToolbarPartitionForSlot(this.slot), contextIsolation: true, nodeIntegration: false, sandbox: true,
         preload: path.join(this.assets.preloadDir, 'cos-browser-sign-in.js')
       }
     });
@@ -964,6 +1200,30 @@ export class CosBrowser {
     if (windowId !== undefined) this.paintToolbar(windowId);
   }
 
+  /** Every OAuth popup generation stays in this host's Session and HTTPS allowlist. */
+  private wireAuthPopup(contents: WebContents): void {
+    const allowed = (raw: string) => {
+      if (this.slot === 1) return false;
+      if (opensInCosBrowser(raw) || isGoogleSignIn(raw)) return true;
+      try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:') return false;
+        // Challenge providers are allowed only as destinations inside an already
+        // authenticated Slot 2/3 popup tree; this does not broaden Setup or main tabs.
+        return url.hostname === 'challenges.cloudflare.com' || url.hostname === 'arkoselabs.com' ||
+          url.hostname.endsWith('.arkoselabs.com');
+      } catch { return false; }
+    };
+    contents.setWindowOpenHandler(({ url }) => allowed(url)
+      ? { action: 'allow', overrideBrowserWindowOptions: {
+          webPreferences: { session: this.ses!, contextIsolation: true, nodeIntegration: false, sandbox: true }
+        } }
+      : { action: 'deny' });
+    contents.on('will-navigate', (event, url) => { if (!allowed(url)) event.preventDefault(); });
+    contents.on('will-redirect', (event, url) => { if (!allowed(url)) event.preventDefault(); });
+    contents.on('did-create-window', child => this.wireAuthPopup(child.webContents));
+  }
+
   private contentsOf(tabId: number): WebContents {
     const view = this.views.get(tabId);
     if (!view || view.webContents.isDestroyed()) throw new Error(`No tab with id: ${tabId}.`);
@@ -990,9 +1250,13 @@ export class CosBrowser {
       if (!frame || !this.ses) throw new Error(`No window with id: ${windowId}.`);
       const currentTabs = this.model.query({}).filter(tab => this.views.has(tab.id));
       const max = this.tabPolicy.max();
+      const now = Date.now();
+      const minIdleMs = Math.max(120_000, this.tabPolicy.idleMs());
+      const recentlyUsed = new Set(currentTabs.filter(tab => !Number.isFinite(tab.lastAccessed) || tab.lastAccessed <= 0 ||
+        now - tab.lastAccessed < minIdleMs).map(tab => conversationOfUrl(tab.url)).filter((id): id is string => !!id));
       // One page per conversation: a request for a chat that already has a page uses that page.
       const plan = planTabOpen({
-        url, max, evictable: id => !this.generating.has(id) && this.tabPolicy.evictable(id),
+        url, max, evictable: id => !recentlyUsed.has(id) && !this.generating.has(id) && this.tabPolicy.evictable(id),
         // Compact & Resume and worker successors open a marked URL of a chat that may already have a page.
         forceNew: /[?&#]clf=/.test(url),
         tabs: currentTabs.map(tab => ({ id: tab.id, url: tab.url, lastAccessed: tab.lastAccessed, active: tab.active }))
@@ -1008,7 +1272,7 @@ export class CosBrowser {
         const oldTab = this.model.tab(evicted);
         this.counters.record('evicted', conversationOfUrl(oldTab?.url ?? ''), Date.now(), oldTab?.windowId);
         logWarn(`cos browser: page cap reached, retiring the least recently used quiet page`);
-        this.control.closeTab(evicted);
+        this.control.closeTab(evicted, 'page-cap');
       }
       this.counters.record('opened', conversationOfUrl(url), Date.now(), windowId);
       const view = new WebContentsView({
@@ -1045,7 +1309,7 @@ export class CosBrowser {
 
     activate: tabId => this.model.activate(tabId),
 
-    closeTab: tabId => {
+    closeTab: (tabId, reason) => {
       const view = this.views.get(tabId);
       const tab = this.model.tab(tabId);
       if (view) this.counters.record('closed', conversationOfUrl(tab?.url ?? ''), Date.now(), tab?.windowId);
@@ -1053,7 +1317,7 @@ export class CosBrowser {
       if (view && windowId !== undefined) this.frames.get(windowId)?.base.contentView.removeChildView(view);
       this.views.delete(tabId);
       // Report the removal before the page is gone, as Chrome does for an extension's tabs.remove.
-      this.model.removeTab(tabId);
+      this.model.removeTab(tabId, reason === 'page-cap');
       if (view && !view.webContents.isDestroyed()) view.webContents.close();
     },
 

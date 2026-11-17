@@ -1,4 +1,4 @@
-/** Linux has Electron's text clipboard, without a native mouse/keyboard backend. */
+/** Linux Desktop tools use the native AT-SPI and X11/XTest backend; clipboard remains separate. */
 import { clipboard } from 'electron';
 import { z } from 'zod';
 import { fail, type SurfaceRegistrar } from './kernel.js';
@@ -9,13 +9,13 @@ import { toolDeclaration } from './tool-declarations.js';
 const MAX_READ_CHARS = 64_000;
 const MAX_WRITE_CHARS = 100_000;
 
-export function registerLinuxClipboardTools(reg: SurfaceRegistrar): void {
+export function registerLinuxClipboardTools(reg: SurfaceRegistrar, options: { includeOpen?: boolean } = {}): void {
   if (process.platform === 'linux' && reg.exposedCaps.screen && reg.ctx.exposedLinuxDesktop) {
-    registerLinuxDesktopTools(guardDesktopTools(reg));
+    registerLinuxDesktopTools(guardDesktopTools(reg), options);
   }
   if (reg.exposedCaps.clipboardRead) {
     reg.register('read_clipboard', toolDeclaration('read_clipboard', () => ({
-      description: 'Read this computer’s clipboard text.',
+      description: 'Returns the current computer clipboard text.',
       inputSchema: z.object({}).strict(),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
     })), () => reg.guarded('clipboardRead', 'read_clipboard', async () => {
@@ -30,7 +30,7 @@ export function registerLinuxClipboardTools(reg: SurfaceRegistrar): void {
 
   if (reg.exposedCaps.clipboardWrite) {
     reg.register('write_clipboard', toolDeclaration('write_clipboard', () => ({
-      description: 'Replace this computer’s clipboard text.',
+      description: 'Replaces the current computer clipboard text.',
       inputSchema: z.object({ text: z.string().max(MAX_WRITE_CHARS) }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true }
     })), ({ text }) => reg.guarded('clipboardWrite', 'write_clipboard', async () => {

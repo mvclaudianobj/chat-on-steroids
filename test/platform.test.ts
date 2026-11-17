@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-const availability = vi.hoisted(() => ({ available: false }));
-vi.mock('../src/main/computer/linux-availability.js', () => ({ linuxNativeAvailable: () => availability.available }));
+const availability = vi.hoisted(() => ({ available: false, input: false }));
+vi.mock('../src/main/computer/linux-availability.js', () => ({
+  linuxScreenCaptureAvailable: () => availability.available,
+  linuxPhysicalInputAvailable: () => availability.input
+}));
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: vi.fn(async () => []) }));
+vi.mock('../src/main/notification-whatsapp-web.js', () => ({
+  sendWhatsAppWeb: vi.fn(async () => ({ ok: false })),
+  getWhatsAppWebDeliveryStatus: vi.fn(() => null)
+}));
 import { defaultConfig, effectiveCapabilities, getConfig } from '../src/main/config.js';
 import {
   capabilitiesForPlatform,
@@ -9,11 +17,11 @@ import {
   hostMarksCompatibility,
   macOSDesktopAutomationSupported
 } from '../src/main/platform.js';
-import { surfaceIsUseful } from '../src/main/mcp/surfaces.js';
+import { surfaceIsUseful, SURFACES } from '../src/main/mcp/surfaces.js';
 import { desktopToolNames } from '../src/main/mcp/surfaces.js';
 import { serverInstructions } from '../src/main/mcp/instructions.js';
 import { unifiedExecEnvForPlatform } from '../src/main/codex/unified-exec-constants.js';
-import { CAPABILITIES, DESKTOP_CAPABILITIES, type Capabilities } from '../src/shared/types.js';
+import { CAPABILITIES, DESKTOP_CAPABILITIES, capabilityTools, type Capabilities } from '../src/shared/types.js';
 
 const allCapabilities = (): Capabilities => ({
   browse: true,
@@ -46,7 +54,7 @@ describe('cross-platform product surface', () => {
     expect(surfaceIsUseful('desktop', switchedOn.capabilities, 'darwin', '21.4.0')).toBe(true);
   });
 
-  it('keeps Core and extension browser control usable alongside native Linux desktop input', () => {
+  it('keeps Core and extension browser control usable while physical Linux input is disabled', () => {
     const config = defaultConfig('linux');
     expect(config.capabilities).toMatchObject({
       browse: true,
@@ -98,43 +106,95 @@ describe('cross-platform product surface', () => {
     expect(capabilitiesForPlatform(allCapabilities(), 'win32')).toEqual(allCapabilities());
   });
 
-  it('projects native Linux tools only when X11 backend is reachable, preserving browser and clipboard', () => {
+  it('keeps Linux AT-SPI tools and clipboard separate from screenshot and XTest availability', () => {
     const ui = getConfig().ui, prior = ui.linuxDesktopEnabled;
     const caps = allCapabilities();
     try {
-      ui.linuxDesktopEnabled = false;
+      ui.linuxDesktopEnabled = true;
       availability.available = false;
+      availability.input = false;
       expect(desktopAutomationSupported('linux')).toBe(false);
-      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_observe');
-      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_act');
+      expect(desktopToolNames(caps, 'linux')).toContain('linux_observe');
+      expect(desktopToolNames(caps, 'linux')).toContain('linux_act');
       expect(desktopToolNames(caps, 'linux')).toContain('browser_tabs');
       expect(desktopToolNames(caps, 'linux')).toContain('read_clipboard');
       availability.available = true;
-      expect(hostPlatformInfo('linux').desktopAutomation).toBe(true);
-      expect(desktopToolNames(caps, 'linux')).not.toContain('linux_observe');
-      ui.linuxDesktopEnabled = true;
+      availability.input = true;
+      expect(hostPlatformInfo('linux').desktopAutomation).toBe(false);
       expect(desktopToolNames(caps, 'linux')).toContain('linux_observe');
       expect(desktopToolNames(caps, 'linux')).toContain('linux_act');
-    } finally { availability.available = false; ui.linuxDesktopEnabled = prior; }
+    } finally { availability.available = false; availability.input = false; ui.linuxDesktopEnabled = prior; }
   });
 
-  it('reports X11 unavailable in Settings when the actual XTest backend is absent', () => {
+  it('publishes Linux physical control only when both Screen and Control are enabled', () => {
+    const ui = getConfig().ui, prior = ui.linuxDesktopEnabled;
+    try {
+      ui.linuxDesktopEnabled = true;
+      const caps = allCapabilities();
+      expect(desktopToolNames({ ...caps, screen: false, control: true }, 'linux')).not.toContain('linux_act');
+      expect(desktopToolNames({ ...caps, screen: false, control: true }, 'linux')).not.toContain('linux_open');
+      expect(desktopToolNames({ ...caps, screen: true, control: false }, 'linux')).toContain('linux_observe');
+      expect(desktopToolNames({ ...caps, screen: true, control: false }, 'linux')).not.toContain('linux_act');
+      expect(desktopToolNames({ ...caps, screen: true, control: true }, 'linux')).toContain('linux_act');
+    } finally { ui.linuxDesktopEnabled = prior; }
+  });
+
+  it('declares Linux Desktop tools in the static surface contract so registration emits no mismatch warning', () => {
+    expect(SURFACES.desktop.tools).toContain('linux_observe');
+    expect(SURFACES.desktop.tools).toContain('linux_act');
+    expect(SURFACES.desktop.tools).toContain('linux_open');
+    expect(SURFACES.desktop.description).toContain('Linux physical tools are conditionally exposed');
+  });
+
+  it('warns that conditional Linux tools must not be called when not declared and documents X11 physical control', () => {
+    const instructions = serverInstructions(
+      { roots: [], caps: allCapabilities(), readOnly: false, sessionTools: false, agentTools: false },
+      'desktop',
+      'linux'
+    );
+    expect(instructions).toContain('Linux desktop tools are conditionally exposed according to Linux Desktop opt-in');
+    expect(instructions).toContain('/controlar-maquina');
+    expect(instructions).toContain('X11 physical input uses XTest and supports mouse and keyboard events');
+    expect(instructions).toContain('Read-only mode disables native actions.');
+  });
+
+  it('lists opted-in Linux observation, action and open tools by capability', () => {
+    const ui = getConfig().ui, prior = ui.linuxDesktopEnabled;
+    try {
+      ui.linuxDesktopEnabled = true;
+      expect(capabilityTools('screen', 'linux', false)).not.toContain('linux_observe');
+      expect(capabilityTools('control', 'linux', false)).not.toContain('linux_act');
+      expect(capabilityTools('screen', 'linux', true)).toContain('linux_observe');
+      expect(capabilityTools('control', 'linux', true)).toContain('linux_act');
+      expect(capabilityTools('control', 'linux', true)).toContain('linux_open');
+      expect(desktopToolNames(allCapabilities(), 'linux')).toContain('linux_open');
+      expect(capabilityTools('screen', 'linux', true)).not.toContain('observe');
+      expect(capabilityTools('control', 'linux', true)).not.toContain('computer');
+    } finally { ui.linuxDesktopEnabled = prior; }
+  });
+
+  it('reports Linux X11 capture availability separately from the general desktop product flag', () => {
     if (process.platform !== 'linux') return;
     vi.stubEnv('XDG_SESSION_TYPE', 'x11');
     vi.stubEnv('WAYLAND_DISPLAY', '');
     vi.stubEnv('DISPLAY', ':77');
     availability.available = false;
+    availability.input = false;
     try {
-      const missing = hostMarksCompatibility()['linux-screen-input'];
-      expect(missing.status).toBe('unavailable');
-      expect(missing.reason).toMatch(/XTest.*python3.*xwd.*ffmpeg/);
+      const compatibility = hostMarksCompatibility();
+      expect(compatibility['linux-screen-capture'].status).toBe('unavailable');
+      expect(compatibility['linux-screen-input'].status).toBe('unavailable');
       availability.available = true;
+      availability.input = true;
+      expect(hostMarksCompatibility()['linux-screen-capture'].status).not.toBe('unavailable');
       expect(hostMarksCompatibility()['linux-screen-input'].status).not.toBe('unavailable');
       vi.stubEnv('XDG_SESSION_TYPE', 'wayland');
       availability.available = false;
-      expect(hostMarksCompatibility()['linux-screen-input'].reason).toMatch(/Wayland.*portal/);
+      availability.input = false;
+      expect(hostMarksCompatibility()['linux-screen-capture'].reason).toMatch(/Wayland.*portal/i);
     } finally {
       availability.available = false;
+      availability.input = false;
       vi.unstubAllEnvs();
     }
   });
@@ -162,7 +222,7 @@ describe('cross-platform product surface', () => {
     );
 
     expect(instructions).toContain(platform === 'darwin' ? 'Host: macOS.' : 'Host: Linux.');
-    expect(instructions).toContain('normal POSIX shell');
+    expect(instructions).toContain('host normal POSIX shell');
     expect(instructions).not.toMatch(/PowerShell|Get-ChildItem|Windows desktop|Native Windows paths/);
     expect(instructions).toContain('Chat Marks Desktop');
   });
@@ -174,7 +234,7 @@ describe('cross-platform product surface', () => {
       'win32'
     );
     expect(instructions).toContain('Host: Windows.');
-    expect(instructions).toContain('PowerShell does not expand');
+    expect(instructions).toContain('does not expand wildcard characters for native programs');
     expect(instructions).toContain('Chat Marks Desktop');
   });
 

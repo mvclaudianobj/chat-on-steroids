@@ -27,7 +27,7 @@ import { localFs, type ProjectFs } from '../remote/project-fs.js';
 import { imageMime, validateImageStructure, formatBytes, MAX_IMAGE_BYTES, type SupportedImageMime } from '../fsops.js';
 
 export const VIEW_IMAGE_DESCRIPTION =
-  'View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.';
+  'Returns a visual inspection of a local image file from the filesystem.';
 
 export const VIEW_IMAGE_PATH_DESCRIPTION = 'Local filesystem path to an image file.';
 

@@ -3,14 +3,47 @@ import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import {
-  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, approvalAnswerFor, approvalCardView, approvalCardsView, approvalUnattributedChats, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, routeApprovalCard, noteApprovalCard, noteApprovalCards,
+  APPROVAL_ANSWER_MS, APPROVAL_FRESH_MS, APPROVAL_GONE_MS, APPROVAL_NOTICE_GRACE_MS, APPROVAL_RETRY_DELAY_MS, APPROVAL_RETRY_MAX, approvalAnswerFor, approvalCardView, approvalCardsView, approvalUnattributedChats, approvalCardWaiting, approvalWaitingChats, approvalNoticeChats, approvalInbox, routeApprovalCard, noteApprovalCard, noteApprovalCards,
   requestApprovalAnswer, requestApprovalBlanketAnswer, approvalDecisionStatus, resetApprovalWaits, settleApprovalAnswer,
   approvalActionKey, type ApprovalWaitDeps
-  , requestCeoConfirmedCardAnswer, approvalCardIdForToken
+  , requestCeoClickCardAnswer, requestProjectGrantedCardAnswer, approvalProjectClaimCandidate,
+  claimProjectGrantedAnswer, approvalCardIdForToken
+  , parseApprovalCard, requestGlobalGrantedCardAnswer, approvalGlobalClaimCandidate,
+  claimGlobalGrantedAnswer, markGlobalApprovalAnswerAudited, withdrawGlobalApprovalGrantAnswers,
+  rememberCeoApprovalRerenderConsent, ceoApprovalRerenderConsent, approvalRerenderSource,
+  markCeoApprovalRerenderApplied
 } from '../src/main/approval-wait.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_WAITING_TEXT, hostApprovalAttemptFailed, type ApprovalCardView } from '../src/shared/approval-wait.js';
 
 describe('host approval delivery versus acceptance', () => {
+  it('distinguishes unknown native Allow from physically disabled, even with complete text',()=>{
+    const base={id:'card-button-unknown',lines:['Tool request'],raw:'Tool request',complete:true,allow:false};
+    expect(parseApprovalCard(JSON.stringify({...base,allowEnabled:null})))
+      .toMatchObject({allowEnabled:null,allow:false,complete:false,recognized:false,surfaceKind:'unknown'});
+    expect(parseApprovalCard(JSON.stringify({...base,allowEnabled:false})))
+      .toMatchObject({allowEnabled:false,allow:false,complete:false,recognized:false,surfaceKind:'unknown'});
+    expect(parseApprovalCard(JSON.stringify({...base,allow:true,allowEnabled:true})))
+      .toMatchObject({allowEnabled:true,allow:true,complete:false,recognized:false,surfaceKind:'unknown'});
+  });
+  it('fails closed for legacy cards without recognized or surfaceKind metadata',()=>{
+    const legacy={id:'legacy-approval-0001',lines:['Tool: exec_command','cmd: git status'],
+      raw:'Tool: exec_command cmd: git status',complete:true,allow:true};
+    expect(parseApprovalCard(JSON.stringify(legacy))).toMatchObject({
+      recognized:false,surfaceKind:'unknown',complete:false,allow:true
+    });
+    expect(approvalActionKey({...legacy,recognized:false,surfaceKind:'unknown'} as any)).toBeNull();
+    expect(approvalActionKey({...legacy,recognized:true,surfaceKind:'unknown'} as any)).toBeNull();
+  });
+  it('accepts only a bounded SHA-256 argument identity with structured tool facts',()=>{
+    const base={id:'native-args-card-001',lines:['Tool request'],raw:'Tool request',complete:true,allow:true,
+      recognized:true,surfaceKind:'tool-approval',nativeRequestId:'provider-args-0001',
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',argsDigest:'a'.repeat(64)}};
+    expect(parseApprovalCard(JSON.stringify(base))?.structuredTool?.argsDigest).toBe('a'.repeat(64));
+    expect(parseApprovalCard(JSON.stringify({...base,structuredTool:{...base.structuredTool,argsDigest:'x'.repeat(64)}}))?.structuredTool)
+      .toBeUndefined();
+    expect(parseApprovalCard(JSON.stringify({...base,structuredTool:{...base.structuredTool,argsWitness:'secret'}}))?.structuredTool)
+      .toBeUndefined();
+  });
   const card = (outcome: ApprovalCardView['answer']): ApprovalCardView =>
     ({ id:'card-1234', lines:['Synthetic approval'], allow:true, answer:outcome });
   it('keeps observing after a click, since the host card may remain on screen', () => {
@@ -39,6 +72,270 @@ describe('approval card episodes', () => {
     };
   });
 
+  it('P1 second step: only a native CEO token carries second-step authority; disappearance stays pending',async()=>{
+    const now=Date.now();
+    const observed={id:'card-second-step-ceo',nativeRequestId:'provider-second-AAAA',
+      lines:['Chat Marks Core','Tool: remote_exec','Arguments: server1: ls'],
+      raw:'Chat Marks Core Tool: remote_exec Arguments: server1: ls',
+      complete:true,allow:true};
+    await noteApprovalCard('second-step-chat',true,'session',deps,now,observed);
+    const consent=requestCeoClickCardAnswer('second-step-chat',observed,now+1);
+    expect(consent.ok).toBe(true);
+    if(!consent.ok)return;
+    expect(approvalAnswerFor('second-step-chat',now+2)).toMatchObject({
+      token:consent.token,cardId:observed.id,choice:'allow',
+      nativeConfirmed:true,ceoSecondStep:true,nativeRequestId:observed.nativeRequestId
+    });
+    expect(settleApprovalAnswer('second-step-chat',consent.token,'waiting-second-step')).toBe(true);
+    expect(settleApprovalAnswer('second-step-chat',consent.token,'allowed')).toBe(false);
+    expect(approvalDecisionStatus('second-step-chat',observed.id,now+3)).toBe('waiting-second-step');
+    await noteApprovalCard('second-step-chat',false,'session',deps,now+4);
+    await noteApprovalCard('second-step-chat',false,'session',deps,now+APPROVAL_GONE_MS+5);
+    expect(deps.rows.at(-1)?.[2]).toBe(APPROVAL_WAITING_TEXT);
+    expect(deps.rows.some(row=>row[2]===APPROVAL_ANSWERED_TEXT)).toBe(false);
+    expect(approvalAnswerFor('second-step-chat',now+APPROVAL_GONE_MS+6)).toBeNull();
+  });
+
+  it('claims a second project-granted native request exactly once, with per-card fencing', async () => {
+    // This test supplies an explicit time to the filing API, while the claim
+    // path intentionally checks the real wall clock. Keep the synthetic card
+    // safely in the past so the result does not depend on a 1 ms scheduler race.
+    const now = Date.now() - 1_000;
+    const observed = {id:'card-project-granted-100',nativeRequestId:'provider-call-B222',
+      lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
+      raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status'}};
+    await noteApprovalCard('granted-chat',true,'owner-session',deps,now,observed);
+    routeApprovalCard('granted-chat',observed.id,'held',deps,now,'review');
+    let current=true;
+    const filed=requestProjectGrantedCardAnswer('granted-chat',observed,'grant-project-1',()=>current,now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(approvalAnswerFor('granted-chat',now+2)).toMatchObject({
+      token:filed.token,cardId:observed.id,choice:'allow',claimRequired:true,
+      nativeConfirmed:true,nativeRequestId:observed.nativeRequestId
+    });
+    expect(approvalProjectClaimCandidate('granted-chat',filed.token)).toMatchObject({
+      grantId:'grant-project-1',card:expect.objectContaining({nativeRequestId:observed.nativeRequestId})
+    });
+    expect(claimProjectGrantedAnswer('granted-chat',filed.token,'grant-project-1',
+      {...observed,nativeRequestId:'provider-call-D333'})).toBe(false);
+    expect(claimProjectGrantedAnswer('granted-chat',filed.token,'grant-other-2',observed)).toBe(false);
+    expect(claimProjectGrantedAnswer('granted-chat',filed.token,'grant-project-1',observed)).toBe(true);
+    expect(claimProjectGrantedAnswer('granted-chat',filed.token,'grant-project-1',observed)).toBe(false);
+    expect(approvalAnswerFor('granted-chat',now+3)).toBeNull();
+    current=false;
+    expect(requestProjectGrantedCardAnswer('granted-chat',observed,'grant-project-1',()=>current,now+4).ok).toBe(false);
+  });
+
+  it('withholds a global token until its audit is durable and claims only the exact live card',async()=>{
+    const now=Date.now()-1_000;
+    const observed={id:'card-global-audit-123',nativeRequestId:'provider-global-123',
+      lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
+      raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,allowEnabled:true,
+      recognized:true,surfaceKind:'tool-approval' as const};
+    await noteApprovalCard('global-approval-chat',true,'session-global',deps,now,observed);
+    routeApprovalCard('global-approval-chat',observed.id,'held',deps,now,'review');
+    let active=true;
+    const filed=requestGlobalGrantedCardAnswer('global-approval-chat',observed,'global-grant-1',()=>active,now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(approvalAnswerFor('global-approval-chat')).toBeNull();
+    expect(approvalGlobalClaimCandidate('global-approval-chat',filed.token)).toBeNull();
+    expect(markGlobalApprovalAnswerAudited('global-approval-chat',filed.token,'wrong-grant')).toBe(false);
+    expect(markGlobalApprovalAnswerAudited('global-approval-chat',filed.token,'global-grant-1')).toBe(true);
+    expect(approvalAnswerFor('global-approval-chat')).toMatchObject({
+      token:filed.token,cardId:observed.id,choice:'allow',claimRequired:true,globalApproval:true
+    });
+    expect(approvalGlobalClaimCandidate('global-approval-chat',filed.token)).toMatchObject({
+      grantId:'global-grant-1',card:{id:observed.id}
+    });
+    expect(claimGlobalGrantedAnswer('global-approval-chat',filed.token,'global-grant-1',
+      {...observed,lines:['changed']})).toBe(false);
+    expect(claimGlobalGrantedAnswer('global-approval-chat',filed.token,'global-grant-1',observed)).toBe(true);
+    expect(claimGlobalGrantedAnswer('global-approval-chat',filed.token,'global-grant-1',observed)).toBe(false);
+    active=false;
+  });
+
+  it('retries only an unavailable global-grant token for the same live card, with bounded backoff',async()=>{
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-17T14:00:00Z'));
+    try {
+      const observed={id:'card-global-unavailable-123',nativeRequestId:'provider-global-unavailable-123',
+        lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
+        raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,allowEnabled:true,
+        recognized:true,surfaceKind:'tool-approval' as const};
+      await noteApprovalCard('global-unavailable-chat',true,'session-global',deps,Date.now(),observed);
+      routeApprovalCard('global-unavailable-chat',observed.id,'held',deps,Date.now(),'review');
+      const active=()=>true;
+      const issue = () => {
+        const filed=requestGlobalGrantedCardAnswer('global-unavailable-chat',observed,'global-unavailable-grant',active,Date.now());
+        expect(filed.ok).toBe(true);
+        if(!filed.ok)throw new Error(`global retry not filed: ${filed.error}`);
+        expect(markGlobalApprovalAnswerAudited('global-unavailable-chat',filed.token,'global-unavailable-grant')).toBe(true);
+        const offered=approvalAnswerFor('global-unavailable-chat',Date.now());
+        expect(offered).toMatchObject({token:filed.token,cardId:observed.id,globalApproval:true});
+        expect(claimGlobalGrantedAnswer('global-unavailable-chat',filed.token,'global-unavailable-grant',observed)).toBe(true);
+        return filed.token;
+      };
+      let token=issue();
+      expect(settleApprovalAnswer('global-unavailable-chat',token,'unavailable')).toBe(true);
+      expect(approvalCardView('global-unavailable-chat')?.answer).toBeNull();
+      const disabled={...observed,allow:false,allowEnabled:false};
+      await noteApprovalCard('global-unavailable-chat',true,'session-global',deps,Date.now(),disabled);
+      expect(requestGlobalGrantedCardAnswer('global-unavailable-chat',disabled,'global-unavailable-grant',active,Date.now()))
+        .toEqual({ok:false,error:'suspicious_approval'});
+      await noteApprovalCard('global-unavailable-chat',true,'session-global',deps,Date.now(),observed);
+      await vi.advanceTimersByTimeAsync(APPROVAL_RETRY_DELAY_MS-1);
+      expect(requestGlobalGrantedCardAnswer('global-unavailable-chat',observed,'global-unavailable-grant',active,Date.now()))
+        .toEqual({ok:false,error:'answer_pending'});
+      await vi.advanceTimersByTimeAsync(1);
+      for (let attempt=2; attempt<=APPROVAL_RETRY_MAX; attempt++) {
+        const next=issue();
+        expect(next).not.toBe(token);
+        token=next;
+        expect(settleApprovalAnswer('global-unavailable-chat',token,'unavailable')).toBe(true);
+        if (attempt<APPROVAL_RETRY_MAX) await vi.advanceTimersByTimeAsync(APPROVAL_RETRY_DELAY_MS);
+      }
+      expect(requestGlobalGrantedCardAnswer('global-unavailable-chat',observed,'global-unavailable-grant',active,Date.now()))
+        .toEqual({ok:false,error:'retry_limit'});
+      const replacement={...observed,id:'card-global-unavailable-new',nativeRequestId:'provider-global-unavailable-new'};
+      await noteApprovalCard('global-unavailable-chat',true,'session-global',deps,Date.now(),replacement);
+      expect(requestGlobalGrantedCardAnswer('global-unavailable-chat',replacement,'global-unavailable-grant',active,Date.now()).ok)
+        .toBe(true);
+    } finally { resetApprovalWaits(); vi.useRealTimers(); }
+  });
+
+  it('global authority refuses provider second-step cards and revocation withdraws an unaudited token',async()=>{
+    const now=Date.now()-1_000;
+    const secondStep={id:'card-global-second-123',nativeRequestId:'provider-global-456',
+      lines:['Chat Marks Core','Tool: remote_exec'],raw:'Chat Marks Core Tool: remote_exec',complete:true,
+      allow:true,allowEnabled:true,recognized:true,surfaceKind:'second-step' as const};
+    await noteApprovalCard('global-second-step',true,'session-global',deps,now,secondStep);
+    expect(requestGlobalGrantedCardAnswer('global-second-step',secondStep,'global-grant-2',()=>true,now+1))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+
+    const card={...secondStep,id:'card-global-revoke-123',nativeRequestId:'provider-global-789',surfaceKind:'tool-approval' as const};
+    await noteApprovalCard('global-revoke-chat',true,'session-global',deps,now,card);
+    routeApprovalCard('global-revoke-chat',card.id,'held',deps,now,'review');
+    const filed=requestGlobalGrantedCardAnswer('global-revoke-chat',card,'global-grant-3',()=>true,now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(withdrawGlobalApprovalGrantAnswers('global-grant-3')).toBe(1);
+    expect(approvalAnswerFor('global-revoke-chat')).toBeNull();
+    expect(approvalGlobalClaimCandidate('global-revoke-chat',filed.token)).toBeNull();
+  });
+
+  it('delivers a saved action decision to an incomplete card only with exact provider identity', async () => {
+    const now=Date.now()-1_000;
+    const card={id:'incomplete-saved-rule-card',nativeRequestId:'provider-call-incomplete-001',
+      lines:['Unrecognized approval layout'],raw:'',complete:false,recognized:false,allow:true,
+      surfaceKind:'unknown' as const,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status'}};
+    await noteApprovalCard('incomplete-saved-rule-chat',true,'owner-session',deps,now,card);
+    routeApprovalCard('incomplete-saved-rule-chat',card.id,'held',deps,now,'manual_review_required');
+    const filed=requestProjectGrantedCardAnswer('incomplete-saved-rule-chat',card,'grant-project-1',()=>true,now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(approvalProjectClaimCandidate('incomplete-saved-rule-chat',filed.token))
+      .toMatchObject({grantId:'grant-project-1',card:{id:card.id,complete:false,nativeRequestId:card.nativeRequestId}});
+    expect(claimProjectGrantedAnswer('incomplete-saved-rule-chat',filed.token,'grant-project-1',
+      {...card,structuredTool:{...card.structuredTool,command:'git diff'}})).toBe(false);
+    expect(claimProjectGrantedAnswer('incomplete-saved-rule-chat',filed.token,'grant-project-1',card)).toBe(true);
+  });
+
+  it('carries a CEO click only to a single absent-to-replacement native action with exact args and owner epoch',async()=>{
+    const now=Date.now()-1_000;
+    const original={id:'rerender-original-001',nativeRequestId:'provider-rerender-001',
+      lines:['Tool request'],raw:'Tool request',complete:true,allow:true,allowEnabled:true,
+      recognized:true,surfaceKind:'tool-approval' as const,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',action:'run',command:'git status',argsDigest:'a'.repeat(64)}};
+    const replacement={...original,id:'rerender-replacement-001'};
+    await noteApprovalCard('rerender-chat',true,'rerender-session',deps,now,original);
+    rememberCeoApprovalRerenderConsent('rerender-chat','rerender-session','turn-1',original,'allow-once',now);
+    await noteApprovalCards('rerender-chat',true,'rerender-session',deps,now+1,[replacement]);
+    expect(approvalRerenderSource('rerender-chat',replacement.id)).toBe(original.id);
+    expect(ceoApprovalRerenderConsent('rerender-chat','wrong-session','turn-1',replacement,now+1)).toBeNull();
+    expect(ceoApprovalRerenderConsent('rerender-chat','rerender-session','other-turn',replacement,now+1)).toBeNull();
+    const changedArgs={...replacement,structuredTool:{...replacement.structuredTool,argsDigest:'b'.repeat(64)}};
+    expect(ceoApprovalRerenderConsent('rerender-chat','rerender-session','turn-1',changedArgs,now+1)).toBeNull();
+    const consent=ceoApprovalRerenderConsent('rerender-chat','rerender-session','turn-1',replacement,now+1);
+    expect(consent).toEqual({sourceCardId:original.id,choice:'allow-once'});
+    expect(markCeoApprovalRerenderApplied('rerender-chat',original.id,replacement.id)).toBe(true);
+    expect(ceoApprovalRerenderConsent('rerender-chat','rerender-session','turn-1',replacement,now+2)).toBeNull();
+  });
+
+  it('does not transfer CEO consent while the old and replacement provider cards coexist',async()=>{
+    const now=Date.now();
+    const original={id:'rerender-pair-old-001',nativeRequestId:'provider-rerender-pair-001',
+      lines:['Tool request'],raw:'Tool request',complete:true,allow:true,recognized:true,
+      surfaceKind:'tool-approval' as const,structuredTool:{connector:'chat-marks-core',tool:'exec_command',
+        argsDigest:'c'.repeat(64)}};
+    const replacement={...original,id:'rerender-pair-new-001'};
+    await noteApprovalCard('rerender-pair-chat',true,'rerender-pair-session',deps,now,original);
+    rememberCeoApprovalRerenderConsent('rerender-pair-chat','rerender-pair-session','turn-1',original,'allow-once',now);
+    await noteApprovalCards('rerender-pair-chat',true,'rerender-pair-session',deps,now+1,[original,replacement]);
+    expect(approvalRerenderSource('rerender-pair-chat',replacement.id)).toBeNull();
+    expect(ceoApprovalRerenderConsent('rerender-pair-chat','rerender-pair-session','turn-1',replacement,now+1)).toBeNull();
+  });
+
+  it('revokes a queued project grant before claim and refuses a second simultaneous card', async () => {
+    const now=Date.now();
+    const card={id:'project-card-primary',nativeRequestId:'provider-call-1001',
+      lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
+      raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status'}};
+    const sibling={...card,id:'project-card-sibling',nativeRequestId:'provider-call-2002'};
+    await noteApprovalCards('revoked-grant-chat',true,'owner-session',deps,now,[card,sibling]);
+    routeApprovalCard('revoked-grant-chat',card.id,'held',deps,now);
+    expect(requestProjectGrantedCardAnswer('revoked-grant-chat',sibling,'grant-project-1',()=>true,now+1))
+      .toMatchObject({ok:false});
+    let active=true;
+    const result=requestProjectGrantedCardAnswer('revoked-grant-chat',card,'grant-project-1',()=>active,now+1);
+    expect(result.ok).toBe(true);
+    if (!result.ok)return;
+    active=false;
+    expect(approvalAnswerFor('revoked-grant-chat',now+2)).toBeNull();
+    expect(approvalProjectClaimCandidate('revoked-grant-chat',result.token)).toBeNull();
+  });
+
+  it('allows one exact suspicious native request only after CEO consent, never through ordinary API, blanket or COO', async()=>{
+    const now=Date.now();
+    const observed={id:'suspect-native-1234',nativeRequestId:'provider-call-A001',
+      lines:['Chat Marks Core','Tool: exec_command','Access tokens: synthetic'],
+      raw:'Chat Marks Core Tool: exec_command Access tokens: synthetic',allow:true,complete:true};
+    await noteApprovalCard('suspicious-chat',true,'session-1',deps,now,observed);
+    routeApprovalCard('suspicious-chat',observed.id,'held',deps,now,'suspect_secrets');
+    expect(requestApprovalAnswer('suspicious-chat',observed.id,'allow',now,'blanket'))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+    expect(requestApprovalAnswer('suspicious-chat',observed.id,'allow',now))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+    const admitted=requestCeoClickCardAnswer('suspicious-chat',observed,now+1);
+    expect(admitted.ok).toBe(true);
+    if(!admitted.ok)return;
+    expect(approvalAnswerFor('suspicious-chat',now+2)).toMatchObject({
+      cardId:observed.id,choice:'allow',nativeConfirmed:true,nativeRequestId:'provider-call-A001'
+    });
+    expect(approvalAnswerFor('suspicious-chat',now+3)).toBeNull();
+    expect(requestApprovalAnswer('suspicious-chat',observed.id,'allow',now+4))
+      .toMatchObject({ok:false});
+  });
+
+  it('rejects missing provider-native identity and expires one suspicious CEO override after 15 seconds',async()=>{
+    const now=Date.now();
+    const original={id:'suspect-expired-123',nativeRequestId:'provider-call-A002',
+      lines:['Access tokens'],raw:'Access tokens',allow:true,complete:true};
+    await noteApprovalCard('expiry-chat',true,'session-1',deps,now,original);
+    routeApprovalCard('expiry-chat',original.id,'held',deps,now,'suspect_secrets');
+    expect(requestCeoClickCardAnswer('expiry-chat',{...original,nativeRequestId:undefined},now+1))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+    expect(requestCeoClickCardAnswer('expiry-chat',{...original,nativeRequestId:'provider-call-B002'},now+1))
+      .toMatchObject({ok:false,error:'suspicious_approval'});
+    const authorized=requestCeoClickCardAnswer('expiry-chat',original,now+1);
+    expect(authorized.ok).toBe(true);
+    expect(approvalAnswerFor('expiry-chat',now+15_002)).toBeNull();
+  });
+
   it.each([
     { reason:'suspect_secrets', complete:true, lines:['Chat Marks Core','Tool: exec_command','Access tokens: [redigido]'] },
     { reason:'card_truncated', complete:false, lines:['Chat Marks Core','Tool: exec_command','Texto incompleto'] },
@@ -52,27 +349,27 @@ describe('approval card episodes', () => {
     expect(view).toMatchObject({id:observed.id,heldReason:reason,route:'held',complete});
     expect(requestApprovalAnswer('held-chat',observed.id,'allow',now)).toMatchObject({ok:false,error:'suspicious_approval'});
     expect(requestApprovalAnswer('held-chat',observed.id,'allow',now,'blanket')).toMatchObject({ok:false,error:'suspicious_approval'});
-    const native=requestCeoConfirmedCardAnswer('held-chat',observed,now+1);
+    const native=requestCeoClickCardAnswer('held-chat',observed,now+1);
     expect(native.ok).toBe(true);
     if(!native.ok)return;
     expect(approvalCardIdForToken('held-chat',native.token)).toBe(observed.id);
-    expect(approvalAnswerFor('held-chat',now+2)).toMatchObject({cardId:observed.id,token:native.token,choice:'allow'});
+    expect(approvalAnswerFor('held-chat',now+2)).toMatchObject({cardId:observed.id,token:native.token,choice:'allow',nativeConfirmed:true});
     expect(approvalAnswerFor('held-chat',now+3)).toBeNull();
     expect(settleApprovalAnswer('held-chat',native.token,'clicked')).toBe(true);
-    expect(requestCeoConfirmedCardAnswer('held-chat',observed,now+4)).toMatchObject({ok:false,error:'answer_pending'});
+    expect(requestCeoClickCardAnswer('held-chat',observed,now+4)).toMatchObject({ok:false,error:'answer_pending'});
   });
   it('refuses changed, disabled and expired held cards without replacing the user consent',async()=>{
     const now=Date.now();
     const observed={id:'held-original-123',lines:['Access tokens'],allow:true,raw:'Access tokens',complete:false};
     await noteApprovalCard('held-chat',true,'worker-session',deps,now,observed);
     routeApprovalCard('held-chat',observed.id,'held',deps,now,'suspect_secrets');
-    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,id:'new-card-123'},now+1).ok).toBe(false);
-    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,lines:['different']},now+1).ok).toBe(false);
+    expect(requestCeoClickCardAnswer('held-chat',{...observed,id:'new-card-123'},now+1).ok).toBe(false);
+    expect(requestCeoClickCardAnswer('held-chat',{...observed,lines:['different']},now+1).ok).toBe(false);
     // A card still being observed may be approved later; the native challenge,
     // not the age of its page episode, supplies the five-minute consent window.
-    expect(requestCeoConfirmedCardAnswer('held-chat',observed,now+300_000).ok).toBe(false);
+    expect(requestCeoClickCardAnswer('held-chat',observed,now+300_000).ok).toBe(false);
     await noteApprovalCard('held-chat',true,'worker-session',deps,now+2,{...observed,allow:false});
-    expect(requestCeoConfirmedCardAnswer('held-chat',{...observed,allow:false},now+3).ok).toBe(false);
+    expect(requestCeoClickCardAnswer('held-chat',{...observed,allow:false},now+3).ok).toBe(false);
     expect(approvalAnswerFor('held-chat',now+4)).toBeNull();
   });
 
@@ -590,6 +887,26 @@ describe('answering the card from the app', () => {
     resetApprovalWaits();
     deps = { record: async () => ({ seq: 1, time: 1 }), notify: () => undefined, log: () => undefined };
   });
+  it('lists every visible card and forces unknown, data-sharing and second-step layouts to CEO review', async () => {
+    const now=Date.now();
+    const cards=[
+      {id:'inbox-common-card',lines:['Allow ChatGPT to use Gmail?'],raw:'Allow ChatGPT to use Gmail?',allow:true,complete:true,recognized:true,surfaceKind:'tool-approval' as const},
+      {id:'inbox-suspect-card',lines:['Access tokens: synthetic'],raw:'Access tokens: synthetic',allow:true,complete:false,recognized:true,surfaceKind:'tool-approval' as const},
+      {id:'inbox-shared-card',lines:['The data being shared includes:','Physical Address: /media/example','Name: marcos'],raw:'The data being shared includes: Physical Address: /media/example Name: marcos',allow:true,complete:false,recognized:true,surfaceKind:'data-sharing' as const},
+      {id:'inbox-second-card',lines:['Confirm tool approval','Tool: exec_command'],raw:'Confirm tool approval Tool: exec_command',allow:true,complete:false,recognized:true,surfaceKind:'second-step' as const},
+      {id:'inbox-unknown-card',lines:['Unfamiliar provider approval','Allow once'],raw:'Unfamiliar provider approval Allow once',allow:true,complete:true,recognized:false,surfaceKind:'unknown' as const}
+    ];
+    await noteApprovalCards('chat-approval-inbox',true,'session-inbox',deps,now,cards);
+    for (const card of cards) routeApprovalCard('chat-approval-inbox',card.id,'coo-auto-approve',deps,now);
+    const inbox=approvalInbox(now);
+    expect(inbox.map(row=>row.card.id).sort()).toEqual(cards.map(card=>card.id).sort());
+    expect(approvalCardsView('chat-approval-inbox',now).filter(card=>
+      card.surfaceKind==='data-sharing'||card.surfaceKind==='second-step'||card.recognized===false
+    ).every(card=>card.route==='held')).toBe(true);
+    expect(approvalActionKey(cards.at(-1)!)).toBeNull();
+    expect(inbox.find(row=>row.card.id==='inbox-shared-card')?.card.lines.join('\n'))
+      .toContain('Physical Address: /media/example');
+  });
   it('keeps two simultaneous identical-word cards independent, including unseated CEO consent', async () => {
     const now=Date.now();
     const a={id:'card-independent-A',lines:['Chat Marks Core','Tool: exec_command','preservarei isTrusted+native'],
@@ -603,11 +920,11 @@ describe('answering the card from the app', () => {
     expect(approvalCardsView('chat-multicard',now)[1]).toMatchObject({route:'held',heldReason:'unattributed'});
     expect(requestApprovalAnswer('chat-multicard',b.id,'allow',now+1))
       .toMatchObject({ok:false,error:'suspicious_approval'});
-    const approvedA=requestCeoConfirmedCardAnswer('chat-multicard',a,now+1);
+    const approvedA=requestCeoClickCardAnswer('chat-multicard',a,now+1);
     expect(approvedA.ok).toBe(true);
     const stillB=approvalCardsView('chat-multicard',now+2)[1];
     expect(stillB).toMatchObject({id:b.id,answer:null});
-    const approvedB=requestCeoConfirmedCardAnswer('chat-multicard',b,now+3);
+    const approvedB=requestCeoClickCardAnswer('chat-multicard',b,now+3);
     expect(approvedB.ok).toBe(true);
     if(!approvedA.ok || !approvedB.ok)return;
     expect(approvedA.token).not.toBe(approvedB.token);
@@ -617,9 +934,9 @@ describe('answering the card from the app', () => {
     expect(settleApprovalAnswer('chat-multicard',approvedB.token,'dismissed')).toBe(true);
     expect(approvalDecisionStatus('chat-multicard',b.id,now+7)).toBe('dismissed');
     expect(approvalDecisionStatus('chat-multicard',a.id,now+7)).toBe('pending');
-    expect(requestCeoConfirmedCardAnswer('chat-multicard',a,now+8))
+    expect(requestCeoClickCardAnswer('chat-multicard',a,now+8))
       .toMatchObject({ok:false,error:'answer_pending'});
-    expect(requestCeoConfirmedCardAnswer('chat-multicard',b,now+8))
+    expect(requestCeoClickCardAnswer('chat-multicard',b,now+8))
       .toMatchObject({ok:false,error:'answer_pending'});
   });
   it('retains first-seen card order on reverse polls and never transfers a token to another ID',async()=>{
@@ -648,7 +965,7 @@ describe('answering the card from the app', () => {
     await noteApprovalCards('chat-alternating',true,'worker-session',deps,now+2700,[b]);
     expect(approvalCardsView('chat-alternating',now+2701).map(item=>item.id)).toEqual([a.id,b.id]);
     routeApprovalCard('chat-alternating',b.id,'held',deps,now+2702,'parallel_card');
-    const approved=requestCeoConfirmedCardAnswer('chat-alternating',b,now+2703);
+    const approved=requestCeoClickCardAnswer('chat-alternating',b,now+2703);
     expect(approved.ok).toBe(true);
     if(approved.ok){
       expect(approvalAnswerFor('chat-alternating',now+2704)).toMatchObject({cardId:b.id,token:approved.token});
@@ -662,7 +979,7 @@ describe('answering the card from the app', () => {
     await noteApprovalCards('chat-survivor',true,'worker-session',deps,now,[a,b]);
     routeApprovalCard('chat-survivor',a.id,'held',deps,now,'needs_ceo');
     routeApprovalCard('chat-survivor',b.id,'held',deps,now,'needs_ceo');
-    const first=requestCeoConfirmedCardAnswer('chat-survivor',a,now+1);
+    const first=requestCeoClickCardAnswer('chat-survivor',a,now+1);
     expect(first.ok).toBe(true);
     if(!first.ok)return;
     expect(approvalAnswerFor('chat-survivor',now+2)?.cardId).toBe(a.id);
@@ -677,7 +994,7 @@ describe('answering the card from the app', () => {
     const survivor=approvalCardsView('chat-survivor',promotedAt+1);
     expect(survivor.map(card=>card.id)).toEqual([b.id]);
     expect(survivor[0]).toMatchObject({route:'held',answer:null});
-    const second=requestCeoConfirmedCardAnswer('chat-survivor',b,promotedAt+2);
+    const second=requestCeoClickCardAnswer('chat-survivor',b,promotedAt+2);
     expect(second.ok).toBe(true);
     if(second.ok)expect(approvalAnswerFor('chat-survivor',promotedAt+3)?.cardId).toBe(b.id);
   });
@@ -687,18 +1004,20 @@ describe('answering the card from the app', () => {
       lines: ['Chat Marks Core', 'Permitir usar o conector?', 'Finaliza um worker e envia um relatório ' + 'x'.repeat(255)] };
     expect(approvalActionKey(clipped)).toBeNull();
     await noteApprovalCard('worker', true, 'worker-session', deps, now, clipped);
-    const first = requestApprovalAnswer('worker', clipped.id, 'allow', now + 1);
+    const first = requestCeoClickCardAnswer('worker', clipped, now + 1);
     expect(first.ok).toBe(true);
     if (!first.ok) return;
     expect(settleApprovalAnswer('worker', first.token, 'clicked')).toBe(true);
     for (let step = 2; step < 12; step++) {
       const replacement = { ...clipped, id: `worker-render-${step}` };
       await noteApprovalCard('worker', true, 'worker-session', deps, now + step * 180, replacement);
+      // A new cardId cannot inherit consent. Without a fresh native CEO
+      // gesture, ordinary AppApi Allow stays refused even after React remount.
       expect(requestApprovalAnswer('worker', replacement.id, 'allow', now + step * 180 + 1))
-        .toEqual({ ok: false, error: 'answer_pending' });
+        .toEqual({ ok: false, error: 'suspicious_approval' });
     }
     expect(requestApprovalAnswer('worker', 'worker-render-11', 'allow', now + 20_000))
-      .toEqual({ ok: false, error: 'answer_pending' });
+      .toEqual({ ok: false, error: 'suspicious_approval' });
   });
   it('never matches different actions by prose, and separates verified host dismissals', async () => {
     const now = Date.now();
@@ -955,6 +1274,22 @@ describe('the page detector', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('P1: rejects a changed structured argument inside the original native card node', async () => {
+    const main = dom.window.document.querySelector('main')!;
+    main.innerHTML = '<div data-codex-approval-surface="true"><div><p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>echo  a</dd></div></dl></div><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button></div>';
+    const first = api.approvalCard() as any;
+    expect(typeof first.structured).toBe('string');
+    const clicked = vi.fn();
+    first.node.querySelectorAll('button')[1]!.addEventListener('click', clicked);
+    first.node.querySelectorAll('dd')[1]!.textContent = 'echo a';
+    const changed = api.approvalCard() as any;
+    expect(changed.text).toBe(first.text);
+    expect(changed.structured).not.toBe(first.structured);
+    expect(await (api.answerApprovalCard as any)(first.node, 'allow',
+      { raw:first.text, allow:first.allow, structured:first.structured })).toBe('card_changed');
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
   it('does not confuse an ignored React click with host acceptance', async () => {
     vi.useFakeTimers();
     try {
@@ -987,7 +1322,9 @@ describe('the page detector', () => {
       });
       const outcome = api.answerApprovalCard(first.node, 'allow');
       await vi.advanceTimersByTimeAsync(9_000);
-      expect(await outcome).toBe('dismissed');
+      // Removal alone is not an accepted Allow: a second native modal may
+      // be waiting, while the newly mounted card is a different request.
+      expect(await outcome).toBe('waiting-second-step');
       expect(firstClicks).toBe(1);
       expect(nextClicks).toBe(0);
       expect(api.approvalWaiting()).toBe(true);

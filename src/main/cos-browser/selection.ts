@@ -13,6 +13,8 @@ type CosBrowserModule = typeof import('./index.js');
 let loaded: CosBrowserModule | null = null;
 let loading: Promise<CosBrowserModule> | null = null;
 const listeners = new Set<(browser: CosBrowser) => void>();
+const additionalListeners = new Map<2 | 3, Set<() => void>>();
+const additionalUnsubscribe = new Map<2 | 3, () => void>();
 
 /** The built-in browser if it was ever selected in this process, else null without loading it. */
 export function loadedCosBrowser(): CosBrowser | null {
@@ -41,6 +43,36 @@ function load(): Promise<CosBrowserModule> {
 /** For callers acting on the selected built-in browser: loads it when it is not loaded yet. */
 export async function loadCosBrowser(): Promise<CosBrowser> {
   return (await load()).cosBrowser;
+}
+
+/** Do not use from startup, worker routing or automation: the one caller is the
+ * main window's trusted real-click IPC after native CEO consent. */
+export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean = () => true): Promise<void> {
+  const module = await load();
+  if (!stillAllowed()) throw new Error('Application is shutting down');
+  await module.openConfirmedSlotBrowser(slot, stillAllowed);
+  const browser = module.loadedAdditionalCosBrowser(slot);
+  if (browser && !additionalUnsubscribe.has(slot))
+    additionalUnsubscribe.set(slot, browser.onChange(() => {
+      for (const listener of additionalListeners.get(slot) ?? []) listener();
+    }));
+  for (const listener of additionalListeners.get(slot) ?? []) listener();
+}
+
+/** Read-only lifecycle query; unlike `loadCosBrowser`, this never loads or starts a host. */
+export function additionalSlotBrowserRunning(slot: 2 | 3): boolean {
+  return loaded?.loadedAdditionalCosBrowser(slot)?.running() === true;
+}
+
+export function additionalSlotBrowserVisible(slot: 2 | 3): boolean {
+  return loaded?.loadedAdditionalCosBrowser(slot)?.visible() === true;
+}
+
+/** Subscribe to lifecycle/visibility changes without loading or starting a browser. */
+export function onAdditionalSlotBrowserChange(slot: 2 | 3, listener: () => void): () => void {
+  const set = additionalListeners.get(slot) ?? new Set<() => void>();
+  set.add(listener); additionalListeners.set(slot, set);
+  return () => { set.delete(listener); if (!set.size) additionalListeners.delete(slot); };
 }
 
 /**

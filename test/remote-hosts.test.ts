@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: async () => [] }));
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +38,23 @@ it('does not allow identity reuse by changing endpoint and blocks duplicate host
   await expect(saveRemoteHost({...first,host:'other.example'})).rejects.toThrow('identity');
   await saveRemoteHost({...fixture,name:'Lab',host:'other.example'});
   await expect(restoreRemoteHost(first.id)).rejects.toThrow('already exists');
+});
+
+it('keeps dual-address SSH identities exclusive across profiles',async()=>{
+  await saveRemoteHost({...fixture,name:'A',host:'external.example',internalHost:'vpn.example',preferredAddress:'internal'});
+  await expect(saveRemoteHost({...fixture,name:'B',host:'vpn.example'}))
+    .rejects.toThrow(/already belongs/);
+  await expect(saveRemoteHost({...fixture,name:'C',host:'other.example',internalHost:'external.example'}))
+    .rejects.toThrow(/already belongs/);
+  expect(await listRemoteHosts()).toHaveLength(1);
+});
+it('rejects overlapping internal and external addresses in an atomic import',async()=>{
+  const incoming=parseRemoteTargets(JSON.stringify([
+    {...fixture,name:'A',host:'external.example',internalHost:'vpn.example'},
+    {...fixture,name:'B',host:'vpn.example'}
+  ]));
+  await expect(importRemoteHosts(incoming)).rejects.toThrow(/already belongs/);
+  expect(await listRemoteHosts()).toEqual([]);
 });
 
 it('previews an original file without changing its bytes or importing credentials', async () => {

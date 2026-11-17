@@ -1,4 +1,5 @@
 import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './markspanel-ipc-guard.js';
+import { markspanelAdmissionEpoch } from './markspanel-auth.js';
 import { modulesStatus, moduleAction } from './modules.js';
 import { localLlmPreflight } from './local-llm.js';
 import { initMarksLlm, loadMarksLlmConfig, marksLlmStatus, marksLlmAction, marksLlmRuntimeEnabled, guardedMeshStart, startNativeApprovedMarksLlmDownload } from './marksllm-runtime.js';
@@ -22,20 +23,28 @@ import { logoutMarkspanel } from './markspanel-auth.js';
 import { forgetSurfaceTokens } from './mcp/persistent-paths.js';
 import { firefoxAddonUrl } from '../shared/firefox-addon.js';
 import { isApiConversationId } from '../shared/api-chat.js';
-import { approvalCardView, approvalCardsView, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoConfirmedCardAnswer, grantCeoApprovalOverride } from './approval-wait.js';
+import { suspiciousApprovalCard, suspiciousApprovalCardReasons } from './approval-suspicious.js';
+import { projectApprovalGrants, rememberProjectApproval, rememberUntilRestartApproval,
+  globalUntilRestartApproval, rememberGlobalUntilRestartApproval,
+  globalUntilRestartApprovalSource, globalUntilRestartApprovalStillActive,
+  revokeGlobalUntilRestartApproval, revokeProjectApproval, noteGlobalUntilRestartApprovalUse } from './approval-project-grants.js';
+import { resolveProjectApprovalScope } from './approval-project-scope.js';
+import { approvalCardView, approvalCardsView, approvalAnswerTokenForCard, approvalInbox, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoClickCardAnswer, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited, markCeoApprovalAnswerAudited, holdApprovalAnswerForAudit, withdrawApprovalAnswer, grantCeoApprovalOverride, excludeExistingApprovalFromNewBlanket, rememberCeoApprovalRerenderConsent } from './approval-wait.js';
+import { requestApprovalReread } from './approval-reread.js';
 import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
 import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
 import { peekSessionApprovalIdentity } from './session/store.js';
-import { recordApprovalDecision } from './approval-card-diagnostics.js';
+import { recordApprovalDecision, recordApprovalGrantDiagnostic, recordApprovalLifecycleEvent } from './approval-card-diagnostics.js';
 import { approvalBlanketFor, approvalBlanketsFor, approvalBlanketDiagnosis, grantApprovalBlanket, revokeApprovalBlanket, type ApprovalBlanketScope } from './approval-blanket.js';
 import { currentRunId } from './agents.js';
 import { queueWorkerArchives, workerArchiveFinishDelayMs, readyForWake } from './worker-archive.js';
 import { registerDictationIpc } from './dictation.js';
+import { enableComputerControl, currentComputerControl, stopComputerControl, stopAllComputerControl,
+  desktopConnectorUsedInChat, type ComputerControlMode } from './computer/control-session.js';
 import { registerRemoteHostsIpc } from './remote/hosts-ipc.js';
 import { revokeRemoteChat } from './remote/approval.js';
 import { remoteModeInstructions, mentionedRemoteInstructions } from './remote/mode.js';
 import { syncRemoteProfileProject } from './remote/mirror.js';
-import { prependUserPrompt } from '../shared/user-prompt.js';
 import { registerJarvisAudioIpc } from './jarvis-audio.js';
 import { registerVaultIpc } from './marks-vault-ipc.js';
 import { registerBrainIpc } from './brain/ipc.js';
@@ -49,6 +58,8 @@ import { initializeCompanyObservability } from './company-observability.js';
 import { initCompanyStore } from './company-store.js';
 import { initCompanyLocalGrants } from './company-local-grants.js';
 import { revokeVaultChat } from './marks-vault-approval.js';
+import { registerSlotVaultConsent } from './slot-vault-consent.js';
+import { registerSlotRuntimeIpc } from './slot-runtime-ipc.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
 import { setStopNoticeTranslations } from './stuck-notice.js';
 import { dialogLabel, mainText, setMainTextTranslations } from './main-texts.js';
@@ -84,10 +95,10 @@ import { paintWindowTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
-import { inputArgs, enqueueInput, listInputs, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, type InputEntry } from './session/input.js';
+import { inputArgs, enqueueInput, listInputs, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, authorizeOpeningSlotForNativeUi, revokeOpeningSlotForNativeUi, type InputEntry } from './session/input.js';
 import { draftOpeningMessage, onGoalChange, nativeGoalFailure } from './goal.js';
 import { cancelTaskRequest, runTaskRequest } from './task-request.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { isValidTopic, normalizeServer, testPhonePush } from './phone-push.js';
@@ -96,7 +107,8 @@ import { connectTelegram, disconnectTelegram, onTelegramChange, telegramView, te
 import { DEFAULT_PHONE_PUSH, type PhonePushSettings } from '../shared/phone-push.js';
 import { retryGoalBrowserHelper } from './goal.js';
 import { requestBrowserPreferences } from './browser-preferences.js';
-import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser } from './session/start-input.js';
+import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, retireDesktopOpening } from './session/start-input.js';
+import { isSessionRemoving, withSessionRemoval } from './session/removal.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 import { continueWaitingChatNow } from './recovery-coordinator.js';
 import { registerPluginIpc } from './plugins-ipc.js';
@@ -133,7 +145,7 @@ import {
 import { MAX_GOAL_SYSTEM_PROMPT_CHARS } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS } from '../shared/handoff.js';
 import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
-import { applySettings, connect, disconnect, getStatus, onStatusChange, rememberRunningSurfaceTokens } from './connection.js';
+import { applySettings, connect, disconnect, disconnectSlot, getStatus, onStatusChange, rememberRunningSurfaceTokens } from './connection.js';
 import { effectiveCapabilities, getConfig, updateConfig, MAX_MCP_INSTRUCTIONS_CHARS, browserBridgePortSchema, settingsRecovered } from './config.js';
 import { currentMarksSystemPrompt } from './marks-system-prompt.js';
 import { UI_LANGUAGES } from '../shared/ui-language.js';
@@ -147,7 +159,10 @@ import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from '.
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
 import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts } from './diagnostics-report.js';
-import { answerUserRequest, clearProjectNote, listSessions, readTurnTraces } from './session/store.js';
+import { answerUserRequest, clearProjectNote, listSessions, readTurnTraces, sessionDirectoryMissing } from './session/store.js';
+import { moveSessionToSlot } from './session/store.js';
+import { CHAT_SLOTS, SLOTS_IPC, type ChatSlot, type SlotsSnapshot } from '../shared/slots.js';
+import { slotConnection } from './slot-routing.js';
 import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
 import { markStartup } from './startup-timing.js';
@@ -161,10 +176,15 @@ import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProje
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
-import { hasSecret, isEncryptionAvailable, readSecretsFor, secureStorageStatus, setAsideUnreadableSecrets, setSecret, setSecrets, storedSecretsUnreadable, preservedSecretCandidates, recoverPreservedSecrets, type SecretKey } from './secrets.js';
+import { hasSecret, isEncryptionAvailable, readSecretsFor, secureStorageStatus, setAsideUnreadableSecrets, setSecret, setSecrets, storedSecretsUnreadable, storedSecretsKeyringPending, onStoredSecretsRestored, retryStoredSecrets, pendingPreservedSecretCandidates, type SecretKey } from './secrets.js';
+import { recoverPreservedCredentialsWithConsent } from './credential-recovery.js';
 import { BackupError, buildBackup, changedSettings, widerAccess, exportableSecret, openSecrets, overlaySettings, passphraseLongEnough, pickByShape, readBackup, settingsForBackup, type ParsedBackup } from './settings-backup.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
-import { addSetupProfile, removeSetupProfile, switchSetupProfile } from './setup-profiles.js';
+import { slotSetupApiKeyRef, slotPluginSecretRef } from './slot-vault-identity.js';
+import { retireSlotVault } from './slot-vault-retirement.js';
+import { addInactiveSetupProfile } from './setup-profiles.js';
+import { slotTunnelCollision } from './slot-setup-profiles.js';
+import { pluginManager } from './plugins/manager.js';
 import { bundledVersion, locateBinary } from './tunnel/locate.js';
 import { TUNNEL_ID_PATTERN } from './tunnel/index.js';
 import {
@@ -179,6 +199,7 @@ import {
   cancelWorkerCommands,
   chatUrl,
   revealChatInBrowser,
+  chatTabObserved,
   pendingCommands,
   onBridgeChange,
   startBridge,
@@ -798,7 +819,8 @@ async function buildState(): Promise<AppState> {
     telegram: telegramView(),
     // After the reads above: only a read can find the file unreadable.
     credentialsUnreadable: storedSecretsUnreadable(),
-    preservedSecretCandidates: await preservedSecretCandidates(),
+    credentialsKeyringPending: storedSecretsKeyringPending(),
+    preservedSecretCandidates: await pendingPreservedSecretCandidates(),
     resolvedBinary: resolvedBinary(config),
     bundledTunnelVersion: bundledVersion(),
     appInfo: { version: APP_VERSION, commit: BUILD_COMMIT, arch: process.arch },
@@ -810,13 +832,48 @@ async function buildState(): Promise<AppState> {
   };
 }
 
+const SCHEDULE_SAFE_ERRORS = new Set([
+  'The session exists but its metadata could not be read.',
+  'Could not read scheduled-runs state',
+  'The saved manual run id belongs to a different scheduled message.',
+  'These schedules were saved by a newer version of Chat Marks. Update the app to change them.',
+  'This chat is not connected to a ChatGPT conversation yet.',
+  'Write the message to send.',
+  'Choose a schedule that runs at least once an hour apart.',
+  'Choose an end date in the future.',
+  'There are too many scheduled chats. Remove one first.',
+  'This chat no longer exists.'
+]);
+
+/** Listed texts that report a damaged or unreadable store, not a mistake the person can fix: the log must carry them too. */
+const SCHEDULE_STORAGE_ERRORS = new Set([
+  'The session exists but its metadata could not be read.',
+  'Could not read scheduled-runs state'
+]);
+
+/** Schedule IPC must not expose native filesystem errors or user-data paths to the renderer. */
+function scheduleIpcError(err: unknown): string {
+  if (err instanceof z.ZodError) return err.issues[0]?.message ?? 'Invalid input';
+  return err instanceof Error && SCHEDULE_SAFE_ERRORS.has(err.message)
+    ? err.message
+    : 'The schedule operation failed. Check the local app logs for details.';
+}
+
 /** Wraps a handler so a thrown error becomes a message the UI can show. */
 function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeEvent) => Promise<T>): void {
   ipcMain.handle(channel, async (event, payload: unknown) => {
     try {
       return { ok: true as const, data: await fn(payload, event) };
     } catch (err) {
-      const message =
+      // The renderer gets a generic text for schedule failures, so the log says which one failed and a safe code, never
+      // the message or a path (CodeRabbit on #2063). Refusals the person can fix (listed messages, bad input) are not failures.
+      if (channel.startsWith('schedules:') && !(err instanceof z.ZodError)) {
+        if (err instanceof Error && SCHEDULE_STORAGE_ERRORS.has(err.message)) logWarn(`${channel} failed (${err.message})`);
+        else if (!(err instanceof Error && SCHEDULE_SAFE_ERRORS.has(err.message))) logWarn(`${channel} failed (unclassified)`);
+      }
+      const message = channel.startsWith('schedules:')
+        ? scheduleIpcError(err)
+        :
         err instanceof SandboxError || err instanceof z.ZodError
           ? err instanceof z.ZodError
             ? (err.issues[0]?.message ?? 'Invalid input')
@@ -852,10 +909,14 @@ export async function openSessionChat(id: string): Promise<void> {
 // trust, recorder identity, persistent history and external grants.
 const deletingSessionIds = new Set<string>();
 export async function deleteRecordedSession(id: string): Promise<boolean> {
-  if (deletingSessionIds.has(id)) throw new Error('This session is already being deleted');
-  deletingSessionIds.add(id);
-  try {
+  return withSessionRemoval(id, async () => {
+    if (deletingSessionIds.has(id)) throw new Error('This session is already being deleted');
+    deletingSessionIds.add(id);
+    try {
     const summary = await getSession(id);
+    if (!summary && !(await sessionDirectoryMissing(id)))
+      throw new Error('The session exists but its metadata could not be read.');
+    await retireDesktopOpening(id);
     await cancelSessionInputs(id);
     if (summary?.conversationId) {
       await setChatsTrusted([summary.conversationId, ...committedResumeAncestorsFromSummary(summary, summary.conversationId)], false);
@@ -894,10 +955,12 @@ export async function deleteRecordedSession(id: string): Promise<boolean> {
       ? `session ${id} deleted; ${detached.length} live conversation(s) will start a new session`
       : `session ${id} deleted`);
     return true;
-  } finally { deletingSessionIds.delete(id); }
+    } finally { deletingSessionIds.delete(id); }
+  });
 }
 /** The Telegram bot's change listener of the current registration; a second registration replaces it. */
 let dropTelegramListener: (() => void) | null = null;
+let dropSecretsRestoreListener: (() => void) | null = null;
 
 /** A message the person wrote: not an automatic Continue, a Goal decision, a finish step or an opening. */
 export function personsMessage(entry: InputEntry): boolean {
@@ -907,7 +970,9 @@ export function personsMessage(entry: InputEntry): boolean {
     (entry.authoredSource ?? 'text') !== 'none';
 }
 
-export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void,
+  isQuitting: () => boolean = () => false): void {
+  registerSlotRuntimeIpc(getWindow, isQuitting);
   // Pure read-only preflight. Unlike the other module actions, this channel has
   // no install/start path; only the authenticated app main frame may query it.
   const approvalBatchCandidates = async (originSessionId?:string, everything=false):Promise<BatchCandidate[]> => {
@@ -929,6 +994,537 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const owner=getWindow();return owner&&!owner.isDestroyed()&&event.sender===owner.webContents&&
       event.senderFrame===owner.webContents.mainFrame?owner:null;
   };
+  const slotChoices = z.object({
+    slot: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+    label: z.string().trim().min(1).max(60),
+    browser: z.enum(CHAT_BROWSERS),
+    profileId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._:-]+$/).optional(),
+    tabsToKeepOpen: z.number().int().min(1).max(50).nullable(),
+    closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable(),
+    historyReadBudgetPerMinute: z.number().int().min(1).max(120),
+    enabled: z.boolean().optional()
+  }).strict();
+  // Never forward raw validation exceptions: an internal ID or source path can
+  // be present in an error. Only this fixed, translated vocabulary reaches UI.
+  const slotFailure = (error: unknown, activating?: { slot: ChatSlot; enabled: boolean }): string => {
+    const value = error instanceof Error ? error.message : '';
+    if (value === 'An enabled slot has no valid Setup profile')
+      return mainText('An enabled slot has no valid Setup profile');
+    if (value === 'Secure Tunnel IDs must be unique across active slots') {
+      const config = getConfig();
+      const slots = config.ui.slots;
+      const simulated = slots && activating ? { ...config, ui: { ...config.ui, slots: {
+        ...slots, [activating.slot]: { ...slots[activating.slot], enabled: activating.enabled }
+      } } } : config;
+      const collision = slotTunnelCollision(simulated);
+      if (collision) return mainText('Secure Tunnel IDs collide between Slot {0} ({1}) and Slot {2} ({3}).')
+        .replace('{0}', String(collision.first)).replace('{1}', collision.firstProfile.slice(0, 80))
+        .replace('{2}', String(collision.second)).replace('{3}', collision.secondProfile.slice(0, 80));
+      return mainText('Secure Tunnel IDs must be unique across active slots');
+    }
+    if (value.includes('changed during confirmation'))
+      return mainText('Slot Setup changed during confirmation');
+    if (value === 'Setup profile no longer exists' || value === 'Setup profile not found')
+      return mainText('Setup profile no longer exists');
+    if (value === 'Setup profile limit reached') return mainText('Setup profile limit reached');
+    if (value === 'Invalid tunnel IDs') return mainText('Invalid tunnel IDs');
+    if (value === 'Setup profile is assigned to another slot')
+      return mainText('Setup profile is assigned to another slot');
+    return mainText('Slot settings could not be saved.');
+  };
+  // The consent text is assembled only in main from the parsed operation that
+  // will be committed. Tunnel IDs are credentials-like routing identifiers:
+  // show a recognisable fragment plus a digest of the complete input, never
+  // the complete routing identifier. The same digest appears in the Setup tab.
+  const tunnelFingerprint = (value: string): string =>
+    value ? createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16) : '';
+  const tunnelConsentIdentity = (value: string): string =>
+    value ? `${value.slice(0, 8)}…${value.slice(-4)} · SHA-256 ${tunnelFingerprint(value)}` : '(empty)';
+  const slotCommitAdmission = (event: Electron.IpcMainInvokeEvent, window: BrowserWindow): void => {
+    requireMarkspanelAccess();
+    if (ownerFrame(event) !== window)
+      throw new Error('Slot Setup changed during confirmation');
+  };
+  const slotsSnapshot = (): SlotsSnapshot => ({
+    slots: Object.fromEntries(CHAT_SLOTS.map(slot => [slot, { ...getConfig().ui.slots![slot] }])) as SlotsSnapshot['slots'],
+    connections: Object.fromEntries(CHAT_SLOTS.map(slot => [slot, slotConnection(slot)])) as SlotsSnapshot['connections']
+  });
+  handle(SLOTS_IPC.get, async (_payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const config = getConfig();
+    const profiles = [
+      { id: config.tunnel.profileId ?? 'default', name: config.tunnel.profileName ?? 'Default',
+        tunnelId: config.tunnel.tunnelId, desktopTunnelId: config.tunnel.desktopTunnelId ?? '',
+        pluginsTunnelId: config.tunnel.pluginsTunnelId ?? '' },
+      ...(config.setupProfiles ?? [])
+    ];
+    const vaultAvailable = (await secureStorageStatus()).available &&
+      !storedSecretsUnreadable() && !storedSecretsKeyringPending();
+    const slotOwnerForProfile = (id: string): ChatSlot | null => {
+      if (id === (config.tunnel.profileId ?? 'default')) return 1;
+      for (const slot of [2, 3] as const)
+        if (config.ui.slots?.[slot]?.setupProfileId === id) return slot;
+      return null;
+    };
+    let withPresence = await Promise.all(profiles.map(async profile => ({
+      ...profile, hasApiKey: vaultAvailable ? await (async () => {
+        const slot = slotOwnerForProfile(profile.id);
+        if (slot === null) return false;
+        return hasSecret(slot === 1 ? setupApiKeySlot(profile.id) : slotSetupApiKeyRef(slot, profile.id));
+      })() : null,
+      tunnelFingerprints: {
+        tunnelId: tunnelFingerprint(profile.tunnelId),
+        desktopTunnelId: tunnelFingerprint(profile.desktopTunnelId),
+        pluginsTunnelId: tunnelFingerprint(profile.pluginsTunnelId)
+      }
+    })));
+    // Keychain startup/revocation can race the individual presence queries.
+    // Unknown is not proof of a missing key; never invite a destructive replace.
+    if (storedSecretsUnreadable() || storedSecretsKeyringPending() ||
+        !(await secureStorageStatus()).available)
+      withPresence = withPresence.map(profile => ({ ...profile, hasApiKey: null }));
+    if (!ownerFrame(event) || getConfig() !== config)
+      throw new Error('Slot Setup changed during inspection');
+    const pluginRows = await Promise.all(pluginManager.snapshot().plugins.map(async p => {
+      const names = new Set([...p.credentialKeys, ...(p.fields ?? [])
+        .filter(field => field.secret).map(field => field.key)]);
+      const secretFields = await Promise.all([...names].map(async key => {
+        const savedBySlot: Partial<Record<2 | 3, boolean | null>> = {};
+        for (const slot of [2, 3] as const) {
+          const profile = config.ui.slots?.[slot]?.setupProfileId;
+          savedBySlot[slot] = profile && vaultAvailable && !config.ui.slots?.[slot]?.vaultResetPending
+            ? await hasSecret(slotPluginSecretRef(slot, profile, p.id, key)) : null;
+        }
+        return { key, label: p.fields?.find(field => field.key === key)?.label ?? key,
+          savedBySlot };
+      }));
+      // Do not expose p.source.url: even the URL path can hold Slot 1 auth.
+      return { id: p.id, name: p.name, enabled: p.enabled,
+        remote: p.source.kind === 'remote', secretFields };
+    }));
+    // Both profile and plugin presence must come from one authoritative keyring
+    // generation. Never publish a partial "missing" result after a pending read.
+    if (!ownerFrame(event) || getConfig() !== config)
+      throw new Error('Slot Setup changed during inspection');
+    if (storedSecretsUnreadable() || storedSecretsKeyringPending() ||
+        !(await secureStorageStatus()).available) {
+      withPresence = withPresence.map(profile => ({ ...profile, hasApiKey: null }));
+      for (const plugin of pluginRows) for (const field of plugin.secretFields)
+        for (const slot of [2, 3] as const) field.savedBySlot[slot] = null;
+    }
+    if (!ownerFrame(event) || getConfig() !== config)
+      throw new Error('Slot Setup changed during inspection');
+    return {
+      ...slotsSnapshot(),
+      setup: { profiles: withPresence, plugins: pluginRows }
+    } satisfies SlotsSnapshot;
+  });
+  // The renderer has no write API: only the isolated preload's real CEO click
+  // can submit this bounded per-slot change. No secret ever crosses this path.
+  registerMarkspanelProtectedIpc(SLOTS_IPC.setupUpdate, async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const request = z.object({
+      slot: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+      setupProfileId: z.string().min(1).max(64),
+      allowedPlugins: z.array(z.string().min(1).max(80)).max(24)
+    }).strict().safeParse(payload);
+    if (!window || !request.success) return { ok: false, error: mainText('Invalid slot Setup request') };
+    const { slot, setupProfileId, allowedPlugins } = request.data;
+    if (new Set(allowedPlugins).size !== allowedPlugins.length)
+      return { ok: false, error: mainText('Duplicate plugin permissions are not allowed') };
+    const before = getConfig();
+    const previous = before.ui.slots?.[slot];
+    if (!previous) return { ok: false, error: mainText('Slot unavailable') };
+    if (slot !== 1 && previous.setupProfileId !== setupProfileId)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    if (slot === 1 && setupProfileId !== (before.tunnel.profileId ?? 'default'))
+      return { ok: false, error: mainText('Use the existing Setup profile picker for Slot 1') };
+    const targetProfile = setupProfileId === (before.tunnel.profileId ?? 'default')
+      ? { name: before.tunnel.profileName ?? 'Default' }
+      : before.setupProfiles?.find(profile => profile.id === setupProfileId);
+    if (!targetProfile) return { ok: false, error: mainText('Setup profile no longer exists') };
+    const expectedProfile = JSON.stringify(targetProfile);
+    const decision = await dialog.showMessageBox(window, {
+      type: 'question',
+      title: mainText('Edit browser slot (CEO)'),
+      message: mainText('Apply these browser slot settings?'),
+      detail: 'Slot ' + slot + ' · ' + targetProfile.name + '\n' +
+        mainText('This changes the existing Setup profile and plugin permissions for this slot. No API key is copied.') +
+        '\n' + mainText('Plugins') + ': ' + JSON.stringify(allowedPlugins),
+      buttons: [mainText('Cancel'), mainText('Apply slot settings')],
+      defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (decision.response !== 1 || ownerFrame(event) !== window)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    try {
+      requireMarkspanelAccess();
+      await updateConfig(latest => {
+      requireMarkspanelAccess();
+      if (ownerFrame(event) !== window)
+        throw new Error('Slot Setup changed during confirmation');
+      if (JSON.stringify(latest.ui.slots?.[slot]) !== JSON.stringify(previous))
+        throw new Error('Slot Setup changed during confirmation');
+      if (slot !== 1 && latest.ui.slots![slot].setupProfileId !== setupProfileId)
+        throw new Error('Slot Setup changed during confirmation');
+      if (slot === 1 && setupProfileId !== (latest.tunnel.profileId ?? 'default'))
+        throw new Error('Slot 1 Setup changed during confirmation');
+      if (setupProfileId !== (latest.tunnel.profileId ?? 'default') &&
+          !latest.setupProfiles?.some(profile => profile.id === setupProfileId))
+        throw new Error('Setup profile no longer exists');
+      const currentProfile = setupProfileId === (latest.tunnel.profileId ?? 'default')
+        ? { name: latest.tunnel.profileName ?? 'Default' }
+        : latest.setupProfiles?.find(profile => profile.id === setupProfileId);
+      if (JSON.stringify(currentProfile) !== expectedProfile)
+        throw new Error('Slot Setup changed during confirmation');
+      const installed = new Set(pluginManager.snapshot().plugins.filter(p => p.enabled).map(p => p.id));
+      if (allowedPlugins.some(id => !installed.has(id)))
+        throw new Error('Plugin is disabled or no longer installed');
+      const current = latest.ui.slots![slot];
+      const changed = JSON.stringify(current.allowedPlugins ?? []) !== JSON.stringify(allowedPlugins) ||
+        current.setupProfileId !== setupProfileId;
+      const updated = { ...current, setupProfileId, allowedPlugins,
+        pluginPolicyEpoch: (current.pluginPolicyEpoch ?? 0) + (changed ? 1 : 0) };
+      return { ...latest, ui: { ...latest.ui, slots: { ...latest.ui.slots!, [slot]: updated } } };
+      }, undefined, undefined, () => slotCommitAdmission(event, window));
+      push('state:changed', await buildState());
+      return { ok: true, data: { saved: true } };
+    } catch (error) { return { ok: false, error: slotFailure(error) }; }
+  });
+  // The independent Setup editor never selects the legacy active profile.
+  // It can prepare a secondary profile while Slot 1 stays connected.
+  registerMarkspanelProtectedIpc(SLOTS_IPC.setupProfileEdit, async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const slot = z.union([z.literal(2), z.literal(3)]);
+    const tunnel = z.string().trim().max(128)
+      .refine(id => id === '' || TUNNEL_ID_PATTERN.test(id));
+    const parsed = z.discriminatedUnion('action', [
+      z.object({ action: z.literal('create'), slot, name: z.string().trim().min(1).max(80) }).strict(),
+      z.object({ action: z.literal('adopt'), slot,
+        profileId: z.string().min(1).max(64) }).strict(),
+      z.object({ action: z.literal('edit'), slot, profileId: z.string().min(1).max(64),
+        name: z.string().trim().min(1).max(80).optional(),
+        tunnelId: tunnel, desktopTunnelId: tunnel, pluginsTunnelId: tunnel }).strict()
+    ]).safeParse(payload);
+    if (!window || !parsed.success) return { ok: false, error: mainText(
+      payload && typeof payload === 'object' && (payload as { action?: string }).action === 'edit'
+        ? 'Invalid tunnel IDs' : 'Invalid slot Setup request') };
+    const request = parsed.data;
+    const before = getConfig();
+    const expectedSlot = before.ui.slots?.[request.slot];
+    if (!expectedSlot) return { ok: false, error: mainText('Slot settings could not be saved.') };
+    if (request.action === 'create' && expectedSlot.setupProfileId)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    if (request.action === 'adopt' && expectedSlot.setupProfileId)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    if (request.action === 'edit' && expectedSlot.setupProfileId !== request.profileId)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    const selected = request.action === 'edit'
+      ? before.setupProfiles?.find(profile => profile.id === request.profileId) : undefined;
+    const orphan = request.action === 'adopt'
+      ? before.setupProfiles?.find(profile => profile.id === request.profileId) : undefined;
+    if (request.action === 'adopt' && (!orphan ||
+        request.profileId === (before.tunnel.profileId ?? 'default') ||
+        ([1, 2, 3] as const).some(other => before.ui.slots?.[other]?.setupProfileId === request.profileId)))
+      return { ok: false, error: mainText('Setup profile is assigned to another slot') };
+    if (request.action === 'edit' && !selected)
+      return { ok: false, error: mainText('Setup profile no longer exists') };
+    if (request.action === 'edit' && ([2, 3] as const).some(other =>
+      other !== request.slot && before.ui.slots?.[other]?.setupProfileId === request.profileId))
+      return { ok: false, error: mainText('Setup profile is assigned to another slot') };
+    const decision = await dialog.showMessageBox(window, {
+      type: 'question', title: mainText('Edit browser slot (CEO)'),
+      message: request.action === 'create'
+        ? mainText('Create an inactive Setup profile for this slot?')
+        : request.action === 'adopt' ? mainText('Use this existing Setup profile for this slot?')
+          : mainText('Save profile settings for this slot?'),
+      detail: `Slot ${request.slot} · ${request.action === 'create' ? request.name :
+        request.action === 'adopt' ? orphan?.name : selected?.name}` +
+        (request.action === 'edit' && request.name && request.name !== selected?.name ? ` → ${request.name}` : '') + '\n' +
+        (request.action === 'edit' || request.action === 'adopt' ?
+          `Core: ${tunnelConsentIdentity(request.action === 'edit' ? request.tunnelId : orphan!.tunnelId)}\n` +
+          `Desktop: ${tunnelConsentIdentity(request.action === 'edit' ? request.desktopTunnelId : orphan!.desktopTunnelId)}\n` +
+          `Plugins: ${tunnelConsentIdentity(request.action === 'edit' ? request.pluginsTunnelId : orphan!.pluginsTunnelId)}\n` : '') +
+        (request.action === 'edit' && expectedSlot.enabled === true && selected &&
+          (request.tunnelId !== selected.tunnelId || request.desktopTunnelId !== selected.desktopTunnelId ||
+           request.pluginsTunnelId !== selected.pluginsTunnelId)
+          ? mainText('Saving changed tunnel IDs will disable this slot until it is enabled again.') + '\n' : '') +
+        mainText('Slot 1 and its active Setup will not be changed. No API key is copied.'),
+      buttons: [mainText('Cancel'), request.action === 'create'
+        ? mainText('Create Setup profile') : request.action === 'adopt'
+          ? mainText('Use existing Setup profile') : mainText('Save tunnel IDs')],
+      defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (decision.response !== 1 || ownerFrame(event) !== window)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    try {
+      requireMarkspanelAccess();
+      let createdId: string | null = null;
+      const editedProfileId = request.action === 'edit' ? request.profileId : null;
+      await updateConfig(latest => {
+        requireMarkspanelAccess();
+        if (ownerFrame(event) !== window ||
+            JSON.stringify(latest.ui.slots?.[request.slot]) !== JSON.stringify(expectedSlot) ||
+            latest.tunnel.profileId !== before.tunnel.profileId ||
+            latest.tunnel.profileEpoch !== before.tunnel.profileEpoch ||
+            JSON.stringify(latest.setupProfiles ?? []) !== JSON.stringify(before.setupProfiles ?? []))
+          throw new Error('Slot Setup changed during confirmation');
+        if (request.action === 'create') {
+          if (latest.ui.slots![request.slot].setupProfileId)
+            throw new Error('Slot Setup changed during confirmation');
+          const created = addInactiveSetupProfile(latest, request.name);
+          createdId = created.id;
+          // Ownership is durable in the SAME transaction as creation. The
+          // profile cannot later be picked by an unrelated slot.
+          const old = created.config.ui.slots![request.slot];
+          return { ...created.config, ui: { ...created.config.ui, slots: {
+            ...created.config.ui.slots!, [request.slot]: { ...old,
+              setupProfileId: created.id, pluginPolicyEpoch: (old.pluginPolicyEpoch ?? 0) + 1 }
+          } } };
+        }
+        if (request.action === 'adopt') {
+          if (latest.ui.slots![request.slot].setupProfileId ||
+              request.profileId === (latest.tunnel.profileId ?? 'default') ||
+              !latest.setupProfiles?.some(profile => profile.id === request.profileId) ||
+              ([1, 2, 3] as const).some(other => latest.ui.slots?.[other]?.setupProfileId === request.profileId))
+            throw new Error('Slot Setup changed during confirmation');
+          const current = latest.ui.slots![request.slot];
+          return { ...latest, ui: { ...latest.ui, slots: { ...latest.ui.slots!,
+            [request.slot]: { ...current, setupProfileId: request.profileId,
+              pluginPolicyEpoch: (current.pluginPolicyEpoch ?? 0) + 1 }
+          } } };
+        }
+        const profile = latest.setupProfiles?.find(row => row.id === request.profileId);
+        if (!profile) throw new Error('Setup profile no longer exists');
+        if (latest.ui.slots![request.slot].setupProfileId !== request.profileId)
+          throw new Error('Slot Setup changed during confirmation');
+        if (([2, 3] as const).some(other => other !== request.slot &&
+            latest.ui.slots?.[other]?.setupProfileId === request.profileId))
+          throw new Error('Setup profile is assigned to another slot');
+        const tunnelsChanged = request.tunnelId !== profile.tunnelId ||
+          request.desktopTunnelId !== profile.desktopTunnelId || request.pluginsTunnelId !== profile.pluginsTunnelId;
+        const currentSlot = latest.ui.slots![request.slot];
+        // A live route must be retired in the same durable config transaction
+        // that changes its tunnel destinations. The profile identity is still
+        // checked above; the slot is re-enabled only by a separate explicit save.
+        if (tunnelsChanged && currentSlot.enabled === true &&
+            (currentSlot.pluginPolicyEpoch ?? 0) >= Number.MAX_SAFE_INTEGER)
+          throw new Error('Slot plugin permission epoch exhausted');
+        const slots = tunnelsChanged && currentSlot.enabled === true
+          ? { ...latest.ui.slots!, [request.slot]: { ...currentSlot, enabled: false,
+              pluginPolicyEpoch: (currentSlot.pluginPolicyEpoch ?? 0) + 1 } }
+          : latest.ui.slots!;
+        return { ...latest, setupProfiles: latest.setupProfiles!.map(row => row.id === request.profileId
+          ? { ...row, name: request.name ?? row.name,
+            tunnelId: request.tunnelId, desktopTunnelId: request.desktopTunnelId,
+            pluginsTunnelId: request.pluginsTunnelId } : row),
+          ui: { ...latest.ui, slots } };
+      }, async (next, previous) => {
+        if (!editedProfileId) return;
+        const slot = request.slot;
+        const beforeSlot = previous.ui.slots?.[slot];
+        const afterSlot = next.ui.slots?.[slot];
+        const beforeProfile = previous.setupProfiles?.find(row => row.id === editedProfileId);
+        const afterProfile = next.setupProfiles?.find(row => row.id === editedProfileId);
+        const routeChanged = beforeProfile?.tunnelId !== afterProfile?.tunnelId ||
+          beforeProfile?.desktopTunnelId !== afterProfile?.desktopTunnelId ||
+          beforeProfile?.pluginsTunnelId !== afterProfile?.pluginsTunnelId;
+        // updateConfig keeps its mutation queue occupied until this drain has
+        // completed, so a later enable/connect cannot overtake the old route.
+        if (routeChanged && beforeSlot?.enabled === true && afterSlot?.enabled !== true)
+          await disconnectSlot(slot);
+      }, undefined, () => slotCommitAdmission(event, window));
+      push('state:changed', await buildState());
+      return { ok: true, data: { profileId: createdId ?? (request.action !== 'create' ? request.profileId : '') } };
+    } catch (error) { return { ok: false, error: slotFailure(error) }; }
+  });
+  handle(SLOTS_IPC.connection, async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const slot = z.union([z.literal(1), z.literal(2), z.literal(3)]).parse(payload);
+    return slotConnection(slot);
+  });
+  // Read-only, owner-frame-checked observations for the secondary Setup
+  // wizard. Never call the legacy global diagnostics/connect pathways: they
+  // operate on config.tunnel (Slot 1), not the requested slot.
+  registerMarkspanelProtectedIpc(SLOTS_IPC.diagnostics, async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const parsed = z.object({ slot: z.union([z.literal(2), z.literal(3)]),
+      profileId: z.string().min(1).max(64) }).strict().safeParse(payload);
+    if (!window || !parsed.success) return { ok: false, error: mainText('Invalid slot Setup request') };
+    const { slot, profileId } = parsed.data;
+    const config = getConfig();
+    const slotConfigs = config.ui.slots;
+    if (!slotConfigs || slotConfigs[slot]?.setupProfileId !== profileId)
+      return { ok: false, error: mainText('Slot Setup changed during confirmation') };
+    const profile = config.setupProfiles?.find(row => row.id === profileId);
+    if (!profile) return { ok: false, error: mainText('Setup profile no longer exists') };
+    const allowed = slotConfigs[slot].allowedPlugins ?? [];
+    const enabledPlugins = new Set(pluginManager.snapshot().plugins.filter(row => row.enabled).map(row => row.id));
+    const slotTunnelIds = [profile.tunnelId, profile.desktopTunnelId, profile.pluginsTunnelId];
+    const peers = CHAT_SLOTS.filter(other => other !== slot &&
+      (other === 1 || slotConfigs[other]?.enabled === true)).flatMap(other => {
+      if (other === 1) return [config.tunnel.tunnelId, config.tunnel.desktopTunnelId, config.tunnel.pluginsTunnelId];
+      const peer = config.setupProfiles?.find(row => row.id === slotConfigs[other]?.setupProfileId);
+      return peer ? [peer.tunnelId, peer.desktopTunnelId, peer.pluginsTunnelId] : [];
+    }).filter(Boolean);
+    const tunnelConfigured = slotTunnelIds.every(id => TUNNEL_ID_PATTERN.test(id)) &&
+      new Set(slotTunnelIds).size === slotTunnelIds.length &&
+      slotTunnelIds.every(id => !peers.includes(id));
+    // No credentials, tunnel IDs or decrypted secret refs leave main.
+    return { ok: true, data: {
+      slot, profileId,
+      browserConnected: slotConnection(slot).state === 'connected',
+      tunnelConfigured,
+      pluginPolicyConfigured: allowed.length > 0 && allowed.every(id => enabledPlugins.has(id)),
+      connectorVerified: false as const, accountVerified: false as const,
+      keyState: (await secureStorageStatus()).available && !storedSecretsUnreadable() &&
+          !storedSecretsKeyringPending() && !slotConfigs[slot].vaultResetPending
+        ? await hasSecret(slotSetupApiKeyRef(slot, profileId)) ? 'saved' as const : 'missing' as const
+        : 'unavailable' as const
+    } };
+  });
+  // A one-shot choice belongs to the exact CEO window that confirmed it.
+  // Consume on admission, before any async image validation or outbox send.
+  let selectedNewChatSlot: { slot: ChatSlot; window: BrowserWindow } | null = null;
+  let newChatSlotChoiceVersion = 0;
+  registerMarkspanelProtectedIpc('slots:chooseNewChat', async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const chosen = z.object({ slot: z.union([z.literal(1), z.literal(2), z.literal(3)]) }).strict().safeParse(payload);
+    if (!window || !chosen.success) return { ok: false, error: 'New chat slot was not selected by this window' };
+    const slot = chosen.data.slot;
+    // A cancelled later choice must not leave a previously authorized slot active.
+    const choiceVersion = ++newChatSlotChoiceVersion;
+    selectedNewChatSlot = null;
+    if (slot !== 1 && getConfig().ui.slots?.[slot]?.enabled !== true)
+      return { ok: false, error: 'Slot disabled' };
+    if (slot !== 1) {
+      const decision = await dialog.showMessageBox(window, {
+        type: 'question', title: mainText('Choose new chat slot (CEO)'),
+        message: mainText('Use a separate browser slot for the next new chat?'),
+        detail: `Slot ${slot}. ${mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.')}`,
+        buttons: [mainText('Cancel'), mainText('Use selected slot')], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (decision.response !== 1 || ownerFrame(event) !== window ||
+          choiceVersion !== newChatSlotChoiceVersion)
+        return { ok: false, error: 'Cancelled' };
+    }
+    if (choiceVersion !== newChatSlotChoiceVersion)
+      return { ok: false, error: 'Slot choice superseded' };
+    if (slot !== 1) selectedNewChatSlot = { slot, window };
+    return { ok: true, data: { slot } };
+  });
+  // Settings writes only from the isolated preload's trusted Save click.
+  registerMarkspanelProtectedIpc(SLOTS_IPC.update, async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const parsed = slotChoices.safeParse(payload);
+    if (!window || !parsed.success) return { ok: false, error: mainText('Slot settings refused') };
+    const choice = parsed.data;
+    if (choice.slot === 1 && choice.enabled === false) return { ok: false, error: mainText('Slot 1 cannot be disabled') };
+    const before = getConfig().ui.slots?.[choice.slot];
+    if (!before) return { ok: false, error: mainText('Slot unavailable') };
+    const retiring = choice.slot !== 1 && (
+      (before.enabled === true && choice.enabled !== true) ||
+      (before.profileId !== choice.profileId && before.profileId !== undefined) ||
+      before.vaultResetPending === true);
+    const decision = await dialog.showMessageBox(window, {
+      type: 'question', title: mainText('Edit browser slot (CEO)'),
+      message: mainText('Apply these browser slot settings?'),
+      detail: `Slot ${choice.slot}: ${choice.label} · ${choice.browser} · ${choice.enabled === true || choice.slot === 1 ? 'enabled' : 'disabled'}` +
+        (retiring ? '\n' + mainText('Disabling this slot will revoke approvals and permanently delete its slot API key, plugin secrets and private plugin data. Other slots are unchanged.') : ''),
+      buttons: [mainText('Cancel'), mainText('Apply slot settings')],
+      defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (decision.response !== 1 || ownerFrame(event) !== window) return { ok: false, error: 'Cancelled' };
+    // The protected IPC wrapper checks revocation on return, which is too late
+    // to stop a config write. Recheck the CEO's admission after native consent.
+    try {
+      requireMarkspanelAccess();
+      if (choice.slot !== 1 && before.vaultResetPending && choice.enabled === true)
+        throw new Error('Slot vault retirement is not reconciled');
+      if (choice.slot !== 1 && before.enabled === true && before.profileId !== choice.profileId)
+        throw new Error('Disable this slot before changing its browser profile');
+      const shouldRetire = retiring;
+      const updated = await updateConfig(config => {
+      // A queued settings transaction may start after the initial recheck.
+      requireMarkspanelAccess();
+      if (ownerFrame(event) !== window)
+        throw new Error('Slot settings changed during confirmation');
+      if (JSON.stringify(config.ui.slots?.[choice.slot]) !== JSON.stringify(before))
+        throw new Error('Slot settings changed during confirmation');
+      // Browser Settings must preserve the separate Setup binding. F4 owns
+      // the future CEO-confirmed Setup selection for each individual slot.
+      const slots = { ...config.ui.slots!, [choice.slot]: {
+        ...config.ui.slots![choice.slot], ...choice,
+        enabled: choice.slot === 1 ? true : choice.enabled === true,
+        pluginPolicyEpoch: (config.ui.slots![choice.slot].pluginPolicyEpoch ?? 0) + (shouldRetire ? 1 : 0),
+        vaultResetPending: shouldRetire ? true : config.ui.slots![choice.slot].vaultResetPending
+      } };
+      return { ...config, ui: { ...config.ui, slots } };
+      }, async () => {
+        if (shouldRetire && choice.slot !== 1) {
+          const slot = choice.slot as 2 | 3;
+          const committed = getConfig().ui.slots?.[slot];
+          const ensureDisabled = (): void => {
+            if (!committed?.vaultResetPending || committed.enabled === true)
+              throw new Error('Slot vault retirement is not reconciled');
+          };
+          await retireSlotVault(slot, ensureDisabled);
+        }
+      }, undefined, () => slotCommitAdmission(event, window));
+      if (shouldRetire && choice.slot !== 1) {
+        const slot = choice.slot as 2 | 3;
+        await updateConfig(config => ({ ...config, ui: { ...config.ui, slots: {
+          ...config.ui.slots!, [slot]: { ...config.ui.slots![slot], vaultResetPending: false }
+        } } }), undefined, undefined, () => {
+          slotCommitAdmission(event, window);
+          if (getConfig().ui.slots?.[slot]?.enabled === true)
+            throw new Error('Slot vault retirement is not reconciled');
+        });
+      }
+      push('state:changed', await buildState());
+      return { ok: true, data: { slots: updated.ui.slots!, connections: slotsSnapshot().connections } satisfies SlotsSnapshot };
+    } catch (error) { return { ok: false, error: slotFailure(error,
+      { slot: choice.slot, enabled: choice.slot === 1 || choice.enabled === true }) }; }
+  });
+  // No AppApi move route. Only the standalone isTrusted row-menu witness invokes this.
+  registerMarkspanelProtectedIpc(SLOTS_IPC.moveSession, async (event, payload: unknown) => {
+    const window = event ? ownerFrame(event) : null;
+    const parsed = z.object({ sessionId: z.string().min(8).max(64), slot: z.union([z.literal(1), z.literal(2), z.literal(3)]) }).strict().safeParse(payload);
+    if (!window || !parsed.success) return { ok: false, error: 'Window or slot not authorized' };
+    const target = parsed.data.slot;
+    if (target !== 1 && getConfig().ui.slots?.[target]?.enabled !== true)
+      return { ok: false, error: 'Destination slot is disabled' };
+    const source = await getSession(parsed.data.sessionId);
+    if (!source || source.origin?.kind === 'worker' || source.origin?.kind === 'helper' || source.activeTurnId)
+      return { ok: false, error: 'Session is unavailable or busy' };
+    const hasUnsentInput = async () => (await listInputs()).some(row =>
+      row.sessionId === source.id && ['queued', 'browser'].includes(row.state));
+    if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
+    const from = source.slot ?? 1;
+    if (from === target) return { ok: true, data: { moved: false, slot: from } };
+    if (source.conversationId) {
+      if (slotConnection(target).state !== 'connected')
+        return { ok: false, error: 'Destination browser slot is not connected or verified' };
+      const decision = await dialog.showMessageBox(window, {
+        type: 'warning', title: mainText('Move chat to browser slot (CEO)'),
+        message: mainText('Move this linked conversation to another browser slot?'),
+        detail: `Slot ${from} → ${target}. ${mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.')}`,
+        buttons: [mainText('Cancel'), mainText('Move linked chat')], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (decision.response !== 1 || ownerFrame(event) !== window) return { ok: false, error: 'Cancelled' };
+      requireMarkspanelAccess();
+    }
+    if (ownerFrame(event) !== window || (target !== 1 && getConfig().ui.slots?.[target]?.enabled !== true))
+      return { ok: false, error: 'Slot changed during confirmation' };
+    if (source.conversationId && slotConnection(target).state !== 'connected')
+      return { ok: false, error: 'Destination browser slot is not connected or verified' };
+    if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
+    // Neither an async outbox check nor a queued session operation may reuse
+    // the authority that existed before the CEO saw the native dialog.
+    requireMarkspanelAccess();
+    await moveSessionToSlot(source.id, from, target, source.conversationId, requireMarkspanelAccess);
+    push('session:changed');
+    return { ok: true, data: { moved: true, slot: target } };
+  });
   // No renderer-facing AppApi method. An isolated-preload isTrusted click is
   // followed by native CEO consent; both the exact token and WAL are rechecked.
   registerMarkspanelProtectedIpc('sessions:resolveUncertainTrustedClick', async (event, payload: unknown) => {
@@ -965,60 +1561,289 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return resolved ? { ok: true, data: { resolved: true } }
       : { ok: false, error: 'Transação alterada; nenhuma ação executada' };
   });
-  // Private preload-only gesture path; deliberately absent from AppApi and all remote APIs.
-  // A forged IPC cannot authorize a card: the native dialog still requires the CEO's decision.
+  // Private preload-only gesture path; every choice starts with the CEO's trusted click.
+  // The exact card and session epoch are revalidated in main before a token or grant is written.
   registerMarkspanelProtectedIpc('sessions:confirmHeldCard',async(event,payload:unknown)=>{
     const owner=ownerFrame(event);
+    const choiceSchema=z.enum(['allow-once','chat','project','four-hours','until-restart','global-until-restart','deny']);
     const parsed=z.union([
-      sessionIdArg.extend({cardId:z.string().min(8).max(64)}).strict(),
-      z.object({conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64)}).strict()
+      sessionIdArg.extend({cardId:z.string().min(8).max(64),choice:choiceSchema.default('allow-once')}).strict(),
+      z.object({conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64),
+        choice:choiceSchema.default('allow-once')}).strict()
     ]).safeParse(payload);
-    if(!owner||!parsed.success)return {ok:false,error:'Window not authorized'};
-    const {cardId}=parsed.data;
-    const sessionId='id' in parsed.data ? parsed.data.id : null;
+    const cardId=parsed.success?parsed.data.cardId:'unknown';
+    const choice=parsed.success?parsed.data.choice:'allow-once';
+    const sessionId=parsed.success&&'id' in parsed.data?parsed.data.id:null;
+    let conversationId:string|null=null;
+    const reject=(error:string)=>{
+      logWarn(`approval card: CEO approval click refused cardId=${cardId} conversation=${conversationId??'unknown'} session=${sessionId??'unattributed'} reason=${error}`);
+      return {ok:false,error};
+    };
+    if(!owner||!parsed.success)return reject('Window not authorized');
     try{
+      requireMarkspanelAccess();
+      const admissionEpoch=markspanelAdmissionEpoch();
       const before=sessionId?await getSession(sessionId):null;
-      const conversationId=before?.conversationId ?? ('conversationId' in parsed.data ? parsed.data.conversationId : null);
+      conversationId=before?.conversationId ?? ('conversationId' in parsed.data ? parsed.data.conversationId : null);
       const unseated=!sessionId;
       if(!conversationId || (sessionId && (!before || before.endedAt!==null)) ||
         (unseated && !approvalUnattributedChats().includes(conversationId)) || ownerFrame(event)!==owner)
-        return {ok:false,error:'Session unavailable'};
+        return reject('Session unavailable');
+      if(unseated&&['chat','project','four-hours','until-restart'].includes(choice))
+        return reject('This approval scope needs an attributed chat');
+      const targetConversationId=conversationId;
       const card=approvalCardsView(conversationId).find(item=>item.id===cardId);
-      if(!card||!card.allow||!(unseated||card.route==='held'||card.suspicious)||
-        !card.firstSeenAt)return {ok:false,error:'Card changed or expired'};
-      const challengeAt=Date.now();
-      const snapshot=JSON.stringify([card.id,card.lines,card.raw,card.complete,card.allow]);
-      const reason=card.heldReason??card.suspiciousReason??'Approval requires CEO';
-      const detail=[
-        `Motivo: ${reason}`,
-        `Sessão: ${sessionId??'sem sessão atribuída'} | Conversa: ${conversationId} | Cartão: ${cardId}`,
-        'O dono Company/worker pode não estar confirmado. Só o CEO autoriza este cartão.',
-        card.complete===false?'AVISO: texto incompleto — somente o trecho observado está disponível.':'',
-        'Texto mostrado pelo ChatGPT:',...card.lines
-      ].filter(Boolean).join('\n');
-      const decision=await dialog.showMessageBox(owner,{
-        type:'warning',title:mainText('Chat Marks — manual CEO approval'),
-        message:mainText('Allow this exact card, taking responsibility?'),
-        detail,buttons:[mainText('Deny / Cancel'),mainText('Allow (I confirm)')],defaultId:0,cancelId:0,noLink:true
-      });
-      if(decision.response!==1||ownerFrame(event)!==owner)return {ok:false,error:'Not approved'};
+      const visibleSuspiciousReasons=card?suspiciousApprovalCardReasons(card):[];
+      // Native request identity is a provider-owned per-approval call ID, not
+      // our node UUID, a turn/request_id or the visible command text.
+      const grantProof=!unseated&&sessionId&&card?.nativeRequestId&&card.structuredTool
+        ? await resolveProjectApprovalScope(sessionId,conversationId,card).catch(()=>null) : null;
+      if((choice==='project'||choice==='until-restart')&&!grantProof)
+        return reject('Approval scope unavailable for this card');
+      const suspiciousReasons=[...new Set([...visibleSuspiciousReasons,...(grantProof?.risks??[])])];
+      const suspicious=!!card&&(card.suspicious===true||suspiciousReasons.length>0);
+      if(!card||(choice!=='deny'&&(!card.allow||card.allowEnabled===false||card.surfaceKind==='second-step'))||
+        !card.firstSeenAt)return reject('Card changed or expired');
+      const snapshot=JSON.stringify([card.id,card.nativeRequestId,card.lines,card.raw,card.complete,card.allow,
+        card.allowEnabled,card.recognized,card.surfaceKind,card.structuredTool,card.firstSeenAt]);
+      const cardText=[card.raw,card.lines.length?`Visible card text:\n${card.lines.join('\n')}`:'']
+        .filter(Boolean).join('\n\n');
+      if(choice==='deny'){
+        try {
+          await recordApprovalLifecycleEvent(conversationId,cardId,'consent','accepted','ceo',Date.now(),'deny',false,cardText);
+        } catch { return reject('Approval audit unavailable'); }
+        requireMarkspanelAccess();
+        const latest=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
+        const latestSession=sessionId?peekSessionApprovalIdentity(sessionId):null;
+        if(ownerFrame(event)!==owner||markspanelAdmissionEpoch()!==admissionEpoch||!latest||
+          JSON.stringify([latest.id,latest.nativeRequestId,latest.lines,latest.raw,latest.complete,latest.allow,
+            latest.allowEnabled,latest.recognized,latest.surfaceKind,latest.structuredTool,latest.firstSeenAt])!==snapshot||
+          (sessionId&&(!latestSession||latestSession.ended||latestSession.conversationId!==targetConversationId||
+            latestSession.turnId!==(before?.activeTurnId??null)))||
+          (unseated&&!approvalUnattributedChats().includes(targetConversationId)))
+          return reject('Card changed or expired');
+        try {
+          await recordApprovalDecision(targetConversationId,cardId,{origin:'desktop',route:'ceo-click',
+            decision:'declined',reason:'ceo',by:'ceo'});
+        } catch { return reject('Approval audit unavailable'); }
+        requireMarkspanelAccess();
+        const denied=requestApprovalAnswer(targetConversationId,cardId,'deny',Date.now(),()=>{
+          try {
+            requireMarkspanelAccess();
+            const live=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
+            const currentSession=sessionId?peekSessionApprovalIdentity(sessionId):null;
+            return ownerFrame(event)===owner&&markspanelAdmissionEpoch()===admissionEpoch&&!!live&&
+              JSON.stringify([live.id,live.nativeRequestId,live.lines,live.raw,live.complete,live.allow,
+                live.allowEnabled,live.recognized,live.surfaceKind,live.structuredTool,live.firstSeenAt])===snapshot&&
+              (!sessionId||(!!currentSession&&!currentSession.ended&&currentSession.conversationId===targetConversationId&&
+                currentSession.turnId===(before?.activeTurnId??null)))&&
+              (!unseated||approvalUnattributedChats().includes(targetConversationId));
+          } catch { return false; }
+        });
+        if(!denied.ok)return reject('Card unavailable');
+        holdApprovalAnswerForAudit(targetConversationId,denied.token);
+        try {
+          await recordApprovalLifecycleEvent(targetConversationId,cardId,'token','issued','ceo',Date.now(),'deny',false,cardText);
+        } catch {
+          withdrawApprovalAnswer(targetConversationId,denied.token);
+          return reject('Approval audit unavailable');
+        }
+        if(approvalAnswerTokenForCard(targetConversationId,cardId)!==denied.token){
+          withdrawApprovalAnswer(targetConversationId,denied.token);
+          return reject('Card changed or expired');
+        }
+        if(!markCeoApprovalAnswerAudited(targetConversationId,denied.token)){
+          withdrawApprovalAnswer(targetConversationId,denied.token);
+          return reject('Card changed or expired');
+        }
+        wakeApprovalConversation(targetConversationId);
+        return {ok:true,data:{filed:true,grantSaved:false,grantScope:null}};
+      }
+      if(ownerFrame(event)!==owner)return reject('Click authority expired');
+      const confirmedAt=Date.now();
+      const confirmationExpired=()=>Date.now()-confirmedAt>=180_000;
       const after=sessionId?await getSession(sessionId):null;
       const current=approvalCardsView(conversationId).find(item=>item.id===cardId);
       if((sessionId && (!after || !before || after.endedAt!==null || after.conversationId!==conversationId ||
           after.activeTurnId!==before.activeTurnId)) ||
         (unseated && !approvalUnattributedChats().includes(conversationId)) || !current ||
-        JSON.stringify([current.id,current.lines,current.raw,current.complete,current.allow])!==snapshot||
-        !current.allow||!(unseated||current.route==='held'||current.suspicious)||
+        JSON.stringify([current.id,current.nativeRequestId,current.lines,current.raw,current.complete,current.allow,
+          current.allowEnabled,current.recognized,current.surfaceKind,current.structuredTool,current.firstSeenAt])!==snapshot||
+        (suspicious&&(current.suspicious!==true&&!suspiciousApprovalCard(current)))||
+        (!current.allow||current.allowEnabled===false||current.surfaceKind==='second-step')||
         !current.firstSeenAt||current.firstSeenAt!==card.firstSeenAt||
-        Date.now()-challengeAt>=300_000||ownerFrame(event)!==owner)
-        return {ok:false,error:'Card changed or expired'};
-      const filed=requestCeoConfirmedCardAnswer(conversationId,card);
-      if(!filed.ok)return filed;
-      logInfo(`approval card: CEO native confirmed cardId=${cardId} conversation=${conversationId} session=${sessionId??'unattributed'} reason=${reason}`);
-      void recordApprovalDecision(conversationId,cardId,{origin:'desktop',route:'ceo-click',decision:'approved',reason:'ceo-native',by:'ceo'}).catch(()=>undefined);
+        (grantProof&&!grantProof.current())||
+        confirmationExpired()||ownerFrame(event)!==owner)
+        return reject(confirmationExpired()?'Approval confirmation expired':'Card changed or expired');
+      // The trusted desktop click proves human intent, not token issuance or a
+      // click accepted by ChatGPT. Keep the audit phases separate.
+      let answerToken:string|null=null;
+      const cardAuthorityCurrent=():boolean=>{
+        try {
+          requireMarkspanelAccess();
+          if(markspanelAdmissionEpoch()!==admissionEpoch||ownerFrame(event)!==owner||confirmationExpired())return false;
+          const live=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
+          if(!live||(answerToken===null?!!live.answer:approvalAnswerTokenForCard(targetConversationId,cardId)!==answerToken)||
+            JSON.stringify([live.id,live.nativeRequestId,live.lines,live.raw,live.complete,live.allow,
+            live.allowEnabled,live.recognized,live.surfaceKind,live.structuredTool,live.firstSeenAt])!==snapshot||
+            (!live.allow||live.allowEnabled===false||live.surfaceKind==='second-step'))return false;
+          if(sessionId){
+            const identity=peekSessionApprovalIdentity(sessionId);
+            if(!identity||identity.ended||identity.conversationId!==targetConversationId||
+              identity.turnId!==(before?.activeTurnId??null))return false;
+          }else if(!approvalUnattributedChats().includes(targetConversationId))return false;
+          return true;
+        } catch { return false; }
+      };
+      if(!cardAuthorityCurrent())return reject('Card changed or expired');
+      const decisionRoute=choice==='global-until-restart'?'global-until-restart' as const:'ceo-click' as const;
+      const decisionReason=choice==='global-until-restart'?'global_until_restart':
+        suspicious?'suspicious_ceo_native':'ceo_native';
+      try {
+        await recordApprovalLifecycleEvent(targetConversationId,cardId,'consent','accepted','ceo',Date.now(),choice,false,cardText);
+        await recordApprovalDecision(targetConversationId,cardId,{origin:'desktop',route:decisionRoute,
+          decision:'approved',reason:decisionReason,by:'ceo'});
+      } catch { return reject('Approval audit unavailable'); }
+      if(!cardAuthorityCurrent())return reject('Card changed or expired');
+      let globalGrantSaved=false;
+      let globalGrantId:string|null=null;
+      if(choice==='global-until-restart'){
+        try {
+          const grant=rememberGlobalUntilRestartApproval(cardAuthorityCurrent,targetConversationId,cardId);
+          globalGrantId=grant.id; globalGrantSaved=true;
+        }
+        catch { return reject('Card changed or expired'); }
+      }
+      // Last async session read above can settle after logout. Do not allow
+      // a new login to inherit an old click: epoch and MarksPanel admission
+      // are checked together at the synchronous token creation boundary.
+      requireMarkspanelAccess();
+      if(markspanelAdmissionEpoch()!==admissionEpoch||ownerFrame(event)!==owner)
+        return reject('MarksPanel authorization changed');
+      const grantStillCurrent=():boolean=>!!globalGrantId&&globalUntilRestartApprovalStillActive(globalGrantId)&&
+        cardAuthorityCurrent();
+      const filed=choice==='global-until-restart'&&globalGrantId
+        ? requestGlobalGrantedCardAnswer(targetConversationId,card,globalGrantId,grantStillCurrent)
+        : requestCeoClickCardAnswer(targetConversationId,card,cardAuthorityCurrent);
+      if(!filed.ok){
+        if(globalGrantId)revokeGlobalUntilRestartApproval(globalGrantId);
+        return reject(filed.error==='card_changed'?'Card changed or expired':'Card unavailable');
+      }
+      answerToken=filed.token;
+      if(!globalGrantId&&!holdApprovalAnswerForAudit(targetConversationId,filed.token)){
+        withdrawApprovalAnswer(targetConversationId,filed.token);
+        return reject('Card changed or expired');
+      }
+      if(globalGrantId){
+        try {
+          await recordApprovalLifecycleEvent(targetConversationId,cardId,'token','issued','ceo',Date.now(),choice,false,cardText);
+        } catch {
+          withdrawApprovalAnswer(targetConversationId,filed.token);
+          revokeGlobalUntilRestartApproval(globalGrantId);
+          return reject('Approval audit unavailable');
+        }
+        if(!grantStillCurrent()||!noteGlobalUntilRestartApprovalUse(globalGrantId,grantStillCurrent)){
+          withdrawApprovalAnswer(targetConversationId,filed.token);
+          revokeGlobalUntilRestartApproval(globalGrantId);
+          return reject('Card changed or expired');
+        }
+      }else{
+        try {
+          await recordApprovalLifecycleEvent(targetConversationId,cardId,'token','issued','ceo',Date.now(),choice,false,cardText);
+        } catch {
+          withdrawApprovalAnswer(targetConversationId,filed.token);
+          return reject('Approval audit unavailable');
+        }
+        if(!cardAuthorityCurrent()){
+          withdrawApprovalAnswer(targetConversationId,filed.token);
+          return reject('Card changed or expired');
+        }
+      }
+      let grantSaved=globalGrantSaved;
+      // This callback is synchronous and runs again immediately before the
+      // durable ledger rename. A fresh login cannot inherit the old consent.
+      const grantAuthorityCurrent=():boolean=>{
+        try {
+          requireMarkspanelAccess();
+          return markspanelAdmissionEpoch()===admissionEpoch&&ownerFrame(event)===owner&&
+            cardAuthorityCurrent();
+        } catch { return false; }
+      };
+      if((choice==='chat'||choice==='four-hours')&&sessionId&&before&&grantAuthorityCurrent()){
+        try {
+          const grant=await withSessionMutationFence(sessionId,async summary=>{
+            const turnId=summary.activeTurnId??'',runId=currentRunId(targetConversationId);
+            if(summary.conversationId!==targetConversationId||summary.endedAt!==null||
+                (summary.activeTurnId??'')!==(before.activeTurnId??'')||!grantAuthorityCurrent())return null;
+            excludeExistingApprovalFromNewBlanket(targetConversationId);
+            return grantApprovalBlanket(choice as ApprovalBlanketScope,
+              {sessionId,conversationId:targetConversationId,turnId,runId},grantAuthorityCurrent);
+          });
+          grantSaved=!!grant;
+        } catch { /* The one-card decision remains valid; report that the reusable grant failed. */ }
+      }
+      if(grantProof&&(choice==='project'||choice==='until-restart')&&grantProof.current()&&grantAuthorityCurrent()){
+        try{
+          if(choice==='project')
+            await rememberProjectApproval(grantProof.scope,[],false,()=>grantAuthorityCurrent()&&!!grantProof.current());
+          else
+            await rememberUntilRestartApproval(grantProof.scope,[],false,()=>grantAuthorityCurrent()&&!!grantProof.current());
+          grantSaved=true;
+          void recordApprovalGrantDiagnostic(conversationId,cardId,grantProof.scope,'remembered')
+            .catch(()=>undefined);
+        }catch{ /* One manual Allow remains valid; never claim the grant was saved. */ }
+      }
+      if(!cardAuthorityCurrent()||!(globalGrantId
+        ? markGlobalApprovalAnswerAudited(targetConversationId,filed.token,globalGrantId)
+        : markCeoApprovalAnswerAudited(targetConversationId,filed.token))){
+        withdrawApprovalAnswer(targetConversationId,filed.token);
+        if(globalGrantId)revokeGlobalUntilRestartApproval(globalGrantId);
+        return reject('Card changed or expired');
+      }
+      rememberCeoApprovalRerenderConsent(targetConversationId,sessionId,before?.activeTurnId??null,
+        card,choice,Date.now());
+      logInfo(`approval card: CEO clicked choice=${choice} cardId=${cardId} conversation=${conversationId} session=${sessionId??'unattributed'} risk=${suspicious?'suspicious':'ordinary'}`);
       wakeApprovalConversation(conversationId);
-      return {ok:true,data:{filed:true}};
-    }catch{return {ok:false,error:'Card unavailable'};}
+      return {ok:true,data:{filed:true,grantSaved,
+        grantScope:grantSaved ? choice : null}};
+    }catch{return reject('Card unavailable');}
+  });
+  registerMarkspanelProtectedIpc('sessions:projectApprovalGrants',async(event,payload:unknown)=>{
+    if(payload!==undefined||!ownerFrame(event))return {ok:false,error:'Window not authorized'};
+    try{return {ok:true,data:await projectApprovalGrants()};}
+    catch{return {ok:false,error:'Project approvals unavailable'};}
+  });
+  registerMarkspanelProtectedIpc('sessions:revokeProjectApproval',async(event,payload:unknown)=>{
+    const parsed=z.object({id:z.string().uuid()}).strict().safeParse(payload);
+    if(!ownerFrame(event)||!parsed.success)return {ok:false,error:'Window not authorized'};
+    try{
+      const removed=await revokeProjectApproval(parsed.data.id);
+      return removed?{ok:true,data:true}:{ok:false,error:'Unknown project approval grant ID'};
+    }
+    catch{return {ok:false,error:'Could not revoke project approval'};}
+  });
+  registerMarkspanelProtectedIpc('sessions:globalUntilRestartApproval',async(event,payload:unknown)=>{
+    if(payload!==undefined||!ownerFrame(event))return {ok:false,error:'Window not authorized'};
+    return {ok:true,data:globalUntilRestartApproval()};
+  });
+  registerMarkspanelProtectedIpc('sessions:revokeGlobalUntilRestartApproval',async(event,payload:unknown)=>{
+    const parsed=z.object({id:z.string().uuid()}).strict().safeParse(payload);
+    if(!ownerFrame(event)||!parsed.success)return {ok:false,error:'Window not authorized'};
+    const id=parsed.data.id;
+    const source=globalUntilRestartApprovalSource(id);
+    if(!source)return {ok:false,error:'Unknown global approval grant ID'};
+    try {
+      await recordApprovalLifecycleEvent(source.conversationId,source.cardId,'revoke','accepted','ceo',Date.now(),
+        'global-until-restart',false);
+    } catch { return {ok:false,error:'Approval audit unavailable'}; }
+    if(!ownerFrame(event)||!globalUntilRestartApprovalStillActive(id))
+      return {ok:false,error:'Unknown global approval grant ID'};
+    if(!revokeGlobalUntilRestartApproval(id))return {ok:false,error:'Unknown global approval grant ID'};
+    try {
+      await recordApprovalLifecycleEvent(source.conversationId,source.cardId,'revoke','revoked','ceo',Date.now(),
+        'global-until-restart',false);
+    } catch { logWarn('global approval revocation completion audit failed'); }
+    return {ok:true,data:true};
   });
   registerMarkspanelProtectedIpc('sessions:approvalExactRules',async(event,payload:unknown)=>{
     if(payload!==undefined||!ownerFrame(event))return {ok:false,error:'Window not authorized'};
@@ -1274,22 +2099,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     projectFileWatches.close();
     projectGitWatches.close();
   };
-  handle('setup:profile', async payload => {
-    const request = z.discriminatedUnion('action', [
-      z.object({ action: z.literal('add'), name: z.string().trim().min(1).max(80) }),
-      z.object({ action: z.literal('select'), id: z.string().min(1).max(64) }),
-      z.object({ action: z.literal('remove'), id: z.string().min(1).max(64) })
-    ]).parse(payload);
-    await updateConfig(config => request.action === 'add'
-      ? addSetupProfile(config, request.name)
-      : request.action === 'remove' ? removeSetupProfile(config, request.id) : switchSetupProfile(config, request.id),
-    async () => {
-      // The committed profile owns the connection even if credential cleanup fails.
-      try { if (request.action === 'remove') await setSecret(setupApiKeySlot(request.id), ''); }
-      finally { await applySettings(); }
-    });
-    return buildState();
-  });
+  // Legacy callable API is never evidence of a human action. Only the isolated
+  // preload's isTrusted click handler reaches the private, native-confirmed gate.
+  handle('setup:profile', async () => { throw new Error('Setup profile change needs a verified CEO click'); });
+  registerSlotVaultConsent(getWindow, buildState, applySettings);
   handle('usage:get', () => usageOverview());
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
@@ -1326,26 +2139,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { response } = await dialog.showMessageBox(window, {
       type: 'warning', title: mainText('Start with empty saved keys?'),
       message: mainText('Set the unreadable credentials file aside and start with no saved keys?'),
-      detail: mainText('API keys and plugin secrets must be entered again. The original encrypted file will be preserved.'),
+      detail: mainText('Saved API, SMTP and other keys will stop being used. The encrypted original is kept for later recovery. If the keyring is starting, try again first.'),
       buttons: [mainText('Cancel'), mainText('Start fresh')], defaultId: 0, cancelId: 0, noLink: true
     });
     credentialWindow(event);
     if (getWindow() !== window || response !== 1) throw new Error('Credential recovery cancelled');
+    requireMarkspanelAccess();
     const setAside = (await setAsideUnreadableSecrets()) !== null;
     return { state: await buildState(), setAside };
+  });
+  credentialAction('credentials:retry', async (payload, event) => {
+    z.object({}).strict().parse(payload === undefined ? {} : payload);
+    credentialWindow(event);
+    await retryStoredSecrets();
+    return buildState();
   });
   credentialAction('credentials:recover-preserved', async (payload, event) => {
     const parsed = z.object({ name: z.string().regex(/^secrets\.unreadable-\d{8}-\d{6}-\d{3}\.bin$/) }).strict().parse(payload);
     const window = credentialWindow(event);
-    const { response } = await dialog.showMessageBox(window, {
-      type: 'warning', title: mainText('Recover saved keys?'),
-      message: mainText('Recover saved keys from the preserved encrypted file?'),
-      detail: mainText('Selected file: {0}. The preserved original will remain unchanged. Existing saved keys will not be replaced.').replace('{0}', () => parsed.name),
-      buttons: [mainText('Cancel'), mainText('Recover keys')], defaultId: 0, cancelId: 0, noLink: true
+    await recoverPreservedCredentialsWithConsent({
+      names: [parsed.name], parent: window,
+      isCurrent: () => { credentialWindow(event); return getWindow() === window; }
     });
     credentialWindow(event);
-    if (getWindow() !== window || response !== 1) throw new Error('Credential recovery cancelled');
-    await recoverPreservedSecrets(parsed.name);
     return buildState();
   });
   handle('state:get', async () => {
@@ -1371,6 +2187,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('telegram:test', async () => { await testTelegram(); });
   dropTelegramListener?.();
   dropTelegramListener = onTelegramChange(() => { void buildState().then(state => push('state:changed', state)).catch(() => undefined); });
+  dropSecretsRestoreListener?.();
+  dropSecretsRestoreListener = onStoredSecretsRestored(() => {
+    void buildState().then(state => push('state:changed', state)).catch(() => undefined);
+  });
   handle('phonePush:token', async payload => {
     const { token } = z.object({ token: z.string().max(512) }).strict().parse(payload);
     const trimmed = token.trim();
@@ -1465,6 +2285,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         before.ui.finishTool !== next.ui.finishTool ||
         (before.ui.linuxDesktopEnabled === true) !== (next.ui.linuxDesktopEnabled === true) ||
         JSON.stringify(effectiveCapabilities(before)) !== JSON.stringify(effectiveCapabilities(next))) forgetExposedSurface();
+    if ((before.ui.linuxDesktopEnabled === true && next.ui.linuxDesktopEnabled !== true) ||
+        (before.capabilities.screen && !next.capabilities.screen) ||
+        (before.capabilities.control && !next.capabilities.control) || (!before.readOnly && next.readOnly)) {
+      stopAllComputerControl('permission_revoked');
+      const target = getWindow();
+      if (target && !target.isDestroyed()) target.webContents.send('computerControl:changed', null);
+    }
     // Order matters, and it used to be wrong. Pausing the run and withdrawing worker browser
     // commands has to happen while the bridge can still cancel those transports; stopping the
     // bridge first left queued worker/revival commands behind for a later restart to deliver.
@@ -1761,6 +2588,47 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('desktopAsk:answer', async (payload) => {
     const { id, choice } = z.object({ id: z.string().min(1).max(64), choice: z.enum(['go', 'not-now']) }).parse(payload);
     return answerDesktopAsk(id, choice);
+  });
+  handle('computerControl:get', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200) }).strict().parse(payload);
+    return currentComputerControl(request.sessionId, request.conversationId);
+  });
+  handle('computerControl:set', async (payload, event) => {
+    const owner = ownerFrame(event);
+    if (!owner) throw new Error('Window not authorized');
+    const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200),
+      mode: z.enum(['safe', 'complete']) }).strict().parse(payload) as {
+        sessionId: string; conversationId: string; mode: ComputerControlMode };
+    const summary = await getSession(request.sessionId);
+    if (!summary || summary.endedAt !== null || summary.conversationId !== request.conversationId)
+      throw new Error('The selected chat changed or is no longer active.');
+    if (request.mode === 'complete') {
+      const answer = await dialog.showMessageBox(owner, {
+        type: 'warning', title: mainText('Allow complete desktop control?'),
+        message: mainText('Allow this chat to control any desktop window?'),
+        detail: mainText('Complete mode can control windows this chat did not open. It is an app permission, not an OS sandbox. Continue only if you trust this chat.'),
+        buttons: [mainText('Cancel'), mainText('Allow complete control')], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (answer.response !== 1) return null;
+    }
+    if (ownerFrame(event) !== owner) throw new Error('The Chat Marks window changed during confirmation.');
+    const latest = await getSession(request.sessionId);
+    if (!latest || latest.endedAt !== null || latest.conversationId !== request.conversationId)
+      throw new Error('The selected chat changed during confirmation.');
+    const state = await enableComputerControl(request.sessionId, request.conversationId, request.mode);
+    push('computerControl:changed', state);
+    const desktopConnectorInUse = await desktopConnectorUsedInChat(request.sessionId, request.conversationId);
+    return { state, desktopConnectorInUse };
+  });
+  handle('computerControl:stop', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200) }).strict().parse(payload);
+    const current = await currentComputerControl(request.sessionId, request.conversationId);
+    if (!current) return false;
+    const stopped = stopComputerControl(request.sessionId, 'chat_stop');
+    if (stopped) push('computerControl:changed', null);
+    return stopped;
   });
   handle('ui:tourDone', async () => {
     // #1833: only ever set; Settings replays the tour without asking main to offer it again.
@@ -2295,21 +3163,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
    * travels inwards. Nothing reads a key back out over IPC; the state carries a boolean.
    */
   handle('secret:set', async (payload) => {
-    const { value, key, profileId } = z
+    const { value, key } = z
       .object({
         value: z.string().max(500),
         profileId: z.string().min(1).max(64).optional(),
         key: z.enum(['openaiApiKey', 'openRouterApiKey', 'customProviderApiKey']).default('openaiApiKey')
       })
       .parse(payload);
+    if (key === 'openaiApiKey') throw new Error('Setup API key change needs a verified CEO click');
     if (!(await isEncryptionAvailable())) {
       throw new Error('Secure OS credential storage is unavailable, so the key cannot be stored safely.');
     }
-    const owner = profileId ?? 'default';
-    const config = getConfig();
-    if (key === 'openaiApiKey' && owner !== (config.tunnel.profileId ?? 'default') &&
-        !config.setupProfiles?.some(profile => profile.id === owner)) throw new Error('Setup profile not found');
-    await setSecret(key === 'openaiApiKey' ? setupApiKeySlot(owner) : key, value);
+    await setSecret(key, value);
     const activeGoalKey = getConfig().goal.provider.kind === 'custom' ? 'customProviderApiKey' : 'openRouterApiKey';
     if (key === activeGoalKey) retireGoalDrafts();
     const what = key === 'openRouterApiKey' ? 'openrouter key' : key === 'customProviderApiKey' ? 'custom provider key' : 'api key';
@@ -2775,7 +3640,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('chatModels:get', async () => getChatModels());
   handle('browser:preferences', async (payload) => requestBrowserPreferences(payload));
   handle('chatModels:request', async () => startChatModelDiscovery());
-  handle('sessions:controls', async (payload) => sessionControlsFor(sessionIdArg.parse(payload).id));
+  handle('sessions:controls', async (payload) => {
+    const parsed = sessionIdArg.safeParse(payload);
+    if (!parsed.success) throw parsed.error;
+    try {
+      return await sessionControlsFor(parsed.data.id);
+    } catch (error) {
+      const reason = error instanceof Error && /^[a-zA-Z0-9_-]{1,64}$/.test(error.message)
+        ? error.message : 'controls_read_failed';
+      logWarn(`session controls: read refused session=${parsed.data.id} reason=${reason}`);
+      throw error;
+    }
+  });
   // Resume now (#1694): the person ends ChatGPT's pause early, at the risk of the limit returning.
   handle('automation:resumeNow', async () => resumeAutomaticSends());
   // A step handed to the person (#1695): only their click answers it, and the app runs nothing.
@@ -2810,7 +3686,39 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, text, mode } = sessionIdArg.extend({ text: z.string().max(MAX_TASK_REQUEST_CHARS), mode: z.enum(['goal', 'loop']) }).parse(payload);
     return setSessionObjective(id, text, mode);
   });
-  handle('sessions:compact', async (payload) => compactSession(sessionIdArg.parse(payload).id));
+  handle('sessions:compact', async (payload) => {
+    const parsed = sessionIdArg.safeParse(payload);
+    if (!parsed.success) {
+      logWarn('compact: refused session=unknown reason=invalid_session_payload');
+      throw parsed.error;
+    }
+    const { id } = parsed.data;
+    try {
+      return await compactSession(id);
+    } catch (error) {
+      // Record useful exception metadata without ever copying arbitrary exception text
+      // (which may contain a title, prompt, summary, path, credential or user content).
+      const raw = error instanceof Error ? error.message : '';
+      const errorClass = error instanceof Error ? error.constructor?.name : typeof error;
+      const errorName = error instanceof Error ? error.name : typeof error;
+      const known = new Set([
+        'conversation_changed', 'conversation_superseded', 'session_not_recorded', 'api_chat_session',
+        'principal_unknown', 'Temporary chats cannot use Compact & Resume: ChatGPT does not save the conversation in history. Start a new regular chat to continue.',
+        'worker_compaction_disabled', 'chat_blocked', 'mixed_transition_open',
+        'automatic_compaction_disabled', 'automatic_compaction_refused'
+      ]);
+      const safeCode = /^[a-zA-Z0-9_.:-]{1,80}$/.test(raw) && !/[\\/]|[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(raw)
+        ? raw : '';
+      const reason = known.has(raw) ? raw.split(':')[0]!.replace(/[^a-zA-Z0-9_-]/g, '_')
+        : raw.startsWith('Este chat já foi substituído ou está em resgate pelo novo chat')
+          ? 'resume_new_chat_rescue_pending'
+          : safeCode || 'internal_or_unclassified';
+      const safeClass = /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(errorClass ?? '') ? errorClass : 'UnknownError';
+      const safeName = /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(errorName ?? '') ? errorName : 'UnknownError';
+      logWarn(`compact: refused session=${id} class=${safeClass} name=${safeName} message=${reason} reason=${reason}`);
+      throw error;
+    }
+  });
   handle('sessions:resumeFromHandoff', async (payload) => {
     const input = sessionIdArg.extend({
       handoffId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i),
@@ -2834,11 +3742,27 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     };
     return runTaskRequest(requestId ?? randomUUID(), JSON.stringify(['plan', text, backend]), signal => draftTaskPlan(text, backend, publish, signal), publish);
   });
-  handle('sessions:send', async (payload) => {
+  handle('sessions:send', async (payload, event) => {
     // Where a message came from is main's to say: the window never marks one as from Telegram.
     const { via: _via, ...input } = inputArgs.parse(payload);
+    // Existing trusted call sites may have no window event (startup/test). Only
+    // an actual matching window frame can exercise the CEO-selected slot;
+    // absent origin keeps the normal slot-1 opening instead of throwing.
+    const sendingWindow = event ? ownerFrame(event) : null;
+    const selected = input.sessionId === null && sendingWindow &&
+      selectedNewChatSlot?.window === sendingWindow ? selectedNewChatSlot : null;
+    const newChatSlot = selected?.slot ?? 1;
+    if (input.sessionId === null && newChatSlot !== 1 &&
+        getConfig().ui.slots?.[newChatSlot]?.enabled !== true) throw new Error('Selected slot is no longer enabled');
+    if (selected) selectedNewChatSlot = null;
+    if (input.sessionId === null && newChatSlot !== 1) authorizeOpeningSlotForNativeUi(input.id, newChatSlot);
     await validateInputImages(input.images ?? []);
-    return sendDesktopInput(input);
+    try {
+      const sent = await sendDesktopInput(input);
+      return sent;
+    } finally {
+      revokeOpeningSlotForNativeUi(input.id);
+    }
   });
   handle('sessions:outbox', async () => (await listInputs()).filter((row) => row.purpose !== 'decision'));
   handle('sessions:reorderInputs', async (payload) => {
@@ -2911,16 +3835,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return true;
   });
 
-  // ChatGPT's tool approval card, answered in the app (approval-wait.ts). Only a person's click
-  // in the renderer reaches `answerApproval`; the page presses the button for that exact card.
+  // ChatGPT approval cards are read-only projections; decisions enter only through
+  // the isolated preload's trusted-click channel above.
   handle('sessions:approvalCard', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
-    const conversationId = (await getSession(id))?.conversationId;
+    const session = await getSession(id);
+    const conversationId = session?.conversationId;
     const card = conversationId ? approvalCardView(conversationId) : null;
     if (!card) return null;
     // Raw words serve only the main-process authorization veto. Renderer gets
     // the existing bounded display fields, never the unredacted raw payload.
     return { id: card.id, lines: card.lines, allow: card.allow, complete: card.complete,
+      actionable: session?.endedAt === null,
+      recognized:card.recognized,surfaceKind:card.surfaceKind,
       suspicious: card.suspicious, suspiciousReason: card.suspiciousReason, suspiciousLine: card.suspiciousLine,
       route: card.route, heldReason: card.heldReason, firstSeenAt: card.firstSeenAt,
       answer: card.answer, awaitingConfirmation: card.awaitingConfirmation,
@@ -2931,8 +3858,29 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:approvalCards', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
     const session = await getSession(id);
-    if (!session?.conversationId || session.endedAt !== null) return [];
-    return approvalCardsView(session.conversationId).map(({raw, ...card})=>card);
+    if (!session?.conversationId || (session.endedAt !== null && session.origin?.kind !== 'worker')) return [];
+    // A worker tab/session can end while ChatGPT still displays an unanswered
+    // approval. Keep that exact card in the shared UI, but never imply that an
+    // ended local session can authorize a decision; native IPC remains fail-closed.
+    const actionable = session.endedAt === null;
+    return approvalCardsView(session.conversationId).map(({raw, ...card})=>({ ...card, actionable }));
+  });
+  handle('sessions:approvalInbox', async (payload) => {
+    if (payload !== undefined) throw new Error('invalid_payload');
+    return Promise.all(approvalInbox().map(async ({conversationId,sessionId,card})=>{
+      const {raw,...visibleCard}=card;
+      const session = sessionId ? await getSession(sessionId).catch(() => null) : null;
+      return {conversationId,sessionId,card:{...visibleCard,actionable:sessionId ? !!session && session.endedAt === null : true}};
+    }));
+  });
+  handle('sessions:rereadApprovalCard', async (payload) => {
+    const { id, cardId } = sessionIdArg.extend({ cardId: z.string().regex(/^[a-z0-9-]{8,64}$/i) }).strict().parse(payload);
+    const session = await getSession(id);
+    if (!session?.conversationId || session.endedAt !== null ||
+        !approvalCardsView(session.conversationId).some(card => card.id === cardId))
+      return { state: 'changed' as const, attemptedAt: Date.now() };
+    return requestApprovalReread(session.conversationId, cardId,
+      () => chatTabObserved(session.conversationId!), wakeApprovalConversation);
   });
   // An unseated chat can still show a consent card. This is a presentation-only
   // projection of exact live browser evidence and grants no local session trust.
@@ -2942,19 +3890,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       conversationId, cards:approvalCardsView(conversationId).map(({raw,...card})=>card)
     })).filter(entry=>entry.cards.length>0);
   });
-  handle('sessions:denyUnattributedApproval', async (payload) => {
-    const {conversationId,cardId}=z.object({
-      conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64)
+  handle('sessions:rereadUnattributedApprovalCard', async (payload) => {
+    const { conversationId, cardId } = z.object({
+      conversationId: z.string().regex(/^[a-z0-9-]{8,64}$/i),
+      cardId: z.string().regex(/^[a-z0-9-]{8,64}$/i)
     }).strict().parse(payload);
-    if(!approvalUnattributedChats().includes(conversationId))return {ok:false as const,error:'Session is attributed'};
-    const shown=approvalCardsView(conversationId).find(card=>card.id===cardId);
-    if(!shown)return {ok:false as const,error:'Card changed or expired'};
-    const filed=requestApprovalAnswer(conversationId,cardId,'deny');
-    if(!filed.ok)return filed;
-    void recordApprovalDecision(conversationId,cardId,{origin:'desktop',route:'ceo-click',
-      decision:'declined',reason:'ceo',by:'ceo'}).catch(()=>undefined);
-    wakeApprovalConversation(conversationId);
-    return {ok:true as const};
+    if (!approvalUnattributedChats().includes(conversationId) ||
+        !approvalCardsView(conversationId).some(card => card.id === cardId))
+      return { state: 'changed' as const, attemptedAt: Date.now() };
+    return requestApprovalReread(conversationId, cardId,
+      () => chatTabObserved(conversationId), wakeApprovalConversation);
   });
   handle('sessions:approvalBlanket', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
@@ -2972,10 +3917,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const diagnosis = await approvalBlanketDiagnosis(observed.lines, observed.allow, {
       sessionId: id, conversationId: summary.conversationId,
       turnId: summary.activeTurnId ?? '', runId: currentRunId(summary.conversationId)
-    });
+    }, observed.raw, observed.complete === true);
     const fresh = await getSession(id), card = approvalCardView(summary.conversationId);
     if (!fresh || fresh.endedAt !== null || fresh.conversationId !== summary.conversationId ||
-        card?.id !== cardId || JSON.stringify(card.lines) !== JSON.stringify(observed.lines)) return null;
+        card?.id !== cardId || card.raw !== observed.raw || card.complete !== observed.complete ||
+        JSON.stringify(card.lines) !== JSON.stringify(observed.lines)) return null;
     return diagnosis;
   });
   handle('sessions:approvalBlankets', async (payload) => {
@@ -2984,60 +3930,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!summary?.conversationId || summary.endedAt !== null) return [];
     return approvalBlanketsFor({ sessionId: id, conversationId: summary.conversationId });
   });
-  handle('sessions:grantApprovalBlanket', async (payload) => {
-    const { id, scope, persistent = false } = sessionIdArg.extend({
-      scope: z.enum(['chat', 'task', 'four-hours', 'seat']), persistent: z.boolean().optional()
-    }).strict().parse(payload);
-    try {
-      if (persistent) {
-        if (scope !== 'four-hours' && scope !== 'seat') return { ok: false as const, error: 'invalid_persistence' };
-        const window = getWindow(), original = await getSession(id);
-        if (!window || window.isDestroyed() || !original?.conversationId || original.endedAt !== null)
-          return { ok: false as const, error: 'no_active_chat' };
-        const consent = await dialog.showMessageBox(window, {
-          type: 'warning', title: mainText('Authorize'),
-          message: mainText('Allow this four-hour approval to survive a Chat Marks restart?'),
-          detail: `${scope === 'seat' ? 'Confirmed Company seat' : 'This exact chat'} · session ${id.slice(0, 8)} · conversation ${original.conversationId.slice(0, 8)}\n`+
-            'Each new tool card is checked again. Secrets, destructive actions and disaster risks still require the CEO.',
-          buttons: [mainText('Cancel'), mainText('Confirm')], defaultId: 0, cancelId: 0, noLink: true
-        });
-        if (consent.response !== 1 || window.isDestroyed()) return { ok: false as const, error: 'consent_denied' };
-        const current = await getSession(id);
-        if (!current || current.conversationId !== original.conversationId || current.endedAt !== null)
-          return { ok: false as const, error: 'context_changed' };
-      }
-      return await withSessionMutationFence(id, async summary => {
-        if (!summary.conversationId || summary.endedAt !== null) return { ok: false as const, error: 'no_active_chat' };
-        if (scope === 'task' && !summary.activeTurnId) return { ok: false as const, error: 'no_active_task' };
-        const conversationId = summary.conversationId, turnId = summary.activeTurnId ?? '', runId = currentRunId(conversationId);
-        const grant = await grantApprovalBlanket(scope as ApprovalBlanketScope, { sessionId: id, conversationId, turnId, runId },
-          () => summary.conversationId === conversationId && summary.endedAt === null &&
-            (summary.activeTurnId ?? '') === turnId && currentRunId(conversationId) === runId, persistent);
-        return { ok: true as const, grant };
-      });
-    } catch { return { ok: false as const, error: 'storage_unavailable' }; }
-  });
   handle('sessions:revokeApprovalBlanket', async (payload) => {
     const { id, grantId } = sessionIdArg.extend({ grantId: z.string().uuid() }).strict().parse(payload);
     const summary = await getSession(id);
     if (!summary?.conversationId) return false;
     return revokeApprovalBlanket(grantId, { sessionId: id, conversationId: summary.conversationId });
   });
-  handle('sessions:answerApproval', async (payload) => {
-    const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
-      .strict().parse(payload);
-    const conversationId = (await getSession(id))?.conversationId;
-    if (!conversationId) return { ok: false as const, error: 'no_card' as const };
-    const answer = requestApprovalAnswer(conversationId, cardId, choice);
-    if (answer.ok) {
-      logInfo(`approval card: the user chose ${choice} in the app for ${conversationId}`);
-      void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'ceo-click',
-        decision: choice === 'allow' ? 'approved' : 'declined', reason: 'ceo', by: 'ceo' }).catch(() => undefined);
-      wakeApprovalConversation(conversationId);
-      return { ok: true as const };
-    }
-    return answer;
-  });
+  // Approval decisions are accepted only through the private trusted-click channel above.
 
   // Selecting a chat in the app selects its tab in the Background chats window (#1249). Only
   // the newest selection counts: a slower lookup for an earlier click must not win (#1267).
@@ -3080,11 +3979,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, blocked } = z
       .object({ id: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i), blocked: z.boolean() })
       .parse(payload);
-    if (deletingSessionIds.has(id)) {
+    if (isSessionRemoving(id)) {
       throw new Error('This session is being deleted; its block cannot be changed');
     }
     const conversationId = await withSessionMutationFence(id, async (summary) => {
-      if (deletingSessionIds.has(id)) {
+      if (isSessionRemoving(id)) {
         throw new Error('This session is being deleted; its block cannot be changed');
       }
       const currentConversationId = summary.conversationId;
@@ -3119,13 +4018,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         trusted: z.boolean()
       })
       .parse(payload);
-    if (deletingSessionIds.has(id)) {
+    if (isSessionRemoving(id)) {
       throw new Error('This session is being deleted; its trust cannot be changed');
     }
     const conversationId = await withSessionMutationFence(id, async (summary) => {
       // Delete may have started while this operation was waiting behind an earlier session write.
       // If Trust entered this queue first it linearizes before Delete; otherwise the tombstone wins.
-      if (deletingSessionIds.has(id)) {
+      if (isSessionRemoving(id)) {
         throw new Error('This session is being deleted; its trust cannot be changed');
       }
       const currentConversationId = summary.conversationId;
@@ -3491,9 +4390,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       // Composer openings use the same deletion/rebind fence as an explicit Trust click. The
       // second tombstone check and synchronous queue admission ensure Delete either wins before
       // this grant or durably revokes it afterwards; no orphan permission can survive the row.
-      if (deletingSessionIds.has(sessionId)) return false;
+      if (isSessionRemoving(sessionId)) return false;
       return withSessionMutationFence(sessionId, async (summary) => {
-        if (deletingSessionIds.has(sessionId) || summary.conversationId !== conversationId || summary.origin?.kind === 'worker') return false;
+        if (isSessionRemoving(sessionId) || summary.conversationId !== conversationId || summary.origin?.kind === 'worker') return false;
         await setChatsTrusted([conversationId], true);
         return true;
       });
@@ -3512,14 +4411,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         ? entry.text + GOAL_MARKER_INSTRUCTION : entry.text;
       const remote = !entry.finishOwner && entry.purpose !== 'decision'
         ? (await remoteModeInstructions(entry.sessionId, entry.projectId)) || await mentionedRemoteInstructions(entry.text) : '';
-      const text = remote ? prependUserPrompt(baseText, remote) : baseText;
+      const text = baseText;
+      const desktopScope = entry.sessionId && entry.conversationId && !entry.finishOwner && entry.purpose !== 'decision'
+        ? { getDesktopControlMode: async () => (await currentComputerControl(entry.sessionId!, entry.conversationId!))?.mode ?? null }
+        : {};
       // Only the opening user input owns executor setup. Existing chats, queued
       // checkpoints and automatic continuations already have their instructions.
       // An edit of a chat's first question (#365) replaces the message that carried its setup.
       return ((entry.opening || !entry.sessionId) && !entry.conversationId && !entry.finishOwner && entry.mode !== 'finish') || entry.editFramed
-        ? prepareSessionPrompt(text, { ...entry, brainContext: true }, limits, authored)
+        ? prepareSessionPrompt(text, { ...entry, brainContext: true, additionalInstructions: remote, ...desktopScope }, limits, authored)
         : !entry.finishOwner && entry.purpose !== 'decision'
-          ? prepareSkillFollowup(text, authored, limits, entry, personsMessage(entry) && !!entry.sessionId && (await getSession(entry.sessionId))?.projectNotePending === true)
+          ? prepareSkillFollowup(text, authored, limits, { ...entry, additionalInstructions: remote, ...desktopScope }, personsMessage(entry) && !!entry.sessionId && (await getSession(entry.sessionId))?.projectNotePending === true)
           : text;
     },
     applyAutomation: async (conversationId, automation, phase, objective, loopAfterTurn) => {

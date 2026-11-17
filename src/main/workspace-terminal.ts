@@ -2,7 +2,7 @@ import { spawn, type IPty } from 'node-pty';
 import { defaultUserShell } from './codex/shell.js';
 import { normalizeEnvironment, deleteEnvValue } from './env.js';
 import { getProject, projectWorkspace } from './projects.js';
-import { remoteIdentity, remoteLoginShell, sshArgs, sshProgram } from './remote/ssh.js';
+import { remoteIdentity, remoteLoginShell, resolveRemoteEndpoint, sshArgs, sshProgram } from './remote/ssh.js';
 import { getConfig, effectiveCapabilities } from './config.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
 
@@ -41,7 +41,8 @@ export class WorkspaceTerminals {
     try {
       const cwd = projectId === null ? this.homeCwd : (await projectWorkspace(projectId)).real;
       // A project on a server (#1469) opens its shell there; ssh itself runs from the app's folder.
-      const remote = projectId === null ? undefined : (await getProject(projectId))?.remote;
+      const savedRemote = projectId === null ? undefined : (await getProject(projectId))?.remote;
+      const remote = savedRemote ? await resolveRemoteEndpoint(savedRemote) : undefined;
       this.allowed();
       if (this.pending.get(id) !== ticket) throw new Error('Terminal opening was cancelled');
       const shell = remote ? { shellType: 'sh' as const, shellPath: sshProgram() } : defaultUserShell();
@@ -53,7 +54,7 @@ export class WorkspaceTerminals {
         });
       let markExited!: () => void;
       const exited = new Promise<void>(resolve => { markExited = resolve; });
-      const entry: Entry = { projectId, cwd, ...(remote ? { remote: remoteIdentity(remote) } : {}), pty, unacked: 0, paused: false, exited };
+      const entry: Entry = { projectId, cwd, ...(savedRemote ? { remote: remoteIdentity(savedRemote) } : {}), pty, unacked: 0, paused: false, exited };
       this.entries.set(id, entry);
       pty.onData(data => {
         if (this.entries.get(id) !== entry) return;

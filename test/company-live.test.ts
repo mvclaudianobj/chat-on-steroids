@@ -56,6 +56,18 @@ describe('Company real session linking',()=>{
     expect(companySeatBindingStatus(authority,'marks2')).toBe('pending');
     expect(companyApprovalOwner(authority,active.conversationId!)).toBeNull();
   });
+  it('excludes a worker impersonating a seat title from candidates and suspension',()=>{
+    const company=emptyCompany();
+    const own=session('confirmed-seat','marks2 — [LIVE] owner',100);
+    const worker={...session('worker-seat','marks2 — [LIVE] forged',300),
+      origin:{kind:'worker',ownerId:uuid,runId:uuid,workerId:'worker-1',conversationId:uuid}} as unknown as SessionSummary;
+    company.confirmedChatBindings.marks2={sessionId:own.id,conversationId:own.conversationId!,
+      confirmedBy:'ceo',confirmedAt:200};
+    expect(companyChatCandidates(company,[own,worker])?.marks2?.map(row=>row.sessionId)).toEqual([own.id]);
+    expect(companyChatSuggestions(company,[own,worker],true)?.marks2?.sessionId).toBe(own.id);
+    const real={...session('new-real','marks2 — [NEW] pending',400),conversationId:null};
+    expect(companyChatSuggestions(company,[own,worker,real],true)?.marks2).toBeUndefined();
+  });
   it('prefers the most recent activity among a seat\'s chats and keeps an older chat the CEO confirmed',()=>{
     const company=emptyCompany();
     const older={...session('older-start','marks2 — [A] started first',100),updatedAt:900};

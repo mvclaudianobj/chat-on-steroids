@@ -147,7 +147,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
     }
   });
   reg.register('chatmarks_send', {
-    description: 'Send to another Empresa chat. delivery=queue waits for a safe boundary and combines queued messages; busy Goal/Loop chats default to queue. interrupt=true explicitly joins a running answer. Optional id (UUID) is idempotent. Returns outbox admission, not delivery.',
+    description: 'Submits a message to another chat in Empresa. delivery=queue stores it for a safe boundary and combines queued messages; busy Goal/Loop chats default to queue. interrupt=true joins a running answer. Optional UUID idempotency key. The result reports outbox admission, not delivery.',
     inputSchema: sendSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   }, args => execute('chatmarks_send', async () => {
     if (reg.ctx.readOnly) return fail('TOOL_DISABLED: chatmarks_send requires Read-only mode off.');
@@ -157,7 +157,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
       ...(args.interrupt ? { interrupt: true } : {}), ...(args.delivery ? { delivery: args.delivery } : {}) }, args.sessionId);
   }));
   reg.register('chatmarks_new_chat', {
-    description: 'Start a chat in Empresa with a first message: ChatGPT by default, or an API agent with engine. Optional id (UUID) for safe retry. Returns session id and admission receipt.',
+    description: 'Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. Optional UUID idempotency key. The result contains the session id and admission receipt.',
     inputSchema: newSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   }, args => execute('chatmarks_new_chat', async () => {
     if (reg.ctx.readOnly) return fail('TOOL_DISABLED: chatmarks_new_chat requires Read-only mode off.');
@@ -167,7 +167,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
       ...(args.model ? { model: args.model } : {}), ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) });
   }));
   reg.register('chatmarks_status', {
-    description: 'Read the recorded state and live turn controls of another chat in the Empresa project. No secrets or control API token.',
+    description: 'Returns the recorded state and live turn controls of another chat in the Empresa project. Secrets and control API tokens are not included.',
     inputSchema: statusSchema, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, args => execute('chatmarks_status', async () => {
     if ((await import('../control-api.js')).rateLimited()) throw new RequestError(429, 'rate_limited');
@@ -179,7 +179,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
       lastTurnOutcome: result.session.lastTurnOutcome, live: result.live ?? null }));
   }));
   reg.register('chatmarks_wait', {
-    description: 'Wait up to 60 seconds for a recorded turn-end on another Empresa chat. Use from=nextFrom from a prior response to avoid missing a finish; timeout returns a cursor for another wait.',
+    description: 'Waits up to 60 seconds for a recorded turn-end event on another Empresa chat. The from cursor identifies the event position; a timeout returns the next cursor.',
     inputSchema: waitSchema, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, args => execute('chatmarks_wait', async () => {
     if ((await import('../control-api.js')).rateLimited()) throw new RequestError(429, 'rate_limited');
@@ -190,7 +190,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
     return ok(JSON.stringify(result));
   }));
   reg.register('chatmarks_session_import', {
-    description: 'Read-only discovery of bounded MarksCode/OpenCode, Claude Code and Codex CLI session imports. Lists sources, pages filtered sessions or previews redacted untrusted briefing. Actual importing/exporting requires a human in the Chat Marks window.',
+    description: 'Read-only discovery of bounded MarksCode/OpenCode, Claude Code and Codex CLI session imports. Actions expose source lists, paged filtered sessions and redacted untrusted previews. Importing or exporting is performed by a person in the Chat Marks window.',
     inputSchema: z.discriminatedUnion('action', [
       z.object({action:z.literal('sources')}).strict(),
       z.object({action:z.literal('sessions'),sourceId:z.string().regex(/^[a-f0-9]{24}$/),

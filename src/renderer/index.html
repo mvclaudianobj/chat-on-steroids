@@ -26,6 +26,7 @@
         <div class="sidebar-brand"><span class="mark"><img class="marks-app-icon" src="./browser-icons/cos.png" alt="" /></span><strong>Chat Marks</strong><button class="btn sidebar-brand-seen" id="markAllSeen" type="button" title="Mark all as seen" aria-label="Mark all as seen" hidden><i class="ico ph ph-checks" aria-hidden="true"></i></button><button class="btn sidebar-brand-search" id="searchChatsButton" type="button" aria-haspopup="dialog" aria-controls="searchDialog" title="Search chats" aria-label="Search chats"><i class="ico ph ph-magnifying-glass" aria-hidden="true"></i></button></div>
         <div class="sidebar-primary" id="sidebarPrimary">
           <button class="btn new-chat" id="newChat" type="button"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i>New chat</button>
+          <label class="new-chat-slot-choice" id="newChatSlotChoice" hidden><span>New chat browser slot</span><select id="newChatSlot" aria-label="New chat browser slot"><option value="1">Slot 1</option></select></label>
           <button class="btn sidebar-primary-link" id="sidebarPlugins" data-sidebar-page="plugins" type="button"><i class="ico ph ph-puzzle-piece" aria-hidden="true"></i>Plugins</button>
           <button class="btn sidebar-primary-link" id="sidebarSkills" data-sidebar-page="skills" type="button"><i class="ico ph ph-cube" aria-hidden="true"></i>Skills</button>
           <button class="btn sidebar-primary-link" id="sidebarScheduled" data-sidebar-page="scheduled" type="button"><i class="ico ph ph-clock" aria-hidden="true"></i>Scheduled</button>
@@ -46,6 +47,7 @@
         <button data-tab="general" type="button"><i class="ico ph ph-sliders-horizontal" aria-hidden="true"></i>General</button>
         <button data-tab="jarvis" type="button"><i class="ico ph ph-microphone" aria-hidden="true"></i>Jarvis</button>
         <button data-tab="notifications" type="button"><i class="ico ph ph-bell" aria-hidden="true"></i>Notifications</button>
+        <button data-tab="approvals" type="button"><i class="ico ph ph-shield-check" aria-hidden="true"></i>Approvals</button>
         <button data-tab="remote-hosts" type="button"><i class="ico ph ph-monitor" aria-hidden="true"></i>Remote hosts</button>
         <button data-tab="usage" type="button"><i class="ico ph ph-chart-line" aria-hidden="true"></i>Usage</button>
 <button data-tab="setup" type="button">
@@ -202,19 +204,32 @@
       </div>
       <div class="notice" id="credentialsUnreadable" role="alert" hidden>
         <i class="ico ph ph-lock-key" aria-hidden="true"></i>
-        <span>The keys saved on this computer could not be read, so new keys cannot be saved. If restarting the app does not help, you can start fresh.</span>
+        <span id="credentialsNoticeText">The saved keys are protected. If the system keyring is still starting, try again. The encrypted file remains intact.</span>
+        <button class="btn btn-solid" id="credentialsRetry" type="button">Try again</button>
         <button class="btn btn-quiet" id="credentialsStartFresh" type="button">Start fresh…</button>
       </div>
-      <div class="notice" id="credentialsRecover" role="status" hidden>
+      <div class="notice credentials-recovery-notice" id="credentialsRecover" role="status" hidden>
         <i class="ico ph ph-lock-key" aria-hidden="true"></i>
-        <span>A preserved credential backup is available. Recovery requires the same operating-system key and will never replace existing saved keys.</span>
+        <span id="credentialsRecoverSummary">Preserved credential backups are available</span>
+        <button class="btn btn-quiet" id="credentialsRecoverButton" type="button">Recover…</button>
+        <button class="btn btn-quiet" id="credentialsRecoverDetailsButton" type="button" aria-expanded="false" aria-controls="credentialsRecoverDetails">Details</button>
+        <button class="btn btn-quiet" id="credentialsRecoverDismiss" type="button">Dismiss</button>
+      </div>
+      <div class="credentials-recovery-details" id="credentialsRecoverDetails" hidden>
+        <label for="credentialsRecoverChoice" id="credentialsRecoverChoiceLabel">Preserved credential backup</label>
         <select id="credentialsRecoverChoice" aria-label="Preserved credential backup"></select>
-        <button class="btn btn-quiet" id="credentialsRecoverButton" type="button">Recover saved keys…</button>
       </div>
       <div class="notice" id="automaticPause" role="status" hidden>
         <i class="ico ph ph-clock" aria-hidden="true"></i>
         <span id="automaticPauseText"></span>
         <button class="btn btn-quiet" id="resumeAutomaticSends" type="button" title="Send automatic messages again now. ChatGPT may slow them down again." aria-describedby="automaticPauseText">Resume now</button>
+      </div>
+      <div class="notice" id="slotDisconnectedNotice" role="status" hidden>
+        <i class="ico ph ph-warning" aria-hidden="true"></i>
+        <span id="slotDisconnectedText"></span>
+        <span id="slotDisconnectedBrowserStatus" role="status"></span>
+        <button class="btn btn-quiet" id="openDisconnectedSlotBrowser" data-slot-browser-open="" type="button" hidden>Open Slot browser</button>
+        <button class="btn btn-quiet" id="openSlotsSettings" type="button">Open Slots settings</button>
       </div>
       <div class="notice" id="recordingStorageFull" role="status" hidden>
         <i class="ico ph ph-warning" aria-hidden="true"></i>
@@ -548,6 +563,26 @@
           </div>
         </section>
 
+        <section class="panel appearance-panel scroll" data-panel="approvals" aria-labelledby="approvalsTitle">
+          <div class="appearance-content settings-page-content">
+            <header class="settings-page-head appearance-page-head">
+              <div><h1 id="approvalsTitle">Approvals</h1><p>Review every visible ChatGPT approval, then manage remembered project approvals.</p></div>
+            </header>
+            <section class="appearance-section">
+              <header class="settings-section-head"><div><h2>Pending ChatGPT approvals</h2>
+                <p>Common, suspicious, data-sharing, second-step and unrecognized cards appear here. Open the originating chat to decide and, when eligible, remember the decision; unknown or incomplete requests are never approved automatically.</p>
+              </div></header>
+              <div id="approvalInboxList" class="approval-inbox-list" aria-live="polite"><p class="empty">Loading pending approvals…</p></div>
+            </section>
+            <section class="appearance-section">
+              <header class="settings-section-head"><div><h2>Saved project approvals</h2>
+                <p>Limited to the same project, agent, plugin, tool and action. Revocation or a change of ownership ends access; suspicious categories require explicit CEO opt-in.</p>
+              </div></header>
+              <div id="projectApprovalGrantsList" aria-live="polite"></div>
+            </section>
+          </div>
+        </section>
+
         <section class="panel appearance-panel scroll" data-panel="remote-hosts" aria-labelledby="remoteHostsTitle">
           <div class="appearance-content settings-page-content" id="remoteHosts">
             <header class="settings-page-head"><h1 id="remoteHostsTitle">Remote hosts</h1><p>Saved connections. SSH uses your system key or agent.</p></header>
@@ -556,13 +591,15 @@
               <label class="setting"><span class="setting-text"><b>Name</b></span><input id="remoteName" autocomplete="off" /></label>
               <label class="setting"><span class="setting-text"><b>Type</b></span><select id="remoteType"><option value="ssh">SSH</option><option value="winrm">WinRM (coming later)</option><option value="powershell">PowerShell (coming later)</option><option value="whm">WHM (coming later)</option><option value="custom">Custom (coming later)</option></select></label>
               <label class="setting"><span class="setting-text"><b>Host</b></span><input id="remoteAddress" autocomplete="off" /></label>
+              <label class="setting"><span class="setting-text"><b>Internal / VPN address (optional)</b></span><input id="remoteInternalAddress" autocomplete="off" /></label>
+              <label class="setting"><span class="setting-text"><b>Preferred host address</b></span><select id="remotePreferredAddress"><option value="external">External</option><option value="internal">Internal / VPN</option></select></label>
               <label class="setting"><span class="setting-text"><b>Port</b></span><input id="remotePort" type="number" min="1" max="65535" value="22" /></label>
               <label class="setting"><span class="setting-text"><b>User</b></span><input id="remoteUser" autocomplete="off" /></label>
               <label class="setting"><span class="setting-text"><b>Server password (one-time key installation only)</b></span><input id="remotePassword" type="password" autocomplete="new-password" /></label>
               <div class="setting"><span class="setting-text"><em>Store the key passphrase in the vault as ssh/marks-key-mestra. The SSH agent unlock lasts at most one hour.</em></span><button class="btn" id="remoteUnlock" type="button">Unlock master key from vault</button></div>
               <label class="setting"><span class="setting-text"><b>Project folder on host</b></span><input id="remoteFolder" placeholder="/srv/app" translate="no" autocomplete="off" /></label>
               <div class="setting"><button class="btn" id="remoteSave" type="button">Save host</button><button class="btn" id="remotePreview" type="button">Preview MarksCode targets</button><button class="btn" id="remoteImport" type="button" disabled>Import preview</button></div>
-              <p id="remoteMessage" role="status"></p><div id="remotePreviewRows"></div><div id="remoteRows"></div>
+              <p id="remoteMessage" role="status"></p><div id="remoteOperationBar" class="setting"><span id="remoteOperationState" role="status" aria-live="polite">Remote operation idle</span><span id="remoteOperationDeadline" role="timer" aria-live="off"></span><button class="btn" id="remoteOperationCancel" type="button" hidden>Cancel remote operation</button></div><div id="remotePreviewRows"></div><div id="remoteRows"></div>
               <header class="settings-section-head"><h2>Recently removed hosts (7 days)</h2></header><div id="remoteTrashRows"></div>
               <div id="remoteTerminalMount" hidden style="min-height:320px;height:320px;position:relative"><button id="remoteTerminalClose" class="btn" type="button">Hide remote terminal</button></div>
               <header class="settings-section-head"><h2>Remote command approvals</h2></header><div id="remotePending"></div>
@@ -1045,6 +1082,14 @@
               The steps side by side: where the user is, what is done, and a way to any step. Only
               the open step shows below it, so the page never reads as one long manual.
             -->
+            <section class="slot-setup-panel" aria-label="Browser slots">
+              <div class="slot-setup-tabs" id="setupSlotTabs" role="tablist" aria-label="Browser slots">
+                <button type="button" role="tab" id="setupSlotTab1" data-setup-slot="1" aria-selected="true">Slot 1</button>
+                <button type="button" role="tab" id="setupSlotTab2" data-setup-slot="2" aria-selected="false">Slot 2</button>
+                <button type="button" role="tab" id="setupSlotTab3" data-setup-slot="3" aria-selected="false">Slot 3</button>
+              </div>
+              <div id="setupSlotDetails" class="slot-setup-details" role="tabpanel" aria-live="polite"></div>
+            </section>
             <div class="setup-track">
               <nav class="setup-rail" aria-label="Setup steps">
                 <ol>
@@ -1245,6 +1290,7 @@
                     <input id="apiKey" class="setup-required is-empty" aria-required="true" type="password" spellcheck="false" placeholder="sk-…" autocomplete="off" />
                     <p class="hint" id="apiKeyState"></p>
                     <div class="step-actions">
+                      <button class="btn btn-solid" id="saveApiKey" type="button">Save</button>
                       <button class="btn" id="removeApiKey" type="button">Remove stored API key</button>
                     </div>
                   </div>
@@ -1409,6 +1455,8 @@
               <span id="chatTitle">New chat</span>
               <span id="chatAutomationBadge" class="chat-automation-badge" role="status" hidden></span>
               <button class="btn chat-automation-stop" id="chatAutomationStop" type="button" hidden></button>
+              <span id="computerControlBadge" class="chat-automation-badge computer-control-badge" role="status" hidden></span>
+              <button class="btn chat-automation-stop computer-control-stop" id="computerControlStop" type="button" hidden>Stop</button>
               <button class="btn chat-import-button" type="button" id="chatSessionImport"><i class="ico ph ph-download-simple" aria-hidden="true"></i>Import session</button>
               <span id="chatProjectContext" class="chat-project-context" hidden>
                 <span aria-hidden="true">/</span>
@@ -1434,6 +1482,10 @@
                 </button>
               </span>
             </header>
+            <div id="projectDraftNotice" class="project-draft-notice" role="alert" hidden>
+              <span id="projectDraftNoticeText"></span>
+              <button id="projectDraftRetry" class="btn" type="button"></button>
+            </div>
             <button id="chatSettingsBtn" type="button" hidden>Chat settings</button>
             <div class="subhead">
               <span class="seg" id="chatView" hidden>
@@ -1972,8 +2024,11 @@
                     <button id="compactSession" class="context-action" type="button" hidden><i class="ico ph ph-copy" aria-hidden="true"></i><span>Compact &amp; resume</span></button>
                     <button id="cancelCompaction" class="context-action" type="button" hidden><i class="ico ph ph-x" aria-hidden="true"></i><span>Cancel compaction</span></button>
                     <button id="retrySessionResume" class="context-action" type="button" hidden><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i><span>Try again</span></button>
+                    <button id="recreateSessionResume" class="context-action" type="button" hidden><i class="ico ph ph-arrow-counter-clockwise" aria-hidden="true"></i><span>Recreate from brief</span></button>
                     <button id="resolveUncertainResume" class="context-action" type="button" hidden><i class="ico ph ph-warning" aria-hidden="true"></i><span>Resolve old ticket (CEO)</span></button>
                     <button id="resumeLastSummary" class="context-action" type="button" hidden><i class="ico ph ph-arrow-right" aria-hidden="true"></i><span>Continue in a new chat from the last summary</span></button>
+                    <button id="continuePendingNewChatRescue" class="context-action" type="button" hidden><i class="ico ph ph-arrow-right" aria-hidden="true"></i><span>Há uma retomada pendente — continuar nela</span></button>
+                    <button id="resumeNewChatRescueDiscard" class="context-action" type="button" hidden><i class="ico ph ph-x-circle" aria-hidden="true"></i><span>Descartar retomada pendente (CEO)</span></button>
                     <p id="sessionControlStatus" role="status"></p>
                   </div>
                 </div>

@@ -7,7 +7,7 @@ import { listInputs } from './session/input.js';
 import { goalObjectiveFor } from './goal.js';
 import { waitManager } from './wait-manager.js';
 import { recoveryStoppedChats, observedChatTabCount, chatTabObserved, resumeJobFor, retrySessionResume, queueResume, cancelResumeNow, adoptLocalBriefResume, openLocalBriefResume, recreateFailedResume } from './bridge.js';
-import { continuationForSession, accountMigrationContinuationForSession } from './session/continuation.js';
+import { continuationForSession, accountMigrationContinuationForSession, savedBriefForNewChat, savedSummaryUsable } from './session/continuation.js';
 import { localRecoveryBrief } from './recovery-coordinator.js';
 import { wakeBrowserWork } from './browser-wake.js';
 import { unfinishedResumeRows, resumeWave, type UnfinishedResumeRow } from '../shared/unfinished-resume.js';
@@ -99,16 +99,26 @@ async function resumeExact(id:string, mode:'resume'|'retry'|'recreate',
       if(!row.recreate||!entry || accountMigrationContinuationForSession(id) ||
         entry.from!==source.conversationId || entry.to || entry.destinationSend.state!=='not-attempted')
         throw new Error('This continuation cannot be safely recreated');
-      const brief=await localRecoveryBrief(id,'manual-recreate');
+      // A saved handoff is the authoritative brief for this ticket. Reuse its exact
+      // validated text; only a ticket with no captured handoff needs a fresh local
+      // recovery extraction. A stale/unsafe saved brief is not silently replaced.
+      const brief=entry.handoffId
+        ? await savedBriefForNewChat(id,entry.handoffId)
+        : await localRecoveryBrief(id,'manual-recreate');
+      if(!brief)throw new Error('This saved briefing is no longer safe to reuse');
       // A pending summary ticket may take the brief without losing the same token.
       if(entry.state==='awaiting-summary' && !entry.handoffId){
         if(!await adoptLocalBriefResume(id,entry.token,brief))throw new Error('The original resume ticket changed');
       } else if(entry.state==='awaiting-chat'){
+        if(entry.handoffId && !await savedSummaryUsable(id,entry.handoffId))
+          throw new Error('The saved briefing became stale before the original ticket could be cancelled');
         if(!await cancelResumeNow(id,{token:entry.token,from:entry.from}))
           throw new Error('The original resume ticket is no longer safe to replace');
         const latest=await getSession(id);
         if(!latest||latest.conversationId!==source.conversationId||latest.archivedAt)
           throw new Error('Chat changed during the recreation');
+        if(entry.handoffId && !await savedSummaryUsable(id,entry.handoffId))
+          throw new Error('The saved briefing became stale before the new chat could be opened');
         if(!await openLocalBriefResume(id,entry.from,brief,latest.projectId??null))
           throw new Error('A new continuation could not be created');
       } else throw new Error('This continuation is not waiting for recreation');

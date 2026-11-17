@@ -405,6 +405,8 @@ export type SessionEvent =
       parentId?: string;
       /** Edit & resubmit (#365): the question this one is a later version of, in ChatGPT's own edit. */
       replaces?: string;
+      /** The app acknowledged this exact edit; read-time inference cannot revoke its replacement link. */
+      replacesConfirmed?: true;
       /** A Goal or Loop follow-up its page typed: the app's message, not the person's (#1655). */
       automatic?: true;
       attachments?: import('./input.js').InputAttachment[];
@@ -450,6 +452,8 @@ export type SessionEvent =
       finalContentSeq?: number;
       /** Local acceptance time of final content; provider time can predate its last tools. */
       finalObservedAt?: number;
+      /** Store-observed streaming-to-final boundary; first-seen finals have no proven settlement order. */
+      settledAtSeq?: number;
       /** First sequence assigned to this logical message; later revisions keep this anchor. */
       origin?: number;
       /** Store-owned text/state revision, including interim progress before the final. */
@@ -669,6 +673,10 @@ export function originTitle(origin: SessionOrigin, source: string | null): strin
 }
 
 export interface SessionSummary {
+  /** Browser/account slot belongs to this durable local session, never the provider conversation. */
+  slot?: import('./slots.js').ChatSlot;
+  /** Durable move generation: changes on every slot transition, including A→B→A. */
+  slotAuthorityEpoch?: string;
   /** ChatGPT owns this conversation as temporary; the user's local history is still recorded. */
   temporaryChat?: boolean;
   /** Explicit local Chat Marks archive; absent means visible. It never changes ChatGPT's archive. */
@@ -739,6 +747,10 @@ export interface SessionSummary {
   /** Durable departure times from the same rebind commit. Used only to recover plans
    * accepted before a historical frontend was replaced, never to infer caller identity. */
   retiredChatAt?: Record<string, number>;
+  /** Immutable provenance per retired source conversation, written in the SAME durable
+   * metadata transaction as its successful Compact & Resume rebind. A later B→C
+   * continuation never substitutes its handoff for the historical A→B edge. */
+  committedResumeHandoffBySource?: Record<string, { to: string; handoffId: string; retiredAt: number }>;
   startedAt: number;
   updatedAt: number;
   /** Null while the session is still the active one. */
@@ -1173,6 +1185,9 @@ export interface AgentMessage {
    * restart where ordinary result offers deliberately become uncertain and are reset.
    */
   offeredViaRevival: boolean;
+  /** Browser acceptance without a definitive Send receipt. Keep this exact row out of
+   * both revival text and MCP results until delivery or non-delivery is proven. */
+  revivalDeliveryUncertainCommandId?: string | null;
   /** Set once the recipient has demonstrably received it. */
   ackedAt: number | null;
 }

@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { JSDOM } from 'jsdom';
 import { invokedSkills } from '../src/shared/skill-invocation.js';
+import { typedAppCommand } from '../src/shared/app-command.js';
 import { skillCompletion } from '../src/renderer/skills.js';
 import type { LibrarySkill, SkillLibrary } from '../src/shared/skills.js';
 import type { ProjectDirectoryListing } from '../src/shared/project-files.js';
@@ -52,6 +53,16 @@ it('parses only leading commands, supports /prompt, and deduplicates without con
   expect(invokedSkills('```\n/review\n```')).toEqual([]);
   expect(invokedSkills('/project/file.md')).toEqual([]);
   expect(() => invokedSkills('/prompt')).toThrow(/Choose/);
+});
+
+it.each([
+  ['/controlar-maquina', 'controlar-maquina', ''],
+  ['/controlar-maquina completo', 'controlar-maquina', 'completo'],
+  ['/controlar-máquina', 'controlar-maquina', ''],
+  ['/controlar-máquina completo', 'controlar-maquina', 'completo']
+])('recognizes app desktop command %s before Skill parsing', (text, name, argument) => {
+  expect(typedAppCommand(text)).toMatchObject({ name, argument });
+  expect(invokedSkills(text)).toEqual([]);
 });
 
 it('opens Skill completion at an inline slash while leaving paths, links and code literal', () => {

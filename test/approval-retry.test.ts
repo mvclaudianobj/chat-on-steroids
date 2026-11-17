@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
-import { approvalAnswerFor, approvalCardView, noteApprovalCard, requestApprovalAnswer, resetApprovalWaits, settleApprovalAnswer,
+import { approvalAnswerFor, approvalCardView, noteApprovalCard, requestApprovalAnswer, requestCeoClickCardAnswer, resetApprovalWaits, settleApprovalAnswer,
   type ApprovalWaitDeps } from '../src/main/approval-wait.js';
 
 const CHAT = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -72,7 +72,10 @@ describe('approve-until-confirmed', () => {
   it('never retries with a session when the action identity is incomplete', async () => {
     const incomplete = { ...card('card-A-0001'), raw: '', complete: false };
     await show(incomplete);
-    await clickAndReport('card-A-0001', 'card_changed');
+    expect(requestApprovalAnswer(CHAT,incomplete.id,'allow')).toMatchObject({ok:false,error:'suspicious_approval'});
+    expect(requestCeoClickCardAnswer(CHAT,incomplete).ok).toBe(true);
+    const delivered=approvalAnswerFor(CHAT)!;
+    expect(settleApprovalAnswer(CHAT,delivered.token,'card_changed')).toBe(true);
     await vi.advanceTimersByTimeAsync(3000);
     await show({ ...incomplete, id: 'card-B-0002' });
     expect(approvalCardView(CHAT)!.answer).toBeNull();

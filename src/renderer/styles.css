@@ -617,7 +617,7 @@ code {
 @keyframes row-menu-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
 @keyframes row-menu-out { from { opacity: 1; } to { opacity: 0; } }
 .row-menu-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 6px;
-  background: transparent; color: inherit; font: inherit; font-size: calc(13px * var(--text-scale, 1)); text-align: start; cursor: pointer;
+  max-width: 100%; min-width: 0; box-sizing: border-box; background: transparent; color: inherit; font: inherit; font-size: calc(13px * var(--text-scale, 1)); text-align: start; cursor: pointer;
   transition: background-color 90ms ease, color 90ms ease; }
 .row-menu-item:hover:not(:disabled), .row-menu-item:focus-visible:not(:disabled), .row-menu-item[aria-expanded='true'] { background: var(--row-menu-hover); outline: none; }
 .row-menu-item.is-danger:hover:not(:disabled), .row-menu-item.is-danger:focus-visible:not(:disabled) { background: color-mix(in srgb, var(--popover, var(--card)) 84%, var(--red)); }
@@ -1419,6 +1419,23 @@ main {
   flex: 1;
   min-width: 0;
 }
+
+/* The preserved-backup banner must not grow vertically when 6+ long filenames exist. */
+.notice.credentials-recovery-notice { min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+.credentials-recovery-notice #credentialsRecoverSummary {
+  min-width: 0; flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.credentials-recovery-notice .btn {
+  flex: none; white-space: nowrap;
+}
+.credentials-recovery-details {
+  min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 18px;
+  border-bottom: 1px solid var(--line); background: var(--wash);
+  font-size: calc(12px * var(--text-scale, 1));
+}
+.credentials-recovery-details[hidden] { display: none; }
+.credentials-recovery-details label { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.credentials-recovery-details select { flex: 1 1 auto; min-width: 0; max-width: 220px; text-overflow: ellipsis; }
 
 #dismissPluginRefreshReminder { flex: none; }
 /* Two actions beside a long sentence: on a narrow window they move to their own line instead of
@@ -2280,6 +2297,13 @@ details.connector[open] > summary::before { rotate: 90deg; }
  * where the user is, how far along, and a way to any step; the progress count sits at its end.
  */
 .setup-track { display: flex; align-items: center; gap: 18px; margin: 10px 0 20px; }
+/* Setup tabs own wizard visibility. A live status push must never expose
+   Slot 1's credential/connect controls beneath a secondary slot. */
+.panel[data-panel="setup"]:is([data-setup-owner-slot="2"], [data-setup-owner-slot="3"]) #wizard,
+.panel[data-panel="setup"]:is([data-setup-owner-slot="2"], [data-setup-owner-slot="3"]) .setup-track {
+  display: none !important;
+  pointer-events: none;
+}
 .setup-rail { flex: 1; min-width: 0; }
 .setup-rail ol { display: flex; margin: 0; padding: 0; list-style: none; counter-reset: setup-rail; }
 .setup-rail li { position: relative; flex: 1 1 0; min-width: 0; counter-increment: setup-rail; }
@@ -2637,7 +2661,7 @@ input[readonly] {
    whole content — which is why the timeline painted over the header. Every child gets an
    explicit track; nothing here may rely on implicit rows. */
 [data-panel='chat'] .card.is-session {
-  grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto;
   background: var(--page); border: 0; border-radius: 0; box-shadow: none;
 }
 /* Disclosure/history height changes must not take scrollbar width from the prose. */
@@ -2759,6 +2783,8 @@ input[readonly] {
 .chat-automation-badge { flex: none; padding: 3px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); white-space: nowrap; }
 .chat-automation-badge.is-running { color: var(--success, #48a877); }
 .chat-automation-badge.is-paused { color: var(--warn, #c68b32); }
+.computer-control-badge { color: var(--warn, #c68b32); border-color: var(--warn, #c68b32); }
+.computer-control-stop { border-color: var(--warn, #c68b32); color: var(--warn, #c68b32); }
 .chat-automation-stop { flex: none; padding: 4px 8px; min-height: 26px; font-size: calc(11px * var(--text-scale, 1)); }
 .automation-global-count { display: inline-flex; min-width: 17px; height: 17px; align-items: center; justify-content: center; margin-inline-start: 4px; padding-inline: 4px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); font-size: 10px; font-variant-numeric: tabular-nums; }
 .automation-global-count[hidden] { display: none; }
@@ -2767,11 +2793,12 @@ input[readonly] {
 .chat-head .live { font-size: calc(12px * var(--text-scale, 1)); font-weight: 400; }
 .subhead:has(#chatState:empty) { display: none; }
 .card.is-session > .chat-head { grid-row: 1; }
-.card.is-session > .subhead { grid-row: 2; padding-inline: 24px; }
-.card.is-session > #chatBody { grid-row: 3; padding-top: 12px; }
-.card.is-session > .composer-dock { grid-row: 4; }
-.card.is-session > #composer { grid-row: 5; }
-.card.is-session > #chatFoot { grid-row: 6; }
+.card.is-session > #projectDraftNotice { grid-row: 2; }
+.card.is-session > .subhead { grid-row: 3; padding-inline: 24px; }
+.card.is-session > #chatBody { grid-row: 4; padding-top: 12px; }
+.card.is-session > .composer-dock { grid-row: 5; }
+.card.is-session > #composer { grid-row: 6; }
+.card.is-session > #chatFoot { grid-row: 7; }
 
 /* ------------------------------------------------------- session list */
 
@@ -3034,9 +3061,46 @@ input[readonly] {
 .approval-card { margin: 0 0 4px 22px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card); display: grid; gap: 8px; }
 .approval-card-words { display: grid; gap: 2px; color: var(--soft); overflow-wrap: anywhere; }
 .approval-card-words strong { color: var(--ink); font-weight: 600; }
+.approval-inbox-list { display: grid; gap: 12px; }
+.approval-inbox-card { display: grid; gap: 10px; padding: 14px; }
+.approval-inbox-card-head { display: grid; gap: 4px; }
+.approval-inbox-card-head h3 { margin: 0; }
+.approval-inbox-card-state, .approval-inbox-card-identity { margin: 0; color: var(--soft); font-size: 12px; }
+.approval-inbox-card-words { display: grid; gap: 5px; overflow-wrap: anywhere; }
+.approval-inbox-card-line { white-space: pre-wrap; }
+.approval-inbox-card-actions { display: flex; justify-content: flex-end; }
 .approval-card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .approval-card-blanket { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding-top: 6px; border-top: 1px solid var(--line); }
 .approval-card-blanket p { flex-basis: 100%; }
+/* Explicit affordances even where the generic .btn-quiet looks like plain text.
+   Theme variables adapt the border and surface in both light and dark modes. */
+.approval-card :is(.approval-card-actions, .approval-card-blanket) .btn,
+.approval-card > .approval-option {
+  min-height: 34px;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--sunk);
+  color: var(--ink);
+  font-weight: 650;
+  white-space: normal;
+  text-align: center;
+}
+.approval-card .approval-card-actions .is-primary {
+  border-color: var(--blue);
+  color: var(--blue);
+  background: var(--card);
+}
+.approval-card .approval-deny { border-color: color-mix(in srgb, var(--red) 55%, var(--line)); }
+.approval-card .approval-deny:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 12%, var(--card)); }
+.approval-card .approval-option-caution { border-color: var(--accent-edge); }
+.approval-card :is(.approval-card-actions, .approval-card-blanket) button:focus-visible,
+.approval-card > .approval-option:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+.approval-card :is(.approval-card-actions, .approval-card-blanket) button:disabled,
+.approval-card > .approval-option:disabled { opacity: 0.55; cursor: not-allowed; }
 .approval-blanket-manager { padding: 7px 12px; margin: 0 0 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card); }
 .approval-blanket-manager > summary { cursor: pointer; font-size: calc(12px * var(--text-scale, 1)); color: var(--soft); }
 .approval-blanket-manager-list { display: grid; gap: 8px; padding-top: 8px; }
@@ -5872,3 +5936,42 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 .data-backup-row small { color: var(--soft); grid-column: 1; }
 .data-backup-row .data-backup-actions { grid-column: 2; grid-row: 1 / span 2; display: flex; gap: 6px; }
 .data-backup-bad { color: var(--red); }
+.project-draft-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, .3));
+  font-size: 13px;
+}
+.project-draft-notice .btn { flex: none; }
+
+/* Setup is the only home for slot configuration. Unbound secondary slots put
+   the create action first; after binding, the one owned profile is edited. */
+.slot-setup-create-first {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 12px;
+  padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--wash); min-width: 0;
+}
+.slot-setup-create-first .btn { font-weight: 700; flex: none; }
+.slot-setup-create-first label { width: min(100%, 440px); min-width: 0; }
+.slot-setup-unowned { display: grid; gap: 8px; width: min(100%, 600px); min-width: 0; }
+.slot-setup-unowned label, .slot-setup-unowned select {
+  min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.slot-setup-details .slot-settings-card { margin-top: 16px; }
+.slot-setup-details [hidden] { display: none; }
+.slot-scoped-wizard { display: grid; gap: 12px; min-width: 0; margin-top: 18px; }
+.slot-scoped-wizard .wizard { min-width: 0; }
+.slot-scoped-wizard .step[hidden] { display: none !important; }
+.slot-scoped-wizard .setup-rail { min-width: 0; width: 100%; max-width: 100%; }
+.slot-scoped-wizard .setup-rail ol { width: 100%; min-width: 0; }
+.slot-scoped-wizard .slot-settings-card { margin-top: 0; }
+.slot-scoped-wizard .slot-wizard-note { max-width: 70ch; }
+.slot-scoped-wizard [data-slot-runtime-tunnels] { max-width: 70ch; white-space: pre-wrap; overflow-wrap: anywhere; }
+.slot-scoped-wizard .slot-runtime-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.slot-scoped-wizard [data-slot-runtime-ready] { border-left: 3px solid var(--line); padding: 8px 12px; }
+.slot-scoped-wizard[data-slot-runtime-ready="true"] [data-slot-runtime-ready] {
+  border-color: var(--green-line); color: var(--green);
+}

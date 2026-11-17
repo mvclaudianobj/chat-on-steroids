@@ -39,8 +39,8 @@ describe('extension release metadata', () => {
     expect(lock.version).toBe(pkg.version);
     expect(lock.packages?.['']?.version).toBe(pkg.version);
     expect(manifest.version).toBe(APP_VERSION);
-    expect(BRIDGE_PROTOCOL).toBe(14);
-    expect(backgroundSource).toContain('const BRIDGE_PROTOCOL = 14;');
+    expect(BRIDGE_PROTOCOL).toBe(15);
+    expect(backgroundSource).toContain('const BRIDGE_PROTOCOL = 15;');
   });
 
   /**
@@ -152,7 +152,19 @@ describe('simultaneous approval card transport', () => {
   };
   const card = (id: string, raw = 'same command') =>
     ({ id, lines: ['Chat Marks Core', 'Tool: exec_command', `Command: ${raw}`],
-      raw, complete: true, allow: true });
+      raw, complete: true, allow: true, recognized:true, surfaceKind:'tool-approval' });
+
+  it('relays a reread nonce with the exact card report without authorizing an approval decision', () => {
+    const exact = card('11111111-2222-4333-8444-555555555555');
+    const nonce = '22222222-2222-4222-8222-222222222222';
+    const { params } = encode({ approvalCards: [exact], approvalRereadAck: nonce });
+    expect(params.get('approvalRereadAck')).toBe(nonce);
+    expect(JSON.parse(params.get('approvalCards')!)).toEqual([exact]);
+    expect(params.get('approvalResults')).toBeNull();
+    expect(params.get('approvalResult')).toBeNull();
+    const invalid = encode({ approvalCards: [exact], approvalRereadAck: 'forged;approved=1' });
+    expect(invalid.params.get('approvalRereadAck')).toBeNull();
+  });
 
   it('preserves both identically worded cards and both token results on the legacy GET activity route', () => {
     const first = card('11111111-2222-4333-8444-555555555555');
@@ -168,6 +180,33 @@ describe('simultaneous approval card transport', () => {
     expect(JSON.parse(params.get('approvalResult')!)).toEqual(results[0]);
     expect(JSON.parse(params.get('approvalResults')!)).toEqual(results);
     expect(params.get('approvalCardsTruncated')).toBeNull();
+  });
+
+  it('P1: transports the actual enabled Allow state independently from incomplete content',()=>{
+    const incomplete={...card('71111111-2222-4333-8444-555555555555'),complete:false,
+      allow:true,allowEnabled:true};
+    const disabled={...card('81111111-2222-4333-8444-555555555555'),complete:false,
+      allow:false,allowEnabled:false};
+    const {params}=encode({approvalCard:incomplete,approvalCards:[incomplete,disabled]});
+    expect(JSON.parse(params.get('approvalCards')!)).toMatchObject([
+      {id:incomplete.id,complete:false,allow:true,allowEnabled:true},
+      {id:disabled.id,complete:false,allow:false,allowEnabled:false}
+    ]);
+    expect(JSON.parse(params.get('approvalCard')!)).toMatchObject({allow:true,allowEnabled:true});
+  });
+
+  it('preserves the shared-data section and recognition state across the browser transport',()=>{
+    const shared={...card('91111111-2222-4333-8444-555555555555'),
+      lines:['The data being shared includes:','Physical Address: /media/marcos/Arquivos/projetos/marks','Name: marcos'],
+      raw:'The data being shared includes: Physical Address: /media/marcos/Arquivos/projetos/marks Name: marcos',
+      complete:false,surfaceKind:'data-sharing'};
+    const unknown={...card('a1111111-2222-4333-8444-555555555555'),
+      lines:['Unfamiliar provider approval','Allow once'],complete:false,recognized:false,surfaceKind:'unknown'};
+    const {params}=encode({approvalCards:[shared,unknown]});
+    expect(JSON.parse(params.get('approvalCards')!)).toMatchObject([
+      {id:shared.id,lines:shared.lines,surfaceKind:'data-sharing',recognized:true,complete:false},
+      {id:unknown.id,surfaceKind:'unknown',recognized:false,complete:false}
+    ]);
   });
 
   it('fails closed but preserves each cardId when Unicode card text exceeds GET request limits', () => {
@@ -559,7 +598,7 @@ interface WorkerHarness {
   updateTab(tabId: number, changeInfo: { url?: string; status?: string }, tab: Record<string, unknown>): void;
   send(message: Record<string, unknown>, tabId?: number, documentId?: string, senderUrl?: string): Promise<any>;
   /** Fires Chrome's real tab-close lifecycle event. */
-  closeTab(tabId: number): Promise<void>;
+  closeTab(tabId: number, removedInfo?: { appInitiated?: boolean }): Promise<void>;
   /** Fires only Chrome's navigation-start signal, without inventing a replacement document. */
   startTabNavigation(tabId: number, url?: string): Promise<void>;
   /** Completes navigation with no URL, as Chrome does outside granted hosts. */
@@ -625,7 +664,7 @@ function loadWorker(options: {
   cosWorker?: { call(name: string, args: unknown[]): Promise<unknown>; subscribe?(fn: unknown): void };
 }): WorkerHarness {
   let listener: ((message: any, sender: any, sendResponse: (value: any) => void) => boolean) | null = null;
-  const tabRemovedListeners: Array<(tabId: number) => void> = [];
+  const tabRemovedListeners: Array<(tabId: number, removedInfo?: { appInitiated?: boolean }) => void> = [];
   const tabCreatedListeners: Array<(tab: { id?: number; url?: string; pendingUrl?: string }) => void> = [];
   const tabUpdatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }, tab?: Record<string, unknown>) => void> = [];
   const installedListeners: Array<(details: { reason: string }) => void> = [];
@@ -737,7 +776,7 @@ function loadWorker(options: {
         }
       },
       onRemoved: {
-        addListener(fn: (tabId: number) => void) {
+        addListener(fn: (tabId: number, removedInfo?: { appInitiated?: boolean }) => void) {
           tabRemovedListeners.push(fn);
         }
       },
@@ -811,9 +850,9 @@ function loadWorker(options: {
       for (const fn of tabCreatedListeners) fn(tab);
       for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     },
-    async closeTab(tabId: number) {
+    async closeTab(tabId: number, removedInfo: { appInitiated?: boolean } = {}) {
       knownTabs.delete(tabId);
-      for (const fn of tabRemovedListeners) fn(tabId);
+      for (const fn of tabRemovedListeners) fn(tabId, removedInfo);
       await new Promise((resolve) => setTimeout(resolve, 0));
       await new Promise((resolve) => setTimeout(resolve, 0));
     },
@@ -2761,6 +2800,173 @@ describe('active agent tab discard protection', () => {
     expect(await worker.send({ type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model', text: 'never forwarded' }, 41))
       .toEqual({ ok: true });
     expect(steps).toEqual([{ id: 'cmd-steps', client: 'doc-1', step: 'model' }]);
+    const modelSelection = { phase: 'select-effort', outcome: 'pending' };
+    expect(await worker.send({ type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection, text: 'never forwarded' }, 41))
+      .toEqual({ ok: true });
+    await vi.waitFor(() => expect(steps.at(-1)).toEqual({ id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection }));
+    await worker.send({ type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection: { pageText: 'x'.repeat(8193) } }, 41);
+    await vi.waitFor(() => expect(steps.at(-1)).toEqual({ id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic' }));
+  });
+
+  it('forwards only validated size-and-hash counts for Project composer diagnostics', async () => {
+    const posted: Record<string, unknown>[] = [];
+    const worker = loadWorker({
+      local: new FakeStorageArea(paired),
+      session: new FakeStorageArea(),
+      fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/page-note') {
+          posted.push(JSON.parse(String(init?.body || '{}')));
+          return response(200, { ok: true });
+        }
+        return response(200, { ok: true, repairs: [] });
+      })
+    });
+    await worker.createTab({ id: 42, url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
+    await worker.registerTab(42);
+    const evidence = {
+      contextDeclaredChars: 1533, contextChars: 1533, briefChars: 94000,
+      totalChars: 95568, frameChars: 35, matchingOwners: 1,
+      appDraftHashes: 2, resumeHashes: 1, totalHashes: 3,
+      contextVerified: true, marker: 'cos-context', classification: 'app-owned-prior-scope',
+      ownerScope: 'session:previous-session-0001'
+    };
+    expect(await worker.send({ type: 'page_note', note: 'project-draft-evidence',
+      stage: 'blocked', commandId: 'command-1234', evidence,
+      privateText: 'DO NOT LOG THIS' }, 42)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toEqual({ note: 'project-draft-evidence', stage: 'blocked',
+      commandId: 'command-1234', evidence });
+    expect(JSON.stringify(posted)).not.toContain('DO NOT LOG THIS');
+    expect(await worker.send({ type: 'page_note', note: 'project-draft-evidence',
+      stage: 'blocked', commandId: 'command-1234',
+      evidence: { ...evidence, ownerScope: 'my confidential instructions' } }, 42)).toEqual({ ok: false });
+    expect(posted).toHaveLength(1);
+  });
+
+  it('forwards bounded Send DOM snapshots while stripping extra private text', async () => {
+    const posted: Record<string, unknown>[] = [];
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/page-note') posted.push(JSON.parse(String(init?.body || '{}')));
+        return response(200, { ok: true, repairs: [] });
+      })
+    });
+    await worker.createTab({ id: 43, url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
+    await worker.registerTab(43);
+    const evidence = { stage: 'click-after', result: 'returned', project: true,
+      clickAt: 1794600000000, clickControl: { label: 'Enviar', testid: 'send-button', type: 'button', inForm: true },
+      hidden: false, visibility: 'visible', editorFocused: true, editorConnected: true,
+      editorLength: 96000, expectedLength: 96000, sendCandidates: 1, sendEnabled: true,
+      formPresent: true, formSubmits: 0,
+      candidates: [{ label: 'Enviar', testid: 'send-button', type: 'button', disabled: false,
+        ariaDisabled: false, inForm: true, enabled: true }], alerts: [''] };
+    expect(await worker.send({ type: 'page_note', note: 'send-dom-diagnostic',
+      commandId: 'send-command-1234', evidence: { ...evidence, privatePrompt: 'PRIVATE PROMPT' } }, 43)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0]).toEqual({ note: 'send-dom-diagnostic', commandId: 'send-command-1234', evidence });
+    expect(JSON.stringify(posted)).not.toContain('PRIVATE PROMPT');
+    expect(await worker.send({ type: 'page_note', note: 'send-dom-diagnostic',
+      commandId: 'send-command-1234', evidence: { ...evidence, candidates: [{ ...evidence.candidates[0], label: 'x'.repeat(1000) }] } }, 43)).toEqual({ ok: false });
+    expect(posted).toHaveLength(1);
+  });
+
+  it('coalesces model diagnostics without delaying a resume permit or command ACK', async () => {
+    const reports: any[] = [], critical: string[] = [], work: Promise<unknown>[] = [];
+    let release = () => {};
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      tabsGet: async () => ({ id: 41, url: 'https://chatgpt.com/' }),
+      fetch: async (input, init = {}) => {
+        const route = new URL(input).pathname, body = JSON.parse(String(init.body || '{}'));
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/commands/step' && body.step === 'model-diagnostic') {
+          reports.push(body.modelSelection);
+          if (reports.length === 1) return new Promise(resolve => { release = () => resolve(response(200, { ok: true })); });
+        }
+        if (route === '/compact' || route === '/commands/ack') critical.push(route);
+        return response(200, { ok: true, allowed: true });
+      } });
+    await worker.registerTab(41);
+    const report = (attempt: number, outcome: string, phase = 'select-effort') => worker.send({
+      type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection: { attempt, outcome, phase }
+    }, 41);
+    try {
+      work.push(report(1, 'pending'));
+      await vi.waitFor(() => expect(reports).toHaveLength(1));
+      for (let i = 0; i < 30; i++) work.push(report(1, 'pending'));
+      work.push(report(1, 'failed', 'close'), report(1, 'pending'), report(2, 'pending'),
+        report(2, 'confirmed', 'close'), report(2, 'pending'), report(1, 'failed', 'close'));
+      work.push(worker.send({ type: 'compact', token: '0123456789abcdef0123456789abcdef',
+        commandId: 'cmd-steps', client: 'doc-1', destinationAttempt: true }, 41));
+      work.push(worker.send({ type: 'ack', id: 'cmd-steps', client: 'doc-1', status: 'failed' }, 41));
+      await vi.waitFor(() => expect(critical).toEqual(['/compact', '/commands/ack']));
+      expect(reports).toHaveLength(1);
+      release();
+      await Promise.all(work);
+      await vi.waitFor(() => expect(reports).toHaveLength(2));
+      expect(reports[1]).toEqual({ attempt: 2, outcome: 'confirmed', phase: 'close' });
+    } finally { release(); await Promise.allSettled(work); }
+  });
+
+  it.each(['navigation', 'disconnect'])('discards queued model diagnostics after %s', async change => {
+    const reports: unknown[] = [];
+    let release = () => {};
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async (input, init = {}) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/commands/step') {
+          reports.push(JSON.parse(String(init.body || '{}')));
+          if (reports.length === 1) return new Promise(resolve => { release = () => resolve(response(200, { ok: true })); });
+        }
+        return response(200, { ok: true });
+      } });
+    await worker.registerTab(41);
+    const message = { type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic',
+      modelSelection: { attempt: 1, outcome: 'pending' } };
+    const first = worker.send(message, 41);
+    let queued: Promise<unknown> | undefined;
+    try {
+      await vi.waitFor(() => expect(reports).toHaveLength(1));
+      queued = worker.send({ ...message, modelSelection: { attempt: 1, outcome: 'failed' } }, 41);
+      expect(await queued).toEqual({ ok: true });
+      if (change === 'navigation') {
+        await worker.registerTab(41, 'replacement-document');
+        expect(await worker.send(message, 41, 'document-41-0')).toMatchObject({ ok: false, error: 'stale_document' });
+      } else await worker.sendPopup({ type: 'unpair' });
+      release();
+      await first;
+      // A following critical request settles after the already-released diagnostic continuation.
+      await worker.send({ type: 'command_step', id: 'cmd-other', client: 'doc-2', step: 'model' }, 42);
+      expect(reports.filter((entry: any) => entry.id === 'cmd-steps')).toHaveLength(1);
+    } finally { release(); await Promise.allSettled([first, ...(queued ? [queued] : [])]); }
+  });
+
+  it('rechecks a model diagnostic document after asynchronous bridge discovery', async () => {
+    const reports: unknown[] = [];
+    let release: (() => void) | undefined;
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async (input, init = {}) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return new Promise(resolve => {
+          release = () => resolve(response(200, { app: 'chat-on-steroids', paired: true }));
+        });
+        if (route === '/commands/step') reports.push(JSON.parse(String(init.body || '{}')));
+        return response(200, { ok: true });
+      } });
+    await worker.registerTab(41);
+    try {
+      expect(await worker.send({ type: 'command_step', id: 'cmd-stale', client: 'doc-1', step: 'model-diagnostic',
+        modelSelection: { attempt: 1, outcome: 'pending' } }, 41)).toEqual({ ok: true });
+      await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+      await worker.registerTab(41, 'replacement-document');
+      release!();
+      await worker.send({ type: 'command_step', id: 'cmd-current', client: 'doc-2', step: 'model' }, 42);
+      expect(reports).toEqual([{ id: 'cmd-current', client: 'doc-2', step: 'model' }]);
+    } finally { release?.(); }
   });
 
   it('protects a newly created input tab until its conversation binds', async () => {
@@ -2790,6 +2996,25 @@ describe('active agent tab discard protection', () => {
     await worker.fireAlarm();
     expect(worker.tabsUpdate).not.toHaveBeenCalledWith(99, { autoDiscardable: true });
     expect(session.data.discardProtectedTabs).toEqual({ '99': true });
+  });
+  it('reports a host page-cap close as automatic, while an ordinary user close stays manual', async () => {
+    const conversationId = 'ffffffff-1111-4222-8333-444444444445';
+    const closes: Array<{ conversationId: string; manual: boolean }> = [];
+    const worker = loadWorker({
+      local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async (input: string, init: Record<string, unknown> = {}) => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/closed') { closes.push(JSON.parse(String(init.body))); return response(200, { ok: true }); }
+        return response(200, { ok: true, repairs: [] });
+      }
+    });
+    await worker.send({ type: 'bind', conversationId }, 99);
+    await worker.closeTab(99, { appInitiated: true });
+    await vi.waitFor(() => expect(closes).toEqual([{ conversationId, manual: false }]));
+    await worker.send({ type: 'bind', conversationId }, 100);
+    await worker.closeTab(100);
+    await vi.waitFor(() => expect(closes.at(-1)).toEqual({ conversationId, manual: true }));
   });
 });
 
@@ -3593,11 +3818,13 @@ describe('worker settings authority', () => {
     const commandId = 'cmd-successor', client = 'run-successor-document';
     await worker.send({ type: 'compact', token, commandId, client, destinationAttempt: true }, 46);
     await worker.send({ type: 'compact', token, commandId, client, destinationDispatch: true }, 46);
+    await worker.send({ type: 'compact', token, commandId, client, destinationPreClick: true }, 46);
     await worker.send({ type: 'compact', token, commandId, client, destinationLost: true }, 46);
 
     expect(posted).toEqual([
       expect.objectContaining({ token, commandId, client, destinationAttempt: true }),
       expect.objectContaining({ token, commandId, client, destinationDispatch: true }),
+      expect.objectContaining({ token, commandId, client, destinationPreClick: true }),
       expect.objectContaining({ token, commandId, client, destinationLost: true })
     ]);
   });
@@ -3699,9 +3926,48 @@ describe('extension command delivery', () => {
     // The page identifies itself, because a command belongs to one page: a second tab on
     // the same marker is a different claimant and the app refuses it.
     expect(bodies).toEqual([
-      { id: 'cmd-1', client: 'page-1' },
-      { id: 'cmd-gone', client: 'page-1' }
+      { id: 'cmd-1', client: 'page-1', nativeDeliveryAck: true },
+      { id: 'cmd-gone', client: 'page-1', nativeDeliveryAck: true }
     ]);
+  });
+
+  it('never forwards a pending native command to the page when acceptance loses its binding', async () => {
+    const seen: string[] = [];
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async input => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        seen.push(route);
+        if (route === '/commands/redeem') return response(200, {
+          command: { id: 'wake-1', text: 'secret bootstrap' }, nativeDeliveryPending: true
+        });
+        if (route === '/commands/accept') return response(409, { error: 'slot_browser_unverified' });
+        return response(404, {});
+      }
+    });
+    const result = await worker.send({ type: 'redeem', id: 'wake-1', client: 'page-A' });
+    expect(seen.filter(route => route.startsWith('/commands/'))).toEqual(['/commands/redeem', '/commands/accept']);
+    expect(result).toMatchObject({ ok: true, command: null, gone: true });
+    expect(JSON.stringify(result)).not.toContain('secret bootstrap');
+  });
+
+  it('releases native bootstrap text only after the current worker has durably accepted it', async () => {
+    const seen: string[] = [];
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async input => {
+        const route = new URL(input).pathname;
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        seen.push(route);
+        if (route === '/commands/redeem') return response(200, {
+          command: { id: 'wake-2', text: 'accepted bootstrap' }, nativeDeliveryPending: true
+        });
+        if (route === '/commands/accept') return response(200, { ok: true });
+        return response(404, {});
+      }
+    });
+    const result = await worker.send({ type: 'redeem', id: 'wake-2', client: 'page-A' });
+    expect(seen.filter(route => route.startsWith('/commands/'))).toEqual(['/commands/redeem', '/commands/accept']);
+    expect(result).toMatchObject({ ok: true, command: { id: 'wake-2', text: 'accepted bootstrap' } });
   });
 
   it('never redeems a command this browser already delivered', async () => {
@@ -3956,7 +4222,7 @@ describe('extension command delivery', () => {
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       paths.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: 14, paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: true });
       if (url.pathname === '/pair') return response(200, { token: 'fresh-start-token' });
       return response(200, {});
     });
@@ -3970,7 +4236,7 @@ describe('extension command delivery', () => {
     const session = new FakeStorageArea();
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: 14, paired: false });
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: false });
       if (url.pathname === '/pair') return response(200, { token: 'unwanted-token' });
       return response(200, {});
     });
@@ -6581,11 +6847,12 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
   expect(remove).toHaveBeenCalledTimes(scenario === 'idle' ? 1 : 0);
 });
 
-it.each(['active', 'pinned', 'draft', 'navigation', 'aba', 'rejected-removal', 'safe', 'worker-loop-breaker', 'worker-loop-pinned-breaker'])(
+it.each(['active', 'pinned', 'draft', 'navigation', 'aba', 'rejected-removal', 'safe', 'worker-loop-breaker', 'worker-loop-pinned-breaker', 'recent-read-never'])(
   'requires a safe exact document before provider-archived tab removal: %s', async scenario => {
     const id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const tab = { id: 71, url: `https://chatgpt.com/c/${id}`, active: scenario === 'active' || scenario === 'worker-loop-breaker',
-      pinned: scenario === 'pinned' || scenario === 'worker-loop-pinned-breaker', lastAccessed: Date.now() - 3_600_000 };
+      pinned: scenario === 'pinned' || scenario === 'worker-loop-pinned-breaker',
+      lastAccessed: scenario === 'recent-read-never' ? Date.now() - 1_000 : Date.now() - 3_600_000 };
     let epoch = 0;
     const remove = vi.fn(async () => { if (scenario === 'rejected-removal') throw Error('Chrome refused'); });
     const stage = vi.fn(async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }));
@@ -6603,9 +6870,11 @@ it.each(['active', 'pinned', 'draft', 'navigation', 'aba', 'rejected-removal', '
       tabReply: async () => { if (scenario === 'navigation') epoch++; if (scenario === 'aba') epoch += 2; return { safe: scenario !== 'draft', conversationId: id, navigationEpoch: 0 }; },
       chrome: { tabs: { get: async () => tab, remove } }
     });
-    await prune([tab], { managedConversations: [id], retiredConversations: [id],
-      closureReasons: { [id]: scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker' ? 'worker-loop-breaker' : 'archived' }, tabCloseEpochs: { [id]: 0 } }, new Set(), new Set([id]));
-    const closes = scenario === 'safe' || scenario === 'rejected-removal' || scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker';
+    await prune([tab], { managedConversations: [id], retiredConversations: scenario === 'recent-read-never' ? [] : [id],
+      idleCloseAfterMs: scenario === 'recent-read-never' ? 0 : 1_800_000,
+      closureReasons: { [id]: scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker' ? 'worker-loop-breaker'
+        : scenario === 'recent-read-never' ? 'idle' : 'archived' }, tabCloseEpochs: { [id]: 0 } }, new Set(), new Set([id]));
+    const closes = scenario === 'safe' || scenario === 'rejected-removal';
     expect(remove).toHaveBeenCalledTimes(closes ? 1 : 0);
     expect(stage).toHaveBeenCalledTimes(closes ? 1 : 0);
     expect(finish).toHaveBeenCalledTimes(closes ? 1 : 0);
@@ -7117,7 +7386,7 @@ describe('discovery finds the app instance this browser paired with', () => {
   it('keeps a CoS browser copy off an older installed app that reports no instance (measured 2026-10-21)', async () => {
     // The installed 2.1.43.1 on 8765 reports no instance; `npm run dev` beside it is on 8766.
     const { fetch, pairs, authorized } = apps({ 8765: {}, 8766: { instance: DEV } });
-    const cosWorker = { call: vi.fn(async () => DEV), subscribe: () => undefined };
+    const cosWorker = { call: vi.fn(async (name: string) => name === 'app.slotBinding' ? 'p'.repeat(43) : DEV), subscribe: () => undefined };
     const local = new FakeStorageArea({ port: 8765, token: 'token-8765' });
     const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
     expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766, paired: true });
@@ -7159,6 +7428,7 @@ describe('discovery finds the app instance this browser paired with', () => {
     const { fetch, pairs, authorized } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
     const cosWorker = { call: vi.fn(async (name: string) => {
       if (name === 'app.bridgeInstance') return PROD;
+      if (name === 'app.slotBinding') return 'p'.repeat(43);
       throw new Error(`${name} is not available in the CoS browser.`);
     }), subscribe: () => undefined };
     // Mis-paired by an earlier build: it held the dev app's port and token.
@@ -7176,12 +7446,47 @@ describe('discovery finds the app instance this browser paired with', () => {
 
   it('pairs a fresh CoS browser copy with its own app although another answers first', async () => {
     const { fetch, pairs } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const cosWorker = { call: vi.fn(async () => PROD), subscribe: () => undefined };
+    const cosWorker = { call: vi.fn(async (name: string) => name === 'app.slotBinding' ? 'p'.repeat(43) : PROD), subscribe: () => undefined };
     const local = new FakeStorageArea();
     const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
     expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766, paired: true });
     expect(pairs).toEqual([8766]);
     expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
+  });
+
+  it('retries the first native Slot binding before any loopback discovery or pairing', async () => {
+    const proof = 'p'.repeat(43);
+    const cosWorker = { call: vi.fn()
+      .mockRejectedValueOnce(new Error('No handler registered for cos-browser:api'))
+      .mockResolvedValueOnce(proof)
+      .mockResolvedValue(PROD), subscribe: () => undefined };
+    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetch = vi.fn(async (input: string, init: Record<string, any> = {}) => {
+      requests.push({ url: input, headers: init.headers ?? {} });
+      const url = new URL(input);
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', instance: PROD, paired: false });
+      if (url.pathname === '/pair') return response(200, { token: 'slot-2-token', instance: PROD });
+      return response(404, {});
+    });
+    const local = new FakeStorageArea();
+    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
+    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, paired: true, port: 8765 });
+    expect(cosWorker.call.mock.calls.slice(0, 2)).toEqual([
+      ['app.slotBinding', [expect.stringMatching(/^[a-f0-9]{32}$/)]],
+      ['app.slotBinding', [expect.stringMatching(/^[a-f0-9]{32}$/)]]
+    ]);
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests.every(row => row.headers['x-extension-slot-proof'] === proof)).toBe(true);
+    expect(requests.every(row => row.headers['x-extension-host'] === 'cos')).toBe(true);
+  });
+
+  it('does not discover or pair when the native Slot binding never succeeds', async () => {
+    const cosWorker = { call: vi.fn(async () => null), subscribe: () => undefined };
+    const fetch = vi.fn(async () => response(200, { app: 'chat-on-steroids', instance: PROD, paired: false }));
+    const worker = loadWorker({ local: new FakeStorageArea(), session: new FakeStorageArea(), fetch, cosWorker });
+    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ ok: false, error: expect.stringContaining('Native slot binding failed') });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(cosWorker.call).toHaveBeenCalledTimes(5);
   });
 });
 

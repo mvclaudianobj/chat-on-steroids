@@ -18,15 +18,10 @@ import {
  * enforce it, so nothing claims that it does.
  */
 export const ASK_USER_TO_RUN_DESCRIPTION =
-  'Hands one step to the person when it needs them: a sign-in, hardware, an administrator prompt, an app you cannot operate, ' +
-  'or a command they must run in their own terminal. Records the exact command, folder, purpose and expected files in the user’s app ' +
-  'and returns an id at once; it runs nothing, and the app never runs it. Never use it for an action you declined, ' +
-  'or that was refused or blocked for safety reasons. Continue with work that does not depend on the step, ' +
-  'then check with user_request_status. Only the person marks it done.';
+  'Records a user-operated step in the app, such as sign-in, hardware interaction, an administrator prompt, an unavailable application or a terminal command. The record contains the exact command, folder, purpose and expected files, and returns an id. The app does not execute the command; the person marks the step done or skipped.';
 
 export const USER_REQUEST_STATUS_DESCRIPTION =
-  'Says whether the person marked a step from ask_user_to_run done or skipped, and which of its expected files exist now ' +
-  '(size and time only; nothing is read). A skipped step did not happen: do not assume its result.';
+  'Returns whether a step recorded by ask_user_to_run is open, done or skipped, along with the existence, size and modification time of its expected files. File contents are not read. A skipped step is recorded as not performed.';
 
 function foundLine(found: UserRequestFound[]): string {
   if (!found.length) return '';

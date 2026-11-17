@@ -82,6 +82,21 @@ it('activates the right neighbour of a closed active tab, else the left one, and
   expect(tabs.window(window)).toBeNull();
 });
 
+it('marks a page-cap retirement as app-initiated, not a user departure', () => {
+  const { tabs, events } = model();
+  const window = tabs.createWindow();
+  tabs.addTab(91, window, { url: 'https://chatgpt.com/c/quiet', active: true });
+  events.length = 0;
+  tabs.removeTab(91, true);
+  expect(events[0]).toEqual({ name: 'tabs.onRemoved', args: [91, { windowId: window, isWindowClosing: false, appInitiated: true }] });
+  const ordinary = model();
+  const otherWindow = ordinary.tabs.createWindow();
+  ordinary.tabs.addTab(92, otherWindow, { url: 'https://chatgpt.com/c/user', active: true });
+  ordinary.events.length = 0;
+  ordinary.tabs.removeTab(92);
+  expect(ordinary.events[0]).toEqual({ name: 'tabs.onRemoved', args: [92, { windowId: otherWindow, isWindowClosing: false }] });
+});
+
 it('closes every tab of a closing window as part of that window', () => {
   const { tabs, events } = model();
   const window = tabs.createWindow();

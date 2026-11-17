@@ -56,7 +56,7 @@ export type ModelEvent =
   | { name: 'tabs.onMoved'; args: [number, { windowId: number; fromIndex: number; toIndex: number }] }
   | { name: 'tabs.onDetached'; args: [number, { oldWindowId: number; oldPosition: number }] }
   | { name: 'tabs.onAttached'; args: [number, { newWindowId: number; newPosition: number }] }
-  | { name: 'tabs.onRemoved'; args: [number, { windowId: number; isWindowClosing: boolean }] }
+  | { name: 'tabs.onRemoved'; args: [number, { windowId: number; isWindowClosing: boolean; appInitiated?: true }] }
   | { name: 'windows.onCreated'; args: [ChromeWindow] }
   | { name: 'windows.onRemoved'; args: [number] }
   | { name: 'windows.onFocusChanged'; args: [number] };
@@ -317,22 +317,22 @@ export class TabModel {
   }
 
   /** The tab is gone (closed by the user, the extension or its page). Its empty window closes. */
-  removeTab(id: number): void {
+  removeTab(id: number, appInitiated = false): void {
     const tab = this.tabs.get(id);
     if (!tab) return;
     const windowId = tab.windowId;
-    this.detach(id, false);
+    this.detach(id, false, appInitiated);
     if (this.windows.get(windowId)?.tabs.length === 0) this.dropWindow(windowId);
   }
 
-  private detach(id: number, isWindowClosing: boolean): void {
+  private detach(id: number, isWindowClosing: boolean, appInitiated = false): void {
     const tab = this.tabs.get(id)!;
     const window = this.windows.get(tab.windowId)!;
     const index = window.tabs.indexOf(id);
     window.tabs.splice(index, 1);
     this.tabs.delete(id);
     // `onRemoved` reports the removal before the next tab becomes active, as Chrome does.
-    this.emit({ name: 'tabs.onRemoved', args: [id, { windowId: window.id, isWindowClosing }] });
+    this.emit({ name: 'tabs.onRemoved', args: [id, { windowId: window.id, isWindowClosing, ...(appInitiated ? { appInitiated: true as const } : {}) }] });
     if (tab.active && !isWindowClosing) this.activateNeighbour(window, index);
   }
 

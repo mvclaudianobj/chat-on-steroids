@@ -47,6 +47,14 @@ const invoke=async(payload:unknown,eventOverride:unknown=event)=>{
   if(!native.handler)throw new Error('Unregistered company handler');
   return native.handler(eventOverride,payload);
 };
+it('rejects the obsolete direct bindChat IPC without opening native consent', async () => {
+  native.prompts=[];
+  const result = await invoke({ action: 'bindChat', payload: {
+    principal: 'marks-coo', sessionId: '11111111-1111-4111-8111-111111111111'
+  } });
+  expect(result.ok).toBe(false);
+  expect(native.prompts).toEqual([]);
+});
 beforeAll(()=>registerCompanyIpc(()=>window as never));
 beforeEach(async()=>{
   home=await mkdtemp(path.join(os.tmpdir(),'company-live-ipc-'));
@@ -187,7 +195,8 @@ it('asks explicit native consent for durable grants but denies unproven broker c
   expect(native.prompts).toEqual([]); // No native prompt for an unattested broker identity.
   expect((await readLocalCompanyGrants()).grants).toEqual([]);
   expect((await invoke({ action: 'localGrants' })).ok).toBe(true);
-  expect((await invoke({ action: 'localGrantRevoke', payload: { id: request.payload.requestId } })).data).toBe(false);
+  expect(await invoke({ action: 'localGrantRevoke', payload: { id: request.payload.requestId } }))
+    .toMatchObject({ ok: false, error: 'Unknown local grant ID' });
 });
 
 it('does not restore a revoked worker grant from consent already pending in a native dialog', async () => {
@@ -216,7 +225,16 @@ it('does not restore a revoked worker grant from consent already pending in a na
     const pending=invoke({action:'localGrantRequest',payload:{...payload,scope:'company-local-triage',
       requestId:'44444444-4444-4444-8444-444444444444'}});
     await opened;
-    expect(await invoke({action:'localGrantRevoke',payload:{id}})).toMatchObject({ok:true,data:true});
+    const [revokedA, revokedB] = await Promise.all([
+      invoke({action:'localGrantRevoke',payload:{id}}),
+      invoke({action:'localGrantRevoke',payload:{id}})
+    ]);
+    expect([revokedA, revokedB]).toEqual([
+      expect.objectContaining({ok:true,data:true}),
+      expect.objectContaining({ok:true,data:true})
+    ]);
+    expect((await readLocalCompanyGrants()).audit.filter(row =>
+      row.action === 'revoke' && row.reason === id)).toHaveLength(1);
     expect((await readLocalCompanyGrants()).grants).toHaveLength(0);
     release({response:1});
     const stale=await pending;

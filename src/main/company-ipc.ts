@@ -5,7 +5,6 @@ import { requireMarksFeature } from './platform.js';
 import { z } from 'zod';
 import { companyRoleSchema, companyRoleAssignmentSchema, companyRolePromptSchema, companyPresenceSchema, companySeatSchema, companyStateNameSchema, companyMeetingKindSchema, companyChiefSchema, companyDelegationScopeSchema, companyChiefTitleSchema, cooHostApprovalTermSchema, cooRiskCategoriesSchema, cooHostApprovalModeSchema, companyChangePrincipals, companyDisplayAliasSchema } from '../shared/company.js';
 import { reconcileCompanyChats, companyChatSuggestions, companyChatCandidates, companySeatCandidates } from './company-live.js';
-import { getSession } from './session/store.js';
 import { indexedSessions } from './session/store.js';
 import { listProjects } from './projects.js';
 import { activateRealCompany, restoreDemoCompany, mutateCompany as persistCompanyMutation, onCompanySaved, getCompany } from './company-store.js';
@@ -20,6 +19,7 @@ import { cooHostApprover, sweepCooHostApprovals } from './company-coo-approval.j
 import { mainText } from './main-texts.js';
 import { companyLocalConsentCopy, localGrantDecision, readLocalCompanyGrants, recordLocalCompanyRequest, revokeLocalCompanyGrant, verifyLocalCompanyGrant, companyLocalSubjectSchema,
   type CompanyLocalAttestation } from './company-local-grants.js';
+import { companyChatSourceEligible } from './company-chat-link-eligibility.js';
 import { attestCompanyLocalSubject } from './company-local-attestation.js';
 import { approvalBlanketWaitingCount, companyApprovalBlankets, grantCompanyApprovalBlankets, grantCompanyProjectBlanket, revokeCompanyApprovalBlanket } from './approval-blanket.js';
 import { approvalDecisionSummary, copyableApprovalCardDiagnostics } from './approval-card-diagnostics.js';
@@ -28,6 +28,8 @@ import { approvalNoticeStatus, unsilenceApprovalNotices } from './approval-notic
 export const companyIpcSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('get') }).strict(),
   z.object({ action: z.literal('resumeSeatOffers') }).strict(),
+  z.object({ action: z.literal('staleRescueOffers') }).strict(),
+  z.object({ action: z.literal('migratedArchiveOffers') }).strict(),
   z.object({ action: z.literal('resumeSeatContext'), sessionId: z.string().uuid() }).strict(),
   z.object({ action: z.literal('approvalBlanketCompanyList') }).strict(),
   z.object({ action: z.literal('approvalCardsCopy') }).strict(),
@@ -37,8 +39,6 @@ export const companyIpcSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('approvalBlanketCompanyGrant') }).strict(),
   z.object({ action: z.literal('approvalBlanketProjectGrant') }).strict(),
   z.object({ action: z.literal('approvalBlanketCompanyRevoke'), payload: z.object({ id: z.string().uuid() }).strict() }).strict(),
-  z.object({action:z.literal('bindChat'),payload:z.object({principal:companyChiefSchema,
-    sessionId:z.string().regex(/^[0-9a-z-]{8,64}$/).nullable()}).strict()}).strict(),
   z.object({action:z.literal('confirmChatBindings'),payload:z.object({entries:z.array(z.object({seat:companySeatSchema,sessionId:z.string().min(8).max(80),conversationId:z.string().min(1).max(160)}).strict()).min(1).max(99)}).strict()}).strict(),
   z.object({action:z.literal('revokeConfirmedChatBinding'),payload:z.object({seat:companySeatSchema}).strict()}).strict(),
   z.object({ action: z.literal('roleAssignment'), payload: z.object({ role: companyRoleSchema, assignment: companyRoleAssignmentSchema }).strict() }).strict(),
@@ -109,11 +109,15 @@ export function registerCompanyIpc(
     const parsed = companyIpcSchema.safeParse(payload);
     if (!parsed.success) return { ok: false, error: 'Invalid company request' };
     try {
-      if (!['view', 'status', 'get', 'resumeSeatOffers', 'resumeSeatContext', 'localGrants', 'localGrantRevoke'].includes(parsed.data.action)) requireMarksFeature('company');
+      if (!['view', 'status', 'get', 'resumeSeatOffers', 'staleRescueOffers', 'migratedArchiveOffers', 'resumeSeatContext', 'localGrants', 'localGrantRevoke'].includes(parsed.data.action)) requireMarksFeature('company');
       if (parsed.data.action === 'authorize' || parsed.data.action === 'report' || parsed.data.action === 'confirm' || parsed.data.action === 'attendance') return { ok: false, error: 'Broker/COO identity and evidence verification are not yet connected; operation refused' };
       const request = parsed.data;
       if (request.action === 'resumeSeatOffers') return { ok: true, data:
         await (await import('./resume-newchat-fallback.js')).listResumeSeatTransferOffers() };
+      if (request.action === 'staleRescueOffers') return { ok: true, data:
+        await (await import('./resume-newchat-fallback.js')).listStaleUnprovenRescueOffers() };
+      if (request.action === 'migratedArchiveOffers') return { ok: true, data:
+        await (await import('./migrated-archive.js')).listMigratedArchiveOffers() };
       if (request.action === 'resumeSeatContext') return { ok: true, data:
         await (await import('./resume-newchat-fallback.js')).untransferredResumeSeatContext(request.sessionId) };
       if(request.action==='confirmChatBindings' || request.action==='revokeConfirmedChatBinding'){
@@ -133,7 +137,7 @@ export function registerCompanyIpc(
         // Opening the native dialog fixes the candidate catalog. A newly titled session
         // during consent makes the previously displayed choice stale, even without a chat id.
         const candidateChanged=(before:typeof currentSessions,after:typeof currentSessions,seat:string)=>{
-          const named=(rows:typeof currentSessions)=>rows.filter(s=>s.origin?.kind!=='helper'&&
+          const named=(rows:typeof currentSessions)=>rows.filter(s=>companyChatSourceEligible(s)&&
             s.title.toLowerCase().startsWith(`${seat.toLowerCase()} — [`));
           const old=new Map(named(before).map(s=>[s.id,s]));
           return named(after).some(s=>!old.has(s.id)||old.get(s.id)!.title!==s.title||
@@ -200,8 +204,6 @@ export function registerCompanyIpc(
         requireMarkspanelAccess();
         await cooHostApprover().revoke('CEO changed the COO appointment or availability window');
       }
-      if(request.action==='bindChat' && request.payload.sessionId && !await getSession(request.payload.sessionId))
-        return {ok:false,error:'Session not found'};
       if (request.action === 'approvalBlanketCompanyList') {
         const state = await companyApprovalBlankets();
         const waiting = await approvalBlanketWaitingCount();
@@ -288,7 +290,13 @@ export function registerCompanyIpc(
             'External broker does not provide locally attested Company identity. Local grants are disabled.'
         } } };
       }
-      if (request.action === 'localGrantRevoke') return { ok: true, data: await revokeLocalCompanyGrant(request.payload.id) };
+      if (request.action === 'localGrantRevoke') {
+        // An unknown UUID is not a successful revocation. Concurrent requests
+        // for one live grant share the single audited backend transaction.
+        const removed = await revokeLocalCompanyGrant(request.payload.id);
+        return removed ? { ok: true, data: true } :
+          { ok: false, error: 'Unknown local grant ID' };
+      }
       if (request.action === 'localGrantRequest') {
         const proof = await resolveLocalAttestation(request.payload.subject);
         if (!proof || proof.local !== true || proof.verified !== true ||

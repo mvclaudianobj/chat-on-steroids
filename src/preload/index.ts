@@ -3,7 +3,8 @@ import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import type { DesktopAskPending } from '../shared/desktop-ask.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
 import type { ApprovalCardView } from '../shared/approval-wait.js';
-import type { ApprovalBlanketGrant, ApprovalBlanketScope } from '../main/approval-blanket.js';
+import type { ApprovalRereadResult } from '../main/approval-reread.js';
+import type { ApprovalBlanketGrant } from '../main/approval-blanket.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -62,6 +63,488 @@ type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
 const call = <T>(channel: string, payload?: unknown): Promise<Reply<T>> =>
   ipcRenderer.invoke(channel, payload) as Promise<Reply<T>>;
 
+// Runtime commands are invoked only by the isolated preload after an actual
+// click. No generic Slot transport mutation is exposed in AppApi.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-runtime-action]');
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const action = button.dataset.slotRuntimeAction;
+  if (action !== 'connect' && action !== 'disconnect' && action !== 'test') return;
+  const slot = Number(button.closest<HTMLElement>('[data-slot-card]')?.dataset.slotCard ??
+    button.dataset.slotRuntimeSlot);
+  if (slot !== 1 && slot !== 2 && slot !== 3) return;
+  button.disabled = true;
+  void (async () => {
+    let detail: { slot: number; action: string; ok: boolean; error: string | null; state: unknown } =
+      { slot, action, ok: false, error: 'Slot operation unavailable', state: null };
+    try {
+      const reply = await ipcRenderer.invoke(`slots:${action}`, { slot }) as Reply<unknown>;
+      if (reply?.ok) detail = { ...detail, ok: true, error: null, state: reply.data };
+      else if (reply && !reply.ok && typeof reply.error === 'string') detail = { ...detail, error: reply.error };
+    } catch { /* No transport internals cross into the renderer. */ }
+    finally {
+      if (button.isConnected) button.disabled = false;
+      document.dispatchEvent(new window.CustomEvent('slots:runtime-result', { detail }));
+    }
+  })();
+}, true);
+if (typeof document !== 'undefined') ipcRenderer.on('slots:runtime-changed', (_event, detail: unknown) => {
+  document.dispatchEvent(new window.CustomEvent('slots:runtime-changed', { detail }));
+});
+if (typeof document !== 'undefined') ipcRenderer.on('slots:browser-changed', (_event, detail: unknown) => {
+  document.dispatchEvent(new window.CustomEvent('slots:browser-changed', { detail }));
+});
+
+// F3: only an actual click in this isolated preload can reach the private
+// main-process Setup/key mutation channels. AppApi deliberately exposes neither.
+// Never put API key contents in a CustomEvent, diagnostic or renderer callback.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('button');
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  let payload: { action: string; id?: string; name?: string } | null = null;
+  if (button.matches('#setupProfileMenu button[data-profile-id]')) {
+    payload = { action: 'select', id: button.dataset.profileId };
+  } else if (button.matches('#setupProfileMenu button[data-remove-profile-id]')) {
+    payload = { action: 'remove', id: button.dataset.removeProfileId };
+  } else if (button.matches('#setupProfileForm button[type="submit"]')) {
+    const form = button.closest('#setupProfileForm');
+    const input = form?.querySelector<HTMLInputElement>('#setupProfileName');
+    payload = { action: 'add', name: input?.value.trim() };
+  }
+  if (!payload || (payload.action !== 'add' && !payload.id) ||
+      (payload.action === 'add' && !payload.name)) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  button.disabled = true;
+  const action = payload.action;
+  void ipcRenderer.invoke('setup:profile:trusted-click', payload)
+    .then((reply: Reply<AppState>) => document.dispatchEvent(new CustomEvent('setup:profile:trusted-result', {
+      detail: { action, ok: reply.ok, state: reply.ok ? reply.data : null,
+        error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new CustomEvent('setup:profile:trusted-result', {
+      detail: { action, ok: false, state: null, error: 'Setup profile change refused' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+let legacySetupKeyBusy = false;
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('#saveApiKey, #removeApiKey');
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]') ||
+      legacySetupKeyBusy) return;
+  const owner = document.getElementById('setupProfile')?.dataset.setupOwner;
+  const input = document.querySelector<HTMLInputElement>('#apiKey');
+  if (!owner || !input || (button.id === 'saveApiKey' && !input.value)) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  const value = button.id === 'saveApiKey' ? input.value : '';
+  legacySetupKeyBusy = true;
+  button.disabled = true;
+  void ipcRenderer.invoke('secret:setup:trusted-click', { profileId: owner, value })
+    .then((reply: Reply<AppState>) => {
+      const draftUnchanged = input.isConnected && input.value === value;
+      if (reply.ok && draftUnchanged) input.value = '';
+      document.dispatchEvent(new CustomEvent('secret:setup:trusted-result', {
+        detail: { ok: reply.ok, state: null,
+          error: reply.ok ? null : reply.error, removed: !value,
+          profileId: owner, draftUnchanged }
+      }));
+    })
+    .catch(() => document.dispatchEvent(new CustomEvent('secret:setup:trusted-result', {
+      detail: { ok: false, state: null, error: 'Setup key change refused',
+        removed: !value, profileId: owner }
+    })))
+    .finally(() => {
+      legacySetupKeyBusy = false;
+      if (button.isConnected) button.disabled = false;
+    });
+}, true);
+
+// A genuine Connect click can save a still-typed Slot 1 key before opening
+// its tunnel. The renderer only supplies a promise for *non-secret* Setup
+// settings persistence; it never receives the key or a way to call this IPC.
+// The verified main/CEO dialog remains mandatory, including on first Connect.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('#wizConnect, #connectionPopoverToggle');
+  if (!button || !button.isConnected || button.hidden || button.disabled || button.closest('[hidden]') ||
+      button.dataset.connectionRunning === 'true' ||
+      button.dataset.setupConnectKeyBusy === 'true' || legacySetupKeyBusy) return;
+  const input = document.querySelector<HTMLInputElement>('#apiKey');
+  const profileId = document.getElementById('setupProfile')?.dataset.setupOwner;
+  if (!input?.value || input.disabled || !profileId) return;
+  const value = input.value;
+  const gate: { ready: Promise<boolean> | null } = { ready: null };
+  document.dispatchEvent(new CustomEvent('setup:connect:prepare', { detail: gate }));
+  if (!gate.ready) return; // Never authorize a key write without an owning Setup UI.
+  event.preventDefault(); event.stopImmediatePropagation();
+  legacySetupKeyBusy = true;
+  button.dataset.setupConnectKeyBusy = 'true';
+  button.disabled = true;
+  void gate.ready.then(async ready => {
+    if (!ready || !input.isConnected || input.disabled ||
+        document.getElementById('setupProfile')?.dataset.setupOwner !== profileId ||
+        input.value !== value) return;
+    const reply = await ipcRenderer.invoke('secret:setup:trusted-click', { profileId, value }) as Reply<AppState>;
+    const draftUnchanged = input.isConnected && input.value === value;
+    if (reply.ok && draftUnchanged) input.value = '';
+    document.dispatchEvent(new CustomEvent('secret:setup:trusted-result', {
+      detail: { ok: reply.ok, state: null,
+        error: reply.ok ? null : reply.error, removed: false, profileId,
+        draftUnchanged }
+    }));
+    // The continuation of the real user gesture is private to this preload.
+    // The public CustomEvent only repaints the renderer; it never grants
+    // authority or asks the renderer to call api.connect().
+    if (!reply.ok || document.getElementById('setupProfile')?.dataset.setupOwner !== profileId) return;
+    if (!draftUnchanged) {
+      document.dispatchEvent(new CustomEvent('setup:connect:verified-result', {
+        detail: { ok: false, error: 'API key draft changed during save; confirm the new value before connecting.' }
+      }));
+      return;
+    }
+    const connected = await ipcRenderer.invoke('connection:connect') as Reply<AppState>;
+    document.dispatchEvent(new CustomEvent('setup:connect:verified-result', {
+      detail: { ok: connected.ok, error: connected.ok ? null : connected.error }
+    }));
+  }).catch(() => document.dispatchEvent(new CustomEvent('secret:setup:trusted-result', {
+    detail: { ok: false, state: null, error: 'Setup key change refused', removed: false, profileId }
+  }))).finally(() => {
+    legacySetupKeyBusy = false;
+    delete button.dataset.setupConnectKeyBusy;
+    if (button.isConnected) button.disabled = false;
+  });
+}, true);
+
+// Separate CEO-only witness for the Slot 2/3 wizard. No generic AppApi mutation
+// or Slot 1 fallback; the value is transient and never mirrored to renderer.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('[data-slot-setup-key-save], [data-slot-setup-key-remove]');
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const wizard = button.closest<HTMLElement>('[data-slot-wizard]');
+  const keyArea = button.closest<HTMLElement>('.slot-setup-key');
+  if (!keyArea || keyArea.dataset.slotVaultBusy === 'true') return;
+  const slot = Number(wizard?.dataset.slotWizard);
+  const profileId = wizard?.dataset.setupProfileId;
+  const input = wizard?.querySelector<HTMLInputElement>('[data-slot-setup-key-input]');
+  if ((slot !== 2 && slot !== 3) || !profileId || !input || input.disabled) return;
+  const originalDraft = input.value;
+  const value = button.dataset.slotSetupKeyRemove !== undefined ? '' : originalDraft;
+  if (!value && button.dataset.slotSetupKeySave !== undefined) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  keyArea.dataset.slotVaultBusy = 'true';
+  button.disabled = true;
+  void ipcRenderer.invoke('slots:setupKey:trusted-click', { slot, profileId, value })
+    .then((reply: Reply<{slot:number;profileId:string;saved:boolean}>) => {
+      if (reply.ok && input.isConnected && input.value === originalDraft) input.value = '';
+      document.dispatchEvent(new window.CustomEvent('slots:setup-key-result', {
+        detail: { slot, profileId, ok: reply.ok, saved: reply.ok ? reply.data.saved : null,
+          error: reply.ok ? null : reply.error }
+      }));
+    })
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:setup-key-result', {
+      detail: { slot, profileId, ok: false, saved: null, error: 'Slot Setup unavailable' }
+    })))
+    .finally(() => {
+      delete keyArea.dataset.slotVaultBusy;
+      if (button.isConnected) button.disabled = false;
+    });
+}, true);
+
+// Three independent CEO gesture witnesses. None exposes a mutation through AppApi;
+// a synthetic renderer click does not satisfy isTrusted.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>('[data-slot-plugin-secret-save], [data-slot-plugin-secret-remove]');
+  if (!button || !button.isConnected || button.hidden || button.disabled || button.closest('[hidden]')) return;
+  const wizard=button.closest<HTMLElement>('[data-slot-wizard]');
+  const slot=Number(wizard?.dataset.slotWizard), profileId=wizard?.dataset.setupProfileId;
+  const fieldRow=button.closest<HTMLElement>('[data-slot-plugin-secret-row]');
+  if (!fieldRow || fieldRow.dataset.slotVaultBusy === 'true') return;
+  const pluginId=fieldRow?.dataset.slotPluginSecretPlugin, field=fieldRow?.dataset.slotPluginSecretField;
+  const input=fieldRow?.querySelector<HTMLInputElement>('[data-slot-plugin-secret-input]');
+  if ((slot!==2&&slot!==3)||!profileId||!pluginId||!field||!input||input.disabled) return;
+  const remove=button.dataset.slotPluginSecretRemove!==undefined;
+  const originalDraft=input.value;
+  const value=remove?'':input.value;
+  if(!remove&&!value)return;
+  event.preventDefault();event.stopImmediatePropagation();
+  fieldRow.dataset.slotVaultBusy = 'true';
+  button.disabled=true;
+  void ipcRenderer.invoke('slots:pluginSecret:trusted-click',{slot,profileId,pluginId,field,value})
+    .then((reply:Reply<{slot:number;profileId:string;pluginId:string;field:string;saved:boolean}>)=>{
+      if(reply.ok&&input.isConnected&&input.value===originalDraft)input.value='';
+      document.dispatchEvent(new window.CustomEvent('slots:plugin-secret-result',{
+        detail:{slot,profileId,pluginId,field,ok:reply.ok,saved:reply.ok?reply.data.saved:null,
+          error:reply.ok?null:reply.error}
+      }));
+    }).catch(()=>document.dispatchEvent(new window.CustomEvent('slots:plugin-secret-result',{
+      detail:{slot,profileId,pluginId,field,ok:false,saved:null,error:'Slot Setup unavailable'}
+    }))).finally(()=>{
+      delete fieldRow.dataset.slotVaultBusy;
+      if(button.isConnected)button.disabled=false;
+    });
+},true);
+
+// Three independent CEO gesture witnesses. None exposes a mutation through AppApi;
+// a synthetic renderer click does not satisfy isTrusted.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-save]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled || button.closest('[hidden]')) return;
+  const card = button.closest<HTMLElement>('[data-slot-card]');
+  if (!card) return;
+  const value = (key: string) => card.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-slot-field="${key}"]`);
+  const slot = Number(card.dataset.slotCard);
+  if (![1, 2, 3].includes(slot)) return;
+  const optionalNumber = (key: string) => {
+    const text = value(key)?.value.trim() ?? '';
+    return text === '' ? null : Number(text);
+  };
+  const profileId = value('profileId')?.value.trim() ?? '';
+  const payload = {
+    slot, label: value('label')?.value.trim() ?? '',
+    browser: value('browser')?.value ?? 'cos',
+    ...(profileId ? { profileId } : {}),
+    tabsToKeepOpen: optionalNumber('tabsToKeepOpen'),
+    closeIdleTabsMinutes: optionalNumber('closeIdleTabsMinutes'),
+    historyReadBudgetPerMinute: Number(value('historyReadBudgetPerMinute')?.value ?? '0'),
+    enabled: slot === 1 || (value('enabled') as HTMLInputElement | null)?.checked === true
+  };
+  button.disabled = true;
+  void ipcRenderer.invoke('slots:update', payload)
+    .then((reply: Reply<unknown>) => document.dispatchEvent(new window.CustomEvent('slots:update-result', {
+      detail: { slot, ok: reply.ok, error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:update-result', {
+      detail: { slot, ok: false, error: 'Slot settings unavailable' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// Opening an isolated secondary browser is a native, CEO-confirmed side effect.
+// Only a genuine click on the visible slot-specific control may reach its IPC.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element)) return;
+  const button = event.target.closest<HTMLButtonElement>(
+    '#setupSlotDetails button[data-slot-browser-open], #slotDisconnectedNotice button[data-slot-browser-open]');
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const slot = Number(button.dataset.slotBrowserOpen);
+  if (slot !== 2 && slot !== 3) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  button.disabled = true;
+  void ipcRenderer.invoke('slots:browserOpen', { slot })
+    .then((reply: Reply<unknown>) => document.dispatchEvent(new window.CustomEvent('slots:browser-open-result', {
+      detail: { slot, ok: reply.ok, error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:browser-open-result', {
+      detail: { slot, ok: false, error: 'Slot browser could not be opened.' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-setup-save]') : null;
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const slot = Number(button.dataset.slotSetupSave);
+  const panel = button.closest<HTMLElement>('#setupSlotDetails');
+  if (!panel || ![1, 2, 3].includes(slot)) return;
+  const profile = panel.querySelector<HTMLSelectElement>('[data-slot-setup-profile]');
+  if (!profile || profile.disabled && slot !== 1) return;
+  const setupProfileId = profile.value;
+  const allowedPlugins = [...panel.querySelectorAll<HTMLInputElement>('[data-slot-plugin-id]:checked')]
+    .map(input => input.dataset.slotPluginId!).filter(Boolean);
+  button.disabled = true;
+  void ipcRenderer.invoke('slots:setupUpdate', { slot, setupProfileId, allowedPlugins })
+    .then((reply: Reply<unknown>) => document.dispatchEvent(new window.CustomEvent('slots:setup-result', {
+      detail: { slot, ok: reply.ok, error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:setup-result', {
+      detail: { slot, ok: false, error: 'Slot Setup unavailable' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// The Connect step can enable its own disabled slot through the exact same
+// trusted settings IPC used by the ordinary Save button, then continue with
+// the normal native-confirmed connection action. No renderer mutation API.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-wizard-enable]') : null;
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const slot = Number(button.dataset.slotWizardEnable);
+  const wizard = button.closest<HTMLElement>('[data-slot-wizard]');
+  const card = wizard?.querySelector<HTMLElement>(`[data-slot-card="${slot}"]`);
+  if ((slot !== 2 && slot !== 3) || !wizard || Number(wizard.dataset.slotWizard) !== slot || !card) return;
+  const value = (key: string) => card.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-slot-field="${key}"]`);
+  const optionalNumber = (key: string) => {
+    const text = value(key)?.value.trim() ?? '';
+    return text === '' ? null : Number(text);
+  };
+  // profileId owns the browser partition; setupProfileId owns the MCP tunnels.
+  // They are deliberately independent identities and must never be compared.
+  // Read the current editable partition field, not the snapshot copied when
+  // the wizard mounted. Setup identity remains independent of both values.
+  const profileId = value('profileId')?.value.trim() || undefined;
+  button.disabled = true;
+  const payload = {
+    slot, label: value('label')?.value.trim() ?? '', browser: value('browser')?.value ?? 'cos',
+    ...(profileId ? { profileId } : {}), tabsToKeepOpen: optionalNumber('tabsToKeepOpen'),
+    closeIdleTabsMinutes: optionalNumber('closeIdleTabsMinutes'),
+    historyReadBudgetPerMinute: Number(value('historyReadBudgetPerMinute')?.value ?? '0'),
+    enabled: true
+  };
+  void ipcRenderer.invoke('slots:update', payload).then(async (enabled: Reply<unknown>) => {
+    document.dispatchEvent(new window.CustomEvent('slots:update-result', {
+      detail: { slot, ok: enabled.ok, error: enabled.ok ? null : enabled.error }
+    }));
+    if (!enabled.ok) {
+      document.dispatchEvent(new window.CustomEvent('slots:activate-connect-result', {
+        detail: { slot, ok: false, error: enabled.error ?? 'Slot settings refused' }
+      }));
+      return;
+    }
+    try {
+      const connected = await ipcRenderer.invoke('slots:connect', { slot }) as Reply<unknown>;
+      document.dispatchEvent(new window.CustomEvent('slots:runtime-result', {
+        detail: { slot, action: 'connect', ok: connected.ok,
+          ...(connected.ok && connected.data ? { state: connected.data } : {}),
+          ...(!connected.ok ? { error: connected.error ?? 'Slot operation unavailable' } : {}) }
+      }));
+    } catch {
+      // The settings write already succeeded. Report the second-stage failure
+      // as Connect, so the renderer refreshes the real runtime and offers retry
+      // instead of claiming that the settings save itself was lost.
+      document.dispatchEvent(new window.CustomEvent('slots:runtime-result', {
+        detail: { slot, action: 'connect', ok: false, error: 'Slot operation unavailable' }
+      }));
+    }
+  }).catch(() => {
+    document.dispatchEvent(new window.CustomEvent('slots:activate-connect-result', {
+      detail: { slot, ok: false, error: 'Slot settings could not be saved.' }
+    }));
+  }).finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// Secondary Setup creation and tunnel editing are CEO-only real clicks. Do not
+// expose a generic renderer mutation or allow a script to supply these actions.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-wizard-check]') : null;
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const slot = Number(button.dataset.slotWizardCheck);
+  const scoped = button.closest<HTMLElement>('[data-slot-wizard]');
+  if ((slot !== 2 && slot !== 3) || !scoped || Number(scoped.dataset.slotWizard) !== slot) return;
+  const profileId = button.closest<HTMLElement>('#setupSlotDetails')
+    ?.querySelector<HTMLSelectElement>('[data-slot-setup-profile]')?.value;
+  if (!profileId) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('slots:diagnostics', { slot, profileId })
+    .then((reply: Reply<unknown>) => document.dispatchEvent(new window.CustomEvent('slots:diagnostics-result', {
+      detail: { slot, profileId, ...reply }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:diagnostics-result', {
+      detail: { slot, profileId, ok: false, error: 'Slot Setup unavailable' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// Secondary Setup creation and tunnel editing are CEO-only real clicks. Do not
+// expose a generic renderer mutation or allow a script to supply these actions.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#setupSlotDetails button[data-slot-setup-create], #setupSlotDetails button[data-slot-setup-adopt], #setupSlotDetails button[data-slot-setup-tunnels-save]') : null;
+  if (!button || !button.isConnected || button.disabled || button.hidden || button.closest('[hidden]')) return;
+  const panel = button.closest<HTMLElement>('#setupSlotDetails');
+  const create = button.hasAttribute('data-slot-setup-create');
+  const adopt = button.hasAttribute('data-slot-setup-adopt');
+  const slot = Number(create ? button.dataset.slotSetupCreate :
+    adopt ? button.dataset.slotSetupAdopt : button.dataset.slotSetupTunnelsSave);
+  if (!panel || (slot !== 2 && slot !== 3)) return;
+  const selected = panel.querySelector<HTMLSelectElement>('[data-slot-setup-profile]');
+  const name = panel.querySelector<HTMLInputElement>('[data-slot-setup-name]');
+  const editName = panel.querySelector<HTMLInputElement>('[data-slot-profile-name-edit]');
+  const orphan = panel.querySelector<HTMLSelectElement>('[data-slot-setup-orphan]');
+  const get = (field: string) => panel.querySelector<HTMLInputElement>(`[data-slot-tunnel-field="${field}"]`)?.value.trim() ?? '';
+  if (create && !name?.value.trim()) { name?.reportValidity(); return; }
+  if (adopt && !orphan?.value) return;
+  if (!create && !adopt && (!selected?.value || selected.disabled)) return;
+  const payload = create ? { action: 'create', slot, name: name!.value.trim() }
+    : adopt ? { action: 'adopt', slot, profileId: orphan!.value }
+    : { action: 'edit', slot, profileId: selected!.value,
+        ...(editName ? { name: editName.value.trim() } : {}),
+        tunnelId: get('tunnelId'), desktopTunnelId: get('desktopTunnelId'), pluginsTunnelId: get('pluginsTunnelId') };
+  button.disabled = true;
+  // Always send one terminal result, even when the protected IPC refuses,
+  // rejects or returns an incomplete reply. A status repaint may replace the
+  // clicked button, so the result belongs to document, not to that element.
+  void (async () => {
+    let result: { slot: number; action: string; ok: boolean; profileId: string | null; error: string | null } =
+      { slot, action: payload.action, ok: false, profileId: null, error: 'Slot settings could not be saved.' };
+    try {
+      const reply = await ipcRenderer.invoke('slots:setupProfileEdit', payload) as Reply<{ profileId: string }>;
+      if (reply?.ok && typeof reply.data?.profileId === 'string' && reply.data.profileId) {
+        result = { ...result, ok: true, profileId: reply.data.profileId, error: null };
+      } else if (reply && !reply.ok && typeof reply.error === 'string' && reply.error) {
+        result = { ...result, error: reply.error };
+      }
+    } catch { /* Use the generic failure without exposing IPC details. */ }
+    finally {
+      if (button.isConnected) button.disabled = false;
+      document.dispatchEvent(new window.CustomEvent('slots:profile-result', { detail: result }));
+    }
+  })();
+}, true);
+
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('.row-menu-item[data-slot-move-session]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled || button.closest('[hidden]')) return;
+  const sessionId = button.dataset.slotMoveSession;
+  const slot = Number(button.dataset.slotTarget);
+  if (!sessionId || ![1, 2, 3].includes(slot)) return;
+  void ipcRenderer.invoke('slots:moveSession', { sessionId, slot })
+    .then((reply: Reply<unknown>) => document.dispatchEvent(new window.CustomEvent('slots:move-result', {
+      detail: { sessionId, slot, ok: reply.ok, error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:move-result', {
+      detail: { sessionId, slot, ok: false, error: 'Session move unavailable' }
+    })));
+}, true);
+
+if (typeof document !== 'undefined') document.addEventListener('change', event => {
+  if (!event.isTrusted) return;
+  const select = event.target instanceof Element
+    ? event.target.closest<HTMLSelectElement>('#newChatSlot') : null;
+  if (!select || !select.isConnected || select.hidden || select.disabled || select.closest('[hidden]')) return;
+  const slot = Number(select.value);
+  if (![1, 2, 3].includes(slot)) return;
+  select.disabled = true;
+  void ipcRenderer.invoke('slots:chooseNewChat', { slot })
+    .then((reply: Reply<{ slot: number }>) => document.dispatchEvent(new window.CustomEvent('slots:new-chat-result', {
+      detail: { ok: reply.ok, slot: reply.ok ? reply.data.slot : 1, error: reply.ok ? null : reply.error }
+    })))
+    .catch(() => document.dispatchEvent(new window.CustomEvent('slots:new-chat-result', {
+      detail: { ok: false, slot: 1, error: 'New chat slot unavailable' }
+    })))
+    .finally(() => { if (select.isConnected) select.disabled = false; });
+}, true);
+
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted || !(event.target instanceof Element) || !event.target.closest('#newChat')) return;
+  void ipcRenderer.invoke('slots:chooseNewChat', { slot: 1 }).catch(() => undefined);
+}, true);
+
 // Private preload path: only a real user click on the exact, visible app button
 // can request native confirmation. No AppApi method exposes this operation.
 if (typeof document !== 'undefined') document.addEventListener('click', event => {
@@ -98,22 +581,122 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
 }, true);
 
 // Human click is captured in the isolated preload, not a renderer-provided boolean.
-// The main process presents the native consent dialog and revalidates the exact card.
+// Independent CEO-only stale-rescue fence: no synthetic event or AppApi method
+// can invoke this channel. Never reuse the seat transfer's listener.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#companyStaleRescues button[data-stale-rescue-token]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const token = button.dataset.staleRescueToken;
+  const inputId = button.dataset.staleRescueInput;
+  if (!token || !inputId) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('marksCompany:staleRescueTrustedClick', { token, inputId })
+    .then((reply: { ok?: boolean; data?: { closed?: boolean } }) => {
+      button.dispatchEvent(new CustomEvent('stale-rescue-result', {
+        detail: { token, closed: reply?.ok === true && reply.data?.closed === true }
+      }));
+    })
+    .catch(() => button.dispatchEvent(new CustomEvent('stale-rescue-result', {
+      detail: { token, closed: false }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// A separate CEO-only gesture for the chat-level answered-rescue fence.
+// No AppApi method exists for this protected channel.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#resumeNewChatRescueDiscard[data-rescue-source-session]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const sourceSessionId = button.dataset.rescueSourceSession;
+  if (!sourceSessionId) return;
+  button.disabled = true;
+  void ipcRenderer.invoke('marksCompany:answeredRescueDiscardTrustedClick', { sourceSessionId })
+    .then((reply: { ok?: boolean; data?: { discarded?: boolean } }) => {
+      button.dispatchEvent(new CustomEvent('answered-rescue-discard-result', {
+        detail: { sourceSessionId, discarded: reply?.ok === true && reply.data?.discarded === true }
+      }));
+    })
+    .catch(() => button.dispatchEvent(new CustomEvent('answered-rescue-discard-result', {
+      detail: { sourceSessionId, discarded: false }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// Human click is captured in the isolated preload, not a renderer-provided boolean.
+// A distinct real CEO gesture for one checked batch. Selection is read from
+// the rendered native DOM, never from untrusted app chat text or an AppApi
+// mutation. The main process separately rechecks every identity and presents
+// one native warning/consent dialog.
+if (typeof document !== 'undefined') document.addEventListener('click', event => {
+  if (!event.isTrusted) return;
+  const button = event.target instanceof Element
+    ? event.target.closest<HTMLButtonElement>('#companyMigratedArchives button[data-archive-migrated]') : null;
+  if (!button || !button.isConnected || button.hidden || button.disabled ||
+      button.closest('[hidden]') || !button.matches('button')) return;
+  const section = button.closest('#companyMigratedArchives');
+  if (!section) return;
+  const items = Array.from(section.querySelectorAll<HTMLInputElement>('input[type="checkbox"][data-migrated-source]:checked'))
+    .map(input => {
+      const sourceSessionId = input.dataset.migratedSource ?? '';
+      const row = input.closest('[data-migrated-row]');
+      const outbox = row ? Array.from(row.querySelectorAll<HTMLSelectElement>('select[data-migrated-input]')).map(select => ({
+        id: select.dataset.migratedInput ?? '',
+        action: select.value
+      })) : [];
+      return { sourceSessionId, outbox };
+    });
+  if (!items.length || items.length > 16 || items.some(row => !row.sourceSessionId ||
+      row.outbox.some(input => !input.id || !['discard', 'move'].includes(input.action)))) {
+    button.dispatchEvent(new CustomEvent('migrated-archive-result', {
+      detail: { ok: false, error: 'archive_selection_incomplete' }
+    }));
+    return;
+  }
+  button.disabled = true;
+  void ipcRenderer.invoke('marksCompany:archiveMigratedTrustedClick', { items })
+    .then((reply: { ok?: boolean; error?: string; data?: unknown }) => {
+      button.dispatchEvent(new CustomEvent('migrated-archive-result', {
+        detail: { ok: reply?.ok === true, error: reply?.error ?? null, results: reply?.data }
+      }));
+    })
+    .catch(() => button.dispatchEvent(new CustomEvent('migrated-archive-result', {
+      detail: { ok: false, error: 'Falha na confirmação nativa do arquivo' }
+    })))
+    .finally(() => { if (button.isConnected) button.disabled = false; });
+}, true);
+
+// All approval choices are captured in the isolated preload. No renderer-facing API
+// can turn a synthetic click into CEO consent; main revalidates the exact card and epoch.
 if (typeof document !== 'undefined') document.addEventListener('click', event => {
   if (!event.isTrusted) return;
   const button=event.target instanceof Element
-    ? event.target.closest<HTMLButtonElement>('.approval-card button[data-ceo-held-confirm]'):null;
+    ? event.target.closest<HTMLButtonElement>('.approval-card button[data-approval-choice], .approval-inbox-card button[data-approval-choice]'):null;
   if(!button||!button.isConnected||button.disabled||button.hidden||button.closest('[hidden]'))return;
-  const sessionId=button.dataset.sessionId,conversationId=button.dataset.conversationId,cardId=button.dataset.cardId;
-  // An unseated provider chat has no local session yet. Its explicit
-  // conversation/card pair still gets the same native CEO confirmation.
+  const sessionId=button.dataset.sessionId,conversationId=button.dataset.conversationId;
+  const cardId=button.dataset.cardId,choice=button.dataset.approvalChoice;
+  if(!['allow-once','chat','project','four-hours','until-restart','global-until-restart','deny'].includes(choice??''))return;
   if(!cardId||!((sessionId&&!conversationId)||(!sessionId&&conversationId)))return;
+  event.preventDefault(); event.stopImmediatePropagation();
   button.disabled=true;
-  void ipcRenderer.invoke('sessions:confirmHeldCard',sessionId?{id:sessionId,cardId}:{conversationId,cardId})
-    .then((reply:{ok?:boolean;data?:{filed?:boolean}})=>{
-      button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{cardId,ok:reply?.ok===true&&reply?.data?.filed===true}}));
+  button.dispatchEvent(new CustomEvent('ceo-held-pending',{detail:{cardId,choice},bubbles:true}));
+  void ipcRenderer.invoke('sessions:confirmHeldCard',sessionId?{id:sessionId,cardId,choice}:{conversationId,cardId,choice})
+    .then((reply:{ok?:boolean;error?:string;data?:{filed?:boolean;grantSaved?:boolean;
+      grantScope?:'chat'|'project'|'four-hours'|'until-restart'|'global-until-restart'|null}})=>{
+      button.dispatchEvent(new CustomEvent('ceo-held-result',{bubbles:true,detail:{
+        cardId,choice,ok:reply?.ok===true&&reply?.data?.filed===true,
+        changed:reply?.error==='Card changed or expired',
+        expired:reply?.error==='Approval confirmation expired',
+        error:reply?.error??null,remembered:reply?.data?.grantSaved===true,
+        grantScope:reply?.data?.grantScope??null
+      }}));
     })
-    .catch(()=>button.dispatchEvent(new CustomEvent('ceo-held-result',{detail:{cardId,ok:false}})))
+    .catch(()=>button.dispatchEvent(new CustomEvent('ceo-held-result',{bubbles:true,detail:{cardId,choice,ok:false,error:'Approval unavailable'}})))
     .finally(()=>{if(button.isConnected)button.disabled=false;});
 },true);
 
@@ -205,9 +788,19 @@ export interface SessionDetail {
 }
 
 const api = {
+  slotsGet: () => call<import('../shared/slots.js').SlotsSnapshot>('slots:get'),
+  slotsBrowserStatus: (slot: 2 | 3) => call<import('../shared/slots.js').SlotBrowserStatus>('slots:browserStatus', { slot }),
+  /** Read-only, non-secret per-slot runtime projection. Never expose tunnel
+   * handles, bearer routes, API keys or mutation IPC through AppApi. */
+  slotsRuntimeState: (slot: import('../shared/slots.js').ChatSlot) =>
+    (slot === 1 || slot === 2 || slot === 3)
+      ? call<import('../main/slot-runtime.js').SlotRuntimeState>('slots:runtimeState', { slot })
+      : Promise.resolve({ ok: false as const, error: 'Invalid browser slot' }),
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
   companyResumeSeatOffers: () => call<import('../main/resume-newchat-fallback.js').ResumeSeatTransferOffer[]>('marksCompany:request', { action: 'resumeSeatOffers' }),
+  companyStaleRescueOffers: () => call<import('../main/resume-newchat-fallback.js').StaleUnprovenRescueOffer[]>('marksCompany:request', { action: 'staleRescueOffers' }),
+  companyMigratedArchiveOffers: () => call<import('../main/migrated-archive.js').MigratedArchiveOffer[]>('marksCompany:request', { action: 'migratedArchiveOffers' }),
   companyResumeSeatContext: (sessionId: string) => call<Awaited<ReturnType<typeof import('../main/resume-newchat-fallback.js').untransferredResumeSeatContext>>>('marksCompany:request', { action: 'resumeSeatContext', sessionId }),
   companyChatLinkView: (sessionId: string) => call<import('../main/company-chat-link-menu.js').CompanyChatLinkView>('marksCompany:chatLinkMenu', { action: 'view', sessionId }),
   companyChatLinkSet: (sessionId: string, principal: string, mode: 'link' | 'unlink') =>
@@ -438,6 +1031,17 @@ const api = {
   markTourDone: () => call<void>('ui:tourDone'),
   /** #1864: the desktop question waiting now, its answer from the app's window, and when it changes. */
   desktopAskPending: () => call<DesktopAskPending | null>('desktopAsk:pending'),
+  computerControlGet: (sessionId: string, conversationId: string) =>
+    call<import('../main/computer/control-session.js').ComputerControlState | null>('computerControl:get', { sessionId, conversationId }),
+  computerControlSet: (sessionId: string, conversationId: string, mode: 'safe' | 'complete') =>
+    call<{ state: import('../main/computer/control-session.js').ComputerControlState; desktopConnectorInUse: boolean } | null>('computerControl:set', { sessionId, conversationId, mode }),
+  computerControlStop: (sessionId: string, conversationId: string) =>
+    call<boolean>('computerControl:stop', { sessionId, conversationId }),
+  onComputerControlChanged: (listener: (state: import('../main/computer/control-session.js').ComputerControlState | null) => void): (() => void) => {
+    const wrapped = (_event: unknown, state: import('../main/computer/control-session.js').ComputerControlState | null): void => listener(state);
+    ipcRenderer.on('computerControl:changed', wrapped);
+    return () => ipcRenderer.removeListener('computerControl:changed', wrapped);
+  },
   /** Explicit one-time GNOME screenshot consent check, never returns the screenshot itself. */
   linuxScreenshotConsent: () => call<{ pngBytes: number }>('desktop:linuxScreenshotConsent'),
   answerDesktopAsk: (id: string, choice: 'go' | 'not-now') => call<boolean>('desktopAsk:answer', { id, choice }),
@@ -559,13 +1163,18 @@ const api = {
     return () => ipcRenderer.removeListener('vault:pending-changed', wrapped);
   },
   remoteHosts: (action: string, payload?: unknown) => {
-    if (!['list', 'save', 'delete', 'impact', 'trash', 'restore', 'test', 'install', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
+    if (!['list', 'save', 'delete', 'impact', 'trash', 'restore', 'test', 'install', 'cancel', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
     return call<unknown>(`remoteHosts:${action}`, payload);
   },
   onRemoteApprovalsChanged: (listener: () => void): (() => void) => {
     const wrapped = (): void => listener();
     ipcRenderer.on('remoteHosts:pending-changed', wrapped);
     return () => ipcRenderer.removeListener('remoteHosts:pending-changed', wrapped);
+  },
+  onRemoteHostOperation: (listener: (event: { profileId: string; state: string; address: 'external' | 'internal'; deadlineAt?: number }) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: { profileId: string; state: string; address: 'external' | 'internal'; deadlineAt?: number }): void => listener(data);
+    ipcRenderer.on('remoteHosts:operation', handler);
+    return () => ipcRenderer.removeListener('remoteHosts:operation', handler);
   },
   onRemoteCredentialNeeded: (listener: (request: { id: string; profileId: string; profileName: string }) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, request: { id: string; profileId: string; profileName: string }) => listener(request);
@@ -584,6 +1193,7 @@ const api = {
   resetPluginRefresh: () => call<AppState>('plugin-refresh:reset'),
   /** Sets an unreadable credentials file aside (kept as a backup) so keys can be saved again. */
   startFreshCredentials: () => call<{ state: AppState; setAside: boolean }>('credentials:start-fresh'),
+  retryStoredCredentials: () => call<AppState>('credentials:retry'),
   recoverPreservedCredentials: (name: string) => call<AppState>('credentials:recover-preserved', { name }),
   saveSettings: (patch: SettingsPatch, base: SettingsPatch) => call<AppState>('settings:save', { patch, base }),
   addRoot: () => call<AppState>('roots:add'),
@@ -842,9 +1452,19 @@ const api = {
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
   approvalCards: (id: string) => call<ApprovalCardView[]>('sessions:approvalCards', { id }),
+  approvalInbox: () => call<Array<{conversationId:string;sessionId:string|null;card:ApprovalCardView}>>('sessions:approvalInbox'),
+  /** Force a fresh observation in this conversation's existing ChatGPT tab; never consent. */
+  rereadApprovalCard: (id: string, cardId: string) =>
+    call<ApprovalRereadResult>('sessions:rereadApprovalCard', { id, cardId }),
+  projectApprovalGrants: () => call<import('../main/approval-project-grants.js').ProjectApprovalView[]>(
+    'sessions:projectApprovalGrants',undefined),
+  revokeProjectApproval: (id: string) => call<boolean>('sessions:revokeProjectApproval',{id}),
+  globalUntilRestartApproval: () => call<import('../main/approval-project-grants.js').GlobalUntilRestartApproval|null>(
+    'sessions:globalUntilRestartApproval',undefined),
+  revokeGlobalUntilRestartApproval: (id: string) => call<boolean>('sessions:revokeGlobalUntilRestartApproval',{id}),
   unattributedApprovalCards: () => call<Array<{ conversationId: string; cards: ApprovalCardView[] }>>('sessions:unattributedApprovalCards'),
-  denyUnattributedApproval: (conversationId: string, cardId: string) =>
-    call<{ ok: true } | { ok: false; error: string }>('sessions:denyUnattributedApproval', { conversationId, cardId }),
+  rereadUnattributedApprovalCard: (conversationId: string, cardId: string) =>
+    call<ApprovalRereadResult>('sessions:rereadUnattributedApprovalCard', { conversationId, cardId }),
   approvalExactRules: () => call<import('../main/approval-exact-rules.js').ApprovalExactRule[]>('sessions:approvalExactRules'),
   createExactApprovalRule: (id:string,cardId:string) => call<import('../main/approval-exact-rules.js').ApprovalExactRule>('sessions:createExactRule',{id,cardId}),
   revokeExactApprovalRule: (id:string) => call<boolean>('sessions:revokeExactRule',{id}),
@@ -852,15 +1472,10 @@ const api = {
   approveSafeBatch: (originSessionId?:string) => call<{approved:number;excluded:number}>('sessions:approveSafeBatch',originSessionId?{originSessionId}:{}),
   approvalAllCount: (originSessionId?:string) => call<number>('sessions:approvalAllCount',originSessionId?{originSessionId}:{}),
   approveAllCeo: (originSessionId?:string) => call<{approved:number;excluded:number}>('sessions:approveAllCeo',originSessionId?{originSessionId}:{}),
-  approvalBlanket: (id: string) => call<ApprovalBlanketGrant | null>('sessions:approvalBlanket', { id }),
   approvalBlanketDiagnosis: (id: string, cardId: string) => call<import('../main/approval-blanket.js').ApprovalBlanketDiagnosis | null>(
     'sessions:approvalBlanketDiagnosis', { id, cardId }),
   approvalBlankets: (id: string) => call<ApprovalBlanketGrant[]>('sessions:approvalBlankets', { id }),
-  grantApprovalBlanket: (id: string, scope: ApprovalBlanketScope, persistent = false) => call<{ ok: true; grant: ApprovalBlanketGrant } | { ok: false; error: string }>('sessions:grantApprovalBlanket', { id, scope, persistent }),
   revokeApprovalBlanket: (id: string, grantId: string) => call<boolean>('sessions:revokeApprovalBlanket', { id, grantId }),
-  /** The person's answer to that exact card; the page presses it only if the card still stands. */
-  answerApproval: (id: string, cardId: string, choice: 'allow' | 'deny') =>
-    call<{ ok: true } | { ok: false; error: string }>('sessions:answerApproval', { id, cardId, choice }),
   followSessionTab: (id: string | null) => call<boolean>('sessions:followTab', { id }),
   // Stops a chat this app cannot stop in the page: every tool call it has already been proved
   // to own is refused until it is released. Returns the whole blocked set, so one press

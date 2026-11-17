@@ -129,7 +129,7 @@ function readStrictManifest(dir) {
   return result;
 }
 
-/** Builder/signing scratch from stages 3 and 5: never published or copied to the durable backup.
+/** Builder/signing/native source scratch from stages 3, 4 and 5: never published or copied to the durable backup.
  * The release directory was required to be empty before packaging. Exact names and
  * lstat types are still checked, so an unknown file or symlink always fails closed.
  */
@@ -137,6 +137,10 @@ function isReleaseScratchEntry(dir, name) {
   const entry = lstatSync(path.join(dir, name));
   if (name === 'firefox-extension') return entry.isDirectory();
   if (name === 'firefox-signed') return entry.isDirectory() && readdirSync(path.join(dir, name)).length === 0;
+  // Native source staging from stage 4 is neither part of SHA256SUMS nor a
+  // publishable asset. Allow only these exact names with exact lstat types.
+  if (name === 'native-sources') return entry.isDirectory();
+  if (name === 'native-source-files.txt') return entry.isFile();
   // electron-builder retains unpacked app trees for the package smoke test.
   if (/^(?:linux|win)(?:-(?:x64|arm64))?-unpacked$/.test(name)) return entry.isDirectory();
   if (!entry.isFile()) return false;

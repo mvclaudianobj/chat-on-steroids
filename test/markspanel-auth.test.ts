@@ -16,7 +16,7 @@ import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { getSecret, setSecret } from '../src/main/secrets.js';
 import { logInfo } from '../src/main/logger.js';
 import { abortPublishedCliInstallations } from '../src/main/cli-source-install.js';
-import { logoutMarkspanel, requireMarkspanelLogin, setMarkspanelLogoutRemoteAbort, startMarkspanelSessionMonitor } from '../src/main/markspanel-auth.js';
+import { logoutMarkspanel, markspanelLoginStorageFailure, requireMarkspanelLogin, setMarkspanelLogoutRemoteAbort, startMarkspanelSessionMonitor } from '../src/main/markspanel-auth.js';
 
 const options = { loginPage: '/app/login.html', preload: '/app/login.js' };
 const fakeResponse = (body: unknown, status = 200): Response => ({ status, text: async () => JSON.stringify(body) }) as Response;
@@ -585,6 +585,7 @@ describe('MarksPanel login gate', () => {
     await vi.waitFor(() => expect(ipcMain.handle).toHaveBeenCalledTimes(3));
     expect((await window.handler('markspanel:password')(window.event, { email: 'owner@example.com', password: 'test-password' })).ok).toBe(true);
     expect(await gate).toBe(false);
+    expect(markspanelLoginStorageFailure()).toBe(true);
     expect(ipcMain.removeHandler).toHaveBeenCalledTimes(3);
   });
 

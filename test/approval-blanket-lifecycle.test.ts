@@ -38,7 +38,8 @@ async function fencedAfterFailure(sessionId: string, turnId = 'turn-1'): Promise
   const identity = { sessionId, conversationId, turnId, runId: 'run-1' };
   await expect(approvalBlanketFor(identity)).rejects.toThrow(/fenced/i);
   await expect(grantApprovalBlanket('chat', identity)).rejects.toThrow(/fenced/i);
-  await expect(authorizeApprovalBlanketOnce(['Tool: exec_command', 'cmd: npm test'], true, identity, () => true))
+  await expect(authorizeApprovalBlanketOnce(['Tool: exec_command', 'cmd: npm test'], true, identity, () => true,
+    undefined, 'Tool: exec_command cmd: npm test', true))
     .rejects.toThrow(/fenced/i);
 }
 

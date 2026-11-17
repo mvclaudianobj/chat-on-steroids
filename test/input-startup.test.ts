@@ -1,26 +1,60 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
-const ports = vi.hoisted(() => ({ backgroundChats: false, running: false as boolean | null, connect: vi.fn(), status: { state: 'connected', detail: '' },
+const ports = vi.hoisted(() => ({ backgroundChats: false, running: false as boolean | null,
+  slotReady: false, ownerSlot: null as 1 | 2 | 3 | null,
+  openingSlot: null as 1 | 2 | 3 | null, slotConnected: false,
+  connect: vi.fn(), status: { state: 'connected', detail: '' },
   browser: { connected: false, present: false, lastSeenAt: null as number | null }, open: vi.fn(), bridge: vi.fn(), enqueue: vi.fn(), cancel: vi.fn(), note: vi.fn(), rows: [] as InputEntry[], listeners: new Set<() => void>() }));
 vi.mock('../src/main/connection.js', () => ({ connect: ports.connect, getStatus: () => ports.status, onStatusChange: (fn: () => void) => { ports.listeners.add(fn); return () => ports.listeners.delete(fn); } }));
 vi.mock('../src/main/bridge.js', () => ({ bridgeStatus: async () => ports.browser, browserWakeConnected: () => ports.browser.connected, startBridge: ports.bridge }));
 vi.mock('../src/main/browser.js', () => ({ openInPreferredBrowser: ports.open, isPreferredBrowserRunning: async () => ports.running }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { backgroundChats: ports.backgroundChats } }) }));
+vi.mock('../src/main/slot-routing.js', () => ({
+  slotRoutingReady: () => ports.slotReady,
+  owningSlot: async () => ports.ownerSlot,
+  slotConnection: () => ({ state: ports.slotConnected ? 'connected' : 'disconnected' }),
+  getSlotRoutingConfig: () => ({ browser: 'chrome' })
+}));
 vi.mock('../src/main/session/input.js', () => ({ enqueueInput: ports.enqueue, cancelInput: ports.cancel, noteInputStartupError: ports.note, listInputs: async () => ports.rows }));
 import { sendDesktopInput, cancelDesktopInput, retryQueuedInputBrowser, resetInputStartupForTests, stopInputStartup } from '../src/main/session/start-input.js';
 const request: InputArgs = { id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', sessionId: null, text: 'Please start', mode: 'auto', dueAt: 0, model: null, reasoningEffort: null };
 beforeEach(() => {
   vi.resetAllMocks(); resetInputStartupForTests();
   ports.rows = []; ports.listeners.clear(); ports.backgroundChats = false; ports.running = false;
+  ports.slotReady = false; ports.ownerSlot = null; ports.openingSlot = null; ports.slotConnected = false;
   ports.status = { state: 'connected', detail: '' }; ports.browser = { connected: false, present: false, lastSeenAt: null };
   ports.bridge.mockResolvedValue(8765); ports.open.mockResolvedValue('chrome.exe');
   ports.enqueue.mockImplementation(async (input: InputArgs): Promise<InputEntry> => {
-    const row: InputEntry = { ...input, ...(input.delivery === 'tool' ? { transportIntent: 'tool' as const } : {}),
+    const row: InputEntry = { ...input, ...(ports.openingSlot ? { openingSlot: ports.openingSlot } : {}),
+      ...(input.delivery === 'tool' ? { transportIntent: 'tool' as const } : {}),
       state: 'queued', owner: null, createdAt: 1, conversationId: input.sessionId ? 'exact-conversation' : null };
     ports.rows.push(row); return row;
   });
   ports.cancel.mockImplementation(async id => { const row = ports.rows.find(entry => entry.id === id); if (!row) return false; row.state = 'cancelled'; return true; });
   ports.note.mockImplementation(async (id, error) => { const row = ports.rows.find(entry => entry.id === id); if (row) row.error = error ?? undefined; return row; });
+});
+it('keeps a selected slot-2 opening queued when routing was never installed', async () => {
+  ports.openingSlot = 2;
+  const row = await sendDesktopInput(request);
+  await vi.waitFor(() => expect(ports.rows[0]?.error).toContain('Roteamento de slots indisponível'));
+  expect(row.state).toBe('queued');
+  expect(ports.open).not.toHaveBeenCalled();
+});
+it('never launches the global browser for a durable slot-2 chat without routing', async () => {
+  ports.ownerSlot = 2;
+  await sendDesktopInput({ ...request, sessionId: 'session-existing' });
+  await vi.waitFor(() => expect(ports.rows[0]?.error).toContain('Roteamento de slots indisponível'));
+  expect(ports.open).not.toHaveBeenCalled();
+});
+it('requires an exact connected slot for routed additional chats but retains slot-1 cold startup', async () => {
+  ports.slotReady = true;
+  ports.ownerSlot = 2;
+  await sendDesktopInput({ ...request, sessionId: 'session-existing' });
+  await vi.waitFor(() => expect(ports.rows[0]?.error).toContain('não está conectado'));
+  expect(ports.open).not.toHaveBeenCalled();
+  ports.ownerSlot = 1;
+  await sendDesktopInput({ ...request, id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff' });
+  await vi.waitFor(() => expect(ports.open).toHaveBeenCalledTimes(1));
 });
 it('accepts input before readiness, but waits for the connector before opening the browser', async () => {
   ports.status = { state: 'connecting-tunnel', detail: 'Starting tunnel' };

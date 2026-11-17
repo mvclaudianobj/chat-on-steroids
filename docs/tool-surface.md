@@ -242,14 +242,18 @@ The semantic snapshot mode requires a proven nonbrowser window. Refs are kept
 only for the proven Setup profile, session and
 conversation; an unattributed observation gets ephemeral non-actionable refs.
 
-### `linux_act` (semantic accessibility refs only, Linux)
+### `linux_act` (semantic refs and physical X11/XTest input, Linux)
 
-Requires the native opt-in, live Control permission, Read-only mode off and
-an owned, unexpired `linux_observe` snapshot. Supports only semantic
-`click` and `set_value` on the exact window's snapshot-scoped refs.
-The target process incarnation, ref, owner and grants are rechecked
-after any approval wait; every action consumes its refs. It cannot
-target browser windows or fall back to physical pointer/keyboard input.
+Requires the native opt-in, live Screen and Control permissions, Read-only mode off,
+`/controlar-maquina` in the calling chat and a fresh single-use observation frame.
+Supports semantic `click`/`set_value` plus physical X11/XTest mouse, keyboard and
+multi-point `brush_stroke` actions. A `sequence` is limited to 6 actions and 45 seconds;
+each delivered action returns its own receipt, new frame ID and screenshot. A sequence is
+limited to waits of 2 seconds each and 45 seconds of declared drawing/input duration (not
+wall-clock processing time). X11 window geometry is rechecked before dispatch and after
+capture; a move/resize invalidates the frame and requires a fresh observation. Compare each screenshot with the expected result before continuing. Stop on divergence,
+missing capture, refused/unknown outcome, Stop or permission revocation. Never retry
+an unknown action. It cannot target browser windows or Chat Marks in Safe mode.
 The backend version probe accepts only a `version` command response for Linux
 agent-desktop 1.0.2. Ref tokens (`@s<snapshot>:e<element>`) are capped at
 128 characters by observation collection, the action schema and the native

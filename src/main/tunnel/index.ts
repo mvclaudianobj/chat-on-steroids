@@ -632,6 +632,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
     current = run;
     // #1872: OpenAI answered this run's metadata request with "Tunnel not found".
     let tunnelNotFound = false;
+    let tunnelOrganizationRequired = false;
 
     const rejectAuthentication = (status: unknown, reason: string): void => {
       stopped = true;
@@ -642,7 +643,11 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
       logWarn(`${tag}: OpenAI refused the tunnel (HTTP ${typeof status === 'number' ? status : '?'})${reason ? `: ${reason.slice(0, 160)}` : ''}; stopped`);
       opts.report({
         state: 'auth-failed',
-        detail: tunnelNotFound
+        detail: tunnelOrganizationRequired
+          ? 'This tunnel requires an active organization context for this API key. The tunnel belongs to a different organization/project, or the organization is not active. Create it in the same organization as the key, then paste its ID into the Tunnel step.'
+          : status === 401
+            ? 'OpenAI rejected this slot API key. Check that it belongs to the same organization/project as the tunnels and has permission to use tunnels.'
+            : tunnelNotFound
           ? "OpenAI doesn't know this tunnel ID for this API key's organization: it was deleted, or created in another organization or project. Create a tunnel there and enter its ID in Connection settings."
           : 'OpenAI refused access to this tunnel. Check its account, organization, API key and tunnel ID in Connection settings.'
       });
@@ -669,6 +674,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
         if (level === 'ERROR' || level === 'FATAL' || level === 'WARN') {
           const errText = tunnelEventText(event['error']);
           if (/\b404\b[^]*\bTunnel not found\b/i.test(errText)) tunnelNotFound = true;
+          if (/tunnel_active_organization_required/i.test(`${message} ${errText}`)) tunnelOrganizationRequired = true;
           if (tunnelAuthRejected(message, errText, event['status_code'])) {
             rejectAuthentication(event['status_code'], errText);
             return;
@@ -690,6 +696,7 @@ async function startOpenAiTunnel(opts: TunnelStartOptions): Promise<TunnelHandle
       }
       if (/\b(error|fatal|warn)\b/i.test(line)) {
         if (/\b404\b[^]*\bTunnel not found\b/i.test(line)) tunnelNotFound = true;
+        if (/tunnel_active_organization_required/i.test(line)) tunnelOrganizationRequired = true;
         if (tunnelAuthRejected('', line)) {
           rejectAuthentication(Number(/\b(401|403)\b/.exec(line)?.[1]) || null, '');
           return;

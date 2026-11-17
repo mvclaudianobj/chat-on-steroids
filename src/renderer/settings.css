@@ -671,3 +671,28 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .marksllm-consent{width:min(540px,95vw);max-height:90vh;overflow:auto;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:22px;box-shadow:0 20px 60px #0005}
 .marksllm-consent::backdrop{background:#0008}.marksllm-consent-check{display:flex!important;align-items:flex-start;gap:10px;margin:14px 0}
 .marksllm-consent-check input{flex:0 0 auto;min-width:initial}.marksllm-consent button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.slot-settings-cards { display: grid; gap: 14px; padding: 16px; }
+.slot-settings-card { display: grid; gap: 12px; padding: 16px; border: 1px solid var(--border, #7775); border-radius: 12px; }
+.slot-settings-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.slot-connection-state { font-size: .82em; opacity: .85; }
+.slot-settings-fields { display: grid; gap: 8px; }
+.slot-settings-fields .slot-field { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.slot-settings-fields .slot-field > input,
+.slot-settings-fields .slot-field > select { max-width: 225px; min-width: 110px; flex: 1; }
+.slot-settings-note { margin: 0; font-size: .83em; opacity: .8; }
+.slot-settings-card > button { justify-self: end; }
+.slot-setup-panel { margin: 16px 0; border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
+.slot-setup-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.slot-setup-tabs button { border: 1px solid var(--line); background: transparent; color: inherit; border-radius: 7px; padding: 6px 12px; }
+.slot-setup-tabs button[aria-selected='true'] { border-color: var(--accent, var(--line)); font-weight: 700; }
+.slot-setup-details { min-width: 0; display: grid; gap: 9px; overflow-wrap: anywhere; }
+.slot-setup-details .slot-setup-tunnel { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; }
+.slot-setup-details code { overflow-wrap: anywhere; user-select: text; }
+.slot-setup-details .slot-setup-warning { font-weight: 600; }
+.slot-setup-details .slot-setup-plugin-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.slot-setup-details .slot-setup-plugin-list label { display: flex; gap: 5px; align-items: center; }
+.new-chat-slot-choice { display: flex; gap: 6px; align-items: center; width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 6px; font-size: .83em; }
+.new-chat-slot-choice[hidden] { display: none; }
+.new-chat-slot-choice > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-chat-slot-choice select { flex: 0 1 110px; width: 110px; max-width: 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sess-slot-mark { display: inline-flex; align-items: center; justify-content: center; border: 1px solid currentColor; border-radius: 4px; padding: 1px 4px; font-size: .66em; opacity: .74; white-space: nowrap; }

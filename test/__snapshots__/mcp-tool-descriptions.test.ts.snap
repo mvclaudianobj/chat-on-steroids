@@ -1,0 +1,138 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`snapshots the published Core and Desktop tool and field descriptions 1`] = `
+{
+  "core": [
+    {
+      "description": "Submits a message to another chat in Empresa. delivery=queue stores it for a safe boundary and combines queued messages; busy Goal/Loop chats default to queue. interrupt=true joins a running answer. Optional UUID idempotency key. The result reports outbox admission, not delivery.",
+      "name": "chatmarks_send",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. Optional UUID idempotency key. The result contains the session id and admission receipt.",
+      "name": "chatmarks_new_chat",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Returns the recorded state and live turn controls of another chat in the Empresa project. Secrets and control API tokens are not included.",
+      "name": "chatmarks_status",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Waits up to 60 seconds for a recorded turn-end event on another Empresa chat. The from cursor identifies the event position; a timeout returns the next cursor.",
+      "name": "chatmarks_wait",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Read-only discovery of bounded MarksCode/OpenCode, Claude Code and Codex CLI session imports. Actions expose source lists, paged filtered sessions and redacted untrusted previews. Importing or exporting is performed by a person in the Chat Marks window.",
+      "name": "chatmarks_session_import",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response. Text is bounded at about 512.0 KB; images have a separate 4-image, 12.0 MB base64 budget and view_image per-file validation.",
+      "name": "read",
+      "schemaDescriptions": [
+        "Paths use approved virtual roots in the form /<root>/...; no root is currently approved. Glob patterns are supported within approved roots.",
+        "First line, 1-based, applied to every file in the request.",
+        "Last line, inclusive, applied to every file in the request.",
+        "Optional per-text-file payload cap. Default 256.0 KB; maximum 512.0 KB.",
+      ],
+    },
+    {
+      "description": "Returns a visual inspection of a local image file from the filesystem.",
+      "name": "view_image",
+      "schemaDescriptions": [
+        "Local filesystem path to an image file.",
+      ],
+    },
+    {
+      "description": "Searches for files by name or text inside files without running a command. Content matches come back as path:line: text; files over 2.0 MB are skipped rather than loaded into search. Build and dependency folders are skipped unless you pass your own exclude list.",
+      "name": "find",
+      "schemaDescriptions": [
+        "Text to look for",
+        "File or folder to search. Virtual paths and absolute native paths inside approved roots are accepted. Defaults to every approved root.",
+        "Default name.",
+        "Glob filter such as **/*.ts",
+        "Folder names to skip; trailing * is a prefix match. The supplied list replaces the defaults; an empty list disables exclusions.",
+        "Default false.",
+        "Content mode only: treat query as a regex. Default false.",
+        "Default 50.",
+      ],
+    },
+    {
+      "description": "Records a user-operated step in the app, such as sign-in, hardware interaction, an administrator prompt, an unavailable application or a terminal command. The record contains the exact command, folder, purpose and expected files, and returns an id. The app does not execute the command; the person marks the step done or skipped.",
+      "name": "ask_user_to_run",
+      "schemaDescriptions": [
+        "The exact command for the person to run, as they should paste it. Shown in full; at most 8 KB.",
+        "The folder to run it in: an approved folder or a folder inside one. Defaults to the chat's working folder.",
+        "One line: why this step is needed and why the person has to run it.",
+        "Files the step should create or change, relative to the folder. The app reports whether they exist, with size and time; it reads nothing else.",
+        "Anything the person must know, such as "run once" or "takes about 2 hours".",
+      ],
+    },
+    {
+      "description": "Returns whether a step recorded by ask_user_to_run is open, done or skipped, along with the existence, size and modification time of its expected files. File contents are not read. A skipped step is recorded as not performed.",
+      "name": "user_request_status",
+      "schemaDescriptions": [
+        "The id ask_user_to_run returned.",
+      ],
+    },
+    {
+      "description": "Creates or replaces the task plan displayed in the user app. The plan contains short step headlines, details and statuses, with at most one in_progress step. The tool updates the displayed plan and does not execute steps or advance queued stages.",
+      "name": "update_plan",
+      "schemaDescriptions": [
+        "Brief explanation of a changed plan.",
+        "Short headline shown to the user.",
+        "Concrete approach, checks or remaining work associated with this step.",
+        "The updated plan value. An empty array clears the displayed plan.",
+      ],
+    },
+    {
+      "description": "Session completion control for user-requested finish holds. The request includes a completion summary; queued instructions are delivered with the result. A held session can remain open for up to 25 seconds per call.",
+      "name": "session_finish",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Read-only usage and quota information. Includes reported ChatGPT and Codex limits, plus token counts from local Codex and Claude Code logs. Each figure includes its source and age; unavailable figures are identified as not reported.",
+      "name": "usage",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Coordinates ChatGPT worker runs through spawn, message, status and finish actions. Sleeping workers are eligible for message-based revival. Results include worker status and reports.",
+      "name": "agents",
+      "schemaDescriptions": [
+        "Worker action: spawn, message, status or finish.",
+        "Worker family identifier returned by status; scoped to the current caller.",
+        "spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.",
+        "spawn: new worker definitions. Status includes sleeping workers eligible for revival.",
+        "Short worker role label, shown to the user.",
+        "Worker task objective, scope, files, constraints and expected handoff.",
+        "Optional exact model id or provider alias; app settings supply the default.",
+        "Optional reasoning effort; app settings supply the default. This field does not select a model.",
+        "A temporary ChatGPT chat has no provider history.",
+        "message: atomic batch of messages for multiple recipients.",
+        "Worker recipient identifier.",
+        "Message content.",
+        "Label for revived worker.",
+        "message: one worker recipient; sleeping workers are revived on message.",
+        "message: existing prime run identifier, available to prime callers.",
+        "message: message content.",
+        "finish: worker report, conventionally organized as RESULT / CHANGES / VALIDATION / BLOCKERS.",
+      ],
+    },
+    {
+      "description": "JavaScript execution environment for invoking tools published by this connector. Input is raw JavaScript in the code field; results are MCP objects and explicit text/image outputs. The runtime has no Node, filesystem, network, console or imports. Variables do not persist. Limits include 64k source characters, 32 MiB memory, 2s active CPU, 60s total, 32 calls, 8 concurrent calls, 40k text bytes, 4 images and 12 MiB output.",
+      "name": "exec",
+      "schemaDescriptions": [
+        "Raw JavaScript source with top-level await. The runtime can return text and image content.",
+      ],
+    },
+  ],
+  "desktop": [],
+  "surfaces": {
+    "core": "Local files, repository search, patch editing, terminal commands, retained command sessions, generated-file export, task plans and optional worker coordination.",
+    "desktop": "Background browser tabs, DOM snapshots, screenshots, console and network diagnostics, native desktop observation and input, application windows and clipboard access. Linux physical tools are conditionally exposed with Linux Desktop and live Screen or Control permissions.",
+    "plugins": "Tools from external MCP integrations installed and enabled in Chat Marks Settings, including Blender and other connected applications and services.",
+  },
+}
+`;

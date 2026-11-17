@@ -641,10 +641,45 @@ describe('settings migration', () => {
    */
   it('moves an untouched old default onto the new one', async () => {
     const config = defaultConfig();
-    await saveConfig({ ...config, compaction: { ...config.compaction, auto: false, autoTokens: 300_000 } });
+    const legacy = { ...config, ui: { ...config.ui, contextThresholdMigrationAdopted: undefined }, compaction: { ...config.compaction, auto: false, autoTokens: 300_000 } };
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
     const loaded = await loadConfig();
     expect(loaded.compaction.auto).toBe(true);
     expect(loaded.compaction.autoTokens).toBe(300_000);
+    expect(loaded.ui.contextThresholdMigrationAdopted).toBe(true);
+    expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).ui.contextThresholdMigrationAdopted).toBe(true);
+  });
+
+  it('adopts legacy thresholds exactly once without downgrading 400000', async () => {
+    const previous = defaultConfig();
+    const legacy = { ...previous,
+      ui: { ...previous.ui, contextThresholdMigrationAdopted: undefined },
+      sessions: { ...previous.sessions, advisoryTokens: 400_000, limitTokens: 533_333 },
+      compaction: { ...previous.compaction, auto: true, autoTokens: 400_000 }
+    };
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
+    const first = await loadConfig();
+    expect(first.ui.contextThresholdMigrationAdopted).toBe(true);
+    expect(first.sessions).toMatchObject({ advisoryTokens: 400_000, limitTokens: 533_333 });
+    expect(first.compaction.autoTokens).toBe(400_000);
+    const disk = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+    expect(disk.ui.contextThresholdMigrationAdopted).toBe(true);
+    expect((await loadConfig()).compaction.autoTokens).toBe(400_000);
+    const chosen = await saveConfig({ ...first, compaction: { ...first.compaction, autoTokens: 420_000 } });
+    expect((await loadConfig()).compaction.autoTokens).toBe(420_000);
+    expect((await loadConfig()).compaction.autoTokens).toBe(420_000);
+    expect(chosen.ui.contextThresholdMigrationAdopted).toBe(true);
+  });
+
+  it('does not reinterpret the shipped 400000 choice after a later Settings save', async () => {
+    const config = defaultConfig();
+    expect(config.ui.contextThresholdMigrationAdopted).toBe(true);
+    await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 400_000 } });
+    for (let boot = 0; boot < 3; boot++) {
+      const loaded = await loadConfig();
+      expect(loaded.compaction.autoTokens).toBe(400_000);
+      expect(loaded.ui.contextThresholdMigrationAdopted).toBe(true);
+    }
   });
 
   /**
@@ -662,10 +697,11 @@ describe('settings migration', () => {
   });
 
   /** Exact app-written values migrate; a value outside that list is treated as a user choice. */
-  it('moves the exact current shipped automatic threshold, but preserves a manual threshold', async () => {
+  it('never lowers a manually chosen 400000 compaction threshold on save or restart', async () => {
     const config = defaultConfig();
     await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 400_000 } });
-    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 300_000 });
+    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 400_000 });
+    expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 400_000 });
 
     await saveConfig({ ...config, compaction: { ...config.compaction, auto: true, autoTokens: 420_000 } });
     expect((await loadConfig()).compaction).toMatchObject({ auto: true, autoTokens: 420_000 });
@@ -679,8 +715,8 @@ describe('settings migration', () => {
     const config = defaultConfig();
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 300_000, limitTokens: 400_000 } });
     const moved = await loadConfig();
-    expect(moved.sessions.advisoryTokens).toBe(250_000);
-    expect(moved.sessions.limitTokens).toBe(333_333);
+    expect(moved.sessions.advisoryTokens).toBe(300_000);
+    expect(moved.sessions.limitTokens).toBe(400_000);
 
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 300_000, limitTokens: 350_000 } });
     const kept = await loadConfig();
@@ -690,7 +726,7 @@ describe('settings migration', () => {
   it('moves only the exact shipped 400k/533333 meter pair and preserves nearby manual edits', async () => {
     const config = defaultConfig();
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 400_000, limitTokens: 533_333 } });
-    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 250_000, limitTokens: 333_333 });
+    expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 400_000, limitTokens: 533_333 });
 
     await saveConfig({ ...config, sessions: { ...config.sessions, advisoryTokens: 400_000, limitTokens: 533_332 } });
     expect((await loadConfig()).sessions).toMatchObject({ advisoryTokens: 400_000, limitTokens: 533_332 });

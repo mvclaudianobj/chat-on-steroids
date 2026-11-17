@@ -28,7 +28,9 @@ import { WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-compu
 
 import { rawPromises as fs } from '../rawfs.js';
 import { randomUUID } from 'node:crypto';
-import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest } from './inbound.js';
+import { beginToolTiming, inboundRequestId, inboundPublication, inboundProviderRequest, inboundSlotRoute } from './inbound.js';
+import { noteApprovalMcpDispatch, noteApprovalMcpHandlerRan, invalidateApprovalMcpDispatch,
+  finishApprovalMcpDispatch } from '../approval-mcp-proof.js';
 import { McpServer, type ServerContext } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Capabilities, RemoteFolder, Root } from '../../shared/types.js';
@@ -60,7 +62,7 @@ import {
   AgentError,
   IdentityLostError,
   currentRunId,
-  acknowledgeOffersForCaller,
+  acknowledgeOffersForCallerGuarded,
   currentRunForCaller,
   agentFamiliesForCaller,
   reconcileAgentRequestOwners,
@@ -84,7 +86,6 @@ import {
   agentForFinishCaller,
   hasRetiredWorkerLeases,
   offerMessagesForCaller,
-  persistCompletedReportAcksNow,
   workerPrimeOwner,
   requestWorkerRevivals,
   releaseQuiescentRun,
@@ -94,6 +95,11 @@ import {
   isReviewerConversation
 } from '../agents.js';
 import type { SurfaceId } from './surfaces.js';
+import { browserAllowedInSlot, getSlotRoutingConfig, owningSlot, slotRoutingReady } from '../slot-routing.js';
+import { nativeEmbeddedSlotBinding } from '../cos-browser/slot-connection.js';
+import { nativeSlotRequestProof } from '../slot-request-proof.js';
+import { markPluginNativeCallAdmitted } from './plugin-native-authority.js';
+import { sessionSlotAuthorityRevision } from '../session/store.js';
 import { noteServedRequest } from '../connector-identity.js';
 import {
   currentCall,
@@ -107,7 +113,8 @@ import {
   trackInFlight,
   trackMcpRequest,
   type CallContext,
-  type CallCaller
+  type CallCaller,
+  type McpSlotIdentity
 } from './call-context.js';
 import { openCallHold } from '../rotation-hold.js';
 import {
@@ -148,6 +155,146 @@ import type { ToolOutcome } from '../../shared/session.js';
 
 /** The page's exact proof of a request id, by which a running call counts for its chat. */
 const requestOwner = (requestId: string): string | null => requestCorrelation(requestId)?.conversationId ?? null;
+
+/** This gate is deliberately narrower than the native bridge: an exact request ->
+ * session join proves the session's slot, but does NOT prove a browser binding,
+ * binding epoch or which account-specific MCP endpoint received the request.
+ * F1/per-slot endpoints and native bridge evidence must be integrated before
+ * secondary-slot calls can run. Refusing is safer than borrowing slot 1. */
+export const MCP_SLOT_PROOF_REQUIRED =
+  'MCP_SLOT_PROOF_REQUIRED: this MCP endpoint cannot verify the caller\'s exact session, native browser binding, slot and endpoint epoch. No local tool was run.';
+
+type SlotProofFailure = 'no-correlation' | 'no-native-proof' | 'slot-mismatch' |
+  'binding-mismatch' | 'secondary-slot';
+const proofRefusalLog = new WeakMap<CallContext, Set<SlotProofFailure>>();
+const proofRefusalSurfaces = new WeakMap<CallContext, SurfaceId>();
+/** Diagnostics only. Never print request, session, browser, account, Setup or tunnel IDs. */
+function refuseSlotProof(context: CallContext, reason: SlotProofFailure, slot?: number | null): string {
+  const recorded = proofRefusalLog.get(context) ?? new Set<SlotProofFailure>();
+  if (!recorded.has(reason)) {
+    recorded.add(reason);
+    proofRefusalLog.set(context, recorded);
+    const nativeSlot = nativeSlotRequestProof(context.caller.requestId)?.slot;
+    const resolvedSlot = slot ?? context.slotIdentity?.slot ?? nativeSlot ?? inboundSlotRoute()?.slot ?? 'unknown';
+    logWarn(`MCP_SLOT_PROOF_REQUIRED reason=${reason} surface=${proofRefusalSurfaces.get(context) ?? 'unknown'} slot=${resolvedSlot}`);
+  }
+  return MCP_SLOT_PROOF_REQUIRED;
+}
+
+async function slotAdmissionRefusal(context: CallContext, nested: boolean, local = false): Promise<string | null> {
+  // In-process API/CLI calls are admitted by the API chat's own exact caller
+  // correlation, not by a browser companion. This flag comes from the native
+  // caller of dispatch(), never from MCP tool arguments.
+  if (local) {
+    const { requestId, sessionId, conversationId } = context.caller;
+    const correlation = requestCorrelation(requestId);
+    if (!correlation || !sessionId || !conversationId ||
+        correlation.sessionId !== sessionId || correlation.conversationId !== conversationId)
+      return refuseSlotProof(context, 'no-correlation');
+    // Local engines have their own exact session owner, not a browser owner.
+    // Their session still cannot migrate slots or inherit a revoked slot.
+    if (!slotRoutingReady()) return null;
+    const owner = await owningSlot(sessionId);
+    const current = requestCorrelation(requestId);
+    if (!owner || !getSlotRoutingConfig(owner)?.enabled ||
+        !current || current.sessionId !== correlation.sessionId ||
+        current.conversationId !== correlation.conversationId ||
+        current.requestId !== correlation.requestId)
+      return refuseSlotProof(context, 'slot-mismatch', owner);
+    if (context.slotIdentity?.slot !== undefined && context.slotIdentity.slot !== owner)
+      return refuseSlotProof(context, 'slot-mismatch', owner);
+    if (!context.slotIdentity) context.slotIdentity = Object.freeze({
+      slot: owner, bindingId: null, bindingEpoch: null, endpoint: 'local'
+    } satisfies McpSlotIdentity);
+    return null;
+  }
+  // Preserve genuinely legacy single-slot installations. Configured secondary
+  // slots must NOT become implicit slot 1 if the routing backend is unavailable.
+  if (!slotRoutingReady() && !getSlotRoutingConfig(2) && !getSlotRoutingConfig(3))
+    return context.slotIdentity ? refuseSlotProof(context, 'binding-mismatch') : null;
+  const { requestId, conversationId, sessionId } = context.caller;
+  const proof = requestCorrelation(requestId);
+  // No browser evidence, no session owner, or a stale replaced request: never
+  // guess from a selected tab, model arguments, transport key or endpoint label.
+  if (!proof || !conversationId || !sessionId || proof.conversationId !== conversationId ||
+      proof.sessionId !== sessionId) return refuseSlotProof(context, 'no-correlation');
+  const native = nativeSlotRequestProof(requestId);
+  if (!native || native.requestId !== requestId || native.sessionId !== sessionId ||
+      native.conversationId !== conversationId) return refuseSlotProof(context, 'no-native-proof');
+  const slot = await owningSlot(sessionId);
+  // The first witness may be revoked while the session lookup awaits storage.
+  // Never authorize using a stale object after a conflicting native observation.
+  if (nativeSlotRequestProof(requestId) !== native ||
+      requestCorrelation(requestId)?.sessionId !== sessionId ||
+      requestCorrelation(requestId)?.conversationId !== conversationId)
+    return refuseSlotProof(context, 'no-native-proof');
+  if (slot === null || !getSlotRoutingConfig(slot)) return refuseSlotProof(context, 'slot-mismatch', slot);
+  // A native request owned by Slot 1 must never execute on a Slot 2/3 MCP
+  // route, even though Slot 1 remains compatible with legacy unscoped calls.
+  const ingress = inboundSlotRoute();
+  if (ingress && (ingress.slot !== slot || !ingress.isCurrent() ||
+      (ingress.setupProfileId && context.caller.setupProfileId &&
+       ingress.setupProfileId !== context.caller.setupProfileId))) return refuseSlotProof(context, 'slot-mismatch', slot);
+  if (native.slot !== slot) return refuseSlotProof(context, 'slot-mismatch', slot);
+  if (!browserAllowedInSlot(slot, native.browserId)) return refuseSlotProof(context, 'binding-mismatch', slot);
+  const binding = nativeEmbeddedSlotBinding(slot, native.browserId);
+  if (native.bindingId !== null || native.bindingEpoch !== null) {
+    if (!binding || binding.bindingId !== native.bindingId ||
+        binding.bindingEpoch !== native.bindingEpoch) return refuseSlotProof(context, 'binding-mismatch', slot);
+  } else if (slot !== 1 || getSlotRoutingConfig(slot)?.browser === 'cos') {
+    // No native binding on a configured embedded browser or any secondary slot.
+    return refuseSlotProof(context, slot === 1 ? 'binding-mismatch' : 'secondary-slot', slot);
+  }
+  // An outer exec has already frozen its source. A child must inherit it rather
+  // than recomputing authority from any arguments supplied inside the JS code.
+  if (context.slotIdentity && (context.slotIdentity.slot !== slot ||
+      context.slotIdentity.bindingId !== native.bindingId ||
+      context.slotIdentity.bindingEpoch !== native.bindingEpoch)) return refuseSlotProof(context, 'binding-mismatch', slot);
+  if (nested && !context.slotIdentity) return refuseSlotProof(context, 'binding-mismatch', slot);
+  if (!context.slotIdentity) {
+    context.slotIdentity = Object.freeze({ slot, bindingId: native.bindingId, bindingEpoch: native.bindingEpoch,
+      endpoint: null } satisfies McpSlotIdentity);
+  }
+  if (slot !== 1) {
+    // This is a native, main-owned HTTP route identity. A bearer path alone
+    // cannot authorize a tool: it must agree with the real page/session proof,
+    // current browser binding, owning slot and immutable Setup profile.
+    const route = inboundSlotRoute();
+    if (!route || route.slot !== slot || !route.setupProfileId ||
+        route.setupProfileId !== getConfig().ui.slots?.[slot]?.setupProfileId ||
+        context.caller.setupProfileId !== route.setupProfileId ||
+        !route.isCurrent()) return refuseSlotProof(context, 'secondary-slot', slot);
+    if (context.slotIdentity?.endpoint !== null && context.slotIdentity?.endpoint !== route.endpointGeneration)
+      return refuseSlotProof(context, 'binding-mismatch', slot);
+    if (!context.slotIdentity || context.slotIdentity.endpoint === null) {
+      if (nested) return refuseSlotProof(context, 'secondary-slot', slot);
+      context.slotIdentity = Object.freeze({ slot, bindingId: native.bindingId,
+        bindingEpoch: native.bindingEpoch, endpoint: route.endpointGeneration } satisfies McpSlotIdentity);
+    }
+  }
+  // The plugin bridge cannot invent its own provenance. This marker is given
+  // only after the complete async native request/session/browser/route gate.
+  if (slot === 2 || slot === 3) markPluginNativeCallAdmitted(context);
+  return null;
+}
+
+/** Bounded native-page grace. Neither a model argument nor the MCP header alone
+ * becomes slot authority while this wait is pending. */
+async function awaitNativeSlotWitness(requestId: string | null, startedAt: number): Promise<void> {
+  if (!requestId || !slotRoutingReady()) return;
+  // Exact page correlation may be provisional while ChatGPT renders the tool
+  // card. Slot 1 gets a bounded grace long enough for the native update; no
+  // handler, acknowledgement or worker liveness is admitted during the wait.
+  // Secondary endpoints keep their stricter short window and native binding.
+  const secondaryIngress = (inboundSlotRoute()?.slot ?? 1) !== 1;
+  const until = secondaryIngress
+    ? Math.min(Date.now() + 400, startedAt + 800)
+    : Math.min(Date.now() + 2_400, startedAt + 3_000);
+  while (Date.now() < until) {
+    if (requestCorrelation(requestId) && nativeSlotRequestProof(requestId)) return;
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(40, until - Date.now())));
+  }
+}
 
 const WORKER_CONNECTION_PROFILE_REFUSAL =
   'WORKER_CONNECTION_PROFILE_MISMATCH: this worker belongs to a different Chat Marks Setup profile. ' +
@@ -708,6 +855,9 @@ export async function dispatch(
   // those gaps describes a machine that has not finished changing. The counter therefore
   // opens with the request and closes with it.
   const context: CallContext = {
+    localOrigin: parent?.localOrigin ?? (options.local === true),
+    slotIdentity: parent?.slotIdentity,
+    slotAuthorityRevision: parent?.slotAuthorityRevision,
     recordingContext: parent?.recordingContext ?? (inboundProviderRequest() && requestId ? captureRecordingContext(Date.now()) : null),
     publication: parent?.publication ?? inboundPublication() ?? { completedAt: null, failed: false },
     startedAt: Date.now(),
@@ -721,6 +871,7 @@ export async function dispatch(
     outcome: null,
     evidence: emptyEvidence()
   };
+  proofRefusalSurfaces.set(context, surface);
   // Every call runs through here, so the proof is installed before any call can be running.
   setRequestOwner(requestOwner);
   const confirmUse = !parent && inboundProviderRequest() ? beginPluginToolCall(surface) : null;
@@ -740,6 +891,8 @@ export async function dispatch(
       if (inboundPublication()) noteCallReleased(context);
     }
     throw error;
+  } finally {
+    if (!parent && inboundProviderRequest()) finishApprovalMcpDispatch(requestId);
   }
 }
 
@@ -781,6 +934,10 @@ async function dispatchTracked(
     noteConnectorUse(surface, 'tool');
     // Proof for connector identity: this exact request reached this surface's own endpoint.
     if (!nested) noteServedRequest(requestId, surface);
+    // A page can claim arbitrary tool identity. Only an admitted HTTP request
+    // whose actual SDK dispatch agrees with ingress is reusable grant proof.
+    if (!nested && inboundProviderRequest())
+      noteApprovalMcpDispatch(requestId,surface,name,args,context.caller.setupProfileId ?? null);
   }
   const isFinish = isFinishCall(name, args);
   const startedAt = context.startedAt;
@@ -789,7 +946,9 @@ async function dispatchTracked(
   // request id, identity-sensitive handlers (workspace/session/agents) see it before they
   // touch state. If the page is one tick late this stays null; only handlers that actually
   // require identity wait for their own exact mate. Ordinary absolute reads/execs never wait.
-  if (!nested) setCallerConversation(context, callerConversation(name, startedAt, requestId));
+  if (!nested) setCallerConversation(context, context.localOrigin
+    ? requestCorrelation(requestId)?.conversationId ?? null
+    : callerConversation(name, startedAt, requestId));
   await reconcileAgentRequestOwners().catch(error => {
     logWarn(`Worker ownership recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
   });
@@ -900,7 +1059,15 @@ async function dispatchTracked(
   // are timing-sensitive enough that needless awaits can change which terminal frame a poll sees.
   // Connection provenance is an admission fence, not just a handler error: a refused call
   // must not revive its worker or consume/receive input owned by the other connection.
-  const conversationPolicyRefusal = (strictChatAllowlistEnabled()
+  // Do not permit a denied slot to update worker liveness, claim user input or
+  // recover a parked run. This first admission precedes that bookkeeping.
+  if (!context.localOrigin && !nested) {
+    await awaitNativeSlotWitness(requestId, startedAt);
+    if (!context.caller.conversationId && requestId)
+      setCallerConversation(context, callerConversation(name, startedAt, requestId));
+  }
+  const initialSlotRefusal = await slotAdmissionRefusal(context, nested, context.localOrigin);
+  const conversationPolicyRefusal = initialSlotRefusal ?? (strictChatAllowlistEnabled()
     ? await conversationAccessRefusal(context.caller.conversationId)
     : isChatBlocked(context.caller.conversationId) ? BLOCKED_CHAT_REFUSAL : null) ??
     workerConnectionProfileRefusal(context.caller) ??
@@ -1044,7 +1211,8 @@ async function dispatchTracked(
   // Refuse and let the model retry once page evidence is healthy instead.
   // The arrival of this exact call acknowledges earlier injected input before the
   // handler reads the queue. New queued input is still offered only with its result.
-  if (!nested && !workerConnectionProfileRefusal(context.caller)) await acknowledgeToolInput(context.caller.sessionId, context.caller.conversationId, requestId, startedAt)
+  if (!nested && !initialSlotRefusal && !await slotAdmissionRefusal(context, nested, context.localOrigin) && !workerConnectionProfileRefusal(context.caller)) await acknowledgeToolInput(context.caller.sessionId, context.caller.conversationId, requestId, startedAt,
+    async () => !await slotAdmissionRefusal(context, nested, context.localOrigin) && !workerConnectionProfileRefusal(context.caller))
     .catch(() => logWarn('Prior user input receipt could not be saved; its existing claim is preserved'));
   // Permission can change while the liveness/recovery bookkeeping above awaits disk or browser
   // evidence. A prior refusal is monotonic, while a new revoke must take effect before any
@@ -1053,7 +1221,8 @@ async function dispatchTracked(
   if (!preAckPolicyRefusal && strictChatAllowlistEnabled()) {
     preAckPolicyRefusal = await conversationAccessRefusal(context.caller.conversationId);
   }
-  if (!nested && requestId && !preAckPolicyRefusal && !supersededConversation && !compacting) {
+  if (!nested && requestId && !preAckPolicyRefusal && !supersededConversation && !compacting &&
+      !await slotAdmissionRefusal(context, nested, context.localOrigin)) {
     const explicitPoll = name === 'write_stdin' && args && typeof args === 'object'
       ? (args as { session_id?: number }).session_id : undefined;
     const principal = executionPrincipal(requestId, context.caller.sessionId);
@@ -1073,16 +1242,40 @@ async function dispatchTracked(
   }
   if (admissionRefusal === STRICT_CHAT_REFUSAL) await recordUntrustedRefusalNotice(context);
   let handlerRan = false;
+  // Recheck after all attribution and policy awaits, before any handler (including
+  // nested functions.exec children) can execute. Secondary slots have no native
+  // endpoint/binding/epoch proof in this base and must fail closed even when the
+  // general Unattributed opt-in is on.
+  const authorityBeforeHandler = sessionSlotAuthorityRevision(context.caller.sessionId ?? null);
+  const slotRefusal = await slotAdmissionRefusal(context, nested, context.localOrigin);
   markTiming('identity');
-  const invokeHandler = (): Promise<ToolResult> => {
+  const invokeHandler = async (): Promise<ToolResult> => {
     // Identity admission and strict allowlist checks may have awaited storage.
     // A concurrent MarksPanel logout must not let the earlier request run now.
     if (markspanelAccessBlocked()) return Promise.resolve(fail('MARKSPANEL_SIGNING_OUT: Local tools are unavailable while the app closes.'));
+    // The previously admitted caller may have lost its native slot or derived
+    // request owner during ANY prior await. This is the final handler-entry fence.
+    const lastSlotRefusal = await slotAdmissionRefusal(context, nested, context.localOrigin);
+    if (lastSlotRefusal) return failIdentity(lastSlotRefusal);
+    const identityNow = requestCorrelation(context.caller.requestId);
+    if (sessionSlotAuthorityRevision(context.caller.sessionId ?? null) !== authorityBeforeHandler ||
+        (context.caller.sessionId && context.caller.conversationId &&
+         (!identityNow || identityNow.sessionId !== context.caller.sessionId ||
+          identityNow.conversationId !== context.caller.conversationId ||
+          identityNow.providerSessionAnchor !== context.caller.providerSessionAnchor))) {
+      return failIdentity('MCP_SLOT_AUTHORITY_REVOKED: caller identity changed before handler entry. No local tool was run.');
+    }
+    if (context.slotAuthorityRevision !== undefined && context.slotAuthorityRevision !== authorityBeforeHandler)
+      return failIdentity('MCP_SLOT_AUTHORITY_REVOKED: Slot ownership changed before handler entry. No local tool was run.');
+    context.slotAuthorityRevision ??= authorityBeforeHandler;
     handlerRan = true;
+    if (!nested && inboundProviderRequest()) noteApprovalMcpHandlerRan(requestId);
     return run();
   };
   let result = await runInCallContext(context, () =>
-      admissionRefusal
+      slotRefusal
+        ? Promise.resolve(failIdentity(slotRefusal))
+        : admissionRefusal
         ? Promise.resolve(fail(admissionRefusal))
         : compacting
         ? Promise.resolve(fail(COMPACTION_IN_PROGRESS_REFUSAL))
@@ -1149,6 +1342,10 @@ async function dispatchTracked(
     ? await conversationAccessRefusal(context.caller.conversationId)
     : isChatBlocked(context.caller.conversationId) ? BLOCKED_CHAT_REFUSAL : null) ??
     workerConnectionProfileRefusal(context.caller);
+  // Handler completion is not permission to deliver its output. A browser slot
+  // can be disabled or its native binding replaced while the handler awaits.
+  const revokedAtDelivery = !initialSlotRefusal && !slotRefusal
+    ? await slotAdmissionRefusal(context, nested, context.localOrigin) : null;
   const currentProviderProof = context.caller.providerSessionAnchor ? requestCorrelation(requestId) : null;
   const providerIdentityChanged = !!context.caller.providerSessionAnchor &&
     (!currentProviderProof || currentProviderProof.conversationId !== context.caller.conversationId || currentProviderProof.sessionId !== context.caller.sessionId);
@@ -1164,10 +1361,17 @@ async function dispatchTracked(
   }
   // Nested exec children are counted under their own names, like direct calls.
   noteToolCall(name, toolOutcome(result), Date.now() - callStartedAt);
-  const deliveryFenced = providerIdentityChanged || Boolean(conversationPolicyRefusal) || compacting || supersededConversation || Boolean(silentCeilingWorker) ||
+  const deliveryFenced = Boolean(revokedAtDelivery) || providerIdentityChanged || Boolean(conversationPolicyRefusal) || compacting || supersededConversation || Boolean(silentCeilingWorker) ||
     Boolean(deliveryPolicyRefusal) ||
     compactingConversation(context.caller.conversationId) !== null || Boolean(context.caller.conversationId &&
       (await conversationAttachment(context.caller.conversationId, context.caller.sessionId ?? null)) === 'superseded');
+  if ((!handlerRan || deliveryFenced) && !nested && inboundProviderRequest())
+    invalidateApprovalMcpDispatch(requestId);
+  if (revokedAtDelivery) {
+    result = failIdentity('MCP_SLOT_AUTHORITY_REVOKED: native slot authorization changed while this operation ran; its result was withheld. Do not automatically repeat the operation.');
+    context.evidence = emptyEvidence();
+    context.outcome = 'tool_internal_error';
+  }
   // Never erase an identity a handler proved more strongly (agents::callerNow). The old
   // post-handler pass could fail to rediscover evidence that callerNow had already reserved
   // and then set agent back to null, which is the live WORKER_IDENTITY_LOST / missing-inbox
@@ -1189,22 +1393,18 @@ async function dispatchTracked(
   // retry after a lost result. The SDK exposes the JSON-RPC id, but a model-issued retry is
   // a new MCP request with a new id, so that id cannot prove the previous finish result was
   // seen. The broker therefore re-offers rather than assuming; see acknowledgeOffers.
-  const acknowledgedForConversation = deliveryFenced || nested
+  const acknowledgedForConversation = deliveryFenced || nested || Boolean(await slotAdmissionRefusal(context, nested, context.localOrigin))
     ? null
-    : acknowledgeOffersForCaller(
+    : await acknowledgeOffersForCallerGuarded(
         context.caller,
         isFinish,
         startedAt,
-        isFinish
+        isFinish,
+        async () => !await slotAdmissionRefusal(context, nested, context.localOrigin) && !workerConnectionProfileRefusal(context.caller)
       );
   const acknowledged = acknowledgedForConversation?.messages ?? [];
-  if (acknowledged.length) {
-    // In particular, a prime ACK of a worker finish cannot authorize the browser
-    // to retire that worker until the exact broker receipt crossed durable storage.
-    try { await persistCompletedReportAcksNow(); }
-    catch (error) { logWarn(`multi-agent: report ACK is not durable: ${String(error)}`); }
-  }
   for (const message of acknowledged) {
+    if (await slotAdmissionRefusal(context, nested, context.localOrigin)) break;
     // The exact caller conversation is stronger than the friendly recipient id and remains
     // unique after a run parks. Without this override, a parked Prime A acknowledging its report
     // while Prime B is active could file the delivery into B's `prime` session (or Unattributed).
@@ -1237,7 +1437,7 @@ async function dispatchTracked(
   };
   // Ordinary tools carry direct user input, but only the explicit finish signal
   // advances a planned stage. Successful work is not evidence that a stage is done.
-  const userInput = nested || deliveryFenced ? { messages: [], reminder: '' } : await offerToolInput(context.caller.sessionId, context.caller.conversationId, context.caller.requestId, startedAt, name === 'session_finish' && !result.isError).catch(() => {
+  const userInput = nested || deliveryFenced || await slotAdmissionRefusal(context, nested, context.localOrigin) ? { messages: [], reminder: '' } : await offerToolInput(context.caller.sessionId, context.caller.conversationId, context.caller.requestId, startedAt, name === 'session_finish' && !result.isError).catch(() => {
     logWarn('User input could not be attached; the completed tool result is preserved');
     return { messages: [], reminder: '' };
   });
@@ -1250,7 +1450,8 @@ async function dispatchTracked(
     if (userInput.reminder) attachments.push({ type: 'text', text: '\n\n' + userInput.reminder });
     delivered = { ...delivered, content: [...delivered.content, ...attachments] };
   }
-  if (!nested && handlerRan && !deliveryFenced) {
+  if (!nested && handlerRan && !deliveryFenced &&
+      !await slotAdmissionRefusal(context, nested, context.localOrigin)) {
     delivered = await withBackgroundExecRecovery(context, delivered, name);
   }
   if (!nested) delivered = await withIdentityRecoveredNotice(context, delivered);
@@ -1272,6 +1473,13 @@ async function dispatchTracked(
     const own = delivered.structuredContent['supplemental_context'];
     const merged = [typeof own === 'string' ? own : '', supplemental].filter(Boolean).join('\n');
     if (supplemental) delivered = { ...delivered, structuredContent: { ...delivered.structuredContent, supplemental_context: merged } };
+  }
+  // Last output fence: no potentially sensitive handler result, agent inbox or
+  // user input is recorded or returned if ownership changed during delivery awaits.
+  if (!initialSlotRefusal && !slotRefusal && await slotAdmissionRefusal(context, nested, context.localOrigin)) {
+    delivered = failIdentity('MCP_SLOT_AUTHORITY_REVOKED: result withheld after slot authority changed. The operation may have completed; do not retry automatically.');
+    context.evidence = emptyEvidence();
+    context.outcome = 'tool_internal_error';
   }
   const recorderStartedAt = Date.now();
   // Event duration includes identity/handler/delivery work. Recorder and local HTTP finish
@@ -1310,6 +1518,9 @@ async function dispatchTracked(
   } else {
     void recording.then(() => logInfo(`mcp recording surface=${surface} recorder_async_ms=${Date.now() - recorderStartedAt}`));
     holdWhileSettling(context, recording);
+  }
+  if (!initialSlotRefusal && !slotRefusal && await slotAdmissionRefusal(context, nested, context.localOrigin)) {
+    return failIdentity('MCP_SLOT_AUTHORITY_REVOKED: result withheld before transport delivery. The operation may have completed; do not retry automatically.');
   }
   // Retire a completed run only after this call has had every chance to acknowledge and
   // receive its inbox. Doing it inside acknowledgeOffers would let `agents status` destroy

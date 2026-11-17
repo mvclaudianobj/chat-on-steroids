@@ -43,7 +43,7 @@ import type {
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
 import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
-import { applyTurnIdentity, authoredTimeOf, chronological, injectedUserMessage, positionOf, projectTimeline, residenceOf,
+import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
 import { agentPlanSchema, agentPlanUpdateSchema, MAX_AGENT_PLAN_BYTES, type AgentPlan, type AgentPlanUpdate } from '../../shared/agent-plan.js';
@@ -395,6 +395,7 @@ function storedTextEqual(left: StoredText | undefined, right: StoredText | undef
 function emptySummary(id: string, title: string, conversationId: string | null): SessionSummary {
   const now = Date.now();
   return {
+    slot: 1,
     id,
     title,
     conversationId,
@@ -520,10 +521,10 @@ function enqueueSessionOperation<T>(entry: OpenSession, label: string, operation
  */
 export async function withSessionMutationFence<T>(
   id: string,
-  operation: (summary: Readonly<SessionSummary>) => Promise<T>
+  operation: (summary: Readonly<SessionSummary>, historySeq: number) => Promise<T>
 ): Promise<T> {
   const entry = await ensureOpen(id);
-  return enqueueSessionOperation(entry, 'external policy fence', () => operation(entry.summary));
+  return enqueueSessionOperation(entry, 'external policy fence', () => operation(entry.summary, entry.historySeq));
 }
 
 /**
@@ -588,6 +589,7 @@ async function flushSessionEntry(entry: OpenSession): Promise<void> {
 // ----------------------------------------------------------------- create
 
 export async function createSession(options: {
+  slot?: import('../../shared/slots.js').ChatSlot;
   /** Reserved by an accepted opening outbox row; never supplied by model tools. */
   reservedId?: string;
   title?: string;
@@ -606,12 +608,17 @@ export async function createSession(options: {
     }
   }
   const summary = emptySummary(id, options.title?.trim() || 'ChatGPT session', options.conversationId ?? null);
+  if (options.slot) summary.slot = options.slot;
   if (options.temporaryChat || options.origin?.temporaryChat) summary.temporaryChat = true;
   summary.origin = options.origin ?? null;
   if (options.titleSource) summary.titleSource = options.titleSource;
   if (options.origin?.fromSessionId) {
     const source = await getSession(options.origin.fromSessionId);
     if (source?.projectId) summary.projectId = source.projectId;
+    if (source) {
+      if (options.slot && options.slot !== (source.slot ?? 1)) throw new Error('Branch must keep its source slot');
+      summary.slot = source.slot ?? 1;
+    }
   }
   // Invalidate before exposing the in-flight live entry. A cached miss must never hide a
   // session that this process has started creating, even while its first durable write awaits.
@@ -801,9 +808,29 @@ async function readCanonicalMessages(id: string, aliasesCollapsed?: () => void):
       seq = Math.max(seq, event.seq);
       out.delete(key);
     }
-    out.set(firstKey, { ...latest, messageId: first.messageId, origin: first.origin ?? first.seq,
+    const knownSettlements = group.map(([, event]) => settledPositionOf(event)).filter((at): at is number => at !== undefined);
+    const firstTerminal = group.find(([, event]) => event.final === true || event.state === 'final')?.[1];
+    const firstSettlement = settledPositionOf(first);
+    const settledAtSeq = firstSettlement !== undefined ? Math.min(...knownSettlements)
+      : first.final === false && first.state !== 'final'
+        ? knownSettlements.length ? Math.min(...knownSettlements) : firstTerminal ? positionOf(firstTerminal) : undefined
+        : undefined;
+    out.set(firstKey, { ...latest, messageId: first.messageId, origin: first.origin ?? first.seq, settledAtSeq,
       time: first.time, seq, turnId: group.find(([, event]) => event.turnId)?.[1].turnId,
       ...(group.some(([, event]) => event.goalEligible === true) ? { goalEligible: true } : {}) });
+  }
+  for (const [key, event] of out) {
+    if (event.kind !== 'user_message' || !event.replaces || !event.parentId || event.replacesConfirmed === true) continue;
+    const replaced = out.get(`user_message\u0000${event.replaces}`);
+    const parent = out.get(`assistant_message\u0000${event.parentId}`) ?? out.get(providers.get(event.parentId)?.[0]?.[0] ?? '');
+    if (replaced?.kind === 'user_message' && parent?.kind === 'assistant_message' &&
+        (parent.final === true || parent.state === 'final')) {
+      const parentSettledAt = settledPositionOf(parent);
+      if (parentSettledAt !== undefined && parentSettledAt > positionOf(replaced) && parentSettledAt < positionOf(event)) {
+        const { replaces: _replaces, ...clean } = event;
+        out.set(key, clean);
+      }
+    }
   }
   return out;
 }
@@ -1112,11 +1139,12 @@ async function ensureOpen(id: string): Promise<OpenSession> {
 
 /** A hold-call result or app status is not evidence of new work. */
 function noteFinishWork(summary: SessionSummary, event: SessionEvent): void {
-  if (!summary.finishTurn || (event.turnId && event.turnId !== summary.finishTurn.turnId)) return;
+  const turnId = event.kind === 'assistant_message' ? effectiveFinalTurnId(summary.timelineTurns, event) : event.turnId;
+  if (!summary.finishTurn || (turnId && turnId !== summary.finishTurn.turnId)) return;
   // A progress note of this turn reported after it completed or was stopped is not work, as in
   // readCompletedFinal; a turn whose view failed is reopened by its fresh note, which stays work.
-  if (event.kind === 'assistant_message' && event.final !== true && event.state !== 'final' && !!event.turnId &&
-      summary.activeTurnId !== event.turnId && summary.timelineTurns?.[event.turnId]?.endOrigin !== undefined &&
+  if (event.kind === 'assistant_message' && event.final !== true && event.state !== 'final' && !!turnId &&
+      summary.activeTurnId !== turnId && summary.timelineTurns?.[turnId]?.endOrigin !== undefined &&
       (summary.lastTurnOutcome === 'completed' || summary.lastTurnOutcome === 'stopped')) return;
   const meaningful = event.kind === 'user_message' || event.kind === 'assistant_message' ||
     (event.kind === 'progress' && event.source !== 'app') ||
@@ -1431,7 +1459,7 @@ function continuesFinalText(previous: StoredText, next: StoredText): boolean {
 export function upsertMessageEvent(
   sessionId: string,
   event: NewMessageEvent,
-  options: { preferTime?: boolean; work?: boolean } = {}
+  options: { preferTime?: boolean; work?: boolean; replacementOnly?: true } = {}
 ): Promise<{ event: MessageEvent; changed: boolean; contentChanged: boolean }> {
   const directKey = messageKey(event as MessageEvent);
   if (!directKey) throw new Error('Canonical message update requires ChatGPT messageId');
@@ -1449,6 +1477,12 @@ export function upsertMessageEvent(
       const key = !entry.messages.has(directKey) && providerMatches.length === 1 ? providerMatches[0]![0] : directKey;
       const candidate = entry.messages.get(key);
       const previous = candidate?.kind === 'tool_call' ? undefined : candidate;
+      // Confirmation follows a history read. A native revision may have queued since
+      // that snapshot; apply only its replacement evidence to the current user row.
+      if (options.replacementOnly && previous?.kind === 'user_message' && event.kind === 'user_message') {
+        const { seq: _seq, ...current } = previous;
+        event = { ...current, replaces: event.replaces, replacesConfirmed: event.replacesConfirmed };
+      }
       // A changed provider timestamp caused this alias; it is not a correction of
       // the original anchor. Same-key DOM-to-Fiber timestamp promotion still applies.
       const preferTime = options.preferTime === true && key === directKey;
@@ -1530,7 +1564,9 @@ export function upsertMessageEvent(
                 reaction: event.reaction === undefined ? previous.reaction : event.reaction,
                 // Where it sits in ChatGPT's tree, and which version it replaced, do not change once known.
                 parentId: previous.parentId ?? event.parentId,
-                replaces: previous.replaces ?? event.replaces,
+                replaces: previous.replacesConfirmed === true ? previous.replaces
+                  : event.replacesConfirmed === true ? event.replaces : previous.replaces ?? event.replaces,
+                ...(previous.replacesConfirmed === true || event.replacesConfirmed === true ? { replacesConfirmed: true as const } : {}),
                 automatic: previous.automatic ?? event.automatic,
                 // App-owned originals/previews retain their outbox identity when the
                 // provider later observes different native attachment ids for that send.
@@ -1586,7 +1622,7 @@ export function upsertMessageEvent(
             previous.resolvedModel === nextEvent.resolvedModel &&
             JSON.stringify(previous.references) === JSON.stringify(nextEvent.references))) &&
         (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
-          (nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.automatic === previous.automatic && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
+          (nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
         (previous.turnId ?? undefined) === settledTurnId &&
         (nextEvent.agent === undefined || previous.agent === nextEvent.agent) &&
         (!preferTime || previous.time === nextEvent.time)
@@ -1606,7 +1642,10 @@ export function upsertMessageEvent(
           (previous.kind === 'assistant_message' && (previous.final === true || previous.state === 'final') === nextEvent.final))
           ? workSequence(previous) : entry.nextSeq,
         ...(nextEvent.kind === 'assistant_message' && nextEvent.final
-          ? { finalContentSeq: sameMessage && previous?.kind === 'assistant_message' &&
+          ? { settledAtSeq: previous?.kind === 'assistant_message'
+                ? settledPositionOf(previous) ?? (previous.final === false && previous.state !== 'final' ? entry.nextSeq : undefined)
+                : undefined,
+              finalContentSeq: sameMessage && previous?.kind === 'assistant_message' &&
                 (previous.final === true || previous.state === 'final')
               // Old records do not distinguish a content revision from an HTML update.
               // Keep their first anchor until genuinely new final content is observed.
@@ -2054,6 +2093,9 @@ type UserMessageEvent = Extract<SessionEvent, { kind: 'user_message' }>;
  */
 const latestQuestionCache = new Map<string, { revision: number; turns: unknown; message: UserMessageEvent | undefined }>();
 
+/** A completion refusal can be read repeatedly by Goal, queue and recovery; log once per journal revision. */
+const rejectedPromotedFinalLogRevision = new Map<string, number>();
+
 /** A scan already running for a revision; callers at that revision share it (CodeRabbit on #2030). */
 const latestQuestionScans = new Map<string, { revision: number; turns: unknown; scan: Promise<SessionEvent[]> }>();
 
@@ -2130,15 +2172,17 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
   ]);
   const questions = latestQuestion ? [latestQuestion] : [];
   if (entry.nextSeq !== revision || entry.summary.conversationId !== conversationId) return null;
+  const turns = entry.summary.timelineTurns;
+  const eventTurnId = (event: SessionEvent): string | undefined =>
+    event.kind === 'assistant_message' ? effectiveFinalTurnId(turns, event) : event.turnId;
   const sameTurn = (left: string | null | undefined, right: string | null | undefined) => !!left && !!right &&
-    responseTurnId(entry.summary.timelineTurns, left) === responseTurnId(entry.summary.timelineTurns, right);
+    responseTurnId(turns, left) === responseTurnId(turns, right);
   // A reload after the page's ten-minute check (`stalled`) opens a second document-local turn for
   // the same unanswered question; ChatGPT's final can then arrive for the first one while the
   // second completes (2026-10-14). That reopen is the same response. A new question gives the
   // reopened turn a different `questionId`, and a second answer after a real end (Regenerate)
   // follows a completed end, so neither is joined.
   const reopenedAfterStall = (left: string | null | undefined, right: string | null | undefined): boolean => {
-    const turns = entry.summary.timelineTurns;
     if (!left || !right || !turns) return false;
     const a = turns[responseTurnId(turns, left)], b = turns[responseTurnId(turns, right)];
     if (!a || !b || a === b || !a.questionId || a.questionId !== b.questionId) return false;
@@ -2151,53 +2195,85 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
   // These facts may arrive in either batch; never manufacture assistant prose.
   const imageEnd = (event: SessionEvent) => event.kind === 'turn_end' && event.outcome === 'completed' &&
     !!event.providerMessageId && !!event.turnId && (!turnId || sameTurn(event.turnId, turnId)) &&
-    recent.some(image => image.kind === 'native_image' && image.messageId === event.providerMessageId &&
-      image.providerStatus === 'finished_successfully' && sameTurn(image.turnId, event.turnId));
-  const final = recent.findLast(event => imageEnd(event) || (event.kind === 'assistant_message' && event.final === true &&
-    (!!event.message.text.trim() || !!event.providerMessageId) && !!event.messageId && (!turnId || event.turnId === turnId ||
-      (!!event.providerMessageId && (sameTurn(event.turnId, turnId) || reopenedAfterStall(event.turnId, turnId))) ||
-      (turnId.startsWith('reply:') && event.messageId === turnId.slice(6)))));
+    recent.some(image => {
+      if (image.kind !== 'native_image' || image.messageId !== event.providerMessageId ||
+          image.providerStatus !== 'finished_successfully') return false;
+      if (sameTurn(image.turnId, event.turnId)) return true;
+      if (!image.turnId) return false;
+      // The canonical image keeps its first owner across a reload. A recorded continued
+      // boundary can still prove that its image-only final belongs to the successor turn.
+      const resolvedImageTurn = effectiveFinalTurnId(turns, {
+        kind: 'assistant_message', turnId: image.turnId, final: true,
+        origin: positionOf(event), seq: event.seq, time: event.time
+      });
+      return sameTurn(resolvedImageTurn, event.turnId);
+    });
+  const final = recent.findLast(event => {
+    if (imageEnd(event)) return true;
+    if (event.kind !== 'assistant_message' || event.final !== true ||
+        (!event.message.text.trim() && !event.providerMessageId) || !event.messageId) return false;
+    const resolvedTurnId = eventTurnId(event);
+    return !turnId || resolvedTurnId === turnId ||
+      (!!event.providerMessageId && (sameTurn(resolvedTurnId, turnId) || reopenedAfterStall(resolvedTurnId, turnId))) ||
+      (turnId.startsWith('reply:') && event.messageId === turnId.slice(6));
+  });
   if (!final || (final.kind !== 'assistant_message' && final.kind !== 'turn_end')) return null;
   const messageId = final.kind === 'turn_end' ? final.providerMessageId : final.messageId;
   if (!messageId) return null;
+  const finalTurnId = eventTurnId(final);
   const seq = final.kind === 'turn_end' ? positionOf(final) : final.finalContentSeq ?? positionOf(final);
   const completedAt = final.kind === 'turn_end' ? final.time : final.finalObservedAt ?? final.time;
   const question = questions[0];
-  const correction = (event: SessionEvent) => isTurnCorrection(event, final.turnId, entry.summary.timelineTurns) && positionOf(event) < seq;
+  const correction = (event: SessionEvent) => isTurnCorrection(event, finalTurnId, turns) && positionOf(event) < seq;
   // The question this turn answered, reported again after the answer, is not a new question: a
   // new chat's first message can reach the page as "just authored" (re-escaped) only after
   // ChatGPT's redraw, when the turn has already ended. A genuinely new question has a new id.
-  const ownQuestion = final.turnId ? entry.summary.timelineTurns?.[final.turnId]?.questionId : undefined;
+  const ownQuestion = finalTurnId ? turns?.[finalTurnId]?.questionId : undefined;
   const nativeFinal = final.kind === 'turn_end' || (final.final === true && !!final.providerMessageId);
   // Nor is the turn's own question recorded after its answer: ChatGPT stamps a fast answer with its
   // server time, the page stamps the question with the local clock, and a clock running ahead put
   // "worker ready" before the question it answered (#1086, Windows VM, 2.1.41).
-  if (question && positionOf(question) >= positionOf(final) && !correction(question) &&
-      !(ownQuestion && question.kind === 'user_message' && question.messageId === ownQuestion)) return null;
+  // When a steered continuation reused an earlier turn segment's final message id, the message was
+  // first opened before the continuation's question and finalized at `seq` after it.
+  const promotedFinal = final.kind === 'assistant_message' && finalTurnId !== final.turnId;
+  const finalPosition = promotedFinal ? seq : positionOf(final);
+  if (question && !correction(question) && !(ownQuestion && question.kind === 'user_message' && question.messageId === ownQuestion) &&
+      (positionOf(question) >= finalPosition || (promotedFinal && !sameTurn(question.turnId, finalTurnId)))) return null;
   // With no generation identity, require an actual preceding authored boundary.
-  if (!final.turnId && (!question || question.time > final.time)) return null;
-  if (entry.summary.activeTurnId && !sameTurn(entry.summary.activeTurnId, final.turnId)) return null;
+  if (!finalTurnId && (!question || question.time > final.time)) return null;
+  if (entry.summary.activeTurnId && !sameTurn(entry.summary.activeTurnId, finalTurnId)) return null;
   const boundaries = recent.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end').sort((a, b) => a.seq - b.seq);
   const last = boundaries.at(-1), prior = boundaries.at(-2);
+  // A delayed revision is not a new generation: a promoted final cannot override its
+  // resolved owner's failed/stopped end. A later start of that owner reopens the boundary.
+  const finalBoundary = boundaries.findLast(event => sameTurn(event.turnId, finalTurnId));
+  if (promotedFinal && finalBoundary?.kind === 'turn_end' &&
+      (finalBoundary.outcome === 'failed' || finalBoundary.outcome === 'stopped')) {
+    if (rejectedPromotedFinalLogRevision.get(sessionId) !== revision) {
+      logInfo(`session ${sessionId}: refused promoted final for turn ${finalTurnId} because its latest end was ${finalBoundary.outcome}`);
+      rejectedPromotedFinalLogRevision.set(sessionId, revision);
+      if (rejectedPromotedFinalLogRevision.size > 200) rejectedPromotedFinalLogRevision.delete(rejectedPromotedFinalLogRevision.keys().next().value!);
+    }
+    return null;
+  }
   const nativeReopen = !!final.providerMessageId && last?.kind === 'turn_start' && last.source === 'app' &&
-    last.turnId === final.turnId && prior?.kind === 'turn_end' && prior.turnId === final.turnId && prior.outcome === 'completed';
+    last.turnId === finalTurnId && prior?.kind === 'turn_end' && prior.turnId === finalTurnId && prior.outcome === 'completed';
   // A progress note of a turn that had ended is not new work: ChatGPT draws a finished turn's steps
   // as one collapsed group, and the note written before its tool calls can reach the page only then
   // (2.1.48 release round). The recorder no longer stamps it as work; decided here too, from the stored
   // owner and turn index, so notes saved before that, or of turns older than the recorder's memory,
   // still let the final settle. A turn open again counts its notes.
-  const turns = entry.summary.timelineTurns;
-  const finalTurn = final.turnId && turns ? turns[responseTurnId(turns, final.turnId)] : undefined;
+  const finalTurn = finalTurnId && turns ? turns[responseTurnId(turns, finalTurnId)] : undefined;
   const lateNote = (event: SessionEvent): boolean => {
     if (event.kind !== 'assistant_message' || event.final === true || event.state === 'final' || !event.turnId ||
         sameTurn(entry.summary.activeTurnId, event.turnId)) return false;
-    if (!sameTurn(event.turnId, final.turnId)) {
+    if (!sameTurn(event.turnId, finalTurnId)) {
       const own = turns?.[responseTurnId(turns, event.turnId)];
       return !!own && !!finalTurn && own !== finalTurn && own.endOrigin !== undefined && own.origin < finalTurn.origin;
     }
     return nativeFinal && recent.some(end => end.kind === 'turn_end' && end.outcome === 'completed' &&
-      sameTurn(end.turnId, final.turnId) && end.seq < event.seq &&
-      !recent.some(start => start.kind === 'turn_start' && sameTurn(start.turnId, final.turnId) && start.seq > end.seq && start.seq < event.seq));
+      sameTurn(end.turnId, finalTurnId) && end.seq < event.seq &&
+      !recent.some(start => start.kind === 'turn_start' && sameTurn(start.turnId, finalTurnId) && start.seq > end.seq && start.seq < event.seq));
   };
   if (recent.some(event => {
     if (event === final || workSequence(event) <= seq || lateNote(event)) return false;
@@ -2208,24 +2284,31 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
       // request or conflicting generation is fresh work, not a trailing result.
       const owner = event.source === 'mcp' && event.call.attribution === 'request_id'
         ? recordedRequestTurn(entry.summary.requestTurns, event.call.requestId, conversationId) : undefined;
+      const ownerMatchesFinal = !!owner && !!finalTurnId && (sameTurn(owner.turnId, finalTurnId) ||
+        continuedRequestTurn(turns, owner.turnId, finalTurnId, Number.MAX_SAFE_INTEGER) === responseTurnId(turns, finalTurnId));
       return !(final.providerMessageId && (final.kind === 'turn_end' || final.state === 'final') && owner && owner.origin < seq &&
-        sameTurn(owner.turnId, final.turnId) && event.call.conversationId === conversationId &&
-        (!event.turnId || sameTurn(event.turnId, final.turnId)));
+        ownerMatchesFinal && event.call.conversationId === conversationId &&
+        (!event.turnId || sameTurn(event.turnId, finalTurnId) || sameTurn(event.turnId, owner.turnId)));
     }
     // The page's ten-minute check ends a turn as `stalled` when it never saw the end. After
     // ChatGPT's own final for that turn, the turn did end; nothing new happened (#1099).
-    const sameResponse = sameTurn(event.turnId, final.turnId) || (nativeFinal && reopenedAfterStall(event.turnId, final.turnId));
+    const sameResponse = sameTurn(eventTurnId(event), finalTurnId) || (nativeFinal && reopenedAfterStall(eventTurnId(event), finalTurnId));
     if (event.kind === 'turn_end') return !sameResponse ||
       (event.outcome !== 'completed' && !(event.outcome === 'stalled' && nativeFinal));
     // The first start of the final's own turn, recorded after that final: ChatGPT reported a fast
     // answer's end before the page opened the turn from the Send receipt (#1099). Not new work.
-    if (event.kind === 'turn_start') return !(nativeReopen && event === last) && !(sameResponse && event.turnId !== final.turnId) &&
-      !(event.source !== 'app' && !!final.turnId && event.turnId === final.turnId &&
-        entry.summary.timelineTurns?.[final.turnId]?.origin === positionOf(event));
+    if (event.kind === 'turn_start') {
+      // A duplicate document starts before the shared final. A retry can inherit the same
+      // response id from a late call, but its start follows the already-recorded final.
+      const duplicateDocumentStart = sameResponse && event.turnId !== finalTurnId && positionOf(event) < seq;
+      return !(nativeReopen && event === last) && !duplicateDocumentStart &&
+        !(event.source !== 'app' && !!finalTurnId && event.turnId === finalTurnId &&
+          turns?.[finalTurnId]?.origin === positionOf(event));
+    }
     if (event.kind === 'user_message') return !correction(event) && !(ownQuestion && event.messageId === ownQuestion);
     return event.kind === 'assistant_message' || event.kind === 'page_tool';
   })) return null;
-  return { messageId, turnId: final.turnId ?? null, completedAt, contentSeq: seq,
+  return { messageId, turnId: finalTurnId ?? null, completedAt, contentSeq: seq,
     text: final.kind === 'turn_end' ? '' : modelFacingText(final.message.text, final.renderedHtml) };
 }
 
@@ -2408,6 +2491,36 @@ export async function turnEndedDurably(
 }
 
 /**
+ * Whether `turnId` answers a question this app delivered itself (a Goal message, a Goal or Loop
+ * follow-up its page typed, or an automatic Continue) in a chat that has already run recorded local calls.
+ *
+ * Recovery refuses a turn that has no recorded call, so that it never reloads a page the app has
+ * no part in. A delivered question is the app's own work, and the chat's earlier calls show it is
+ * connected: when every turn of that question fails before a tool call, nothing else can ever
+ * restart the chat (2026-11-12, #2163: three idle hours with Goal on). A question typed by the
+ * person, or a chat that never ran a call, still counts as having none.
+ */
+export async function deliveredQuestionInWorkingChat(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
+  assertSessionId(sessionId);
+  await settleSessionWrites(sessionId);
+  const turns = (await getSession(sessionId))?.timelineTurns;
+  const questionId = turns?.[turnId]?.questionId;
+  if (!questionId) return false;
+  const [question] = await readRecentEventsFromDisk(sessionId, 1, {
+    kinds: ['user_message'], before: Number.POSITIVE_INFINITY,
+    acceptEvent: event => event.kind === 'user_message' && event.messageId === questionId
+  });
+  // A Goal or Loop follow-up its page typed has no input id; the recorder marks it `automatic` (#1655).
+  if (!question || (!injectedUserMessage(question, turns) && !(question.kind === 'user_message' && question.automatic === true))) return false;
+  const calls = await readRecentEventsFromDisk(sessionId, 1, {
+    kinds: ['tool_call'], before: Number.POSITIVE_INFINITY,
+    acceptEvent: call => call.kind === 'tool_call' && call.source === 'mcp' &&
+      call.call?.conversationId === conversationId && call.call.attribution === 'request_id'
+  });
+  return calls.length > 0;
+}
+
+/**
  * Recorded local execution by any turn that answered the same question as `turnId`.
  *
  * A reload can reopen a question as a new local turn with no work of its own — measured
@@ -2417,6 +2530,7 @@ export async function turnEndedDurably(
  */
 export async function questionHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   if (await turnHasMcpCall(sessionId, conversationId, turnId)) return true;
+  if (await deliveredQuestionInWorkingChat(sessionId, conversationId, turnId)) return true;
   const turns = (await getSession(sessionId))?.timelineTurns ?? {};
   const question = turns[turnId]?.questionId;
   if (!question) return false;
@@ -2829,12 +2943,30 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
         : null;
     const { [META_HISTORY_SEQ]: _historySeq, [META_CANONICAL_PROJECTION]: canonicalProjection, [META_TOKEN_ESTIMATE]: tokenEstimate, ...publicFields } = parsed;
     const publicSummary = publicFields as SessionSummary;
+    // Old meta.json belongs to slot 1; malformed values grant no alternative browser.
+    if (publicSummary.slot !== 1 && publicSummary.slot !== 2 && publicSummary.slot !== 3)
+      publicSummary.slot = 1;
     if (publicSummary.retiredChatAt !== undefined) {
       const retired = publicSummary.retiredChatAt;
       publicSummary.retiredChatAt = retired && typeof retired === 'object' && !Array.isArray(retired)
         ? Object.fromEntries(Object.entries(retired).filter(([chat, at]) =>
           Array.isArray(publicSummary.chatIds) && publicSummary.chatIds.includes(chat) &&
           chat !== publicSummary.conversationId && typeof at === 'number' && Number.isFinite(at) && at >= 0))
+        : {};
+    }
+    if (publicSummary.committedResumeHandoffBySource !== undefined) {
+      const provenance = publicSummary.committedResumeHandoffBySource;
+      publicSummary.committedResumeHandoffBySource = provenance &&
+        typeof provenance === 'object' && !Array.isArray(provenance)
+        ? Object.fromEntries(Object.entries(provenance).filter(([from, edge]) =>
+          Array.isArray(publicSummary.chatIds) && publicSummary.chatIds.includes(from) &&
+          from !== publicSummary.conversationId &&
+          !!edge && typeof edge === 'object' && !Array.isArray(edge) &&
+          typeof edge.to === 'string' && publicSummary.chatIds.includes(edge.to) &&
+          edge.to !== from && typeof edge.handoffId === 'string' &&
+          /^[0-9a-z-]{8,64}$/i.test(edge.handoffId) &&
+          Number.isSafeInteger(edge.retiredAt) && edge.retiredAt >= 0 &&
+          edge.retiredAt === publicSummary.retiredChatAt?.[from]))
         : {};
     }
     if (publicSummary.titleSource !== undefined && !['fallback', 'provider', 'manual', 'seat'].includes(publicSummary.titleSource)) delete publicSummary.titleSource;
@@ -3668,11 +3800,13 @@ export async function getSession(id: string): Promise<SessionSummary | null> {
 }
 
 /** No I/O or await: an approval token's final commit must see the current live owner. */
-export function peekSessionApprovalIdentity(id: string): { conversationId: string | null; turnId: string | null; projectId: string | null; ended: boolean } | null {
+export function peekSessionApprovalIdentity(id: string): { conversationId: string | null; turnId: string | null; projectId: string | null;
+  slot: import('../../shared/slots.js').ChatSlot; slotAuthorityEpoch: string; ended: boolean } | null {
   const entry = open.get(id);
   if (!entry) return null;
   return { conversationId: entry.summary.conversationId, turnId: entry.summary.activeTurnId ?? null,
     projectId: entry.summary.projectId ?? null,
+    slot: entry.summary.slot ?? 1, slotAuthorityEpoch: entry.summary.slotAuthorityEpoch ?? 'legacy',
     ended: entry.summary.endedAt !== null };
 }
 
@@ -4182,6 +4316,68 @@ export async function setSessionRemoteMode(id: string, profileId: string | null)
   });
 }
 
+/** The browser slot is owned by the durable session. Unknown sessions have no implicit slot. */
+export async function slotOfSession(sessionId: string): Promise<import('../../shared/slots.js').ChatSlot | null> {
+  const summary = await getSession(sessionId);
+  return summary ? summary.slot ?? 1 : null;
+}
+
+/** The persisted move identity, not merely the visible slot number. */
+export async function slotAuthorityOfSession(sessionId: string): Promise<{
+  slot: import('../../shared/slots.js').ChatSlot;
+  epoch: string;
+} | null> {
+  const summary = await getSession(sessionId);
+  if (!summary) return null;
+  return { slot: summary.slot ?? 1, epoch: summary.slotAuthorityEpoch ?? 'legacy' };
+}
+
+/** Post-commit, synchronous revocation notification. The durable move is already
+ * complete; listeners must withdraw old in-memory authority before this yields. */
+const slotAuthorityChangeListeners = new Set<(
+  sessionId: string, from: import('../../shared/slots.js').ChatSlot,
+  to: import('../../shared/slots.js').ChatSlot
+) => void>();
+const liveSlotAuthorityRevisions = new Map<string, number>();
+/** Synchronous authority fence for handlers after their last asynchronous slot check. */
+export function sessionSlotAuthorityRevision(sessionId: string | null): number {
+  return sessionId ? liveSlotAuthorityRevisions.get(sessionId) ?? 0 : 0;
+}
+export function onSessionSlotAuthorityChanged(listener: (
+  sessionId: string, from: import('../../shared/slots.js').ChatSlot,
+  to: import('../../shared/slots.js').ChatSlot
+) => void): () => void {
+  slotAuthorityChangeListeners.add(listener);
+  return () => { slotAuthorityChangeListeners.delete(listener); };
+}
+
+/** The native-confirmed owner slot is persisted before any browser routing changes. */
+export async function moveSessionToSlot(id: string, from: import('../../shared/slots.js').ChatSlot,
+  to: import('../../shared/slots.js').ChatSlot, conversationId: string | null,
+  assertAuthorized?: () => void): Promise<SessionSummary> {
+  const entry = await ensureOpen(id);
+  return enqueueSessionOperation(entry, 'slot move', async () => {
+    // Session operations are serialized; revocation may happen while this move
+    // waits for another write even after the main IPC checked native consent.
+    assertAuthorized?.();
+    if ((entry.summary.slot ?? 1) !== from || entry.summary.conversationId !== conversationId ||
+      entry.summary.activeTurnId || entry.summary.origin?.kind === 'worker' ||
+      entry.summary.origin?.kind === 'helper') throw new Error('Session changed or a turn is active');
+    // A fresh durable generation invalidates all previous slot-scoped MCP
+    // aliases even if the user moves A→B→A before the pending commit finishes.
+    const staged: SessionSummary = { ...entry.summary, slot: to, slotAuthorityEpoch: randomUUID() };
+    await writeSummary(staged, entry.historySeq);
+    entry.summary = staged;
+    liveSlotAuthorityRevisions.set(id, sessionSlotAuthorityRevision(id) + 1);
+    for (const listener of slotAuthorityChangeListeners) {
+      try { listener(id, from, to); }
+      catch { logWarn('session slot authority revocation listener failed'); }
+    }
+    publishAttachmentSummary(staged);
+    return { ...staged };
+  });
+}
+
 /**
  * The person moves a chat to another project, or out of one (#1919): unlike the one-time binding
  * above, this replaces a project. Its commands then run in the new project's folder.
@@ -4245,11 +4441,12 @@ export async function setSessionOrigin(id: string, origin: SessionOrigin, title:
   await enqueueSessionOperation(entry, 'origin write', async () => {
     // Read when the write happens, not before it waited its turn: the main chat may have moved.
     const inheritedProject = await parentProject();
+    const parent = origin.fromSessionId ? await getSession(origin.fromSessionId) : null;
     written = inheritedProject;
     if (inheritedProject && entry.summary.projectId && entry.summary.projectId !== inheritedProject) throw new Error('Session origin belongs to another project');
     // A name the user gave the chat stays; the origin's title becomes the one clearing it restores.
     const named = entry.summary.titleSource === 'manual';
-    const staged = { ...entry.summary, origin, ...(origin.temporaryChat ? { temporaryChat: true } : {}), ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
+    const staged = { ...entry.summary, origin, ...(parent ? { slot: parent.slot ?? 1 } : {}), ...(origin.temporaryChat ? { temporaryChat: true } : {}), ...(named ? { autoTitle: { title: title.slice(0, 120), source: 'fallback' as const } } : { title: title.slice(0, 120) }),
       ...(inheritedProject ? { projectId: inheritedProject } : {}) };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
@@ -4335,7 +4532,9 @@ export async function rebindSession(
   fromConversationId: string | null,
   toConversationId: string,
   committedResumeHandoffId?: string,
-  sourceFence?: { events: number; handoffId: string }
+  sourceFence?: { events: number; handoffId: string },
+  /** Frozen at A's continuation open, never selected by the B browser/model. */
+  expectedSourceSlot?: import('../../shared/slots.js').ChatSlot
 ): Promise<boolean> {
   if (!toConversationId || fromConversationId === toConversationId) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
@@ -4345,6 +4544,7 @@ export async function rebindSession(
   const entry = await ensureOpen(id);
   return enqueueSessionOperation(entry, 'rebind', async () => {
     if (entry.summary.conversationId !== fromConversationId) return false;
+    if (expectedSourceSlot !== undefined && (entry.summary.slot ?? 1) !== expectedSourceSlot) return false;
     // This exact metadata write serializes with incoming source turns/messages.
     // A preflight alone cannot keep an active source from racing the rebind.
     if (sourceFence && (entry.summary.activeTurnId ||
@@ -4362,10 +4562,11 @@ export async function rebindSession(
         return false;
       }
     }
+    const retiredAt = Date.now();
     const staged: SessionSummary = {
       ...entry.summary,
       conversationId: toConversationId,
-      retiredChatAt: fromConversationId ? { ...entry.summary.retiredChatAt, [fromConversationId]: Date.now() } : entry.summary.retiredChatAt,
+      retiredChatAt: fromConversationId ? { ...entry.summary.retiredChatAt, [fromConversationId]: retiredAt } : entry.summary.retiredChatAt,
       chatIds: entry.summary.chatIds.includes(toConversationId)
         ? [...entry.summary.chatIds]
         : [...entry.summary.chatIds, toConversationId],
@@ -4375,6 +4576,14 @@ export async function rebindSession(
       browserRecoveryDismissedAt: undefined,
       ...(committedResumeHandoffId !== undefined
         ? { lastCommittedResumeHandoffId: committedResumeHandoffId }
+        : {}),
+      // Record provenance for THIS exact A→B edge in the same fsynced write.
+      // A later B→C cannot retrospectively authorize an unproven A→B move.
+      ...(committedResumeHandoffId !== undefined && fromConversationId
+        ? { committedResumeHandoffBySource: {
+            ...entry.summary.committedResumeHandoffBySource,
+            [fromConversationId]: { to: toConversationId, handoffId: committedResumeHandoffId, retiredAt }
+          } }
         : {}),
       // After Compact & Resume the person's next message tells the new chat its project folder and
       // the project's related folders as they are then (#1689), not as the old chat's brief knew them.
@@ -5135,6 +5344,7 @@ export function resetSessionStoreForTests(): void {
   identityRevision = 0;
   recentUnreadableWarned.clear();
   latestQuestionCache.clear();
+  rejectedPromotedFinalLogRevision.clear();
   latestQuestionScans.clear();
   for (const entry of open.values()) if (entry.metaTimer) clearTimeout(entry.metaTimer);
   open.clear();

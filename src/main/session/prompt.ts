@@ -15,6 +15,9 @@ import { remoteModeInstructions } from '../remote/mode.js';
 import type { RoutedSkillSelection } from '../../shared/skill-routing.js';
 
 type PromptScope = { sessionId?: string | null; projectId?: string | null; autoSkills?: readonly RoutedSkillSelection[];
+  desktopControlMode?: 'safe' | 'complete';
+  getDesktopControlMode?: () => Promise<'safe' | 'complete' | null>;
+  additionalInstructions?: string;
   /** Verified broker-owned worker checkout; the selected project is only the source of instructions. */
   workingDirectory?: string;
   subAgent?: boolean;
@@ -25,6 +28,10 @@ export type PromptLimits = { maxChars: number; maxBytes: number };
 type ProjectInstructions = { directory: string; text: string; truncated: boolean; related?: string[]; relatedNote?: boolean };
 const limits: PromptLimits = { maxChars: MAX_CHATGPT_MESSAGE_CHARS, maxBytes: Infinity };
 const cutNotice = '\n\n[Cut off because of the message limit. Read AGENTS.md yourself for the remaining instructions.]';
+
+export function desktopControlInstructions(mode: 'safe' | 'complete'): string {
+  return `Nesta conversa, o controle do desktop está ativo no modo ${mode === 'safe' ? 'Seguro' : 'Completo'}. Para tarefas de interface, use linux_observe para obter a janela e um frame atual; linux_act aceita ações físicas X11/XTest, inclusive brush_stroke com caminho multiponto, duration_ms e sample_interval_ms. Um lote sequence aceita até 6 ações, waits de até 2 segundos cada e até 45 segundos de duração declarada de desenho/entrada (não é limite de wall-clock do processamento), retornando recibo, novo frame_id e imagem após cada ação. A geometria da janela é revalidada antes do envio e depois de cada captura; se a janela mover/redimensionar, o frame fica inválido e é preciso observar novamente. Compare cada imagem com o resultado esperado antes de continuar; se divergir, faltar imagem, houver receipt refused/unknown, Stop ou revogação, pare e observe novamente. Nunca repita automaticamente uma ação unknown. Wayland não admite entrada física XTest nem pressão de caneta. As referências, frames e controle pertencem a esta conversa; resultados de shell não representam interação física.`;
+}
 
 const promptFolder = (scope: PromptScope) => scope.sessionId ? getSessionProject(scope.sessionId)
   : scope.projectId ? projectWorkspace(scope.projectId) : Promise.resolve(null);
@@ -148,19 +155,20 @@ export function fitSessionPrompt(text: string, core: string, agents: ProjectInst
 /** Opening normal/worker messages only. Callers own first-message eligibility;
  * follow-ups, helpers, handoff requests and resumed bootstraps never call this. */
 export async function prepareSessionPrompt(text: string, scope: PromptScope = {}, budget = limits, authored = text): Promise<string> {
-  const remote = await remoteModeInstructions(scope.sessionId, scope.projectId);
-  if (remote && !text.includes('[CHAT REMOTE MODE]')) text = prependUserPrompt(text, remote);
+  const remote = scope.additionalInstructions === undefined
+    ? await remoteModeInstructions(scope.sessionId, scope.projectId) : '';
+  const remoteInstructions = remote || scope.additionalInstructions || '';
   const folder = await promptFolder(scope);
   const skillScope = { projectPath: localProjectPath(folder) };
   // Automatic routing has already frozen its decision from the app's published Skill catalog at
   // admission, so those Skills come from that catalog: only the selected body is read below. Every
   // other Skill the chat can use is still listed, exactly as without routing.
   const library = await listSkillLibrary(scope.autoSkills !== undefined ? { ...skillScope, managedFromCatalog: true } : skillScope);
-  const core = [currentMarksSystemPrompt('chatgpt'), await currentCoreInstructions(library)].filter(Boolean).join('\n\n');
+  const coreBase = [currentMarksSystemPrompt('chatgpt'), await currentCoreInstructions(library), remoteInstructions].filter(Boolean).join('\n\n');
   const skills = await selectedSkillInstructions(authored, skillScope, library, scope.autoSkills);
-  fitSessionPrompt(text, core, null, budget, [], scope.workingDirectory); // Only Core/task overflow is mandatory.
+  fitSessionPrompt(text, coreBase, null, budget, [], scope.workingDirectory); // Core/task/remote overflow is mandatory.
   // Local mirrors are caches, not the working directory of a remote chat.
-  const found = remote.includes('[CHAT REMOTE MODE]') ? null : await projectInstructions(scope);
+  const found = remoteInstructions.includes('[CHAT REMOTE MODE]') ? null : await projectInstructions(scope);
   const agents = found && !scope.workingDirectory && !scope.subAgent ? { ...found, related: await relatedFolders(scope) } : found;
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
   // Chat Marks: Brain context joins the opening's COS_CONTEXT only when the whole message still fits.
@@ -174,6 +182,8 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
     }
   }
   const memory = scope.brainContext ? await brainContextBlock(authored, undefined, agent ?? undefined) : '';
+  const controlMode = scope.getDesktopControlMode ? await scope.getDesktopControlMode() : scope.desktopControlMode ?? null;
+  const core = [coreBase, controlMode ? desktopControlInstructions(controlMode) : ''].filter(Boolean).join('\n\n');
   if (memory) {
     try { return fitSessionPrompt(text, `${core}\n\n${memory}`, agents, budget, skills, scope.workingDirectory); }
     catch { /* Without it: the memory block is optional, the instructions are not. */ }
@@ -191,5 +201,7 @@ export async function prepareSkillFollowup(text: string, authored: string, budge
   const skills = await selectedSkillInstructions(authored, { projectPath: localProjectPath(folder) }, undefined, scope.autoSkills);
   if ((await promptFolder(scope))?.real !== folder?.real) throw new Error('The selected project changed during Skill preparation');
   const note = projectNote && folder ? { directory: folder.virtual, text: '', truncated: false, related: await relatedFolders(scope), relatedNote: true } : null;
-  return skills.length || note ? fitSessionPrompt(text, '', note, budget, skills) : text;
+  const controlMode = scope.getDesktopControlMode ? await scope.getDesktopControlMode() : scope.desktopControlMode ?? null;
+  const instructions = [scope.additionalInstructions, controlMode ? desktopControlInstructions(controlMode) : ''].filter(Boolean).join('\n\n');
+  return skills.length || note || instructions ? fitSessionPrompt(text, instructions, note, budget, skills) : text;
 }

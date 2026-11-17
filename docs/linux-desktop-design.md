@@ -1,7 +1,8 @@
-# Linux Desktop integration — screenshot (part 2) and semantic control (part 3)
+# Linux Desktop integration — portal capture, AT-SPI and X11/XTest control
 
-This document records part 2's read-only screenshot boundary and the part 3
-semantic-control extension in the three-PR split requested on #2022.
+This document preserves the staged history while describing the current capability split:
+Wayland portal screenshots, semantic AT-SPI observation and physical X11/XTest input
+under the per-chat control lease.
 
 ## Part 2 — read-only screenshot user flow
 
@@ -11,12 +12,14 @@ semantic-control extension in the three-PR split requested on #2022.
 2. With the CoS window focused, choose **Request screenshot permission**.
    GNOME Wayland may present a portal confirmation. The diagnostic returns
    only success/failure and PNG byte length; screen pixels are discarded.
-3. In part 2, the Desktop connector exposed `linux_observe` with only
+3. The original part 2 exposed `linux_observe` with only
    `{what:'screenshot',display:0}`. The MCP screenshot tool admits only display 0;
    other display indexes are rejected even though the standalone backend can
    address them. Its answer uses MCP image content and
    explicit **display**, not window, metadata. Part 2 added no click, type,
-   control or accessibility snapshot; part 3 extends the observation surface.
+   control or accessibility snapshot. The current tool also lists apps/windows/displays
+   and obtains one-window AT-SPI snapshots. A Wayland portal screenshot does not create
+   a physical-input frame.
 
 ## Part 2 — screenshot security and lifecycle
 
@@ -47,16 +50,21 @@ translations and discarding capture bytes. GNOME portal consent must be accepted
 for a true end-to-end screenshot; unit-test data does **not** prove a live grant.
 Linux UI/packaging acceptance must run in an isolated app instance.
 
-## Part 3 — current semantic native control extension
+## Current semantic and physical control
 
 The follow-on stage adds app/window/display inventory and accessibility
 snapshots. Each snapshot belongs to a proven chat and Setup profile, has a
 bounded lifetime and is restricted to an exact nonbrowser window/process.
-`linux_act` may click or set a value through a fresh semantic ref under
-live Control permission. It revalidates owner, refs, target and permission
-after any approval prompt, then consumes the refs.
+`linux_act` may click or set a value through a fresh semantic ref under live Control
+permission. On X11 only, it also accepts typed physical actions (move, click,
+double-click, scroll, drag, brush stroke, keypress, type and sequence) tied to a
+fresh, single-use screenshot frame. It revalidates owner, target and permission after
+approval and immediately before input. Receipts are delivered/refused/unknown; unknown
+is never automatically retried.
 
 Unattributed observations, when separately opted into, have ephemeral
-non-actionable refs. Physical mouse/keyboard events, coordinates, browser
-AT-SPI input and unbounded command execution are never supported.
-No capability from part 2 grants native input by itself.
+non-actionable refs. The GNOME Wayland portal here is screenshot-only; it does not grant
+RemoteDesktop pointer/keyboard input. `linux-native.ts` refuses Wayland and never falls
+back to XTest there. Physical Escape×3 is supported only when the X11 `xinput test-xi2`
+listener starts; it counts three physical Escape presses within one second and ignores
+synthetic XTEST events. Screenshot consent alone grants no native input.

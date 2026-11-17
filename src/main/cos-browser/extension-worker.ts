@@ -32,6 +32,14 @@ export interface WorkerRegistry {
   startWorkerForScope(scope: string): Promise<unknown>;
 }
 
+/** Proof carried by this host's currently elected, scope-checked Electron worker. */
+export interface NativeWorkerOrigin {
+  readonly versionId: number;
+  readonly incarnation: number;
+  readonly isCurrent: () => boolean;
+  readonly refusalReason: () => string | null;
+}
+
 export type WorkerStatus = 'starting' | 'running' | 'stopping' | 'stopped';
 
 export const EVENT_CHANNEL = 'cos-browser:event';
@@ -39,6 +47,8 @@ export const API_CHANNEL = 'cos-browser:api';
 /** Events waiting for a worker. A worker that never comes back must not grow memory without bound. */
 export const PENDING_EVENT_LIMIT = 1000;
 const WAKE_RETRY_MS = 1000;
+const ATTACH_RETRY_MS = 50;
+const MAX_ATTACH_RETRIES = 40;
 
 export class ExtensionWorkerLink {
   private readonly workers = new Map<number, WorkerLike>();
@@ -47,26 +57,72 @@ export class ExtensionWorkerLink {
   private readonly pending: Array<[string, unknown[]]> = [];
   private dropped = 0;
   private closed = false;
+  private newestVersionId: number | null = null;
+  private boundVersionId: number | null = null;
+  private lastIncarnation = 0;
+  private readonly incarnations = new Map<number, number>();
+  private readonly stopping = new Set<number>();
+  private readonly awaitingReplacement = new Set<number>();
+  private readonly attachRetryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly attachRetryAttempts = new Map<number, number>();
 
   constructor(
     private readonly registry: WorkerRegistry,
     /** `chrome-extension://<id>/`: only this extension's worker is ever linked. */
     private readonly scope: string,
-    private readonly answer: (name: string, args: unknown) => Promise<unknown>,
-    private readonly warn: (message: string) => void
+    private readonly answer: (name: string, args: unknown, origin: NativeWorkerOrigin) => Promise<unknown>,
+    private readonly warn: (message: string) => void,
+    /** Electron Session object, never supplied by the HTTP companion or renderer. */
+    private readonly partitionSession: unknown,
+    /** Rotation immediately revokes any proof the old HTTP worker still holds. */
+    private readonly onNewWorker?: () => void
   ) {
     for (const versionId of Object.keys(registry.getAllRunning())) this.statusChanged(Number(versionId), 'running');
   }
 
   statusChanged(versionId: number, status: WorkerStatus): void {
     if (this.closed) return;
-    if (status === 'starting' || status === 'running') { this.attach(versionId, status === 'running'); return; }
+    if (status === 'starting' || status === 'running') {
+      this.stopping.delete(versionId);
+      if (!this.awaitingReplacement.has(versionId) && status === 'starting' &&
+          this.newestVersionId === versionId && this.workers.has(versionId)) {
+        // Same-version restarts can announce `starting` before Electron swaps
+        // the registry object. The old handler must not renew its own proof.
+        this.awaitingReplacement.add(versionId);
+        this.boundVersionId = null;
+        this.onNewWorker?.();
+      }
+      // Revoke the previous proof as soon as Electron announces a successor,
+      // even if its ServiceWorkerMain object is not yet in the registry.
+      if (this.newestVersionId === null || versionId > this.newestVersionId) {
+        this.newestVersionId = versionId;
+        this.boundVersionId = null;
+        this.onNewWorker?.();
+      }
+      this.attach(versionId, status === 'running');
+      return;
+    }
+    this.clearAttachRetry(versionId);
+    this.stopping.add(versionId);
+    if (status === 'stopped') this.awaitingReplacement.delete(versionId);
     // A stopping worker takes no more events; it stays linked until it has stopped.
     this.ready.delete(versionId);
+    if (this.boundVersionId === versionId) {
+      this.boundVersionId = null;
+      this.onNewWorker?.();
+    }
     this.keepAlive.delete(versionId);
     if (status === 'stopping') return;
     // A running browser keeps its extension running.
     if (this.workers.delete(versionId)) this.wake();
+  }
+
+  /** Activation follows a successful IPC binding, never a worker status or HTTP heartbeat. */
+  authorize(versionId: number): void {
+    if (this.closed || this.newestVersionId !== versionId ||
+        !this.workers.has(versionId)) return;
+    this.boundVersionId = versionId;
+    this.flush();
   }
 
   /** Delivers an extension event now, or as soon as a worker can take it. */
@@ -91,17 +147,75 @@ export class ExtensionWorkerLink {
     this.keepAlive.clear();
     this.workers.clear();
     this.ready.clear();
+    this.boundVersionId = null;
+    this.incarnations.clear();
+    this.stopping.clear();
+    this.awaitingReplacement.clear();
+    for (const timer of this.attachRetryTimers.values()) clearTimeout(timer);
+    this.attachRetryTimers.clear();
+    this.attachRetryAttempts.clear();
     this.pending.length = 0;
   }
 
   private attach(versionId: number, running: boolean): void {
     const worker = this.registry.getWorkerFromVersionID(versionId);
-    if (!worker || worker.isDestroyed() || worker.scope !== this.scope) return;
-    if (this.workers.get(versionId) !== worker) {
+    if (!worker) {
+      if (running && !this.stopping.has(versionId) &&
+          (this.newestVersionId === null || versionId >= this.newestVersionId)) this.retryAttach(versionId);
+      return;
+    }
+    if (worker.isDestroyed() || worker.scope !== this.scope) {
+      this.clearAttachRetry(versionId);
+      return;
+    }
+    const previousWorker = this.workers.get(versionId);
+    if (this.awaitingReplacement.has(versionId) && worker === previousWorker) {
+      if (running) this.retryAttach(versionId);
+      return;
+    }
+    this.clearAttachRetry(versionId);
+    if (worker !== previousWorker) this.awaitingReplacement.delete(versionId);
+    const replacement = this.workers.get(versionId) !== worker;
+    if (this.newestVersionId === null || versionId > this.newestVersionId ||
+        (versionId === this.newestVersionId && replacement && this.boundVersionId === versionId)) {
+      this.newestVersionId = versionId;
+      this.boundVersionId = null;
+      this.onNewWorker?.();
+    }
+    if (replacement) {
+      this.incarnations.set(versionId, ++this.lastIncarnation);
       this.workers.set(versionId, worker);
+      const incarnation = this.incarnations.get(versionId)!;
       // A worker that outlived an earlier link still holds that link's handler.
       worker.ipc.removeHandler(API_CHANNEL);
-      worker.ipc.handle(API_CHANNEL, (_event, name, args) => this.answer(String(name), args));
+      worker.ipc.handle(API_CHANNEL, (event, name, args) => {
+        const refusalReason = (): string | null => {
+          const origin = event as { type?: unknown; versionId?: unknown;
+            serviceWorker?: unknown; session?: unknown } | null;
+          if (!origin) return 'ipc-event-missing';
+          if (origin.type !== 'service-worker') return 'ipc-event-not-service-worker';
+          if (origin.versionId !== versionId) return 'worker-version-mismatch';
+          if (origin.serviceWorker !== worker) return 'worker-object-mismatch';
+          if (origin.session !== this.partitionSession) return 'partition-session-mismatch';
+          if (this.closed) return 'worker-link-closed';
+          if (this.stopping.has(versionId)) return 'worker-stopping';
+          if (this.awaitingReplacement.has(versionId)) return 'worker-replacement-pending';
+          if (this.newestVersionId !== versionId) return 'worker-not-current';
+          if (this.workers.get(versionId) !== worker || this.incarnations.get(versionId) !== incarnation)
+            return 'worker-incarnation-mismatch';
+          if (this.registry.getWorkerFromVersionID(versionId) !== worker) return 'worker-registry-mismatch';
+          if (worker.scope !== this.scope) return 'worker-scope-mismatch';
+          if (worker.isDestroyed()) return 'worker-destroyed';
+          return null;
+        };
+        const origin: NativeWorkerOrigin = {
+          versionId,
+          incarnation,
+          refusalReason,
+          isCurrent: () => refusalReason() === null
+        };
+        return this.answer(String(name), args, origin);
+      });
     }
     if (!running) return;
     if (!this.keepAlive.has(versionId)) {
@@ -112,8 +226,37 @@ export class ExtensionWorkerLink {
     this.flush();
   }
 
+  private retryAttach(versionId: number): void {
+    if (this.attachRetryTimers.has(versionId)) return;
+    const attempt = (this.attachRetryAttempts.get(versionId) ?? 0) + 1;
+    if (attempt > MAX_ATTACH_RETRIES) {
+      this.attachRetryAttempts.delete(versionId);
+      this.warn(`cos browser: service worker version ${versionId} stayed unavailable in the Electron registry after ${MAX_ATTACH_RETRIES} attach retries`);
+      return;
+    }
+    this.attachRetryAttempts.set(versionId, attempt);
+    const timer = setTimeout(() => {
+      this.attachRetryTimers.delete(versionId);
+      if (this.closed || this.stopping.has(versionId) || this.newestVersionId !== versionId) return;
+      this.attach(versionId, true);
+    }, ATTACH_RETRY_MS);
+    this.attachRetryTimers.set(versionId, timer);
+  }
+
+  private clearAttachRetry(versionId: number): void {
+    const timer = this.attachRetryTimers.get(versionId);
+    if (timer) clearTimeout(timer);
+    this.attachRetryTimers.delete(versionId);
+    this.attachRetryAttempts.delete(versionId);
+  }
+
   private live(): WorkerLike[] {
-    return [...this.workers].filter(([id, worker]) => this.ready.has(id) && !worker.isDestroyed()).map(([, worker]) => worker);
+    // Never fan an event out to two generations of the same extension. The
+    // older worker can have the identical persisted browserId and live tabs.
+    const versionId = this.newestVersionId;
+    if (versionId === null || this.boundVersionId !== versionId || !this.ready.has(versionId)) return [];
+    const worker = this.workers.get(versionId);
+    return worker && !worker.isDestroyed() ? [worker] : [];
   }
 
   private flush(): void {

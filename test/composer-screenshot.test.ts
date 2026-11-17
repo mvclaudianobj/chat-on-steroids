@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
+vi.mock('../src/main/platform.js', () => ({ hostMarksCompatibility: () => ({
+  'linux-screen-input': { status: 'unavailable' },
+  'linux-screen-capture': { status: 'verified' }
+}) }));
 import { captureComposerScreen, composerCaptureSupport } from '../src/main/computer/composer-screenshot.js';
 
 const png = () => {
@@ -15,6 +19,9 @@ describe('composer screenshot', () => {
     expect(composerCaptureSupport('linux', true, true)).toEqual({ enabled: false, reason: 'wayland' });
     expect(composerCaptureSupport('linux', false, false)).toEqual({ enabled: false, reason: 'x11-unavailable' });
     expect(composerCaptureSupport('linux', false, true)).toEqual({ enabled: true, reason: null });
+  });
+  it('keeps composer screenshot capture available while physical Linux input is unavailable', () => {
+    expect(composerCaptureSupport('linux', false)).toEqual({ enabled: true, reason: null });
   });
   it('hides before capture, restores in success and failure, with bounded PNG', async () => {
     const events: string[] = [];

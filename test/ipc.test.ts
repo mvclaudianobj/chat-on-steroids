@@ -7,16 +7,25 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
+import { createCipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 
 type Handler = (event: unknown, payload: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
-const credentialAuth = vi.hoisted(() => ({ revoked: false }));
+const credentialAuth = vi.hoisted(() => ({ revoked: false, epoch: 0 }));
+const projectNativeConsent = vi.hoisted(() => ({ resolved: null as unknown }));
+vi.mock('../src/main/approval-project-scope.js', () => ({
+  resolveProjectApprovalScope: vi.fn(async () => projectNativeConsent.resolved)
+}));
 vi.mock('../src/main/markspanel-auth.js', async importOriginal => {
   const original = await importOriginal<typeof import('../src/main/markspanel-auth.js')>();
-  return { ...original, markspanelAccessBlocked: () => credentialAuth.revoked || original.markspanelAccessBlocked() };
+  return { ...original,
+    markspanelAccessBlocked: () => credentialAuth.revoked || original.markspanelAccessBlocked(),
+    markspanelAdmissionEpoch: () => credentialAuth.epoch + original.markspanelAdmissionEpoch()
+  };
 });
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: vi.fn(async () => []) }));
 
 vi.mock('electron', () => ({
   ipcMain: {
@@ -45,9 +54,10 @@ vi.mock('../src/main/mcp/persistent-paths.js', () => ({
   loadSurfaceTokens: vi.fn(async () => ({})), rememberSurfaceTokens: vi.fn(async () => true), forgetSurfaceTokens: surfacePaths.forget
 }));
 
-const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
+const { defaultConfig, getConfig, initConfigPath, loadConfig, saveConfig } = await import('../src/main/config.js');
 const { initSecretsPath, resetSecretsCacheForTests } = await import('../src/main/secrets.js');
-const { appendEvent, createSession, getSession, initSessionStore, listSessionPage, rebindSession, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
+const { readUnlockedSafeStorageItems } = await import('../src/main/linux-secret-service.js');
+const { appendEvent, createSession, endSession, getSession, initSessionStore, listSessionPage, rebindSession, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
 const { pendingCommands, resetBridgeForTests, setBrowserOpener, startBridge, stopBridge } = await import(
   '../src/main/bridge.js'
@@ -95,6 +105,15 @@ let currentWindow: {
 } | null = null;
 /** How many times the IPC layer asked the app to quit so a staged update can be applied. */
 let quitToInstallCalls = 0;
+const IPC_RECOVERY_SECRET = Buffer.from('1234567890abcdef').toString('base64');
+function encryptIpcV11Store(values: Record<string, string>): Buffer {
+  const password = Buffer.from(IPC_RECOVERY_SECRET, 'utf8');
+  const key = pbkdf2Sync(password, Buffer.from('saltysalt', 'ascii'), 1, 16, 'sha1');
+  try {
+    const cipher = createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
+    return Buffer.concat([Buffer.from('v11', 'ascii'), cipher.update(JSON.stringify(values)), cipher.final()]);
+  } finally { password.fill(0); key.fill(0); }
+}
 
 const save = (patch: unknown, base: unknown = getConfig()): Promise<any> =>
   handlers.get('settings:save')!(null, { patch, base }) as Promise<any>;
@@ -102,6 +121,21 @@ const renameRoot = (payload: unknown): Promise<any> => handlers.get('roots:renam
 const removeRoot = (payload: unknown): Promise<any> => handlers.get('roots:remove')!(null, payload) as Promise<any>;
 const sessionEvents = (payload: unknown): Promise<any> => handlers.get('sessions:events')!(null, payload) as Promise<any>;
 const sessionList = (): Promise<any> => handlers.get('sessions:list')!(null, undefined) as Promise<any>;
+
+/** Exercise Slot 1's actual native-confirmed IPC, never the retired renderer write API. */
+function nativeSlotOneSetup() {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  return {
+    profile: (payload: unknown) => handlers.get('setup:profile:trusted-click')!(event, payload) as Promise<any>,
+    secret: (value: string, profileId = getConfig().tunnel.profileId ?? 'default') =>
+      handlers.get('secret:setup:trusted-click')!(event, { value, profileId }) as Promise<any>
+  };
+}
 
 it('routes Marks Agency skills exclusively through their pinned Agency installer and updater', async () => {
   const id = 'agency-engineering-backend-architect';
@@ -489,8 +523,7 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
   const original = getConfig();
   const tunnelA = 'tunnel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   await saveConfig({ ...original, tunnel: { ...original.tunnel, tunnelId: tunnelA } });
-  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
-  const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
+  const { secret, profile } = nativeSlotOneSetup();
   expect(await secret('fixture-setup-a')).toMatchObject({ ok: true });
   const added = await profile({ action: 'add', name: 'Second account' });
   expect(added).toMatchObject({ ok: true, data: { hasApiKey: false } });
@@ -505,9 +538,11 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
   expect(getConfig().tunnel.tunnelId).toBe(tunnelA);
   expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
   expect(await getSecret(`setup:${second}`)).toBe('fixture-setup-b');
-  // A late write still names B even when A is now selected.
-  await secret('fixture-setup-b-edited', second);
+  // The old untrusted channel cannot write B after the active owner becomes A.
+  expect(await handlers.get('secret:set')!(null, { value: 'fixture-setup-b-edited', profileId: second })).toMatchObject({ ok: false });
+  expect(await secret('fixture-setup-b-edited', second)).toMatchObject({ ok: false });
   expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
+  expect(await getSecret(`setup:${second}`)).toBe('fixture-setup-b');
   const stored = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
   expect(stored).not.toContain('fixture-setup-');
   expect((await profile({ action: 'select', id: second })).data.hasApiKey).toBe(true);
@@ -517,8 +552,7 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
 
 it('removes active and inactive profiles with their exact keys, preserving the final profile', async () => {
   const { getSecret } = await import('../src/main/secrets.js');
-  const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
-  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
+  const { profile, secret } = nativeSlotOneSetup();
   await secret('fixture-default-key');
   await profile({ action: 'add', name: 'Second' });
   const second = getConfig().tunnel.profileId!;
@@ -540,11 +574,16 @@ it('removes active and inactive profiles with their exact keys, preserving the f
 });
 
 it('rejects stale profile tunnel edits after A to B to A while accepting unrelated settings', async () => {
+  const { profile } = nativeSlotOneSetup();
   const base = getConfig();
-  await handlers.get('setup:profile')!(null, { action: 'add', name: 'Other' });
-  await handlers.get('setup:profile')!(null, { action: 'select', id: 'default' });
+  const previousPolicyEpoch = base.ui.slots![1].pluginPolicyEpoch ?? 0;
+  expect(await profile({ action: 'add', name: 'Other' })).toMatchObject({ ok: true });
+  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 1);
+  expect(await profile({ action: 'select', id: 'default' })).toMatchObject({ ok: true });
+  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 2);
   expect(await save({ ...base, tunnel: { ...base.tunnel, tunnelId: 'tunnel_cccccccccccccccccccccccccccccccc' } }, base)).toMatchObject({ ok: false });
   expect(await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base)).toMatchObject({ ok: true });
+  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 2);
   expect(getConfig().tunnel.profileEpoch).toBe(2);
   expect(getConfig().setupProfiles).toHaveLength(1);
 });
@@ -922,6 +961,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   credentialAuth.revoked = false;
+  credentialAuth.epoch = 0;
+  resetSecretsCacheForTests();
+  vi.mocked(readUnlockedSafeStorageItems).mockReset().mockResolvedValue([]);
   resetWorkerArchiveForTests();
   currentWindow = null;
   vi.mocked(dialog.showOpenDialog).mockResolvedValue({ canceled: true, filePaths: [] });
@@ -944,13 +986,676 @@ beforeEach(async () => {
   });
 });
 
+it('preserves the CEO selected slot across an unrelated no-window opening and consumes it once', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  await saveConfig({ ...getConfig(),
+    setupProfiles: [...(getConfig().setupProfiles ?? []), {
+      id: 'slot-2-choose-fixture', name: 'Slot 2', tunnelId: '',
+      desktopTunnelId: '', pluginsTunnelId: ''
+    }],
+    ui: { ...getConfig().ui, slots: {
+    ...getConfig().ui.slots!, 2: {
+      ...getConfig().ui.slots![2], enabled: true, setupProfileId: 'slot-2-choose-fixture'
+    }
+  } } });
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const choose = handlers.get('slots:chooseNewChat')!;
+  expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
+  const send = handlers.get('sessions:send')!;
+  const input = (id: string) => ({ id, sessionId: null, text: 'Synthetic slot ownership test',
+    mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+  const unrelated = '10000000-0000-4000-8000-000000000001';
+  const selected = '10000000-0000-4000-8000-000000000002';
+  const next = '10000000-0000-4000-8000-000000000003';
+  const unrelatedSend = send(null, input(unrelated));
+  const selectedSend = send(event, input(selected));
+  await Promise.all([unrelatedSend, selectedSend]);
+  await send(event, input(next));
+  expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true });
+  const simultaneousA = '10000000-0000-4000-8000-000000000004';
+  const simultaneousB = '10000000-0000-4000-8000-000000000005';
+  await Promise.all([send(event, input(simultaneousA)), send(event, input(simultaneousB))]);
+  const { listInputs } = await import('../src/main/session/input.js');
+  const rows = await listInputs();
+  expect(rows.find(row => row.id === unrelated)?.openingSlot).toBeUndefined();
+  expect(rows.find(row => row.id === selected)?.openingSlot).toBe(2);
+  expect(rows.find(row => row.id === next)?.openingSlot).toBeUndefined();
+  expect(rows.find(row => row.id === simultaneousA)?.openingSlot).toBe(2);
+  expect(rows.find(row => row.id === simultaneousB)?.openingSlot).toBeUndefined();
+});
+
+it('revokes MarksPanel access during slots:update native consent without changing saved slots', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig().ui.slots![2]);
+  const change = { ...before, label: 'Forbidden after sign-out' };
+  let approve!: (choice: { response: number }) => void;
+  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
+    new Promise(resolve => { approve = resolve as typeof approve; }) as never);
+
+  const pending = handlers.get('slots:update')!(event, change);
+  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledTimes(1));
+  credentialAuth.revoked = true;
+  approve({ response: 1 });
+  const refused = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
+  expect(refused.ok).toBe(false);
+  expect(getConfig().ui.slots![2]).toEqual(before);
+});
+
+it('binds only an existing Setup profile and explicit plugin permissions with native CEO consent', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const profile = { id: 'existing-f4-profile', name: 'Office', tunnelId: '',
+    desktopTunnelId: '', pluginsTunnelId: '' };
+  const initial = getConfig();
+  await saveConfig({ ...initial, setupProfiles: [...(initial.setupProfiles ?? []), profile],
+    ui: { ...initial.ui, slots: { ...initial.ui.slots!,
+      2: { ...initial.ui.slots![2], setupProfileId: profile.id } } } });
+  const before = getConfig().ui.slots![2];
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const reply = await handlers.get('slots:setupUpdate')!(event, {
+    slot: 2, setupProfileId: profile.id, allowedPlugins: []
+  }) as { ok: boolean };
+  expect(reply.ok).toBe(true);
+  expect(getConfig().ui.slots![2]).toMatchObject({
+    setupProfileId: profile.id,
+    enabled: false, pluginPolicyEpoch: 0, allowedPlugins: []
+  });
+  expect(getConfig().ui.slots![2].profileId).toBe(before.profileId);
+  expect(vi.mocked(dialog.showMessageBox)).toHaveBeenCalledTimes(1);
+  const inspected = await handlers.get('slots:get')!(event, null) as { ok: boolean; data: {
+    setup: { profiles: Array<{ id: string; hasApiKey: boolean | null }> }
+  } };
+  expect(inspected.ok).toBe(true);
+  expect(inspected.data.setup.profiles.some(row => row.id === profile.id)).toBe(true);
+  expect(JSON.stringify(inspected)).not.toContain('openaiApiKey');
+  expect(JSON.stringify(inspected)).not.toContain('setup:existing-f4-profile');
+});
+
+it('reports the real missing Setup reason and prepares Slot 2 without changing the active Slot 1', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig());
+  expect(before.setupProfiles).toBeUndefined();
+  expect(before.ui.slots![2].setupProfileId).toBeUndefined();
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const updateSlot = (slot: 2 | 3, enabled: boolean) => {
+    const current = getConfig().ui.slots![slot];
+    const { label, browser, profileId, tabsToKeepOpen, closeIdleTabsMinutes,
+      historyReadBudgetPerMinute } = current;
+    return handlers.get('slots:update')!(event, { slot, label, browser,
+      ...(profileId ? { profileId } : {}), tabsToKeepOpen, closeIdleTabsMinutes,
+      historyReadBudgetPerMinute, enabled }) as Promise<any>;
+  };
+  const noProfile = await updateSlot(2, true);
+  expect(noProfile).toMatchObject({ ok: false,
+    error: 'An enabled slot has no valid Setup profile' });
+  expect(JSON.stringify(noProfile)).not.toContain('tunnel_');
+  expect(getConfig().ui.slots![2].enabled).toBe(false);
+  const editProfile = (payload: unknown) =>
+    handlers.get('slots:setupProfileEdit')!(event, payload) as Promise<any>;
+  const created = await editProfile({ action: 'create', slot: 2, name: 'Secondary Office' });
+  expect(created).toMatchObject({ ok: true, data: { profileId: expect.any(String) } });
+  const id = created.data.profileId as string;
+  expect(getConfig().tunnel).toEqual(before.tunnel);
+  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
+  expect(getConfig().setupProfiles?.find(profile => profile.id === id)).toMatchObject({
+    name: 'Secondary Office', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: ''
+  });
+  expect(getConfig().ui.slots![2]).toMatchObject({
+    enabled: false, setupProfileId: id, pluginPolicyEpoch: 1
+  });
+  // Profile creation is one-shot for that slot. It cannot silently add a
+  // second profile, or take a profile already owned by the other slot.
+  expect(await editProfile({ action: 'create', slot: 2, name: 'Another Office' })).toMatchObject({ ok: false });
+  const tunnelId = 'tunnel_' + 'a'.repeat(32);
+  const desktopTunnelId = 'tunnel_' + 'b'.repeat(32);
+  const pluginsTunnelId = 'tunnel_' + 'c'.repeat(32);
+  const edited = await editProfile({ action: 'edit', slot: 2, profileId: id,
+    tunnelId, desktopTunnelId, pluginsTunnelId });
+  expect(edited).toMatchObject({ ok: true });
+  expect(getConfig().setupProfiles?.find(profile => profile.id === id)).toMatchObject({
+    tunnelId, desktopTunnelId, pluginsTunnelId
+  });
+  expect(await handlers.get('slots:setupUpdate')!(event, {
+    slot: 2, setupProfileId: id, allowedPlugins: []
+  })).toMatchObject({ ok: true });
+  expect(await updateSlot(2, true)).toMatchObject({ ok: true });
+  expect(getConfig().ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: id });
+  expect(getConfig().tunnel).toEqual(before.tunnel);
+  expect(getConfig().tunnel.profileId).toBe(before.tunnel.profileId);
+  expect(getConfig().tunnel.profileEpoch).toBe(before.tunnel.profileEpoch);
+  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
+  // A second enabled slot cannot reuse any active tunnel ID, even under a new profile.
+  const next = await editProfile({ action: 'create', slot: 3, name: 'Third Office' });
+  const nextId = next.data.profileId as string;
+  expect(await editProfile({ action: 'edit', slot: 3, profileId: nextId,
+    tunnelId, desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
+  expect(await handlers.get('slots:setupUpdate')!(event, {
+    slot: 3, setupProfileId: nextId, allowedPlugins: []
+  })).toMatchObject({ ok: true });
+  const duplicate = await updateSlot(3, true);
+  expect(duplicate).toMatchObject({ ok: false,
+    error: 'Secure Tunnel IDs collide between Slot 2 (Secondary Office) and Slot 3 (Third Office).' });
+  expect(JSON.stringify(duplicate)).not.toContain(tunnelId);
+  expect(getConfig().ui.slots![3].enabled).toBe(false);
+});
+
+it('keeps one owned Setup profile per secondary slot, allows native-confirmed rename, and refuses another slot profile', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const oldSlot1 = structuredClone(getConfig().ui.slots![1]);
+  const oldTunnel = structuredClone(getConfig().tunnel);
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const edit = (payload: unknown) => handlers.get('slots:setupProfileEdit')!(event, payload) as Promise<any>;
+  const created = await edit({ action: 'create', slot: 2, name: 'Studio A' });
+  expect(created.ok).toBe(true);
+  const id = created.data.profileId as string;
+  expect(getConfig().ui.slots![2]).toMatchObject({ setupProfileId: id, enabled: false });
+  expect(await edit({ action: 'create', slot: 2, name: 'Studio B' })).toMatchObject({ ok: false });
+  const peer = await edit({ action: 'create', slot: 3, name: 'Third studio' });
+  expect(peer.ok).toBe(true);
+  expect(getConfig().ui.slots![3].setupProfileId).toBe(peer.data.profileId);
+  expect(await edit({ action: 'edit', slot: 2, profileId: peer.data.profileId,
+    name: 'Take over', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: false });
+  expect(await handlers.get('slots:setupUpdate')!(event, { slot: 2,
+    setupProfileId: peer.data.profileId, allowedPlugins: [] })).toMatchObject({ ok: false });
+  expect(await edit({ action: 'edit', slot: 2, profileId: id,
+    name: 'Studio Renamed', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
+  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Renamed');
+  // A name-only edit preserves the active route. Changing tunnel destinations
+  // atomically disables this slot and advances its permission epoch.
+  const active = getConfig();
+  const ownedTunnel = 'tunnel_' + 'e'.repeat(32);
+  await saveConfig({ ...active, setupProfiles: active.setupProfiles?.map(profile => profile.id === id
+    ? { ...profile, tunnelId: ownedTunnel } : profile), ui: { ...active.ui, slots: {
+    ...active.ui.slots!, 2: { ...active.ui.slots![2], enabled: true }
+  } } });
+  const connection = await import('../src/main/connection.js');
+  let releaseDrain!: () => void;
+  const drain = new Promise<void>(resolve => { releaseDrain = resolve; });
+  const disconnectSlot = vi.spyOn(connection, 'disconnectSlot').mockReturnValue(drain);
+  expect(await edit({ action: 'edit', slot: 2, profileId: id,
+    name: 'Studio Final', tunnelId: ownedTunnel, desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
+  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Final');
+  const pendingEdit = edit({ action: 'edit', slot: 2, profileId: id,
+    name: 'Updated tunnels', tunnelId: 'tunnel_' + 'a'.repeat(32),
+    desktopTunnelId: '', pluginsTunnelId: '' });
+  await vi.waitFor(() => expect(disconnectSlot).toHaveBeenCalledExactlyOnceWith(2));
+  let editSettled = false;
+  void pendingEdit.then(() => { editSettled = true; });
+  await Promise.resolve();
+  expect(editSettled).toBe(false);
+  releaseDrain();
+  const changed = await pendingEdit;
+  expect(changed).toMatchObject({ ok: true, data: { profileId: id } });
+  expect(getConfig().ui.slots![2].enabled).toBe(false);
+  expect(getConfig().ui.slots![2].pluginPolicyEpoch).toBe(active.ui.slots![2].pluginPolicyEpoch! + 1);
+  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
+  expect(disconnectSlot).toHaveBeenCalledExactlyOnceWith(2);
+  expect(getConfig().ui.slots![1]).toEqual(oldSlot1);
+  expect(getConfig().tunnel).toEqual(oldTunnel);
+  const reloaded = await loadConfig();
+  expect(reloaded.ui.slots![2]).toMatchObject({ enabled: false, setupProfileId: id });
+  expect(reloaded.setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
+  expect(reloaded.ui.slots![1]).toEqual(oldSlot1);
+  expect(reloaded.tunnel).toEqual(oldTunnel);
+  disconnectSlot.mockRestore();
+});
+
+it('adopts an orphan Setup profile only with native CEO consent, then enables Slot 2 without changing Slot 1', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const config = getConfig();
+  const profiles = [
+    { id: 'orphan-admin', name: 'admin', tunnelId: 'tunnel_' + 'a'.repeat(32),
+      desktopTunnelId: 'tunnel_' + 'b'.repeat(32), pluginsTunnelId: 'tunnel_' + 'c'.repeat(32) },
+    { id: 'orphan-mvclaudiano', name: 'mvclaudiano', tunnelId: 'tunnel_' + 'd'.repeat(32),
+      desktopTunnelId: 'tunnel_' + 'e'.repeat(32), pluginsTunnelId: 'tunnel_' + 'f'.repeat(32) }
+  ];
+  await saveConfig({ ...config, setupProfiles: profiles });
+  const before = structuredClone(getConfig());
+  const adopt = (slot: 2 | 3, profileId: string, e = event) =>
+    handlers.get('slots:setupProfileEdit')!(e, { action: 'adopt', slot, profileId }) as Promise<any>;
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
+  expect(await adopt(2, profiles[0]!.id)).toMatchObject({ ok: false });
+  expect(getConfig()).toEqual(before);
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  expect(await adopt(2, before.tunnel.profileId ?? 'default')).toMatchObject({ ok: false });
+  expect(await adopt(2, profiles[0]!.id, { sender: { send: vi.fn() }, senderFrame: frame } as never))
+    .toMatchObject({ ok: false });
+  expect(await adopt(2, profiles[0]!.id)).toMatchObject({ ok: true,
+    data: { profileId: profiles[0]!.id } });
+  const dialogText = JSON.stringify(vi.mocked(dialog.showMessageBox).mock.calls.at(-1));
+  expect(dialogText).toContain('SHA-256');
+  expect(dialogText).not.toContain(profiles[0]!.tunnelId);
+  expect(await adopt(3, profiles[0]!.id)).toMatchObject({ ok: false });
+  expect(await adopt(2, profiles[1]!.id)).toMatchObject({ ok: false });
+  expect(await adopt(3, profiles[1]!.id)).toMatchObject({ ok: true });
+  expect(getConfig().tunnel).toEqual(before.tunnel);
+  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
+  expect(getConfig().setupProfiles).toEqual(profiles);
+  const current = getConfig().ui.slots![2];
+  const enabled = await handlers.get('slots:update')!(event, {
+    slot: 2, label: current.label, browser: current.browser,
+    tabsToKeepOpen: current.tabsToKeepOpen, closeIdleTabsMinutes: current.closeIdleTabsMinutes,
+    historyReadBudgetPerMinute: current.historyReadBudgetPerMinute, enabled: true
+  }) as { ok: boolean; error?: string };
+  expect(enabled).toMatchObject({ ok: true });
+  expect(getConfig().ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: profiles[0]!.id });
+  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
+});
+
+it('checks only the requested secondary slot without exposing credentials or running Slot 1 diagnostics', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const created = await handlers.get('slots:setupProfileEdit')!(event,
+    { action: 'create', slot: 2, name: 'Slot 2 diagnostic owner' }) as { ok: boolean; data: { profileId: string } };
+  expect(created.ok).toBe(true);
+  const before = structuredClone(getConfig());
+  const check = (payload: unknown, e = event) => handlers.get('slots:diagnostics')!(e, payload) as Promise<any>;
+  const reply = await check({ slot: 2, profileId: created.data.profileId });
+  expect(reply).toMatchObject({ ok: true, data: { slot: 2,
+    profileId: created.data.profileId, browserConnected: false, tunnelConfigured: false,
+    pluginPolicyConfigured: false, connectorVerified: false,
+    accountVerified: false, keyState: 'missing' } });
+  expect(reply.data).not.toHaveProperty('secretRef');
+  expect(reply.data).not.toHaveProperty('apiKey');
+  expect(await check({ slot: 1, profileId: before.tunnel.profileId ?? 'default' })).toMatchObject({ ok: false });
+  expect(await check({ slot: 2, profileId: 'another-profile' })).toMatchObject({ ok: false });
+  expect(await check({ slot: 2, profileId: created.data.profileId },
+    { sender: { send: vi.fn() }, senderFrame: frame } as never)).toMatchObject({ ok: false });
+  credentialAuth.revoked = true;
+  try {
+    expect(await check({ slot: 2, profileId: created.data.profileId })).toMatchObject({ ok: false });
+  } finally { credentialAuth.revoked = false; }
+  expect(getConfig()).toEqual(before);
+});
+
+it('refuses a legacy Slot 1 profile switch or removal that would steal an owned Slot 2 profile', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const created = await handlers.get('slots:setupProfileEdit')!(event,
+    { action: 'create', slot: 2, name: 'Reserved to Slot 2' }) as { ok: boolean; data: { profileId: string } };
+  expect(created.ok).toBe(true);
+  const reservedId = created.data.profileId;
+  const before = structuredClone(getConfig());
+  const legacy = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
+  const selected = await legacy({ action: 'select', id: reservedId }).catch(error => ({ ok: false, error: String(error) }));
+  expect(selected.ok).toBe(false);
+  expect(getConfig()).toEqual(before);
+  // When the only inactive profile is Slot 2's, removing active Slot 1
+  // cannot silently promote it through removeSetupProfile's fallback.
+  const removed = await legacy({ action: 'remove', id: before.tunnel.profileId ?? 'default' })
+    .catch(error => ({ ok: false, error: String(error) }));
+  expect(removed.ok).toBe(false);
+  expect(getConfig()).toEqual(before);
+  expect(getConfig().setupProfiles?.find(row => row.id === reservedId)?.name).toBe('Reserved to Slot 2');
+});
+
+it('refuses inactive Setup creation when CEO access or profile catalog changes during native consent', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig());
+  let allow!: (value: { response: number }) => void;
+  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
+    new Promise(resolve => { allow = resolve as typeof allow; }) as never);
+  const make = () => handlers.get('slots:setupProfileEdit')!(event,
+    { action: 'create', slot: 2, name: 'Cannot take over Slot 1' }) as Promise<any>;
+  const interrupted = make();
+  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
+  credentialAuth.revoked = true;
+  allow({ response: 1 });
+  expect(await interrupted).toMatchObject({ ok: false });
+  expect(getConfig().setupProfiles).toEqual(before.setupProfiles);
+  expect(getConfig().tunnel).toEqual(before.tunnel);
+  credentialAuth.revoked = false;
+  vi.mocked(dialog.showMessageBox).mockClear();
+  const stale = make();
+  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
+  await saveConfig({ ...getConfig(), setupProfiles: [{ id: 'another-id', name: 'Another',
+    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }] });
+  allow({ response: 1 });
+  expect(await stale).toMatchObject({ ok: false, error: 'Slot Setup changed during confirmation' });
+  expect(getConfig().setupProfiles).toHaveLength(1);
+  expect(getConfig().tunnel).toEqual(before.tunnel);
+});
+
+it('refuses an unrecognized Setup or plugin and preserves the last slot binding', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig().ui.slots![2]);
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  for (const payload of [
+    { slot: 2, setupProfileId: 'unknown-profile', allowedPlugins: [] },
+    { slot: 2, setupProfileId: getConfig().tunnel.profileId ?? 'default', allowedPlugins: ['missing-plugin'] }
+  ]) {
+    const result = await handlers.get('slots:setupUpdate')!(event, payload)
+      .catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
+    expect(result.ok).toBe(false);
+    expect(getConfig().ui.slots![2]).toEqual(before);
+  }
+});
+
+it('fails closed when MarksPanel is revoked during Slot Setup confirmation', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const initial = getConfig();
+  const profile = { id: 'revocation-profile', name: 'Revocation', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' };
+  await saveConfig({ ...initial, setupProfiles: [...(initial.setupProfiles ?? []), profile],
+    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
+      ...initial.ui.slots![2], setupProfileId: profile.id } } } });
+  const before = structuredClone(getConfig().ui.slots![2]);
+  let approve!: (decision: { response: number }) => void;
+  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
+    new Promise(resolve => { approve = resolve as typeof approve; }) as never);
+  const pending = handlers.get('slots:setupUpdate')!(event, {
+    slot: 2, setupProfileId: profile.id, allowedPlugins: []
+  });
+  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
+  credentialAuth.revoked = true;
+  approve({ response: 1 });
+  const result = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
+  expect(result.ok).toBe(false);
+  expect(getConfig().ui.slots![2]).toEqual(before);
+});
+
+it('shows the actual parsed tunnel destinations and plugin permissions before consent, without exposing tunnel IDs', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig());
+  const id = 'consent-profile';
+  await saveConfig({ ...before, setupProfiles: [{ id, name: 'Consent Office',
+    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
+    ui: { ...before.ui, slots: { ...before.ui.slots!, 2: {
+      ...before.ui.slots![2], setupProfileId: id } } } });
+  const values = {
+    tunnelId: 'tunnel_' + 'a'.repeat(28) + '1234',
+    desktopTunnelId: 'tunnel_' + 'b'.repeat(28) + '5678',
+    pluginsTunnelId: 'tunnel_' + 'c'.repeat(28) + '9012'
+  };
+  const current = structuredClone(getConfig());
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
+  const edit = await handlers.get('slots:setupProfileEdit')!(event,
+    { action: 'edit', slot: 2, profileId: id, ...values }) as { ok: boolean };
+  expect(edit.ok).toBe(false);
+  const shown = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
+    [unknown, { detail: string }])[1].detail;
+  const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 16);
+  expect(shown).toContain(`Core: ${values.tunnelId.slice(0, 8)}…1234 · SHA-256 ${digest(values.tunnelId)}`);
+  expect(shown).toContain(`Desktop: ${values.desktopTunnelId.slice(0, 8)}…5678 · SHA-256 ${digest(values.desktopTunnelId)}`);
+  expect(shown).toContain(`Plugins: ${values.pluginsTunnelId.slice(0, 8)}…9012 · SHA-256 ${digest(values.pluginsTunnelId)}`);
+  for (const value of Object.values(values)) expect(shown).not.toContain(value);
+  expect(getConfig()).toEqual(current);
+  vi.mocked(dialog.showMessageBox).mockClear();
+  const binding = await handlers.get('slots:setupUpdate')!(event,
+    { slot: 2, setupProfileId: id, allowedPlugins: ['example.tool', 'other.tool'] }) as { ok: boolean };
+  expect(binding.ok).toBe(false);
+  const pluginConsent = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
+    [unknown, { detail: string }])[1].detail;
+  expect(pluginConsent).toContain('["example.tool","other.tool"]');
+  expect(pluginConsent).not.toContain('Plugins: 2');
+  expect(getConfig()).toEqual(current);
+});
+
+it('distinguishes tunnel destinations that have the same visible suffix, and publishes matching Setup fingerprints', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const profileId = 'same-suffix-profile';
+  const initial = getConfig();
+  await saveConfig({ ...initial, setupProfiles: [{ id: profileId, name: 'Same Suffix',
+    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
+    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
+      ...initial.ui.slots![2], setupProfileId: profileId } } } });
+  const ids = ['tunnel_' + 'a'.repeat(28) + '1234', 'tunnel_' + 'b'.repeat(28) + '1234'];
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
+  const response = await handlers.get('slots:setupProfileEdit')!(event, {
+    action: 'edit', slot: 2, profileId, tunnelId: ids[0], desktopTunnelId: ids[1], pluginsTunnelId: ''
+  }) as { ok: boolean };
+  expect(response.ok).toBe(false);
+  const text = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
+    [unknown, { detail: string }])[1].detail;
+  const fingerprints = ids.map(id => createHash('sha256').update(id).digest('hex').slice(0, 16));
+  expect(fingerprints[0]).not.toBe(fingerprints[1]);
+  expect(text).toContain(`Core: tunnel_a…1234 · SHA-256 ${fingerprints[0]}`);
+  expect(text).toContain(`Desktop: tunnel_b…1234 · SHA-256 ${fingerprints[1]}`);
+  for (const id of ids) expect(text).not.toContain(id);
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  expect((await handlers.get('slots:setupProfileEdit')!(event, {
+    action: 'edit', slot: 2, profileId, tunnelId: ids[0], desktopTunnelId: ids[1], pluginsTunnelId: ''
+  }) as { ok: boolean }).ok).toBe(true);
+  const snapshot = await handlers.get('slots:get')!(event, null) as {
+    ok: boolean; data: { setup: { profiles: Array<{ id: string; tunnelFingerprints: { tunnelId: string; desktopTunnelId: string } }> } }
+  };
+  expect(snapshot.ok).toBe(true);
+  const profile = snapshot.data.setup.profiles.find(row => row.id === profileId)!;
+  expect(profile.tunnelFingerprints.tunnelId).toBe(fingerprints[0]);
+  expect(profile.tunnelFingerprints.desktopTunnelId).toBe(fingerprints[1]);
+});
+
+it('refuses a Slot Setup edit when MarksPanel is revoked after the temporary disk write but before durable commit', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const id = 'disk-consent-profile';
+  const initial = getConfig();
+  await saveConfig({ ...initial, setupProfiles: [{ id, name: 'Disk Consent',
+    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
+    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
+      ...initial.ui.slots![2], setupProfileId: id } } } });
+  const before = structuredClone(getConfig());
+  const onDisk = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const originalWrite = fs.writeFile.bind(fs);
+  let release!: () => void;
+  let entered!: () => void;
+  const writing = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: Parameters<typeof fs.writeFile>) => {
+    await originalWrite(...args);
+    if (String(args[0]) === path.join(dir, 'config.json.tmp')) {
+      entered();
+      await gate;
+    }
+  });
+  try {
+    const pending = handlers.get('slots:setupProfileEdit')!(event, {
+      action: 'edit', slot: 2, profileId: id,
+      tunnelId: 'tunnel_' + 'a'.repeat(32), desktopTunnelId: '', pluginsTunnelId: ''
+    }) as Promise<{ ok: boolean }>;
+    await writing;
+    credentialAuth.revoked = true;
+    release();
+    expect((await pending).ok).toBe(false);
+    expect(getConfig()).toEqual(before);
+    expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(onDisk);
+  } finally {
+    release();
+    spy.mockRestore();
+    credentialAuth.revoked = false;
+  }
+});
+
+it('refuses slots:update when MarksPanel is revoked after the temporary disk write and before commit', async () => {
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const before = structuredClone(getConfig());
+  const onDisk = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
+  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
+  const originalWrite = fs.writeFile.bind(fs);
+  let release!: () => void;
+  let entered!: () => void;
+  const writing = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: Parameters<typeof fs.writeFile>) => {
+    await originalWrite(...args);
+    if (String(args[0]) === path.join(dir, 'config.json.tmp')) {
+      entered();
+      await gate;
+    }
+  });
+  try {
+    const slot = before.ui.slots![1];
+    const choice = { slot: 1, label: 'Revoked while writing', browser: slot.browser,
+      ...(slot.profileId ? { profileId: slot.profileId } : {}), enabled: true, tabsToKeepOpen: slot.tabsToKeepOpen,
+      closeIdleTabsMinutes: slot.closeIdleTabsMinutes,
+      historyReadBudgetPerMinute: slot.historyReadBudgetPerMinute };
+    const pending = handlers.get('slots:update')!(event, choice) as Promise<{ ok: boolean }>;
+    await writing;
+    credentialAuth.revoked = true;
+    release();
+    expect((await pending).ok).toBe(false);
+    expect(getConfig()).toEqual(before);
+    expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(onDisk);
+  } finally {
+    release();
+    spy.mockRestore();
+    credentialAuth.revoked = false;
+  }
+});
+
+it('revokes MarksPanel access during slots:moveSession native consent without moving the session', async () => {
+  const { installSlotRoutingBackend, resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+  const frame = {};
+  const contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
+    isDestroyed: () => false, webContents: contents };
+  const event = { sender: contents, senderFrame: frame };
+  const chat = await createSession({ title: 'Slot move revocation', conversationId: 'slot-move-revocation-chat' });
+  await saveConfig({ ...getConfig(),
+    setupProfiles: [...(getConfig().setupProfiles ?? []), {
+      id: 'slot-2-revocation-fixture', name: 'Slot 2', tunnelId: '',
+      desktopTunnelId: '', pluginsTunnelId: ''
+    }],
+    ui: { ...getConfig().ui, slots: {
+    ...getConfig().ui.slots!,
+    2: { ...getConfig().ui.slots![2], browser: 'chrome', enabled: true,
+      setupProfileId: 'slot-2-revocation-fixture' }
+  } } });
+  installSlotRoutingBackend({
+    getSlotConfig: slot => getConfig().ui.slots?.[slot] ?? null,
+    slotOfSession: async id => (await getSession(id))?.slot ?? null,
+    connection: slot => slot === 2
+      ? { slot, state: 'connected', browserId: 'observed-slot-two', seenAt: Date.now() }
+      : null
+  });
+  try {
+    let approve!: (choice: { response: number }) => void;
+    vi.mocked(dialog.showMessageBox).mockImplementation(() =>
+      new Promise(resolve => { approve = resolve as typeof approve; }) as never);
+    const pending = handlers.get('slots:moveSession')!(event, { sessionId: chat.id, slot: 2 });
+    await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledTimes(1));
+    credentialAuth.revoked = true;
+    approve({ response: 1 });
+    const refused = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
+    expect(refused.ok).toBe(false);
+    expect((await getSession(chat.id))?.slot).toBe(1);
+  } finally {
+    resetSlotRoutingForTests();
+  }
+});
+
+it('keeps an ended worker approval visible through the shared card endpoint without making it actionable', async () => {
+  const approval = await import('../src/main/approval-wait.js');
+  approval.resetApprovalWaits();
+  const conversationId = '11111111-2222-4333-8444-555555555561';
+  const session = await createSession({ title: 'Ended worker approval', conversationId,
+    origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-22', task: 'Synthetic pending approval' } });
+  const card = { id: 'ended-worker-card-1234', lines: ['Tool: exec_command', 'cmd: git status'],
+    raw: 'Tool: exec_command cmd: git status', complete: true, allow: true, allowEnabled: true,
+    recognized: true, surfaceKind: 'tool-approval' as const };
+  const deps: import('../src/main/approval-wait.js').ApprovalWaitDeps = {
+    record: async () => ({ seq: 1, time: Date.now() }), notify: () => {}, log: () => {}
+  };
+  try {
+    await approval.noteApprovalCard(conversationId, true, session.id, deps, Date.now(), card);
+    const activeReply = await handlers.get('sessions:approvalCards')!(null, { id: session.id }) as any;
+    const active = activeReply.data as any[];
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({ id: card.id, actionable: true });
+    expect(active[0]).not.toHaveProperty('raw');
+
+    await endSession(session.id);
+    const endedReply = await handlers.get('sessions:approvalCards')!(null, { id: session.id }) as any;
+    const ended = endedReply.data as any[];
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ id: card.id, actionable: false });
+    expect(ended[0]).not.toHaveProperty('raw');
+    expect((await handlers.get('sessions:approvalCard')!(null, { id: session.id }) as any).data).toMatchObject({
+      id: card.id, actionable: false
+    });
+    const inboxReply = await handlers.get('sessions:approvalInbox')!(null, undefined) as any;
+    const inbox = inboxReply.data as any[];
+    expect(inbox).toContainEqual(expect.objectContaining({
+      conversationId, sessionId: session.id, card: expect.objectContaining({ id: card.id, actionable: false })
+    }));
+
+    const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
+    currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+    const refused = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
+      { id: session.id, cardId: card.id, choice: 'allow-once' }) as any;
+    expect(refused).toMatchObject({ ok: false, error: 'Session unavailable' });
+    expect(approval.approvalAnswerFor(conversationId)).toBeNull();
+  } finally { approval.resetApprovalWaits(); }
+});
+
 it('refuses forged credential recovery confirmations before showing a native dialog', async () => {
   const frame = {};
   const contents = { send: vi.fn(), mainFrame: frame };
   currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
   const call = (channel: string, payload?: unknown) => handlers.get(channel)!({ sender: contents, senderFrame: frame }, payload) as Promise<any>;
   const candidate = 'secrets.unreadable-20261110-120000-123.bin';
+  await fs.writeFile(path.join(dir, candidate), encryptIpcV11Store({ openaiApiKey: 'synthetic-api-key' }), { mode: 0o600 });
+  vi.mocked(readUnlockedSafeStorageItems).mockResolvedValue([{ keyringLabel: 'login-test', secret: Buffer.from(IPC_RECOVERY_SECRET) }]);
   expect(await call('credentials:start-fresh', { confirmed: true })).toMatchObject({ ok: false });
+  expect(await call('credentials:retry', { confirmed: true })).toMatchObject({ ok: false });
   expect(await call('credentials:recover-preserved', { name: candidate, confirmed: true })).toMatchObject({ ok: false });
   expect(dialog.showMessageBox).not.toHaveBeenCalled();
 
@@ -963,78 +1668,195 @@ it('refuses forged credential recovery confirmations before showing a native dia
   }
 });
 
-it('native held-card consent requires the exact frame, live card and CEO dialog; ordinary IPC cannot allow',async()=>{
+it('a direct chat choice creates a reusable grant and leaves future cards to the blanket owner',async()=>{
   const approval=await import('../src/main/approval-wait.js');
-  approval.resetApprovalWaits();
-  const conversationId='11111111-2222-4333-8444-555555555555';
-  const session=await createSession({title:'Held manual review',conversationId});
-  const frame={};
-  const contents={send:vi.fn(),mainFrame:frame};
+  const blanket=await import('../src/main/approval-blanket.js');
+  approval.resetApprovalWaits();blanket.initApprovalBlanket(dir);
+  const conversationId='11111111-2222-4333-8444-555555555556';
+  const session=await createSession({title:'Direct chat grant',conversationId});
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  const card={id:'direct-chat-grant-card',lines:['Tool: exec_command','cmd: npm test'],
+    raw:'Tool: exec_command cmd: npm test',complete:true,allow:true};
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
   currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
   const event={sender:contents,senderFrame:frame};
-  const invoke=(channel:string,payload:unknown,eventValue:unknown=event)=>
-    handlers.get(channel)!(eventValue,payload) as Promise<any>;
-  const seen={id:'held-card-123456',lines:['Tool: exec_command','Access tokens: [redigido]'],
-    raw:'Tool: exec_command Access tokens: [redigido]',complete:false,allow:true};
+  const identity={sessionId:session.id,conversationId,turnId:'',runId:null};
+  try{
+    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+    expect(handlers.has('sessions:grantApprovalBlanket')).toBe(false);
+    const result=await handlers.get('sessions:confirmHeldCard')!(event,
+      {id:session.id,cardId:card.id,choice:'chat'}) as any;
+    expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'chat'}});
+    const saved=await blanket.approvalBlanketsFor(identity);
+    expect(saved).toHaveLength(1);
+    const answer=approval.approvalAnswerFor(conversationId);
+    expect(answer).toMatchObject({cardId:card.id,choice:'allow'});
+    expect(approval.settleApprovalAnswer(conversationId,answer!.token,'not_confirmed')).toBe(true);
+    const future={...card,id:'direct-chat-grant-future'};
+    const now=Date.now();
+    await approval.noteApprovalCard(conversationId,false,session.id,deps,now+6_000);
+    await approval.noteApprovalCard(conversationId,false,session.id,deps,now+11_000);
+    await approval.noteApprovalCard(conversationId,true,session.id,deps,now+12_000,future);
+    expect(await blanket.authorizeApprovalBlanketOnce(future.lines,true,identity,
+      grant=>approval.requestApprovalBlanketAnswer(conversationId,future,grant.id),saved[0]!.id,future.raw,future.complete)).toBe(true);
+    expect(approval.approvalAnswerFor(conversationId,now+12_001)).toMatchObject({cardId:future.id,claimRequired:true});
+  }finally{approval.resetApprovalWaits();blanket.resetApprovalBlanketForTests();}
+});
+
+it.each([
+  ['ordinary', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const}],
+  ['held', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const,route:'held' as const}],
+  ['incomplete', {complete:false,allow:true,recognized:true,surfaceKind:'unknown' as const}],
+  ['unrecognized', {complete:false,allow:true,recognized:false,surfaceKind:'unknown' as const}],
+  ['worker', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const,route:'held' as const}]
+] as const)('direct trusted card choice works for %s cards and audits their full visible text',async(kind,facts)=>{
+  const approval=await import('../src/main/approval-wait.js');
+  const audit=await import('../src/main/approval-card-diagnostics.js');
+  approval.resetApprovalWaits();audit.resetApprovalCardDiagnosticsForTests();
+  const conversationId=`11111111-2222-4333-8444-${String(5000+kind.length).padStart(12,'0')}`;
+  const session=await createSession({title:`Direct ${kind} approval`,conversationId});
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const event={sender:contents,senderFrame:frame};
+  const card={id:`direct-card-${kind}-1234`,nativeRequestId:`provider-${kind}-1234`,
+    lines:['Chat Marks Core','Tool: exec_command','Command: git status'],
+    raw:'Chat Marks Core Tool: exec_command Command: git status',
+    structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status',argsDigest:'f'.repeat(64)},...facts};
   const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={
     record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}
   };
-  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),seen);
-  approval.routeApprovalCard(conversationId,seen.id,'held',deps,Date.now(),'suspect_secrets');
-  const payload={id:session.id,cardId:seen.id};
-  expect(await invoke('sessions:answerApproval',{...payload,choice:'allow'})).toMatchObject({ok:true,data:{ok:false,error:'suspicious_approval'}});
-  expect((await invoke('sessions:confirmHeldCard',payload,{sender:contents,senderFrame:{}})).ok).toBe(false);
+  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+  if('route' in facts&&facts.route==='held')approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'review');
+  const result=await handlers.get('sessions:confirmHeldCard')!(event,
+    {id:session.id,cardId:card.id,choice:'allow-once'}) as any;
+  expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:false}});
   expect(dialog.showMessageBox).not.toHaveBeenCalled();
-  expect((await invoke('sessions:confirmHeldCard',payload)).ok).toBe(false);
-  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
-  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({response:1} as never);
-  const confirmed=await invoke('sessions:confirmHeldCard',payload);
-  expect(confirmed).toMatchObject({ok:true,data:{filed:true}});
-  const dialogArgs=vi.mocked(dialog.showMessageBox).mock.calls.at(-1)! as unknown as unknown[];
-  const details=dialogArgs.at(-1) as {detail:string};
-  expect(details.detail).toContain('Access tokens: [redigido]');
-  expect(details.detail).toContain('texto incompleto');
-  expect(details.detail).toContain(conversationId);
-  const single=approval.approvalAnswerFor(conversationId);
-  expect(single).toMatchObject({cardId:seen.id,choice:'allow'});
-  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
-  expect((await invoke('sessions:confirmHeldCard',payload)).ok).toBe(false);
+  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow',nativeConfirmed:true});
+  const digest=createHash('sha256').update(card.id).digest('hex').slice(0,12);
+  const lifecycle=(await audit.approvalLifecycleEvents()).filter(row=>row.card===digest);
+  expect(lifecycle.map(row=>row.choice)).toContain('allow-once');
+  expect(lifecycle.find(row=>row.phase==='consent')?.cardText).toContain('Command: git status');
+  if(kind==='ordinary'){
+    const replacement={...card,id:'direct-card-ordinary-redrawn'};
+    const observedAt=Date.now();
+    await approval.noteApprovalCards(conversationId,true,session.id,deps,observedAt,[replacement]);
+    expect(approval.approvalRerenderSource(conversationId,replacement.id)).toBe(card.id);
+    expect(approval.ceoApprovalRerenderConsent(conversationId,session.id,null,replacement,observedAt))
+      .toMatchObject({sourceCardId:card.id,choice:'allow-once'});
+  }
   approval.resetApprovalWaits();
 });
 
-it('shows two unseated cards and permits native consent only for the chosen cardId',async()=>{
+it('requires the exact MarksPanel frame and denies through the same direct-click path even when Allow is disabled',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  approval.resetApprovalWaits();
+  const conversationId='11111111-2222-4333-8444-555555555558';
+  const session=await createSession({title:'Direct denial',conversationId});
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const card={id:'direct-deny-card-1234',lines:['Tool: protected_action'],raw:'Tool: protected_action',
+    complete:false,allow:false,recognized:false,surfaceKind:'unknown' as const};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+  approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'unrecognized');
+  expect((await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:{}} as any,
+    {id:session.id,cardId:card.id,choice:'deny'}) as any).ok).toBe(false);
+  expect(await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
+    {id:session.id,cardId:card.id,choice:'deny'})).toMatchObject({ok:true,data:{filed:true}});
+  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'deny'});
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
+  approval.resetApprovalWaits();
+});
+
+it('accepts an ownerless CEO choice only for its exact live conversation and card',async()=>{
   const approval=await import('../src/main/approval-wait.js');
   approval.resetApprovalWaits();
   const conversationId='22222222-2222-4222-8222-222222222222';
   const frame={},contents={send:vi.fn(),mainFrame:frame};
   currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const event={sender:contents,senderFrame:frame};
-  const invoke=(channel:string,payload:unknown,eventValue:unknown=event)=>
-    handlers.get(channel)!(eventValue,payload) as Promise<any>;
-  const first={id:'native-unseated-a',lines:['Exact worker request'],raw:'Exact worker request',allow:true,complete:false};
-  const second={...first,id:'native-unseated-b'};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={
-    record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}
-  };
-  await approval.noteApprovalCards(conversationId,true,null,deps,Date.now(),[first,second]);
-  approval.routeApprovalCard(conversationId,first.id,'held',deps,Date.now(),'no_session');
-  approval.routeApprovalCard(conversationId,second.id,'held',deps,Date.now(),'no_session');
-  const groups=await invoke('sessions:unattributedApprovalCards',undefined);
-  expect(groups).toMatchObject({ok:true,data:expect.arrayContaining([{
-    conversationId,cards:expect.arrayContaining([
-      expect.objectContaining({id:first.id}),expect.objectContaining({id:second.id})
-    ])
-  }])});
-  expect((await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id},
-    {sender:contents,senderFrame:{}})).ok).toBe(false);
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({response:1} as never);
-  expect(await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id}))
-    .toMatchObject({ok:true,data:{filed:true}});
-  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:second.id,choice:'allow'});
-  expect(approval.approvalCardsView(conversationId).find(card=>card.id===first.id)?.answer).toBeNull();
-  expect((await invoke('sessions:confirmHeldCard',{conversationId,cardId:second.id})).ok).toBe(false);
+  const card={id:'ownerless-direct-card',lines:['Unknown provider approval'],raw:'Unknown provider approval',
+    complete:false,allow:true,recognized:false,surfaceKind:'unknown' as const};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  await approval.noteApprovalCards(conversationId,true,null,deps,Date.now(),[card]);
+  approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'no_session');
+  expect(await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
+    {conversationId,cardId:card.id,choice:'allow-once'})).toMatchObject({ok:true,data:{filed:true}});
+  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow'});
   approval.resetApprovalWaits();
+});
+
+it('audits the direct decision and withholds its token if the exact card changes during audit',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  const audit=await import('../src/main/approval-card-diagnostics.js');
+  approval.resetApprovalWaits();
+  const conversationId='11111111-2222-4333-8444-555555555559';
+  const session=await createSession({title:'Direct card ABA',conversationId});
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const card={id:'direct-aba-card-1234',lines:['Tool: read_file'],raw:'Tool: read_file',complete:true,allow:true};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+  const write=audit.recordApprovalLifecycleEvent.bind(audit);
+  vi.spyOn(audit,'recordApprovalLifecycleEvent').mockImplementationOnce(async(...args)=>{
+    await write(...args);
+    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),
+      {...card,lines:['Tool: different_action'],raw:'Tool: different_action'});
+  });
+  const result=await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
+    {id:session.id,cardId:card.id,choice:'allow-once'});
+  expect(result).toMatchObject({ok:false,error:'Card changed or expired'});
+  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
+  vi.restoreAllMocks();approval.resetApprovalWaits();
+});
+
+it('saves project and app-restart scopes only from their matching direct card choice',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  const grants=await import('../src/main/approval-project-grants.js');
+  approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
+  const conversationId='33333333-4444-4333-8444-333333333333';
+  const session=await createSession({title:'Direct remembered approval',conversationId});
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const event={sender:contents,senderFrame:frame};
+  const scope={projectId:'55555555-5555-4555-8555-555555555555',agent:'seat-marks2',connector:'chat-marks-core',
+    tool:'exec_command',action:'git-status',slot:1 as const,setupProfileId:'default'};
+  const card={id:'direct-project-card-1234',nativeRequestId:'provider-call-P100',lines:['Tool: exec_command'],
+    raw:'Tool: exec_command cmd: git status',complete:true,allow:true,
+    structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status'}};
+  projectNativeConsent.resolved={scope,sessionId:session.id,conversationId,turnId:null,current:()=>true};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  try{
+    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+    approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'review');
+    const response=await handlers.get('sessions:confirmHeldCard')!(event,{id:session.id,cardId:card.id,choice:'project'}) as any;
+    expect(response).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'project'}});
+    expect(await grants.projectApprovalGrants()).toContainEqual(expect.objectContaining({projectId:scope.projectId,action:scope.action}));
+  }finally{
+    projectNativeConsent.resolved=null;approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
+  }
+});
+
+it('audits and holds global-until-restart approval until its exact token is ready',async()=>{
+  const approval=await import('../src/main/approval-wait.js');
+  const grants=await import('../src/main/approval-project-grants.js');
+  approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
+  const conversationId='44444444-4444-4444-8444-444444444444';
+  const session=await createSession({title:'Direct global approval',conversationId});
+  const frame={},contents={send:vi.fn(),mainFrame:frame};
+  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
+  const card={id:'global-direct-card-123',nativeRequestId:'provider-global-direct-123',
+    lines:['Unknown provider approval'],raw:'Unknown provider approval',complete:false,allow:true,
+    recognized:false,surfaceKind:'unknown' as const};
+  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
+  try{
+    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
+    approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'unrecognized');
+    const result=await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
+      {id:session.id,cardId:card.id,choice:'global-until-restart'}) as any;
+    expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'global-until-restart'}});
+    expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow',
+      claimRequired:true,globalApproval:true});
+  }finally{approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();}
 });
 
 it('requires isolated-frame native CEO consent before closing one old ambiguous Resume, preserving its Send fence', async () => {
@@ -1085,6 +1907,7 @@ it('rejects a foreign credential frame before opening a dialog', async () => {
   currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
   for (const [channel, payload] of [
     ['credentials:start-fresh', undefined],
+    ['credentials:retry', undefined],
     ['credentials:recover-preserved', { name: 'secrets.unreadable-20261110-120000-123.bin' }]
   ] as const) {
     const result = await handlers.get(channel)!({ sender: contents, senderFrame: {} }, payload) as any;
@@ -1102,7 +1925,8 @@ it('aborts credential changes when MarksPanel access is revoked while native con
   vi.mocked(dialog.showMessageBox).mockImplementation(async () => new Promise(resolve => { accept = resolve as typeof accept; }));
   const candidate = 'secrets.unreadable-20261110-120000-123.bin';
   const file = path.join(dir, candidate);
-  const original = Buffer.from('synthetic-preserved-file');
+  const original = encryptIpcV11Store({ openaiApiKey: 'synthetic-api-key' });
+  vi.mocked(readUnlockedSafeStorageItems).mockResolvedValue([{ keyringLabel: 'login-test', secret: Buffer.from(IPC_RECOVERY_SECRET) }]);
   await fs.writeFile(file, original);
   for (const [channel, payload] of [
     ['credentials:start-fresh', undefined],
@@ -4053,4 +4877,139 @@ it('tells a person\'s message from the app\'s own', () => {
     { purpose: 'rotation' }, { finishOwner: 'f' }, { mode: 'finish', authoredSource: 'none' }, { authoredSource: 'none' }]) expect(personsMessage({ ...base, ...own } as never)).toBe(false);
   // A message the person wrote and queued for the finish is still theirs (CodeRabbit on #1981).
   expect(personsMessage({ ...base, mode: 'finish', authoredSource: 'text' } as never)).toBe(true);
+});
+
+describe('removing a new chat before its first Send is confirmed', () => {
+  it.each(['queued', 'claimed', 'authorized'] as const)(
+    'does not restore the removed opening or offer it to a browser after restart (%s)',
+    async state => {
+      const outbox = await import('../src/main/session/input.js');
+      const { randomUUID } = await import('node:crypto');
+      const id = randomUUID();
+      const args = { id, sessionId: null, text: 'Synthetic first message', mode: 'auto' as const,
+        dueAt: Date.now(), model: null, reasoningEffort: null };
+      await writeDurableNow('session-input', []);
+      outbox.resetInputForTests();
+      try {
+        const row = await outbox.enqueueInput(args);
+        expect(row).toMatchObject({ id, opening: true, state: 'queued', sessionId: id });
+        expect(await getSession(id)).not.toBeNull();
+        expect(await outbox.pendingBrowserInputs()).toContainEqual({ id, conversationId: null });
+        if (state !== 'queued') expect(await outbox.claimBrowserInput(id, 'test-page', null, true)).not.toBeNull();
+        if (state === 'authorized') expect(await outbox.authorizeBrowserInput(id, 'test-page', null)).toBe(true);
+        const other = await outbox.enqueueInput({ ...args, id: randomUUID(), text: 'Another queued opening' });
+
+        expect(await handlers.get('sessions:delete')!(null, { id })).toMatchObject({ ok: true });
+        expect(await getSession(id)).toBeNull();
+        await flushDurable();
+        outbox.resetInputForTests();
+        resetSessionStoreForTests();
+
+        expect((await outbox.pendingBrowserInputs()).map(row => row.id)).toEqual([other.id]);
+        expect(await getSession(id)).toBeNull();
+        const repeatedAdmission = await outbox.enqueueInput(args);
+        expect(repeatedAdmission.state).toBe('cancelled');
+        expect(outbox.deliveryProof(repeatedAdmission)).toBe(state === 'authorized' ? 'unconfirmed' : 'not_sent');
+        expect(await outbox.claimBrowserInput(id, 'test-page', null, true)).toBeNull();
+        expect(await outbox.authorizeBrowserInput(id, 'test-page', null)).toBe(false);
+        expect(await outbox.acknowledgeBrowserInput(id, 'test-page', randomUUID(), randomUUID())).toBe(false);
+        expect(await getSession(id)).toBeNull();
+      } finally {
+        await writeDurableNow('session-input', []);
+        outbox.resetInputForTests();
+      }
+    });
+
+  it('keeps the reservation and queued opening when the outbox cannot save its removal', async () => {
+    const outbox = await import('../src/main/session/input.js');
+    const { randomUUID } = await import('node:crypto');
+    const id = randomUUID();
+    await writeDurableNow('session-input', []);
+    outbox.resetInputForTests();
+    const rename = fs.rename.bind(fs);
+    try {
+      await outbox.enqueueInput({ id, sessionId: null, text: 'Synthetic first message', mode: 'auto',
+        dueAt: Date.now(), model: null, reasoningEffort: null });
+      const refuseOutbox = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === path.join(dir, 'state', 'session-input.json')) throw Object.assign(new Error('Disk is full'), { code: 'ENOSPC' });
+        return rename(from, to);
+      });
+      try {
+        expect(await handlers.get('sessions:delete')!(null, { id })).toMatchObject({ ok: false });
+        expect(await getSession(id)).not.toBeNull();
+        expect((await outbox.pendingBrowserInputs()).map(row => row.id)).toEqual([id]);
+      } finally {
+        refuseOutbox.mockRestore();
+      }
+    } finally {
+      await writeDurableNow('session-input', []);
+      outbox.resetInputForTests();
+    }
+  });
+
+  it('refuses to delete a queued opening with damaged session metadata', async () => {
+    const outbox = await import('../src/main/session/input.js');
+    const { randomUUID } = await import('node:crypto');
+    const id = randomUUID();
+    await writeDurableNow('session-input', []);
+    outbox.resetInputForTests();
+    try {
+      await outbox.enqueueInput({ id, sessionId: null, text: 'Synthetic first message', mode: 'auto',
+        dueAt: Date.now(), model: null, reasoningEffort: null });
+      const meta = path.join(dir, 'sessions', id, 'meta.json');
+      await fs.writeFile(meta, '{damaged');
+      await fs.rm(path.join(dir, 'sessions', id, 'meta.backup.json'), { force: true });
+      resetSessionStoreForTests();
+      expect(await getSession(id)).toBeNull();
+
+      expect(await handlers.get('sessions:delete')!(null, { id })).toMatchObject({
+        ok: false, error: 'The session exists but its metadata could not be read.'
+      });
+      expect(await fs.readFile(meta, 'utf8')).toBe('{damaged');
+      expect(await readDurable('session-input')).toMatchObject([{ id, state: 'queued' }]);
+    } finally {
+      await writeDurableNow('session-input', []);
+      outbox.resetInputForTests();
+    }
+  });
+
+  it('refuses a retry between opening retirement and history removal', async () => {
+    const outbox = await import('../src/main/session/input.js');
+    const { randomUUID } = await import('node:crypto');
+    const id = randomUUID(), retryId = randomUUID();
+    const args = { id, sessionId: null, text: 'Synthetic first message', mode: 'auto' as const,
+      dueAt: Date.now(), model: null, reasoningEffort: null };
+    await writeDurableNow('session-input', []);
+    outbox.resetInputForTests();
+    try {
+      await outbox.enqueueInput(args);
+      const gate = faultGate();
+      const rm = fs.rm.bind(fs);
+      const holdRemoval = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+        if (target === path.join(dir, 'sessions', id)) await gate.hold();
+        return rm(target, options);
+      });
+      const removing = handlers.get('sessions:delete')!(null, { id });
+      try {
+        await gate.entered;
+        expect(await readDurable('session-input')).toMatchObject([{ id, state: 'cancelled' }]);
+        await expect(outbox.enqueueInput({ ...args, id: retryId, sessionId: id })).rejects.toThrow('This session is already being deleted');
+        const { getLog } = await import('../src/main/logger.js');
+        expect(getLog().filter(entry => entry.message === `session ${id}: refused enqueue input because local deletion is in progress`)).toHaveLength(1);
+      } finally {
+        gate.release();
+        await removing;
+        holdRemoval.mockRestore();
+      }
+      expect(await removing).toMatchObject({ ok: true });
+      await flushDurable();
+      outbox.resetInputForTests();
+      resetSessionStoreForTests();
+      expect(await outbox.pendingBrowserInputs()).toEqual([]);
+      expect(await getSession(id)).toBeNull();
+    } finally {
+      await writeDurableNow('session-input', []);
+      outbox.resetInputForTests();
+    }
+  });
 });

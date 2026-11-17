@@ -24,17 +24,24 @@ const FIXED: readonly [SuspiciousApprovalReason, RegExp][] = [
   ['outside_workspace', /(?:\b(?:outside|fora\s+d[oa]|outside\s+(?:the\s+)?(?:project|workspace|worktree)|external\s+(?:project|directory|folder))\s+(?:approved\s+)?(?:project|workspace|worktree|directory|folder|pasta)?\b|(?:^|\s)(?:\.\.\/|\.\.\\)[^\s]+)/i]
 ];
 
-/** The CEO's existing configurable risk terms add holds; they never replace fixed rules. */
-export function suspiciousApprovalReason(text: string, extraTerms: readonly string[] = []): SuspiciousApprovalReason | null {
+/** Collect every distinct risk, in the stable order of the existing rules. */
+export function suspiciousApprovalReasons(text: string, extraTerms: readonly string[] = []): SuspiciousApprovalReason[] {
   const safe = text.normalize('NFKC').replace(/[\u00ad\u200b-\u200d\u2060\ufeff]/g, '');
-  if (safe.length > 16_000) return 'outside_workspace';
-  for (const [reason, rule] of FIXED) if (rule.test(safe)) return reason;
+  // Oversized requests cannot be classified reliably and must not be auto-approved.
+  if (safe.length > 16_000) return ['outside_workspace'];
+  const found = new Set<SuspiciousApprovalReason>();
+  for (const [reason, rule] of FIXED) if (rule.test(safe)) found.add(reason);
   const folded = safe.toLocaleLowerCase('en-US');
   for (const term of extraTerms) {
     const needle = term.trim().toLocaleLowerCase('en-US');
-    if (needle.length >= 2 && needle.length <= 80 && folded.includes(needle)) return 'ceo_term';
+    if (needle.length >= 2 && needle.length <= 80 && folded.includes(needle)) found.add('ceo_term');
   }
-  return null;
+  return [...found];
+}
+
+/** Keep the historic first-reason API for existing consent veto consumers. */
+export function suspiciousApprovalReason(text: string, extraTerms: readonly string[] = []): SuspiciousApprovalReason | null {
+  return suspiciousApprovalReasons(text, extraTerms)[0] ?? null;
 }
 
 /** Shared authority for native cards and CLI/API actions, including the CEO's current risk terms. */
@@ -43,9 +50,19 @@ export function suspiciousApprovalAction(text: string): SuspiciousApprovalReason
   return suspiciousApprovalReason(text, terms);
 }
 
+export function suspiciousApprovalActionReasons(text: string): SuspiciousApprovalReason[] {
+  const terms = companyAuthoritySnapshot()?.snapshot.cooHostApproval.riskTerms ?? [];
+  return suspiciousApprovalReasons(text, terms);
+}
+
 export interface SuspiciousCardInput { lines: readonly string[]; raw?: string; complete?: boolean }
+export function suspiciousApprovalCardReasons(card: SuspiciousCardInput): SuspiciousApprovalReason[] {
+  // Neither the visible nor the raw representation may hide a second category.
+  return [...new Set([
+    ...suspiciousApprovalActionReasons(card.lines.join('\n')),
+    ...suspiciousApprovalActionReasons(card.raw ?? '')
+  ])];
+}
 export function suspiciousApprovalCard(card: SuspiciousCardInput): SuspiciousApprovalReason | null {
-  // Both fields are untrusted. A raw card cannot override a visible suspicious command.
-  const visible = suspiciousApprovalAction(card.lines.join('\n'));
-  return visible ?? suspiciousApprovalAction(card.raw ?? '');
+  return suspiciousApprovalCardReasons(card)[0] ?? null;
 }

@@ -3,6 +3,12 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const renameSyncMock = vi.hoisted(() => vi.fn());
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, renameSync: renameSyncMock };
+});
+
 import {
   durableRevision,
   flushDurable,
@@ -11,6 +17,7 @@ import {
   recoverDurable,
   resetDurableForTests,
   writeDurableNow,
+  writeDurableNowIf,
   writeDurableSoon,
   writeDurableSnapshotSoon
 } from '../src/main/durable.js';
@@ -34,6 +41,7 @@ it('invalidates only the recovered ledger projection after a successful atomic r
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  renameSyncMock.mockReset();
   resetDurableForTests();
   for (const dir of cleanup.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
@@ -46,6 +54,82 @@ async function tempStore(): Promise<string> {
 }
 
 describe('durable state commit boundary', () => {
+  it('does not commit a revoked ACK during a held temporary-file write', async () => {
+    await tempStore();
+    await writeDurableNow('receipt', { state: 'tool' });
+    const realWrite = fs.writeFile.bind(fs);
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    const write = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      if (first && String(args[0]).endsWith('receipt.json.tmp')) {
+        first = false;
+        entered();
+        await held;
+      }
+      return realWrite(...args);
+    });
+    let allowed = true;
+    const pending = writeDurableNowIf('receipt', { state: 'sent' }, async () => allowed);
+    try {
+      await started;
+      allowed = false;
+      release();
+      expect(await pending).toBe(false);
+      expect(await readDurable('receipt')).toEqual({ state: 'tool' });
+    } finally {
+      release();
+      write.mockRestore();
+    }
+  });
+  it('cancels a synchronous grant commit when logout happens during temporary-file writing',async()=>{
+    const dir=await tempStore();
+    const realWrite=fs.writeFile.bind(fs);
+    let entered!:()=>void,release!:()=>void;
+    const started=new Promise<void>(resolve=>{entered=resolve;});
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    const write=vi.spyOn(fs,'writeFile').mockImplementation(async(...args)=>{
+      if(String(args[0]).endsWith('approval-project-grants.json.tmp')) {
+        entered();await held;
+      }
+      return realWrite(...args);
+    });
+    let epoch=1;
+    const pending=writeDurableNowIf('approval-project-grants',{grants:['should-not-commit']},
+      ()=>epoch===1,true);
+    try {
+      await started;
+      epoch=2;
+      release();
+      expect(await pending).toBe(false);
+      expect(renameSyncMock).not.toHaveBeenCalled();
+      expect(await readDurable('approval-project-grants',{strict:true})).toBeNull();
+      await flushDurable();
+      expect(await readDurable('approval-project-grants',{strict:true})).toBeNull();
+      await expect(fs.stat(path.join(dir,'state','approval-project-grants.json.tmp')))
+        .rejects.toMatchObject({code:'ENOENT'});
+    } finally {release();write.mockRestore();}
+  });
+  it('keeps synchronous authority validation and atomic rename in the same event-loop turn', async () => {
+    await tempStore();
+    let revoked = false;
+    const realRenameSync = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
+    renameSyncMock.mockImplementation((from, to) => {
+      expect(revoked).toBe(false);
+      return realRenameSync(from, to);
+    });
+    const committed = writeDurableNowIf('native-claim', { owner: 'generation-a' }, () => {
+      queueMicrotask(() => { revoked = true; });
+      return !revoked;
+    }, true);
+    expect(await committed).toBe(true);
+    await Promise.resolve();
+    expect(revoked).toBe(true);
+    expect(renameSyncMock).toHaveBeenCalledTimes(1);
+    await expect(readDurable('native-claim')).resolves.toEqual({ owner: 'generation-a' });
+  });
   it('allows a missing strict ledger and reads a committed one', async () => {
     await tempStore();
     await expect(readDurable('probe', { strict: true })).resolves.toBeNull();
@@ -164,7 +248,7 @@ describe('durable state commit boundary', () => {
 
   it('never lets an older in-flight generation erase a newer pending value', async () => {
     await tempStore();
-    let releaseRename!: () => void;
+    let releaseRename: () => void = () => undefined;
     const renameEntered = new Promise<void>((resolve) => {
       vi.spyOn(fs, 'rename').mockImplementationOnce(async (...args) => {
         resolve();
@@ -177,14 +261,18 @@ describe('durable state commit boundary', () => {
       });
     });
 
-    const first = writeDurableNow('probe', { generation: 1 });
-    await renameEntered;
-    writeDurableSoon('probe', { generation: 2 });
-    releaseRename();
-    await first;
-    await flushDurable();
+    try {
+      const first = writeDurableNow('probe', { generation: 1 });
+      await renameEntered;
+      writeDurableSoon('probe', { generation: 2 });
+      releaseRename();
+      await first;
+      await flushDurable();
 
-    await expect(readDurable('probe')).resolves.toEqual({ generation: 2 });
+      await expect(readDurable('probe')).resolves.toEqual({ generation: 2 });
+    } finally {
+      releaseRename();
+    }
   });
 
   it('flushes pending state even when its debounce timer is no longer the authority', async () => {

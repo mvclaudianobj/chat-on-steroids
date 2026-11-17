@@ -1,5 +1,10 @@
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { DEFAULT_PHONE_PUSH } from '../shared/phone-push.js';
+import { CHAT_SLOTS, type ChatSlot, type SlotConfig } from '../shared/slots.js';
+import {
+  SLOT_SETUP_MIGRATION_VERSION, migrateSlotSetupProfile, migrateSecondarySetupOwners, activeSlotSetupProblem,
+  type SlotSetupMigrationJournal
+} from './slot-setup-profiles.js';
 import { DEFAULT_HELPER_CHAT_MODEL, SUPERSEDED_HELPER_CHAT_MODELS } from '../shared/chat-models.js';
 import { UI_LANGUAGES } from '../shared/ui-language.js';
 import { DEFAULT_RECORDING_STORAGE_GIB, REASONING_EFFORTS, RECORDING_STORAGE_LIMITS_GIB, type RecordingStorageLimitGiB } from '../shared/session.js';
@@ -15,7 +20,7 @@ import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
  * must not be able to widen permissions or smuggle in a root that was never approved.
  */
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, renameSync } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -57,6 +62,92 @@ import {
 } from '../shared/command-allowlist.js';
 
 export const browserBridgePortSchema = z.union([z.literal('auto'), z.literal(BROWSER_BRIDGE_PORTS)]);
+
+const slotConfigSchema = z.object({
+  slot: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  enabled: z.boolean().optional(),
+  label: z.string().trim().min(1).max(60),
+  browser: z.enum(CHAT_BROWSERS),
+  profileId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9._:-]+$/).optional(),
+  setupProfileId: z.string().min(1).max(64).optional(),
+  allowedPlugins: z.array(z.string().min(1).max(80)).max(24).optional(),
+  pluginPolicyEpoch: z.number().int().nonnegative().optional(),
+  vaultResetPending: z.boolean().optional(),
+  tabsToKeepOpen: z.number().int().min(1).max(50).nullable(),
+  closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable(),
+  historyReadBudgetPerMinute: z.number().int().min(1).max(120)
+}).strict();
+
+const slotsSchema = z.object({
+  1: slotConfigSchema.extend({ slot: z.literal(1) }),
+  2: slotConfigSchema.extend({ slot: z.literal(2) }),
+  3: slotConfigSchema.extend({ slot: z.literal(3) })
+}).strict();
+
+/** Only non-secret slot preferences go into the crash journal; never API keys. */
+const slotSetupJournalSchema = z.discriminatedUnion('state', [
+  z.object({ version: z.literal(SLOT_SETUP_MIGRATION_VERSION), state: z.literal('prepared'), previousSlots: slotsSchema }).strict(),
+  z.object({ version: z.literal(SLOT_SETUP_MIGRATION_VERSION), state: z.literal('committed') }).strict()
+]);
+
+/** No credential, cookie or browser profile ever travels from slot 1 to other slots. */
+function defaultSlots(legacy: Pick<Config['ui'], 'chatBrowser' | 'tabsToKeepOpen' | 'closeIdleTabsMinutes'>):
+  Record<ChatSlot, SlotConfig> {
+  return {
+    1: { slot: 1, enabled: true, label: 'Slot 1', browser: legacy.chatBrowser ?? 'chrome',
+      tabsToKeepOpen: legacy.tabsToKeepOpen ?? null,
+      closeIdleTabsMinutes: legacy.closeIdleTabsMinutes === undefined ? 30 : legacy.closeIdleTabsMinutes,
+      historyReadBudgetPerMinute: 6 },
+    2: { slot: 2, enabled: false, label: 'Slot 2', browser: 'chrome', tabsToKeepOpen: null,
+      closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 },
+    3: { slot: 3, enabled: false, label: 'Slot 3', browser: 'chrome', tabsToKeepOpen: null,
+      closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 }
+  };
+}
+
+/** Salvage individual damaged slot fields without losing the pre-slots slot-1 choices. */
+function migrateSlotsOnLoad(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const draft = structuredClone(value) as Record<string, unknown>;
+  if (!draft.ui || typeof draft.ui !== 'object' || Array.isArray(draft.ui)) return draft;
+  const ui = draft.ui as Record<string, unknown>;
+  const legacyBrowser = z.enum(CHAT_BROWSERS).safeParse(ui.chatBrowser);
+  const legacyTabs = z.number().int().min(1).max(50).safeParse(ui.tabsToKeepOpen);
+  const legacyIdle = z.number().int().min(1).max(1440).nullable().safeParse(ui.closeIdleTabsMinutes);
+  const defaults = defaultSlots({
+    chatBrowser: legacyBrowser.success ? legacyBrowser.data : 'chrome',
+    tabsToKeepOpen: legacyTabs.success ? legacyTabs.data : undefined,
+    closeIdleTabsMinutes: legacyIdle.success ? legacyIdle.data : 30
+  });
+  const stored = ui.slots && typeof ui.slots === 'object' && !Array.isArray(ui.slots)
+    ? ui.slots as Record<string, unknown> : null;
+  const repaired = { ...defaults };
+  for (const slot of CHAT_SLOTS) {
+    const source = stored?.[String(slot)];
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
+    const item = source as Record<string, unknown>;
+    const fallback = defaults[slot];
+    const fields = slotConfigSchema.shape;
+    const valid = Object.fromEntries(Object.entries(fields).flatMap(([key, schema]) => {
+      if (key === 'slot') return [];
+      const result = schema.safeParse(item[key]);
+      return result.success ? [[key, result.data]] : [];
+    }));
+    repaired[slot] = { ...fallback, ...valid, slot };
+  }
+  ui.slots = repaired;
+  // Slot 1 remains the single authority; these keys are compatibility projections.
+  // Preserve malformed legacy values until the existing unreadable-preference
+  // recovery has copied the original settings file for inspection.
+  if (legacyBrowser.success || ui.chatBrowser === undefined) ui.chatBrowser = repaired[1].browser;
+  if (legacyTabs.success || ui.tabsToKeepOpen === undefined) {
+    if (repaired[1].tabsToKeepOpen === null) delete ui.tabsToKeepOpen;
+    else ui.tabsToKeepOpen = repaired[1].tabsToKeepOpen;
+  }
+  if (legacyIdle.success || ui.closeIdleTabsMinutes === undefined)
+    ui.closeIdleTabsMinutes = repaired[1].closeIdleTabsMinutes;
+  return draft;
+}
 
 /**
  * Defaults for the newer sections, in one place so the schema and defaultConfig()
@@ -226,7 +317,8 @@ const rootSchema = z.object({
   remote: z.object({
     host: z.string().min(1).max(255).regex(/^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?(?:[A-Za-z0-9_][A-Za-z0-9._-]*|[0-9A-Fa-f:.]+)$/),
     port: z.number().int().min(1).max(65535).optional(),
-    path: z.string().min(1).max(4096).regex(/^\//)
+    path: z.string().min(1).max(4096).regex(/^\//),
+    profileId: z.string().uuid().optional()
   }).optional()
 });
 
@@ -351,6 +443,7 @@ const configSchema = z.object({
     tunnelId: z.string().max(128), desktopTunnelId: z.string().max(128), pluginsTunnelId: z.string().max(128)
   })).max(11).refine(rows => new Set(rows.map(row => row.id)).size === rows.length, 'Duplicate setup profile').optional(),
   ui: z.object({
+    slots: slotsSchema.optional(),
     marksSystemPromptEnabled: z.boolean().optional().default(true).catch(true),
     marksPreferredName: z.string().trim().max(80).optional().catch(undefined),
     appearance: appearanceSchema.optional().catch(undefined),
@@ -425,6 +518,10 @@ const configSchema = z.object({
     autoSelectSkills: z.boolean().optional().default(false),
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
     closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable().optional().default(30),
+    cosBrowserCacheCleanupEnabled: z.boolean().optional().default(true).catch(true),
+    cosBrowserCacheCleanupIntervalDays: z.number().int().min(1).max(30).optional().default(1).catch(1),
+    cosBrowserCacheIdleMinutes: z.number().int().min(5).max(240).optional().default(10).catch(10),
+    cosBrowserCacheLastClearedAt: z.object({ 1: z.number().int().nonnegative().optional(), 2: z.number().int().nonnegative().optional(), 3: z.number().int().nonnegative().optional() }).optional().catch(undefined),
     minimizeToTray: z.boolean(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional().default(false),
@@ -442,6 +539,16 @@ const configSchema = z.object({
     /** Set once the default-on stop fallback was applied to this config (adoptStopFallback). */
     // A damaged marker reads as adopted: a person's saved off is kept (CodeRabbit on #1954).
     rotateStopFallbackAdopted: z.boolean().optional().catch(true),
+    // Migration is one-shot. Missing is an older file; malformed means adopted,
+    // so damaged metadata cannot overwrite a person's saved context thresholds.
+    contextThresholdMigrationAdopted: z.boolean().optional().catch(true),
+    // A malformed one-shot marker must not reset valid slot bindings or
+    // trigger a migration again. Keep the saved slots and record a safe
+    // diagnostic without logging the damaged value.
+    secondarySetupOwnershipMigrationAdopted: z.boolean().optional().catch(() => {
+      logWarn('Slot Setup ownership migration marker is malformed; preserving saved slot bindings and treating migration as already adopted');
+      return true;
+    }),
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
     claudeNativeLoopDefault: z.boolean().optional().default(false).catch(false),
@@ -713,7 +820,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { closeIdleTabsMinutes: 30, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+    ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 30 }), closeIdleTabsMinutes: 30, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },
@@ -792,6 +899,33 @@ export function initConfigPath(userDataDir: string): void {
   configPath = path.join(userDataDir, 'config.json');
 }
 
+function slotSetupJournalPath(): string {
+  return path.join(path.dirname(configPath), 'slots-setup-migration.json');
+}
+
+type SlotSetupJournalRead =
+  | { state: 'missing' | 'invalid' }
+  | { state: 'valid'; journal: SlotSetupMigrationJournal };
+
+async function readSlotSetupJournal(): Promise<SlotSetupJournalRead> {
+  try {
+    const parsed = slotSetupJournalSchema.safeParse(JSON.parse(await fs.readFile(slotSetupJournalPath(), 'utf8')));
+    return parsed.success ? { state: 'valid', journal: parsed.data } : { state: 'invalid' };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+    // Malformed, unreadable, or version-unknown journals are never evidence that
+    // config.json is damaged. Do not propagate them to settings recovery.
+    return { state: 'invalid' };
+  }
+}
+
+async function writeSlotSetupJournal(journal: SlotSetupMigrationJournal): Promise<void> {
+  const target = slotSetupJournalPath();
+  const tmp = `${target}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(journal, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+}
+
 /**
  * Keeps an unusable settings file before recovery defaults can replace it.
  *
@@ -839,54 +973,149 @@ function withoutUnreadablePreferences(value: unknown): { config: Config; dropped
 }
 
 export async function loadConfig(): Promise<Config> {
-  let raw: string | null = null;
+  let raw: string;
   try {
     raw = await fs.readFile(configPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      // A fresh install is not damaged settings.
+      const first = defaultConfig();
+      current = { ...first, ui: { ...first.ui, slots: {
+        ...first.ui.slots!, 1: { ...first.ui.slots![1], setupProfileId: 'default' }
+      }, lastSeenVersion: APP_VERSION } };
+    } else {
+      logError(`Could not read settings: ${(error as Error).message}`);
+      current = conservativeRecoveryConfig();
+      recovered = true;
+    }
+    return current;
+  }
+
+  let value: unknown;
+  try {
     // Windows PowerShell 5.1 and older Notepad start UTF-8 files with a byte-order mark; it is not JSON.
-    const value: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''));
-    let parsed = configSchema.safeParse(value);
-    const salvaged = parsed.success ? null : withoutUnreadablePreferences(value);
-    if (salvaged) {
-      logWarn(`Settings kept; these preferences held values this version does not know and use their defaults: ${salvaged.dropped.join(', ')}`);
-      await keepUnreadable(raw);
-      parsed = { success: true, data: salvaged.config } as typeof parsed;
+    value = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch (error) {
+    logError(`Could not parse settings: ${(error as Error).message}`);
+    await keepUnreadable(raw);
+    current = conservativeRecoveryConfig();
+    recovered = true;
+    return current;
+  }
+
+  const migrated = migrateSlotsOnLoad(value);
+  const slotsMigrationNeeded = JSON.stringify(migrated) !== JSON.stringify(value);
+  let parsed = configSchema.safeParse(migrated);
+  const salvaged = parsed.success ? null : withoutUnreadablePreferences(value);
+  if (salvaged) {
+    logWarn(`Settings kept; these preferences held values this version does not know and use their defaults: ${salvaged.dropped.join(', ')}`);
+    await keepUnreadable(raw);
+    parsed = configSchema.safeParse(migrateSlotsOnLoad(salvaged.config));
+  }
+  if (!parsed.success) {
+    logError('Settings file was invalid and has been reset to defaults');
+    await keepUnreadable(raw);
+    current = conservativeRecoveryConfig();
+    recovered = true;
+  } else {
+    current = adoptStopFallback(adoptCurrentGoalPrompt(adoptContextThresholdsOnce(parsed.data)));
+    if (current.sessions.advisoryTokens !== parsed.data.sessions.advisoryTokens ||
+        current.sessions.limitTokens !== parsed.data.sessions.limitTokens ||
+        current.compaction.autoTokens !== parsed.data.compaction.autoTokens) {
+      logInfo(`context threshold changed ${parsed.data.sessions.advisoryTokens}/${parsed.data.sessions.limitTokens}/${parsed.data.compaction.autoTokens} -> ${current.sessions.advisoryTokens}/${current.sessions.limitTokens}/${current.compaction.autoTokens}`);
     }
-    if (!parsed.success) {
-      logError('Settings file was invalid and has been reset to defaults');
-      await keepUnreadable(raw);
-      current = conservativeRecoveryConfig();
-      recovered = true;
-    } else {
-      current = adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(parsed.data)))));
-      if (current.sessions.advisoryTokens !== parsed.data.sessions.advisoryTokens ||
-          current.sessions.limitTokens !== parsed.data.sessions.limitTokens ||
-          current.compaction.autoTokens !== parsed.data.compaction.autoTokens) {
-        logInfo(`context threshold changed ${parsed.data.sessions.advisoryTokens}/${parsed.data.sessions.limitTokens}/${parsed.data.compaction.autoTokens} -> ${current.sessions.advisoryTokens}/${current.sessions.limitTokens}/${current.compaction.autoTokens}`);
+    // Duplicate root names would make a virtual path ambiguous.
+    const seen = new Set<string>();
+    current.roots = current.roots.filter((r) => {
+      const key = r.name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    // An interrupted prepared transaction is rolled back before any new migration.
+    // Its journal has only the former slot preferences, never a secret value.
+    const journalRead = await readSlotSetupJournal();
+    const invalidJournal = journalRead.state === 'invalid';
+    if (invalidJournal) {
+      // Preserve both files for inspection. Rewriting either on an unknown
+      // journal state risks discarding a valid configuration or recovery proof.
+      logWarn('Slot Setup migration journal is invalid or unreadable; valid settings retained, migration deferred');
+    }
+    const journal = journalRead.state === 'valid' ? journalRead.journal : null;
+    const recoveredPrepared = journal?.state === 'prepared';
+    let preparedRollbackCompleted = false;
+    if (journal?.state === 'prepared') {
+      const restored = { ...current, ui: { ...current.ui, slots: journal.previousSlots,
+        secondarySetupOwnershipMigrationAdopted: false } };
+      try {
+        await persistConfig(restored);
+        await fs.rm(slotSetupJournalPath(), { force: true });
+        preparedRollbackCompleted = true;
+        logWarn('Slot Setup migration was interrupted; previous slot bindings restored');
+      } catch {
+        // Do not reset valid config.json if rollback write or journal removal
+        // fails. Keep the prepared journal so the next startup can retry.
+        logWarn('Slot Setup migration rollback failed; keeping valid settings and prepared journal for retry');
       }
-      // Duplicate root names would make a virtual path ambiguous.
-      const seen = new Set<string>();
-      current.roots = current.roots.filter((r) => {
-        const key = r.name.toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
     }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      logError(`Could not read settings: ${(err as Error).message}`);
-      if (raw !== null) await keepUnreadable(raw);
-      current = conservativeRecoveryConfig();
-      recovered = true;
-    } else {
-      // A fresh install has nothing new to show: it records its own version before anything can.
-      current = { ...defaultConfig(), ui: { ...defaultConfig().ui, lastSeenVersion: APP_VERSION } };
+    // One-time durable migration: further startups do not depend on the old
+    // fields or have to repeat partial-value recovery.
+    if (slotsMigrationNeeded && !recoveredPrepared && !invalidJournal) {
+      try { await persistConfig(current); }
+      catch (error) {
+        logWarn(`Slot migration could not be persisted; it will retry on next load: ${(error as Error).message}`);
+      }
+    }
+    if (parsed.data.ui.contextThresholdMigrationAdopted !== true && !recoveredPrepared && !invalidJournal) {
+      try { await persistConfig(current); }
+      catch (error) {
+        logWarn(`Context threshold migration could not be persisted; it will retry on next load: ${(error as Error).message}`);
+      }
+    }
+    // New F0 journal is separate from browser partitions. Never copy a key or
+    // switch the legacy global Setup as part of this migration.
+    if (!recoveredPrepared && !invalidJournal) {
+      const migratedSetup = migrateSlotSetupProfile(current);
+      if (migratedSetup !== current) {
+        const previous = current;
+        try {
+          await writeSlotSetupJournal({
+            version: SLOT_SETUP_MIGRATION_VERSION, state: 'prepared',
+            previousSlots: structuredClone(previous.ui.slots!)
+          });
+          await persistConfig(migratedSetup);
+          await writeSlotSetupJournal({ version: SLOT_SETUP_MIGRATION_VERSION, state: 'committed' });
+        } catch (error) {
+          // If the committed marker cannot be written, do not leave an
+          // uncommitted binding active. The prepared marker also handles reboot.
+          try {
+            await persistConfig(previous);
+          } catch {
+            // A prepared journal still describes the valid on-disk state.
+            // Never route a migration I/O failure to conservative recovery.
+            logWarn('Slot Setup migration rollback write failed; prepared journal retained');
+          }
+          logWarn(`Slot Setup migration deferred: ${(error as Error).message}`);
+        }
+      }
+    }
+    // Later builds accidentally bound Slot 2/3 to Slot 1's active profile.
+    // Do not silently assign an orphan: only the CEO can select its owner.
+    if ((!recoveredPrepared || preparedRollbackCompleted) && !invalidJournal &&
+        current.ui.secondarySetupOwnershipMigrationAdopted !== true) {
+      const original = current;
+      const repaired = migrateSecondarySetupOwners(original);
+      try { await persistConfig(repaired); }
+      catch (error) {
+        current = original;
+        logWarn(`Secondary Setup ownership migration deferred: ${(error as Error).message}`);
+      }
     }
   }
   return current;
 }
 
-/** Applies any superseded pair in OLD_TOKEN_DEFAULTS → DEFAULT_SESSIONS, untouched pairs only. */
+/** One-time recalibration for shipped pairs; it never lowers a saved warning or limit. */
 function recalibrateTokens(config: Config): Config {
   const { advisoryTokens, limitTokens } = config.sessions;
   const untouched = OLD_TOKEN_DEFAULTS.some(
@@ -899,8 +1128,8 @@ function recalibrateTokens(config: Config): Config {
     ...config,
     sessions: {
       ...config.sessions,
-      advisoryTokens: Math.min(advisoryTokens, DEFAULT_SESSIONS.advisoryTokens),
-      limitTokens: Math.min(limitTokens, DEFAULT_SESSIONS.limitTokens)
+      advisoryTokens: Math.max(advisoryTokens, DEFAULT_SESSIONS.advisoryTokens),
+      limitTokens: Math.max(limitTokens, DEFAULT_SESSIONS.limitTokens)
     }
   };
 }
@@ -921,7 +1150,7 @@ function adoptAutoCompaction(config: Config): Config {
   if (auto !== OLD_AUTO_DEFAULTS.auto || autoTokens !== OLD_AUTO_DEFAULTS.autoTokens) return config;
   return {
     ...config,
-    compaction: { ...config.compaction, auto: DEFAULT_COMPACTION.auto, autoTokens: Math.min(autoTokens, DEFAULT_COMPACTION.autoTokens) }
+    compaction: { ...config.compaction, auto: DEFAULT_COMPACTION.auto, autoTokens: Math.max(autoTokens, DEFAULT_COMPACTION.autoTokens) }
   };
 }
 
@@ -929,10 +1158,10 @@ function adoptAutoCompaction(config: Config): Config {
  * Exact app-shipped automatic thresholds, moved with the advisory default.
  *
  * The app shipped `auto: true` first at 300k and later at 400k. Their exact values are not
- * distinguishable from a manually chosen identical value, but changing an adjacent/custom
- * threshold is unsafe, so only these exact app-written thresholds move.
- *
- * They move. A threshold that is any other number was typed by somebody and stays.
+ * distinguishable from a manually chosen identical value. A one-time adoption is therefore
+ * strictly non-decreasing: neither 300k nor a person's 400k may be downgraded to 300k.
+ * Any unrelated/custom number remains untouched, and the durable migration marker prevents
+ * this legacy default detection from running again after a settings save.
  *
  */
 const SUPERSEDED_AUTO_DEFAULTS = [
@@ -956,12 +1185,25 @@ function adoptWiderWindow(config: Config): Config {
   if (!SUPERSEDED_AUTO_DEFAULTS.some(old => auto === old.auto && autoTokens === old.autoTokens)) return config;
   return {
     ...config,
-    compaction: { ...config.compaction, autoTokens: Math.min(autoTokens, DEFAULT_COMPACTION.autoTokens) }
+    compaction: { ...config.compaction, autoTokens: Math.max(autoTokens, DEFAULT_COMPACTION.autoTokens) }
   };
+}
+
+function adoptContextThresholdsOnce(config: Config): Config {
+  if (config.ui.contextThresholdMigrationAdopted === true) return config;
+  const migrated = adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(config)));
+  return { ...migrated, ui: { ...migrated.ui, contextThresholdMigrationAdopted: true } };
 }
 
 export function getConfig(): Config {
   return current;
+}
+
+/** Stable slot read API for the browser bridge and its per-slot policy owners. */
+export function getSlotConfig(slot: ChatSlot): SlotConfig {
+  if (!CHAT_SLOTS.includes(slot)) throw new Error('Invalid slot');
+  const selected = current.ui.slots?.[slot] ?? defaultSlots(current.ui)[slot];
+  return { ...selected };
 }
 
 /**
@@ -982,11 +1224,19 @@ export function effectiveCapabilities(
   return capped;
 }
 
-async function persistConfig(parsed: Config): Promise<Config> {
+async function persistConfig(parsed: Config, beforeCommit?: () => void): Promise<Config> {
   const tmp = `${configPath}.tmp`;
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), 'utf8');
-  await fs.rename(tmp, configPath);
+  // An authenticated settings transaction may lose its admission during either
+  // disk await. The last fence and atomic replacement must share one JS turn.
+  // Otherwise revocation during rename could still publish an unauthorized write.
+  if (beforeCommit) {
+    beforeCommit();
+    renameSync(tmp, configPath);
+  } else {
+    await fs.rename(tmp, configPath);
+  }
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.
   current = parsed;
@@ -1005,13 +1255,55 @@ async function persistConfig(parsed: Config): Promise<Config> {
 export function updateConfig(
   update: (latest: Config) => Config | Promise<Config>,
   afterPublish?: (next: Config, previous: Config) => void | Promise<void>,
-  publish?: (next: Config, previous: Config, persist: () => Promise<Config>) => Promise<Config>
+  publish?: (next: Config, previous: Config, persist: () => Promise<Config>) => Promise<Config>,
+  beforeCommit?: () => void
 ): Promise<Config> {
   const operation = mutationQueue.then(async () => {
     const previous = current;
     // Validate before reserving external resources. The optional publisher owns their rollback.
-    const proposed = configSchema.parse(await update(previous));
-    const persist = () => persistConfig(proposed);
+    const candidate = await update(previous);
+    const originalSlot1 = previous.ui.slots?.[1] ?? defaultSlots(previous.ui)[1];
+    const givenSlot1 = candidate.ui.slots?.[1] ?? defaultSlots(candidate.ui)[1];
+    // During the transition old Settings controls still write the legacy fields.
+    // A legacy edit changes slot 1 only if this transaction did not edit that
+    // slot's corresponding canonical field; simultaneous new UI writes win.
+    // Until the per-slot Setup picker ships in F4, the legacy global selector
+    // is the one authority for Slot 1. Internal config writers and the old
+    // renderer still change it directly; do not let a stale Slot 1 projection
+    // block unrelated saves or retarget any other slot.
+    const selectedSetup = candidate.tunnel.profileId ?? 'default';
+    const previousSetup = originalSlot1.setupProfileId ?? previous.tunnel.profileId ?? 'default';
+    const slot1 = { ...givenSlot1, setupProfileId: selectedSetup };
+    // The legacy Setup picker also changes Slot 1 authority. Revoke calls that
+    // entered before the switch, including A -> B -> A during an async acquire.
+    // A stale full-config Settings write must not roll back this revocation.
+    const epoch = Math.max(originalSlot1.pluginPolicyEpoch ?? 0, givenSlot1.pluginPolicyEpoch ?? 0);
+    const setupChanged = selectedSetup !== previousSetup;
+    if (!Number.isSafeInteger(epoch) || (setupChanged && epoch >= Number.MAX_SAFE_INTEGER))
+      throw new Error('Slot 1 plugin permission epoch exhausted');
+    slot1.pluginPolicyEpoch = epoch + (setupChanged ? 1 : 0);
+    if (candidate.ui.chatBrowser !== previous.ui.chatBrowser && slot1.browser === originalSlot1.browser)
+      slot1.browser = candidate.ui.chatBrowser ?? 'chrome';
+    if (candidate.ui.tabsToKeepOpen !== previous.ui.tabsToKeepOpen &&
+        slot1.tabsToKeepOpen === originalSlot1.tabsToKeepOpen)
+      slot1.tabsToKeepOpen = candidate.ui.tabsToKeepOpen ?? null;
+    if (candidate.ui.closeIdleTabsMinutes !== previous.ui.closeIdleTabsMinutes &&
+        slot1.closeIdleTabsMinutes === originalSlot1.closeIdleTabsMinutes)
+      slot1.closeIdleTabsMinutes = candidate.ui.closeIdleTabsMinutes ?? null;
+    const slots = { ...candidate.ui.slots ?? defaultSlots(candidate.ui), 1: slot1 };
+    const proposed = configSchema.parse({
+      ...candidate,
+      ui: {
+        ...candidate.ui,
+        slots,
+        chatBrowser: slot1.browser,
+        tabsToKeepOpen: slot1.tabsToKeepOpen ?? undefined,
+        closeIdleTabsMinutes: slot1.closeIdleTabsMinutes
+      }
+    });
+    const setupProblem = activeSlotSetupProblem(proposed);
+    if (setupProblem) throw new Error(setupProblem);
+    const persist = () => persistConfig(proposed, beforeCommit);
     const next = await (publish ? publish(proposed, previous, persist) : persist());
     // Keep dependent durable retirement inside the same settings transaction;
     // the next On cannot overtake a published Off's cancellation work.

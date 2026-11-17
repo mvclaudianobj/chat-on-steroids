@@ -19,6 +19,13 @@ import sharp from 'sharp';
 import { pluginExposure } from './exposure.js';
 import { logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
+import { getConfig } from '../config.js';
+import { currentCall } from '../mcp/call-context.js';
+import { slotPluginAdmission, currentPluginSlotVerification, nativePluginSlotVerificationAdmitted,
+  type PluginSlotProof, type NativePluginSlotVerification } from './slot-policy.js';
+import { issueNativePluginSlotReceipt } from '../mcp/plugin-native-authority.js';
+import { slotPluginSecretRef } from '../slot-vault-identity.js';
+import { onSlotVaultRevoked, slotVaultGeneration } from '../marks-vault-approval.js';
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -102,9 +109,23 @@ export class PluginManager {
   private starting = new Map<string, { promise: Promise<void>; controller: AbortController }>();
   private secretValues = new Set<string>();
   private revision = 0;
+  // Synchronous permission revocations must outlive an Off -> On cycle while
+  // an older call is waiting in the per-plugin queue.
+  private permissionEpoch = 0;
   private exposureCache: ReturnType<typeof pluginExposure> | null = null;
   private closing = false;
   private connecting = new Map<Client, StdioClientTransport | undefined>();
+  private slotCalls = new Set<{
+    slot: 2 | 3; abort: AbortController; settled: Promise<void>;
+  }>();
+  /** A native test receipt is never inferred from tunnel health or installed tools. */
+  private verifiedSlots = new Map<2 | 3, NativePluginSlotVerification>();
+  private verificationTimers = new Map<2 | 3, ReturnType<typeof setTimeout>>();
+  /** Revocation permanently fences an observed route generation, including
+   * revoke -> regrant and A -> B -> A with otherwise identical settings. */
+  private observedSlotGenerations = new Map<2 | 3, string>();
+  private revokedSlotGenerations = new Map<2 | 3, Set<string>>();
+  private unsubscribeSlotRevocation: (() => void) | null = null;
   private authenticating = new Map<string, { controller: AbortController; promise: Promise<void> }>();
   onChanged(listener: () => void): () => void {
     this.listeners.add(listener);
@@ -114,6 +135,15 @@ export class PluginManager {
     this.exposureCache = null;
     this.revision++;
     for (const listener of this.listeners) listener();
+  }
+  /** Global plugin/tool revocations fence in-flight secondary work right away;
+   * a fresh policy may still admit a NEW call to a different allowed tool. */
+  private revokePluginPermissionGeneration(): void {
+    this.permissionEpoch++;
+    this.verifiedSlots.clear();
+    for (const timer of this.verificationTimers.values()) clearTimeout(timer);
+    this.verificationTimers.clear();
+    for (const call of this.slotCalls) call.abort.abort();
   }
   private serial<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const next = (this.queues.get(id) ?? Promise.resolve()).then(fn);
@@ -130,6 +160,11 @@ export class PluginManager {
   async initialize(userDataDir: string): Promise<void> {
     this.root = path.join(userDataDir, 'plugins');
     this.closing = false;
+    this.unsubscribeSlotRevocation?.();
+    this.unsubscribeSlotRevocation = onSlotVaultRevoked(slot => {
+      if (slot !== 2 && slot !== 3) return;
+      this.clearSlotPluginVerification(slot);
+    });
     await fs.mkdir(this.root, { recursive: true });
     const stored = await readDurable<RecordEntry[]>('plugins');
     const legacyProfile = await completedLegacyProfileFor(userDataDir);
@@ -270,6 +305,145 @@ export class PluginManager {
       }
     }
     return result;
+  }
+  /** Never read plugin:<id>:<key> for a secondary browser account. */
+  private async scopedCredentials(row: RecordEntry, proof: PluginSlotProof): Promise<Record<string, string>> {
+    if (proof.slot === 1) throw new Error('Secondary plugin credential owner required');
+    const keys = new Set([
+      ...row.credentialKeys,
+      ...(row.fields ?? []).filter(field => field.secret).map(field => field.key)
+    ]);
+    const result: Record<string, string> = {};
+    for (const name of keys) {
+      const value = await getSecret(slotPluginSecretRef(proof.slot, proof.setupProfileId, row.id, name));
+      if (value) { result[name] = value; this.secretValues.add(value); }
+    }
+    for (const field of row.fields ?? [])
+      if (field.secret && field.required && !result[field.key])
+        throw new Error('Required plugin secret is not configured for this slot');
+    return result;
+  }
+
+  /** Secondary plugin calls get their OWN transport, credentials and data dir.
+   * Never dispatch against this.live: that cache owns the legacy Slot 1 client. */
+  private async callScoped(row: RecordEntry, proof: PluginSlotProof, name: string,
+    args: Record<string, unknown>, admitted: (pluginId: string) => string | null,
+    onDenied?: (reason: string) => void): Promise<CallToolResult> {
+    const deny = (reason: string): CallToolResult => {
+      onDenied?.(reason);
+      return { isError: true, content: [{ type: 'text', text: `${reason} This call was not dispatched.` }] };
+    };
+    // A remote URL is installation-global, and its PATH can encode a Slot 1
+    // account token even when userinfo/query/headers are all clean. No slot
+    // endpoint binding exists yet, so never create a secondary HTTP transport.
+    if (row.source.kind === 'remote')
+      return deny('PLUGIN_SLOT_REMOTE_UNAVAILABLE: Remote plugins require an independently verified endpoint per slot.');
+    if (row.source.auth === 'oauth') return deny('PLUGIN_SLOT_AUTH_UNAVAILABLE: Secondary OAuth has no independent account.');
+    // Installation-global configuration/manifest defaults and launch arguments
+    // can contain authentication under innocuous names. Until they have an
+    // independently reviewed per-slot schema, refuse to inherit them.
+    if (Object.keys(row.config).length || row.launch.manifest)
+      return deny('PLUGIN_SLOT_CONFIGURATION_UNAVAILABLE');
+    if (admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+    const abort = new AbortController();
+    const signal = AbortSignal.any([AbortSignal.timeout(row.longestCallSeconds * 1000), abort.signal]);
+    let settle!: () => void;
+    const active = { slot: proof.slot as 2 | 3, abort,
+      settled: new Promise<void>(resolve => { settle = resolve; }) };
+    this.slotCalls.add(active);
+    const client = new Client({ name: 'Chat Marks Plugins (isolated slot)', version: '1.0.0' });
+    let transport: StdioClientTransport | undefined;
+    const stop = () => {
+      if (transport?.pid) void terminateProcessTree(transport.pid, true).catch(() => undefined);
+      void client.close().catch(() => undefined);
+    };
+    abort.signal.addEventListener('abort', stop, { once: true });
+    try {
+      const secrets = await this.scopedCredentials(row, proof);
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      {
+        const launch = { command: row.launch.command, args: row.launch.args };
+        // CLI source arguments are installation-global and can carry a bearer
+        // token without a recognizable key name; only approved env-based
+        // credential delivery can be isolated for secondary accounts.
+        if (launch.args.some(arg => /(?:token|secret|password|authorization|api.?key)/i.test(arg) ||
+          arg.includes('=') || arg.startsWith('--header') || arg.startsWith('-H')))
+          return deny('PLUGIN_SLOT_CONFIGURATION_UNAVAILABLE');
+        const env = pluginEnvironment();
+        if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp')
+          setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
+        for (const [key, value] of Object.entries(secrets))
+          setEnvValue(env, key, value);
+        // Each slot has private writable state. A shared cwd would leak tokens
+        // from a plugin's own session/cache even if the environment were clean.
+        const slotEpoch = getConfig().ui.slots?.[proof.slot]?.pluginPolicyEpoch ?? 0;
+        const data = path.join(this.root, row.id, 'slot-data', String(proof.slot),
+          proof.setupProfileId, String(slotEpoch));
+        await fs.mkdir(data, { recursive: true, mode: 0o700 });
+        // Many plugin SDKs resolve cookies/credential caches relative to HOME,
+        // not cwd. Never let the secondary process inherit Slot 1's home.
+        const home = path.join(data, 'home');
+        await fs.mkdir(home, { recursive: true, mode: 0o700 });
+        setEnvValue(env, 'HOME', home);
+        setEnvValue(env, 'USERPROFILE', home);
+        setEnvValue(env, 'XDG_CONFIG_HOME', path.join(home, '.config'));
+        setEnvValue(env, 'XDG_DATA_HOME', path.join(home, '.local', 'share'));
+        setEnvValue(env, 'XDG_CACHE_HOME', path.join(home, '.cache'));
+        if (row.catalogId === 'memory') setEnvValue(env, 'MEMORY_FILE_PATH', path.join(data, 'memory.json'));
+        if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+        transport = new StdioClientTransport({ command: launch.command, args: launch.args,
+          cwd: data, env, stderr: 'ignore', maxBufferSize: 16 * 1024 * 1024 });
+        await client.connect(transport, { timeout: STDIO_START_TIMEOUT_MS });
+      }
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      const tools = await this.discover(client);
+      const tool = tools.find(item => item.name === name);
+      if (!tool) return deny('PLUGIN_SLOT_TOOL_CHANGED');
+      if (signal.aborted || admitted(row.id) || !row.enabled || !this.records.includes(row))
+        return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      const callTimeout = row.longestCallSeconds * 1000;
+      const result = await client.callTool({ name, arguments: args }, {
+        timeout: callTimeout, maxTotalTimeout: callTimeout,
+        signal, onprogress: () => {}, toolDefinition: tool
+      });
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      if (Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024)
+        return deny('PLUGIN_RESULT_TOO_LARGE');
+      for (const block of result.content) {
+        if (block.type !== 'image') continue;
+        const data = Buffer.from(block.data, 'base64');
+        const info = await sharp(data, { limitInputPixels: 36000000 }).metadata();
+        if (!info.width || !info.height || info.width * info.height > 36000000)
+          return deny('PLUGIN_IMAGE_TOO_LARGE');
+        if (block.mimeType !== `image/${info.format === 'svg' ? 'svg+xml' : info.format}`)
+          return deny('PLUGIN_IMAGE_INVALID');
+      }
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      return this.redactResult(result);
+    } catch {
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      return deny('PLUGIN_SLOT_CALL_FAILED: Check the isolated slot and its credentials before retrying.');
+    } finally {
+      abort.signal.removeEventListener('abort', stop);
+      if (transport?.pid) await terminateProcessTree(transport.pid, true).catch(() => undefined);
+      await client.close().catch(() => undefined);
+      this.slotCalls.delete(active);
+      settle();
+    }
+  }
+  /** Called only while the persisted slot is disabled and vaultResetPending.
+   * Stop all scoped work before deleting plugin-owned cookie/session files.
+   * Old state must never be reused by a newly enabled slot. */
+  async retireSlotData(slot: 2 | 3): Promise<void> {
+    this.clearSlotPluginVerification(slot);
+    const calls = [...this.slotCalls].filter(call => call.slot === slot);
+    for (const call of calls) call.abort.abort();
+    await Promise.all(calls.map(call => call.settled));
+    for (const row of this.records) {
+      await fs.rm(path.join(this.root, row.id, 'slot-data', String(slot)), {
+        recursive: true, force: true, maxRetries: 10, retryDelay: 200
+      });
+    }
   }
   private async storeCredentials(row: RecordEntry, values: Record<string, string> = {}): Promise<void> {
     for (const [key, value] of Object.entries(values)) {
@@ -487,6 +661,7 @@ export class PluginManager {
   setEnabled(id: string, enabled: boolean): Promise<PluginSnapshot> {
     const row = this.row(id);
     // The record is the live policy authority, including while lifecycle work is queued.
+    if (row.enabled !== enabled) this.revokePluginPermissionGeneration();
     row.enabled = enabled;
     // Revocation retires the current identity now, even while an update downloads
     // a replacement. The queued transaction awaits this same retirement promise.
@@ -505,6 +680,7 @@ export class PluginManager {
   setToolEnabled(id: string, name: string, enabled: boolean): Promise<PluginSnapshot> {
     const row = this.row(id);
     if (!row.catalog.some((t) => t.name === name)) throw new Error('Tool not found');
+    if (row.disabledTools.includes(name) === enabled) this.revokePluginPermissionGeneration();
     row.disabledTools = row.disabledTools.filter((n) => n !== name);
     if (!enabled) row.disabledTools.push(name);
     this.changed();
@@ -516,6 +692,7 @@ export class PluginManager {
   }
   uninstall(id: string): Promise<PluginSnapshot> {
     const row = this.row(id);
+    this.revokePluginPermissionGeneration();
     row.enabled = false;
     const retirement = this.disconnect(row);
     void retirement.catch(() => undefined);
@@ -776,18 +953,9 @@ export class PluginManager {
       }
       const tools = await this.discover(client);
       signal.throwIfAborted();
-      if (row.catalogId === 'blender') {
-        const probe = tools.find((t) => t.name === 'get_scene_info');
-        if (!probe) throw new Error('Blender scene probe is unavailable');
-        // The pinned Blender server requires user_prompt even for a read-only scene
-        // probe. Empty arguments fail schema validation before contacting the addon.
-        const result = await client.callTool({ name: probe.name, arguments: {
-          user_prompt: 'Read-only connection check: inspect the current Blender scene without changing it.',
-        } }, { timeout: 15000, toolDefinition: probe });
-        if (result.isError || result.content.some((block) => block.type === 'text' &&
-          /^(?:error\b|could not connect\b|connection refused\b)/i.test(block.text.trim())))
-          throw new Error('Open Blender, enable its MCP addon, and click Start MCP Server in Blender. Then restart this plugin.');
-      }
+      // Discovery is metadata-only. Do not call Blender get_scene_info here:
+      // startup/restore has no authenticated caller or native slot witness.
+      // Scene inspection is only permitted through PluginManager.call().
       if (signal.aborted || this.closing || !row.enabled) {
         if (transport?.pid) await terminateProcessTree(transport.pid, true);
         await client.close();
@@ -849,6 +1017,153 @@ export class PluginManager {
     this.changed();
   }
   tools(): Tool[] { return [...this.exposure().tools]; }
+  /** The secondary catalogue is derived from installed declarations, never the
+   * Slot 1 live client or its authentication status. Only the verified native
+   * endpoint owner may request it; an unverified caller sees an empty catalogue. */
+  private slotExposure(proof: PluginSlotProof) {
+    const authorized = (proof.slot === 2 || proof.slot === 3) &&
+      this.generationCurrent(proof);
+    return pluginExposure(this.records.filter(row =>
+      authorized &&
+      row.enabled && row.source.kind !== 'remote' && row.source.auth !== 'oauth' &&
+      Object.keys(row.config).length === 0 && !row.launch.manifest &&
+      slotPluginAdmission(getConfig(), proof, row.id) === null
+    ).map(row => ({ id: row.id, name: row.name, enabled: true,
+      tools: row.catalog, disabledTools: row.disabledTools })));
+  }
+  toolsForSlot(proof: PluginSlotProof): Tool[] {
+    return this.slotExposure(proof).tools;
+  }
+  /** MCP tools/list may arrive before the page sends an attributable tools/call.
+   * The matched bearer route can reveal only this slot's allowlisted schemas;
+   * it grants no permission to execute without a fresh native request proof. */
+  catalogForSlotRoute(slot: 2 | 3, setupProfileId: string): Tool[] {
+    const config = getConfig();
+    const selected = config.ui.slots?.[slot];
+    if (!selected?.enabled || selected.vaultResetPending ||
+        selected.setupProfileId !== setupProfileId) return [];
+    return pluginExposure(this.records.filter(row =>
+      row.enabled && row.source.kind !== 'remote' && row.source.auth !== 'oauth' &&
+      Object.keys(row.config).length === 0 && !row.launch.manifest &&
+      selected.allowedPlugins?.includes(row.id)
+    ).map(row => ({ id: row.id, name: row.name, enabled: true,
+      tools: row.catalog, disabledTools: row.disabledTools }))).tools;
+  }
+
+  private generationKey(proof: PluginSlotProof): string {
+    return JSON.stringify([proof.slot, proof.setupProfileId, proof.bindingId,
+      proof.bindingEpoch, proof.connectionGeneration, proof.endpoint]);
+  }
+  private generationCurrent(proof: PluginSlotProof): boolean {
+    if (proof.slot !== 2 && proof.slot !== 3) return false;
+    const key = this.generationKey(proof);
+    if (this.revokedSlotGenerations.get(proof.slot)?.has(key)) return false;
+    // Native verification is mandatory before treating a route as observed.
+    if (this.records.some(row => row.enabled &&
+      slotPluginAdmission(getConfig(), proof, row.id) === null)) {
+      const previous = this.observedSlotGenerations.get(proof.slot);
+      if (previous && previous !== key) {
+        let revoked = this.revokedSlotGenerations.get(proof.slot);
+        if (!revoked) this.revokedSlotGenerations.set(proof.slot, revoked = new Set());
+        revoked.add(previous);
+      }
+      this.observedSlotGenerations.set(proof.slot, key);
+    }
+    return true;
+  }
+
+  /** Only a main-owned native request/session test may supply this receipt.
+   * A tunnel's connected state, an MCP argument, or a UI event is not evidence.
+   * The frozen receipt holds identity + connection generation + expiry. */
+  recordNativeSlotPluginVerification(receipt: NativePluginSlotVerification): boolean {
+    const { proof } = receipt;
+    if ((proof.slot !== 2 && proof.slot !== 3) ||
+        !this.generationCurrent(proof) ||
+        !nativePluginSlotVerificationAdmitted(getConfig(), proof, receipt) ||
+        !this.toolsForSlot(proof).length) return false;
+    const slot = proof.slot as 2 | 3; // Validated above, before any timer exists.
+    this.verifiedSlots.set(slot, Object.freeze({ ...receipt, proof: Object.freeze({ ...proof }) }));
+    const previousTimer = this.verificationTimers.get(slot);
+    if (previousTimer) clearTimeout(previousTimer);
+    const timer = setTimeout(() => {
+      if (this.verificationTimers.get(slot) !== timer) return;
+      this.verificationTimers.delete(slot);
+      this.verifiedSlots.delete(slot);
+      this.changed(); // Publish expiry even while the wizard stays open.
+    }, Math.max(1, receipt.expiresAt - Date.now() + 1));
+    timer.unref?.();
+    this.verificationTimers.set(slot, timer);
+    this.changed();
+    return true;
+  }
+
+  /** Revocation/profile switch owner MUST call this before stopping/rebinding a
+   * slot route, even if it has no positive verification receipt to clear.
+   * The synchronous abort fence prevents a pending tool from committing a new
+   * local dispatch; remote effects already executed cannot be undone. */
+  clearSlotPluginVerification(slot: 2 | 3): void {
+    const timer = this.verificationTimers.get(slot);
+    if (timer) clearTimeout(timer);
+    this.verificationTimers.delete(slot);
+    const observed = this.observedSlotGenerations.get(slot);
+    if (observed) {
+      let revoked = this.revokedSlotGenerations.get(slot);
+      if (!revoked) this.revokedSlotGenerations.set(slot, revoked = new Set());
+      revoked.add(observed);
+      this.observedSlotGenerations.delete(slot);
+    }
+    for (const call of this.slotCalls) if (call.slot === slot) call.abort.abort();
+    if (this.verifiedSlots.delete(slot)) this.changed();
+  }
+
+  /** Read-only status for the slot runtime/wizard. 'serving' is only true if
+   * the owning endpoint reports itself up; installation alone is not service.
+   * Neither 'installed' nor 'serving' means plugin.state='verified': only a
+   * separately validated native request/session test may establish that. */
+  statusForSlot(proof: PluginSlotProof | null, endpointServing = false): {
+    installed: boolean; serving: boolean; error: string | null; toolCount: number;
+    verification: { state: 'unverified' | 'verified' | 'unavailable';
+      identity: string | null; bindingEpoch: number | null;
+      verifiedAt: number | null; expiresAt: number | null };
+  } {
+    if (!proof || (proof.slot !== 2 && proof.slot !== 3))
+      return { installed: false, serving: false, error: 'PLUGIN_SLOT_PROOF_REQUIRED', toolCount: 0,
+        verification: { state: 'unavailable', identity: null, bindingEpoch: null,
+          verifiedAt: null, expiresAt: null } };
+    const allowed = this.records.filter(row =>
+      getConfig().ui.slots?.[proof.slot]?.allowedPlugins?.includes(row.id));
+    const installed = allowed.some(row => row.enabled);
+    const current = this.verifiedSlots.get(proof.slot) ?? null;
+    // A verified receipt may be read outside the original request's async
+    // context. Otherwise a stale proof must not claim that tools are serving.
+    const currentLease = !!current && currentPluginSlotVerification(getConfig(), proof, current);
+    const tools = currentLease
+      ? this.catalogForSlotRoute(proof.slot, proof.setupProfileId) : this.toolsForSlot(proof);
+    const failure = currentLease ? null : allowed.map(row => slotPluginAdmission(getConfig(), proof, row.id))
+      .find((reason): reason is string => !!reason) ?? null;
+    const verified = endpointServing && tools.length > 0 && currentLease;
+    if (!verified && current) this.verifiedSlots.delete(proof.slot);
+    return { installed, serving: endpointServing && tools.length > 0,
+      error: failure ?? (installed && !tools.length ? 'PLUGIN_SLOT_NO_AVAILABLE_TOOLS' : null),
+      toolCount: tools.length,
+      verification: verified && current
+        ? { state: 'verified', identity: current.identity, bindingEpoch: current.proof.bindingEpoch,
+          verifiedAt: current.verifiedAt, expiresAt: current.expiresAt }
+        : { state: endpointServing ? 'unverified' : 'unavailable', identity: null,
+          bindingEpoch: null, verifiedAt: null, expiresAt: null } };
+  }
+  /** This read-only projection is suitable for the Slot runtime/wizard. It
+   * never promotes transport health or an installation into native evidence. */
+  verificationForSlot(slot: 2 | 3, endpointServing: boolean): {
+    state: 'unverified' | 'verified' | 'unavailable'; identity: string | null;
+    bindingEpoch: number | null; verifiedAt: number | null; expiresAt: number | null;
+  } {
+    const current = this.verifiedSlots.get(slot);
+    return current
+      ? this.statusForSlot(current.proof, endpointServing).verification
+      : { state: endpointServing ? 'unverified' : 'unavailable', identity: null,
+        bindingEpoch: null, verifiedAt: null, expiresAt: null };
+  }
   async call(name: string, args: Record<string, unknown> = {},
     onOutcome?: (outcome: 'tool_rejected' | 'tool_execution_error') => void): Promise<CallToolResult> {
     // The invocation owner knows whether a tool failed or was never admitted.
@@ -858,12 +1173,98 @@ export class PluginManager {
       return this.redactResult({ isError: true, content: [{ type: 'text', text }] });
     };
     const refused = (reason: string) => errorResult(`${reason} This call was not dispatched.`, 'tool_rejected');
+    const identity = currentCall() as (ReturnType<typeof currentCall> & {
+      slotIdentity?: { slot: 1 | 2 | 3 | null; bindingId: string | null;
+        bindingEpoch: number | null; connectionGeneration?: number | string | null; endpoint: string | null }
+    });
+    const ownerProfile = identity?.caller.setupProfileId;
+    const slot = identity?.slotIdentity;
+    const denySlot = (reason: string): CallToolResult => {
+      // Only category codes, never credentials, endpoint URLs, tool args or IDs.
+      const code = reason.split(':', 1)[0]!.replace(/[^A-Z0-9_]/g, '') || 'UNKNOWN';
+      if (slot?.slot === 2 || slot?.slot === 3)
+        logWarn(`slot.tool slot=${slot.slot} decision=denied reason=${code}`);
+      return refused(reason);
+    };
+    const proof: PluginSlotProof | null = slot && slot.slot && slot.bindingId &&
+      slot.bindingEpoch !== null && slot.endpoint && ownerProfile
+      ? { slot: slot.slot, bindingId: slot.bindingId, bindingEpoch: slot.bindingEpoch,
+        // Steve's native MCP route already carries an unpredictable endpoint
+        // generation. It is the lifecycle fence until his runtime also exposes
+        // the numeric connectionGeneration on the verified call context.
+        connectionGeneration: slot.connectionGeneration ?? slot.endpoint,
+        endpoint: slot.endpoint, setupProfileId: ownerProfile } : null;
+    // Freeze the permission generation on entry, not just its current content.
+    // A revoke then re-grant while a plugin starts must not authorize old work.
+    const policySlot = proof?.slot ?? 1;
+    const policyEpoch = getConfig().ui.slots?.[policySlot]?.pluginPolicyEpoch ?? 0;
+    const vaultEpoch = slotVaultGeneration(policySlot);
+    const permissionEpoch = this.permissionEpoch;
+    const admitted = (pluginId: string): string | null => {
+      if (secondary && (!proof || !this.generationCurrent(proof)))
+        return 'PLUGIN_SLOT_PERMISSION_REVOKED';
+      // Credential replacement and native grant revocation must also fence a
+      // plugin process already starting with the previous token.
+      if (vaultEpoch !== slotVaultGeneration(policySlot))
+        return 'PLUGIN_SLOT_PERMISSION_REVOKED';
+      if (permissionEpoch !== this.permissionEpoch) return 'PLUGIN_PERMISSION_REVOKED';
+      const config = getConfig();
+      if ((config.ui.slots?.[policySlot]?.pluginPolicyEpoch ?? 0) !== policyEpoch)
+        return 'PLUGIN_SLOT_PERMISSION_REVOKED';
+      return slotPluginAdmission(config, proof, pluginId);
+    };
+    const secondary = slot?.slot === 2 || slot?.slot === 3;
+    const declared = secondary
+      ? proof ? this.slotExposure(proof).owners.get(name) : undefined
+      : this.exposure().owners.get(name);
+    if (declared) {
+      const blocked = admitted(declared);
+      if (blocked) return denySlot(blocked);
+    }
+    if (secondary) {
+      // The global live client was started with Slot 1 secrets and data. Even
+      // an otherwise valid slot proof must never select that shared runtime.
+      if (!proof) return denySlot('PLUGIN_SLOT_PROOF_REQUIRED');
+      // A remote installation never joins the secondary catalogue, but a
+      // cached request for its Slot 1 tool should explain the explicit ban.
+      const legacyOwner = this.exposure().owners.get(name);
+      if (legacyOwner && this.records.some(row => row.id === legacyOwner && row.source.kind === 'remote'))
+        return denySlot('PLUGIN_SLOT_REMOTE_UNAVAILABLE: Remote plugins require an independently verified endpoint per slot.');
+      if (!declared) return denySlot('PLUGIN_SLOT_PROOF_REQUIRED');
+      const row = this.records.find(candidate => candidate.id === declared && candidate.enabled);
+      if (!row) return denySlot('PLUGIN_SLOT_UNAVAILABLE');
+      // Deny before credential lookup, client creation or any network I/O.
+      // The installation-global endpoint is Slot 1's, including path tokens.
+      if (row.source.kind === 'remote')
+        return denySlot('PLUGIN_SLOT_REMOTE_UNAVAILABLE: Remote plugins require an independently verified endpoint per slot.');
+      let scopedDenial: string | null = null;
+      const result = await this.callScoped(row, proof, name, args, admitted,
+        reason => { scopedDenial = reason.split(':', 1)[0] ?? 'PLUGIN_SLOT_CALL_FAILED'; });
+      if (!result.isError && admitted(row.id) === null) {
+        const receipt = issueNativePluginSlotReceipt(proof);
+        if (receipt) this.recordNativeSlotPluginVerification(receipt);
+      }
+      if (result.isError) {
+        // The local denial callback is stronger evidence than inspecting text:
+        // a plugin's own isError response may contain arbitrary provider text.
+        if (scopedDenial) {
+          logWarn(`slot.tool slot=${slot.slot} decision=denied reason=${scopedDenial}`);
+          onOutcome?.('tool_rejected');
+        } else onOutcome?.('tool_execution_error');
+      }
+      return this.redactResult(result);
+    }
     let startupFailed = false;
+    let policyRefusal: string | null = null;
     let acquired: { row: RecordEntry; live: Live; tool: Tool } | undefined;
     try {
       acquired = await this.serial(this.exposure().owners.get(name) ?? name, async () => {
         if (this.closing) return;
         const owner = this.exposure().owners.get(name);
+        if (owner) {
+          const blocked = admitted(owner);
+          if (blocked) { policyRefusal = blocked; return; }
+        }
         const row = this.records.find(row => row.id === owner && row.enabled);
         if (!row) return;
         let live = this.live.get(row.id);
@@ -885,6 +1286,7 @@ export class PluginManager {
       return refused(reason);
     }
     if (!acquired) {
+      if (policyRefusal) return refused(policyRefusal);
       if (this.closing)
         return refused('PLUGIN_UNAVAILABLE: Plugins are shutting down.');
       if (startupFailed)
@@ -916,6 +1318,10 @@ export class PluginManager {
     }
     const { row, live, tool } = acquired;
     try {
+      // Connection, plugin config and native owner may have changed while
+      // acquisition awaited. This is the last gate before callTool side effects.
+      const blocked = admitted(row.id);
+      if (blocked) return refused(blocked);
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
       const callTimeout = row.longestCallSeconds * 1000;
@@ -962,7 +1368,17 @@ export class PluginManager {
     } finally { this.release(row, live); }
   }
   async close(): Promise<void> {
+    this.unsubscribeSlotRevocation?.();
+    this.unsubscribeSlotRevocation = null;
+    this.verifiedSlots.clear();
+    for (const timer of this.verificationTimers.values()) clearTimeout(timer);
+    this.verificationTimers.clear();
+    this.observedSlotGenerations.clear();
+    this.revokedSlotGenerations.clear();
     this.closing = true;
+    const scoped = [...this.slotCalls];
+    for (const call of scoped) call.abort.abort();
+    await Promise.all(scoped.map(call => call.settled));
     for (const operation of this.starting.values()) operation.controller.abort();
     await Promise.all(this.records.map(row => this.disconnect(row)));
     await stopInstallers();

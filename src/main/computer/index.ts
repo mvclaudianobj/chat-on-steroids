@@ -174,6 +174,15 @@ export interface VerificationResult {
   snapshotId: number | null;
 }
 
+export type TimedSequenceAction =
+  | { type: 'move'; x: number; y: number }
+  | { type: 'click'; x: number; y: number; button?: string; count?: number }
+  | { type: 'double_click'; x: number; y: number; button?: string }
+  | { type: 'scroll'; x: number; y: number; scroll_x?: number; scroll_y?: number; scrollUnit?: 'wheel' }
+  | { type: 'drag'; path: Array<{ x: number; y: number }>; button?: string; duration_ms?: number; steps?: number }
+  | { type: 'brush_stroke'; path: Array<{ x: number; y: number }>; duration_ms?: number; sample_interval_ms?: number; pressure?: number[] }
+  | { type: 'keypress'; keys: string[] };
+
 export type Action =
   | { type: 'click_ref'; ref: string; button?: string; count?: number }
   | { type: 'set_value'; ref: string; text: string }
@@ -184,7 +193,9 @@ export type Action =
   | { type: 'click'; x: number; y: number; button?: string; count?: number }
   | { type: 'double_click'; x: number; y: number; button?: string }
   | { type: 'scroll'; x: number; y: number; scroll_x?: number; scroll_y?: number; scrollUnit?: 'wheel' }
-  | { type: 'drag'; path: Array<{ x: number; y: number }>; button?: string; duration_ms?: number }
+  | { type: 'drag'; path: Array<{ x: number; y: number }>; button?: string; duration_ms?: number; steps?: number }
+  | { type: 'brush_stroke'; path: Array<{ x: number; y: number }>; duration_ms?: number; sample_interval_ms?: number; pressure?: number[] }
+  | { type: 'sequence'; steps: Array<{ wait_ms?: number; action: TimedSequenceAction }> }
   | { type: 'type'; text: string }
   | { type: 'keypress'; keys: string[] }
   | { type: 'focus'; window: number }

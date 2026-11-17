@@ -6,15 +6,14 @@ import { classifyCooRisk } from './company-coo-risk.js';
 import { practicalRisk } from './approval-practical-risk.js';
 import { approvalIntent } from './approval-intent.js';
 import { approvalCommandPrefix, literalApprovalCommand } from './approval-command-prefix.js';
-import { cooApprovalCardTruncated } from './company-coo-approval.js';
 import { approvalCardView, approvalWaitingChats, withdrawApprovalBlanketGrantAnswers } from './approval-wait.js';
 import { cooReadFileOperand, cooReadPathVerified, sensitiveReadPath } from './company-coo-risk.js';
 import { readCooCoreCommand } from './company-coo-broad.js';
 import { cooApprovalRisk, cooWorkspaceRoot } from './company-coo-approval.js';
 import { companyAuthoritySnapshot, getCompany } from './company-store.js';
 import { companyChatSuggestions } from './company-live.js';
-import { findSessionByConversation, indexedSessions, peekSessionApprovalIdentity } from './session/store.js';
-import { currentRunId } from './agents.js';
+import { findSessionByConversation, indexedSessions, peekSessionApprovalIdentity, sessionIdentityRevision } from './session/store.js';
+import { agentInfoForOwnedConversation, currentRunId, workerPrimeOwner } from './agents.js';
 import { listProjects } from './projects.js';
 import type { CompanySnapshot } from '../shared/company.js';
 
@@ -58,14 +57,66 @@ export function confirmedBlanketSeat(
   snapshot: CompanySnapshot, suggested: CompanySnapshot['suggestedChatBindings'],
   identity: Pick<ApprovalTaskIdentity, 'sessionId' | 'conversationId'>
 ): string | null {
+  return confirmedBlanketSeatProof(snapshot, suggested, identity)?.seat ?? null;
+}
+
+interface WorkerSeatLineage { workerId: string; runId: string; primeConversationId: string }
+export interface ConfirmedBlanketSeatProof {
+  seat: string;
+  sessionId: string;
+  conversationId: string;
+  /** Set only for a worker whose current broker lineage proves this exact confirmed prime. */
+  worker?: WorkerSeatLineage;
+}
+
+function exactWorkerLineage(conversationId: string): WorkerSeatLineage | null {
+  const lineage = workerPrimeOwner(conversationId);
+  const agent = agentInfoForOwnedConversation(conversationId);
+  if (!lineage.owned || !lineage.primeConversationId || !lineage.runId ||
+      agent?.role !== 'worker' || agent.conversationId !== conversationId || !agent.id?.startsWith('worker-') ||
+      agent.runId !== lineage.runId) return null;
+  return { workerId: agent.id, runId: lineage.runId, primeConversationId: lineage.primeConversationId };
+}
+
+/** Exact CEO-confirmed chat ownership, optionally inherited through one current worker lineage. */
+export function confirmedBlanketSeatProof(
+  snapshot: CompanySnapshot, suggested: CompanySnapshot['suggestedChatBindings'],
+  identity: Pick<ApprovalTaskIdentity, 'sessionId' | 'conversationId'>
+): ConfirmedBlanketSeatProof | null {
   if (snapshot.demo) return null;
-  const seats = snapshot.company.seats.filter(seat => {
+  const worker = exactWorkerLineage(identity.conversationId);
+  const candidates = snapshot.company.seats.flatMap(seat => {
     const confirmed = snapshot.confirmedChatBindings[seat], current = suggested?.[seat];
-    return !!confirmed && confirmed.confirmedBy === 'ceo' && !!current && confirmed.sessionId === identity.sessionId &&
-      confirmed.conversationId === identity.conversationId && current.sessionId === confirmed.sessionId &&
-      current.conversationId === confirmed.conversationId;
+    if (!confirmed || confirmed.confirmedBy !== 'ceo' || !current ||
+        current.sessionId !== confirmed.sessionId || current.conversationId !== confirmed.conversationId) return [];
+    if (confirmed.sessionId === identity.sessionId && confirmed.conversationId === identity.conversationId)
+      return [{ seat, sessionId: confirmed.sessionId, conversationId: confirmed.conversationId }];
+    if (worker && confirmed.conversationId === worker.primeConversationId)
+      return [{ seat, sessionId: confirmed.sessionId, conversationId: confirmed.conversationId, worker }];
+    return [];
   });
-  return seats.length === 1 ? seats[0]! : null;
+  return candidates.length === 1 ? candidates[0]! : null;
+}
+
+/** Synchronous final fence for the exact direct or worker seat identity captured before awaits. */
+export function confirmedBlanketSeatProofCurrent(
+  snapshot: { snapshot: CompanySnapshot; revision: number } | null,
+  proof: ConfirmedBlanketSeatProof, identity: Pick<ApprovalTaskIdentity, 'sessionId' | 'conversationId'>,
+  expectedRevision: number, expectedSessionRevision: number
+): boolean {
+  if (!snapshot || snapshot.revision !== expectedRevision || snapshot.snapshot.demo ||
+      sessionIdentityRevision() !== expectedSessionRevision ||
+      !snapshot.snapshot.company.seats.includes(proof.seat)) return false;
+  const binding = snapshot.snapshot.confirmedChatBindings[proof.seat];
+  if (!binding || binding.confirmedBy !== 'ceo' || binding.sessionId !== proof.sessionId ||
+      binding.conversationId !== proof.conversationId) return false;
+  if (!proof.worker) return proof.sessionId === identity.sessionId && proof.conversationId === identity.conversationId;
+  const currentWorker = exactWorkerLineage(identity.conversationId);
+  const liveWorker = peekSessionApprovalIdentity(identity.sessionId);
+  return !!currentWorker && !!liveWorker && !liveWorker.ended && liveWorker.conversationId === identity.conversationId &&
+    currentWorker.workerId === proof.worker.workerId && currentWorker.runId === proof.worker.runId &&
+    currentWorker.primeConversationId === proof.worker.primeConversationId &&
+    currentWorker.primeConversationId === proof.conversationId;
 }
 
 export interface CompanyBlanketTarget { seat: string; sessionId: string; conversationId: string }
@@ -160,7 +211,7 @@ export async function revokeCompanyApprovalBlanket(grantId: string): Promise<boo
   });
 }
 
-interface SeatProof { seat: string; revision: number }
+interface SeatProof extends ConfirmedBlanketSeatProof { revision: number; sessionRevision: number }
 async function verifiedSeat(identity: ApprovalTaskIdentity): Promise<SeatProof | null> {
   await getCompany(); // Hydrate the main-process authority view after a fresh launch.
   const before = companyAuthoritySnapshot();
@@ -168,15 +219,13 @@ async function verifiedSeat(identity: ApprovalTaskIdentity): Promise<SeatProof |
   const sessions = await indexedSessions();
   const after = companyAuthoritySnapshot();
   if (!after || after.revision !== before.revision) return null;
-  const seat = confirmedBlanketSeat(after.snapshot, companyChatSuggestions(after.snapshot, sessions, true), identity);
-  return seat ? { seat, revision: after.revision } : null;
+  const sessionRevision = sessionIdentityRevision();
+  const proof = confirmedBlanketSeatProof(after.snapshot, companyChatSuggestions(after.snapshot, sessions, true), identity);
+  return proof ? { ...proof, revision: after.revision, sessionRevision } : null;
 }
 function seatStillCurrent(proof: SeatProof | null, identity: ApprovalTaskIdentity): boolean {
   if (!proof) return false;
-  const current = companyAuthoritySnapshot(), binding = current?.snapshot.confirmedChatBindings[proof.seat];
-  return !!current && current.revision === proof.revision && !!binding &&
-    binding.sessionId === identity.sessionId && binding.conversationId === identity.conversationId &&
-    current.snapshot.company.seats.includes(proof.seat);
+  return confirmedBlanketSeatProofCurrent(companyAuthoritySnapshot(), proof, identity, proof.revision, proof.sessionRevision);
 }
 function applies(grant: ApprovalBlanketGrant, identity: ApprovalTaskIdentity, proof: SeatProof | null): boolean {
   if (grant.scope === 'seat') return !!proof && grant.seat === proof.seat && seatStillCurrent(proof, identity);
@@ -452,8 +501,9 @@ export async function approvalBlanketsFor(identity: Pick<ApprovalTaskIdentity, '
 }
 
 /** A read is eligible only inside a proven local workspace, using the COO's symlink-safe read check. */
-export async function blanketCoreCardAllowed(lines: readonly string[], workspaceRoot: string | null): Promise<boolean> {
-  if (cooApprovalCardTruncated(lines)) return false;
+export async function blanketCoreCardAllowed(lines: readonly string[], workspaceRoot: string | null,
+  complete = false): Promise<boolean> {
+  if (!complete) return false;
   const core = readCooCoreCommand(lines);
   if (!core) return false;
   if (core.kind === 'read-file' || core.kind === 'read-files') {
@@ -479,21 +529,21 @@ export type ApprovalBlanketReason = 'card_truncated' | 'allow_disabled' | 'secre
   'unverified_read' | 'unrecognized_command' | 'ceo_policy' | 'outside_workspace' | 'awaiting_host' |
   'classifier_influence' | 'interpreter';
 export async function approvalBlanketReason(lines: readonly string[], allow: boolean,
-  identity: ApprovalTaskIdentity, raw?: string): Promise<ApprovalBlanketReason> {
-  if (cooApprovalCardTruncated(lines)) return 'card_truncated';
+  identity: ApprovalTaskIdentity, raw?: string, complete = false): Promise<ApprovalBlanketReason> {
+  if (!complete) return 'card_truncated';
   if (!allow) return 'allow_disabled';
-  if (await safeBlanketCard(lines, allow, identity, raw)) return 'awaiting_host';
+  if (await safeBlanketCard(lines, allow, identity, raw, complete)) return 'awaiting_host';
   const authority = companyAuthoritySnapshot();
   if (authority?.snapshot.cooHostApproval.enabled &&
       cooApprovalRisk(lines, authority.snapshot.cooHostApproval.riskTerms)) return 'ceo_policy';
   const core = readCooCoreCommand(lines);
   if (core?.kind === 'read-file' || core?.kind === 'read-files') {
     const root = await cooWorkspaceRoot(identity.conversationId).catch(() => null);
-    return await blanketCoreCardAllowed(lines, root) ? 'awaiting_host' : 'unverified_read';
+    return await blanketCoreCardAllowed(lines, root, complete) ? 'awaiting_host' : 'unverified_read';
   }
   if (core) {
     const root = core.kind === 'local-api-health' ? null : await cooWorkspaceRoot(identity.conversationId).catch(() => null);
-    return await blanketCoreCardAllowed(lines, root) ? 'awaiting_host' : 'outside_workspace';
+    return await blanketCoreCardAllowed(lines, root, complete) ? 'awaiting_host' : 'outside_workspace';
   }
   const risk = classifyCooRisk(lines);
   if (risk.category === 'secrets') return 'secrets';
@@ -520,10 +570,11 @@ export interface ApprovalBlanketDiagnosis {
 }
 /** A displayed prompt with a live grant gets a bounded reason, never raw command/path words. */
 export async function approvalBlanketDiagnosis(lines: readonly string[], allow: boolean,
-  identity: ApprovalTaskIdentity): Promise<ApprovalBlanketDiagnosis | null> {
+  identity: ApprovalTaskIdentity, raw?: string, complete = false): Promise<ApprovalBlanketDiagnosis | null> {
   const grant = await approvalBlanketFor(identity);
   if (!grant) return null;
-  return { grantId: grant.id, scope: grant.scope, reason: await approvalBlanketReason(lines, allow, identity) };
+  return { grantId: grant.id, scope: grant.scope,
+    reason: await approvalBlanketReason(lines, allow, identity, raw, complete) };
 }
 
 /** Derived from the existing card observations; no second counter ledger or watcher. */
@@ -539,7 +590,7 @@ export async function approvalBlanketWaitingCount(): Promise<{
     if (!owner || owner.conversationId !== conversationId || owner.endedAt !== null) continue;
     const identity = { sessionId: owner.id, conversationId,
       turnId: owner.activeTurnId ?? '', runId: currentRunId(conversationId) };
-    const diagnostic = await approvalBlanketDiagnosis(card.lines, card.allow, identity).catch(() => null);
+    const diagnostic = await approvalBlanketDiagnosis(card.lines, card.allow, identity, card.raw, card.complete === true).catch(() => null);
     if (!diagnostic) continue;
     waitingWithGrant++;
     reasons[diagnostic.reason] = (reasons[diagnostic.reason] ?? 0) + 1;
@@ -549,7 +600,7 @@ export async function approvalBlanketWaitingCount(): Promise<{
 
 async function safeBlanketCard(lines: readonly string[], allow: boolean, identity: ApprovalTaskIdentity,
   raw?: string, complete?: boolean): Promise<boolean> {
-  if (!allow) return false;
+  if (!allow || complete !== true) return false;
   let riskText = raw ?? lines.join('\n');
   const commandRows = lines.map(line => /^(?:cmd|command|comando|exec_command|command_exec):\s+(.+)$/i.exec(line.trim()))
     .filter((item): item is RegExpExecArray => item !== null);
@@ -566,7 +617,7 @@ async function safeBlanketCard(lines: readonly string[], allow: boolean, identit
     if (/^(?:(?:\/usr)?\/bin\/)?(?:bash|sh)(?:\s|$)/.test(original) &&
         !approvalCommandPrefix(original)) return false;
   }
-  if (practicalRisk(riskText, complete !== false && !cooApprovalCardTruncated(lines))) return false;
+  if (practicalRisk(riskText, complete)) return false;
   const authority = companyAuthoritySnapshot();
   // A blanket must not override an explicit CEO risk term in an enabled Company policy.
   if (authority?.snapshot.cooHostApproval.enabled &&
@@ -576,7 +627,7 @@ async function safeBlanketCard(lines: readonly string[], allow: boolean, identit
   const fileOperand = cooReadFileOperand(lines);
   if (core) {
     const root = core.kind === 'local-api-health' ? null : await cooWorkspaceRoot(identity.conversationId).catch(() => null);
-    return blanketCoreCardAllowed(lines, root);
+    return blanketCoreCardAllowed(lines, root, complete);
   }
   // Fail-closed practical policy: risk classes run first and take precedence; an
   // unrecognized tool is admitted only by a positively routine intent.
@@ -587,7 +638,7 @@ async function safeBlanketCard(lines: readonly string[], allow: boolean, identit
   }
   if (risk.level === 'normal') return true;
   const text = raw ?? lines.join('\n');
-  const complete2 = complete !== false && !cooApprovalCardTruncated(lines);
+  const complete2 = complete;
   // A recognized `git push marks <branch>` (no force) is routine; every other
   // risk-level command (network, ssh, release tag, vault) stays with the CEO.
   if (risk.level === 'risk' && risk.category === 'gitPush')
@@ -601,8 +652,9 @@ async function safeBlanketCard(lines: readonly string[], allow: boolean, identit
 }
 
 /** Only an already-readable, non-truncated, non-CEO-only card may consume a blanket. */
-export async function mayUseApprovalBlanket(lines: readonly string[], allow: boolean, identity: ApprovalTaskIdentity): Promise<ApprovalBlanketGrant | null> {
-  if (!await safeBlanketCard(lines, allow, identity)) return null;
+export async function mayUseApprovalBlanket(lines: readonly string[], allow: boolean, identity: ApprovalTaskIdentity,
+  raw?: string, complete?: boolean): Promise<ApprovalBlanketGrant | null> {
+  if (!await safeBlanketCard(lines, allow, identity, raw, complete)) return null;
   return approvalBlanketFor(identity);
 }
 

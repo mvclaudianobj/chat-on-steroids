@@ -1,5 +1,6 @@
 /** Main-owned, local-only company state; never executes requests or calls external services. */
 import { createHash, randomUUID } from 'node:crypto';
+import { companyChatLinkEligibility } from './company-chat-link-eligibility.js';
 import { RESUME_SEAT_NATIVE_PROOF } from './resume-seat-transfer-proof.js';
 import { renameSync } from 'node:fs';
 import { promises as fs, constants } from 'node:fs';
@@ -419,9 +420,8 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatL
       const { getSession } = await import('./session/store.js');
       const selected = await getSession(fields.sessionId);
       assertAuthorized?.();
-      if (!selected || selected.conversationId !== fields.conversationId ||
-          selected.archivedAt || selected.endedAt !== null ||
-          selected.origin?.kind === 'worker' || selected.origin?.kind === 'helper')
+      if (companyChatLinkEligibility(selected) !== 'eligible' ||
+          selected!.conversationId !== fields.conversationId)
         throw new Error('Chat changed during confirmation');
       const previous = seat ? current.confirmedChatBindings[principal]?.sessionId ?? current.chatBindings[principal] ?? null
         : current.chatBindings[principal] ?? null;
@@ -461,7 +461,14 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatL
       if (fields.expectedSessionId !== undefined && (current.chatBindings[principal] ?? null) !== fields.expectedSessionId)
         throw new Error('Company chat binding changed during CEO confirmation');
       if (fields.sessionId === null) delete current.chatBindings[principal];
-      else current.chatBindings[principal] = fields.sessionId;
+      else {
+        const { getSession } = await import('./session/store.js');
+        const selected = await getSession(fields.sessionId);
+        assertAuthorized?.();
+        if (companyChatLinkEligibility(selected) !== 'eligible')
+          throw new Error('Chat changed during confirmation');
+        current.chatBindings[principal] = fields.sessionId;
+      }
       current.activities.unshift({id:randomUUID(),at:now,actor:'ceo',kind:'company',
         message:`Chat for ${principal}: ${fields.sessionId ?? 'automatic'}`});
       current.activities=current.activities.slice(0,1000);
@@ -500,6 +507,16 @@ export function mutateCompany(action: 'demo' | 'configure' | 'bindChat' | 'chatL
         const seats=new Set(entries.map(row=>row.seat));
         if(seats.size!==entries.length||entries.some(row=>!current.company.seats.includes(row.seat)||!row.sessionId||!row.conversationId))
           throw new Error('Invalid seat confirmation');
+        // The session may have been rebound or archived while native CEO consent
+        // was open, or while this serialized Company mutation waited for disk I/O.
+        const { getSession } = await import('./session/store.js');
+        for (const entry of entries) {
+          const selected = await getSession(entry.sessionId);
+          assertAuthorized?.();
+          if (companyChatLinkEligibility(selected) !== 'eligible' ||
+              selected!.conversationId !== entry.conversationId)
+            throw new Error('Chat changed during confirmation');
+        }
         const merged={...current.confirmedChatBindings};
         for(const entry of entries)merged[entry.seat]={sessionId:entry.sessionId,conversationId:entry.conversationId,confirmedBy:'ceo',confirmedAt:confirmedAt??now};
         if(new Set(Object.values(merged).map(row=>row.conversationId)).size!==Object.keys(merged).length)

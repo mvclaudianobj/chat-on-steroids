@@ -11,7 +11,7 @@ type CaptureResult = { name: string; mime: 'image/png'; bytes: Uint8Array };
 export function composerCaptureSupport(
   platform: NodeJS.Platform = process.platform,
   wayland = process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY,
-  supported = hostMarksCompatibility()['linux-screen-input'].status !== 'unavailable'
+  supported = hostMarksCompatibility()['linux-screen-capture'].status !== 'unavailable'
 ): ComposerCaptureSupport {
   if (platform !== 'linux') return { enabled: false, reason: 'unsupported' };
   if (wayland) return { enabled: false, reason: 'wayland' };

@@ -45,11 +45,27 @@ const mocks = vi.hoisted(() => {
     optionalStartReached: vi.fn(),
     tunnelStop: vi.fn(async (): Promise<void> => undefined),
     secretGate: null as Promise<void> | null,
-    secretReached: vi.fn()
+    secretReached: vi.fn(),
+    secondaryStart: vi.fn(async (_slot: number) => undefined),
+    secondaryStop: vi.fn(async (_slot: number) => undefined),
+    secondaryRetire: vi.fn(),
+    primaryStartFails: false
   };
 });
 
 vi.mock('../src/main/computer/index.js', () => ({ prewarmComputerHelper: mocks.prewarm }));
+
+vi.mock('../src/main/slot-runtime.js', () => ({
+  startIsolatedSecondarySlot: (slot: number) => mocks.secondaryStart(slot),
+  stopIsolatedSecondarySlot: (slot: number) => mocks.secondaryStop(slot),
+  retireSecondarySlotRoute: (slot: number) => mocks.secondaryRetire(slot),
+  isolatedSecondarySlotActive: () => false,
+  secondarySlotConfigured: () => true,
+  secondarySlotRouteSignature: () => 'stable-secondary-slots',
+  getSecondarySlotConnectionState: (slot: number) => ({ slot, tunnels: { core: { state: 'connected' } } }),
+  testSecondarySlot: (slot: number) => ({ slot, tunnels: { core: { state: 'connected' } } }),
+  onSlotRuntimeChanged: () => () => undefined
+}));
 
 vi.mock('../src/main/config.js', () => ({
   getConfig: () => mocks.config,
@@ -95,7 +111,9 @@ vi.mock('../src/main/secrets.js', () => ({
   })
 }));
 vi.mock('../src/main/tunnel/index.js', () => ({
+  TunnelError: class TunnelError extends Error {},
   startTunnel: vi.fn(async (options: { label?: string; report: (report: Record<string, unknown>) => void }) => {
+    if (options.label === 'core' && mocks.primaryStartFails) throw new Error('Slot 1 key rejected');
     mocks.starts += 1;
     mocks.report = options.report;
     mocks.reports.set(options.label ?? 'core', options.report);
@@ -134,6 +152,10 @@ describe('connection surface state', () => {
     mocks.tunnelStop.mockClear();
     mocks.secretReached.mockClear();
     mocks.secretGate = null;
+    mocks.secondaryStart.mockClear();
+    mocks.secondaryStop.mockClear();
+    mocks.secondaryRetire.mockClear();
+    mocks.primaryStartFails = false;
     Object.assign(mocks.caps, {
       browse: true,
       search: true,
@@ -157,6 +179,47 @@ describe('connection surface state', () => {
     mocks.config.tunnel.pluginsTunnelId = '';
     mocks.config.tunnel.binaryPath = '';
     vi.resetModules();
+  });
+
+  it('connects Slot 2 while the Slot 1 key/tunnel fails, without restarting the global endpoint', async () => {
+    mocks.primaryStartFails = true;
+    const connection = await import('../src/main/connection.js');
+    await connection.connect();
+    const globalEndpointStops = mocks.endpointStop.mock.calls.length;
+    const globalTunnelStops = mocks.tunnelStop.mock.calls.length;
+    await connection.connectSlot(2);
+    expect(mocks.secondaryStart).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.endpointStop.mock.calls).toHaveLength(globalEndpointStops);
+    expect(mocks.tunnelStop.mock.calls).toHaveLength(globalTunnelStops);
+    await connection.disconnectSlot(2);
+    expect(mocks.secondaryStop).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.endpointStop.mock.calls).toHaveLength(globalEndpointStops);
+  });
+
+  it('coalesces repeated explicit re-enable connects into one fresh Slot 2 lifetime', async () => {
+    const connection = await import('../src/main/connection.js');
+    await Promise.all([connection.connectSlot(2), connection.connectSlot(2), connection.connectSlot(2)]);
+    expect(mocks.secondaryStart).toHaveBeenCalledExactlyOnceWith(2);
+    await connection.disconnectSlot(2);
+    expect(mocks.secondaryStop).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it('connects and disconnects Slot 2 while Slot 1 startup is still awaiting a key', async () => {
+    let releasePrimary!: () => void;
+    mocks.secretGate = new Promise<void>(resolve => { releasePrimary = resolve; });
+    const connection = await import('../src/main/connection.js');
+    const primaryStart = connection.connect();
+    await vi.waitFor(() => expect(mocks.secretReached).toHaveBeenCalled());
+    await connection.connectSlot(2);
+    await connection.disconnectSlot(2);
+    expect(mocks.secondaryStart).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.secondaryStop).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.endpointStop).not.toHaveBeenCalled();
+    expect(mocks.tunnelStop).not.toHaveBeenCalled();
+    releasePrimary();
+    await primaryStart;
+    expect(connection.getStatus().state).toBe('connected');
+    await connection.disconnect();
   });
 
   it.each(['offline', 'auth-failed', 'tunnel-unavailable'])('notifies once when an established tunnel reports %s, and re-arms only on connected', async state => {
@@ -491,6 +554,35 @@ describe('connection surface state', () => {
     } finally {
       await connection.disconnect();
       Object.assign(mocks.config.tunnel, { tunnelId: '', pluginsTunnelId: '', desktopTunnelId: '' });
+    }
+  });
+
+  it('refuses a duplicate active-slot Secure Tunnel ID before creating any MCP endpoint', async () => {
+    const connection = await import('../src/main/connection.js');
+    mocks.config.tunnel.kind = 'openai';
+    mocks.config.tunnel.tunnelId = 'duplicate-with-slot-two';
+    Object.assign(mocks.config, {
+      setupProfiles: [{ id: 'fixture-slot-two', name: 'Second',
+        tunnelId: 'duplicate-with-slot-two', desktopTunnelId: '', pluginsTunnelId: '' }]
+    });
+    Object.assign(mocks.config.ui, { slots: {
+      1: { slot: 1, enabled: true, setupProfileId: 'default' },
+      2: { slot: 2, enabled: true, setupProfileId: 'fixture-slot-two' },
+      3: { slot: 3, enabled: false }
+    } });
+    const before = mocks.endpointContexts.length;
+    try {
+      await connection.connect();
+      expect(connection.getStatus()).toMatchObject({
+        state: 'disconnected', detail: 'Secure Tunnel IDs must be unique across active slots'
+      });
+      expect(mocks.endpointContexts).toHaveLength(before);
+      expect(mocks.starts).toBe(0);
+    } finally {
+      await connection.disconnect();
+      delete (mocks.config.ui as Record<string, unknown>).slots;
+      delete (mocks.config as Record<string, unknown>).setupProfiles;
+      Object.assign(mocks.config.tunnel, { tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' });
     }
   });
 

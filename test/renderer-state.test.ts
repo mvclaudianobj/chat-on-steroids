@@ -600,6 +600,177 @@ async function mountChat(
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+it('offers a safe recreate action for a saved fallback handoff while explaining why Compact is disabled', async () => {
+  const session = {
+    id: 'compact-fallback-session', title: 'Steve recovery', conversationId: 'compact-fallback-chat',
+    chatIds: ['compact-fallback-chat'], startedAt: 1, updatedAt: 2, endedAt: null,
+    events: 12, userMessages: 2, toolCalls: 4, lastToolCallAt: 2,
+    processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
+    estimatedTokens: 3_320_000, contextTokens: 1_030_000,
+    lastHandoffId: '2026-11-16-56a1c8e0', lastHandoffAt: 2,
+    lastCommittedResumeHandoffId: '2026-11-16-710874a9',
+    lastTurnOutcome: 'stalled', activeTurnId: null, agents: [], origin: null
+  };
+  const controls = {
+    sessionId: session.id, plan: null, userRequests: [], conversationId: session.conversationId,
+    automation: 'off', objective: '', activeTurnId: null, heldTurnId: null, finishHeld: false,
+    blocked: '', job: {
+      sessionId: session.id, token: 'fallback-token', stage: 'opening', startedAt: 1,
+      automatic: false, busy: true, handoffId: session.lastHandoffId,
+      sourceSend: { state: 'sent', messageId: null },
+      destinationSend: { state: 'not-attempted', conversationId: null, messageId: null },
+      error: null, canRetry: false, canRecreate: true
+    },
+    lastSummary: null
+  };
+  const recreate = vi.fn(async () => ({ ok: true as const, data: true }));
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => ({ ok: true as const, data: { sessions: [session], activeId: session.id, pressure: [] } }),
+    getSessionControls: async () => ({ ok: true as const, data: controls }),
+    resumeUnfinishedOne: recreate
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`[data-id="${session.id}"]`)).not.toBeNull());
+  doc.querySelector<HTMLElement>(`[data-id="${session.id}"]`)!.click();
+  const compact = doc.getElementById('compactSession') as HTMLButtonElement;
+  const retry = doc.getElementById('recreateSessionResume') as HTMLButtonElement;
+  await waitFor(() => expect(retry.hidden).toBe(false));
+  expect(compact.disabled).toBe(true);
+  expect(compact.title).toBe('Browser pickup not yet confirmed');
+  expect(doc.getElementById('sessionControlStatus')?.textContent).toContain('Browser pickup not yet confirmed');
+  expect(retry.disabled).toBe(false);
+  retry.click();
+  await waitFor(() => expect(recreate).toHaveBeenCalledWith(session.id, 'recreate'));
+});
+
+it('shows a pending new-chat rescue and continues by opening its exact existing destination session', async () => {
+  const source = {
+    id: 'rescue-source-session', title: 'Original stalled chat', conversationId: 'source-current-chat',
+    chatIds: ['source-current-chat'], startedAt: 1, updatedAt: 2, endedAt: null,
+    events: 12, userMessages: 2, toolCalls: 4, lastToolCallAt: 2,
+    processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
+    estimatedTokens: 1_030_000, contextTokens: 1_030_000,
+    lastTurnOutcome: 'stalled', activeTurnId: null, agents: [], origin: null
+  };
+  const destinationId = 'rescue-existing-destination';
+  const controls = {
+    sessionId: source.id, plan: null, userRequests: [], conversationId: source.conversationId,
+    automation: 'off', objective: '', activeTurnId: null, heldTurnId: null, finishHeld: false,
+    blocked: '', job: null, lastSummary: null,
+    rescuePending: { destinationSessionId: destinationId, destinationConversationId: 'already-existing-chat',
+      title: 'Existing rescue destination', stage: 'answered', canDiscard: true,
+      sourceConversationId: 'original-source-chat', destinationArchived: true }
+  };
+  const opened = vi.fn(async () => ({ ok: true as const, data: true }));
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => ({ ok: true as const, data: { sessions: [source], activeId: source.id, pressure: [] } }),
+    getSessionControls: async () => ({ ok: true as const, data: controls }),
+    openSessionChat: opened
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`[data-id="${source.id}"]`)).not.toBeNull());
+  doc.querySelector<HTMLElement>(`[data-id="${source.id}"]`)!.click();
+  const continueButton = doc.getElementById('continuePendingNewChatRescue') as HTMLButtonElement;
+  await waitFor(() => expect(continueButton.hidden).toBe(false));
+  expect(continueButton.textContent).toContain('Há uma retomada pendente');
+  expect((doc.getElementById('resumeNewChatRescueDiscard') as HTMLButtonElement).hidden).toBe(false);
+  continueButton.click();
+  await waitFor(() => expect(opened).toHaveBeenCalledWith(destinationId));
+  expect(opened).toHaveBeenCalledTimes(1);
+});
+
+it('keeps saved-brief recreation unavailable for worker-owned chats', async () => {
+  const session = {
+    id: 'compact-worker-session', title: 'Worker recovery', conversationId: 'compact-worker-chat',
+    chatIds: ['compact-worker-chat'], startedAt: 1, updatedAt: 2, endedAt: null,
+    events: 1, userMessages: 1, toolCalls: 0, lastToolCallAt: null,
+    processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
+    estimatedTokens: 3_320_000, contextTokens: 1_030_000,
+    lastHandoffId: 'worker-handoff-0001', lastHandoffAt: 2,
+    lastTurnOutcome: 'stalled', activeTurnId: null, agents: [], origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'owned work' }
+  };
+  const controls = {
+    sessionId: session.id, plan: null, userRequests: [], conversationId: session.conversationId,
+    automation: 'off', objective: '', activeTurnId: null, heldTurnId: null, finishHeld: false,
+    blocked: 'worker', job: { sessionId: session.id, token: 'worker-token', stage: 'opening', startedAt: 1,
+      automatic: false, busy: true, handoffId: session.lastHandoffId,
+      sourceSend: { state: 'sent', messageId: null },
+      destinationSend: { state: 'not-attempted', conversationId: null, messageId: null },
+      error: null, canRetry: false, canRecreate: true }, lastSummary: null
+  };
+  const recreate = vi.fn(async () => ({ ok: true as const, data: true }));
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => ({ ok: true as const, data: { sessions: [session], activeId: session.id, pressure: [] } }),
+    getSessionControls: async () => ({ ok: true as const, data: controls }),
+    resumeUnfinishedOne: recreate
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`[data-id="${session.id}"]`)).not.toBeNull());
+  doc.querySelector<HTMLElement>(`[data-id="${session.id}"]`)!.click();
+  await waitFor(() => expect(doc.getElementById('sessionControlStatus')?.textContent).toContain('This sub-agent is managed by its prime.'));
+  expect((doc.getElementById('compactSession') as HTMLButtonElement).disabled).toBe(true);
+  expect((doc.getElementById('recreateSessionResume') as HTMLButtonElement).hidden).toBe(true);
+  expect(recreate).not.toHaveBeenCalled();
+});
+
+it('keeps all legacy Slot 1 key, connection and diagnostic handlers inert while Slot 2 wizard is selected', async () => {
+  const saveKey = vi.fn(async () => ({ ok: true, data: null }));
+  const connect = vi.fn(async () => ({ ok: true, data: null }));
+  const diagnostics = vi.fn(async () => ({ ok: true, data: null }));
+  const slot = (id: 1 | 2 | 3) => ({ slot: id, enabled: true,
+    label: `Slot ${id}`, browser: 'cos', setupProfileId: id === 1 ? 'default' : `profile-${id}`,
+    tabsToKeepOpen: null, closeIdleTabsMinutes: null, historyReadBudgetPerMinute: 6 });
+  const snapshot = {
+    slots: { 1: slot(1), 2: slot(2), 3: slot(3) },
+    connections: Object.fromEntries([1, 2, 3].map(id => [id, {
+      slot: id, state: 'disconnected', browserId: null, seenAt: null
+    }])),
+    setup: { profiles: [
+      { id: 'default', name: 'Original', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '', hasApiKey: true },
+      { id: 'profile-2', name: 'Only Two', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '', hasApiKey: null },
+      { id: 'profile-3', name: 'Only Three', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '', hasApiKey: null }
+    ], plugins: [] }
+  };
+  const mounted = await mountChat({}, [], {
+    slotsGet: () => Promise.resolve({ ok: true as const, data: snapshot }),
+    setApiKey: saveKey, connect, runDiagnostics: diagnostics
+  });
+  const doc = mounted.window.document;
+  doc.dispatchEvent(new mounted.window.Event('slots:open-settings'));
+  await waitFor(() => expect(doc.querySelector('[data-slot-card="1"]')).not.toBeNull());
+  doc.querySelector<HTMLButtonElement>('[data-setup-slot="2"]')!.click();
+  expect(doc.querySelector('[data-slot-wizard="2"]')).not.toBeNull();
+  const selectedStep = doc.querySelector<HTMLButtonElement>(
+    '[data-slot-wizard="2"] [data-rail-step="connect"]');
+  selectedStep!.click();
+  expect(doc.querySelector('[data-slot-wizard="2"] .step.is-open')?.getAttribute('data-step')).toBe('connect');
+  for (let i = 0; i < 8; i++) {
+    mounted.push({ ...mounted.state, status: { ...mounted.state.status,
+      detail: `background status ${i}` } });
+    await settle();
+    expect(doc.querySelector('[data-setup-slot="2"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(doc.querySelector('[data-slot-wizard="2"] .step.is-open')?.getAttribute('data-step')).toBe('connect');
+    expect(doc.querySelector('[data-slot-wizard="1"]')).toBeNull();
+    expect(doc.getElementById('wizard')?.hidden).toBe(true);
+    expect(doc.querySelector<HTMLElement>('.setup-track')?.hidden).toBe(true);
+    expect(doc.querySelector('.panel[data-panel="setup"]')?.getAttribute('data-setup-owner-slot')).toBe('2');
+  }
+  const key = doc.getElementById('apiKey') as HTMLInputElement;
+  key.value = 'synthetic-do-not-save';
+  key.dispatchEvent(new mounted.window.Event('input', { bubbles: true }));
+  key.dispatchEvent(new mounted.window.Event('blur'));
+  (doc.getElementById('wizConnect') as HTMLButtonElement).dispatchEvent(new mounted.window.Event('click', { bubbles: true }));
+  (doc.getElementById('runChecks') as HTMLButtonElement).dispatchEvent(new mounted.window.Event('click', { bubbles: true }));
+  await settle();
+  expect(saveKey).not.toHaveBeenCalled();
+  expect(connect).not.toHaveBeenCalled();
+  expect(diagnostics).not.toHaveBeenCalled();
+  expect(mounted.keys).toEqual([]);
+  doc.querySelector<HTMLButtonElement>('[data-setup-slot="1"]')!.click();
+  expect(doc.getElementById('wizard')?.hidden).toBe(false);
+  expect(doc.querySelector('[data-slot-wizard]')).toBeNull();
+});
+
 const projectSidebarFixture = () => {
   const project = { id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', name: 'Collapsed project', path: 'C:\\repo', createdAt: 1 };
   const session = { id: 'project-session', title: 'Project task', conversationId: 'chat-project', chatIds: ['chat-project'],
@@ -2349,11 +2520,7 @@ it.each(['wizConnect', 'connectionPopoverToggle'])(
         live.config = { ...live.config, ...structuredClone(patch) };
         return Promise.resolve({ ok: true as const, data: structuredClone(live) });
       },
-      setApiKey: () => {
-        order.push('key');
-        live.hasApiKey = true;
-        return Promise.resolve({ ok: true as const, data: structuredClone(live) });
-      },
+      setApiKey: () => { throw new Error('untrusted secret:set must not run'); },
       connect
     });
     live = mounted.state;
@@ -2372,9 +2539,19 @@ it.each(['wizConnect', 'connectionPopoverToggle'])(
 
     expect((doc.getElementById(buttonId) as HTMLButtonElement).disabled).toBe(false);
     (doc.getElementById(buttonId) as HTMLButtonElement).click();
-    // The Intel macOS release runner needs more than waitFor's default second for this chain.
-    await waitFor(() => expect(connect).toHaveBeenCalledOnce(), { timeout: 10_000 });
-    expect(order).toEqual(['settings', 'key', 'connect']);
+    await waitFor(() => expect(order).toEqual(['settings']));
+    expect(connect).not.toHaveBeenCalled();
+    expect(key.value).toBe('sk-valid-setup-draft');
+    live.hasApiKey = true;
+    order.push('key');
+    key.value = '';
+    doc.dispatchEvent(new mounted.window.CustomEvent('secret:setup:trusted-result', {
+      detail: { ok: true, state: structuredClone(live), profileId: live.config.tunnel.profileId ?? 'default',
+        draftUnchanged: true, removed: false, connectAfterSave: true }
+    }));
+    await settle();
+    expect(connect).not.toHaveBeenCalled();
+    expect(order).toEqual(['settings', 'key']);
   }
 );
 
@@ -4929,10 +5106,10 @@ it('keeps secret-key input on secure-storage failure', async () => {
 
 it('never lets an older secret save erase a newer value typed while IPC is in flight', async () => {
   let releaseGoal!: (value: any) => void;
-  let releaseApi!: (value: any) => void;
+  const untrustedApi = vi.fn();
   const deferred = await mountChat({}, [], {
     setGoalKey: () => new Promise((resolve) => (releaseGoal = resolve)),
-    setApiKey: () => new Promise((resolve) => (releaseApi = resolve))
+    setApiKey: untrustedApi
   });
   const goal = deferred.window.document.getElementById('goalKey') as HTMLInputElement;
   goal.value = 'sk-or-v1-old';
@@ -4944,11 +5121,16 @@ it('never lets an older secret save erase a newer value typed while IPC is in fl
   api.value = 'sk-new';
 
   releaseGoal({ ok: true, data: { ...deferred.state, hasGoalKey: true } });
-  releaseApi({ ok: true, data: { ...deferred.state, hasApiKey: true } });
+  deferred.window.document.dispatchEvent(new deferred.window.CustomEvent('secret:setup:trusted-result', {
+    detail: { ok: true, state: { ...deferred.state, hasApiKey: true },
+      profileId: deferred.state.config.tunnel.profileId ?? 'default',
+      removed: false, draftUnchanged: false }
+  }));
   await settle();
   await settle();
   expect(goal.value).toBe('sk-or-v1-new');
   expect(api.value).toBe('sk-new');
+  expect(untrustedApi).not.toHaveBeenCalled();
 });
 
 it('does not turn whitespace in the OpenRouter key field into a remove-key request', async () => {

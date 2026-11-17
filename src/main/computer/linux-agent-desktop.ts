@@ -64,15 +64,22 @@ export function linuxDesktopArgs(command: LinuxDesktopCommand): string[] {
  * One bounded process. A timeout or broken response after an action is an unknown outcome;
  * callers must not retry it automatically. Backend error envelopes are returned unchanged.
  */
-export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(homedir(), '.local', 'bin', 'agent-desktop')): Promise<LinuxDesktopEnvelope> {
+export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(homedir(), '.local', 'bin', 'agent-desktop'), signal?: AbortSignal): Promise<LinuxDesktopEnvelope> {
   const args = linuxDesktopArgs(command);
   const timeout = command.kind === 'screenshot' ? SCREENSHOT_TIMEOUT_MS : NORMAL_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new LinuxDesktopError('Desktop action cancelled before dispatch')); return; }
     const child = spawn(binary, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let bytes = 0;
     let failure: string | null = null;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const abort = (): void => {
+      failure = 'Desktop action cancelled after dispatch; an action may have been delivered';
+      child.kill('SIGTERM'); killTimer = setTimeout(() => child.kill('SIGKILL'), 500);
+    };
     const timer = setTimeout(() => { failure = 'Desktop backend timed out; an action may have been delivered'; child.kill('SIGKILL'); }, timeout);
+    signal?.addEventListener('abort', abort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       bytes += chunk.length;
       if (bytes > MAX_OUTPUT) { failure = 'Desktop backend output exceeded its limit; an action may have been delivered'; child.kill('SIGKILL'); return; }
@@ -80,9 +87,9 @@ export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(home
     });
     // Drain stderr but never log it: it may contain application data.
     child.stderr.resume();
-    child.once('error', () => { clearTimeout(timer); reject(new LinuxDesktopError('Cannot start agent-desktop; check its installation')); });
+    child.once('error', () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', abort); reject(new LinuxDesktopError('Cannot start agent-desktop; check its installation')); });
     child.once('close', () => {
-      clearTimeout(timer);
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', abort);
       if (failure) return reject(new LinuxDesktopError(failure));
       try {
         const result: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -96,8 +103,8 @@ export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(home
 }
 
 /** Version 1.0.2 is the only backend whose Linux contract has been examined for this adapter. */
-export async function checkLinuxDesktopVersion(binary?: string): Promise<void> {
-  const result = await runLinuxDesktop({ kind: 'version' }, binary);
+export async function checkLinuxDesktopVersion(binary?: string, signal?: AbortSignal): Promise<void> {
+  const result = await runLinuxDesktop({ kind: 'version' }, binary, signal);
   const data = result.data as { os?: unknown; version?: unknown } | undefined;
   if (!result.ok || result.command !== 'version' || data?.os !== 'linux' || data.version !== '1.0.2') {
     throw new LinuxDesktopError('Unsupported agent-desktop version or operating system; this adapter requires Linux version 1.0.2');

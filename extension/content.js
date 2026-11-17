@@ -486,6 +486,12 @@
   let approvalSeenAt = -Infinity;
   const APPROVAL_SETTLE_MS = 10_000;
   function approvalHolding() {
+    if (secondStepPending && secondStepPending.epoch === epoch &&
+        secondStepPending.conversationId === conversationId &&
+        CLF_DOM.approvalConfirmationDialog()) {
+      approvalSeenAt = Date.now();
+      return true;
+    }
     if (CLF_DOM.approvalWaiting()) { approvalSeenAt = Date.now(); return true; }
     return Date.now() - approvalSeenAt < APPROVAL_SETTLE_MS;
   }
@@ -810,6 +816,9 @@
    * this document does hold about its own doing: which send it has already acted on.
    */
   let openedUserMessageId = null;
+  // User rows already rendered when this generation opened. If an unanchored row
+  // appears later, its position alone cannot prove which answer belongs to us.
+  let questionsAtGenerationOpen = new Set();
   let since = 0;
   let streamEntries = [];
   /** Exact request id -> one durable local turn, null when the retained stream conflicts. */
@@ -1013,8 +1022,8 @@
    * attaches an app only to a message that mentions it, every prompt the app sends mentions
    * Core; on the others the mention is a visible chip and changes nothing else.
    */
-  // Core/Plugins identities from the page's hint list. This installation picks
-  // its own exact name (including the computer suffix) at send time.
+  // Core/Plugins identities from the page's hint list. Proven app ids survive renames;
+  // configured names (including the computer suffix) serve only before an id is known.
   let coreCandidates = [];
   // This install's Core as another tab of this browser last saw it listed (background `status`).
   let knownOwnCore = null;
@@ -1082,11 +1091,14 @@
         (proven.length ? !proven.includes(knownOwnCore.path) : !ownNamesKnown || knownOwnCore.name !== own)) return null;
     return { path: knownOwnCore.path, name: knownOwnCore.name };
   }
-  /** Only the exact Plugins app advertised by this page and named by this COS install. */
+  /** This page's unique proven Plugins app; configured names are only a first-enrollment fallback. */
   function currentPluginsMention() {
-    const own = CLF_DOM.connectorNames()[2];
-    const matches = coreCandidates.filter(entry => entry.name === own);
-    return matches.length === 1 && matches[0].path ? { path: matches[0].path, name: own } : null;
+    const proven = CLF_DOM.connectorApps().filter(app => app.surface === 'plugins').map(app => `app://${app.appId}`);
+    const matches = proven.length
+      ? coreCandidates.filter(entry => entry.path && proven.includes(entry.path))
+      : ownNamesKnown ? coreCandidates.filter(entry => entry.name === CLF_DOM.connectorNames()[2]) : [];
+    const match = matches.length === 1 ? matches[0] : null;
+    return match?.path ? { path: match.path, name: match.name } : null;
   }
   /**
    * Whether ordinary app-owned prompts carry the Core mention (ui.mentionCore).
@@ -1103,10 +1115,34 @@
   // Goal, Loop, workers and recovery still need Core. A missing/ambiguous Plugins identity is
   // never replaced with another computer's app or an invented app id.
   let mentionPlugins = false;
+  /**
+   * The app text this page last typed (an input id or a command id), so the app can record what
+   * was really typed here: the Project this page observed, and the connector mention it really
+   * inserted. Only hashes reach the app's record; the app already holds the text it handed out.
+   */
+  let draftHandout = null;
+  function reportAppDraftTyped(handout, mention = null) {
+    if (typeof handout !== 'string' || !handout) return;
+    const project = CLF_DOM.projectHomeId?.() || null;
+    const conversationId = CLF_DOM.conversationId?.() || null;
+    void ask({ type: 'page_note', note: 'app-draft-typed', handoutId: handout,
+      ...(project ? { project } : {}), ...(conversationId ? { conversationId } : {}),
+      ...(typeof mention === 'string' && mention ? { mention } : {}) }).catch(() => undefined);
+  }
+  // A failed ownership proof is not a silent transient retry: name where the
+  // person can review the intact draft, without ever logging its contents.
+  function draftReviewFailure(conversation = null) {
+    const place = conversation ? `chat ${String(conversation).slice(0, 8)}` :
+      CLF_DOM.projectHomeId?.() ? 'Project home' : 'this chat';
+    return `composer has foreign text (unsent draft) — ${place} has a draft; review it in ChatGPT before retrying.`;
+  }
   function sendSubmittedText(stillCurrent, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null,
                              matchesUser = matchesSubmittedUser, receiptTimeoutMs = null, explain = null, mention = currentCoreMention(), sentRequest = null,
-                             whileGenerating = false, stillCurrentAfterClick = null) {
+                             whileGenerating = false, stillCurrentAfterClick = null, diagnosticId = null) {
+    const handout = draftHandout;
     return CLF_DOM.send({ stillCurrent, stillCurrentAfterClick, clearAcceptedDraft, beforeSend, acceptUserReceipt, matchesUser, receiptTimeoutMs, mention, explain, sentRequest, whileGenerating,
+      mentionInserted: name => reportAppDraftTyped(handout, name),
+      ...(diagnosticId ? { diagnostic: evidence => { void ask({ type: 'page_note', note: 'send-dom-diagnostic', commandId: diagnosticId, evidence }).catch(() => undefined); } } : {}),
       observeEvidence: check => { pageViewChecks.add(check); return () => pageViewChecks.delete(check); } });
   }
   const GOAL_MARKER_INSTRUCTION = '\n\nFor this Goal session only: at the end of each final reply, write exactly one separate last line: [[COS_GOAL:COMPLETE]] if the entire requested task is finished, or [[COS_GOAL:CONTINUE]] if requested work remains. Do not claim completion for partial work. If user input is required, explain it and omit both markers.';
@@ -1898,6 +1934,8 @@
     // The app's exact question already opened this response. A still-retained
     // Send receipt in another document cannot open it a second time.
     if (questionId) openedUserMessageId = questionId;
+    questionsAtGenerationOpen = new Set(CLF_DOM.messages().filter(message => message.role === 'user' && message.id)
+      .map(message => message.id));
     generating = true;
     unwitnessedGeneration = true;
     turnId = open;
@@ -2070,6 +2108,7 @@
     pendingPresentation = null;
     userAnchorByMessage.clear();
     openedUserMessageId = null;
+    questionsAtGenerationOpen.clear();
     streamEntries = [];
     streamRequestTurnOwners.clear();
     since = 0;
@@ -2383,8 +2422,33 @@
     if (unwitnessedGeneration) {
       if (question >= 0) turns = turns.slice(question + 1);
     }
-    const latest = currentAssistantTurn(turns);
     const heldTurn = genNode ? turnForNode(genNode, turns) : null;
+    // A presentation-only Fiber scan can already have cached the next question's fast answer
+    // before observe() processes that question. If this generation never bound a section, that
+    // answer is not evidence that the preceding generation ended. Restrict the unbound lookup
+    // only when DOM order or recorded anchors prove that question is newer. An older question
+    // can remain visible while this generation's own question is unmounted (#942).
+    if (generating && turnId && !unwitnessedGeneration && !ownsQuestion && question >= 0 && !heldTurn) {
+      const openedQuestion = turns.findLastIndex(turn => turn.role === 'user' &&
+        CLF_DOM.messagesIn(turn).some(message => message.role === 'user' && message.id === openedUserMessageId));
+      const openedAnchor = userAnchorByMessage.get(openedUserMessageId);
+      const visibleQuestions = CLF_DOM.messagesIn(turns[question]).filter(message => message.role === 'user');
+      const questionIds = new Set(visibleQuestions
+        .filter(message => userAnchorByMessage.has(message.id)).map(message => message.id));
+      const questionAnchor = questionIds.size === 1 ? userAnchorByMessage.get(questionIds.values().next().value) : null;
+      const newerQuestion = openedQuestion >= 0 && openedQuestion < question ||
+        openedAnchor?.seq >= 0 && questionAnchor?.seq > openedAnchor.seq;
+      const olderQuestion = openedAnchor?.seq >= 0 && questionAnchor?.seq >= 0 && questionAnchor.seq < openedAnchor.seq;
+      if (newerQuestion) turns = turns.slice(0, question);
+      else if (!olderQuestion && (!visibleQuestions.length ||
+          visibleQuestions.some(message => !message.id || !questionsAtGenerationOpen.has(message.id)))) {
+        // This may be the next question, rendered before /activity has anchored it.
+        // An anchor-proven older question is safe even if it remounted after Send.
+        // Do not bind an unproven next question's fast answer to the prior generation.
+        return null;
+      }
+    }
+    const latest = currentAssistantTurn(turns);
     // One question can publish interim and final prose in different sections.
     // Keep the held section unless the exact same question proves a newer one
     // can belong to this response; its novelty is still checked below.
@@ -3087,10 +3151,7 @@
     // live turn on every reload, and split every chat's opening turn in two.
     // Stop stayed through the send: the running response took this message (see steeredTurns).
     const steering = Boolean(generating && newUserMessage && nowGenerating && turnId);
-    if (steering) {
-      steeredTurns.add(turnId);
-      if (steeredTurns.size > 32) steeredTurns.delete(steeredTurns.values().next().value);
-    }
+    let continuedTurn = steering;
     if (generating && newUserMessage) {
       // A newly authored question closes the adopted turn before it. If its answer
       // and this question hydrated together, apply the original-question guard to
@@ -3101,11 +3162,17 @@
       const ended = quietTurn || generationTurn(closingTurns);
       const fresh = endOutcome(ended);
       const result = quietOutcome && quietOutcome.outcome !== 'unknown' ? quietOutcome : fresh;
+      const endedFinal = ended && fiberTurnFor(ended)?.endMessageId;
+      const endedTerminal = Boolean(endedFinal && !settledFinals.has(endedFinal) && !approvalHolding());
+      if (endedTerminal) {
+        // This terminal closed the prior generation; a later React remount must not close the next one.
+        settledFinals.add(endedFinal);
+      }
       // A new user message is an actual boundary, unlike a disappearing Stop control. Once
-      // that boundary is proven, authored prose is enough to classify the old turn as a
-      // completed answer when no stronger failure/interruption/stall outcome exists.
+      // that boundary is proven, exact Fiber terminal evidence or authored prose classifies
+      // the old turn as completed when no stronger failure/interruption/stall outcome exists.
       const bounded = result.outcome === 'unknown'
-        ? answerText(ended).length > 0
+        ? endedTerminal || answerText(ended).length > 0
           ? { outcome: 'completed' }
           : {
             outcome: 'interrupted',
@@ -3122,8 +3189,15 @@
       // with its answer is not marked: its trailing calls stay with it. Where Fiber answers, its
       // end_turn is that proof, and interim prose without it is an unfinished answer too (live
       // 2026-10-12: ten calls and the final answer followed a message sent after "I'll pick up…").
-      const replacedUnfinished = result.outcome === 'unknown' && (bounded.outcome === 'interrupted' || fiberPresent === true);
-      finishGeneration(ended, steering || replacedUnfinished ? { ...bounded, continued: true } : bounded, false);
+      // A turn whose own end_turn Fiber already shows is completed, not continued: its final
+      // keeps its owner even when the scan that reports it returns after the next question opens.
+      const replacedUnfinished = !endedTerminal && result.outcome === 'unknown' && (bounded.outcome === 'interrupted' || fiberPresent === true);
+      continuedTurn = !endedTerminal && (steering || replacedUnfinished);
+      if (continuedTurn && turnId) {
+        steeredTurns.add(turnId);
+        if (steeredTurns.size > 32) steeredTurns.delete(steeredTurns.values().next().value);
+      }
+      finishGeneration(ended, continuedTurn ? { ...bounded, continued: true } : bounded, false);
     }
 
     // A turn is opened by a send, and by nothing else.
@@ -3152,8 +3226,10 @@
     // which is adoption and not opening — no second `turn_start` for one generation. A turn no
     // document ever recorded arrives by claimUnrecordedGeneration(), which is an opening.
     if (newUserMessage && !generating) {
-      if (!steering) steeredTurns.clear();
+      if (!continuedTurn) steeredTurns.clear();
       openedUserMessageId = newUserMessage;
+      questionsAtGenerationOpen = new Set(observedTurns.flatMap(turn => CLF_DOM.messagesIn(turn))
+        .filter(message => message.role === 'user' && message.id).map(message => message.id));
       generating = true;
       quietSince = 0;
       quietTurn = null;
@@ -5138,7 +5214,8 @@
           const image = item.value;
           const key = nativeImageKey(image);
           const prior = nativeImagesReported.get(key);
-          const ownerConflict = Boolean(prior?.conflicted || (localOwner && prior?.owner && prior.owner !== localOwner));
+          const steeredTransition = Boolean(localOwner && localOwner === turnId && prior?.owner && steeredTurns.has(prior.owner));
+          const ownerConflict = Boolean(prior?.conflicted || (localOwner && prior?.owner && prior.owner !== localOwner && !steeredTransition));
           const owner = ownerConflict ? '' : localOwner || prior?.owner || '';
           const historical = !owner && image.createTime;
           const observation = {
@@ -5254,8 +5331,11 @@
         // exact local turn id from reaching the recorder. The recorder upsert is expressly
         // able to promote the same canonical message when stronger ownership arrives.
         const priorMessage = messagesReported.get(message.messageId);
+        const steeredTransition = Boolean(
+          localOwner && localOwner === turnId && priorMessage?.owner && steeredTurns.has(priorMessage.owner)
+        );
         const ownerConflict = Boolean(
-          priorMessage?.conflicted || (localOwner && priorMessage?.owner && priorMessage.owner !== localOwner)
+          priorMessage?.conflicted || (localOwner && priorMessage?.owner && priorMessage.owner !== localOwner && !steeredTransition)
         );
         let owner = ownerConflict ? '' : localOwner || (priorMessage && priorMessage.owner) || '';
         // Ownership may strengthen after an earlier scan saw the message before its DOM turn
@@ -7179,10 +7259,28 @@
    * its outcome travels back on the next poll.
    */
   const approvalCardIds = new WeakMap();
-  const approvalTokensDone = new Set();
+  const approvalArgsDigests = new WeakMap();
+  // The main process expires manual answers after 70s. Retain these one-shot
+  // fences for 5m (including delayed duplicate polls), then evict. A bounded
+  // page cannot retain approvals forever while a worker keeps presenting cards.
+  const APPROVAL_FENCE_MS = 5 * 60_000;
+  const APPROVAL_FENCE_MAX = 512;
+  const approvalTokensDone = new Map();
   // A second token cannot press the same physical card again.
-  const approvalCardsPressed = new Set();
+  const approvalCardsPressed = new Map();
+  function trimApprovalFences(now = Date.now()) {
+    for (const map of [approvalTokensDone, approvalCardsPressed]) {
+      for (const [key, at] of map)
+        if (now >= at && now - at >= APPROVAL_FENCE_MS) map.delete(key);
+
+    }
+  }
   const approvalResults = [];
+  let approvalRereadAck = null;
+  // A vanished inline card does not finish ChatGPT's second consent dialog.
+  // This pending observation has no authority to click: it only exposes the
+  // modal as a fresh CEO card in this same document/conversation.
+  let secondStepPending = null;
   let latestApprovalCards = [];
   let approvalCardOrder = 0;
   const APPROVAL_REDRAW_MS = 4_000;
@@ -7194,8 +7292,39 @@
    * from a second identical tool request, so a replacement node always gets a new id. If the host
    * later exposes a trustworthy request identity, it can be used to bridge a redraw explicitly.
    */
+  function approvalArgsDigest(card) {
+    const witness = card?.argsWitness;
+    if (!card?.node || typeof witness !== 'string' || witness.length === 0 || witness.length > 65536) return null;
+    let entry = approvalArgsDigests.get(card.node);
+    if (entry?.witness !== witness) {
+      entry = { witness, digest: null, promise: null };
+      approvalArgsDigests.set(card.node, entry);
+      try {
+        const owner = entry;
+        entry.promise = crypto.subtle.digest('SHA-256', new TextEncoder().encode(witness)).then(digest => {
+          if (approvalArgsDigests.get(card.node) === owner)
+            owner.digest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+        }).catch(() => undefined);
+      } catch { /* no argument identity: replacement consent fails closed */ }
+    }
+    return entry.digest;
+  }
+  async function awaitApprovalArgsDigests(cards) {
+    const pending = cards.filter(card => typeof card.argsWitness === 'string' &&
+      !card.structuredTool?.argsDigest).map(card => {
+        approvalArgsDigest(card);
+        return approvalArgsDigests.get(card.node)?.promise;
+      }).filter(Boolean);
+    if (pending.length) await Promise.all(pending);
+  }
   function currentApprovalCards() {
-    const observed = CLF_DOM.approvalCards();
+    trimApprovalFences();
+    const sameSecondStep = secondStepPending &&
+      secondStepPending.conversationId === conversationId && secondStepPending.epoch === epoch &&
+      CLF_DOM.conversationId() === conversationId;
+    const modal = sameSecondStep ? CLF_DOM.approvalConfirmationDialog() : null;
+    const observed = [...new Map([...CLF_DOM.approvalCards(), ...(modal ? [modal] : [])]
+      .filter(card => card?.node).map(card => [card.node, card])).values()];
     const now = Date.now();
     if (!observed.length) {
       // React briefly removes the card while rebuilding it. Report the last observed
@@ -7206,33 +7335,89 @@
     const cards = [];
     for (const card of observed) {
       if (!card?.node) continue;
+      const argsDigest = approvalArgsDigest(card);
       const text = typeof card.text === 'string' ? card.text : card.lines.join(' ').replace(/\s+/g, ' ').trim();
-      const fingerprint = JSON.stringify([text, card.allow]);
+      const structured = typeof card.structured === 'string' ? card.structured : null;
+      const nativeRequestId = typeof card.nativeRequestId === 'string' ? card.nativeRequestId : null;
+      const structuredTool = card.structuredTool && typeof card.structuredTool === 'object'
+        ? { ...card.structuredTool, ...(argsDigest ? { argsDigest } : {}) } : null;
+      const recognized = card.recognized !== false;
+      const surfaceKind = ['tool-approval','second-step','data-sharing','unknown'].includes(card.surfaceKind)
+        ? card.surfaceKind : 'unknown';
+      const fingerprint = JSON.stringify([text, card.allow, structured, nativeRequestId, structuredTool, recognized, surfaceKind]);
       let identity = approvalCardIds.get(card.node);
-      if (!identity || identity.fingerprint !== fingerprint) {
+      // A deferred structured read may expand text on the SAME native card/node
+      // without a new approval request. Preserve its consent id only when this
+      // previously incomplete node has the same proven native request and Allow
+      // flag, and nobody has pressed it. A new request, a complete card changing
+      // after its initial capture, or a replacement node gets a fresh cardId.
+      const old = identity ? JSON.parse(identity.fingerprint) : null;
+      const enrichedSameRequest = !!identity && identity.fingerprint !== fingerprint &&
+        identity.complete !== true && Array.isArray(old) && old[1] === card.allow &&
+        typeof structured === 'string' && card.complete === true &&
+        typeof nativeRequestId === 'string' && nativeRequestId === old[3] &&
+        !approvalCardsPressed.has(JSON.stringify([conversationId, identity.id]));
+      const oldTool = Array.isArray(old) && old[4] && typeof old[4] === 'object' ? old[4] : null;
+      const cleanTool = value => {
+        if (!value || typeof value !== 'object') return value;
+        const { argsDigest: _argsDigest, ...rest } = value;
+        return rest;
+      };
+      const digestEnrichment = !!identity && identity.fingerprint !== fingerprint && Array.isArray(old) &&
+        old[0] === text && old[1] === card.allow && old[2] === structured && old[3] === nativeRequestId &&
+        old[5] === recognized && old[6] === surfaceKind && oldTool && structuredTool?.argsDigest &&
+        !oldTool.argsDigest && JSON.stringify(cleanTool(oldTool)) === JSON.stringify(cleanTool(structuredTool)) &&
+        !approvalCardsPressed.has(JSON.stringify([conversationId, identity.id]));
+      if (!identity || (identity.fingerprint !== fingerprint && !enrichedSameRequest && !digestEnrichment)) {
         // Two simultaneous nodes with identical words are different consent requests.
         // A changed request on the same node also gets its own id.
-        identity = { id: crypto.randomUUID(), fingerprint, lines: [...card.lines], order: ++approvalCardOrder };
+        identity = { id: crypto.randomUUID(), fingerprint, lines: [...card.lines],
+          complete: recognized && card.complete === true && !!structured, order: ++approvalCardOrder };
         approvalCardIds.set(card.node, identity);
+      } else if (enrichedSameRequest || digestEnrichment) {
+        identity.fingerprint = fingerprint;
+        identity.lines = [...card.lines];
+        if (enrichedSameRequest) identity.complete = true;
       }
       cards.push({ id: identity.id, fingerprint, lines: identity.lines, raw: text,
-        complete: card.complete === true, allow: card.allow, node: card.node,
+        ...(card.allowEnabled !== undefined ? { allowEnabled: card.allowEnabled } : {}),
+        nativeRequestId, structuredTool, recognized, surfaceKind,
+        structured, complete: recognized && card.complete === true && !!structured, allow: card.allow, node: card.node,
         seenAt: now, order: identity.order });
     }
     latestApprovalCards = cards.sort((a, b) => a.order - b.order);
     return latestApprovalCards;
   }
   async function answerApproval(answer) {
+    trimApprovalFences();
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
-    approvalTokensDone.add(answer.token);
+    // Do not evict a live fence to admit another token: a delayed replay could
+    // otherwise press the same card twice before the host's answer TTL expires.
+    if (approvalTokensDone.size >= APPROVAL_FENCE_MAX) {
+      approvalResults.push({ token: answer.token, outcome: 'unavailable' });
+      setTimeout(() => void pullActivity(), 400);
+      return;
+    }
+    approvalTokensDone.set(answer.token, Date.now());
+    const firstSnapshot = currentApprovalCards();
+    if (firstSnapshot.some(item=>typeof item.argsWitness==='string'&&!item.structuredTool?.argsDigest))
+      await awaitApprovalArgsDigests(firstSnapshot);
     let card = currentApprovalCards().find(item => item.id === answer.cardId);
+    // Consent is attached to the EXACT provider card element reported to the CEO.
+    // A React remount can be a distinct native request with the same tool, arguments
+    // and DOM position; none of those facts prove request/turn identity. Without
+    // a provider-owned request identifier that survives remount, fail closed and
+    // ask for another CEO click. nativeConfirmed never authorizes a replacement.
     let claimed = true;
     if (answer.claimRequired === true) {
       claimed = false;
       if (card?.node.isConnected && card.allow && conversationId) {
         const beforeEpoch = epoch, beforeChat = conversationId;
         const claim = await ask({ type: 'approval_claim', conversationId: beforeChat, token: answer.token,
-          card: { id: card.id, lines: [...card.lines], allow: card.allow, raw: card.raw, complete: card.complete } });
+          card: { id: card.id, lines: [...card.lines], allow: card.allow, raw: card.raw,
+            ...(card.allowEnabled !== undefined ? { allowEnabled: card.allowEnabled } : {}),
+            complete: card.complete, recognized:card.recognized,surfaceKind:card.surfaceKind,
+            ...(card.structuredTool ? {structuredTool:card.structuredTool} : {}), ...(card.nativeRequestId ? { nativeRequestId: card.nativeRequestId } : {}) } });
         const after = currentApprovalCards().find(item => item.id === answer.cardId && item.node === card.node);
         claimed = claim?.ok === true && claim.accepted === true && epoch === beforeEpoch &&
           conversationId === beforeChat && !!after && after.id === card.id && after.allow === card.allow &&
@@ -7241,13 +7426,66 @@
       }
     }
     const pressKey = JSON.stringify([conversationId, answer.cardId]);
-    const duplicate = approvalCardsPressed.has(pressKey);
-    // Reserve before any async DOM operation: overlapping polls cannot press twice.
-    const current = card && currentApprovalCards().find(item => item.id === answer.cardId && item.node === card.node);
-    const eligible = !!current?.node.isConnected && current.fingerprint === card.fingerprint;
-    if (claimed && !duplicate && eligible) approvalCardsPressed.add(pressKey);
-    const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : eligible
-      ? await CLF_DOM.answerApprovalCard(card.node, answer.choice, { raw: card.raw, allow: card.allow }) : 'card_changed';
+    const physicalKey = card && JSON.stringify([conversationId, card.id]);
+    const duplicate = approvalCardsPressed.has(pressKey) ||
+      (physicalKey && approvalCardsPressed.has(physicalKey));
+    // Reserve both consent and physical id before the one possible native dispatch.
+    const current = card && currentApprovalCards().find(item => item.id === card.id && item.node === card.node);
+    const modalSecondStep = !!current?.node?.matches?.(
+      '[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]');
+    // Re-resolve by the original id AND the same physical node. A matching
+    // text/fingerprint on a new node is deliberately not sufficient.
+    const eligible = !!current?.node.isConnected && current.node === card.node &&
+      current.id === answer.cardId && current.fingerprint === card.fingerprint &&
+      (!answer.nativeRequestId || current.nativeRequestId === answer.nativeRequestId) &&
+      (modalSecondStep ? answer.nativeConfirmed === true :
+        !!CLF_DOM.approvalCards().find(observed => observed.node === current.node &&
+          (!answer.nativeRequestId || observed.nativeRequestId === answer.nativeRequestId))) &&
+      (answer.choice !== 'allow' || answer.globalApproval === true ||
+        (!!current.structured && (current.complete === true || answer.nativeConfirmed === true)));
+    // The provider's second-step dialog is a separate consent surface. A fresh
+    // native app confirmation may document review, but it cannot turn a DOM
+    // click into a trusted browser gesture. Leave it untouched for the CEO.
+    if (claimed && !duplicate && eligible && modalSecondStep) {
+      CLF_DOM.focusPendingApproval(current.nativeRequestId || answer.nativeRequestId || null);
+      approvalResults.push({ token: answer.token, outcome: 'needs-ceo' });
+      setTimeout(() => void pullActivity(), 400);
+      return;
+    }
+    const room = approvalCardsPressed.size +
+      (physicalKey && physicalKey !== pressKey ? 2 : 1) <= APPROVAL_FENCE_MAX;
+    if (claimed && !duplicate && eligible && room) {
+      approvalCardsPressed.set(pressKey, Date.now());
+      if (physicalKey) approvalCardsPressed.set(physicalKey, Date.now());
+    }
+    const beforeEpoch = epoch, beforeConversation = conversationId;
+    const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : !room ? 'unavailable' : eligible
+      ? await CLF_DOM.answerApprovalCard(card.node, answer.choice,
+          { raw: card.raw, allow: card.allow, structured: card.structured,
+            cardId: answer.cardId, conversationId: beforeConversation,
+            globalApproval: answer.globalApproval === true,
+            ceoSecondStep: answer.ceoSecondStep === true,
+            ...(answer.nativeRequestId ? { nativeRequestId: answer.nativeRequestId } : {}) }) : 'card_changed';
+    // `unavailable` is reported only when no native control was pressed (or the
+    // exact live card could not be claimed). Release the physical-card fence so
+    // the app may retry a new, bounded token after revalidating this same cardId.
+    if (outcome === 'unavailable') {
+      approvalCardsPressed.delete(pressKey);
+      if (physicalKey) approvalCardsPressed.delete(physicalKey);
+    }
+    if (epoch === beforeEpoch && conversationId === beforeConversation &&
+        answer.choice === 'allow' && (outcome === 'waiting-second-step' || outcome === 'needs-ceo')) {
+      secondStepPending = { conversationId, epoch };
+      // The second dialog might have appeared during the first click; make
+      // the new card visible immediately instead of waiting for another poll.
+      currentApprovalCards();
+    }
+    if (epoch === beforeEpoch && conversationId === beforeConversation &&
+        outcome === 'allowed' && card?.node?.matches?.('[role="dialog"],[role="alertdialog"]'))
+      secondStepPending = null;
+    if (epoch === beforeEpoch && conversationId === beforeConversation &&
+        (outcome === 'needs-ceo' || outcome === 'not_confirmed'))
+      CLF_DOM.focusPendingApproval(card?.nativeRequestId || answer.nativeRequestId || null);
     approvalResults.push({ token: answer.token, outcome });
     // Preserve every token receipt until acknowledged; overlapping answers must not overwrite each other.
     if (outcome === 'dismissed') latestApprovalCards = latestApprovalCards.filter(item => item.id !== answer.cardId);
@@ -7269,7 +7507,11 @@
     const forId = conversationId;
     const forEpoch = epoch;
     const current = () => alive && conversationId === forId && epoch === forEpoch;
-    const approvalCards = currentApprovalCards();
+    let approvalCards = currentApprovalCards();
+    if (approvalCards.some(item=>typeof item.argsWitness==='string'&&!item.structuredTool?.argsDigest)) {
+      await awaitApprovalArgsDigests(approvalCards);
+      approvalCards = currentApprovalCards();
+    }
     const approvalCard = approvalCards[0] ?? null;
     const sentResults = approvalResults.slice(0, 16);
     try {
@@ -7286,9 +7528,18 @@
         // shows its words, and an answer given in the app comes back on this same feed.
         approval: approvalCards.length > 0,
         ...(approvalCard ? { approvalCard: { id: approvalCard.id, lines: approvalCard.lines,
-          raw: approvalCard.raw, complete: approvalCard.complete, allow: approvalCard.allow } } : {}),
+          raw: approvalCard.raw, complete: approvalCard.complete, allow: approvalCard.allow,
+          recognized:approvalCard.recognized,surfaceKind:approvalCard.surfaceKind,
+          ...(approvalCard.allowEnabled !== undefined ? { allowEnabled: approvalCard.allowEnabled } : {}),
+          nativeRequestId: approvalCard.nativeRequestId,
+          ...(approvalCard.structuredTool ? {structuredTool:approvalCard.structuredTool} : {}) } } : {}),
         approvalCards: approvalCards.map(card => ({ id: card.id, lines: card.lines,
-          raw: card.raw, complete: card.complete, allow: card.allow })),
+          raw: card.raw, complete: card.complete, allow: card.allow,
+          recognized:card.recognized,surfaceKind:card.surfaceKind,
+          ...(card.allowEnabled !== undefined ? { allowEnabled: card.allowEnabled } : {}),
+          nativeRequestId: card.nativeRequestId,
+          ...(card.structuredTool ? {structuredTool:card.structuredTool} : {}) })),
+        ...(approvalRereadAck ? { approvalRereadAck } : {}),
         ...(sentResults.length ? { approvalResult: sentResults[0], approvalResults: sentResults } : {})
       });
       if (sentResults.length && reply?.ok === true) {
@@ -7296,6 +7547,7 @@
         for (let i = approvalResults.length - 1; i >= 0; i--)
           if (acknowledged.has(approvalResults[i].token)) approvalResults.splice(i, 1);
       }
+      if (reply?.ok === true && approvalRereadAck) approvalRereadAck = null;
       // Any answer for this chat, even a failure, ends the wait for the app's first word on its
       // history Retry (#2076): an app that cannot be reached leaves the page's own rule.
       if (CLF_DOM.conversationId() === forId) appHistoryAnsweredFor = forId;
@@ -7309,6 +7561,17 @@
       }
       if (!current()) return;
       const data = reply.data;
+      // The user asked to inspect the ORIGINAL, exact card again. Rescan the
+      // actual DOM after this message (not the earlier snapshot sent to main),
+      // then report the nonce in the NEXT authenticated /activity. No click,
+      // approval token, card replacement or page navigation happens here.
+      if (data.approvalReread && /^[0-9a-f-]{36}$/i.test(data.approvalReread.nonce) &&
+          typeof data.approvalReread.cardId === 'string' && current()) {
+        CLF_DOM.approvalCards();
+        currentApprovalCards();
+        approvalRereadAck = data.approvalReread.nonce;
+        approvalPullQueued = true;
+      }
       if (data.approvalAnswer) void answerApproval(data.approvalAnswer);
       // Popup-only. `sessionId` is the app saying it has a session for this exact chat,
       // which is the difference between "delivered" and "the app is actually recording it".
@@ -8731,10 +8994,18 @@
     }
     setGoalPhase('sending');
     const previousComposer = CLF_DOM.composerText() || '';
-    if (!CLF_DOM.insertPrompt(opening, true)) {
-      setGoalPhase('sending', t('content_goal_new_chat_draft_refused', 'ChatGPT would not replace the New Chat draft'));
+    // A New Chat's autosaved draft belongs to the person until this operation
+    // proves it came from an earlier app write in this same local opening.
+    const openingScope = 'ticket:goal-open-' + openingEpoch;
+    const openingReady = await CLF_DOM.prepareAppComposer(openingScope, current);
+    if (!openingReady.ok || !CLF_DOM.insertPrompt(opening, false)) {
+      setGoalPhase('sending', 'composer has foreign text');
       return;
     }
+    if (openingReady.cleared) console.info('Chat Marks cleared app composer residue', {
+      length: openingReady.cleared, reason: openingReady.reason
+    });
+    await CLF_DOM.rememberAppDraft(openingScope, opening);
     const preparedOpening = CLF_DOM.composerText() || '';
     await sleep(200);
     if (!current()) {
@@ -10545,14 +10816,14 @@
         ));
       }
       let existing = CLF_DOM.composer();
-      // An earlier attempt's own handoff request, left in the box by a cancel or a reload while it
-      // was being composed; ChatGPT restores that draft on every load. It is this app's text, not
-      // the person's, yet it refused every later attempt as "a draft is already in ChatGPT"
-      // (measured 2026-10-10). Its marker is the proof, and attachments still protect a real draft.
-      if (handoffResidue(existing, prompt) && squeeze(existing.textContent) !== squeeze(prompt)) {
-        CLF_DOM.clearPromptExact(existing.textContent);
-        existing = CLF_DOM.composer();
-      }
+      const handoffReady = await CLF_DOM.prepareAppComposer('ticket:' + token,
+        () => current() && sameSource());
+      if (!handoffReady.ok)
+        return void (await abandonBeforeSend(draftReviewFailure(CLF_DOM.conversationId?.()), true));
+      if (handoffReady.cleared) console.info('Chat Marks cleared app composer residue', {
+        length: handoffReady.cleared, reason: handoffReady.reason
+      });
+      existing = CLF_DOM.composer();
       const occupiedByOtherDraft =
         Boolean(existing && (existing.textContent || '').trim()) &&
         squeeze(existing?.textContent) !== squeeze(prompt);
@@ -10577,6 +10848,7 @@
           occupiedByOtherDraft
         ));
       }
+      await CLF_DOM.rememberAppDraft('ticket:' + token, prompt);
       await Promise.resolve();
       if (!current()) return;
       if (!sameSource()) {
@@ -11522,21 +11794,22 @@
     try {
       if (goalTypingSince === 0) goalTypingSince = Date.now();
       setGoalPhase('sending');
-      // After whatever is already in the box, never instead of it and never blocked by it:
-      // a character left behind is not somebody's draft, and the loop waiting on it was the
-      // loop stopped for no reason. A refusal here is a composer that cannot be written to at
-      // all; keep the draft and try again on the next pull, until the window runs out — at
-      // which point the message is dropped rather than queued forever.
-      if (!CLF_DOM.insertPrompt(draft.reply, 'append')) {
+      const goalScope = 'ticket:' + draft.token;
+      const goalReady = await CLF_DOM.prepareAppComposer(goalScope, onDocument);
+      if (!goalReady.ok || !CLF_DOM.insertPrompt(draft.reply, false)) {
         if (Date.now() - goalTypingSince < GOAL_TYPING_WINDOW_MS) return;
         goalDraft = null;
         setGoalPhase(
           'sending',
-          t('content_goal_message_box_in_use', 'the message box was in use, so nothing was sent')
+          'composer has foreign text'
         );
         await ask({ type: 'goal_ack', conversationId, token: draft.token }).catch(() => undefined);
         return;
       }
+      if (goalReady.cleared) console.info('Chat Marks cleared app composer residue', {
+        length: goalReady.cleared, reason: goalReady.reason
+      });
+      await CLF_DOM.rememberAppDraft(goalScope, draft.reply);
       // Reuse the same exact editor/draft lease as desktop delivery. Cancellation
       // must not restore text into a replacement editor or a user's intervening edit.
       preparedDraft = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onDocument);
@@ -12285,6 +12558,7 @@
       return;
     }
     const boot = reply.command;
+    try { CLF_DOM.acceptAppDraftFingerprints?.(boot?.appDraftFingerprints); } catch { /* optional */ }
     if (!boot) {
       // Cancelled, superseded, taken by another page, or from a previous run of the app.
       // A stale marker types nothing.
@@ -12312,8 +12586,17 @@
     }
     reportClaim(true);
 
-    const fail = (why, detail) => {
+    // The lease on the exact opening this document typed, until Send; a failure removes it again so
+    // it never lingers in a shared Project home as an unproven draft.
+    let typedOwnText = null;
+    const fail = async (why, detail) => {
       if (attempt) attempt.phase = 'failed';
+      if (typedOwnText) {
+        const lease = typedOwnText;
+        typedOwnText = null;
+        // Only the exact editor, page address and text this document typed; anything else stays.
+        try { await CLF_DOM.clearOwnInsertion?.(lease, () => !attempt?.cancelled); } catch { /* the failure report still goes */ }
+      }
       return ask({
         type: 'ack', id: boot.id, status: 'failed', error: why, client: RUN_ID,
         ...(typeof detail === 'string' && detail ? { detail } : {})
@@ -12321,7 +12604,9 @@
     };
     // Where this page is, so a command that runs out of time can say where it stopped. Never
     // awaited: a report must not slow or block the bootstrap, and older apps ignore it.
-    const step = (name) => { void ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name }).catch(() => undefined); };
+    let modelDiagnostic = null, modelAttempt = 0;
+    const step = (name, modelSelection) => { void ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name,
+      ...(modelSelection ? { modelSelection } : {}) }).catch(() => undefined); };
     // What this command is for, as the app states it. A revival names the conversation and
     // will not be typed anywhere else; the two chat-opening commands name none, and their
     // precondition is the opposite one — that this page still has no conversation at all.
@@ -12345,6 +12630,15 @@
         () => alive && !attempt?.cancelled,
         reason => { if (typeof reason === 'string' && reason) projectEntryFailure = reason; }
       ))) {
+        if ((projectEntryFailure.includes('composer-not-ready:has-text:') ||
+             projectEntryFailure === 'composer-has-foreign-text') &&
+            CLF_DOM.projectHomeId() === projectEntry.id) {
+          try {
+            const evidence = await CLF_DOM.projectDraftEvidence('session:' + projectEntry.sessionId);
+            void ask({ type: 'page_note', note: 'project-draft-evidence', stage: 'blocked',
+              commandId: boot.id, evidence }).catch(() => undefined);
+          } catch { /* optional passive diagnostic, never changes command ownership */ }
+        }
         return void (await fail(t(
           'content_bootstrap_project_open_failed',
           'ChatGPT could not open the source Project through its native link; nothing was sent'
@@ -12449,7 +12743,13 @@
 
     if (boot.model || boot.reasoningEffort) step('model');
     // An announcement that opened over the picker refuses the choice; closing it earns one more try.
-    const chooseModel = () => CLF_DOM.selectModelSettings(boot.model, boot.reasoningEffort, stillOnTarget);
+    const chooseModel = () => {
+      const attempt = ++modelAttempt;
+      return CLF_DOM.selectModelSettings(boot.model, boot.reasoningEffort, stillOnTarget, diagnostic => {
+        modelDiagnostic = { ...diagnostic, attempt };
+        step('model-diagnostic', modelDiagnostic);
+      });
+    };
     // Confirmed is what the picker proved; only that is ever reported as the chat's model.
     const modelConfirmed = !!(boot.model || boot.reasoningEffort) && (await chooseModel() ||
       ((await closeAnnouncements(stillOnTarget)).length > 0 && stillOnTarget() && await chooseModel()));
@@ -12458,12 +12758,13 @@
     // that never wakes stops its whole run (#1952), and an abandoned resume stops its chat for good
     // (2026-11-01, Mac). A resume tries the model again in its new chat (publishBootstrapSelection).
     // The app logs which model it could not confirm. A new worker's chat still refuses.
-    if (!mayGoOn && (boot.type === 'revive' || boot.type === 'resume') && stillOnTarget()) { step('model-unconfirmed'); mayGoOn = true; }
+    if (!mayGoOn && (boot.type === 'revive' || boot.type === 'resume') && stillOnTarget()) { step('model-unconfirmed', modelDiagnostic); mayGoOn = true; }
     if (!mayGoOn) {
+      const why = CLF_DOM.modelSelectionFailure?.();
       return void (await fail(t(
         'content_bootstrap_model_unavailable',
         'The requested model or reasoning is unavailable or could not be confirmed in ChatGPT'
-      )));
+      ) + (why ? ` (${why})` : '')));
     }
     // ChatGPT's Chat/Work/model transition can replace the entire home composer after
     // the picker has already confirmed the requested selection. Do not treat that
@@ -12539,12 +12840,35 @@
     }
     let insertionFailure = '';
     step('inserting');
-    if (!CLF_DOM.insertPrompt(boot.text, true, reason => { insertionFailure = reason; })) {
+    const bootstrapScope = boot.type === 'resume' && projectEntry?.sessionId
+      ? 'session:' + projectEntry.sessionId : 'ticket:' + boot.id;
+    const previous = await CLF_DOM.prepareAppComposer(bootstrapScope, () => stillOnTarget() && commandAlive());
+    if (!previous.ok) {
+      step('send-draft-changed');
+      return void (await fail(draftReviewFailure(CLF_DOM.conversationId?.()),
+        boot.type === 'resume' && CLF_DOM.projectHomeId() && previous.reason === 'composer-has-foreign-text'
+          ? 'project-entry:composer-has-foreign-text' : previous.reason));
+    }
+    if (previous.cleared) console.info('Chat Marks cleared app composer residue', {
+      length: previous.cleared, reason: previous.reason
+    });
+    if (!CLF_DOM.insertPrompt(boot.text, false, reason => { insertionFailure = reason; })) {
       return void (await fail(t(
         'content_bootstrap_insert_refused',
         'ChatGPT refused the inserted text$1',
         insertionFailure ? ` (${insertionFailure})` : ''
       )));
+    }
+    typedOwnText = CLF_DOM.leaseOwnInsertion?.(boot.text) ?? null;
+    draftHandout = boot.id;
+    reportAppDraftTyped(boot.id);
+    await CLF_DOM.rememberAppDraft(bootstrapScope, boot.text);
+    if (CLF_DOM.projectHomeId()) {
+      // The declared COS_CONTEXT length is not the size of the entire message.
+      // Report only bounded numeric evidence through the native app logger.
+      void CLF_DOM.projectDraftEvidence(bootstrapScope, boot.text).then(evidence =>
+        ask({ type: 'page_note', note: 'project-draft-evidence', stage: 'inserting',
+          commandId: boot.id, evidence })).catch(() => undefined);
     }
     const submittedLifetime = submittedSendLifetime(target);
     const sendingBootstrap = () => commandAlive() && submittedLifetime();
@@ -12559,14 +12883,28 @@
     // Stop/composer-clear may acknowledge acceptance before the authored row mounts.
     // Keep the original draft lease through that receipt, exactly as desktop delivery does;
     // identical text alone must never erase a later trusted edit or a replacement editor.
-    const bootstrapDraft = CLF_DOM.captureComposerDraft(boot.text, () => !attempt?.cancelled && sendingBootstrap());
+    const bootstrapEpoch = epoch;
+    let acknowledgedResumeRoute = null;
+    const bootstrapDraft = CLF_DOM.captureComposerDraft(boot.text, () => !attempt?.cancelled &&
+      (sendingBootstrap() || (boot.type === 'resume' && acknowledgedResumeRoute &&
+        epoch === bootstrapEpoch && CLF_DOM.conversationId() === acknowledgedResumeRoute)));
     const priorBootstrapUser = CLF_DOM.messages().filter(message => message.role === 'user').at(-1)?.id;
-    const clearAcknowledgedBootstrap = async acknowledged => {
+    const clearAcknowledgedBootstrap = async (acknowledged, destination = null) => {
+      // Once the bridge committed the exact resume conversation, the command's
+      // lease is retired. Keep only this DOM draft lease through its cleanup;
+      // it remains tied to the destination route and original navigation epoch.
+      if (boot.type === 'resume' && acknowledged?.ok === true &&
+          acknowledged.data?.committed === true && destination &&
+          CLF_DOM.conversationId() === destination) acknowledgedResumeRoute = destination;
       if (acknowledged?.ok !== true || acknowledged.data?.ok === false || !bootstrapDraft.current()) return;
+      if (acknowledgedResumeRoute) { await bootstrapDraft.clear(); return; }
       const receipt = await waitPageView(() => {
         const latest = CLF_DOM.messages().filter(message => message.role === 'user').at(-1);
         return latest?.id !== priorBootstrapUser && matchesSubmittedBootstrap(latest, boot.text);
       }, () => !attempt?.cancelled && sendingBootstrap(), 15000);
+      // The acknowledged Resume owns this exact draft even when ChatGPT created
+      // the destination from its native Send request before mounting a user row.
+      // The DOM lease refuses a changed editor, a human edit or a new draft.
       if (receipt) await bootstrapDraft.clear();
     };
     try {
@@ -12676,10 +13014,13 @@
     rememberUserSend();
     // The bootstrap's own receipt, which allows for the composer's Markdown escaping — see
     // matchesSubmittedBootstrap. Every other caller keeps the exact comparison.
-    const authorizeBootstrapSend = async () => {
+    const authorizeBootstrapSend = async (_stillSending, reportSend) => {
       if (boot.type === 'resume') {
+        reportSend?.('preclick-before', 'requested');
         const checked = await ask({ type: 'compact', token: resumeMarker[2], commandId: boot.id,
           client: RUN_ID, destinationPreClick: true });
+        reportSend?.('preclick-after', checked?.ok === true && checked.data?.allowed === true
+          ? '200-allowed' : checked?.status === 409 ? '409-denied' : 'not-authorized');
         if (!checked || checked.ok !== true || checked.data?.allowed !== true ||
             !stillOnTarget() || !exactBootstrapDraft()) return false;
       }
@@ -12708,12 +13049,36 @@
                                   why => { sendRefusal = why; },
                                   currentCoreMention(), boot.type === 'resume'
                                     ? clickedAt => sentRequestSince(clickedAt, sendEpoch) : null,
-                                  false, reportingBootstrap))) {
+                                  false, reportingBootstrap, boot.type === 'resume' ? boot.id : null))) {
       // Once send() was invoked, a missing/cleared draft cannot prove that no click
       // happened. Only the exact pre-click check above may release the dispatch.
       if (boot.type === 'resume') {
-        // Retain the armed ticket and journal gate for exact marker reconciliation; never
-        // replay an ambiguous click or let ordinary events create its shadow session.
+        // A ready but unrecognised Project Send used to leave the bridge silent
+        // for its whole lease. Record a short, content-free diagnostic even when
+        // the page cannot prove that a click was never made.
+        const reasonStep = ({
+          'project-send-missing': 'send-no-control',
+          'project-send-ambiguous': 'send-ambiguous',
+          'project-send-disabled': 'send-disabled',
+          'send-click-ignored': 'send-click-ignored',
+          'draft-changed': 'send-draft-changed'
+        })[sendRefusal] || 'send-unconfirmed';
+        step(reasonStep);
+        // An unattempted click, or a Project click proved ignored by its still
+        // intact draft and absence of any native request, may release the WAL
+        // only after the exact app-owned draft is withdrawn under its lease.
+        const preClick = ['send-not-ready', 'project-send-missing', 'send-click-ignored',
+          'project-send-ambiguous', 'project-send-disabled', 'editor-disabled',
+          'draft-changed', 'mention-changed', 'page-busy'].includes(sendRefusal);
+        if (preClick && stillOnTarget() && exactBootstrapDraft()) {
+          let withdrawn = false;
+          try { withdrawn = await bootstrapDraft.clear(); } catch { /* fail closed */ }
+          if (withdrawn && stillOnTarget() && !squeeze(CLF_DOM.composerText())) {
+            await ask({ type: 'compact', token: resumeMarker[2], commandId: boot.id,
+              client: RUN_ID, destinationLost: true }).catch(() => undefined);
+            continuationJournalPending = false;
+          }
+        }
         return;
       }
       // The command fails either way; that is what keeps a possible click from being replayed.
@@ -12754,7 +13119,7 @@
     if (target) {
       const acknowledged = await ask({ type: 'ack', id: boot.id, status: 'sent', conversationId: target, agent, client: RUN_ID });
       await publishBootstrapSelection(target);
-      await clearAcknowledgedBootstrap(acknowledged);
+      await clearAcknowledgedBootstrap(acknowledged, target);
       return;
     }
 
@@ -12781,7 +13146,7 @@
       acknowledged = await ask(report);
     }
     await publishBootstrapSelection(found);
-    await clearAcknowledgedBootstrap(acknowledged);
+    await clearAcknowledgedBootstrap(acknowledged, found);
     } finally { bootstrapDraft.dispose(); }
   }
 
@@ -13726,6 +14091,7 @@
     let sendAttempted = false;
     try {
       const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true });
+      try { CLF_DOM.acceptAppDraftFingerprints?.(reply?.data?.appDraftFingerprints); } catch { /* optional */ }
       const input = reply?.data?.input;
       if (!input) return false;
       if (!idle()) return false;
@@ -13745,10 +14111,11 @@
       if (!(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, idle))) {
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = CLF_DOM.errors().find(error => error.blocking === true)?.text || CLF_DOM.accessNoticeSince?.(choosing);
+        const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ), limited ? undefined : 'model-unconfirmed');
+        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
       }
       editor = await CLF_DOM.openQuestionEdit(replaced, idle);
       if (editor.failure) { const failure = editor.failure; editor = null; return fail(EDIT_FAILURES[failure]()); }
@@ -13872,6 +14239,7 @@
           if (!safe()) return false;
           const claim = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true });
           input = claim?.data?.input;
+          try { CLF_DOM.acceptAppDraftFingerprints?.(claim?.data?.appDraftFingerprints); } catch { /* optional */ }
           if (!input?.recovery || !safe()) return false;
           const permit = await ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, recoveryAction: 'stop' });
           if (permit?.data?.ok !== true || !safe() || !await recoveryPageUnfinished(safe) || !safe()) return false;
@@ -13977,11 +14345,10 @@
       }
       const reply = await ask({ type: 'desktop_input', id: message.id, conversationId: target, requiresAuthorization: true,
         ...(project ? { project: CLF_DOM.projectHomeId() } : {}) });
+      try { CLF_DOM.acceptAppDraftFingerprints?.(reply?.data?.appDraftFingerprints); } catch { /* optional */ }
       const input = reply?.data?.input;
       // Texts the app put into this chat that never reached Send (#1922): exactly one of them in the composer
       // is the app's own leftover, not the person's draft, and this message replaces it.
-      const ownUnsent = (Array.isArray(reply?.data?.ownUnsent) ? reply.data.ownUnsent : [])
-        .filter(value => typeof value === 'string' && value.trim()).slice(0, 5).map(sendText);
       if (input?.silenceBoundary || input?.completedTurnId) { claimedSilence = input; sourceQuiet = true; }
       if (!input) return false;
       if (!onTarget()) { noteWithdraw(offTarget()); return false; }
@@ -14019,17 +14386,12 @@
         'content_delivery_signed_out',
         'ChatGPT is not signed in in this browser. Sign in to ChatGPT there, then send again.'
       ));
-      const ownResidue = sendText(CLF_DOM.composerText(composer)) === sendText(input.text);
-      // ChatGPT can keep inserted text with its Markdown escaped; either form is the same leftover.
-      const ownLeftover = () => {
-        const shown = CLF_DOM.composerText() || '';
-        return ownUnsent.includes(sendText(shown)) || ownUnsent.includes(sendText(unescapeMarkdown(shown)));
-      };
-      const leftover = !ownResidue && ownLeftover();
-      if ((!ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover) || CLF_DOM.hasComposerAttachments()) return fail(t(
-        'content_delivery_existing_draft',
-        'ChatGPT already contains an unsent draft. Send or clear that draft in Chrome before trying again.'
-      ));
+      const appDraftScope = input.sessionId ? 'session:' + input.sessionId : 'ticket:' + input.id;
+      const guarded = await CLF_DOM.prepareAppComposer(appDraftScope, onTarget, !!message.directTurn);
+      if (!guarded.ok) return fail(draftReviewFailure(target), guarded.reason);
+      if (guarded.cleared) console.info('Chat Marks cleared app composer residue', {
+        length: guarded.cleared, reason: guarded.reason
+      });
       if (message.directTurn) {
         // The offer only wakes this document. The just-committed outbox claim names the exact turn
         // this message is for; a changed turn or a lost claim forbids sending it into another one.
@@ -14066,10 +14428,11 @@
       if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget))) {
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
+        const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ), limited ? undefined : 'model-unconfirmed');
+        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
       }
       // Native picker closure can precede re-enabling the same editor. Wait before
       // its one insertion; a disabled editing host is not a rejected helper prompt.
@@ -14080,22 +14443,35 @@
       // Same allowance as the draft check above, for the same reason: text this delivery itself left
       // behind is not a composer that "changed". Re-read rather than reusing `ownResidue`, because
       // model selection and the writability wait sit between the two and can replace the editor.
-      if (!onTarget() || (CLF_DOM.generating() && !message.directTurn) ||
-          (!ownsFreshPage() && (CLF_DOM.composerText() || '').trim() &&
-            sendText(CLF_DOM.composerText()) !== sendText(input.text) && !ownLeftover()) ||
-          CLF_DOM.hasComposerAttachments()) return fail(t(
-        'content_delivery_composer_changed',
-        'The ChatGPT composer changed before sending'
-      ));
+      if (!onTarget() || (CLF_DOM.generating() && !message.directTurn))
+        return fail('The ChatGPT composer changed before sending');
+      const latestDraft = await CLF_DOM.prepareAppComposer(appDraftScope, onTarget, !!message.directTurn);
+      if (!latestDraft.ok) return fail(draftReviewFailure(target), latestDraft.reason);
+      if (latestDraft.cleared) console.info('Chat Marks cleared app composer residue', {
+        length: latestDraft.cleared, reason: latestDraft.reason
+      });
       let insertionFailure = '';
-      // The app's own leftover is replaced as a whole, also one ChatGPT restored only during model selection
-      // (CodeRabbit on #2028); any other text keeps the usual rule.
-      if (!CLF_DOM.insertPrompt(input.text, ownsFreshPage() || ownLeftover(), reason => { insertionFailure = reason; }))
+      if (!CLF_DOM.insertPrompt(input.text, false, reason => { insertionFailure = reason; }))
         return fail(t(
           'content_delivery_text_not_accepted',
           'ChatGPT did not accept the text$1',
           insertionFailure ? ` (${insertionFailure})` : ''
         ));
+      draftHandout = input.id;
+      reportAppDraftTyped(input.id);
+      await CLF_DOM.rememberAppDraft(appDraftScope, input.text);
+      if (project && CLF_DOM.projectHomeId() === project) {
+        void CLF_DOM.projectDraftEvidence(appDraftScope, input.text).then(evidence =>
+          ask({ type: 'page_note', note: 'project-draft-evidence', stage: 'inserting',
+            commandId: input.id, evidence })).catch(() => undefined);
+      }
+      // Only a claimed first message in this exact Project home may attach
+      // a session-scoped fingerprint. Never persist its private text.
+      if (project && ownsFreshPage() && input.sessionId) {
+        try { await CLF_DOM.rememberTypedBrief(input.text, input.sessionId); }
+        catch { /* Without a fingerprint the next Project cleanup fails closed. */ }
+        if (!onTarget()) return false;
+      }
       const sendingTarget = submittedSendLifetime(target, forEpoch);
       draft = CLF_DOM.captureComposerDraft(input.text, () => sendAttempted ? sendingTarget() : onTarget());
       // #744: a recovery's own text survives a composer remount before Send is authorized. The
@@ -14304,7 +14680,9 @@
       // Stop/composer-clear may precede the exact user row. This receipt, not that early
       // native acceptance, owns retirement of the still-untouched prepared draft. A
       // rejected/cancelled claim, trusted edit, replacement editor or route preserves it.
-      if (accepted && sendingTarget() && CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id === receipt.user.id) {
+      if (accepted && sendingTarget() && (
+          CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id === receipt.user.id ||
+          project && !target && receipt.user?.id)) {
         try { await draft.clear(); } catch { /* Unprovable native cleanup preserves the draft. */ }
       }
       return accepted;

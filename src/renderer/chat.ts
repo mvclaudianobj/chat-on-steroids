@@ -1,7 +1,9 @@
 import { ageOf, countdownClock } from '../shared/age.js';
+import { CHAT_SLOTS, type ChatSlot } from '../shared/slots.js';
 import { DEFAULT_CHAT_PERSONALITY, DEFAULT_CHAT_WRITING_STYLE, MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { hasProviderDirective, resolvedCapture, withoutProviderDirectives } from '../shared/content-reference.js';
 import { completedDilText } from '../shared/dil-tables.js';
+import { markdownCodeRanges } from '../shared/markdown-code.js';
 import { markdownVisibleText } from '../shared/markdown-text.js';
 import { providerEntitiesAsMarkdown } from '../shared/content-reference.js';
 import { initChatSearch, type PaletteSetting, type ChatSearch } from './chat-search.js';
@@ -15,12 +17,14 @@ import { sendTerminalSelection } from './terminal-selection.js';
 import { createWorkspaceDocks } from './workspace-docks.js';
 import { showMarksProjectDockPicker } from './marks-project-dock.js';
 import { currentLanguage, ui, t, tn } from './i18n.js';
+import type { ApprovalRereadResult } from '../main/approval-reread.js';
 import { ACCOUNT_MIGRATION_PROGRESS_PREFIX } from '../shared/account-migration.js';
 import { accountMigrationActionable, accountMigrationRowText } from './account-migration-text.js';
 import { historyWaitActionable, historyWaitRowText } from './history-wait-text.js';
 import { HISTORY_WAIT_PROGRESS_PREFIX } from '../shared/history-wait.js';
 import { askFields } from './ask-dialog.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
+import { typedAppCommand } from '../shared/app-command.js';
 import { openBrainRecall, rememberBrainSelection, rememberChatContext, rememberLatestAnswer } from './brain-ui.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
@@ -126,7 +130,7 @@ import {
 import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
 import { browserExtensionRequired, type AppState, type Config } from '../shared/types.js';
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
-import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, hostApprovalAttemptFailed, type ApprovalCardView } from '../shared/approval-wait.js';
+import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
 import { STRICT_REFUSAL_PROGRESS_PREFIX, UNPROVEN_WORKER_NOTICE, UNTRUSTED_NOTICE, UNTRUSTED_WORKER_NOTICE } from '../shared/trust-notices.js';
 import { closeRowMenu, onRowMenuChange, openRowMenu, rowMenuOpenFor, toggleRowMenu, type RowMenuItem, type RowMenuOptions } from './row-menu.js';
 import { createSearchPopup } from './search-popup.js';
@@ -1485,13 +1489,25 @@ function draftedChat(summary: SessionSummary): boolean { return summary.id !== s
 /** A row's tooltip: its name, then `state` when a card says more than its badges, then the badges and its age. */
 function sessionRowTitle(summary: SessionSummary, pinned: boolean, badges: Badge[], state: string[] = []): string {
   // The list shows only a `[ref]`; the full title and the chat's ids are here, on their own lines.
-  return [[shownSessionTitle(summary), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
+  return [[shownSessionTitle(summary), ...(slotDisplayEnabled() ? [slotDescription(summary.slot ?? 1)] : []), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
     ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · '), ...sessionIdLines(summary)].join('\n');
+}
+
+/** A single configured Slot 1 keeps the previous row appearance unchanged. */
+function slotDisplayEnabled(): boolean {
+  const configured = deps?.state()?.config.ui.slots;
+  return configured?.[2]?.enabled === true || configured?.[3]?.enabled === true ||
+    sessions.some(session => (session.slot ?? 1) !== 1);
+}
+function slotDescription(slot: ChatSlot): string {
+  const config = deps?.state()?.config.ui.slots?.[slot];
+  return t('Slot {0}: {1}', [String(slot), config?.label ?? `Slot ${slot}`]);
 }
 
 function sessionRow(summary: SessionSummary): HTMLElement {
   const row = el('div', 'sess');
   row.dataset.id = summary.id;
+  row.dataset.slot = String(summary.slot ?? 1);
   if (summary.id === selectedId) row.classList.add('is-sel');
   if (summary.id === activeId && summary.endedAt === null) row.classList.add('is-live');
 
@@ -1504,6 +1520,13 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   // Chat Marks: the chat's type (ChatGPT or its engine) before its title, in every layout.
   const type = chatTypeOf(summary);
   if (type) top.append(chatTypeMark(type, 'sess-type'));
+  if (slotDisplayEnabled()) {
+    const slot = summary.slot ?? 1;
+    const badge = el('span', 'sess-slot-mark', () => `S${slot}`);
+    ui(badge, 'aria-label', () => slotDescription(slot));
+    ui(badge, 'title', () => slotDescription(slot));
+    top.append(badge);
+  }
   if (renaming?.id === summary.id) top.append(renameField(summary));
   else {
     const title = el('b', '', () => sidebarSessionTitle(summary)); title.dir = 'auto';
@@ -1587,6 +1610,25 @@ function sessionRow(summary: SessionSummary): HTMLElement {
   // One button for the chat's actions, as in ChatGPT; a right click on the row opens the same menu.
   const owner = `chat:${summary.id}`;
   const items: RowMenuItem[] = [];
+  if (!isUnattributedSession(summary) &&
+      (chatTypeOf(summary) === 'chatgpt' || chatTypeOf(summary) === 'temporary' || !chatTypeOf(summary)) &&
+      slotDisplayEnabled() &&
+      summary.origin?.kind !== 'worker' && summary.origin?.kind !== 'helper') {
+    const activeSlot = summary.slot ?? 1;
+    items.push({
+      action: 'move-slot', icon: 'i-browser', label: () => t('Move to slot…'),
+      submenu: () => CHAT_SLOTS.map(slot => ({
+        action: `slot-${slot}`,
+        label: () => t('Slot {0}', [String(slot)]),
+        title: () => slotDescription(slot),
+        ariaLabel: () => slotDescription(slot),
+        checked: slot === activeSlot,
+        disabled: slot !== 1 && deps.state()?.config.ui.slots?.[slot]?.enabled !== true,
+        data: { slotMoveSession: summary.id, slotTarget: String(slot) },
+        run: () => undefined
+      }))
+    });
+  }
   const remove: RowMenuItem = {
     action: 'remove', icon: 'i-trash', danger: true, separated: true, label: () => t('Remove'),
     title: () => t("Remove this chat and its saved history from the app. The chat stays in ChatGPT."),
@@ -1755,15 +1797,16 @@ function sessionRow(summary: SessionSummary): HTMLElement {
 let renaming: { id: string; original: string; value: string; start: number; end: number } | null = null;
 
 /** Slash commands that act on the open chat; New Chat does not offer them. */
-const CHAT_COMMANDS = new Set(['rename', 'pin', 'status', 'compact', 'copy', 'export', 'share', 'find', 'remember-answer']);
+const CHAT_COMMANDS = new Set(['rename', 'pin', 'status', 'compact', 'copy', 'export', 'share', 'find', 'remember-answer', 'controlar-maquina']);
 /** The commands that switch how the next message is sent; their rest is that message. */
 const MODE_COMMANDS = new Set(['plan', 'goal', 'loop']);
 /** The draft a typed /image is being sent from (#1701): that one message asks for a picture. */
 let pictureRequestFor: string | null = null;
 
 /** What a slash command does, picked from the composer menu or typed at the start of a message. */
-function runComposerCommand(name: string): void {
+function runComposerCommand(name: string, argument = ''): void {
   if (name === 'remotemode') { void remoteModeCommand(); return; }
+  if (name === 'controlar-maquina') { void computerControlCommand(argument); return; }
   if (name === 'plan') { $('createPlan').click(); return; }
   if (name === 'compact') { $('compactSession').click(); return; }
   if (name === 'goal' || name === 'loop') {
@@ -1774,6 +1817,49 @@ function runComposerCommand(name: string): void {
   runSlashCommand(name);
 }
 
+let computerControlView: { sessionId: string; conversationId: string; mode: 'safe' | 'complete' } | null = null;
+let computerControlLookupKey = '';
+function paintComputerControlBadge(): void {
+  const badge = document.getElementById('computerControlBadge');
+  const stop = document.getElementById('computerControlStop') as HTMLButtonElement | null;
+  if (!badge || !stop) return;
+  const state = computerControlView?.sessionId === selectedId ? computerControlView : null;
+  badge.hidden = !state;
+  stop.hidden = !state;
+  badge.textContent = state ? `${t('Desktop control')} · ${t(state.mode === 'safe' ? 'Safe mode' : 'Complete mode')}` : '';
+  stop.textContent = state ? t('Stop') : '';
+  stop.disabled = !state;
+}
+async function computerControlCommand(argument = ''): Promise<void> {
+  const summary = openChatSummary();
+  if (!summary?.conversationId) { toast(t('Select an active chat before controlling the computer.')); return; }
+  const sessionId = summary.id, conversationId = summary.conversationId, selection = selectionGeneration;
+  const mode = /^(?:completo|complete|full)$/i.test(argument.trim()) ? 'complete' : 'safe';
+  const current = await api.computerControlGet(sessionId, conversationId);
+  if (selection !== selectionGeneration || selectedId !== sessionId) return;
+  if (current.ok && current.data && current.data.mode === mode) {
+    const stopped = await api.computerControlStop(sessionId, conversationId);
+    if (selection !== selectionGeneration || selectedId !== sessionId) return;
+    if (stopped.ok && stopped.data) {
+      computerControlView = null; computerControlLookupKey = `${sessionId}:${conversationId}`;
+      paintComputerControlBadge(); toast(t('Desktop control stopped.'));
+    } else toast(t('Could not stop desktop control.'));
+    return;
+  }
+  const reply = await api.computerControlSet(sessionId, conversationId, mode);
+  if (selection !== selectionGeneration || selectedId !== sessionId) return;
+  if (!reply.ok) { toast(reply.error); return; }
+  if (!reply.data?.state) { toast(t('Complete desktop control was not enabled.')); return; }
+  computerControlView = { sessionId, conversationId, mode };
+  computerControlLookupKey = `${sessionId}:${conversationId}`;
+  paintComputerControlBadge();
+  if (!reply.data.desktopConnectorInUse) {
+    toast('Ative o conector Chat Marks Desktop neste chat.');
+  } else {
+    toast(mode === 'safe' ? t('Safe desktop control enabled for this chat.') : t('Complete desktop control enabled for this chat.'));
+  }
+}
+
 /**
  * A message typed or pasted as `/goal …` and sent without the menu (2.1.41 release round) went out as a
  * Skill named "goal" and failed. A leading app command now means that command, as if picked from the
@@ -1782,20 +1868,23 @@ function runComposerCommand(name: string): void {
  */
 async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'after-turn'): Promise<void> {
   const input = $<HTMLTextAreaElement>('chatInput');
-  const typed = /^\s*\/([a-z][a-z-]*)(?=\s|$)/i.exec(input.value);
-  const name = typed?.[1]!.toLowerCase();
+  const typed = typedAppCommand(input.value);
+  const name = typed?.name;
   const known = name && APP_COMMANDS.some(row => row.command === name) && (!CHAT_COMMANDS.has(name) || openChatSummary() !== null);
-  if (name === 'remotemode') { await remoteModeCommand(input.value.slice(typed![0].length).trim()); return; }
+  if (name === 'remotemode') { await remoteModeCommand(typed!.argument); return; }
   const selection = selectionGeneration, draft = input.value;
   const library = known ? await run(api.skillLibrary({ sessionId: selectedId, projectId: selectedLocalProject()?.id ?? selectedProjectId })) : null;
   // Another chat opened or the draft changed while the Skills loaded: this command was typed for neither.
   if (known && (selection !== selectionGeneration || input.value !== draft)) return;
-  if (!typed || !known || !library || library.skills.some(skill => skill.id === name)) {
+  // This is an app-owned control command, not a Skill invocation. Its optional
+  // argument ("completo") and accented alias must survive command recognition.
+  const appOwnedControl = name === 'controlar-maquina';
+  if (!typed || !known || !library || (!appOwnedControl && library.skills.some(skill => skill.id === name))) {
     if (taskPlans.has(draftKey())) { if (!$('createPlan').dataset.busy) void createTaskPlan(deps.state()?.config.ui.planBackend ?? 'chatgpt'); }
     else void sendComposer(delivery, undefined, undefined, controlAction);
     return;
   }
-  const rest = input.value.slice(typed[0].length).replace(/^\s+/, '');
+  const rest = typed.argument;
   input.value = rest;
   input.dispatchEvent(new Event('input', { bubbles: true }));
   if (name === 'recall') {
@@ -1818,7 +1907,7 @@ async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'aft
     void sendComposer(delivery, undefined, undefined, controlAction);
     return;
   }
-  if (name !== 'plan' || !taskPlans.has(draftKey())) runComposerCommand(name);
+  if (name !== 'plan' || !taskPlans.has(draftKey())) runComposerCommand(name, rest);
   if (!MODE_COMMANDS.has(name) || !rest.trim()) return;
   // Cmd/Ctrl+Shift+Enter's other way reaches the rest too; a typed /plan drafts the plan as Enter does.
   if (delivery && name !== 'plan') void sendComposer(delivery);
@@ -4187,7 +4276,7 @@ async function refreshSessionControls(): Promise<void> {
     // Retire the previous selection's projection before awaiting the new owner's IPC.
     // Replace the translation binding too, so a locale refresh cannot revive its status.
     ui($('sessionControlStatus'), 'textContent', () => '');
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'continuePendingNewChatRescue', 'resumeNewChatRescueDiscard', 'resolveUncertainResume', 'recreateSessionResume']) $(action).hidden = true;
     // The previous chat's offer must not stay on the next one (CodeRabbit on #2019).
     clearSummaryOffer();
   }
@@ -4195,7 +4284,7 @@ async function refreshSessionControls(): Promise<void> {
   if (!id) { controlledSessionId = null; controlledTurnId = null; controlledHeldTurnId = null; controlledPageless = false; paintChatAutomationStatus('off', 'off', null, false); paintDeliveryControls(); menu.hidden = false;
     $<HTMLTextAreaElement>('sessionObjective').disabled = false;
     paintTaskActions();
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'continuePendingNewChatRescue', 'resumeNewChatRescueDiscard', 'resolveUncertainResume', 'recreateSessionResume']) $(action).hidden = true;
     return; }
   const opening = pendingComposerInputs.find(row => row.opening && row.sessionId === id && ['queued', 'browser'].includes(row.state));
   // Chat Marks: an API chat has no ChatGPT controls; its executor says whether a turn runs (Send becomes Stop).
@@ -4221,7 +4310,7 @@ async function refreshSessionControls(): Promise<void> {
     const objective = $<HTMLTextAreaElement>('sessionObjective');
     objective.value = opening?.objective ?? ''; objective.disabled = true;
     objective.dataset.sessionId = id;
-    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'resolveUncertainResume']) $(action).hidden = true;
+    for (const action of ['compactSession', 'cancelCompaction', 'resumeLastSummary', 'continuePendingNewChatRescue', 'resumeNewChatRescueDiscard', 'resolveUncertainResume', 'recreateSessionResume']) $(action).hidden = true;
     paintAutomationSwitch(); paintDeliveryControls(); repaintHeld();
     return;
   }
@@ -4251,8 +4340,21 @@ async function refreshSessionControls(): Promise<void> {
   repaintHeld();
   menu.hidden = !controls;
   $('compactSession').hidden = !controls;
-  if (!controls) { $('cancelCompaction').hidden = true; $('retrySessionResume').hidden = true;
-    $('resolveUncertainResume').hidden = true; clearSummaryOffer(); return; }
+  if (!controls) {
+    // A failed controls read is not evidence that Compact is inapplicable. Keep the
+    // action visible but fail closed, and explain why the click cannot be made yet.
+    const hasProviderChat = !!sessions.find(row => row.id === id)?.conversationId;
+    menu.hidden = !hasProviderChat;
+    const compact = $<HTMLButtonElement>('compactSession');
+    compact.hidden = !hasProviderChat;
+    compact.disabled = hasProviderChat;
+    compact.title = hasProviderChat ? t('Chat controls could not be verified. Refresh the chat and try again.') : '';
+    ui($('sessionControlStatus'), 'textContent', () => hasProviderChat
+      ? t('Chat controls could not be verified. Compact is paused until the app can confirm this chat is safe to change.') : '');
+    $('projectDraftNotice').hidden = true; $('cancelCompaction').hidden = true; $('retrySessionResume').hidden = true;
+    $('continuePendingNewChatRescue').hidden = true; $('resumeNewChatRescueDiscard').hidden = true;
+    $('resolveUncertainResume').hidden = true; $('recreateSessionResume').hidden = true; clearSummaryOffer(); return;
+  }
   const objective = $<HTMLTextAreaElement>('sessionObjective');
   if (objective.dataset.sessionId !== id || !objective.dataset.edited) {
     objective.value = controls.objective;
@@ -4269,9 +4371,23 @@ async function refreshSessionControls(): Promise<void> {
     $<HTMLSelectElement>('loopDelivery').value = controls.loopAfterTurn ? 'after-turn' : 'finish';
   paintLoopDeliveryTitle();
   paintAutomationSwitch();
-  $<HTMLButtonElement>('compactSession').disabled = !!controls.blocked || !!controls.job?.busy;
+  const compactButton = $<HTMLButtonElement>('compactSession');
+  const selectedSession = sessions.find(row => row.id === id);
+  compactButton.disabled = !!selectedSession?.temporaryChat || !!controls.blocked || !!controls.job?.busy;
+  compactButton.title = selectedSession?.temporaryChat ? t('Temporary chats cannot use Compact & Resume.')
+    : controls.blocked === 'worker' ? t('This sub-agent is managed by its prime.')
+    : controls.blocked === 'blocked' ? t('This chat is blocked.')
+    : controls.job?.busy ? controls.job.handoffId ? t('Browser pickup not yet confirmed') : t('Compaction is running in ChatGPT.') : '';
   $('cancelCompaction').hidden = !controls.job?.busy || controls.job?.canResolveUncertain === true;
   $('retrySessionResume').hidden = controls.job?.canRetry !== true;
+  const recreateButton = $<HTMLButtonElement>('recreateSessionResume');
+  recreateButton.hidden = !!controls.blocked || controls.job?.canRecreate !== true;
+  recreateButton.disabled = recreateButton.hidden;
+  const projectDraftNotice = $('projectDraftNotice');
+  projectDraftNotice.hidden = controls.job?.error !== 'project-home-draft-blocked';
+  ui($('projectDraftNoticeText'), 'textContent', () => t('There is an unsent draft in your Project home. Send or delete it, then try again.'));
+  ui($('projectDraftRetry'), 'textContent', () => t('Try again'));
+  $<HTMLButtonElement>('projectDraftRetry').disabled = controls.job?.canRetry !== true;
   const uncertainButton = $<HTMLButtonElement>('resolveUncertainResume');
   uncertainButton.hidden = controls.job?.canResolveUncertain !== true;
   uncertainButton.dataset.sessionId = uncertainButton.hidden ? '' : id;
@@ -4279,6 +4395,18 @@ async function refreshSessionControls(): Promise<void> {
   // A Compact & Resume that ChatGPT never wrote a summary for (it may no longer serve the chat at all)
   // can go on from the last saved one; the context meter carries a dot until then (2026-11-01).
   const lastSummary = controls.blocked ? null : controls.lastSummary ?? null;
+  const rescue = controls.rescuePending ?? null;
+  const continueRescue = $<HTMLButtonElement>('continuePendingNewChatRescue');
+  continueRescue.hidden = !rescue;
+  continueRescue.dataset.destinationSessionId = rescue?.destinationSessionId ?? '';
+  continueRescue.disabled = !rescue || summaryActions.has(id);
+  continueRescue.querySelector('span')!.textContent = rescue
+    ? `Há uma retomada pendente — continuar nela: ${rescue.title}` : 'Há uma retomada pendente — continuar nela';
+  const discardRescue = $<HTMLButtonElement>('resumeNewChatRescueDiscard');
+  discardRescue.hidden = !rescue?.canDiscard;
+  discardRescue.disabled = !rescue?.canDiscard;
+  discardRescue.dataset.rescueSourceSession = rescue?.canDiscard ? id : '';
+  discardRescue.querySelector('span')!.textContent = 'Descartar retomada pendente (CEO)';
   // The offer appears on its own once the 15 minutes pass, also in a quiet chat nothing else repaints
   // (CodeRabbit on #2019), and is said to screen readers, since the dot and the popover are not.
   if (lastSummaryTimer) { clearTimeout(lastSummaryTimer); lastSummaryTimer = null; }
@@ -4301,9 +4429,14 @@ async function refreshSessionControls(): Promise<void> {
   // The saved-summary offer is announced once, by the notice: the popover's status line shows the same words
   // without announcing them again (CodeRabbit on #2019).
   $('sessionControlStatus').setAttribute('aria-live', lastSummary ? 'off' : 'polite');
-  ui($('sessionControlStatus'), 'textContent', () => controls.blocked === 'worker' ? t("This sub-agent is managed by its prime.") : controls.blocked === 'blocked' ? t("This chat is blocked.")
+  ui($('sessionControlStatus'), 'textContent', () => rescue ? `Há uma retomada pendente em "${rescue.title}" (${rescue.stage}). Continue nela para abrir o destino existente.${rescue.canDiscard ? ' O descarte exige confirmação do CEO.' : ''}`
+    : selectedSession?.temporaryChat ? t('Temporary chats cannot use Compact & Resume.')
+    : controls.blocked === 'worker' ? t("This sub-agent is managed by its prime.") : controls.blocked === 'blocked' ? t("This chat is blocked.")
     : lastSummary ? t("ChatGPT has not written the summary for 15 minutes. The last saved summary can continue the work in a new chat.")
-    : controls.job?.busy ? t("Compaction is running in ChatGPT.") : '');
+    : controls.job?.busy ? controls.job.handoffId && controls.job.canRecreate
+      ? t('Browser pickup not yet confirmed') : t("Compaction is running in ChatGPT.")
+      : sessions.find(row => row.id === id)?.lastHandoffId
+        ? t('No saved-summary offer: no compaction is waiting for a handoff.') : '');
 }
 
 async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: number): Promise<boolean> {
@@ -4989,128 +5122,6 @@ export function finishedBlocks(text: string): string {
   return text.slice(0, end);
 }
 
-/** Markdown indentation uses four-column tab stops, not character counts. */
-function indentColumns(line: string): number {
-  let columns = 0;
-  for (const char of line) {
-    if (char === ' ') columns++;
-    else if (char === '\t') columns += 4 - (columns % 4);
-    else break;
-  }
-  return columns;
-}
-
-/** Locate Markdown fences, including ones nested under blockquotes and list items. */
-function fencedMarkdownRanges(text: string): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = [];
-  let fence: { start: number; marker: string; width: number; nested: boolean; quoteDepth: number; listIndent: number | null } | null = null;
-  let listIndent: number | null = null;
-  for (let start = 0; start < text.length;) {
-    const newline = text.indexOf('\n', start);
-    const end = newline < 0 ? text.length : newline + 1;
-    const line = text.slice(start, newline < 0 ? end : newline).replace(/\r$/, '');
-    const quotePrefix = /^(?:[ \t]*>[ \t]?)+/.exec(line)?.[0] ?? '';
-    const quoteDepth = (quotePrefix.match(/>/g) ?? []).length;
-    const content = line.slice(quotePrefix.length);
-    const indent = indentColumns(content);
-    const body = line.replace(/^(?:[ \t]*(?:>|[-*+]|\d{1,9}[.)])(?=[ \t]|$)[ \t]?)*/, '');
-    // Marked ends a nested fence when its quote/list container ends, even
-    // without closing backticks. The first outside line may open another fence.
-    if (fence && (quoteDepth < fence.quoteDepth ||
-        (fence.listIndent !== null && content.trim() && indent < fence.listIndent))) {
-      ranges.push({ start: fence.start, end: start });
-      fence = null;
-    }
-    if (fence) {
-      // A top-level fence cannot be closed by a list/blockquote-prefixed line.
-      const close = (fence.nested ? /^[ \t]*(`{3,}|~{3,})[ \t]*$/ : /^ {0,3}(`{3,}|~{3,})[ \t]*$/)
-        .exec(fence.nested ? body : line)?.[1];
-      if (close && close[0] === fence.marker && close.length >= fence.width) {
-        ranges.push({ start: fence.start, end });
-        fence = null;
-      }
-    } else {
-      const marker = /^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(content);
-      if (marker) listIndent = indentColumns(marker[0].replace(/\S/g, ' '));
-      else if (content.trim() && listIndent !== null && indent < listIndent) listIndent = null;
-      const nested = body.length !== line.length;
-      const open = (nested ? /^[ \t]*(`{3,}|~{3,})(.*)$/ : /^ {0,3}(`{3,}|~{3,})(.*)$/).exec(body);
-      if (open && (open[1]![0] === '~' || !open[2]!.includes('`'))) {
-        fence = { start, marker: open[1]![0]!, width: open[1]!.length, nested, quoteDepth, listIndent };
-      }
-    }
-    start = end;
-  }
-  if (fence) ranges.push({ start: fence.start, end: text.length });
-  return ranges;
-}
-
-/** Protect both fenced blocks and inline backtick spans before inserting chart slots. */
-function markdownCodeRanges(text: string): Array<{ start: number; end: number }> {
-  const fences = fencedMarkdownRanges(text);
-  const ranges = [...fences];
-  // Four-space and tab-indented blocks are code too. A blank line can continue
-  // one, but an unindented nonblank line ends it before its own content.
-  let indentedStart: number | null = null;
-  let afterBlank = true;
-  let fenceIndex = 0;
-  let listContentIndent: number | null = null;
-  for (let at = 0; at < text.length;) {
-    const newline = text.indexOf('\n', at);
-    const end = newline < 0 ? text.length : newline + 1;
-    const line = text.slice(at, newline < 0 ? end : newline).replace(/\r$/, '');
-    while (fences[fenceIndex] && at >= fences[fenceIndex]!.end) fenceIndex++;
-    if (fences[fenceIndex] && at >= fences[fenceIndex]!.start) {
-      // A top-level fence at a shallower column ends the preceding list.
-      // Otherwise its old offset makes following four-space code look like
-      // a list continuation; nested fences must keep their list context.
-      if (at === fences[fenceIndex]!.start && listContentIndent !== null &&
-          indentColumns(line) < listContentIndent && /^ {0,3}(`{3,}|~{3,})/.test(line)) {
-        listContentIndent = null;
-      }
-      if (indentedStart !== null) ranges.push({ start: indentedStart, end: at });
-      indentedStart = null;
-      // A completed fenced block is a block boundary, even without an empty
-      // line: Marked accepts an indented code block immediately after it.
-      afterBlank = end === fences[fenceIndex]!.end;
-    } else {
-      // Indented list content begins at the marker's text column. Its code
-      // blocks need *another* four columns, unlike a plain four-space continuation.
-      const marker = /^([ ]*)(?:[-*+]|\d{1,9}[.)])([ \t]+)/.exec(line);
-      const codeIndent = listContentIndent !== null && indentColumns(line) >= listContentIndent + 4;
-      if (marker && !(codeIndent && (afterBlank || indentedStart !== null)) && (marker[1]!.length <= 3 ||
-          (listContentIndent !== null && indentColumns(marker[1]!) >= listContentIndent))) {
-        listContentIndent = indentColumns(marker[0].replace(/\S/g, ' '));
-      } else if (line.trim() && listContentIndent !== null && indentColumns(line) < listContentIndent) {
-        listContentIndent = null;
-      }
-      if (indentedStart === null) {
-        if (afterBlank && CODE_LINE.test(line) &&
-            (listContentIndent === null || indentColumns(line) >= listContentIndent + 4)) indentedStart = at;
-      } else if (line.trim() && (listContentIndent === null
-        ? !CODE_LINE.test(line) : indentColumns(line) < listContentIndent + 4)) {
-        ranges.push({ start: indentedStart, end: at });
-        indentedStart = null;
-      }
-      afterBlank = !line.trim();
-    }
-    at = end;
-  }
-  if (indentedStart !== null) ranges.push({ start: indentedStart, end: text.length });
-  let start = 0;
-  for (const fence of [...fences, { start: text.length, end: text.length }]) {
-    const outside = text.slice(start, fence.start);
-    // Inline code cannot span paragraph breaks: unmatched ticks in separate paragraphs
-    // must not suppress a valid chart between them.
-    for (const span of outside.matchAll(/(?<![`\\])(`+)(?!`)(?:(?!\n[ \t]*\n)[\s\S])*?(?<!`)\1(?!`)/g)) {
-      const at = start + span.index;
-      ranges.push({ start: at, end: at + span[0].length });
-    }
-    start = fence.end;
-  }
-  return ranges;
-}
-
 export function renderedMarkdown(source: string, capture?: StoredText, references?: readonly MessageReference[]): HTMLElement {
   // Fiber's canonical text can be complete while a background provider tab still
   // paints its first words. Render this revision directly; captured DOM HTML is
@@ -5623,7 +5634,32 @@ export function renderedMessage(html: StoredText | null | undefined, fallback: s
  * the panel then follows the outcome until the row turns into "answered".
  */
 /** One stable element per host card id. A new card never repaints a neighbor's controls. */
-function approvalCardPanel(sessionId: string): HTMLElement {
+function approvalRereadMessage(result: ApprovalRereadResult): string {
+  const time = new Date(result.attemptedAt).toLocaleTimeString(currentLanguage(),
+    { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (result.state === 'no_tab')
+    return t('This ChatGPT tab is not open. Open in ChatGPT to read the request.');
+  if (result.state === 'changed')
+    return t('The approval card changed while reading. Nothing was authorized. Last attempt: {0}.', [time]);
+  if (result.state === 'timeout')
+    return t('The ChatGPT tab did not respond to the new reading. Last attempt: {0}.', [time]);
+  const reason = result.reason === 'allow_disabled'
+    ? t('ChatGPT disabled Allow')
+    : result.reason === 'native_identity_missing'
+      ? t('Native approval identity is unavailable')
+      : t('Request text remains incomplete');
+  return t('Still unable to read the complete request: {0}. Last attempt: {1}.', [reason, time]);
+}
+function approvalNativeFailureMessage(error?: string | null): string {
+  if (error === 'Card changed or expired')
+    return t('The approval request changed during confirmation. No permission was sent. Review the new card and confirm again.');
+  if (error === 'Approval confirmation expired')
+    return t('Approval confirmation expired. Nothing was authorized; review the card and try again.');
+  if (error === 'Not approved') return t('Confirmation cancelled. No card was authorized.');
+  if (error === 'Approval already pending') return t('This approval is already being confirmed.');
+  return t('Could not confirm this approval. Nothing was authorized.');
+}
+export function approvalCardPanel(sessionId: string, onlyCardId?: string): HTMLElement {
   const list = el('div', 'approval-card-list');
   list.hidden = true;
   const items = new Map<string, ReturnType<typeof approvalCardItemPanel>>();
@@ -5655,7 +5691,7 @@ function approvalCardPanel(sessionId: string): HTMLElement {
     // The main process sends all pending cards, not whichever card was first in the DOM.
     // Do not sort by words: two identical requests have independent consent identities.
     const unique = new Map<string, ApprovalCardView>();
-    for (const card of cards) if (!unique.has(card.id)) unique.set(card.id, card);
+    for (const card of cards) if ((!onlyCardId || card.id === onlyCardId) && !unique.has(card.id)) unique.set(card.id, card);
     for (const [id, item] of items) {
       if (!unique.has(id)) { item.element.remove(); items.delete(id); }
     }
@@ -5687,36 +5723,37 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
   rescueCaption.hidden = true;
   const actions = el('div', 'approval-card-actions');
   const status = el('p', 'approval-card-status');
+  status.id = 'approval-card-reason-' + sessionId + '-' + initial.id;
+  status.setAttribute('role','status');
   status.hidden = true;
   const denialReason = el('p', 'approval-card-status');
   denialReason.hidden = true;
-  const nativeOptions = el('p', 'approval-card-status', () => t('For other approval options, continue in ChatGPT if they are available there.'));
-  const blanket = el('div', 'approval-card-blanket');
-  const blanketStatus = el('p', 'approval-card-status');
-  const chatGrant = el('button', 'btn btn-quiet', () => t('Approve all in this chat')) as HTMLButtonElement;
-  const taskGrant = el('button', 'btn btn-quiet', () => t('Until this task ends')) as HTMLButtonElement;
-  const timedGrant = el('button', 'btn btn-quiet', () => t('For 4 hours')) as HTMLButtonElement;
-  const seatGrant = el('button', 'btn btn-quiet', () => t('For the confirmed Company seat (4 hours)')) as HTMLButtonElement;
-  const persistentGrant = el('button', 'btn btn-quiet', () => t('4 hours, including after restart (confirm)')) as HTMLButtonElement;
-  chatGrant.type = taskGrant.type = timedGrant.type = seatGrant.type = persistentGrant.type = 'button';
-  blanket.append(el('p', 'approval-card-status', () => t('Optional temporary approval. Every new card is checked again; CEO-only actions are never covered.')),
-    chatGrant, taskGrant, timedGrant, persistentGrant, seatGrant, blanketStatus);
-  const exactRule=el('button','btn btn-quiet',()=>t('Always allow this exact command in this repository')) as HTMLButtonElement;
-  exactRule.type='button';
-  const exactRuleStatus=el('p','approval-card-status');exactRuleStatus.setAttribute('role','status');
-  const deny = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
+  const chatGrant = el('button', 'btn btn-solid approval-option', () => t('Approve all in this chat')) as HTMLButtonElement;
+  const projectGrant = el('button', 'btn btn-solid approval-option', () => t('Remember in this project')) as HTMLButtonElement;
+  const timedGrant = el('button', 'btn btn-solid approval-option', () => t('For 4 hours')) as HTMLButtonElement;
+  const untilRestartGrant = el('button', 'btn btn-solid approval-option', () => t('Approve this action until app restart')) as HTMLButtonElement;
+  const globalGrant = el('button', 'btn btn-solid approval-option approval-option-caution', () => t('Approve all requests until app restart')) as HTMLButtonElement;
+  chatGrant.type = projectGrant.type = timedGrant.type = untilRestartGrant.type = globalGrant.type = 'button';
+  const deny = el('button', 'btn btn-solid approval-deny', () => t('Deny')) as HTMLButtonElement;
   const allow = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
-  const confirmHeld=el('button','btn btn-solid is-primary',()=>t('Allow (I confirm)')) as HTMLButtonElement;
-  confirmHeld.type='button';
-  confirmHeld.dataset.ceoHeldConfirm='true';
-  confirmHeld.hidden=true;
+  allow.setAttribute('aria-describedby',status.id);
+  const openOrigin=el('button','btn btn-solid approval-option',()=>t('Open in ChatGPT')) as HTMLButtonElement;
+  openOrigin.type='button';
+  openOrigin.addEventListener('click', () => void run(api.openSessionChat(sessionId)));
+  const retryRead=el('button','btn btn-solid approval-option',()=>t('Try reading again')) as HTMLButtonElement;
+  retryRead.type='button';
+  allow.dataset.ceoHeldConfirm='true';
   deny.type = allow.type = 'button';
   actions.append(deny, allow);
-  panel.append(rescueCaption, words, actions, nativeOptions, blanket, exactRule, exactRuleStatus, status, denialReason);
+  panel.append(rescueCaption, words, actions, status, denialReason);
   let card: ApprovalCardView | null = null;
+  let rereading = false;
+  let rereadResult: ApprovalRereadResult | null = null;
+  let grantActionMessage: string | null = null;
   // One human Allow per exact card, even while the provider keeps the card mounted.
   const submittedCardIds=new Set<string>();
   const pendingNativeIds=new Set<string>();
+  const revealedManualCards=new Set<string>();
   let wordsIdentity = '';
   const say = (text: () => string): void => { status.hidden = false; ui(status, 'textContent', text); };
   const show = (next: ApprovalCardView | null): void => {
@@ -5733,52 +5770,94 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
       if (context) rescueCaption.textContent =
         `Chat de resgate, cadeira ${context.seats.join(', ')} ainda em ${context.sourceTitle} (${context.sourceSessionId.slice(0, 8)}). Somente o CEO pode transferir após a prova da primeira resposta.`;
     }).catch(() => { rescueCaption.hidden = true; });
-    const nextWordsIdentity = JSON.stringify([next.lines, next.suspiciousLine]);
+    const nextWordsIdentity = JSON.stringify([next.lines, next.suspiciousLine,next.recognized,next.surfaceKind]);
     if (wordsIdentity !== nextWordsIdentity) {
-      words.replaceChildren(...next.lines.map((text, index) =>
-        el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
+      words.replaceChildren(
+        ...(next.recognized===false?[el('mark','',()=>t('Unrecognized approval format'))]:[]),
+        ...next.lines.map((text, index) =>
+          el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
       wordsIdentity = nextWordsIdentity;
     }
     const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) ||
       next.humanConsentFiled===true ||
       next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
-    const requiresCeo=next.route==='held'||next.suspicious===true;
-    // Normal cards have exactly two action buttons; the native CEO button is
-    // inserted only for a held/suspicious card, never hidden as a third option.
-    if (requiresCeo) {
-      if (next.allow && !actions.contains(confirmHeld)) actions.replaceChildren(deny, confirmHeld);
-      if (!next.allow && actions.childElementCount !== 1) actions.replaceChildren(deny);
-    } else if (!actions.contains(allow)) actions.replaceChildren(deny, allow);
-    deny.disabled = pending;
-    allow.disabled = pending || !next.allow || requiresCeo;
-    allow.hidden = requiresCeo;
-    confirmHeld.hidden = !requiresCeo || !next.allow;
-    confirmHeld.disabled = pending || !next.allow;
-    confirmHeld.dataset.sessionId=sessionId;
-    confirmHeld.dataset.cardId=next.id;
-    exactRule.hidden = requiresCeo || next.complete !== true || !next.allow;
-    exactRule.disabled = pending || exactRule.hidden;
-    blanket.hidden = requiresCeo;
+    const sessionActionable = next.actionable !== false;
+    const suspicious=next.suspicious===true;
+    const requiresCeo=next.recognized===false||next.complete!==true||next.route==='held'||suspicious||
+      next.surfaceKind==='second-step'||
+      (next.complete===true&&!!next.nativeRequestId);
+    // The IPC projection intentionally redacts raw details. Only main owns
+    // full-text proof; renderer must not infer failure from missing raw.
+    const incomplete=next.complete!==true;
+    const disabledInChat=next.allowEnabled===false||
+      (next.allowEnabled===undefined&&!next.allow&&next.complete===true);
+    const needsHelp=incomplete || !next.allow || (requiresCeo&&!next.nativeRequestId);
+    // Every card uses the same trusted-click choices; main applies the same
+    // exact-card guards to held, suspicious and ordinary requests.
+    const requestedActions: HTMLElement[] = next.surfaceKind === 'second-step'
+      ? [deny,openOrigin]
+      : [deny,allow,chatGrant,projectGrant,timedGrant,untilRestartGrant,globalGrant,
+          openOrigin,...(needsHelp?[retryRead]:[])];
+    // Preserve real button nodes and keyboard focus on ordinary card polls.
+    if (actions.childElementCount!==requestedActions.length ||
+        requestedActions.some((node,index)=>actions.children[index]!==node))
+      actions.replaceChildren(...requestedActions);
+    deny.disabled = pending || !sessionActionable;
+    allow.disabled = pending || !sessionActionable || !next.allow || next.allowEnabled===false || next.surfaceKind==='second-step';
+    allow.hidden = next.surfaceKind === 'second-step';
+    for (const [button,choice] of [
+      [deny,'deny'],[allow,'allow-once'],[chatGrant,'chat'],[projectGrant,'project'],
+      [timedGrant,'four-hours'],[untilRestartGrant,'until-restart'],[globalGrant,'global-until-restart']
+    ] as const) {
+      button.dataset.sessionId = sessionId;
+      button.dataset.cardId = next.id;
+      button.dataset.approvalChoice = choice;
+      button.disabled = pending || !sessionActionable || (choice!=='deny' &&
+        (!next.allow || next.allowEnabled===false || next.surfaceKind==='second-step'));
+    }
     const outcome = next.answer?.outcome;
-    if (outcome === 'card_changed') say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
+    if ((outcome === 'needs-ceo' || outcome === 'not_confirmed') &&
+        !revealedManualCards.has(next.id)) {
+      revealedManualCards.add(next.id);
+      // An untrusted page click cannot be transformed into a trusted one:
+      // reveal the actual origin tab for a single human confirmation.
+      void run(api.openSessionChat(sessionId)).catch(() => undefined);
+    }
+    if (!sessionActionable) say(() => t('This chat has ended. Open it in ChatGPT to resume before deciding.'));
+    else if(next.recognized===false) say(() => t('Unrecognized approval format. Automatic approval and remembered grants are disabled. Review the full request before deciding.'));
+    else if(next.surfaceKind==='second-step') say(() => 'Esta é uma confirmação independente do ChatGPT. Abra a conversa e clique fisicamente no botão do próprio diálogo; nenhuma autorização anterior será reutilizada.');
+    else if(next.surfaceKind==='data-sharing') say(() => t('Review this request in its originating chat.'));
+    else if (disabledInChat && incomplete) say(() => t('ChatGPT disabled Allow for this plugin request, and its content could not be read completely. Open ChatGPT to review the reason or try reading again.'));
+    else if (disabledInChat) say(() => t('ChatGPT disabled Allow for this request. Open ChatGPT to review the reason.'));
+    else if (incomplete) say(() => t('Part of the request could not be read. Review the text shown on this card before choosing an action.'));
+    else if (requiresCeo&&!next.nativeRequestId) say(() => t('Review the card text before choosing an approval action.'));
+    else if (suspicious) say(() => t('Suspicious requests require a new CEO confirmation.'));
+    else if (outcome === 'card_changed') say(() => t('The approval card changed. Nothing was authorized; review the new card and click again.'));
     else if (outcome === 'already_pressed') say(() => t('This card has already received your decision. No second click was sent.'));
     else if (outcome === 'unavailable') say(() => t('ChatGPT no longer offered that choice. Nothing was pressed.'));
     else if (outcome === 'not_confirmed') say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
+    else if (outcome === 'needs-ceo' || outcome === 'waiting-second-step')
+      say(() => 'O ChatGPT pediu para confirmar na página. Não foi possível comprovar a aceitação do clique automático; confirme no navegador.');
+    else if (grantActionMessage) say(() => grantActionMessage!);
     else if (outcome === 'expired') say(() => t('The chat’s page did not take your answer in time. Nothing was pressed; open it in the browser to answer there.'));
     else if (pending) say(() => t('Your decision was recorded; waiting for ChatGPT confirmation. The same card will not be approved again.'));
-    else if (requiresCeo && !next.allow) say(() => t('ChatGPT disabled Allow on this card. Only Deny is available.'));
-    else if (requiresCeo && next.complete===false) say(() => t('Incomplete text. The CEO must check the visible excerpt and confirm in the native dialog.'));
-    else if (requiresCeo) say(() => t('Approval reserved for the CEO: check the reason and text, then confirm in the native dialog.'));
+    else if (requiresCeo) say(() => t('Review the card text before choosing an approval action.'));
     else if (next.retry?.state === 'retrying') say(() => t('Re-applying your approval ({0}/{1})…', [next.retry!.attempt, next.retry!.max]));
     else if (next.retry?.state === 'confirmed') say(() => t('Confirmed in ChatGPT'));
     else if (next.retry?.state === 'failed') say(() => t('Not confirmed: click again'));
     else if (pending) say(() => t('Sending your answer to ChatGPT…'));
     else if (next.lines.length >= 8 || next.lines.some(line => line.length >= 300) || next.lines.length === 0)
       say(() => t('Card text may be cut off. The CEO must inspect and answer this approval manually.'));
-    else if (!next.allow) say(() => t('ChatGPT does not allow it in this chat. You can only deny it.'));
     else status.hidden = true;
+    retryRead.disabled = rereading || !sessionActionable;
+    ui(retryRead, 'textContent', () => t(rereading ? 'Reading again…' : 'Try reading again'));
+    if (rereading) say(() => t('Reading again…'));
+    else if (rereadResult && rereadResult.state !== 'updated') {
+      const outcome = rereadResult;
+      say(() => approvalRereadMessage(outcome));
+    }
     denialReason.hidden = !requiresCeo;
-    denialReason.textContent=requiresCeo?`Motivo: ${next.heldReason??next.suspiciousReason??'revisão do CEO'} · conversa/cartão exatos serão mostrados na caixa nativa.`:'';
+    denialReason.textContent=requiresCeo?`Motivo: ${next.suspiciousReason??next.heldReason??'revisão do CEO'}. A escolha será vinculada a este cartão.`:'';
     void api.approvalBlanketDiagnosis(sessionId, next.id).then(reply => {
       if (!card || card.id !== next.id || !panel.isConnected || !reply.ok || !reply.data || requiresCeo) return;
       const labels: Record<string, string> = {
@@ -5790,89 +5869,47 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
       denialReason.textContent = `pediu porque: ${labels[reply.data.reason] ?? 'autorização pendente'}`;
       denialReason.hidden = false;
     }).catch(() => { denialReason.hidden = true; });
-    void api.approvalBlanket(sessionId).then(reply => {
-      const grant = reply.ok ? reply.data : null;
-      chatGrant.hidden = taskGrant.hidden = timedGrant.hidden = seatGrant.hidden = requiresCeo;
-      taskGrant.disabled = !sessions.find(row => row.id === sessionId)?.activeTurnId;
-      blanketStatus.textContent = grant ? t('Temporary approval saved. Every new card is checked again.') : '';
-    }).catch(() => { blanketStatus.textContent = t('Temporary approval storage is unavailable.'); });
   };
-  const refresh = async (): Promise<ApprovalCardView | null> =>
-    (await refreshAll()).find(next => next.id === initial.id) ?? null;
-  const answer = async (choice: 'allow' | 'deny'): Promise<void> => {
-    if (!card) return;
-    if (choice === 'allow' && card.suspicious) return;
-    const submittedId=initial.id;
-    if (submittedCardIds.has(submittedId)) return;
-    // Lock this exact card before crossing async IPC. Any intervening
-    // projection must see the lock and cannot re-enable a second click.
-    submittedCardIds.add(submittedId);
-    deny.disabled = allow.disabled = true;
-    say(() => t('Sending your answer to ChatGPT…'));
-    const reply = await api.answerApproval(sessionId, submittedId, choice).catch(() => null);
-    if (!reply?.ok || !reply.data.ok) {
-      submittedCardIds.delete(submittedId);
-      await refresh();
-      if (!card || (reply?.ok && !reply.data.ok && reply.data.error === 'card_changed'))
-        say(() => t('ChatGPT showed a different card by then. Nothing was pressed; answer the new one.'));
-      return;
-    }
-    // A DOM click is only delivery, never proof that ChatGPT accepted the answer.
-    // Keep observing the actual card: a re-render or ignored synthetic click can
-    // leave the same approval waiting, and must not be shown as completion.
-    for (let attempt = 0; attempt < 40 && panel.isConnected; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 1000));
-      const next = await refresh();
-      if (next?.id !== submittedId) return;
-      if (hostApprovalAttemptFailed(next)) return;
-      if (!next) {
-        // Absence can be a successful host answer or a stale/failed read.
-        // Never display an invented positive acknowledgement here.
-        return;
-      }
-      if (next.answer?.outcome === 'clicked') {
-        say(() => t('ChatGPT button was pressed, but the approval card is still visible. Confirm in the browser if it does not disappear.'));
-      }
-    }
-    if (panel.isConnected && card?.id === submittedId)
-      say(() => t('ChatGPT did not confirm the answer in the app. Open this chat in the browser to finish approval.'));
-  };
-  confirmHeld.addEventListener('click',event=>{if(event.isTrusted && card && card.id===confirmHeld.dataset.cardId) {
-    // The trusted preload owns consent. This listener prevents repaint/flicker during the native dialog.
-    pendingNativeIds.add(card.id);
-    confirmHeld.disabled=true;
-  }});
-  confirmHeld.addEventListener('ceo-held-result',event=>{
-    const result=(event as CustomEvent<{ok:boolean;cardId:string}>).detail;
-    const approved=result?.ok===true;
-    const id=result?.cardId;
-    if(!id)return;
-    pendingNativeIds.delete(id);
-    if(approved)submittedCardIds.add(id);
-    if(card?.id===id)show(card);
-  });
-  exactRule.addEventListener('click',()=>void(async()=>{
-    if(!card||card.suspicious)return;
-    const id=card.id;exactRule.disabled=true;
-    const result=await api.createExactApprovalRule(sessionId,id).catch(()=>null);
-    exactRuleStatus.textContent=result?.ok?t('Exact approval rule saved. You can revoke it in Settings.'):
-      t('Could not save exact approval rule. Check the command and repository scope.');
-    await refresh();
+  retryRead.addEventListener('click', () => void (async () => {
+    if (!card || rereading) return;
+    const target = card.id;
+    rereading = true;
+    rereadResult = null;
+    show(card);
+    const reply = await api.rereadApprovalCard(sessionId, target).catch(() => null);
+    const outcome: ApprovalRereadResult = reply?.ok ? reply.data :
+      { state: 'timeout', attemptedAt: Date.now() };
+    rereading = false;
+    rereadResult = outcome;
+    const latest = await refreshAll();
+    if (latest.some(item => item.id === target) && card?.id === target) show(card);
+    else if (outcome.state !== 'updated') toast(approvalRereadMessage(outcome));
   })());
-  deny.addEventListener('click', () => void answer('deny'));
-  allow.addEventListener('click', () => void answer('allow'));
-  const createGrant = async (scope: 'chat' | 'task' | 'four-hours' | 'seat', persistent = false) => {
-    const reply = await api.grantApprovalBlanket(sessionId, scope, persistent);
-    if (!reply.ok || !reply.data.ok) { blanketStatus.textContent = t('Could not save temporary approval.'); return; }
-    blanketStatus.textContent = t('Temporary approval saved. Every new card is checked again.');
-    refreshApprovalGrantsManager();
-    await refresh();
-  };
-  chatGrant.addEventListener('click', () => void createGrant('chat'));
-  taskGrant.addEventListener('click', () => void createGrant('task'));
-  timedGrant.addEventListener('click', () => void createGrant('four-hours'));
-  persistentGrant.addEventListener('click', () => void createGrant('four-hours', true));
-  seatGrant.addEventListener('click', () => void createGrant('seat'));
+  panel.addEventListener('ceo-held-pending', event => {
+    const detail=(event as CustomEvent<{cardId:string}>).detail;
+    if(!detail?.cardId||card?.id!==detail.cardId)return;
+    pendingNativeIds.add(detail.cardId);
+    say(() => t('Sending your answer to ChatGPT…'));
+    deny.disabled=allow.disabled=chatGrant.disabled=projectGrant.disabled=timedGrant.disabled=
+      untilRestartGrant.disabled=globalGrant.disabled=true;
+  });
+  const decisionButtons=[deny,allow,chatGrant,projectGrant,timedGrant,untilRestartGrant,globalGrant];
+  for(const button of decisionButtons)button.addEventListener('ceo-held-result',event=>{
+    const result=(event as CustomEvent<{ok:boolean;cardId:string;choice:string;error?:string|null;
+      remembered?:boolean;grantSaved?:boolean;grantScope?:string|null}>).detail;
+    if(!result?.cardId||card?.id!==result.cardId)return;
+    pendingNativeIds.delete(result.cardId);
+    if(result.ok)submittedCardIds.add(result.cardId);
+    grantActionMessage=result.ok
+      ? result.choice==='deny' ? 'Negativa registrada; aguardando o ChatGPT.'
+        : result.grantSaved ? 'Decisão registrada e escopo salvo; aguardando o ChatGPT.'
+          : 'Decisão registrada para este cartão; aguardando o ChatGPT.'
+      : null;
+    if(card?.id===result.cardId)show(card);
+    if(result.error)toast(approvalNativeFailureMessage(result.error));
+    if(result.grantSaved)document.dispatchEvent(new CustomEvent('chatmarks:approval-grant-changed'));
+    void refreshAll();
+  });
   show(initial);
   return { element: panel, current: () => card, show };
 }
@@ -5881,7 +5918,7 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
 let approvalGrantsRefresh: (() => void) | null = null;
 function refreshApprovalGrantsManager(): void { approvalGrantsRefresh?.(); }
 
-/** Provider cards with no uniquely attributed session still require the CEO's native consent. */
+/** Provider cards without a unique session still require the CEO's direct card click. */
 function paintUnattributedApprovalCards(host: HTMLElement): void {
   let section = document.getElementById('unattributedApprovalCards');
   if (!section) {
@@ -5917,16 +5954,38 @@ function paintUnattributedApprovalCards(host: HTMLElement): void {
             element.dataset.conversationId = conversationId;
             const words = el('div', 'approval-card-words');
             const actions = el('div', 'approval-card-actions');
-            const denial = el('button', 'btn btn-solid', () => t('Deny')) as HTMLButtonElement;
-            const confirm = el('button', 'btn btn-solid is-primary', () => t('Allow (I confirm)')) as HTMLButtonElement;
-            denial.type = confirm.type = 'button';
-            confirm.dataset.ceoHeldConfirm = 'true';
+            const denial = el('button', 'btn btn-solid approval-deny', () => t('Deny')) as HTMLButtonElement;
+            const confirm = el('button', 'btn btn-solid is-primary', () => t('Allow once')) as HTMLButtonElement;
+            const chatGrant=el('button','btn btn-solid approval-option',()=>t('Approve all in this chat')) as HTMLButtonElement;
+            const projectGrant=el('button','btn btn-solid approval-option',()=>t('Remember in this project')) as HTMLButtonElement;
+            const timedGrant=el('button','btn btn-solid approval-option',()=>t('For 4 hours')) as HTMLButtonElement;
+            const untilRestart=el('button','btn btn-solid approval-option',()=>t('Approve this action until app restart')) as HTMLButtonElement;
+            const globalGrant=el('button','btn btn-solid approval-option approval-option-caution',()=>t('Approve all requests until app restart')) as HTMLButtonElement;
+            const openOrigin=el('button','btn btn-solid approval-option',()=>t('Open in ChatGPT')) as HTMLButtonElement;
+            openOrigin.type='button';
+            openOrigin.addEventListener('click',()=>void run(api.openLink('https://chatgpt.com/c/'+conversationId,{external:true})));
+            const retryRead=el('button','btn btn-solid approval-option',()=>t('Try reading again')) as HTMLButtonElement;
+            retryRead.type='button';
+            denial.type = confirm.type = chatGrant.type = projectGrant.type = timedGrant.type =
+              untilRestart.type = globalGrant.type = 'button';
+            const choiceButtons:[[HTMLButtonElement,string],[HTMLButtonElement,string],[HTMLButtonElement,string],
+              [HTMLButtonElement,string],[HTMLButtonElement,string],[HTMLButtonElement,string],[HTMLButtonElement,string]]=[
+              [denial,'deny'],[confirm,'allow-once'],[chatGrant,'chat'],[projectGrant,'project'],
+              [timedGrant,'four-hours'],[untilRestart,'until-restart'],[globalGrant,'global-until-restart']];
+            for(const [button,choice] of choiceButtons){
+              button.dataset.approvalChoice=choice;button.dataset.conversationId=conversationId;button.dataset.cardId=card.id;
+            }
             confirm.dataset.conversationId = conversationId;
             confirm.dataset.cardId = card.id;
             const status = el('p', 'approval-card-status');
+            status.id='approval-card-reason-'+conversationId+'-'+card.id;
+            status.setAttribute('role','status');
+            confirm.setAttribute('aria-describedby',status.id);
             const pending = new Set<string>();
             const filed = new Set<string>();
             let latest = card;
+            let rereading = false;
+            let rereadResult: ApprovalRereadResult | null = null;
             let wordsIdentity = '';
             const update = (next: ApprovalCardView): void => {
               latest = next;
@@ -5940,38 +5999,60 @@ function paintUnattributedApprovalCards(host: HTMLElement): void {
                 next.humanConsentFiled === true || next.awaitingConfirmation === true ||
                 (next.answer !== null && next.answer.outcome === null);
               denial.disabled = blocked;
-              confirm.disabled = blocked || !next.allow;
-              if (next.allow) {
-                if (!actions.contains(confirm)) actions.replaceChildren(denial, confirm);
-              } else if (actions.contains(confirm)) actions.replaceChildren(denial);
-              status.textContent = blocked ? t('Your decision was recorded; waiting for ChatGPT confirmation. The same card will not be approved again.') :
-                !next.allow ? t('ChatGPT disabled Allow on this card. Only Deny is available.') :
-                t('Approval reserved for the CEO: check the reason and text, then confirm in the native dialog.');
+              const incomplete=next.complete!==true;
+              const noIdentity=!next.nativeRequestId;
+              const noAllow=!next.allow||next.allowEnabled===false||next.surfaceKind==='second-step';
+              for(const [button] of choiceButtons)button.disabled=blocked||(button!==denial&&noAllow);
+              const requestedActions: HTMLElement[]=[...choiceButtons.map(([button])=>button),openOrigin,
+                ...(incomplete||noIdentity||!next.allow?[retryRead]:[])];
+              if(actions.childElementCount!==requestedActions.length ||
+                  requestedActions.some((node,index)=>actions.children[index]!==node))
+                actions.replaceChildren(...requestedActions);
+              const disabledInChat=next.allowEnabled===false||
+                (next.allowEnabled===undefined&&!next.allow&&next.complete===true);
+              status.textContent = disabledInChat && incomplete
+                ? t('ChatGPT disabled Allow for this plugin request, and its content could not be read completely. Open ChatGPT to review the reason or try reading again.') :
+                disabledInChat ? t('ChatGPT disabled Allow for this request. Open ChatGPT to review the reason.') :
+                incomplete
+                ? t('Part of the request could not be read. Review the text shown on this card before choosing an action.') :
+                noIdentity ? t('Review the card text before choosing an approval action.') :
+                next.suspicious ? t('Suspicious requests require a new CEO confirmation.') :
+                blocked ? t('Your decision was recorded; waiting for ChatGPT confirmation. The same card will not be approved again.') :
+                t('Review the card text before choosing an approval action.');
+              retryRead.disabled = rereading;
+              ui(retryRead, 'textContent', () => t(rereading ? 'Reading again…' : 'Try reading again'));
+              if (rereading) status.textContent = t('Reading again…');
+              else if (rereadResult && rereadResult.state !== 'updated')
+                status.textContent = approvalRereadMessage(rereadResult);
             };
-            confirm.addEventListener('click', event => {
-              if (!event.isTrusted || latest.id !== confirm.dataset.cardId) return;
-              pending.add(latest.id);
+            retryRead.addEventListener('click', () => void (async () => {
+              if (rereading) return;
+              const target = latest.id;
+              rereading = true;
+              rereadResult = null;
               update(latest);
-              // Preload captures the trusted event and opens the native dialog; no renderer Allow API.
+              const reply = await api.rereadUnattributedApprovalCard(conversationId, target).catch(() => null);
+              rereading = false;
+              rereadResult = reply?.ok ? reply.data : { state: 'timeout', attemptedAt: Date.now() };
+              update(latest);
+              refresh();
+            })());
+            element.addEventListener('ceo-held-pending',event=>{
+              const detail=(event as CustomEvent<{cardId:string}>).detail;
+              if(detail?.cardId!==latest.id)return;
+              pending.add(latest.id);update(latest);
             });
-            confirm.addEventListener('ceo-held-result', event => {
-              const result = (event as CustomEvent<{ cardId: string; ok: boolean }>).detail;
-              if (result?.cardId !== card.id) return;
-              pending.delete(card.id);
-              if (result.ok) filed.add(card.id);
+            element.addEventListener('ceo-held-result', event => {
+              const result = (event as CustomEvent<{ cardId: string; ok: boolean; error?: string|null }>).detail;
+              if (result?.cardId !== latest.id) return;
+              pending.delete(latest.id);
+              if (result.ok) filed.add(latest.id);
               update(latest);
-            });
-            denial.addEventListener('click', () => {
-              if (pending.has(card.id) || filed.has(card.id)) return;
-              pending.add(card.id);
-              update(latest);
-              void api.denyUnattributedApproval(conversationId, card.id).then(reply => {
-                if (reply.ok && reply.data.ok) filed.add(card.id);
-              }).catch(() => undefined).finally(() => {
-                pending.delete(card.id);
-                update(latest);
-                refresh();
-              });
+              if (result.error) {
+                const message=approvalNativeFailureMessage(result.error);
+                status.textContent=message;
+                toast(message);
+              }
             });
             element.append(words, actions, status);
             entry = { element, update };
@@ -8008,6 +8089,20 @@ function paintDetail(followBottom = historyBefore === null): void {
   paintApprovalGrantsManager();
   paintBackgroundProcesses();
   const summary = sessions.find((s) => s.id === selectedId) ?? null;
+  const controlKey = summary?.conversationId ? `${summary.id}:${summary.conversationId}` : '';
+  if (controlKey !== computerControlLookupKey) {
+    computerControlLookupKey = controlKey;
+    computerControlView = null;
+    if (summary?.conversationId) {
+      const owner = summary.id, conversationId = summary.conversationId, generation = selectionGeneration;
+      void api.computerControlGet(owner, conversationId).then(reply => {
+        if (generation !== selectionGeneration || owner !== selectedId || controlKey !== computerControlLookupKey) return;
+        computerControlView = reply.ok ? reply.data : null;
+        paintComputerControlBadge();
+      });
+    }
+  }
+  paintComputerControlBadge();
   applyComposerSessionModel(selectedId ? `${selectedId}:${selectionGeneration}` : null, composerSessionSelection(summary) ?? null);
   const config = deps.state()?.config;
   if (config) paintContextMeter(summary, config, confirmedComposerModel());
@@ -8039,8 +8134,9 @@ function paintDetail(followBottom = historyBefore === null): void {
   }
   tempNotice.hidden = !(summary?.temporaryChat || (newChatSelected && newTemporaryChat));
   tempNotice.textContent = t('This conversation will not appear in ChatGPT history. Chat Marks keeps a local recording.');
-  $<HTMLButtonElement>('compactSession').disabled = summary?.temporaryChat === true;
-  $<HTMLButtonElement>('compactSession').title = summary?.temporaryChat ? t('Temporary chats cannot use Compact & Resume.') : '';
+  // Compact's disabled state belongs to refreshSessionControls, which combines
+  // temporary-chat, worker/block and live-job authority. Do not overwrite that
+  // projection from this unrelated detail paint.
 
   paintDeliveryControls();
   paintAgentFilter();
@@ -11020,6 +11116,10 @@ export function initChat(next: Deps): void {
   if (initialized) { deps = next; return; }
   document.addEventListener('marks:temporary-chat', () => selectTemporaryChat());
   initialized = true;
+  document.addEventListener('slots:move-result', event => {
+    const detail = (event as CustomEvent<{ ok: boolean }>).detail;
+    if (detail?.ok) void loadSessions('changed');
+  });
   window.addEventListener('jarvis:listen-state', event => {
     listeningAnswerIdentity = (event as CustomEvent<{ identity: string | null }>).detail?.identity ?? null;
     document.querySelectorAll<HTMLButtonElement>('.answer-listen').forEach(syncListenButton);
@@ -11057,6 +11157,20 @@ export function initChat(next: Deps): void {
   });
   void run(api.chatGroups()).then(state => { if (state) { chatGroups = state; paintSessions(); } });
   deps = next;
+  $('computerControlStop')?.addEventListener('click', () => {
+    const state = computerControlView;
+    if (!state || state.sessionId !== selectedId) return;
+    void api.computerControlStop(state.sessionId, state.conversationId).then(reply => {
+      if (reply.ok && reply.data) {
+        computerControlView = null; paintComputerControlBadge(); toast(t('Desktop control stopped.'));
+      } else toast(t('Could not stop desktop control.'));
+    });
+  });
+  api.onComputerControlChanged(state => {
+    if (state && state.sessionId === selectedId) computerControlView = state;
+    else if (!state && computerControlView?.sessionId === selectedId) computerControlView = null;
+    paintComputerControlBadge();
+  });
   initComposerDictation();
   const stopComposerHeightMotion = installComposerHeightMotion($('composer'));
   const stopComposerDockMotion = installComposerDockMotion($('composerDock'));
@@ -11298,6 +11412,31 @@ export function initChat(next: Deps): void {
       if (selectedId === id) { button.disabled = false; void refreshSessionControls(); }
     }
   });
+  $('continuePendingNewChatRescue').addEventListener('click', async () => {
+    const id = selectedId, button = $<HTMLButtonElement>('continuePendingNewChatRescue');
+    const destinationId = button.dataset.destinationSessionId;
+    if (!id || !destinationId || summaryActions.has(id)) return;
+    const selection = selectionGeneration;
+    summaryActions.set(id, selection);
+    button.disabled = true;
+    try {
+      // Navigate to the exact durable rescue session. Opening its existing
+      // conversation is explicit and never creates a new chat or sends again.
+      await selectChatSession(destinationId);
+      await run(api.openSessionChat(destinationId));
+    } finally {
+      if (summaryActions.get(id) === selection) summaryActions.delete(id);
+      if (selectedId === destinationId) void refreshSessionControls();
+      else if (selectedId === id) void refreshSessionControls();
+    }
+  });
+  $('resumeNewChatRescueDiscard').addEventListener('answered-rescue-discard-result', event => {
+    const detail = (event as CustomEvent<{ sourceSessionId?: string; discarded?: boolean }>).detail;
+    if (detail?.sourceSessionId !== selectedId) return;
+    if (detail.discarded) toast(t('The pending rescue was discarded. Its destination chat and history were preserved.'));
+    else toast(t('The pending rescue was not discarded. Refresh and review its current state.'));
+    void refreshSessionControls();
+  });
   for (const [buttonId, cancel] of [['compactSession', false], ['cancelCompaction', true]] as const) {
     $(buttonId).addEventListener('click', async () => {
       const id = selectedId; if (!id) return;
@@ -11311,6 +11450,27 @@ export function initChat(next: Deps): void {
     const button = $<HTMLButtonElement>('retrySessionResume'); button.disabled = true;
     try { await run(api.retrySessionResume(id)); }
     finally { button.disabled = false; if (selectedId === id) void refreshSessionControls(); }
+  });
+  $('recreateSessionResume').addEventListener('click', async () => {
+    const id = selectedId;
+    if (!id || sessions.find(row => row.id === id)?.temporaryChat) return;
+    const button = $<HTMLButtonElement>('recreateSessionResume');
+    if (button.disabled || button.hidden) return;
+    button.disabled = true;
+    try {
+      if (await run(api.resumeUnfinishedOne(id, 'recreate'))) toast(t('Opening a new chat with the saved summary'));
+    } finally {
+      if (selectedId === id) void refreshSessionControls();
+    }
+  });
+  $('projectDraftRetry').addEventListener('click', async () => {
+    const id = selectedId;
+    if (!id) return;
+    const button = $<HTMLButtonElement>('projectDraftRetry');
+    if (button.disabled) return;
+    button.disabled = true;
+    try { await run(api.retrySessionResume(id)); }
+    finally { if (selectedId === id) void refreshSessionControls(); }
   });
   // This event reports only the outcome of a native CEO decision. The actual
   // mutation is inaccessible from the renderer/AppApi and requires isTrusted.
@@ -11398,7 +11558,7 @@ export function initChat(next: Deps): void {
   let captureReason: 'unsupported' | 'wayland' | 'x11-unavailable' | null = 'x11-unavailable';
   const captureReasonLabel = () => captureReason === 'wayland' ? t('Screen capture requires Linux X11; Wayland is unsupported.') :
     captureReason === 'unsupported' ? t('Screen capture is available only on Linux X11.') :
-    t('Linux X11 capture is unavailable. Check XTest, xwd, ffmpeg and DISPLAY.');
+    t('Linux X11 capture is unavailable. Check DISPLAY, python3, xwd and ffmpeg.');
   ui($('captureScreenLabel'), 'textContent', () => t('Capture screen'));
   ui(captureButton, 'aria-label', () => t('Capture screen'));
   let captureSupportCheck = 0;
@@ -11622,6 +11782,8 @@ export function initChat(next: Deps): void {
       const known = new Set(projects.map(row => row.id));
       const project = await run(asked ? api.addProject({ chatgpt: 'later' }) : api.addProject());
       if (project) { showAddedProject(project, generation); offerChatgptProject(project, known, asked); }
+    } catch (error) {
+      toast(t(error instanceof Error ? error.message : String(error)));
     } finally { button.disabled = false; }
   };
   const addRemoteProfileFolder = async (): Promise<void> => {

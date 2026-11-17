@@ -13,10 +13,17 @@ let available = true;
 vi.mock('../src/main/secrets.js', () => ({
   getSecret: vi.fn(async (key: string) => store.get(key) ?? null),
   setSecret: vi.fn(async (key: string, value: string) => { if (!available) throw new Error('Secure storage is unavailable'); store.set(key, value); }),
+  setSecretWithFence: vi.fn(async (key: string, value: string, assertCurrent: () => void) => {
+    assertCurrent();
+    if (!available) throw new Error('Secure storage is unavailable');
+    assertCurrent();
+    store.set(key, value);
+  }),
   clearSecret: vi.fn(async (key: string) => { store.delete(key); })
 }));
 
-const { forgetSurfaceTokens, loadSurfaceTokens, rememberSurfaceTokens } = await import('../src/main/mcp/persistent-paths.js');
+const { forgetSurfaceTokens, loadSurfaceTokens, rememberSurfaceTokens,
+  loadSlotSurfaceTokens, rememberSlotSurfaceTokens } = await import('../src/main/mcp/persistent-paths.js');
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { defaultConfig, initConfigPath } = await import('../src/main/config.js');
 
@@ -29,6 +36,28 @@ it('remembers each surface token and gives back only well-formed ones', async ()
   expect(await loadSurfaceTokens()).toEqual({ core: token('a'), desktop: token('b'), plugins: token('c') });
   store.set('mcp:path:desktop', 'not a token');
   expect(await loadSurfaceTokens()).toEqual({ core: token('a'), plugins: token('c') });
+});
+
+it('F3: secondary tunnel bearer path tokens stay isolated from legacy Slot 1 and each other', async () => {
+  await rememberSurfaceTokens(urls);
+  expect(await loadSlotSurfaceTokens(2, 'work-profile')).toEqual({});
+  const slotTwo = {
+    core: `http://127.0.0.1:1/mcp/core/${token('x')}`,
+    desktop: `http://127.0.0.1:1/mcp/desktop/${token('y')}`,
+    plugins: `http://127.0.0.1:1/mcp/plugins/${token('z')}`
+  };
+  expect(await rememberSlotSurfaceTokens(2, 'work-profile', slotTwo, () => {})).toBe(true);
+  expect(await loadSlotSurfaceTokens(2, 'work-profile'))
+    .toEqual({ core: token('x'), desktop: token('y'), plugins: token('z') });
+  expect(await loadSlotSurfaceTokens(3, 'other-profile')).toEqual({});
+  expect(await loadSurfaceTokens())
+    .toEqual({ core: token('a'), desktop: token('b'), plugins: token('c') });
+  let permitted = false;
+  expect(await rememberSlotSurfaceTokens(3, 'other-profile', slotTwo, () => {
+    if (!permitted) throw new Error('revoked');
+  })).toBe(false);
+  expect(await loadSlotSurfaceTokens(3, 'other-profile')).toEqual({});
+  permitted = true;
 });
 
 it('keeps rotating when secure storage is unavailable', async () => {

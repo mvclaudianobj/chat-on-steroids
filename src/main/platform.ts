@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
-import { linuxNativeAvailable } from './computer/linux-availability.js';
+import { linuxScreenCaptureAvailable, linuxPhysicalInputAvailable } from './computer/linux-availability.js';
 import { DESKTOP_CAPABILITIES, type Capabilities, type PlatformInfo } from '../shared/types.js';
 import { parseOsRelease, resolveMarksCompatibility, type MarksCompatibility, type MarksFeature, type MarksHost } from '../shared/marks-platform-compat.js';
 
@@ -32,10 +32,16 @@ export function hostMarksCompatibility(): MarksCompatibility {
   const compatibility = resolveMarksCompatibility(host);
   // Report the actual backend state, not merely the distribution/session name.
   // Wayland keeps its more specific portal explanation from the shared policy.
-  if (host.os === 'linux' && host.session === 'x11' && !linuxNativeAvailable()) {
+  if (host.os === 'linux' && host.session === 'x11' && !linuxScreenCaptureAvailable()) {
+    compatibility['linux-screen-capture'] = {
+      ...compatibility['linux-screen-capture'], status: 'unavailable',
+      reason: 'Linux X11 screenshot capture is unavailable: an accessible X11 display, python3, xwd and ffmpeg are required.'
+    };
+  }
+  if (host.os === 'linux' && host.session === 'x11' && !linuxPhysicalInputAvailable()) {
     compatibility['linux-screen-input'] = {
       ...compatibility['linux-screen-input'], status: 'unavailable',
-      reason: 'Linux X11 screen and input are unavailable: an accessible XTest display, python3, xwd and ffmpeg are required.'
+      reason: 'Linux X11 physical input requires an accessible XTest extension, python3 and xinput for the physical Escape emergency-stop listener.'
     };
   }
   return compatibility;
@@ -62,7 +68,9 @@ export function desktopAutomationSupported(
   release?: string
 ): boolean {
   if (platform === 'win32') return true;
-  if (platform === 'linux') return linuxNativeAvailable();
+  // Linux native app control is a separate, explicit opt-in surface. This broad
+  // product flag remains false; hostMarksCompatibility probes XTest independently.
+  if (platform === 'linux') return false;
   if (platform !== 'darwin') return false;
   // An explicit cross-platform projection models a supported Mac. The real host uses its actual
   // Darwin release so Core remains available on macOS 12.0-12.2 while Desktop stays hidden.
@@ -85,7 +93,7 @@ export function hostPlatformInfo(
 
 /**
  * Keep browser screen/control portable; Electron supports text clipboard on Linux
- * even though the native mouse/keyboard automation backend is unavailable.
+ * while native X11/XTest input is separately probed and gated by the Linux opt-in.
  * Native registrars check backend availability separately; stored grants are never erased.
  */
 export function capabilitiesForPlatform(

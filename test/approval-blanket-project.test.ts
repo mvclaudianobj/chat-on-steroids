@@ -12,6 +12,7 @@ vi.mock('../src/main/projects.js', () => ({
   listProjects: vi.fn(async () => state.projectExists ? [{ id: '436fdcf5-1234-4234-8234-123456789abc', name: 'Empresa', path: '/synthetic', createdAt: 1 }] : [])
 }));
 vi.mock('../src/main/session/store.js', () => ({
+  onSessionSlotAuthorityChanged: vi.fn(() => () => undefined),
   findSessionByConversation: vi.fn(async (conversation: string) => conversation === state.conversation
     ? { id: 'session-1', conversationId: conversation, projectId: state.project, endedAt: state.ended ? 1 : null } : null),
   peekSessionApprovalIdentity: vi.fn(() => ({ conversationId: state.conversation, projectId: state.project,
@@ -38,10 +39,12 @@ describe('four-hour Company project consent', () => {
     const grant = await grantCompanyProjectBlanket(COMPANY);
     expect(grant).toMatchObject({ scope: 'project', projectId: COMPANY, persistent: true });
     expect(await approvalBlanketFor(identity)).toMatchObject({ id: grant.id });
-    expect(await authorizeApprovalBlanketOnce(ROUTINE_CARD, true, identity, () => true)).toBe(true);
+    expect(await authorizeApprovalBlanketOnce(ROUTINE_CARD, true, identity, () => true, undefined,
+      ROUTINE_CARD.join('\n'), true)).toBe(true);
     state.project = OTHER;
     expect(await approvalBlanketFor(identity)).toBeNull();
-    expect(await authorizeApprovalBlanketOnce(ROUTINE_CARD, true, identity, () => true)).toBe(false);
+    expect(await authorizeApprovalBlanketOnce(ROUTINE_CARD, true, identity, () => true, undefined,
+      ROUTINE_CARD.join('\n'), true)).toBe(false);
     state.project = COMPANY;
     resetApprovalBlanketForTests(); initApprovalBlanket(dir);
     expect(await approvalBlanketFor(identity)).toMatchObject({ id: grant.id });

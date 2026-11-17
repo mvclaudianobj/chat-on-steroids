@@ -10,9 +10,10 @@ import { isApiConversationId } from '../../shared/api-chat.js';
 import { getConfig } from '../config.js';
 import { randomUUID } from 'node:crypto';
 import { userTitle } from './title.js';
-import { readDurable, writeDurableNow, writeDurableSoon } from '../durable.js';
+import { currentAckAuthorityEpoch, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } from '../durable.js';
 import { getSession, findSessionByConversation, createSession, deleteSession, rebindSession, conversationWasSuperseded, readRecentEvents, listUsageSessions, turnHasMcpCall, questionHasMcpCall, sessionDirectoryMissing, readCompletedFinal, readLatestUserMessage, readEvents, setSessionTabAutoClosed } from './store.js';
-import { noteEditReplacement } from './edits.js';
+import { noteEditReplacement, noteEditReplacements } from './edits.js';
+import { assertSessionNotRemoving } from './removal.js';
 import { userPromptText } from '../../shared/user-prompt.js';
 import type { SessionEvent } from '../../shared/session.js';
 import { assignSessionProject, getProject, getSessionProject, localProjectPath, projectWorkspace } from '../projects.js';
@@ -38,6 +39,7 @@ import { SEND_CHECK_RETRY_MS, type SendCheckKind } from '../send-check.js';
 import { asksForImage } from './image-request.js';
 import { readyForWake } from '../worker-archive.js';
 import { promisesImmediateNextStep } from '../../shared/next-step-continue.js';
+import type { ChatSlot } from '../../shared/slots.js';
 import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
@@ -91,12 +93,16 @@ export const inputArgs = z.object({
 });
 export type InputArgs = z.infer<typeof inputArgs>;
 const entrySchema = inputArgs.extend({
+  /** Main-owned, explicitly selected account slot, durable before first Send. */
+  openingSlot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   /** A fresh-turn continue sent as an ordinary message after the app stopped the turn (`ui.rotateStopFallback`). */
   afterStop: z.literal(true).optional(),
   /** An edit of the chat's first question: its new version carries the chat's setup again. */
   editFramed: z.literal(true).optional(),
   /** This exact outbox row owns the first native send of its reserved local session. */
   opening: z.literal(true).optional(),
+  /** Fsync receipt of an automatic pre-offer rescue retirement; not a browser Send proof. */
+  autoRescueRetired: z.literal(true).optional(),
   /** An explicit retry can keep its unbound local chat instead of reserving another. */
   requestedSessionId: inputArgs.shape.sessionId.optional(),
   /** Frozen automatic routing decision. Empty means routing ran and deliberately chose none. */
@@ -145,6 +151,10 @@ const entrySchema = inputArgs.extend({
   response: z.string().max(16000).optional(),
   state: z.enum(['queued', 'browser', 'tool', 'sent', 'cancelled', 'failed', 'decision']),
   offeredAt: z.number().optional(),
+  /** Native embedded worker generation that owns this unhanded browser claim. */
+  claimBindingId: z.string().uuid().optional(),
+  /** The automation side effect completed before a claim was safely returned to the queue. */
+  automationAppliedAt: z.number().optional(),
   /** Tool-result corrections remain inside their original generation in history. */
   toolTurnId: z.string().min(1).max(256).optional(),
   sendAuthorizedAt: z.number().optional(),
@@ -166,6 +176,9 @@ const entrySchema = inputArgs.extend({
   deliveredSessionId: z.string().min(8).max(64).nullable().optional(),
   messageId: z.string().min(1).max(256).optional(),
   deliveredAt: z.number().optional(),
+  /** Only an MCP tool-input ACK carries this process-bound authority.
+   * A new process cannot reinstate the browser binding that issued it. */
+  ackAuthorityEpoch: z.string().uuid().optional(),
   stagesApplied: z.boolean().optional(),
   historyRecorded: z.boolean().optional(),
   /** Canonical message exists even when optional image assets could not be saved. */
@@ -198,6 +211,22 @@ const entrySchema = inputArgs.extend({
     toldAt: z.number().optional() }).optional()
 });
 export type InputEntry = z.infer<typeof entrySchema>;
+export interface BrowserInputClaimAuthority {
+  /** Main-process binding identity, unique to one native worker generation. */
+  bindingId: string;
+  /** Synchronous and rechecked at the durable rename boundary. */
+  isCurrent: () => boolean;
+}
+// This authority is intentionally NOT part of inputArgs (used by agents/MCP).
+// Main's native-confirmed new-chat picker admits the exact outbox id once.
+const trustedOpenings = new Map<string, ChatSlot>();
+export function authorizeOpeningSlotForNativeUi(id: string, slot: ChatSlot): void {
+  if (slot === 1) return;
+  trustedOpenings.set(id, slot);
+}
+export function revokeOpeningSlotForNativeUi(id: string): void {
+  trustedOpenings.delete(id);
+}
 
 /**
  * Which kind of automatic send a row is for the send check (#1794), or null for one a person sent,
@@ -557,10 +586,22 @@ async function load(): Promise<InputEntry[]> {
   const raw = await readDurable<unknown>(STATE, { strict: true });
   const parsed = z.array(entrySchema).safeParse(raw ?? []);
   if (!parsed.success) throw new Error('The message outbox could not be read safely');
-  entries = parsed.data;
+  // A conditional ACK may have crossed fs.rename while its native authority
+  // was revoked. A crash before the in-process rollback cannot establish that
+  // it was valid; recover its exact offered input instead of consuming it.
+  let revokedAcks = false;
+  entries = parsed.data.map(row => {
+    if (row.ackAuthorityEpoch === undefined || row.ackAuthorityEpoch === currentAckAuthorityEpoch()) return row;
+    revokedAcks = true;
+    if (row.state !== 'sent' || !row.messageId?.startsWith('input:')) {
+      return { ...row, ackAuthorityEpoch: undefined };
+    }
+    return { ...row, state: 'tool' as const, messageId: undefined, deliveredAt: undefined,
+      historyRecorded: false, ackAuthorityEpoch: undefined };
+  });
   const legacyOpeningRepair = await migrateLegacyOpeningOwners(entries);
   // One failed/deleted project must not prevent unrelated accepted work loading.
-  let openingRepair = legacyOpeningRepair;
+  let openingRepair = legacyOpeningRepair || revokedAcks;
   for (const entry of entries) if (entry.opening && !terminal(entry)) {
     try {
       await materializeOpening(entry);
@@ -586,6 +627,20 @@ async function load(): Promise<InputEntry[]> {
       else if (summary.origin) stamped.add(summary.conversationId);
       seen.add(summary.conversationId);
     }
+  }
+  const confirmedEdits = new Map<string, Array<{ messageId: string; replaced: string }>>();
+  for (const row of entries) {
+    const sessionId = row.sessionId ?? row.deliveredSessionId;
+    if (!row.edit || !row.messageId || !sessionId || !Number.isFinite(row.deliveredAt) ||
+        (row.state !== 'sent' && row.state !== 'cancelled')) continue;
+    const edits = confirmedEdits.get(sessionId) ?? [];
+    edits.push({ messageId: row.messageId, replaced: row.edit.messageId });
+    confirmedEdits.set(sessionId, edits);
+  }
+  for (const [sessionId, edits] of confirmedEdits) {
+    await noteEditReplacements(sessionId, edits, (messageId, error) =>
+      logWarn(`input: could not restore confirmed edit ${messageId} (${String(error)})`))
+      .catch((error: Error) => logWarn(`input: could not read confirmed edits for session ${sessionId} (${error.message})`));
   }
   // Durable decision receipts recover helper provenance even when recording/ACK raced
   // or this version first opens a helper recorded before origins were stamped.
@@ -808,39 +863,65 @@ export function requeueNeverOfferedResumeOpening(id: string): Promise<InputEntry
     return next;
   });
 }
-async function commit(next: InputEntry[]): Promise<void> {
+async function commit(next: InputEntry[], commitAllowed?: () => boolean | Promise<boolean>, synchronousFence = false): Promise<boolean> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
-  try { await writeDurableNow(STATE, durableRows(next)); }
+  let committed = true;
+  try {
+    if (commitAllowed) committed = await writeDurableNowIf(STATE, durableRows(next), commitAllowed, synchronousFence);
+    else await writeDurableNow(STATE, durableRows(next));
+  }
   catch (error) {
     // durable.ts retries failed generations. Never let a rejected send claim or
     // enqueue become live later behind the caller's back.
     writeDurableSoon(STATE, durableRows(entries ?? []));
     throw error;
   }
+  if (!committed) return false;
   entries = next;
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
   try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
+  return true;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
  * row is the crash tombstone: an ambiguous settings write is never replayed after a
  * later user Off. Only this live operation may replace it with the successful delivery.
  */
-async function transition(current: InputEntry[], next: InputEntry[], automated: InputEntry[], phase: 'before-send' | 'after-send'): Promise<void> {
+async function transition(current: InputEntry[], next: InputEntry[], automated: InputEntry[], phase: 'before-send' | 'after-send',
+  commitAllowed?: () => boolean | Promise<boolean>, synchronousFence = false): Promise<boolean> {
   if (automated.length) {
     if (!deliveryHooks) throw new Error('Input delivery is not ready');
     const reserved = new Map(automated.flatMap(entry => next.filter(row => sameDelivery(entry, row)).map(row => [row.id, row] as const)));
-    await commit(current.map((entry): InputEntry => {
+    const reservedCommitted = await commit(current.map((entry): InputEntry => {
       const claimed = reserved.get(entry.id);
       return claimed ? { ...claimed, state: 'failed', error: phase === 'after-send'
         ? 'Message sent, but automation was not confirmed. Check its chat settings.'
         : 'Automation was not confirmed; this message was not sent. Send again to retry.' } : entry;
-    }));
+    }), commitAllowed, synchronousFence);
+    if (!reservedCommitted) return false;
+    // Do not cross into Goal's settings ledger after the native browser generation
+    // was revoked while the reservation was being persisted.
+    if (commitAllowed && !commitAllowed()) {
+      await commit(current);
+      return false;
+    }
     for (const entry of automated) await deliveryHooks.applyAutomation(entry.conversationId!, entry.automation!, phase, entry.objective, entry.loopAfterTurn);
+    const appliedAt = Date.now();
+    const appliedNext = next.map(row => automated.some(entry => sameDelivery(entry, row))
+      ? { ...row, automationAppliedAt: appliedAt } : row);
+    const delivered = await commit(appliedNext, commitAllowed, synchronousFence);
+    if (!delivered) {
+      // The setting is already applied. Restore the unsent input without replaying
+      // that idempotent setting when the successor worker claims it.
+      await commit(current.map(row => automated.some(entry => sameDelivery(entry, row))
+        ? { ...row, automationAppliedAt: appliedAt } : row));
+      return false;
+    }
+    return true;
   }
-  await commit(next);
+  return commit(next, commitAllowed, synchronousFence);
 }
 /** Freeze the exact transport bytes with its durable claim, never the authored enqueue payload. */
 async function prepare(entry: InputEntry, suffix = ''): Promise<InputEntry> {
@@ -997,6 +1078,7 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
     existing.conversationId === entry.conversationId &&
     existing.origin?.kind !== 'worker' && existing.origin?.kind !== 'helper';
   const session = recoveredExactOwner ? existing : await createSession({ reservedId: entry.sessionId,
+    ...(entry.openingSlot ? { slot: entry.openingSlot } : {}),
     title: entry.openingTitle ?? userTitle(entry.text, authoredTextOf(entry)),
     titleSource: entry.openingTitle ? 'manual' : 'fallback',
     ...(entry.temporaryChat ? { temporaryChat: true } : {}),
@@ -1129,6 +1211,12 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
 export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner']): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
+    assertSessionNotRemoving(input.sessionId ?? input.id, 'enqueue input');
+    const authorizedSlot = trustedOpenings.get(input.id);
+    trustedOpenings.delete(input.id);
+    if (authorizedSlot && (input.sessionId !== null || input.branch || input.edit || input.temporaryChat ||
+      getConfig().ui.slots?.[authorizedSlot]?.enabled !== true))
+      throw new Error('Selected browser slot is no longer eligible for this new chat');
     if (input.stages !== undefined && JSON.stringify([input.text, ...input.stages]).length > 12000)
       throw new Error('Keep the complete plan below 12,000 characters');
     const current = await load();
@@ -1222,7 +1310,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const transportIntent = input.controlQueued ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
     const directTurn = !input.controlQueued && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
-    const entry: InputEntry = { ...input, ...(input.controlQueued ? { controlQueueParts: [{ id: input.id, text: input.text }] } : {}),
+    const entry: InputEntry = { ...input, ...(authorizedSlot ? { openingSlot: authorizedSlot } : {}), ...(input.controlQueued ? { controlQueueParts: [{ id: input.id, text: input.text }] } : {}),
       ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
@@ -1276,6 +1364,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     // A finish plan belongs to an existing session now. Publish every editable
     // checkpoint atomically; no composer text or first-send receipt owns its life.
     if (entry.mode === 'finish') next = materializeStages(next, entry);
+    assertSessionNotRemoving(input.sessionId ?? input.id, 'enqueue input');
     await commit(next);
     try { await materializeOpening(entry); }
     catch (error) {
@@ -1459,6 +1548,145 @@ export function cancelInput(id: string): Promise<boolean> {
   });
 }
 
+/**
+ * CEO's terminal rescue fence: retire the exact B outbox delivery before A's
+ * Compact fence can be released. Do not delete B or its journal/briefing;
+ * generic cancelInput removes a withdrawn opening and would destroy context.
+ * A browser whose Send was already authorized may still have sent it, so its
+ * receipt is explicitly *unconfirmed*, never treated as proof of no Send.
+ */
+export function fenceUnprovenRescueInput(id: string, proof: symbol): Promise<boolean> {
+  return serial(async () => {
+    const { STALE_RESCUE_NATIVE_PROOF } = await import('../resume-seat-transfer-proof.js');
+    if (proof !== STALE_RESCUE_NATIVE_PROOF) return false;
+    const current = await load();
+    const row = current.find(entry => entry.id === id && entry.sessionId === id && entry.opening === true);
+    if (!row) return false;
+    // Sent/failed/cancelled are already terminal. Nothing is requeued by this
+    // operation and nothing is invented about the browser's Send result.
+    if (['sent', 'failed', 'cancelled'].includes(row.state)) return true;
+    if (!['queued', 'browser'].includes(row.state)) return false;
+    await commit(current.map(entry => entry.id === id ? {
+      ...entry, state: 'cancelled' as const, cancelledByUser: true as const, owner: null,
+      pickupFailedAt: Date.now(),
+      error: 'CEO closed unproven rescue; ChatGPT delivery may already have occurred.'
+    } : entry));
+    offered.delete(id);
+    deliveryHooks?.changed();
+    return true;
+  });
+}
+
+/** Automatic stale-rescue cleanup is narrower than the CEO's uncertain-send
+ * closure: only an opening that was never offered to a browser can be retired. */
+export function retireNeverOfferedRescueInput(id: string): Promise<boolean> {
+  return serial(async () => {
+    const current = await load();
+    const row = current.find(entry => entry.id === id && entry.sessionId === id && entry.opening === true);
+    if (!row) return false;
+    // Crash between the durable outbox cancellation and the fallback ledger
+    // fsync: the exact prior automatic cancellation is replayable, but a human
+    // cancellation or a generic failed/uncertain Send is NEVER evidence.
+    if (row.state === 'cancelled' && row.cancelledByUser === true &&
+        row.autoRescueRetired === true && row.owner === null &&
+        row.offeredAt === undefined && row.sendAuthorizedAt === undefined &&
+        row.deliveredAt === undefined && !row.messageId && !row.conversationId)
+      return true;
+    if (row.state !== 'queued' || row.owner || row.offeredAt !== undefined ||
+        row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
+        row.messageId || row.conversationId || row.cancelledByUser ||
+        row.companionInputId || row.delivery || row.attachmentDelivery) return false;
+    await commit(current.map(entry => entry === row ? {
+      ...entry, state: 'cancelled' as const, cancelledByUser: true as const,
+      autoRescueRetired: true as const, owner: null, error: undefined
+    } : entry));
+    offered.delete(id);
+    deliveryHooks?.changed();
+    return true;
+  });
+}
+
+export type MigratedArchiveInputAction = { id: string; action: 'discard' | 'move' };
+
+/** Exact outbox blockers used by archiveBlocker. Reading never offers input. */
+export function pendingMigratedArchiveInputs(sessionId: string, conversationId: string): Promise<InputEntry[]> {
+  return listInputs().then(rows => rows.filter(row =>
+    (row.sessionId === sessionId || row.deliveredSessionId === sessionId ||
+      row.conversationId === conversationId) &&
+    (!['sent', 'cancelled', 'failed'].includes(row.state) ||
+      (row.state === 'sent' && row.deliveredAt === undefined) ||
+      (row.state === 'cancelled' && !!row.sendAuthorizedAt && row.deliveredAt === undefined))));
+}
+
+/**
+ * CEO-reviewed outbox migration. Under ONE serial + durable commit, each
+ * never-offered queued message retains its id/text/history; it may either
+ * become a B-owned queued input or a cancelled A-owned receipt. A claimed,
+ * authorized or already sent message NEVER moves, and unknown Send blocks
+ * family archive instead of being mislabeled as not delivered.
+ */
+export function decideMigratedArchiveInputs(sourceSessionId: string, sourceConversationId: string,
+  destinationSessionId: string | null, destinationConversationId: string | null,
+  actions: MigratedArchiveInputAction[], proof: symbol): Promise<boolean> {
+  return serial(async () => {
+    const { MIGRATED_ARCHIVE_NATIVE_PROOF } = await import('../resume-seat-transfer-proof.js');
+    if (proof !== MIGRATED_ARCHIVE_NATIVE_PROOF || actions.length > 64) return false;
+    const a = await getSession(sourceSessionId);
+    const b = destinationSessionId ? await getSession(destinationSessionId) : null;
+    if (!a || a.conversationId !== sourceConversationId || a.archivedAt ||
+        (b && (b.archivedAt || b.conversationId !== destinationConversationId ||
+          b.projectId !== a.projectId)) ||
+        (destinationSessionId && !b)) return false;
+    const current = await load();
+    const pending = current.filter(row =>
+      (row.sessionId === sourceSessionId || row.deliveredSessionId === sourceSessionId ||
+        row.conversationId === sourceConversationId) &&
+      (!['sent', 'cancelled', 'failed'].includes(row.state) ||
+        (row.state === 'sent' && row.deliveredAt === undefined) ||
+        (row.state === 'cancelled' && !!row.sendAuthorizedAt && row.deliveredAt === undefined)));
+    const chosen = new Map(actions.map(action => [action.id, action.action]));
+    if (chosen.size !== actions.length || pending.length !== chosen.size ||
+        pending.some(row => !chosen.has(row.id))) return false;
+    // Multiple commands sharing one Send or a begun page cannot be reassigned
+    // safely, even if a browser heartbeat has stopped reporting it.
+    for (const row of pending) {
+      const action = chosen.get(row.id);
+      if (!action || row.state !== 'queued' || row.owner !== null ||
+          row.offeredAt !== undefined ||
+          row.sendAuthorizedAt !== undefined || row.deliveredAt !== undefined ||
+          row.companionInputId || row.stages?.length || row.deliveryText ||
+          row.finishOwner || row.recovery || row.purpose === 'decision' ||
+          (action === 'move' && (!b || !destinationConversationId ||
+            row.state !== 'queued' || row.owner !== null ||
+            row.offeredAt !== undefined || row.branch || row.edit))) return false;
+    }
+    if (!pending.length) return true;
+    const next = current.map(row => {
+      const action = chosen.get(row.id);
+      if (!action) return row;
+      if (action === 'discard') return {
+        ...row, state: 'cancelled' as const, cancelledByUser: true as const,
+        owner: null, pickupFailedAt: Date.now(),
+        error: 'CEO discarded an unsent migrated-source outbox item.'
+      };
+      return { ...row, sessionId: destinationSessionId, deliveredSessionId: undefined,
+        conversationId: destinationConversationId, projectId: b?.projectId ?? null,
+        queuedTurn: undefined, mode: 'auto' as const, dueAt: Date.now(),
+        owner: null, offeredAt: undefined, requestedSessionId: destinationSessionId };
+    });
+    await commit(next);
+    for (const row of pending) {
+      offered.delete(row.id);
+      if (chosen.get(row.id) === 'discard') {
+        decisionWaiters.get(row.id)?.reject(new Error('goal_browser_cancelled'));
+        decisionWaiters.delete(row.id);
+      }
+    }
+    deliveryHooks?.changed();
+    return true;
+  });
+}
+
 /** Retire every delivery owned by a deleted session before deleting its metadata.
  * Tombstones survive restart, so load() cannot materialize a withdrawn opening again.
  * Browser sends with ambiguous receipts remain marked unconfirmed; they are never replayed.
@@ -1483,6 +1711,27 @@ export function cancelSessionInputs(sessionId: string): Promise<number> {
       offered.delete(id);
     }
     return owned.length;
+  });
+}
+
+/** Retire an unbound chat's opening before Remove deletes its local reservation.
+ * Unlike Cancel delivery, Remove detaches any late receipt from that reservation.
+ * Keep the admission tombstone and Send evidence: an authorized Send may have happened. */
+export function retireRemovedOpening(sessionId: string): Promise<string[]> {
+  return serial(async () => {
+    const current = await load();
+    const retired = new Set<string>();
+    const next = current.map((row): InputEntry => {
+      if (!row.opening || row.sessionId !== sessionId || row.deliveredAt !== undefined ||
+          !(row.state === 'queued' || row.state === 'browser' || (row.state === 'cancelled' && row.owner))) return row;
+      retired.add(row.id);
+      return { ...row, state: 'cancelled', cancelledByUser: true, owner: null };
+    });
+    if (retired.size) {
+      await commit(next);
+      logInfo(`session ${sessionId}: retired its pending opening before local deletion`);
+    }
+    return [...retired];
   });
 }
 
@@ -1589,6 +1838,9 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
     if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
+    // An offered automatic send must also respect a pause that arrived before Send.
+    if (slotGated(row) && automaticPauseRefusal()) return false;
+    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) return false;
     // An offered automatic send must also respect a pause that arrived before Send.
     if (slotGated(row) && automaticPauseRefusal()) return false;
     if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) return false;
@@ -2106,11 +2358,54 @@ async function completedStageBoundary(entry: InputEntry, current: InputEntry[]):
       row.dueAt <= Date.now() && ['queued', 'browser', 'tool'].includes(row.state))) return null;
   return turnId;
 }
+/** How long one operation may keep a Project's home composer to itself (shared with the bridge's resume handout). */
+const PROJECT_HOME_LEASE_MS = 3 * 60_000;
+let resumeHoldsProjectHome: (nativeProject: string) => boolean = () => false;
+/** The bridge answers for its own resume commands; an input never reads another owner's state directly. */
+export function setProjectHomeResumeProbe(probe: (nativeProject: string) => boolean): void { resumeHoldsProjectHome = probe; }
+/** The input serial queue arbitrates both opening transports before either hands work to a page. */
+const projectResumeReservations = new Map<string, { id: string; at: number }>();
+function resumeReservesProjectHome(project: string): boolean {
+  const reservation = projectResumeReservations.get(project);
+  if (!reservation) return false;
+  if (Date.now() - reservation.at < PROJECT_HOME_LEASE_MS) return true;
+  // Expired in-memory reservations cannot strand a Project after an interrupted handout.
+  projectResumeReservations.delete(project);
+  return false;
+}
+export function releaseProjectHomeResumeReservation(project: string, commandId: string): void {
+  if (projectResumeReservations.get(project)?.id === commandId) projectResumeReservations.delete(project);
+}
+/** Reserve the home against a concurrent outbox claim; a refusal leaves both attempts untouched. */
+export function reserveProjectHomeForResume(project: string, commandId: string): Promise<boolean> {
+  return serial(async () => {
+    const current = await load();
+    // The same resume keeps its one short reservation across lease persistence and page handout.
+    // Only a different owner conflicts: returning false for our own ID spent the opening clock.
+    if (resumeReservesProjectHome(project)) return projectResumeReservations.get(project)?.id === commandId;
+    if (resumeHoldsProjectHome(project) ||
+        await otherInputHoldsProjectHome(current, project, '')) return false;
+    projectResumeReservations.set(project, { id: commandId, at: Date.now() });
+    return true;
+  });
+}
+/** Another outbox new chat already claimed into this native Project's home composer and not yet bound. */
+async function otherInputHoldsProjectHome(current: InputEntry[], nativeProject: string, exceptId: string): Promise<boolean> {
+  const now = Date.now();
+  for (const row of current) {
+    if (row.id === exceptId || row.state !== 'browser' || row.conversationId || !row.projectId || row.lifetime || row.branch ||
+        row.purpose === 'decision' || row.offeredAt === undefined || now - row.offeredAt >= PROJECT_HOME_LEASE_MS) continue;
+    const link = (await getProject(row.projectId))?.chatgpt;
+    if (link?.state === 'linked' && link.id === nativeProject) return true;
+  }
+  return false;
+}
 export function pendingBrowserInputs(): Promise<Array<{ id: string; conversationId: string | null; temporaryChat?: true; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }>> {
   return serial(async () => {
     const result: Array<{ id: string; conversationId: string | null; temporaryChat?: true; recovery?: { questionId: string; stop: boolean }; silenceTurnId?: string; directTurn?: InputEntry['directTurn']; supersededConversationId?: string; lifetime?: 'temporary-planner'; project?: string; branch?: { conversationId: string; messageId: string }; edit?: { messageId: string } }> = [];
     const current = await load();
     const slotHeld = new Map<string, NonNullable<InputEntry['slotHold']>>();
+    const offeredHomes = new Set<string>();
     for (const entry of ordered(current)) {
       if (companionOf(current, entry)) continue;
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) continue;
@@ -2127,6 +2422,11 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
         const chatgptProject = !conversationId && entry.projectId && entry.purpose !== 'decision' && !entry.lifetime && !entry.branch
           ? (await getProject(entry.projectId))?.chatgpt : undefined;
         if (chatgptProject && chatgptProject.state !== 'linked' && chatgptProject.state !== 'failed') continue;
+        // A new chat opened in a linked Project types into that Project's one home composer. Wait queued
+        // (no attempt spent) while a resume or another new chat holds it; offer one per listing.
+        const homeProject = !conversationId && entry.state === 'queued' && chatgptProject?.state === 'linked' ? chatgptProject.id : null;
+        if (homeProject && (offeredHomes.has(homeProject) || resumeReservesProjectHome(homeProject) || resumeHoldsProjectHome(homeProject) ||
+            await otherInputHoldsProjectHome(current, homeProject, entry.id))) continue;
         if (entry.state === 'queued' && slotGated(entry)) {
           const refusal = automaticSendRefusal(`input:${entry.id}`, conversationId);
           noteSlotWait(entry.id, refusal);
@@ -2138,6 +2438,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
           ? await readRecentEvents(entry.sessionId, 1, { kinds: ['turn_start', 'turn_end'] }) : [];
         const silenceTurnId = entry.silenceBoundary?.turnId ?? (end?.kind === 'turn_end' && end.outcome === 'failed' &&
           end.reason === 'thinking_failed' && end.turnId && await eligibleStageEnd(entry) === end.turnId ? end.turnId : undefined);
+        if (homeProject) offeredHomes.add(homeProject);
         result.push({ id: entry.id, conversationId,
           ...(entry.temporaryChat ? { temporaryChat: true as const } : {}),
           ...(entry.recovery ? { recovery: { questionId: entry.recovery.questionId, stop: entry.silenceBoundary?.nativeBusy === true && entry.recovery.phase === 'ready' } } : {}),
@@ -2515,10 +2816,47 @@ export async function ownSentResidue(conversationId: string, now = Date.now()): 
       .map(row => ({ text: row.text, messageId: row.messageId })))
     .filter((row, index, all) => !row.messageId.startsWith('input:') && all.findIndex(other => other.messageId === row.messageId) === index);
 }
-export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false): Promise<InputEntry | null> {
+function unhandedBrowserClaim(row: InputEntry, owner: string, bindingId: string | undefined): boolean {
+  return row.state === 'browser' && row.owner === owner && row.claimBindingId === bindingId &&
+    row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && row.messageId === undefined;
+}
+
+function releaseUnhandedClaimRows(current: InputEntry[], entry: InputEntry, bindingId: string | undefined): InputEntry[] {
+  const ids = new Set([entry.id, ...(entry.companionInputId ? [entry.companionInputId] : [])]);
+  return current.map(row => {
+    if (!ids.has(row.id) || !unhandedBrowserClaim(row, entry.owner ?? '', bindingId)) return row;
+    return { ...row, state: 'queued', owner: null, offeredAt: undefined, completedTurnId: undefined,
+      claimBindingId: undefined, ...(row.id === entry.id ? { companionInputId: undefined } : {}) };
+  });
+}
+
+/** A response rejected after native rebind releases only the exact unhanded claim. */
+export function releaseUnhandedBrowserInputClaim(id: string, owner: string, bindingId: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
-    const entry = current.find((row) => row.id === id);
+    const entry = current.find(row => row.id === id && unhandedBrowserClaim(row, owner, bindingId));
+    if (!entry) return false;
+    return commit(releaseUnhandedClaimRows(current, entry, bindingId));
+  });
+}
+
+export function claimBrowserInput(id: string, owner: string, conversationId: string | null, requiresAuthorization = false,
+  authority?: BrowserInputClaimAuthority): Promise<InputEntry | null> {
+  return serial(async () => {
+    if (authority && !authority.isCurrent()) return null;
+    let current = await load();
+    let entry = current.find((row) => row.id === id);
+    // A native rebind (or app restart) invalidates a claim that never crossed
+    // the explicit Send-authorization boundary. Requeue it in this same serial
+    // transaction so the successor can claim it without racing a late rollback.
+    if (authority && entry?.state === 'browser' && entry.claimBindingId !== authority.bindingId &&
+        entry.sendAuthorizedAt === undefined && entry.deliveredAt === undefined && entry.messageId === undefined &&
+        entry.owner) {
+      const released = releaseUnhandedClaimRows(current, entry, entry.claimBindingId);
+      if (!await commit(released, authority.isCurrent)) return null;
+      current = released;
+      entry = current.find(row => row.id === id);
+    }
     if (!entry || !preparable(entry) || (entry.state === 'browser' && !requiresAuthorization) || entry.dueAt > Date.now() || !owner) return null;
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
@@ -2529,6 +2867,11 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (queuedFollowup(entry) && !completedTurnId) return null;
     if (await target(entry) !== conversationId) return null;
     if (!(await browserInputAllowed(entry))) return null;
+    if (!conversationId && entry.projectId && !entry.lifetime && !entry.branch && entry.purpose !== 'decision') {
+      const project = (await getProject(entry.projectId))?.chatgpt;
+      if (project?.state === 'linked' && (resumeReservesProjectHome(project.id) || resumeHoldsProjectHome(project.id) ||
+          await otherInputHoldsProjectHome(current, project.id, entry.id))) return null;
+    }
     if (slotGated(entry) && automaticPauseRefusal()) return null;
     if (entry.purpose === 'decision' && !decisionWaiters.has(id)) return null;
     if (entry.projectId) await projectWorkspace(entry.projectId);
@@ -2565,9 +2908,11 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
       ? finishInstruction(settings.finishLeadMinutes) : '';
     const suffix = instruction && !entry.text.includes(instruction) ? '\n\n' + instruction : '';
     let claimed: InputEntry;
+    const claimRequiresAuthorization = requiresAuthorization || entry.requiresAuthorization === true;
     const prepareClaim = (checkpoint?: InputEntry) => prepare({ ...combinedInput(entry, checkpoint), ...(checkpoint ? { companionInputId: checkpoint.id } : {}), ...(completedTurnId ? { completedTurnId } : {}),
       ...(entry.transportIntent === 'tool' ? { transportIntent: 'browser' } : {}),
-      state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(), requiresAuthorization }, suffix);
+      state: 'browser', owner, conversationId, offeredAt: entry.offeredAt ?? Date.now(),
+      requiresAuthorization: claimRequiresAuthorization, ...(authority ? { claimBindingId: authority.bindingId } : { claimBindingId: undefined }) }, suffix);
     try {
       try { claimed = await prepareClaim(companion); }
       catch (error) {
@@ -2585,13 +2930,22 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
       throw error;
     }
     if (entry.scheduled && (await getSession(entry.sessionId!))?.archivedAt) return null;
-    await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
-      state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization, completedTurnId: claimed.completedTurnId } : row),
-      entry.state === 'queued' && entry.automation && conversationId && entry.purpose !== 'decision' ? [claimed] : [], 'before-send');
+    const committed = await transition(current, current.map((row) => row === entry ? claimed : row === companion ? { ...row,
+      state: 'browser', owner, conversationId, offeredAt: claimed.offeredAt, requiresAuthorization: claimRequiresAuthorization,
+      ...(authority ? { claimBindingId: authority.bindingId } : { claimBindingId: undefined }), completedTurnId: claimed.completedTurnId } : row),
+      entry.state === 'queued' && entry.automation && !entry.automationAppliedAt && conversationId && entry.purpose !== 'decision' ? [claimed] : [],
+      'before-send', authority?.isCurrent, !!authority);
+    if (!committed) return null;
     if (!requiresAuthorization && completedTurnId && entry.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
     logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
     const withoutMention = await imageRequestWithoutMention(entry, session, companion);
+    if (authority && !authority.isCurrent()) {
+      const committedRows = await load();
+      const claimedEntry = committedRows.find(row => row.id === id && unhandedBrowserClaim(row, owner, authority.bindingId));
+      if (claimedEntry) await commit(releaseUnhandedClaimRows(committedRows, claimedEntry, authority.bindingId));
+      return null;
+    }
     if (withoutMention) logInfo(`input ${id}: asks for an image, so it goes out without the Core mention`);
     return { ...combinedInput(claimed, companion), ...selection, text: claimed.deliveryText ?? claimed.text,
       ...(withoutMention ? { coreMention: false as const } : {}) };
@@ -2725,14 +3079,28 @@ function toolInputReceipt(entry: InputEntry, sessionId: string, conversationId: 
     ? { ...entry, state: 'sent', messageId: `input:${entry.id}`, deliveredAt, historyRecorded: false } : entry;
 }
 /** Commit incoming receipt evidence before a handler decides whether user work remains. */
-export function acknowledgeToolInput(sessionId: string | null | undefined, conversationId: string | null | undefined, requestId: string | null | undefined, startedAt: number): Promise<void> {
+export function acknowledgeToolInput(sessionId: string | null | undefined, conversationId: string | null | undefined, requestId: string | null | undefined,
+  startedAt: number, commitAllowed?: () => Promise<boolean>): Promise<void> {
   return serial(async () => {
     if (!sessionId || !conversationId || !requestId || isChatBlocked(conversationId)) return;
     if ((await getSession(sessionId))?.conversationId !== conversationId) return;
     const current = await load();
-    const next = current.map(entry => toolInputReceipt(entry, sessionId, conversationId, startedAt));
+    const next = current.map(entry => {
+      const receipt = toolInputReceipt(entry, sessionId, conversationId, startedAt);
+      return commitAllowed && receipt !== entry ? { ...receipt, ackAuthorityEpoch: currentAckAuthorityEpoch() } : receipt;
+    });
     if (!next.some((entry, index) => entry !== current[index])) return;
-    await commit(next);
+    // The caller's slot may change while the serialized input transaction is
+    // loading session/queue state. Check the original authority inside this
+    // transaction immediately before the durable receipt is written.
+    if (commitAllowed && !await commitAllowed()) return;
+    if (!await commit(next, commitAllowed)) return;
+    if (commitAllowed && !await commitAllowed()) {
+      // A revocation may also arrive during the asynchronous disk write. Undo
+      // the receipt durably before returning; never retire its offer in memory.
+      await commit(current);
+      return;
+    }
     for (const entry of next) if (terminal(entry)) offered.delete(entry.id);
     await publishHistory();
   });
@@ -2816,7 +3184,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
 export function resetInputForTests(): void {
   ownSentStore = null; ownSentLoad = null; ownSentChain = Promise.resolve(); ownSentUnsaved = [];
   if (ownSentPruneTimer) { clearInterval(ownSentPruneTimer); ownSentPruneTimer = null; }
-  entries = null; chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear();
+  entries = null; chain = Promise.resolve(); offered.clear(); decisionWaiters.clear(); declinedRotations.clear(); slotWaits.clear(); projectResumeReservations.clear();
 }
 
 export async function pausedBrowserHelpers(): Promise<Array<{ id: string; sourceSessionId: string }>> {

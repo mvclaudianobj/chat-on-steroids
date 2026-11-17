@@ -221,7 +221,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Stop fallback for fresh turns | On since 2.1.49 (`ui.rotateStopFallback`; disabled while fresh turns are off). Earlier configs are turned on once (`adoptStopFallback`, marked `ui.rotateStopFallbackAdopted`), because every earlier save wrote the old default; a later off stays off. | Where ChatGPT shows only Stop at a tool result it offers no Send for the continue (`ROTATION_DECLINED`, `no-send`). After `STOP_FALLBACK_AFTER_DECLINES` (2) such declines in one turn and the usual minute, the next held result takes the fallback instead of a third continue (`stopFallbackDue`/`noteStopFallback`, once per turn): `rotation-fence.ts` arms a fence (the kernel refuses that chat's calls with `ROTATION_FENCE_REFUSAL`, nothing runs, so a Stop landing mid-call cannot repeat a call, #1662), and 500 ms later `stopSessionTurn(…, { rotation: true })` queues the native Stop without turning Goal/Loop off or cancelling Compact & Resume. The stopped end of exactly that turn lifts the fence and files `fileRotationContinueAfterStop`: a `purpose: 'rotation'`, `afterStop: true` ordinary message (no `directTurn`), which `typedAfterStop` lets through once the turn shows stopped and nothing runs. The fence lifts at the processed stopped end (which files the continue), at once when the page reports it could not send that Stop (a terminal-failure receipt) or when the person's own Stop takes the turn over (no continue follows; the pending Stop is first saved without its `rotation` mark, `withdrawStopRotation`, so a restart restores neither it nor its fence), or after the Stop's 120 s budget plus 15 s (`FENCE_MS`) without a stopped end; fences are kept in the durable store `rotation-fences` (`[{ conversationId,
 turnId, until }]`) and `restoreCommands` brings back what is left of each (`restoreRotationFences`), so a restart
 after ChatGPT took the Stop but before its stopped end still files the continue; the fresh-turn Stop
-goes out only once its fence is on disk (`armRotationFence` resolves), and not at all when it cannot be saved; a fresh-turn Stop carries `rotation: true`, so after a restart a pending one re-arms its fence for what is left of that time. With fresh turns at 0 minutes no fallback Stop is taken, even after declines. Live 2026-10-20 (VM): Stop 1 s after a result, then "continue", repeated no step (2 runs). |
+goes out only once its fence is on disk (`armRotationFence` resolves), and not at all when it cannot be saved; a fresh-turn Stop carries `rotation: true`, so after a restart a pending one re-arms its fence for what is left of that time. With fresh turns at 0 minutes no fallback Stop is taken, even after declines. The after-Stop continue stays owed until it is sent (`owed-continue.ts`, #2131): the stopped end that files it also notes the obligation, and while the chat is quiet for 45 s (any page report or tool call of that chat restarts the wait) a continue the page refused before Send is filed again, at most 4 times in all and for at most 2 hours; it ends when the continue was sent, anything else was written in the chat (the person's message, here or in ChatGPT), the chat is gone, or the person's own Stop. A running turn only postpones it. Live 2026-10-20 (VM): Stop 1 s after a result, then "continue", repeated no step (2 runs). |
 | Follow-up behavior | Join the running turn (`ui.followUp: 'steer'`; a broken value loads as that). | Codex's "Follow-up behavior". Each running turn starts the composer's delivery choice from this default (`queue` selects After this turn); a choice made in the send menu lasts for that turn. Cmd/Ctrl+Shift+Enter sends the other way (`sendComposer('auto' \| 'after-turn')`); with no running turn it is an ordinary send. |
 | Enter key | Enter sends (`ui.enterSends`, missing means true). | Codex's "Enter key behavior". With `false`, Enter adds a line in the composer and Cmd/Ctrl+Enter sends; Shift+Enter always adds a line and Cmd/Ctrl+Shift+Enter keeps sending the other way (Follow-up behavior). |
 | Code checkpoints | Off (`projects.codeCheckpoints`; missing or malformed means Off). | Settings → Workspace, Folders: “Save a checkpoint before each turn's first edit”. `checkpointBeforePatch` reads `getConfig()` in the main process at capture time (never a renderer claim), so a flip applies to the next patch without a restart. Off stops new turn checkpoints only: existing ones stay listed in Review and Restore, including its own “Before restore” undo entry, keeps working. §10. |
@@ -494,6 +494,10 @@ revivals, compaction requests and resumed-chat bootstraps receive no appended se
 A worker revival (wake) command carries the model and effort its worker was opened with
 (`commandModelSelection` → `wakeModelSelection`, vetted against the account like a resume's), so the
 page chooses them before it types (#1952; before, a wake went out on whatever ChatGPT's box held).
+While model discovery is pending, its retained catalog is display data, not a fresh denial:
+`resume-model.ts` carries the requested model/effort to native confirmation unchanged, even when
+the old list lacks that model or effort. Completed discovery retains the existing availability
+fallback, including no readable picker; no extra discovery or Send is started by this resolver.
 Unlike a new worker, a wake whose model the picker cannot confirm is still typed: the page reports
 step `model-unconfirmed` and the bridge logs which model it could not confirm. A Compact & Resume does the
 same (2026-11-01: an abandoned resume stopped its chat for good); its new chat then tries the model once more
@@ -677,6 +681,10 @@ a literal `Using X` name or an `or` list continues the exclusion instead.
 Unrelated negation does not veto an invocation. Quoted examples remain literal text; this is not
 general intent classification or semantic topic routing. The managed routing owner logs a fixed
 selection/skip reason without authored text, Skill names or paths.
+Keep the finite English/Japanese vocabulary in `shared/skill-routing.ts`: one English verb-form
+table feeds prefix, verb-leading-name and passive exclusions; Japanese name boundaries share
+one particle definition. Discuss additional languages or phrasings in an issue before extending
+these rules (the maintainer's follow-up request on #2123).
 `allow_implicit_invocation=false`, invalid policy/config, no eligible non-excluded literal identity
 and multiple remaining matches all fail to no selection. A routed choice is frozen in the durable input row as exact
 Skill id + published SKILL.md revision before delivery, including an explicit empty decision.
@@ -971,7 +979,9 @@ ordinary-tool custody but cannot invent a request plan or worker family.
 A request-owned family answers only to that request. Clients such as Codex send every tool call as a
 new request, so a later call is outside it: every refusal that would say AGENTS_BUSY (or "call spawn to
 start one") to a caller known only by its request id says AGENTS_NO_CHAT instead (`NoChatError`, a
-subclass): no ChatGPT chat identified, the run is out of reach, do not spawn again (#1841). The spawn
+subclass): no ChatGPT chat identified, the run is out of reach, do not spawn again (#1841). It also
+says that a chat open in another computer's browser is reached through that computer's Core (#2172): the
+Core of a computer whose browser does not hold the chat cannot identify it. The spawn
 reply of a request-owned prime (`primeOwnerSentence`) says the same up front and drops the "results arrive
 with later tool results" promise, and `status` from such a caller with no family refuses the same way
 instead of the empty answer that suggests spawning.
@@ -1028,7 +1038,7 @@ acknowledged revoke cannot be undone by crash.
 If that durable commit fails, the failed proposed generation is superseded by the still-published
 trust set before background retry. Session deletion durably revokes Trust before releasing Block,
 detaching the conversation or deleting the row; a failed revoke therefore leaves all prior authority intact.
-While deletion is in flight, IPC keeps a session-id tombstone and Trust checks it both before and
+While deletion is in flight, Remove keeps a shared session-id fence and Trust checks it both before and
 after its async session lookup, so a still-visible row cannot recreate permission behind deletion.
 
 ### Three lifetimes and five outcomes
@@ -1106,6 +1116,17 @@ looks empty. "Show more" continues with the project's cursor once everything loa
 never selects a chat, and a failed read is retried on the next expand.
 
 `projects.ts` owns a bounded catalog of canonical absolute local folders with stable UUIDs.
+Only a missing `state/projects.json` means an empty catalog. Invalid JSON, on-disk null or an
+unreadable file refuses catalog reads and mutations with the existing catalog error, logs the
+refusal without stored content, and leaves the file intact. Once readable again, the original
+project ids and session bindings remain usable (`test/projects.test.ts`).
+The browser's project-create projection reports `null` while this catalog is unavailable,
+not an empty/completed list. `/status` and `/project-create` pending still succeed; the companion
+skips only project-create inspection, retaining its helper/owner while unrelated repairs,
+Stop and input delivery continue. A successful later read resumes the original pending request.
+This nullable wire state requires bridge protocol 15 in both app and companion. Protocol-14
+peers are rejected by the existing 426 gate because they would treat null as a completed list
+and retire the helper; reload the matching bundled companion when updating the app.
 Adding uses the native folder selection/approved-root flow, resolves the real directory and
 deduplicates it. Session metadata owns `projectId`. Before send/use, `projectWorkspace()` and
 `getSessionProject()` re-resolve it under current roots and reject moved/unavailable folders.
@@ -1251,7 +1272,9 @@ file. Opted in are the read tools (`read`, glob expansion, `view_image`), `find`
 `localFs`, `sftpFs`, `fsForRoot`), which keeps the local errors (`ENOENT`, `EEXIST`, `EINVAL` …), the
 read limits and the walk order, never follows a link when listing or removing, writes whole files
 (temporary file + rename, mode kept, through a link to its target) and reopens a dropped SFTP session
-once. Server-side containment is `resolveRemote` in `sandbox.ts`: no `..`, a link that leaves the
+once. A raster preview in Files reads only a file whose content starts with a PNG, JPEG, GIF, WebP or AVIF signature,
+whatever its extension (libvips chooses its decoder from the content and would reach its SVG renderer, which has a
+memory-safety advisory below sharp 0.35.5); anything else is "preview unavailable" and logged with its path. Server-side containment is `resolveRemote` in `sandbox.ts`: no `..`, a link that leaves the
 folder and a dangling link are refused (OpenSSH's realpath tolerates a missing last component, so
 existence is checked with `stat` first). One patch stays inside one server folder. `find` without a
 path names an unreachable server folder under `not_searched` and searches the rest; a regex is
@@ -1311,8 +1334,11 @@ in (the `_account` cookie, null for a personal account); the catalog keeps a 16-
 of it per entry, never the id, and offers or links only entries of the last reported workspace,
 because ChatGPT opens a Project only in its own workspace. Adding a folder with Projects to choose from passes
 `chatgpt: 'later'` (no link yet) and opens `chatgpt-project-picker.ts` on the new row: New or an
-existing Project; one held by another listed project is shown disabled. Closing the choice creates
-nothing (Haz on #1757), and when the row is not drawn nothing is created either: a toast says to
+existing Project; one held by another listed project is shown disabled.
+The choices lookup must succeed before either local or SSH project addition: a failed read shows
+the existing translated error and stops the add, rather than silently requesting a new native
+Project. The menu picker likewise shows the error instead of offering stale/empty choices.
+Closing the choice creates nothing (Haz on #1757), and when the row is not drawn nothing is created either: a toast says to
 choose from the project's ⋯ menu. `linkChatgptProject` accepts only a listed id, never one another
 listed project holds, and never over `requested`/`claimed`/`creating`; it may replace a `linked`,
 `failed` or `uncertain` one. `createChatgptProjectFor(id, { replace })` (IPC `projects:chatgpt-create`
@@ -2587,6 +2613,11 @@ startup failures, ambiguous sends, provider bindings and recorded history never 
 Dismiss delivery notice is an explicit withdrawal too, including after a failed first send;
 it uses the same serialized cancellation and empty-reservation checks. Dismissing a failed
 follow-up or uncertain authorized send preserves its existing chat and delivery evidence.
+Removing an unbound desktop chat instead retires its exact pending opening in the outbox
+before deleting the local session. Unreadable metadata or a failed outbox write leaves the chat
+in place. Outbox admission checks the removal fence inside its queue, including on retries.
+The queue also fences browser claims and Send authorization; Remove detaches late receipts so they
+cannot recreate the removed reservation, without treating an authorized Send as unsent.
 
 The immutable outbox `opening` role owns first-message setup and initial null-to-provider binding;
 non-null sessionId no longer means the opening was delivered. The exact native document binds
@@ -2614,9 +2645,12 @@ also keeps Core.
 An independent default-off `ui.mentionPlugins` preference selects **Plugins instead of Core**
 for ordinary user-authored prompts COS sends; Goal/Loop and fresh-turn continues follow the
 Core mention as before, workers and recovery always select Core, and decision helpers still
-select neither. The exact Plugins app id comes
-only from this page's provider system hints and must match this installation's connector
-name, including its optional computer suffix. Missing, duplicate or foreign IDs
+select neither. The Plugins token comes only from this page's provider system hints and
+must name exactly one of this installation's proven Plugins app IDs (`connectorApps`), so a
+provider rename keeps working and a same-named different ID cannot replace it. Before any
+Plugins ID is proven, the existing exact-name match (including the optional computer suffix)
+remains available, but only after the app has supplied this installation's connector names.
+Missing, duplicate or foreign IDs
 produce no Plugins token, never a guessed or other-computer attachment; the prompt then
 keeps the Core mention (when that is on), so an account that attaches apps only on mention
 (#861) never loses its tools to a missing Plugins app. App-managed
@@ -2796,6 +2830,13 @@ happened, the page has not come back yet, or the work is no longer the current t
 assistant-error reload also logs whether the chat is still under the silence watch, since the
 automatic Continue after it only comes from that watch (#1086: a log that went quiet after the
 reload could not say which of these held).
+"No tool call recorded" is judged by `answerHasMcpCall` (silence) and `questionHasMcpCall` (the
+automatic Continue) on the turn, then on every turn that answered the same question. A question the
+app delivered itself (`injectedUserMessage`: a Goal message or an automatic Continue, or a Goal or
+Loop follow-up its page typed, which the recorder marks `automatic`) in a chat that
+already ran an exactly attributed call of its own also counts (`deliveredQuestionInWorkingChat`):
+when every turn of such a question fails before a tool call, nothing else could restart the chat
+(#2163). A question the person typed, or a chat that never ran a call, still has none.
 
 ChatGPT's own tool approval card ("Allow ChatGPT to use …?", root `data-codex-approval-surface`)
 holds a call before it is sent, so nothing reaches the app and only the user can answer it. The
@@ -2808,15 +2849,23 @@ Fiber terminal check), since the turn goes on once the person answers (#1977: 2.
 12 s and lost every answer section that followed). Its last message is not published as `final`
 meanwhile (the recorder closes a turn on a final), nor for 10 s after the card goes (`APPROVAL_SETTLE_MS`: the old final can still be on the page while the turn goes on), and the app's Stop still ends it as stopped. The chat gets one `approval-wait:` progress row (texts in
 `src/shared/approval-wait.ts`, translated by the renderer, with Open in browser) and, after 30 s, one
-stop-notice-style desktop notice whose click opens the chat in the app. The app never answers the
-card on its own, except marks-coo's opt-in Company authority below.
+stop-notice-style desktop notice whose click opens the chat in the app. The app answers only from
+an exact CEO choice, a saved CEO rule whose provider action identity and live scope still match,
+or marks-coo's separate opt-in Company authority below.
 The session list carries every waiting chat as `approval`; a catalog-only
 `session:changed` fires when a wait starts, ends, or goes stale with no poll left to say so.
+The central Approvals view (`src/renderer/approval-inbox.ts`) reads the same pending-card
+projection and refreshes on `onSessionChanged`, so newly observed cards and card removals appear
+while the view remains open. Unknown and incomplete layouts stay visible; without a provider-owned
+action identity and matching saved CEO rule they require an exact manual decision.
 
 Since 2.1.38 the person can answer it in the app. With `approval=1` the page also sends
-`approvalCard` (JSON `{ id, lines, allow }`: an id per card element, kept in a `WeakMap` while it
-stands; up to 8 lines of the card's text without its buttons and key hints, 300 characters each; and
-whether Allow once is enabled, which ChatGPT disables in a chat without external app access).
+`approvalCard` (JSON `{ id, lines, raw, complete, allow, nativeRequestId, structuredTool }`: an id per card element, kept in a
+`WeakMap` while it stands; a bounded display excerpt plus provider-observed full text and an
+explicit completeness bit, separate from line/character limits; and whether Allow once is enabled,
+which ChatGPT disables in a chat without external app access). Main uses `complete === true` as
+the sole proof that provider text was fully read; a long complete card is not treated as truncated,
+and a short incomplete card remains incomplete.
 `CLF_DOM.approvalCard()` reads it and `answerApprovalCard(node, 'deny'|'allow')` presses the button
 whose `<kbd>` hint is `Esc` (Deny) or `⏎` (Allow once), never the options menu beside Allow once
 (where "always" lives), and only while `node` is still the waiting card. The row's panel (renderer
@@ -2829,6 +2878,18 @@ the page carries each token out once and reports `approvalResult` (`clicked`, `c
 `expired`. A standing card polls at the active cadence (2 s) even in a hidden tab.
 `sessions:approvalCard { id }` gives the panel the card and the last answer's outcome.
 
+Unified approval choices are a CEO-directed target (2026-11-17), not yet a complete implementation:
+Allow once, remember for this chat, remember for this project, four hours, until app restart, and
+deny, with a single card and an audit row for every choice. Saved choices must use provider-owned
+connector/tool/action identity and local owner scope, never matching prose. Incomplete display text
+may match only with the same provider request identity and an independent MCP receipt proving the
+request, slot, setup profile and actual risk categories. Every actual risk must be covered; absent
+identity, stale owner, changed scope or revoked choice stays held. The current fluidity work extends
+project action grants and adds an in-memory until-restart action rule, both bound to structured
+action identity and slot/profile. The until-restart choice is still in the native consent dialog,
+not yet in the unified card; chat/four-hour scopes, the single-card UI and complete audit coverage
+remain pending.
+
 Chat Marks (2026-10-29): the one other filer of that same answer is marks-coo, under the CEO's
 opt-in, revocable authority in Company settings (`cooHostApproval` in company.json: `enabled`,
 `epoch`, `riskTerms`, `categories`, `audit`; off by default; enabling asks a native confirmation, IPC
@@ -2837,8 +2898,8 @@ opt-in, revocable authority in Company settings (`cooHostApproval` in company.js
 files Allow once through `requestApprovalAnswer` and `wakeApprovalConversation` only when
 `companyApprovalOwner` finds the conversation id on exactly one live admitted/running ticket (or the
 verified delegated chief binding), the complete command is recognized by the finite allowlist, its
-category is enabled (for risk operations), no CEO risk term matches the card's words, the card is not at the
-8-line/300-character bound, Allow once is enabled and no person's answer is pending. Unknown commands,
+category is enabled (for risk operations), no CEO risk term matches the card's words, the provider
+reported the card complete, Allow once is enabled and no person's answer is pending. Unknown commands,
 shell syntax, scripts, wrappers and any deletion, data loss or machine-stop operation always require CEO.
 Every `read_file` card goes to the CEO. Shell reads (`cat`/`head`/`tail`/`wc`/`grep`) are approved only when
 no path component is a symlink (`lstat` per component), the target stays inside the chat's local
@@ -3752,7 +3813,15 @@ estimated tokens and, for the seven counted days only, verified GPT-5.6/GPT-6 se
 before them, which is not zero), then the latest limit reading. The file opens with a note that
 these are local estimates, uses English column names, local times and a UTF-8 byte-order mark,
 guards text cells against spreadsheet formulas, and holds no path, chat, account or
-conversation id. Tests: `usage-export`, `renderer-usage`.
+conversation id. Before replacing an existing CSV, Linux asks through a main-process message
+box with Cancel as the default; Electron 44's GTK chooser can ignore its native overwrite flag.
+Windows/macOS keep the native save panel's confirmation. Cancelling leaves the destination unchanged.
+New Linux destinations are published without replacement through a hard link; a name taken while
+preparing the CSV asks the same question before replacement. Volumes without hard links remain
+usable: an explicit "Save here and replace any existing file?" question authorizes atomic rename.
+Publication never copies bytes into the visible destination. The staging file is cleaned up on
+success, cancellation and failure.
+Tests: `usage-export`, `usage-export-files`, `renderer-usage`.
 
 ### Other apps on this computer (#482)
 
@@ -4162,7 +4231,9 @@ the settle window for that question is its own and may end it.
 
 Native Send/Stop controls belong to the current composer's form and must be rendered outside
 transcript/extension surfaces. Hidden, inert or quoted controls grant no action; multiple Send
-buttons are ambiguous. The existing transcript observer also follows composer-side relabel/hide
+buttons are ambiguous. The locale-free Send fallback requires a nonempty draft, excludes voice/
+dictation and Stop controls, and accepts exactly one visible structural candidate, including
+while generation is active. The existing transcript observer also follows composer-side relabel/hide
 mutations so hidden tabs notice Stop transitions without waiting for a throttled timer.
 Submission observes native Send readiness and acceptance within one 30-second deadline, freezes
 the editor/text/document, and clicks once. It never substitutes synthetic Enter. Goal-token and
@@ -4182,6 +4253,27 @@ visiting unrelated versions; a display caption or denied choice cannot take that
 A visible option, an English label, a remembered release name or “Upgrade required” is not
 entitlement. Do not enumerate every model × effort or create helper tabs to compensate for an
 uncertain catalog. Exact family rules live in `shared/chat-models.ts`.
+
+Model-selection diagnostics (#2085) are observation only. `selectModelSettings` retains its boolean
+result and three-argument callers; an optional fourth callback reports bounded phase snapshots from
+existing reads (no new UI operations). Bootstrap forwards them as optional `modelSelection` on
+`command_step` with the telemetry-only `step: model-diagnostic`. The bridge validates the strict
+identity/enum-only shape in `shared/model-selection-diagnostic.ts` for the redeemed command owner.
+Unreadable reads retain the last observed pair/version. The service worker authorizes reports in
+the existing tab queue, but sends telemetry outside it: one HTTP flight and one coalesced successor
+per tab. It preserves attempt/final ordering and rechecks document, navigation and connection
+ownership before sending; slow diagnostics cannot hold a resume permit or command ACK.
+Its reply acknowledges local queuing only; ordinary progress steps retain their app acknowledgement.
+Pending phases require execution step `model`; final results may arrive later. Attempt numbers
+separate the existing announcement retry, and late pending phases cannot overwrite a final result.
+Delayed coarse `model` steps never clear a retained result or its ordering/deduplication state.
+Final failure details also travel on `model-unconfirmed`, so RPC reordering cannot lose a
+wake/resume fallback's reason. The bridge retains only the latest snapshot in memory and logs
+failures, effort substitutions, post-close changes and retry recovery once per result. A command
+timeout includes its pending phase. Telemetry never resets `stepAt`, re-arms a deadline or changes
+the existing wake/resume continuation policy. Older apps ignore the unknown telemetry step; older
+extensions keep the existing coarse progress. Captions, conversation content, React props and
+credentials are excluded. The diagnostic snapshot is not restart or Send authority.
 
 The ordinary-composer preference is a separate optional pair, `ui.defaultChatModel` and
 `ui.defaultChatReasoning`. `chat-models.ts` applies it only while the selected composer is the
@@ -4246,6 +4338,11 @@ main/thread anchors. Their `entry.turn.items` supply actual user/assistant ids, 
 per-call completion; DOM slot keys only join those exact items to the current scan. Missing ids
 do not become invented messages. Only a completed final item in a successfully completed turn
 can end it; cancellation or an unknown turn status never acknowledges unfinished tool calls.
+Bounds on a long turn limit what is reported, never the turn's own messages (#2157): at most 200 connector
+and 200 exec calls and 400 working rows (calls and interim updates share them) are read, and the rest are
+left out; the turn's user and final items are always read (up to 5,000 items, above which the turn is not
+read), so a turn with 297 calls still ends. A repeated call identity is still refused for the whole turn.
+The search-unit reader reads the interim updates inside working groups the same way the shell reader does.
 The shell's exact completed final message retains stable identity for handoff capture even
 without the classic thought-parent/timestamp tuple. The native terminal item and nonconflicting
 conversation must agree; streaming and cancelled items never gain that proof.
@@ -5245,7 +5342,14 @@ header/banner wrapper, excludes transcript/extension/hidden-kept-page links and 
 visible candidate. The link alone is not readiness: the source editor must be mounted, empty,
 idle and attachment-free before the one click. Source readiness has a bounded 60-second phase;
 the native transition then gets its own bounded 12-second phase. Destination proof requires the
-exact Project home, a connected ready editor and no displayed source turns. User interaction,
+exact Project home, a connected ready editor and no displayed source turns. ChatGPT keeps the text of a
+message sent from a Project home as that home's draft and restores it on every later load, so an empty editor
+is not the rule: an editor holding only text the app typed itself is emptied first (up to three times). That
+means a Compact & Resume brief, or the first message of an app chat (its `[[COS_CONTEXT:n]]` block), unchanged,
+optionally followed by the label of one of this installation's connector names (the mention); both are
+recognised from fingerprints kept in the page's storage (`clf-typed-briefs-v1`, 24 entries). Anything a person
+added stays and the entry fails as before (2026-11-12: every Compact & Resume in a Project failed after a chat
+had been started there through the app). User interaction,
 cancellation or a foreign route revokes the attempt; no extra tab compensates for a missing result.
 When an automatic Compact & Resume's page acks `project-entry:source-ready-timeout…` or
 `…transition-timeout…` (nothing sent), the bridge releases that attempt's destination claim
@@ -5640,6 +5744,16 @@ latest eligible stable reply with a new acceptance identity; Off retires that ob
 its pending attempt. Objective text survives Off/completion for later reuse. Repeated On → Off
 → On → Off must operate on current durable authority, not an old callback's enabled snapshot.
 Master Off clears ordinary chat overrides while keeping internal helper-role records.
+
+**Durable control publication.** `setGoalSwitchNow` and `setGoalObjectiveNow` use
+`saveGoalControl`: serialize the save, stage its snapshot outside the accepted maps, and
+publish only after `writeDurableNow` succeeds. Synchronous clear/set/restore operations fence
+pending saves; unrelated ledger changes cause rebasing. Compact & Resume retires pending
+source-switch saves and retargets pending objective saves to the replacement conversation.
+Failed or superseded saves repair disk from the current accepted projection rather than
+rolling memory back over newer changes. `test/goal-control-race.test.ts` covers delayed and
+rejected renames, supersession, movement, rebasing and corrective-write failures. This is the
+per-ledger publication boundary; master/config/secret changes remain separate ledgers (§21).
 
 Deliberate On files/rearms an obligation **only when the chat is idle**: a proven eligible final
 or an exhausted model-specific silence/failure window with no current work. Generating chats,
@@ -6264,7 +6378,43 @@ of its own but keeps the answer's one MCP request id across it. The page ends th
 and sends `turn_end` with `continued: true` when a message steered it (Stop stayed) or replaced it
 while it was unfinished (no answer yet; Stop can already be gone at that tick). Where Fiber
 answers, unfinished means no `end_turn`: interim prose alone does not make the answer finished.
-A turn that ended with its answer is never marked. Past a `continued` end, a call of that request that *started*
+A turn that ended with its answer is never marked. At a new-question boundary, exact Fiber
+terminal evidence proves completion before prose renders, unless it is a final already in the
+generation's history baseline or an approval is holding. Consumed terminals enter that baseline
+before the next generation opens, so remounting cannot complete it. Explicit failure/stop outcomes win.
+An unbound generation excludes a visible question only when DOM order or recorded question
+anchors prove it is newer; a missing own question does not make an older visible one newer.
+If a question appears after that generation opened but has no order anchor yet, its following
+fast answer stays unowned until the next observed boundary proves which generation owns it.
+An older question remounting after the generation opened does not block its answer when
+durable anchors prove that question preceded the generation's own unmounted question.
+A consolidated final belongs to the continuation open when it settled, consistently in timeline
+projection, completion lookup, finish holds and recorder/Goal completion; it cannot advance to
+a continuation that opened after that settlement. Image-only completion follows the same proven
+continued chain while the canonical image retains its first owner; a reload hint alone is insufficient.
+A promoted final cannot override its resolved turn's failed/stopped end without a recorded reopen.
+A question sent after a shared assistant
+parent settles follows a mid-turn question sent before that settlement; it is not an edit of
+that question. Saved replacement repair reads the merged canonical parent, including provider
+timestamp aliases. Missing or streaming parents cannot prove settlement. A
+parent's first terminal snapshot, or a later revision of already-final text, does not prove
+settlement order either. The canonical store records `settledAtSeq` only when an observed
+streaming message becomes final, and preserves that boundary through later revisions. Legacy
+timestamp aliases can recover it from an explicit streaming-to-final pair; a final-only legacy
+record remains unproven. Replacement inference preserves links when that order is unknown.
+An app-acknowledged
+edit records `replacesConfirmed: true` on its canonical user message, whether the ACK precedes
+or follows its native echo. Store merges retain that confirmation across sparse observations
+and restart; inferred-replacement repair cannot remove its link, even when the edited question
+was sent mid-turn. The optional field is absent in old recordings; malformed values do not
+establish confirmation. The outbox's durable edit receipt restores confirmation after restart,
+including when history was recorded before the native echo. Recovery groups receipts by session
+and scans each affected history once. Pending native echoes retain their edit hints; a failed
+receipt does not block its peers. Confirmation changes only replacement metadata on the current
+user record inside the session write queue, preserving native content revisions queued after
+the recovery read. Delivered-history projection writes the same confirmed link
+without depending on the process-local edit cache. No extension wire format changes.
+Past a `continued` end, a call of that request that *started*
 after the end is filed under the turn that began then, and the request's ownership moves there
 (`continuedRequestTurn` in `shared/chronology.ts`, live in `recordToolCall` and in the rebuild);
 a late result of a call that started before the end stays with the earlier turn (`turnOpenAt`).
@@ -6393,11 +6543,44 @@ come from `renderer/shortcuts.ts`: ⌘ on macOS, the localized Ctrl ("Strg") els
 they are open) press the sidebar's buttons (`renderer/app-shortcuts.ts`), except inside the terminal, the
 file editor or an open dialog; the buttons' tooltips name them.
 
+Chart enrichment uses `shared/markdown-code.ts::markdownCodeRanges` to keep fenced,
+indented and multiline inline code literal. Inline tick matching stays within Marked's
+block boundaries and indexes exact-width tick runs instead of rescanning unmatched suffixes.
+Ranges retain original UTF-16 offsets across LF/CRLF. Fence closing strips only the opening
+quote container; literal list/quote markers inside code cannot close the fence. Lazy list
+continuations retain their indentation baseline until a blank or interrupting block boundary.
+
 Captured ChatGPT HTML passes a strict allowlist; authored plain text stays text. Provider
 citation ranges use Unicode code points and map to UTF-16 before slicing. Exact uploaded-file
 names render as plain chips; unresolved file citations do not gain invented local links.
 Plain text leaving the timeline (Markdown export, search index and snippets, turn notifications and `modelFacingText` for Goal/Loop and completed answers) passes `providerEntitiesAsMarkdown` first: the raw text's private-use entities (U+E200 name U+E202 field … U+E201) become `[label](address)` for `url` and are dropped otherwise, so a link card never reads as "urlLabelhttps://…".
+DIL table/button completion (`shared/dil-tables.ts`) preserves code examples before matching
+drawn tables in order. `shared/markdown-code.ts::markdownCodeRanges` keeps fenced (including
+nested/unclosed), indented and multiline inline code literal, so examples cannot consume a
+drawing or lose button labels. Inline ticks never join separate Markdown blocks; Marked's
+block-only lexer supplies boundaries without draining its inline queue. Exact-width matching
+is linear, retaining original CRLF/UTF-16 offsets. Fence detection checks original indentation
+before stripping container prefixes; closing strips only the opening quote container. Lazy
+list continuations retain their baseline, and restored table rows keep the header's indentation.
+Answer actions, direct answer export and `/copy` share `shared/markdown-export.ts::completedTurnIds`:
+a later-sequence `turn_start` revokes completion until that same turn ends as `completed` again.
+Boundary sequence numbers, not display order, decide this even when chronology regroups the starts. Older
+completed turns and final messages recorded outside a turn remain available; whole-chat export is unchanged.
+Copy and Markdown/HTML export read overflow for both the answer text and its recorded drawing
+through `session/markdown-export.ts::fullText` before filling DIL table rows. Recovery is serialized
+across copy/export/preview calls so only one item owns large asset buffers at a time; rejection
+releases the next item. Only a recovered drawing whose UTF-16 length matches its recorded `chars`
+and whose UTF-8 re-encoding exactly matches the stored bytes is marked complete.
+An absent, unreadable, oversized, length-mismatched or invalid-UTF-8 drawing keeps its
+truncated flag, is not used as evidence of a whole table, and logs why without content or identity. Drawing
+reads use `readAsset`'s bounded byte path, up to four UTF-8 bytes per supported overflow character
+(32 MiB, including legacy assets above today's write cap). Saved fields and renderer bounds stay unchanged.
 A whole chat as one HTML page is built by `shared/html-export.ts` `transcriptHtml` and only through Share's preview (`sessions:sharePage`, §9): what a person wrote is escaped plain text; answers are Markdown drawn with raw HTML escaped (a block keeps its lines), a picture becomes a link to it and only http(s)/mailto links stay links. The page has inline styles only and a `default-src 'none'` policy, so it runs no script and loads nothing. Its title and texts always pass `redactSecretText`; with `hide`, also `redactPersonalText` (email addresses, the user name in home-folder paths). Every "[redacted]" then shows as one `.hidden` mark in the interface language, never inside a link or attribute; `hiddenCount` counts them. The Markdown export stays exact.
+Answer copy, Markdown transcript and shared HTML use `shared/markdown-export.ts::trimMarkdown`
+to remove surrounding blank lines without stripping first-line code indentation. User-message
+whitespace handling is unchanged.
+Multi-message answers insert an empty HTML comment before a later message's indented code,
+closing the previous list/paragraph; ordinary messages retain their blank-line separator.
 An assistant message may carry `references`: the sources behind its inline
 `:chatgpt-content-reference{index="N"}` citations. `extension/fiber.js` `citedSources` reads
 them from each citation pill's own props (the list its hover card pages through, plus the reply
@@ -7337,22 +7520,33 @@ process once and retains an explicit access error; ordinary network retry remain
 
 ### Native Desktop
 
-Native physical mouse/keyboard Desktop control is available only on Windows and supported macOS.
-Linux instead offers separately opted-in, semantic AT-SPI `linux_act` input:
-`click` and `set_value` of fresh, chat-owned accessibility refs only, never
-unrestricted pointer/keyboard input or a physical-input fallback.
+Linux Desktop is separately opted-in with `ui.linuxDesktopEnabled` and live Screen/Control
+capabilities. `linux_observe` exposes app/window/display inventory, fresh AT-SPI snapshots,
+and display-0 screenshots. Wayland screenshots use the GNOME portal and may require a person
+to approve its prompt; denial/timeout is not automatically retried. X11 screenshots can
+provide frames for physical actions. `linux_act` supports semantic click/set_value on fresh
+chat-owned refs and typed physical actions (move, click, double-click, scroll, drag,
+brush_stroke, keypress, type and sequence) through X11/XTest. Physical actions require a fresh
+single-use frame and exact active chat lease; Safe mode additionally requires ownership of
+the exact launched window/process incarnation. `linux_open` launches allowlisted GIMP in
+Safe mode and a validated desktop app ID in Complete mode. The physical backend refuses
+Wayland: the screenshot portal is not a RemoteDesktop input session and there is no XTest
+fallback. Physical Escape×3 is available only on X11 when the xinput listener starts; it
+counts three physical Escape presses within one second and ignores synthetic XTEST events.
+Preserve Stop/revocation/emergency fences, single-use frames/refs and per-chat ownership.
 Windows uses the bounded PowerShell/Win32/
 UIA helper; macOS uses Swift ScreenCaptureKit/AX/CGEvent through an architecture-matched N-API
 addon on an Electron worker. The packaged Electron app is the macOS permission subject; a
 standalone CLI probe does not prove Screen Recording/Accessibility permission for the app.
 
-**GNOME Wayland read-only display screenshots (Linux staged integration, part 2).** A separate,
+**Linux Desktop screenshot and observation.** A separate,
 default-off `ui.linuxDesktopEnabled` setting is saved by `config.ts`, projected through
 `shared/types.ts`, edited through Settings/IPC and treated as wider access in settings imports.
-Neither browser permission nor native Control permission enables it. `linux_observe` has only
-`what:'screenshot',display:0` in this stage; a nonzero display is rejected even
-on an internal direct call. It has no window inventory, accessibility refs, clicks, typing
-or coordinates. Its registrar requires live `screen` capability and the Linux opt-in before
+Neither browser permission nor native Control permission enables it. `linux_observe` admits
+apps/windows/displays, one-window AT-SPI snapshots and `what:'screenshot',display:0`; a nonzero
+display is rejected even on an internal direct call. The Wayland portal route is screenshot
+only and does not create a physical-input frame. The X11 route can capture a frame for
+physical actions. Its registrar requires live `screen` capability and Linux opt-in before
 and after backend waits, image decoding and portal consent; a revoked grant emits no image.
 The checked `agent-desktop` 1.0.2 subprocess adapter (`linux-screenshot-backend.ts`)
 admits only `version` and `screenshot`, never uses a shell, bounds output and validates
@@ -7368,20 +7562,22 @@ MCP surface exposure so a removed tool is not retained in model-facing discovery
 the backend command boundary, malformed PNG, opt-in and Screen revocation mid-capture, Settings
 consent and twelve locale catalogs.
 
-**Native Linux semantic control (part 3, dependent on part 2).** `linux_observe`
-also admits window/app/display inventories and a semantic accessibility snapshot
-of one identified nonbrowser window. Snapshot references are scoped to a proven
-profile, session and conversation (32 owners maximum, 120-second expiry).
-Unattributed observations may have ephemeral private snapshots but cannot act.
-`linux_act` supports **only** click and set_value of previously observed,
-snapshot-scoped refs: it rejects stale/foreign refs, browsers, changed owners,
-ambiguous process incarnations and revoked Control/Read-only permission.
+**Native Linux control.** Semantic accessibility snapshots and physical X11/XTest input
+share the proven profile/session/conversation owner (32 owners maximum, 120-second ref
+expiry). Unattributed observations cannot act. `linux_act` supports click/set_value on fresh
+refs and typed physical actions against a fresh, single-use X11 frame; it rejects stale or
+foreign refs/frames, browsers, changed owners, ambiguous process incarnations and revoked
+Control/Read-only permission. Safe mode requires exact window ownership; Complete mode stays
+scoped to the selected chat and its explicit native confirmation.
 CoS's own windows are excluded by its main process PID and recognized app IDs
 (including the packaged `com.chatonsteroids.app.desktop`), even in other app
 instances, to prevent a chat from clicking its own Desktop Ask or Settings.
 It rechecks the exact app identity and grant after any per-chat Desktop Ask
 approval, consumes refs after any attempted action and never falls back to a
-physical pointer, keyboard, coordinate command or automatic action retry.
+unowned pointer, keyboard, coordinate command or automatic action retry. Physical X11
+actions are serialized and return delivered/refused/unknown receipts; unknown delivery
+requires a fresh observation and is never automatically replayed. Escape×3 is X11-only,
+not a Wayland portal feature.
 The command adapter remains pinned to agent-desktop 1.0.2, never uses a shell,
 and only publishes bounded backend error codes. Tests cover those ownership
 and revocation gates as well as legacy Windows/macOS Desktop Ask behavior.
@@ -7655,6 +7851,15 @@ with other suites' native windows or input; its assertions remain unchanged. `vi
 forces Node, bounded hooks/tests, `CLF_BRIDGE_PORTS=0`
 and test-only `CLF_EVIDENCE_MS=1500`; never let tests contact the installed production bridge.
 Opt-in live plugin/macOS probes are separate evidence, not implied by the ordinary suite.
+
+The UI runner stops its check's POSIX process group or Windows process tree on timeout.
+It waits at most two seconds for `close` after requesting termination, then releases the
+check's pipes and continues. Each terminal attempt gets a fresh disposable directory;
+the runner removes it after close. Direct invocation uses the same temporary directory
+lifetime: launch Electron, wait for it to exit, then remove the directory. Interrupted
+leftovers are ignored, not scanned or pruned.
+The terminal screenshot and result JSON keep their usual artifact paths.
+
 Pull-request CI (`ci.yml`, since 2026-10-31) runs the same checks in parallel jobs rather than
 `verify:ci` per OS (release builds still run `verify:ci`): one Linux job for privacy and the
 typecheck; the notices check (it reads each OS's own optional native packages) in each OS's first shard; the unit tests in shards (`vitest run --shard=i/n`: Windows 3, macOS 2, Linux 2; macOS
@@ -7868,10 +8073,12 @@ shared-tree change may already have addressed them.
   and phase rather than ordinary-turn idleness. Suspended-tab repair retains its separate
   existing action checks.
   Keep their operation-specific authority current through the browser action boundary.
-- **Goal publication:** explicit switch writes serialize, but mutate shared memory before
-  the awaited durable write; synchronous clear/move paths and objective/reply mutations do not
-  all share the same semantic transaction. Intent is durable commit before visible state, with
-  rollback unable to overwrite a newer accepted change.
+- **Goal reply publication:** reply-obligation mutations such as `acceptGoalReplyNow` still
+  change the shared reply map before their durable write. A refused save puts back only that
+  chat's own row (and rows it pruned), never the whole map, and an acceptance re-checks the
+  chat's sequence after its asynchronous eligibility reads, so an older one cannot replace a
+  newer reply (#2144). They still do not use the staged switch/objective control boundary in
+  §17; publishing only after the durable write needs its own semantic transaction review.
 - **Goal cross-ledger controls:** master/config/secret changes still cross separate ledgers.
   Attempt invalidation now preserves debt, but these remaining controls still need one durable
   semantic transaction and effective current-setting enforcement.

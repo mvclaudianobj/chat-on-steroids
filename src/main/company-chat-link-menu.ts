@@ -5,12 +5,15 @@ import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './marks
 import { COMPANY_ROLES, companyChiefSchema, type CompanySnapshot } from '../shared/company.js';
 import { getCompany, mutateCompany } from './company-store.js';
 import { getSession } from './session/store.js';
+import { companyChatLinkEligibility } from './company-chat-link-eligibility.js';
 import { mainText } from './main-texts.js';
 import { requireMarksFeature } from './platform.js';
 
 export type CompanyChatLinkView = {
   sessionId: string;
+  selectedTitle: string | null;
   eligible: boolean;
+  unavailableReason?: 'ended-without-conversation';
   principals: Array<{ id: string; label: string; kind: 'seat' | 'role'; occupantSessionId: string | null; occupantTitle: string | null }>;
   currentPrincipals: string[];
 };
@@ -19,10 +22,6 @@ const requestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('link'), sessionId: z.string().min(8).max(64), principal: companyChiefSchema }).strict(),
   z.object({ action: z.literal('unlink'), sessionId: z.string().min(8).max(64), principal: companyChiefSchema }).strict()
 ]);
-const eligibleSession = (session: Awaited<ReturnType<typeof getSession>>): boolean =>
-  !!session && !session.archivedAt &&
-  session.origin?.kind !== 'worker' && session.origin?.kind !== 'helper' && !!session.conversationId;
-
 function ownerOf(snapshot: CompanySnapshot, principal: string): string | null {
   return snapshot.company.seats.includes(principal)
     ? snapshot.confirmedChatBindings[principal]?.sessionId ?? snapshot.chatBindings[principal] ?? null
@@ -30,13 +29,21 @@ function ownerOf(snapshot: CompanySnapshot, principal: string): string | null {
 }
 async function readView(sessionId: string): Promise<CompanyChatLinkView> {
   const [company, selected] = await Promise.all([getCompany(), getSession(sessionId)]);
-  const eligible = !company.demo && eligibleSession(selected);
+  const eligibility = companyChatLinkEligibility(selected);
+  const eligible = !company.demo && eligibility === 'eligible';
   const ids = [...company.company.seats, ...COMPANY_ROLES];
   const owners = await Promise.all(ids.map(principal => ownerOf(company, principal)).map(id => id ? getSession(id) : Promise.resolve(null)));
-  return { sessionId, eligible, currentPrincipals: ids.filter(id => ownerOf(company, id) === sessionId),
-    principals: ids.map((id, index) => ({ id, label: company.company.seats.includes(id) ? id : id.replace(/^marks-/, '').toUpperCase(),
+  return { sessionId, selectedTitle: selected?.title ?? null, eligible,
+    ...(company.demo || eligibility !== 'ended-without-conversation' ? {} :
+      { unavailableReason: eligibility }),
+    currentPrincipals: ids.filter(id => ownerOf(company, id) === sessionId),
+    principals: ids.map((id, index) => {
+      const seat = company.company.seats.includes(id);
+      const alias = seat ? company.company.seatAliases[id] : company.company.roleAliases[id];
+      return { id, label: alias || (seat ? id : id.replace(/^marks-/, '').toUpperCase()),
       kind: (company.company.seats.includes(id) ? 'seat' : 'role') as 'seat' | 'role',
-      occupantSessionId: ownerOf(company, id), occupantTitle: owners[index]?.title ?? null })) };
+      occupantSessionId: ownerOf(company, id), occupantTitle: owners[index]?.title ?? null };
+    }) };
 }
 const serializedBindings = (snapshot: CompanySnapshot): string => JSON.stringify({
   chatBindings: snapshot.chatBindings, confirmedChatBindings: snapshot.confirmedChatBindings
@@ -66,7 +73,11 @@ export function registerCompanyChatLinkMenuIpc(getWindow: () => BrowserWindow | 
       requireMarksFeature('company');
       requireMarkspanelAccess();
       const [before, selected] = await Promise.all([getCompany(), getSession(request.sessionId)]);
-      if (before.demo || !eligibleSession(selected)) throw new Error('Chat cannot be linked to Company');
+      const eligibility = companyChatLinkEligibility(selected);
+      if (before.demo || eligibility !== 'eligible') throw new Error(
+        eligibility === 'ended-without-conversation' && !before.demo
+          ? mainText('This chat has ended without a linked conversation. Send a message to reopen it before linking.')
+          : 'Chat cannot be linked to Company');
       const principal = request.principal;
       if (!before.company.seats.includes(principal) && !before.company.roles.includes(principal as typeof COMPANY_ROLES[number]))
         throw new Error('Company principal is no longer configured');
@@ -84,7 +95,8 @@ export function registerCompanyChatLinkMenuIpc(getWindow: () => BrowserWindow | 
       const isReplacement = request.action === 'link' && !!ownerId && ownerId !== request.sessionId;
       const actionName = request.action === 'unlink' ? mainText('Unlink chat') :
         isReplacement ? mainText('Confirm replacement') : mainText('Link chat');
-      const detail = `${mainText('Company seat or role')}: ${principal}\n${mainText('Currently linked chat')}: ${previous?.title ?? '—'} (${ownerId ?? '—'})\n${mainText('Link chat')}: ${selected!.title} (${selected!.id})\n\n${mainText('This decision grants no permission for risky commands; risks stay with the CEO.')}`;
+      const label = before.company.seatAliases[principal] ?? before.company.roleAliases[principal];
+      const detail = `${mainText('Company seat or role')}: ${label ? `${label} (${principal})` : principal}\n${mainText('Currently linked chat')}: ${previous?.title ?? '—'} (${ownerId ?? '—'})\n${mainText('Chat to link')}: ${selected!.title} (${selected!.id})\n\n${mainText('This decision grants no permission for risky commands; risks stay with the CEO.')}`;
       const result = await dialog.showMessageBox(window, {
         type: 'warning', title: mainText('Confirm Company chat links'),
         message: actionName, detail,
@@ -95,7 +107,8 @@ export function registerCompanyChatLinkMenuIpc(getWindow: () => BrowserWindow | 
       assertAuthorized();
       const now = await getSession(request.sessionId);
       assertAuthorized();
-      if (!eligibleSession(now) || now!.conversationId !== selected!.conversationId) throw new Error('Chat changed during confirmation');
+      if (companyChatLinkEligibility(now) !== 'eligible' || now!.conversationId !== selected!.conversationId)
+        throw new Error('Chat changed during confirmation');
       // The atomic store mutation checks the exact binding snapshot from before native consent.
       await mutateCompany('chatLinkMenu', {
         operation: request.action, principal, sessionId: selected!.id,

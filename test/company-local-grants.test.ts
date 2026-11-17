@@ -54,6 +54,30 @@ it('authorizes one task without persistence, then durable exact-worker scope wit
   expect((await readLocalCompanyGrants()).audit.map(event => event.action)).toEqual(['authorize', 'revoke']);
 });
 
+it('coalesces concurrent revocations of one UUID and writes one audited denial', async () => {
+  const proof = { local: true as const, verified: true as const, subject: worker };
+  const granted = await decide({ mode: 'agent', scope: 'company-local-read', subject: worker,
+    attestation: proof, consent: true, requestId: req });
+  const [one, two] = await Promise.all([
+    revokeLocalCompanyGrant(granted.id!), revokeLocalCompanyGrant(granted.id!)
+  ]);
+  expect([one, two]).toEqual([true, true]);
+  const ledger = await readLocalCompanyGrants();
+  expect(ledger.audit.filter(row => row.action === 'revoke' && row.reason === granted.id)).toHaveLength(1);
+  expect(ledger.grants).toEqual([]);
+  expect(await verifyLocalCompanyGrant(proof, 'company-local-read')).toBe(false);
+  expect(await revokeLocalCompanyGrant(granted.id!)).toBe(false);
+});
+
+it('answers deterministically for an unknown but valid grant UUID without writing audit', async () => {
+  const unknown = '77777777-7777-4777-8777-777777777777';
+  expect(await Promise.all([revokeLocalCompanyGrant(unknown), revokeLocalCompanyGrant(unknown)]))
+    .toEqual([false, false]);
+  const ledger = await readLocalCompanyGrants();
+  expect(ledger.audit).toEqual([]);
+  expect(ledger.grants).toEqual([]);
+});
+
 it('expands COO only through verified explicit consent, and never removes host approval text', async () => {
   const proof = { local: true as const, verified: true as const, subject: coo };
   const result = await decide({ mode: 'coo', scope: 'company-local-read', subject: coo,

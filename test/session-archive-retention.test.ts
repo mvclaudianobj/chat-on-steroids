@@ -5,7 +5,8 @@ vi.mock('../src/main/bridge.js', () => ({ sessionInputActivity: () => ({ possibl
 vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({ demo: true, delegation: { binding: null }, requests: [] }) }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: {} }) }));
 vi.mock('../src/main/session/input.js', () => ({ listInputs: async () => [] }));
-vi.mock('../src/main/session/store.js', () => ({ indexedSessions: async () => [], getSession: async () => null }));
+vi.mock('../src/main/session/store.js', () => ({ indexedSessions: async () => [], getSession: async () => null,
+  onSessionSlotAuthorityChanged: vi.fn(() => () => undefined) }));
 import { eligibleArchivedSession, sweepArchivedSessions } from '../src/main/session/archive-retention.js';
 import type { SessionSummary } from '../src/shared/session.js';
 

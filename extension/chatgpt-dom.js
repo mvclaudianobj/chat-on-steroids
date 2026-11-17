@@ -217,6 +217,10 @@ var CLF_DOM = (() => {
   const OWN_SURFACES = '.clf-stream, .clf-stage, .clf-composer, .clf-boot, [data-clf-user-text]';
   // ChatGPT's tool approval card, as of 2026-10-06. See approvalWaiting().
   const APPROVAL_CARD = '[data-codex-approval-surface="true"]';
+  const DATA_SHARING_COPY = /(?:the data (?:being )?shared includes|data to be shared includes|information to be shared includes|the following data will be shared|dados (?:que ser[aã]o )?compartilhados incluem|informações (?:que ser[aã]o )?compartilhadas incluem|os seguintes dados ser[aã]o compartilhados)/i;
+  const APPROVAL_CONTEXT_COPY = /(?:tool approval|approval request|tool call|allow chatgpt|permission request|approval required|aprova[cç][aã]o de ferramenta|solicita[cç][aã]o de permiss[aã]o|permitir que o chatgpt|compartilhamento de dados|data being shared)/i;
+  const APPROVAL_ALLOW_LABEL = /^(?:allow(?: once)?|approve(?: once)?|confirm|confirm once|share(?: data)?|continue|permitir(?: uma vez)?|autorizar|confirmar|compartilhar(?: dados)?|continuar)$/i;
+  const APPROVAL_DENY_LABEL = /^(?:deny|reject|cancel|don't share|do not share|negar|rejeitar|cancelar|n[aã]o compartilhar)$/i;
 
   /**
    * Removes this extension's own rendered surfaces from a clone, in place.
@@ -960,15 +964,81 @@ var CLF_DOM = (() => {
    * person can answer it. Measured on the live page on 2026-10-06 (German UI): the card root
    * carries `data-codex-approval-surface="true"` and holds the Deny and Allow once buttons, while
    * the composer shows voice rather than stop. No label is read, so every language counts. A
-   * card on a kept (undisplayed) page, or one without an enabled button, is not waiting.
+   * card on a kept (undisplayed) page is not waiting. Disabled-only and unfamiliar
+   * layouts are still reported: absence of a recognized button is not absence of a card.
    */
   function approvalWaiting() {
-    return safe(() => waitingApprovalCards().length > 0, false);
+    return safe(() => waitingApprovalCards().some(card =>
+      [...card.querySelectorAll('button')].some(button => !button.disabled && button.getAttribute('aria-disabled') !== 'true')),
+    false);
+  }
+
+  function approvalSurfaceText(node) {
+    return (node?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 4000);
+  }
+
+  function isDataSharingApproval(node) {
+    return DATA_SHARING_COPY.test(approvalSurfaceText(node));
+  }
+
+  function isApprovalContextNode(node) {
+    return !!node && (node.matches?.(APPROVAL_CARD) || isDataSharingApproval(node) ||
+      APPROVAL_CONTEXT_COPY.test(approvalSurfaceText(node)));
+  }
+
+  function approvalDialogNodes() {
+    return [...document.querySelectorAll('[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]')]
+      .filter(node => node.isConnected && !onKeptPage(node) && !node.closest(OWN_SURFACES) &&
+        node.getClientRects().length > 0 && isApprovalContextNode(node));
+  }
+
+  /** Data-sharing prompts are not consistently tagged as Codex tool surfaces. */
+  function approvalDataSharingNodes() {
+    const found = new Set();
+    const candidates = [...document.querySelectorAll('h1,h2,h3,[role="heading"],p,div,section,article')]
+      .filter(node => DATA_SHARING_COPY.test(approvalSurfaceText(node)));
+    for (const heading of candidates) {
+      let node = heading;
+      for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+        if (!node.isConnected || node.closest(OWN_SURFACES)) continue;
+        const buttons = [...node.querySelectorAll('button')];
+        if (buttons.some(button => APPROVAL_ALLOW_LABEL.test((button.textContent || '').replace(/\s+/g, ' ').trim()))) {
+          found.add(node);
+          break;
+        }
+      }
+    }
+    return [...found].filter(node => !node.closest(OWN_SURFACES) && node.getClientRects().length > 0 &&
+      ![...found].some(other => other !== node && other.contains(node)));
+  }
+
+  function approvalSurfaceKind(node) {
+    if (isDataSharingApproval(node)) return 'data-sharing';
+    if (node?.matches?.('[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]'))
+      return /(?:tool|ferrament|approval|aprova|permission|permiss|confirm)/i.test(approvalSurfaceText(node))
+        ? 'second-step' : 'unknown';
+    return approvalRecognized(node) ? 'tool-approval' : 'unknown';
+  }
+
+  function approvalRecognized(node) {
+    if (isDataSharingApproval(node)) return true;
+    const text = approvalSurfaceText(node);
+    const knownWords = /(?:allow chatgpt|tool approval|approval request|tool call|permission request|aprova[cç][aã]o de ferramenta|permitir que o chatgpt)/i.test(text);
+    const buttons = [...(node?.querySelectorAll?.('button') || [])];
+    const allowHint = buttons.filter(button => [...button.querySelectorAll('kbd')]
+      .some(kbd => kbd.textContent.trim() === '\u23CE')).length === 1;
+    const denyHint = buttons.filter(button => [...button.querySelectorAll('kbd')]
+      .some(kbd => kbd.textContent.trim() === 'Esc')).length === 1;
+    return knownWords || (node?.matches?.(APPROVAL_CARD) && allowHint && denyHint);
   }
 
   function waitingApprovalCards() {
-    return [...document.querySelectorAll(APPROVAL_CARD)].filter(card =>
-      !onKeptPage(card) && card.getClientRects().length > 0 && card.querySelector('button:not([disabled])') !== null);
+    const marked = [...document.querySelectorAll(APPROVAL_CARD)];
+    const dialogs = approvalDialogNodes();
+    const shared = approvalDataSharingNodes();
+    return [...new Set([...marked, ...dialogs, ...shared])].filter(card =>
+      card.isConnected && !onKeptPage(card) && !card.closest(OWN_SURFACES) &&
+      card.getClientRects().length > 0 && (card.matches(APPROVAL_CARD) || (card.textContent || '').trim().length > 0));
   }
 
   /**
@@ -983,35 +1053,197 @@ var CLF_DOM = (() => {
     }, []);
   }
 
+  /**
+   * Only an identifier owned by the approval request itself can distinguish
+   * a React-reused DOM node carrying two identical tool requests. Conversation,
+   * turn and metadata.request_id are deliberately NOT substitutes: one request
+   * id in those scopes can cover multiple tool calls.
+   * If the host does not expose a per-approval identity, return null. Suspicious
+   * Allow then stays unavailable in Chat Marks rather than guessing.
+   */
+  function approvalNativeRequestId(node) {
+    return safe(() => {
+      const valid = value => typeof value === 'string' && /^[a-zA-Z0-9:_-]{8,128}$/.test(value) ? value : null;
+      const candidates = new Set();
+      for (const attr of ['data-codex-approval-request-id', 'data-codex-tool-call-id']) {
+        const found = valid(node.getAttribute(attr));
+        if (found) candidates.add(found);
+      }
+      // Only props bound DIRECTLY to this approval surface are possible proof.
+      // An ancestor Fiber may belong to the turn, message or a sibling call;
+      // walking its return chain can accidentally authorize the wrong request.
+      for (const key of Object.keys(node)) {
+        const props = key.startsWith('__reactProps$') ? node[key]
+          : key.startsWith('__reactFiber$') && node[key]?.stateNode === node
+            ? node[key].memoizedProps : null;
+        if (!props || typeof props !== 'object') continue;
+        for (const key of ['approvalRequestId', 'approvalId', 'toolCallId']) {
+          const found = valid(props[key]);
+          if (found) candidates.add(found);
+        }
+      }
+      return candidates.size === 1 ? [...candidates][0] : null;
+    }, null);
+  }
+
+  function canonicalApprovalValue(value, seen = new Set(), depth = 0) {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (depth >= 16 || typeof value !== 'object' || seen.has(value)) return undefined;
+    seen.add(value);
+    let result;
+    if (Array.isArray(value)) {
+      result = [];
+      for (const item of value) {
+        const normalized = canonicalApprovalValue(item, seen, depth + 1);
+        if (normalized === undefined) { seen.delete(value); return undefined; }
+        result.push(normalized);
+      }
+    } else {
+      const prototype = Object.getPrototypeOf(value);
+      // Provider props can cross test/isolated-world realms, so compare the
+      // prototype shape rather than this world's Object.prototype identity.
+      if (prototype !== null && Object.getPrototypeOf(prototype) !== null) { seen.delete(value); return undefined; }
+      result = {};
+      for (const key of Object.keys(value).sort()) {
+        const normalized = canonicalApprovalValue(value[key], seen, depth + 1);
+        if (normalized === undefined) { seen.delete(value); return undefined; }
+        result[key] = normalized;
+      }
+    }
+    seen.delete(value);
+    return result;
+  }
+
+  /** A grant can only name a tool exposed in provider-owned props on the
+   * exact approval node. User-visible card words and adjacent tool rows are
+   * descriptions, not identity. Missing/ambiguous native fields fail closed. */
+  function approvalStructuredTool(node, nativeRequestId) {
+    return safe(() => {
+      if (!nativeRequestId) return null;
+      const candidates = [];
+      for (const key of Object.keys(node)) {
+        const props = key.startsWith('__reactProps$') ? node[key]
+          : key.startsWith('__reactFiber$') && node[key]?.stateNode === node
+            ? node[key].memoizedProps : null;
+        if (!props || typeof props !== 'object') continue;
+        const ids = [...new Set([props.approvalRequestId, props.approvalId, props.toolCallId]
+          .filter(value => typeof value === 'string'))];
+        if (ids.length !== 1 || ids[0] !== nativeRequestId) continue;
+        const rawConnector = props.connectorId ?? props.connectorName;
+        const own = typeof rawConnector === 'string'
+          ? /^Chat Marks (Core|Plugins)(?:\s*\(([a-z][a-z0-9._-]{0,47})\))?$/i.exec(rawConnector.trim()) : null;
+        const connector = own ? `chat-marks-${own[1].toLowerCase()}${own[2] ? `-${own[2].toLowerCase()}` : ''}` : rawConnector;
+        const tool = props.toolName;
+        const action = props.actionName ?? props.action;
+        const args = props.arguments ?? props.args;
+        const command = args && typeof args === 'object' && !Array.isArray(args)
+          ? args.command ?? args.cmd : undefined;
+        if (typeof connector !== 'string' || typeof tool !== 'string' ||
+            (action !== undefined && typeof action !== 'string') ||
+            (command !== undefined && typeof command !== 'string')) continue;
+        if (!/^[a-z][a-z0-9_.-]{0,79}$/i.test(connector) ||
+            !/^[a-z][a-z0-9_.-]{0,79}$/i.test(tool) ||
+            (action !== undefined && action.length > 80) ||
+            (command !== undefined && command.length > 2048)) continue;
+        let argsWitness;
+        if (args !== undefined) {
+          const canonicalArgs = canonicalApprovalValue(args);
+          if (canonicalArgs !== undefined) {
+            const serialized = JSON.stringify([connector.toLowerCase(), tool.toLowerCase(), action ?? null, canonicalArgs]);
+            if (serialized.length <= 65536) argsWitness = serialized;
+          }
+        }
+        candidates.push({ connector:connector.toLowerCase(), tool:tool.toLowerCase(),
+          ...(action !== undefined ? { action } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(argsWitness ? { argsWitness } : {}) });
+      }
+      const distinct = [...new Set(candidates.map(value => JSON.stringify(value)))];
+      return distinct.length === 1 ? JSON.parse(distinct[0]) : null;
+    }, null);
+  }
+
+  /** Serialize every live native form value that would otherwise be missing
+   * from textContent/clone.innerHTML. Ambiguous widgets fail closed: the CEO
+   * cannot approve an unseen argument based on a partial textual description.
+   */
+  function approvalEffectiveFormFields(node) {
+    const fields = [];
+    let complete = true;
+    const controls = [...node.querySelectorAll('input, textarea, select')];
+    const unsafe = node.querySelector(
+      'iframe, frame, object, embed, canvas, [contenteditable="true"], [contenteditable=""], ' +
+      '[role="textbox"], [role="combobox"], [role="listbox"], [role="spinbutton"], [role="slider"]');
+    if (unsafe || [...node.querySelectorAll('*')].some(el =>
+      el.tagName.includes('-') || el.shadowRoot)) complete = false;
+    for (const [index, field] of controls.entries()) {
+      const tag = field.tagName.toLowerCase();
+      const name = field.getAttribute('name');
+      const id = field.getAttribute('id');
+      const type = tag === 'input' ? field.type.toLowerCase() : tag;
+      // A file's value is just a fake/local path, not the bytes selected.
+      // Never suggest that the complete effective upload was reviewed.
+      if (type === 'file' || type === 'image') complete = false;
+      const values = tag === 'select'
+        ? [...field.options].flatMap((option, optionIndex) => option.selected
+          ? [{ index: optionIndex, value: option.value, text: option.text,
+              disabled: option.disabled, label: option.label }] : [])
+        : null;
+      const entry = {
+        index, tag, type, name, id, value: field.value,
+        disabled: field.disabled === true,
+        readOnly: field.readOnly === true,
+        ...(tag === 'input' && (type === 'checkbox' || type === 'radio')
+          ? { checked: field.checked === true, indeterminate: field.indeterminate === true } : {}),
+        ...(tag === 'select' ? { multiple: field.multiple === true,
+          selectedIndex: field.selectedIndex, selected: values } : {})
+      };
+      fields.push(entry);
+      if (tag === 'select' && field.selectedIndex >= 0 && values.length === 0) complete = false;
+      if (field.getAttribute('aria-owns') || field.getAttribute('aria-controls')) complete = false;
+    }
+    const detail = fields.map(entry => `#${entry.index + 1} ${entry.tag}` +
+      ` ${JSON.stringify(entry)}`).join('\n');
+    return { fields, detail, complete };
+  }
+
   /** Extract one visible node; no text or position is ever used as its identity. */
   function approvalCardFromNode(node) {
     return safe(() => {
       const clone = node.cloneNode(true);
       // Timers and progress counters tick while the card stands; they are not what is consented to.
       for (const drop of clone.querySelectorAll('button, kbd, svg, script, style, [aria-hidden="true"], time, progress, [role="timer"], [role="progressbar"]')) drop.remove();
+      const textClone = clone.cloneNode(true);
+      // Native controls retain their old HTML children/defaultValue even after
+      // the user edits them. Render only the effective live values below.
+      for (const control of textClone.querySelectorAll('input,textarea,select')) control.remove();
       const lines = [];
       let complete = true;
-      // The shared data is a <dl> (2026-10-25): a label and its value share one grid row, so each
-      // term and definition is a block of its own, and a value follows its label as "label: value".
-      // A term or value keeps what it wraps (a div inside a dd), so it is chosen before a plain block.
-      const block = element => element.closest('dt, dd') || element.closest('div, p, li, h1, h2, h3, h4, h5, h6');
+      // Provider disclosure layouts vary: definition lists, ordinary lists,
+      // tables, sections and spans all carry meaningful shared-data labels.
+      // Prefer semantic cells/rows, then the nearest content block.
+      const block = element => element.closest('dt, dd, th, td, [role="cell"], [role="row"], [role="listitem"]') ||
+        element.closest('tr, div, p, li, section, article, main, h1, h2, h3, h4, h5, h6');
       const groups = new Map();
       // Inside one term or value, text from two separate block wrappers stays two words.
       const wrapper = new Map();
-      const walker = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+      const walker = document.createTreeWalker(textClone, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         const owner = node.parentElement && block(node.parentElement);
         if (!owner) continue;
-        const inner = node.parentElement.closest('div, p, li, h1, h2, h3, h4, h5, h6');
+        const inner = node.parentElement.closest('dt, dd, th, td, [role="cell"], [role="row"], [role="listitem"], div, p, li, section, article, main, h1, h2, h3, h4, h5, h6');
         const part = owner.contains(inner) ? inner : owner;
         const gap = wrapper.has(owner) && wrapper.get(owner) !== part ? ' ' : '';
         wrapper.set(owner, part);
         groups.set(owner, (groups.get(owner) || '') + gap + node.textContent);
       }
+      let lineOverflow = false;
       const push = line => {
         if (line && lines.at(-1) !== line) {
-          if (lines.length < 8) lines.push(line);
-          else complete = false;
+          if (lines.length < 32) lines.push(line);
+          else lineOverflow = true;
+          // The full description remains in raw; the bounded preview shows up to 32 fields.
         }
       };
       // A label waits for the value of its own row; a second label, another row or any other block
@@ -1019,7 +1251,7 @@ var CLF_DOM = (() => {
       let term = null;
       for (const [owner, text] of groups) {
         const fullLine = text.replace(/\s+/g, ' ').trim();
-        if (fullLine.length > 300) complete = false;
+        // One long description is not an unread request. raw retains its full text.
         const line = fullLine.slice(0, 300);
         if (!line) continue;
         const pairs = owner.tagName === 'DD' && term && term.row === owner.parentElement;
@@ -1032,11 +1264,38 @@ var CLF_DOM = (() => {
       if (term) push(term.line);
       // Card content is descriptive, never identity or consent. Preserve completeness for
       // fail-closed policy, while replacement nodes still receive a fresh request id.
-      const raw = [...groups.values()].join(' ').normalize('NFKC').replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
+      const textOnly = [...groups.values()].join(' ').normalize('NFKC').replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '')
         .replace(/\s+/g, ' ').trim();
-      if (raw.length > 4000 || lines.length === 0) complete = false;
+      const effective = approvalEffectiveFormFields(node);
+      if (!effective.complete) complete = false;
+      // Keep exact form values (including Unicode, newlines, selected option
+      // values, and checked states) rather than normalizing their contents.
+      const raw = effective.fields.length
+        ? `${textOnly}\nEffective form arguments:\n${effective.detail}` : textOnly;
+      if (raw.length > 4000 || lines.length === 0 || lineOverflow) complete = false;
       const text = raw.slice(0, 4000);
-      return { node, lines, text, complete, allow: approvalButton(node, 'allow') !== null };
+      // Preserve exact structured DOM arguments, including whitespace, Unicode,
+      // field attributes and live form-control values. The human-readable raw text
+      // above is normalized and is NOT a consent identity (e.g. "a  b" vs "a b").
+      // This witness is local to the page; only the generated per-node id is sent.
+      const structured = JSON.stringify([clone.innerHTML, effective.fields, effective.complete]);
+      // The structured witness stays local to the tab, even when long. Never
+      // discard the exact-card fingerprint just because the DOM exceeds 12 KiB.
+      // A missing/ambiguous selector is UNKNOWN, not proof ChatGPT disabled
+      // its native button. Only one observed button can prove a false state.
+      const allowCandidate = approvalButtonCandidate(node, 'allow');
+      const allowEnabled = allowCandidate ?
+        !allowCandidate.disabled && allowCandidate.getAttribute('aria-disabled') !== 'true' : null;
+      const recognized = approvalRecognized(node);
+      const nativeRequestId = approvalNativeRequestId(node);
+      const observedTool = approvalStructuredTool(node, nativeRequestId);
+      const argsWitness = observedTool?.argsWitness;
+      const structuredTool = observedTool ? Object.fromEntries(Object.entries(observedTool)
+        .filter(([key]) => key !== 'argsWitness')) : null;
+      return { node, lines, text, structured, argsWitness,
+        nativeRequestId, structuredTool,
+        complete:complete&&recognized, recognized, surfaceKind:approvalSurfaceKind(node),
+        allowEnabled, allow: allowEnabled === true };
     }, null);
   }
 
@@ -1046,13 +1305,69 @@ var CLF_DOM = (() => {
   }
 
   /** Deny carries an Esc key hint and Allow once a Return hint (2026-10-14); no label is read. */
-  function approvalButton(card, choice) {
+  function approvalButtonCandidate(card, choice) {
     const hint = choice === 'deny' ? 'Esc' : choice === 'allow' ? '\u23CE' : null;
     if (!hint) return null;
-    const buttons = [...card.querySelectorAll('button')].filter(button =>
+    const buttons = [...card.querySelectorAll('button')];
+    const hinted = buttons.filter(button =>
       [...button.querySelectorAll('kbd')].some(kbd => kbd.textContent.trim() === hint));
-    const button = buttons.length === 1 ? buttons[0] : null;
+    if (hinted.length === 1) return hinted[0];
+    if (hinted.length > 1 || !isApprovalContextNode(card)) return null;
+    const label = choice === 'allow' ? APPROVAL_ALLOW_LABEL : APPROVAL_DENY_LABEL;
+    const labelled = buttons.filter(button => label.test((button.textContent || '').replace(/\s+/g, ' ').trim()));
+    return labelled.length === 1 ? labelled[0] : null;
+  }
+
+  function approvalButton(card, choice) {
+    const button = approvalButtonCandidate(card, choice);
     return button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null;
+  }
+
+  // The provider may replace its inline approval with a SECOND, modal consent.
+  // This is not the extension's dialog and a generic role=dialog is not an approval.
+  // The exact DOM of that provider modal has not been captured in production: only
+  // a visible modal with one unmistakable confirmation control is exposed for CEO
+  // review. Never use this heuristic alone to authorize its button.
+  function approvalConfirmationButton(dialog) {
+    const candidates = [...dialog.querySelectorAll('button')].filter(button =>
+      /^(?:confirm|confirmar|eu confirmo|yes,? (?:confirm|allow)|allow once|approve|permitir(?: uma vez)?|autorizar|share(?: data)?|compartilhar(?: dados)?|continue|continuar)$/i
+        .test((button.textContent || '').replace(/\s+/g, ' ').trim()));
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+
+  function approvalConfirmationDialog() {
+    return safe(() => {
+      const dialogs = approvalDialogNodes().filter(node =>
+        approvalConfirmationButton(node) || approvalButtonCandidate(node, 'allow'));
+      // Two simultaneous dialogs do not establish which belongs to the card.
+      if (dialogs.length !== 1) return null;
+      const node = dialogs[0];
+      const button = approvalConfirmationButton(node) || approvalButtonCandidate(node, 'allow');
+      if (!button || !isApprovalContextNode(node)) return null;
+      const card = approvalCardFromNode(node);
+      if (!card) return null;
+      // Show the provider's own CTA and let the CEO record a decision in the app.
+      // answerApprovalCard still refuses to click any modal: provider acceptance
+      // requires its own real, trusted browser interaction.
+      return { ...card, surfaceKind:isDataSharingApproval(node)?'data-sharing':'second-step', complete:false };
+    }, null);
+  }
+
+  /** Presentation only. Focus one native control for the CEO's REAL click;
+   * focus/scroll never dispatches click, keypress or a trusted event. */
+  function focusPendingApproval(originalNativeRequestId) {
+    return safe(() => {
+      const modal = approvalConfirmationDialog();
+      const pending = modal?.node || (originalNativeRequestId
+        ? approvalCards().find(card => card.nativeRequestId === originalNativeRequestId)?.node
+        : null);
+      if (!pending?.isConnected) return false;
+      const button = modal ? approvalConfirmationButton(pending) : approvalButton(pending, 'allow');
+      if (!button || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+      pending.scrollIntoView?.({block:'center',behavior:'instant'});
+      button.focus?.({preventScroll:true});
+      return true;
+    }, false);
   }
 
   /**
@@ -1061,27 +1376,61 @@ var CLF_DOM = (() => {
    * Allow once (where "always" lives) is never touched.
    */
   async function answerApprovalCard(card, choice, expected = null) {
+    const isModal = card?.matches?.('[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]');
+    // A provider modal must receive a HUMAN browser click. Even an app-native
+    // CEO confirmation does not turn the synthetic DOM click into isTrusted.
+    if (isModal) return 'needs-ceo';
     const initialCard = approvalCards().find(item => item?.node === card);
+    // Capture BEFORE the first button press: the host can open its second
+    // dialog synchronously in a click handler.
+    const beforeDialogs = new Set([...document.querySelectorAll(
+      '[role="dialog"][aria-modal="true"],[role="alertdialog"][aria-modal="true"]')]);
     const initial = safe(() => {
       if (!card?.isConnected || !initialCard ||
-          (expected && (initialCard.text !== expected.raw || initialCard.allow !== expected.allow))) return 'card_changed';
+          (expected && (initialCard.text !== expected.raw || initialCard.allow !== expected.allow ||
+            (!initialCard.structured && expected.globalApproval !== true) ||
+            initialCard.structured !== expected.structured ||
+            (expected.nativeRequestId !== undefined &&
+              (!expected.nativeRequestId || initialCard.nativeRequestId !== expected.nativeRequestId)))))
+        return 'card_changed';
       const button = approvalButton(card, choice);
       if (!button) return 'unavailable';
+      if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'unavailable';
       button.click();
       return 'clicked';
     }, 'unavailable');
     if (initial !== 'clicked') return initial;
-    // A programmatic click can be ignored by the host. Only observed, stable
-    // disappearance of THIS card establishes that its approval UI was dismissed. A
-    // not prove which choice the provider accepted.
+    // A programmatic click can be ignored by the host. A disappearing inline
+    // card is NEVER evidence that its second step was accepted.
     let absentSince = null;
     for (let ms = 0; ms < 8_000; ms += 200) {
       await new Promise(resolve => setTimeout(resolve, 200));
+      if (expected?.conversationId && expected.conversationId !== conversationId()) return 'card_changed';
       const current = approvalCards().find(item => item?.node === card);
-      if (current && current.text === initialCard.text &&
-          current.allow === initialCard.allow) { absentSince = null; continue; }
+      if (card.isConnected && card.getClientRects().length > 0 && !current) return 'card_changed';
+      if (current && (current.structured !== initialCard.structured ||
+          current.text !== initialCard.text || current.allow !== initialCard.allow)) return 'card_changed';
+      if (choice === 'allow') {
+        // The provider may reject a synthetic Allow and render the SAME
+        // permission again on a new React node. That is not a second grant,
+        // and definitely not acceptance: require a real user click there.
+        if (!current && initialCard.nativeRequestId &&
+            approvalCards().some(next => next.node !== card &&
+              next.nativeRequestId === initialCard.nativeRequestId &&
+              next.text === initialCard.text)) return 'needs-ceo';
+        const dialog = approvalConfirmationDialog();
+        if (dialog && !beforeDialogs.has(dialog.node)) {
+          // A native repeat prompt may mean that ChatGPT rejected the first
+          // synthetic click, NOT that it granted a second programmable step.
+          // Never try another synthetic click (or forge isTrusted) in response.
+          // The CEO must finish this exact page-owned dialog with a real click.
+          return 'needs-ceo';
+        }
+      }
+      if (current) { absentSince = null; continue; }
       if (absentSince === null) absentSince = ms;
-      if (ms - absentSince >= 2_000) return 'dismissed';
+      if (ms - absentSince >= 2_000)
+        return choice === 'allow' ? 'waiting-second-step' : 'dismissed';
     }
     return 'not_confirmed';
   }
@@ -1178,12 +1527,12 @@ var CLF_DOM = (() => {
    * draft was submitted").
    *
    * Send has no icon signature of its own worth trusting — an arrow's path data is not a contract
-   * — so this identifies it by the state it is the only occupant of. Every caller consults this
-   * with our exact text standing in the composer and `generating()` false, and in that state the
-   * primary-action slot cannot be stop (which exists only while generating) and cannot be voice
-   * (which the composer replaces as soon as it holds text, and which carries `data-state`
-   * regardless). Both are excluded explicitly all the same, and one candidate is still required,
-   * so an unexpected third control refuses rather than being clicked.
+   * — so this identifies it by the state it is the only non-stop, non-voice occupant of. With text
+   * standing in the composer, the candidate cannot be stop (which draws the rounded square or
+   * matches `STOP`) and cannot be voice (which the composer replaces as soon as it holds text, and
+   * which carries `data-state` regardless). Both are excluded explicitly, including while a turn is
+   * generating (#1231), and one candidate is still required, so an unexpected control refuses
+   * rather than being clicked.
    */
   function localeFreeSendControls() {
     const box = composer();
@@ -1192,10 +1541,11 @@ var CLF_DOM = (() => {
     // Read the editor here rather than reusing the submitter's own `draftText`, which is a local
     // closure over its captured box. Only "the composer holds something" is needed, not equality.
     const drafted = (typeof box.innerText === 'string' ? box.innerText : editorText(box)).trim();
-    if (drafted === '' || generating()) return [];
+    if (drafted === '') return [];
+    const stops = new Set(stopControls());
     return [...form.querySelectorAll('button[class*="size-token-button-composer"][class*="bg-composer-primary"]')]
       .filter(button => {
-        if (!renderedComposerNode(button) || button.closest('form') !== form) return false;
+        if (!renderedComposerNode(button) || button.closest('form') !== form || stops.has(button)) return false;
         // Dictation keeps a popover state on itself; send never does.
         if (button.hasAttribute('data-state')) return false;
         const paths = button.querySelectorAll('svg path');
@@ -1207,6 +1557,30 @@ var CLF_DOM = (() => {
 
   function sendControls() {
     const labelled = nativeComposerControls(SEND);
+    // On a Project home the blue Enviar action may be a plain type=button,
+    // beside independent microphone/voice controls. Never infer Send from
+    // position or its colour. Trust only an exact provider Send label in the
+    // current composer's own form, and refuse a second plausible Send.
+    if (projectHomeId()) {
+      const form = composer()?.closest('form');
+      const explicit = form ? [...form.querySelectorAll('button')].filter(button =>
+        button.closest('form') === form && renderedComposerNode(button) &&
+        /^(?:Enviar(?: mensagem)?|Send(?: message)?)$/i.test((button.getAttribute('aria-label') || '').trim())) : [];
+      const other = labelled.filter(button => !explicit.includes(button));
+      const speech = button => button.matches(SPEECH) ||
+        /^(?:Voz|Microfone|Ditado|Ditar|Iniciar conversa por voz|Voice|Dictate|Start voice)$/i.test(
+          (button.getAttribute('aria-label') || '').trim()) ||
+        [...button.querySelectorAll('svg use')].some(use =>
+          /^(?:microphone|voice)[-\w]*$/i.test(spriteName(use)));
+      if (explicit.length === 1)
+        return [...new Set([...explicit, ...other.filter(button => !speech(button))])];
+      if (explicit.length > 1) return explicit;
+      // A voice action may itself have an English label beginning with Send.
+      // It cannot become the fallback Send merely because no text-send label
+      // was recognized on a localized Project home.
+      const actual = labelled.filter(button => !speech(button));
+      if (actual.length !== labelled.length) return actual;
+    }
     return labelled.length > 0 ? labelled : localeFreeSendControls();
   }
 
@@ -2115,8 +2489,300 @@ var CLF_DOM = (() => {
     RESUME_WORKERS_PREAMBLE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')?' +
     'Continuinga(?:ChatMarks|ChatOnSteroids)sessionthatwascompacted\\.', 'i');
 
+  // A Project home can rehydrate the first app-authored chat message.
+  // Its marker is a filter, never ownership proof; the session hash is.
+  const FIRST_MESSAGE_RESIDUE = /^\[\[COS_CONTEXT:\d{1,9}\]\]/;
+  // prependUserPrompt places CLF-RESUME before the COS_CONTEXT frame. Both
+  // prefixes only identify candidates: a full session-scoped hash proves ownership.
+  const FRAMED_RESUME_RESIDUE = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{16,64}\]\]\n\n\[\[COS_CONTEXT:\d{1,6}\]\]\n/;
+  const FRAMED_RESUME_COMPACT = /^\[\[CLF-RESUME:[A-Za-z0-9_-]{16,64}\]\]\[\[COS_CONTEXT:\d{1,6}\]\]/;
+  const ownProjectResidue = text => RESUME_RESIDUE.test(compactDraft(text)) ||
+    FIRST_MESSAGE_RESIDUE.test(String(text)) || FRAMED_RESUME_RESIDUE.test(String(text));
+
   // Only hashes cross page/tab lifetimes. Never store a handoff's private text in page storage.
   const RESUME_HASH_STORAGE = 'clf-resume-brief-hashes-v1';
+  // A separate bounded journal for failed *app* writes, never authored text.
+  // The scope is an app-proven session/ticket, not a ChatGPT tab or a marker
+  // guessed from the draft. A full hash can authorize cleanup on the same
+  // Project home when another app-owned opening left its exact bytes behind.
+  const APP_DRAFT_HASH_STORAGE = 'clf-app-draft-hashes-v1';
+  const APP_DRAFT_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+  const appDraftScope = scope => typeof scope === 'string' &&
+    /^(?:session|ticket):[A-Za-z0-9_-]{8,128}$/.test(scope);
+  // Fingerprints the app's main process sends with each command: the texts the app typed in ANY
+  // browser of this account. ChatGPT syncs a Project-home draft across browsers, but page storage
+  // is per browser, so the built-in browser could not recognize what Chrome typed (14/11/2026).
+  // Same row shape and rules as page-stored rows; a row tagged with another Project never applies.
+  let commandAppDrafts = [];
+  function acceptAppDraftFingerprints(rows) {
+    if (!Array.isArray(rows)) return false;
+    const now = Date.now();
+    commandAppDrafts = rows.filter(row =>
+      row && appDraftScope(row.scope) && /^[a-f0-9]{64}$/.test(row.hash) && /^[a-f0-9]{64}$/.test(row.lhash) &&
+      Number.isInteger(row.length) && row.length > 0 && row.length <= 120_000 &&
+      Number.isInteger(row.llen) && row.llen > 0 && row.llen <= 120_000 &&
+      Number.isFinite(row.at) && row.at <= now + 60_000 && row.at > now - APP_DRAFT_MAX_AGE_MS &&
+      (row.project === undefined || (typeof row.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(row.project)))
+      && (row.conversation === undefined || (typeof row.conversation === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(row.conversation)))
+    ).slice(-128).map(row => ({ scope: row.scope, hash: row.hash, length: row.length, lhash: row.lhash,
+      llen: row.llen, at: row.at, ...(row.project ? { project: row.project } : {}),
+      ...(row.conversation ? { conversation: row.conversation } : {}) }));
+    return true;
+  }
+  /**
+   * Page-stored rows plus the app's rows. On a Project home only an app row recorded for THAT
+   * Project counts: a row without the Project the page observed when typing never authorizes a
+   * reclaim there (a worker's or new chat's text from elsewhere must not clear another home).
+   */
+  function knownAppDrafts() {
+    return forThisHome([...storedAppDrafts(), ...commandAppDrafts]);
+  }
+  const validProjectTag = value => value === undefined || (typeof value === 'string' && /^g-p-[0-9a-f]{32}$/.test(value));
+  /**
+   * The one Project rule for EVERY fingerprint source (page storage, in-document briefs, the app's
+   * rows): on a native Project home only a row recorded on that exact Project authorizes anything.
+   * A row from another Project, or an old row with no Project, never does there.
+   */
+  function forThisHome(rows) {
+    const home = projectHomeId();
+    return home ? rows.filter(row => row?.project === home) : rows;
+  }
+  function storedAppDrafts() {
+    try {
+      const rows = JSON.parse(localStorage.getItem(APP_DRAFT_HASH_STORAGE) || '[]');
+      const now = Date.now();
+      return Array.isArray(rows) ? rows.filter(row =>
+        row && appDraftScope(row.scope) && /^[a-f0-9]{64}$/.test(row.hash) &&
+        Number.isInteger(row.length) && row.length > 0 && row.length <= 120_000 &&
+        Number.isFinite(row.at) && row.at <= now && row.at > now - APP_DRAFT_MAX_AGE_MS && validProjectTag(row.project) &&
+        (row.conversation === undefined || (typeof row.conversation === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(row.conversation)))
+      ).slice(-128) : [];
+    } catch { return []; }
+  }
+  // Transport framing, measured without recording or logging any prompt bytes.
+  // The declared COS_CONTEXT number is checked against the exact closing frame:
+  // a large number is context length only when the whole frame validates.
+  function projectPromptSizes(value) {
+    const text = String(value).replace(/\r\n?/g, '\n');
+    const identity = promptContinuation(text);
+    const header = /^\[\[COS_CONTEXT:(\d{1,6})\]\]\n/.exec(text.slice(identity.length));
+    const declared = header ? Number(header[1]) : 0;
+    const end = identity.length + (header?.[0].length || 0) + declared;
+    const boundary = '\n[[/COS_CONTEXT]]\n\n';
+    const verified = !!header && text.startsWith(boundary, end);
+    return {
+      contextDeclaredChars: declared,
+      contextChars: verified ? declared : 0,
+      briefChars: verified ? text.length - end - boundary.length : text.length,
+      totalChars: text.length,
+      frameChars: verified ? identity.length + header[0].length + boundary.length : 0,
+      contextVerified: verified
+    };
+  }
+  // A framing marker and the shape of a short brief cannot prove ownership:
+  // an unsent human suffix can look exactly like an app-authored brief. Only
+  // journalled fingerprints authorize Project-home deletion (#2153 P1).
+  async function logProjectReclaim(exact, hash, reason) {
+    if (!hash) hash = await resumeHash(exact);
+    console.info('Chat Marks reclaiming Project composer residue', {
+      length: exact.length, hashPrefix: hash?.slice(0, 12) ?? 'unavailable', reason
+    });
+    return true;
+  }
+  /** Passive, bounded evidence for app.log. A marker alone never proves ownership. */
+  async function projectDraftEvidence(scope, candidate = null) {
+    const raw = candidate === null ? resumeEditorText(composer()) : String(candidate);
+    const exact = resumeText(raw);
+    const app = knownAppDrafts(), resume = forThisHome(storedResumeHashes());
+    const marker = FRAMED_RESUME_RESIDUE.test(exact) ? 'framed-resume'
+      : FIRST_MESSAGE_RESIDUE.test(exact) ? 'cos-context'
+        : RESUME_RESIDUE.test(compactDraft(exact)) ? 'resume' : 'none';
+    const hash = exact && exact.length <= 120_000 ? await resumeHash(exact) : null;
+    const cfp = await compactFingerprint(exact);
+    const appMatches = hash ? app.filter(row => (row.hash === hash && row.length === exact.length) || sameCompact(row, cfp)) : [];
+    const resumeMatches = hash ? resume.filter(row => (row.hash === hash && row.length === exact.length) || sameCompact(row, cfp)) : [];
+    const known = [...appMatches.map(row => row.scope), ...resumeMatches.map(row => 'session:' + row.sessionId)];
+    const sameScope = appDraftScope(scope) && known.includes(scope);
+    const previousApp = !!projectHomeId() && known.length > 0;
+    const classification = !exact ? 'empty'
+      : sameScope ? 'app-owned-same-scope'
+        : previousApp ? 'app-owned-prior-scope'
+          : marker !== 'none' ? 'marker-unproved' : 'foreign';
+    const uniqueOwners = [...new Set(known)];
+    return {
+      ...projectPromptSizes(exact),
+      marker, classification,
+      ownerScope: uniqueOwners.length === 1 ? uniqueOwners[0] : uniqueOwners.length > 1 ? 'multiple' : 'none',
+      matchingOwners: uniqueOwners.length,
+      appDraftHashes: app.length,
+      resumeHashes: resume.length,
+      totalHashes: app.length + resume.length
+    };
+  }
+  async function rememberAppDraft(scope, text) {
+    if (!appDraftScope(scope) || typeof text !== 'string' || !text ||
+        text.length > 120_000) return false;
+    // Record the actual editor representation after insertion as well. ChatGPT
+    // can normalize paragraph boundaries before persisting its Project draft.
+    const box = composer();
+    const readback = box?.isConnected ? resumeText(resumeEditorText(box)) : '';
+    const source = resumeText(text);
+    const actual = readback && compactDraft(readback) === compactDraft(source) ? readback : source;
+    const hash = await resumeHash(actual);
+    if (!hash) return false;
+    const project = projectHomeId() || undefined;
+    const conversation = conversationId() || undefined;
+    const rows = storedAppDrafts().filter(row => row.scope !== scope || row.hash !== hash || row.project !== project);
+    const fp = await compactFingerprint(actual);
+    rows.push({ scope, hash, length: actual.length, at: Date.now(), ...(fp?.lhash ? fp : {}),
+      ...(project ? { project } : {}), ...(conversation ? { conversation } : {}) });
+    try { localStorage.setItem(APP_DRAFT_HASH_STORAGE, JSON.stringify(rows.slice(-128))); }
+    catch { return false; }
+    return true;
+  }
+  /** A connector suffix is provider UI only when the editor ends in its native app token. */
+  function connectorMentionCandidates(box, exact) {
+    const candidates = [exact];
+    const chips = [...(box?.querySelectorAll?.(APP_MENTION_CHIP) || [])];
+    if (chips.length !== 1) return { candidates, mention: null };
+    const chip = chips[0];
+    const path = chip.getAttribute('data-prompt-link-href') || chip.getAttribute('app-mention-path') || '';
+    if (!/^app:\/\/asdk_app_[A-Za-z0-9_-]{1,160}$/.test(path) ||
+        chip.getAttribute('contenteditable') !== 'false') return { candidates, mention: null };
+    const tail = document.createRange();
+    tail.setStartAfter(chip);
+    tail.setEnd(box, box.childNodes.length);
+    if (visibleComposerText(tail.toString())) return { candidates, mention: null };
+    const label = (chip.textContent || '').trim();
+    if (!connectorNames().includes(label)) return { candidates, mention: null };
+    for (const separator of [' ', '\n', '\n\n']) {
+      const suffix = separator + label;
+      if (exact.endsWith(suffix)) candidates.push(exact.slice(0, -suffix.length));
+    }
+    return { candidates, mention: candidates.length > 1 ? { chip, path, label } : null };
+  }
+  /** Recheck the SAME native node at the deletion boundary, not merely equivalent markup. */
+  function sameConnectorMention(box, exact, proof, candidate) {
+    if (!proof || !proof.chip.isConnected || !box.contains(proof.chip)) return false;
+    const live = connectorMentionCandidates(box, exact);
+    return live.mention?.chip === proof.chip && live.mention.path === proof.path &&
+      live.mention.label === proof.label && live.candidates.includes(candidate);
+  }
+  /**
+   * Must run before every app-authored insertion. The caller's next message
+   * NEVER proves the ownership of an old composer by equality or prefix.
+   * Only a fingerprint captured after an earlier app insertion, same scope,
+   * exact full text and untouched editor, can authorize one native delete.
+   */
+  /**
+   * An opening that typed `text` into this document and then failed before Send removes exactly
+   * that text again (14/11/2026: a worker opening left its 96k text in the Project home, which then
+   * blocked every later entry). The composer must hold that same text, at most followed by the
+   * native mention chip; anything else, including one added word, stays untouched.
+   */
+  /**
+   * The authority to take back one insertion: the exact editor element, page address and text
+   * at the moment this document typed it. A replaced editor or any navigation retires it.
+   */
+  function leaseOwnInsertion(text) {
+    const box = composer();
+    if (!box?.isConnected || typeof text !== 'string' || !text) return null;
+    return Object.freeze({ box, href: location.href, text, at: Date.now() });
+  }
+  async function clearOwnInsertion(lease, current = () => true) {
+    const leased = () => !!lease && lease.box?.isConnected && composer() === lease.box && location.href === lease.href &&
+      Date.now() - lease.at < 15 * 60_000 && current();
+    if (!leased()) return false;
+    const text = lease.text;
+    const box = lease.box;
+    if (!composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
+    const raw = resumeEditorText(box);
+    if (!visibleComposerText(raw)) return true;
+    const exact = resumeText(raw);
+    const own = resumeText(String(text || ''));
+    if (!own || exact.length > 120_000) return false;
+    const { candidates } = connectorMentionCandidates(box, exact);
+    const folded = lineFoldDraft(own);
+    if (!candidates.some(candidate => candidate === own || lineFoldDraft(candidate) === folded)) return false;
+    if (!leased() || resumeText(resumeEditorText(box)) !== exact) return false;
+    return clearOwnResidue(/^.+$/, () => true,
+      () => leased() && resumeText(resumeEditorText(box)) === exact);
+  }
+  /**
+   * The page a reclaim started on: its native Project (or none) and exact address. The proof is
+   * judged against this Project, so every later check, including the one right before delete,
+   * requires the same one. A route change from home A to home B, even with the same editor and
+   * text, retires the proof.
+   */
+  function routeLease(current) {
+    const home = projectHomeId();
+    const href = location.href;
+    return () => projectHomeId() === home && location.href === href && current();
+  }
+  async function prepareAppComposer(scope, current = () => true, whileGenerating = false) {
+    current = routeLease(current);
+    const box = composer();
+    if (!box?.isConnected || !composerWritable() || (!whileGenerating && (generating() || stopButton())) ||
+        !current()) return { ok: false, reason: 'composer-unavailable' };
+    if (hasComposerAttachments()) return { ok: false, reason: 'composer-has-foreign-text' };
+    const raw = resumeEditorText(box);
+    if (!visibleComposerText(raw)) return { ok: true, cleared: 0 };
+    if (!appDraftScope(scope)) return { ok: false, reason: 'composer-has-foreign-text' };
+    const exact = resumeText(raw);
+    if (exact.length > 120_000) return { ok: false, reason: 'composer-has-foreign-text' };
+    const hash = await resumeHash(exact);
+    if (!hash || !current() || composer() !== box ||
+        resumeText(resumeEditorText(box)) !== exact) return { ok: false, reason: 'composer-has-foreign-text' };
+    // Literal connector names typed by a person are never proof of a provider mention.
+    const { candidates, mention } = connectorMentionCandidates(box, exact);
+    let exactAppDraft = false, crossSessionProjectDraft = false, crossSessionChatDraft = false;
+    let matchedCandidate = null;
+    for (const candidate of candidates) {
+      const candidateHash = candidate === exact ? hash : await resumeHash(candidate);
+      if (!candidateHash) continue;
+      if (!current() || composer() !== box ||
+          resumeText(resumeEditorText(box)) !== exact) return { ok: false, reason: 'composer-has-foreign-text' };
+      const cfp = await compactFingerprint(candidate);
+      const matches = row => (row.hash === candidateHash && row.length === candidate.length) || sameCompact(row, cfp);
+      // A matching scope is not a chat identity: Compact & Resume can reuse it
+      // on another /c route. A legacy row without a recorded conversation is
+      // not enough to delete, even when its full hash matches the editor.
+      const currentConversation = conversationId();
+      exactAppDraft = !!currentConversation && knownAppDrafts().some(row =>
+        row.scope === scope && row.conversation === currentConversation && matches(row));
+      if (exactAppDraft) { matchedCandidate = candidate; break; }
+      // A new delivery ticket or Compact & Resume session can target the same /c/<id>.
+      // Scope no longer matches, but the native route proves the same conversation.
+      // Legacy rows without a recorded conversation never gain this authority.
+      const conversation = conversationId();
+      crossSessionChatDraft = !!conversation && !projectHomeId() &&
+        knownAppDrafts().some(row => row.conversation === conversation && matches(row));
+      if (crossSessionChatDraft) { matchedCandidate = candidate; break; }
+      // Project home retains the first app-authored message across *different*
+      // resume sessions. An old session/ticket cannot grant authority merely
+      // through its marker: require the complete SHA-256 + length from the
+      // app's durable fingerprint journal, and only on a native Project home.
+      // Ordinary chats and all non-app-marked drafts stay scope-isolated.
+      crossSessionProjectDraft = !!projectHomeId() &&
+        (knownAppDrafts().some(matches) || forThisHome(storedResumeHashes()).some(matches));
+      if (crossSessionProjectDraft) { matchedCandidate = candidate; break; }
+    }
+    if (!exactAppDraft && !crossSessionProjectDraft && !crossSessionChatDraft)
+      return { ok: false, reason: 'composer-has-foreign-text' };
+    const mentionStillOwned = () => matchedCandidate === exact ||
+      sameConnectorMention(box, exact, mention, matchedCandidate);
+    const reason = crossSessionProjectDraft ? 'prior-app-project-fingerprint' :
+      crossSessionChatDraft ? 'prior-app-chat-fingerprint' : 'app-fingerprint';
+    if (!await logProjectReclaim(exact, hash, reason) || !current() || composer() !== box ||
+        resumeText(resumeEditorText(box)) !== exact || !mentionStillOwned())
+      return { ok: false, reason: 'composer-has-foreign-text' };
+    const cleared = clearOwnResidue(/^.+$/, () => true,
+      () => current() && composer() === box && resumeText(resumeEditorText(box)) === exact && mentionStillOwned(),
+      whileGenerating);
+    return cleared ? { ok: true, cleared: exact.length,
+      reason }
+      : { ok: false, reason: 'composer-has-foreign-text' };
+  }
   const RESUME_HASH_AGE_MS = 7 * 24 * 60 * 60_000;
   const typedBriefs = [];
   const validResumeSession = value => typeof value === 'string' && /^[0-9a-z-]{8,64}$/i.test(value);
@@ -2134,6 +2800,17 @@ var CLF_DOM = (() => {
       return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
     } catch { return null; }
   }
+  // ChatGPT restores a synced Project draft with its paragraph breaks dropped (measured 2026-11-13:
+  // 96032 typed vs 95156 restored — the line breaks vanish, nothing else changes), so the exact SHA-256
+  // no longer matches. A second full SHA-256 over the text with ONLY line breaks (and the spaces that
+  // touch them) removed proves the same bytes. Every other character, including spaces between words,
+  // still counts: a person's "foo bar" -> "foobar" edit changes this hash and the draft stays untouched.
+  const lineFoldDraft = value => String(value).replace(/\\(?=\r?\n)/g, '').replace(/[ \t]*(?:\r\n?|\n)[ \t]*/g, '');
+  async function compactFingerprint(text) {
+    const folded = lineFoldDraft(text);
+    return folded && folded.length <= 120_000 ? { lhash: await resumeHash(folded), llen: folded.length } : null;
+  }
+  const sameCompact = (row, fp) => !!fp && !!fp.lhash && row.lhash === fp.lhash && row.llen === fp.llen;
   function storedResumeHashes() {
     try {
       const rows = JSON.parse(localStorage.getItem(RESUME_HASH_STORAGE) || '[]');
@@ -2141,24 +2818,35 @@ var CLF_DOM = (() => {
       return Array.isArray(rows) ? rows.filter(row =>
         row && validResumeSession(row.sessionId) && /^[a-f0-9]{64}$/.test(row.hash) &&
         Number.isInteger(row.length) && row.length > 0 && row.length <= 120_000 &&
-        Number.isFinite(row.at) && row.at <= now && row.at > now - RESUME_HASH_AGE_MS).slice(-24) : [];
+        Number.isFinite(row.at) && row.at <= now && row.at > now - RESUME_HASH_AGE_MS && validProjectTag(row.project)).slice(-24) : [];
     } catch { return []; }
   }
   async function rememberTypedBrief(value, sessionId = null) {
     const text = resumeText(value);
-    if (!RESUME_RESIDUE.test(compactDraft(value)) || text.length > 120_000) return;
+    const first = FIRST_MESSAGE_RESIDUE.test(text) || FRAMED_RESUME_RESIDUE.test(text);
+    if (!ownProjectResidue(text) || text.length > 120_000) return;
     const owner = validResumeSession(sessionId) ? sessionId : null;
-    if (!typedBriefs.some(row => row.sessionId === owner && row.text === text)) {
-      typedBriefs.push({ sessionId: owner, text });
+    const project = projectHomeId() || undefined;
+    const tag = project ? { project } : {};
+    // A first message may include private context: keep only its fingerprint,
+    // even in this in-document cache, and never trust an anonymous insert.
+    if (first && !owner) return;
+    if (!first && !typedBriefs.some(row => row.sessionId === owner && row.text === text && row.project === project)) {
+      typedBriefs.push({ sessionId: owner, text, ...tag });
       if (typedBriefs.length > 4) typedBriefs.shift();
     }
     if (!owner) return;
     const hash = await resumeHash(text);
     if (!hash) return;
-    const rows = storedResumeHashes().filter(row => !(row.sessionId === owner && row.hash === hash && row.length === text.length));
+    if (first && !typedBriefs.some(row => row.sessionId === owner && row.hash === hash && row.length === text.length && row.project === project)) {
+      typedBriefs.push({ sessionId: owner, hash, length: text.length, ...tag });
+      if (typedBriefs.length > 4) typedBriefs.shift();
+    }
+    const rows = storedResumeHashes().filter(row => !(row.sessionId === owner && row.hash === hash && row.length === text.length && row.project === project));
     const own = rows.filter(row => row.sessionId === owner);
     if (own.length >= 4) rows.splice(rows.indexOf(own[0]), 1);
-    rows.push({ sessionId: owner, hash, length: text.length, at: Date.now() });
+    const fp = await compactFingerprint(text);
+    rows.push({ sessionId: owner, hash, length: text.length, at: Date.now(), ...(fp?.lhash ? fp : {}), ...tag });
     try { localStorage.setItem(RESUME_HASH_STORAGE, JSON.stringify(rows.slice(-24))); } catch { /* In-memory proof remains. */ }
   }
   /**
@@ -2167,40 +2855,59 @@ var CLF_DOM = (() => {
    * The known escaped hard line break is the only display escape removed.
    */
   async function clearResumeResidue(sessionId = null, current = () => true) {
+    current = routeLease(current);
     const box = composer();
     if (!box || !composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
     const raw = resumeEditorText(box);
-    if (!RESUME_RESIDUE.test(compactDraft(raw))) return false;
     const exact = resumeText(raw);
     const owner = validResumeSession(sessionId) ? sessionId : null;
-    const own = typedBriefs.some(row => row.sessionId === owner && row.text === exact);
-    let previous = false;
-    if (!own && owner) {
-      const hash = await resumeHash(exact);
-      if (!hash || !current()) return false;
-      previous = storedResumeHashes().some(row =>
-        row.sessionId === owner && row.length === exact.length && row.hash === hash);
+    const recorded = forThisHome([...typedBriefs, ...storedResumeHashes()]).filter(row => row.sessionId === owner);
+    // Discount an appended connector only when its native mention chip is still at the end.
+    const { candidates, mention } = connectorMentionCandidates(box, exact);
+    let accepted = false;
+    let matchedCandidate = null;
+    for (const candidate of candidates) {
+      if (!ownProjectResidue(candidate) && !projectHomeId()) continue;
+      if (forThisHome(typedBriefs).some(row => row.sessionId === owner && row.text === candidate)) {
+        accepted = true; matchedCandidate = candidate; break;
+      }
+      if (!owner) continue;
+      const hash = await resumeHash(candidate);
+      if (!hash || !current() || composer() !== box) return false;
+      const cfp = await compactFingerprint(candidate);
+      if (recorded.some(row => (row.length === candidate.length && row.hash === hash) || sameCompact(row, cfp)) ||
+          (projectHomeId() && knownAppDrafts().some(row => (row.length === candidate.length && row.hash === hash) || sameCompact(row, cfp)))) {
+        accepted = true; matchedCandidate = candidate; break;
+      }
     }
-    if (!current()) return false;
-    if (!own && !previous) return false;
-    return clearOwnResidue(RESUME_RESIDUE, () => true,
-      () => current() && composer() === box && resumeText(resumeEditorText(box)) === exact);
+    if (!accepted || !current()) return false;
+    const mentionStillOwned = () => matchedCandidate === exact ||
+      sameConnectorMention(box, exact, mention, matchedCandidate);
+    if (!mentionStillOwned()) return false;
+    if (projectHomeId() && (!await logProjectReclaim(exact, null, 'prior-app-project-fingerprint') ||
+        !current() || composer() !== box || resumeText(resumeEditorText(box)) !== exact || !mentionStillOwned())) return false;
+    const pattern = FRAMED_RESUME_RESIDUE.test(exact) ? FRAMED_RESUME_COMPACT
+      : FIRST_MESSAGE_RESIDUE.test(exact) ? FIRST_MESSAGE_RESIDUE
+        : ownProjectResidue(exact) ? RESUME_RESIDUE : /^.+$/;
+    return clearOwnResidue(pattern, () => true,
+      () => current() && composer() === box && resumeText(resumeEditorText(box)) === exact && mentionStillOwned());
   }
 
   function compactDraft(value) {
     return String(value).replace(/\\(?=\r?\n)/g, '').replace(/\\(?=[!-/:-@[-`{-~])/g, '').replace(/\s+/g, '');
   }
 
-  function clearOwnResidue(pattern, owned = () => true, current = () => true) {
+  function clearOwnResidue(pattern, owned = () => true, current = () => true, whileGenerating = false) {
     return safe(() => {
       const box = composer();
-      if (!current() || !composerWritable() || generating() || stopButton() || hasComposerAttachments()) return false;
+      if (!current() || !composerWritable() || (!whileGenerating && (generating() || stopButton())) || hasComposerAttachments()) return false;
       const text = compactDraft(editorText(box));
       if (!text || !pattern.test(text) || !owned(text)) return false;
       box.focus();
       const selection = document.getSelection();
       if (!current() || !selection || document.activeElement !== box) return false;
       selection.selectAllChildren(box);
+      if (!current()) return false;
       document.execCommand('delete', false);
       return visibleComposerText(editorText(box)) === '';
     }, false);
@@ -2782,7 +3489,7 @@ var CLF_DOM = (() => {
     channel.port2.postMessage(null);
   }
 
-  async function send({ acceptanceTimeoutMs = 30000, stillCurrent = () => true, stillCurrentAfterClick = null, matchesUser = null, observeEvidence = null, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null, receiptTimeoutMs = null, mention = null, explain = null, sentRequest = null, whileGenerating = false } = {}) {
+  async function send({ acceptanceTimeoutMs = 30000, stillCurrent = () => true, stillCurrentAfterClick = null, matchesUser = null, observeEvidence = null, clearAcceptedDraft = true, beforeSend = null, acceptUserReceipt = null, receiptTimeoutMs = null, mention = null, mentionInserted = null, explain = null, sentRequest = null, whileGenerating = false, diagnostic = null } = {}) {
     // Why a Send ended without acceptance, as one short code for the caller's diagnostics (#820).
     // It names the first refusal only and never changes what Send does.
     const refused = (why) => { try { explain?.(why); } catch { /* Diagnostics never change Send. */ } return false; };
@@ -2812,6 +3519,39 @@ var CLF_DOM = (() => {
       const priorUserIds = new Set(priorUsers.map((message) => message.id).filter(Boolean));
       let submittedMessageObserved = false;
       let clickedAt = null;
+      let clickedControl = null;
+      let projectFallbackTried = false;
+        const sendForm = box.closest('form');
+        let formSubmits = 0;
+        const onFormSubmit = () => { formSubmits++; };
+        sendForm?.addEventListener('submit', onFormSubmit, true);
+        const reportSend = (stage, result = 'pending') => {
+          if (typeof diagnostic !== 'function') return;
+          try {
+            const form = composer()?.closest('form');
+            const candidates = form ? [...form.querySelectorAll('button')].filter(node =>
+              node.closest('form') === form && renderedComposerNode(node)).slice(0, 8) : [];
+            const short = value => String(value ?? '').replace(/[\r\n\t]/g, ' ').slice(0, 80);
+            const alerts = [...document.querySelectorAll('[role="alert"], [role="status"], [data-sonner-toast], [data-state="open"][data-toast]')]
+              .filter(node => renderedComposerNode(node)).slice(0, 3)
+              .map(node => String(node.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120));
+            diagnostic({ stage, result, project: !!projectHomeId(),
+              clickAt: clickedAt, clickControl: clickedControl ? {
+                label: short(clickedControl.getAttribute('aria-label')),
+                testid: short(clickedControl.getAttribute('data-testid')),
+                type: short(clickedControl.type), inForm: clickedControl.closest('form') === sendForm
+              } : null,
+              hidden: document.hidden, visibility: document.visibilityState === 'visible' ? 'visible' : 'hidden',
+              editorFocused: document.activeElement === box, editorConnected: box.isConnected,
+              editorLength: Math.min(120000, draftText().length), expectedLength: Math.min(120000, submitted.length),
+              candidates: candidates.map(button => ({ label: short(button.getAttribute('aria-label')),
+                testid: short(button.getAttribute('data-testid')), type: short(button.type),
+                disabled: button.disabled, ariaDisabled: button.getAttribute('aria-disabled') === 'true',
+                inForm: button.closest('form') === form, enabled: sendButtonEnabled(button) })),
+              sendCandidates: sendControls().length, sendEnabled: sendButtonEnabled(sendButton()),
+              formPresent: !!form, formSubmits: Math.min(20, formSubmits), alerts });
+          } catch { /* Diagnostics never change native Send. */ }
+        };
 
       // click()/dispatchEvent() only prove that JavaScript ran, not that ChatGPT accepted a
       // prompt. Observe for a page-owned consequence instead of sleeping and re-sampling on a
@@ -2858,6 +3598,7 @@ var CLF_DOM = (() => {
         let observer = null;
         let timer = null;
         let unsubscribeEvidence = null;
+        const diagnosticTimers = [];
         // Core mention state (#861): added by the authorized click, which resumes only after the
         // editor has taken the token into its own document. Never before authorization: the
         // caller's draft lease reads any edit of the prompt as someone else's.
@@ -2873,8 +3614,10 @@ var CLF_DOM = (() => {
         const ownMentions = () => mentionAdded ? [...box.querySelectorAll(`[app-mention-path="${mention.path}"]`)].filter(node => !priorMentions.has(node)) : [];
         const finish = (value, why = attempted ? 'not-accepted' : 'send-not-ready') => {
           if (done) return;
+          reportSend('finish', value ? 'accepted' : why);
           if (!value) refused(why);
           done = true;
+          sendForm?.removeEventListener('submit', onFormSubmit, true);
           // A Send that was not accepted leaves the prompt as it was approved, without our token.
           // The editor may have drawn its own token in place of the one we inserted.
           const own = value ? [] : safe(ownMentions, []);
@@ -2884,6 +3627,7 @@ var CLF_DOM = (() => {
           if (observer) observer.disconnect();
           if (unsubscribeEvidence) unsubscribeEvidence();
           if (timer !== null) clearTimeout(timer);
+          for (const pending of diagnosticTimers) clearTimeout(pending);
           for (const pending of mentionTimers) clearTimeout(pending);
           // A fresh matching user row proves this text was accepted. Some provider
           // transitions retain that same draft; leaving it lets the next Loop append
@@ -2950,6 +3694,8 @@ var CLF_DOM = (() => {
               if (added) {
                 mentionAdded = true;
                 mentioning = true;
+                // Evidence of origin: the app itself put this exact connector name after its text.
+                if (typeof mentionInserted === 'function') safe(() => mentionInserted(added.textContent || mention.name || ''), undefined);
                 resumeClick = () => click(true);
                 // One task later by a message, not a 0 ms timer: Firefox held that timer 25 s in
                 // the minimized window of app-opened chats (2026-10-15). The 1.5 s fallback for a
@@ -2972,15 +3718,46 @@ var CLF_DOM = (() => {
                 timer = setTimeout(() => { check(); finish(false); }, receiptTimeoutMs);
             }
             clickedAt = Date.now();
-            try { control.click(); } catch { return finish(false); }
+            clickedControl = control;
+            reportSend('click-before');
+            try { control.click(); reportSend('click-after', 'returned'); }
+            catch { reportSend('click-after', 'threw'); return finish(false); }
             check(); // Synchronous navigation/cancellation during click also re-proves ownership.
           };
           if (!beforeSend) return click();
           authorizing = true;
           // Claim/dispatch authority belongs at readiness, not before a possibly long
           // disabled-Send wait. This is still one attempt under the existing deadline.
-          try { Promise.resolve(beforeSend(() => !done && stillCurrent())).then(allowed => allowed === true ? click() : finish(false, 'not-authorized'), () => finish(false, 'not-authorized')); }
+          reportSend('authorize-before');
+          try { Promise.resolve(beforeSend(() => !done && stillCurrent(), reportSend)).then(allowed => {
+            reportSend('authorize-after', allowed === true ? 'allowed' : 'denied');
+            return allowed === true ? click() : finish(false, 'not-authorized');
+          }, () => { reportSend('authorize-after', 'threw'); finish(false, 'not-authorized'); }); }
           catch { finish(false, 'not-authorized'); }
+        };
+
+        // Project home sometimes ignores its programmatic blue Enviar click while
+        // leaving the exact rich-editor draft in place. Retry through the *same*
+        // composer's native form once, only if neither a native request nor an
+        // accepted user row can be observed. A changed/cleared draft, new route,
+        // or evidence of a request makes a second submission unsafe.
+        const projectClickFallback = () => {
+          reportSend('22s', attempted ? 'attempted' : 'not-clicked');
+          if (done || !attempted || projectFallbackTried || !projectHomeId() ||
+              !acceptUserReceipt || !sentRequest || clickedAt === null) return;
+          if (accepted()) return finish(true);
+          if (sentRequest(clickedAt)) return;
+          if (!stillCurrent() || conversationId() !== beforeConversation ||
+              composer() !== box || !box.isConnected || busy() ||
+              draftText() !== (mentionedDraft ?? submitted) ||
+              !sendButtonEnabled(sendButton())) return;
+          const form = box.closest('form');
+          if (!form || !form.isConnected || typeof form.requestSubmit !== 'function') return;
+          projectFallbackTried = true;
+          reportSend('form-before');
+          try { form.requestSubmit(); reportSend('form-after', 'returned'); }
+          catch { reportSend('form-after', 'threw'); }
+          check();
         };
 
         observer = new MutationObserver(check);
@@ -2993,7 +3770,29 @@ var CLF_DOM = (() => {
         if (observeEvidence) unsubscribeEvidence = observeEvidence(check);
         // Readiness and acceptance share one deadline below the app's command lease.
         const timeout = Number.isFinite(acceptanceTimeoutMs) ? Math.max(1, Math.min(30000, acceptanceTimeoutMs)) : 30000;
-        timer = setTimeout(() => { if (attempted) check(); if (!attempted || !acceptUserReceipt) finish(false); }, timeout);
+        if (diagnostic) {
+          diagnosticTimers.push(setTimeout(() => { if (!done && !projectHomeId()) reportSend('22s', attempted ? 'attempted' : 'not-clicked'); }, 22000));
+          diagnosticTimers.push(setTimeout(() => { if (!done) reportSend('30s', attempted ? 'attempted' : 'not-clicked'); }, 30000));
+        }
+        if (projectHomeId() && acceptUserReceipt && sentRequest && timeout >= 25000)
+          diagnosticTimers.push(setTimeout(() => { if (!done) projectClickFallback(); }, 22000));
+        timer = setTimeout(() => {
+          reportSend('30s', attempted ? 'attempted' : 'not-clicked');
+          if (attempted) check();
+          if (!attempted || !acceptUserReceipt) {
+            const controls = projectHomeId() ? sendControls() : null;
+            const reason = controls
+              ? controls.length === 0 ? 'project-send-missing'
+                : controls.length > 1 ? 'project-send-ambiguous'
+                  : !sendButtonEnabled(controls[0]) ? 'project-send-disabled' : 'send-not-ready'
+              : 'send-not-ready';
+            finish(false, reason);
+          } else if (projectHomeId() && !sentRequest?.(clickedAt) &&
+                     conversationId() === beforeConversation && composer() === box &&
+                     draftText() === (mentionedDraft ?? submitted)) {
+            finish(false, 'send-click-ignored');
+          }
+        }, timeout);
         check();
       });
     } catch {
@@ -3513,7 +4312,8 @@ var CLF_DOM = (() => {
     }
     return false;
   }
-  function modelPickerAccess(stillCurrent) {
+  function modelPickerAccess(stillCurrent, observe = () => {}, progress = () => {}) {
+    const read = async () => { const value = await readPickerState(); observe(value); return value; };
     const shown = node => node && !node.closest('[hidden],[aria-hidden="true"],[inert]') && node.getClientRects().length > 0;
     const picker = () => document.querySelector(PICKER);
     const trigger = modelPickerTrigger;
@@ -3522,9 +4322,9 @@ var CLF_DOM = (() => {
       const panel = picker();
       return panel && panel.closest('[role="menu"],[role="dialog"]')?.getAttribute('data-state') !== 'closed' ? panel : null;
     };
-    const wait = (read, timeout = 3000) => new Promise(resolve => {
+    const wait = (read, timeout = 3000, pollMs = 0) => new Promise(resolve => {
       let reading = false, dirty = false, done = false;
-      const finish = value => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); resolve(value); };
+      const finish = value => { if (done) return; done = true; observer.disconnect(); clearTimeout(timer); if (poller !== null) clearInterval(poller); resolve(value); };
       const check = async () => {
         if (done) return;
         if (!stillCurrent()) return finish(null);
@@ -3536,12 +4336,14 @@ var CLF_DOM = (() => {
       };
       const observer = new MutationObserver(check);
       observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+      const poller = pollMs > 0 ? setInterval(check, pollMs) : null;
       const timer = setTimeout(() => finish(null), timeout); void check();
     });
-    const state = predicate => wait(async () => { const value = await readPickerState(); return value && (!predicate || predicate(value)) ? value : null; });
+    // Fiber metadata can hydrate after the menu DOM mounted without a further DOM mutation.
+    const state = predicate => wait(async () => { const value = await read(); return value && (!predicate || predicate(value)) ? value : null; }, 3000, 250);
     // The shell trigger needs MAIN ownership proof. A cold account can hydrate
     // after the first reply, so DOM readiness must refresh that proof as well.
-    const readyTrigger = () => wait(async () => { await readPickerState(); return trigger(); }, 15000);
+    const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
     const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
     return {
       state,
@@ -3560,10 +4362,32 @@ var CLF_DOM = (() => {
         // enter here directly, without the New Chat reuse/catalog preparation.
         // Wait for that surface, then use the same owned Chat transition before
         // interpreting account choices. Work's picker is not a denied Chat model.
-        if (!await readyTrigger() || !await prepareChatModelSurface(stillCurrent)) return null;
+        progress('trigger');
+        if (!await readyTrigger()) return null;
+        progress('chat-surface');
+        if (!await prepareChatModelSurface(stillCurrent)) return null;
         // A retained exit-animation node is not an open native menu.
-        if (!openPicker()) { const button = await readyTrigger(); if (!key(button, 'Enter') || !await wait(openPicker)) return null; }
-        return state();
+        if (!openPicker()) {
+          progress('open');
+          const button = await readyTrigger();
+          if (!key(button, 'Enter')) return null;
+          if (!await wait(openPicker, 1500)) {
+            if (!stillCurrent()) return null;
+            // A cold or background button may remount during hydration or ignore synthetic Enter
+            // without window focus; re-acquire the trigger and fall back once before failing.
+            const retryButton = await readyTrigger();
+            if (!retryButton) return null;
+            if (!openPicker()) {
+              const reopened = retryButton !== button && key(retryButton, 'Enter') && await wait(openPicker, 1000);
+              if (!stillCurrent()) return null;
+              if (!reopened && !openPicker()) {
+                retryButton.click();
+                if (!await wait(openPicker, 1500)) return null;
+              }
+            }
+          }
+        }
+        progress('read'); return state();
       },
       async close() {
         try {
@@ -3578,7 +4402,7 @@ var CLF_DOM = (() => {
         const closed = Boolean(await wait(() => !shown(picker()) && (!dialog?.isConnected || !shown(dialog))));
         // Rebind passive selection proof to the closed trigger, not the removed
         // menu node. Reading metadata never reopens or changes the picker.
-        if (closed && stillCurrent()) await readPickerState();
+        if (closed && stillCurrent()) await read();
         return closed && stillCurrent();
         } finally { motion?.remove(); motion = null; }
       },
@@ -3620,7 +4444,7 @@ var CLF_DOM = (() => {
           // On a lane it cannot read the picker reads as nothing: that proves the move, and the
           // next key goes on toward a lane it can read. Nothing is selected on the way.
           while (at !== to && !current.choices.some(c => c.bucket === order[at])) {
-            if (!await wait(async () => !await readPickerState()) || !press(direction)) return null;
+            if (!await wait(async () => !await read()) || !press(direction)) return null;
             at += step;
           }
           const version = current.version, expected = order[at];
@@ -3714,96 +4538,181 @@ var CLF_DOM = (() => {
     if (!closed) failure('picker_close_failed');
     return restored && closed && stillCurrent() && result.size ? [...result.values()] : null;
   }
-  async function selectModelSettings(model, effort, stillCurrent = () => true) {
-    if (!model && !effort) return true;
-    // The page's own picker state, read without opening anything. A worker tab opens with its model
-    // in the address and ChatGPT applies it; opening the picker only to prove that left its closing
-    // animation unfinished in a hidden, throttled tab, its focus scope hid the composer, and every
-    // worker failed "after model selection" (#1086). The same account-evaluated proof as below.
-    if (!document.querySelector(PICKER)) {
-      const passive = await readPickerState();
-      const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
-      if (now?.available && (!model || now.id === model || now.familyId === model) && (!effort || now.effort === effort)) return stillCurrent();
+  /**
+   * Why the last model/effort selection was not confirmed, in a few words for the log and the failure
+   * text (#2085): a report said "could not be confirmed" for 40 workers and nothing said which step
+   * had failed or what the picker offered. Reset by every selection; empty after a success.
+   */
+  let modelSelectionWhy = '';
+  /** The models and efforts the picker offered, from every version read, as one short line (capped). */
+  const offeredSummary = choices => safe(() => {
+    const byFamily = new Map();
+    for (const choice of choices ?? []) {
+      if (choice.available === false) continue;
+      const key = choice.familyId || choice.id; const efforts = byFamily.get(key) ?? new Set(); if (choice.effort) efforts.add(choice.effort); byFamily.set(key, efforts);
     }
-    const ui = modelPickerAccess(stillCurrent), original = await ui.open();
-    if (!original) { await ui.close(); return false; }
-    // Account-evaluated exact selection is already proof; visiting unrelated
-    // versions can reset it or fail unnecessarily. Captions and denied choices
-    // do not qualify, and native closure still has to succeed.
-    const current = original.choices.find(choice => choice.bucket === original.currentBucket);
-    if (current?.available && (current.id === model || current.familyId === model) &&
-        (!effort || current.effort === effort)) {
-      const closed = await ui.close();
-      return closed && stillCurrent();
-    }
-    let selected = false, closed = false;
-    try {
-      // Exact provider slug is preferred. Existing saved display slugs may resolve
-      // only to an actually observed, available pair; never to an account default.
-      const name = normalizeModelLabel(model);
-      // Effort only keeps the current model: its efforts, never another model's (CodeRabbit on #1972).
-      // An unreadable current model offers nothing, so the request stays unconfirmed.
-      const modelRank = choice => !model ? (current?.familyId && choice.familyId === current.familyId ? 2 : 0)
-        : choice.familyId === model || choice.id === model ? 2
-        : name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
-      // Every available choice of the requested model, read once across versions, so the effort
-      // can be resolved against what the account actually offers before anything is moved.
-      const offered = [];
-      for (const version of [original.versions.find(v => v.id === original.version), ...original.versions.filter(v => v.id !== original.version)]) {
-        const state = await ui.version(version.id); if (!state) return false;
-        for (const choice of state.choices) {
-          const rank = choice.available ? modelRank(choice) : 0;
-          if (rank) offered.push({ version: version.id, choice, rank });
+    return [...byFamily].slice(0, 6).map(([key, efforts]) => `${String(key).slice(0, 24)}:${[...efforts].join('/')}`).join(' ').slice(0, 160);
+  }, '');
+  async function selectModelSettings(model, effort, stillCurrent = () => true, diagnostic) {
+    modelSelectionWhy = '';
+    const started = Date.now(), pair = choice => choice ? { model: choice.id, effort: choice.effort } : null;
+    const trace = { attempt: 1, phase: 'passive', outcome: 'pending', failure: null, failedPhase: null, failedVersion: null,
+      requested: { model: model || null, effort: effort || null }, resolved: null,
+      before: null, selected: null, after: null, targetVersion: null, observedVersion: null,
+      restore: 'not-needed', closed: null, offered: [], offeredTruncated: false, elapsedMs: 0,
+      visibility: document.visibilityState === 'hidden' ? 'hidden' : 'visible' };
+    const publish = () => {
+      trace.elapsedMs = Math.min(600000, Math.max(0, Date.now() - started));
+      // A diagnostic receiver cannot change selection state or turn a report failure into a Send failure.
+      if (typeof diagnostic === 'function') try { diagnostic(JSON.parse(JSON.stringify(trace))); } catch {}
+    };
+    const phase = (value, version = null) => { trace.phase = value; trace.targetVersion = version; publish(); };
+    const observe = state => {
+      if (!state) return;
+      const now = pair(state.choices.find(choice => choice.bucket === state.currentBucket));
+      if (now) trace.after = now;
+      if (!trace.before && trace.after) trace.before = trace.after;
+      trace.observedVersion = state.version;
+      for (const choice of state.choices) {
+        if (trace.offered.some(prior => prior.model === choice.id && prior.effort === choice.effort && prior.available === choice.available)) continue;
+        if (trace.offered.length === 16) { trace.offeredTruncated = true; continue; }
+        trace.offered.push({ ...pair(choice), available: choice.available });
+      }
+    };
+    const selectionFailed = (reason, code) => {
+      modelSelectionWhy = reason;
+      if (trace.failedPhase === null) { trace.failedPhase = trace.phase; trace.failedVersion = trace.targetVersion; trace.failure = !stillCurrent() ? 'owner-lost' : code || 'unknown'; }
+      return false;
+    };
+    let result = false;
+    const choose = async () => {
+      if (!model && !effort) return true;
+      // The page's own picker state, read without opening anything. A worker tab opens with its model
+      // in the address and ChatGPT applies it; opening the picker only to prove that left its closing
+      // animation unfinished in a hidden, throttled tab, its focus scope hid the composer, and every
+      // worker failed "after model selection" (#1086). The same account-evaluated proof as below.
+      if (!document.querySelector(PICKER)) {
+        const passive = await readPickerState(); observe(passive);
+        const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
+        if (now?.available && (!model || now.id === model || now.familyId === model) && (!effort || now.effort === effort)) {
+          trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
-      /*
-       * An effort the account no longer offers resolves to the nearest one it does.
-       *
-       * ChatGPT's newer model picker replaced its effort ladder: measured on 2026-09-26, the thinking
-       * models offer `medium`, `high` and `max`, and the step the UI now labels "Sehr hoch" is `max`.
-       * `xhigh` is simply gone. A saved `multiAgent.defaultReasoning = xhigh` therefore matched no
-       * choice at all, and every worker spawn failed outright with "The requested model or reasoning
-       * is unavailable" — worker-11, -12 and -13 in one homelab run, each one work the prime then had
-       * to do itself or abandon.
-       *
-       * Nearest by position in the shared vocabulary, ties upward: the request asked for at least
-       * this much reasoning, so the step above honours it better than the step below. Only within the
-       * requested model — a missing model still refuses, because picking a different model is not a
-       * rounding decision.
-       */
-      let wantedEffort = effort;
-      if (effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
-        const ladder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-        const target = ladder.indexOf(effort);
-        const efforts = [...new Set(offered.map(entry => entry.choice.effort))].filter(value => ladder.includes(value));
-        if (target >= 0 && efforts.length) {
-          efforts.sort((a, b) => {
-            const da = Math.abs(ladder.indexOf(a) - target), db = Math.abs(ladder.indexOf(b) - target);
-            return da - db || ladder.indexOf(b) - ladder.indexOf(a);
-          });
-          wantedEffort = efforts[0];
-        }
+      phase('open');
+      const ui = modelPickerAccess(stillCurrent, observe, phase), original = await ui.open();
+      if (!original) {
+        selectionFailed('the picker did not open or could not be read', 'unreadable');
+        phase('close'); trace.closed = await ui.close(); return false;
       }
-      const candidates = offered.filter(entry => !wantedEffort || entry.choice.effort === wantedEffort);
-      // An earlier version's display name cannot shadow a later exact execution id.
-      // Captions such as High are effort labels, never model-name aliases. Repeated
-      // Latest/version entries may describe the same pair; distinct families may not.
-      const rank = Math.max(0, ...candidates.map(candidate => candidate.rank));
-      const matches = candidates.filter(candidate => candidate.rank === rank);
-      if (!matches.length || (model && new Set(matches.map(candidate => candidate.choice.familyId)).size !== 1) ||
-          (model && wantedEffort && new Set(matches.map(candidate => `${candidate.choice.id}\u0000${candidate.choice.effort}`)).size !== 1)) return false;
-      const wanted = matches.find(candidate => candidate.version === original.version && candidate.choice.bucket === original.currentBucket) || matches[0];
-      const state = await ui.version(wanted.version), choice = wanted.choice;
-      // Versions can change while traversing the UI. Revalidate before moving its slider.
-      if (!state?.choices.some(next => next.bucket === choice.bucket && next.available && next.id === choice.id && next.effort === choice.effort)) return false;
-      const after = await ui.bucket(choice.bucket);
-      const confirmed = after?.choices.find(c => c.bucket === after.currentBucket);
-      selected = stillCurrent() && confirmed?.available === true && confirmed.id === choice.id && confirmed.effort === choice.effort;
-    } finally {
-      if (!selected && stillCurrent() && await ui.version(original.version)) await ui.bucket(original.currentBucket);
-      closed = await ui.close();
+      // Account-evaluated exact selection is already proof; visiting unrelated
+      // versions can reset it or fail unnecessarily. Captions and denied choices
+      // do not qualify, and native closure still has to succeed.
+      const current = original.choices.find(choice => choice.bucket === original.currentBucket);
+      if (current?.available && (current.id === model || current.familyId === model) &&
+          (!effort || current.effort === effort)) {
+        trace.resolved = pair(current); trace.selected = pair(current);
+        phase('close'); const closed = trace.closed = await ui.close();
+        if (!closed) return selectionFailed('the picker did not close', 'close-failed');
+        return stillCurrent();
+      }
+      let selected = false, closed = false;
+      try {
+        // Exact provider slug is preferred. Existing saved display slugs may resolve
+        // only to an actually observed, available pair; never to an account default.
+        const name = normalizeModelLabel(model);
+        // Effort only keeps the current model: its efforts, never another model's (CodeRabbit on #1972).
+        // An unreadable current model offers nothing, so the request stays unconfirmed.
+        const modelRank = choice => !model ? (current?.familyId && choice.familyId === current.familyId ? 2 : 0)
+          : choice.familyId === model || choice.id === model ? 2
+          : name && normalizeModelLabel(choice.familyLabel) === name ? 1 : 0;
+        // Every available choice of the requested model, read once across versions, so the effort
+        // can be resolved against what the account actually offers before anything is moved.
+        const offered = [], seen = [];
+        for (const version of [original.versions.find(v => v.id === original.version), ...original.versions.filter(v => v.id !== original.version)]) {
+          phase('enumerate-version', version.id);
+          const state = await ui.version(version.id); if (!state) return selectionFailed('a model version could not be read', 'unreadable');
+          for (const choice of state.choices) {
+            seen.push(choice);
+            const rank = choice.available ? modelRank(choice) : 0;
+            if (rank) offered.push({ version: version.id, choice, rank });
+          }
+        }
+        /*
+         * An effort the account no longer offers resolves to the nearest one it does.
+         *
+         * ChatGPT's newer model picker replaced its effort ladder: measured on 2026-09-26, the thinking
+         * models offer `medium`, `high` and `max`, and the step the UI now labels "Sehr hoch" is `max`.
+         * `xhigh` is simply gone. A saved `multiAgent.defaultReasoning = xhigh` therefore matched no
+         * choice at all, and every worker spawn failed outright with "The requested model or reasoning
+         * is unavailable" — worker-11, -12 and -13 in one homelab run, each one work the prime then had
+         * to do itself or abandon.
+         *
+         * Nearest by position in the shared vocabulary, ties upward: the request asked for at least
+         * this much reasoning, so the step above honours it better than the step below. Only within the
+         * requested model — a missing model still refuses, because picking a different model is not a
+         * rounding decision.
+         */
+        phase('resolve');
+        let wantedEffort = effort;
+        if (effort && offered.length && !offered.some(entry => entry.choice.effort === effort)) {
+          const ladder = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+          const target = ladder.indexOf(effort);
+          const efforts = [...new Set(offered.map(entry => entry.choice.effort))].filter(value => ladder.includes(value));
+          if (target >= 0 && efforts.length) {
+            efforts.sort((a, b) => {
+              const da = Math.abs(ladder.indexOf(a) - target), db = Math.abs(ladder.indexOf(b) - target);
+              return da - db || ladder.indexOf(b) - ladder.indexOf(a);
+            });
+            wantedEffort = efforts[0];
+          }
+        }
+        const candidates = offered.filter(entry => !wantedEffort || entry.choice.effort === wantedEffort);
+        // An earlier version's display name cannot shadow a later exact execution id.
+        // Captions such as High are effort labels, never model-name aliases. Repeated
+        // Latest/version entries may describe the same pair; distinct families may not.
+        const rank = Math.max(0, ...candidates.map(candidate => candidate.rank));
+        const matches = candidates.filter(candidate => candidate.rank === rank);
+        if (!matches.length) return selectionFailed(`${model ? `model ${String(model).slice(0, 30)}` : 'the current model'}${wantedEffort ? ` with ${wantedEffort}` : ''} is not offered; the picker offers ${offeredSummary(seen) || 'nothing readable'}`, 'not-offered');
+        if (model && new Set(matches.map(candidate => candidate.choice.familyId)).size !== 1) return selectionFailed('more than one model matches the request', 'ambiguous-model');
+        if (model && wantedEffort && new Set(matches.map(candidate => `${candidate.choice.id}\u0000${candidate.choice.effort}`)).size !== 1) return selectionFailed('more than one choice matches the request', 'ambiguous-choice');
+        const wanted = matches.find(candidate => candidate.version === original.version && candidate.choice.bucket === original.currentBucket) || matches[0];
+        const choice = wanted.choice; trace.resolved = pair(choice);
+        phase('select-version', wanted.version);
+        const state = await ui.version(wanted.version);
+        // Versions can change while traversing the UI. Revalidate before moving its slider.
+        if (!state?.choices.some(next => next.bucket === choice.bucket && next.available && next.id === choice.id && next.effort === choice.effort)) return selectionFailed('the picker changed while it was read', 'changed');
+        phase('select-effort', wanted.version);
+        const after = await ui.bucket(choice.bucket);
+        const confirmed = after?.choices.find(c => c.bucket === after.currentBucket);
+        trace.selected = pair(confirmed);
+        selected = stillCurrent() && confirmed?.available === true && confirmed.id === choice.id && confirmed.effort === choice.effort;
+        if (!selected) selectionFailed(!stillCurrent() ? 'the chat changed meanwhile'
+          : `the picker showed ${confirmed ? `${String(confirmed.id).slice(0, 24)}/${confirmed.effort}` : 'nothing readable'} after choosing ${String(choice.id).slice(0, 24)}/${choice.effort}`, !stillCurrent() ? 'owner-lost' : 'mismatch');
+      } finally {
+        if (!selected) {
+          trace.restore = 'skipped';
+          if (stillCurrent()) {
+            trace.restore = 'failed'; phase('restore-version', original.version);
+            if (await ui.version(original.version)) {
+              phase('restore-effort', original.version);
+              const restored = await ui.bucket(original.currentBucket);
+              const prior = original.choices.find(choice => choice.bucket === original.currentBucket);
+              const actual = restored?.choices.find(choice => choice.bucket === restored.currentBucket);
+              if (actual?.id === prior?.id && actual?.effort === prior?.effort) trace.restore = 'confirmed';
+            }
+          }
+        }
+        phase('close'); closed = trace.closed = await ui.close();
+      }
+      if (selected && !closed) return selectionFailed('the picker did not close', 'close-failed');
+      return selected && closed && stillCurrent();
+    };
+    try { result = await choose(); return result; }
+    finally {
+      if (!result && !modelSelectionWhy) selectionFailed(!stillCurrent() ? 'the chat changed meanwhile' : 'the selection was not confirmed', !stillCurrent() ? 'owner-lost' : 'unknown');
+      trace.outcome = result ? 'confirmed' : 'failed';
+      publish();
     }
-    return selected && closed && stillCurrent();
   }
 
   /**
@@ -3861,7 +4770,8 @@ var CLF_DOM = (() => {
       new URL(link.href, location.href).origin === location.origin &&
       projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
     return new Promise(resolve => {
-      let clicked = false, done = false, lastObservation = 'source-not-ready', residueChecking = false;
+      let clicked = false, done = false, lastObservation = 'source-not-ready', residueChecking = false, residueClears = 0;
+      let residueStableTicks = 0;
       let checkedResidue = '';
       // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
@@ -3875,7 +4785,7 @@ var CLF_DOM = (() => {
         if (!result) reportFailure(reason);
         resolve(result);
       };
-      const check = () => {
+      const check = (routeTick = false) => {
         if (done) return;
         if (!stillCurrent()) return finish(false, 'current-lost');
         // Since October 2026 ChatGPT keeps the same editor element from the chat to the Project
@@ -3886,13 +4796,20 @@ var CLF_DOM = (() => {
           const box = composer();
           const draft = editorText(box);
           if (!draft) checkedResidue = '';
-          if (!residueChecking && draft && draft !== checkedResidue && RESUME_RESIDUE.test(compactDraft(draft))) {
+          if (!residueChecking && residueClears < 3 && draft && draft !== checkedResidue) {
             checkedResidue = draft;
             residueChecking = true;
             void clearResumeResidue(entry.sessionId,
               () => !done && stillCurrent() && projectHomeId() === entry.id).then(cleared => {
               residueChecking = false;
-              if (cleared) checkedResidue = '';
+              if (cleared) {
+                residueClears++;
+                // Only the newly recognized first-message hydration requires
+                // a settle window. Legacy resume-brief cleanup stays immediate.
+                residueStableTicks = (FIRST_MESSAGE_RESIDUE.test(draft) ||
+                  FRAMED_RESUME_RESIDUE.test(draft)) ? 2 : 0;
+                checkedResidue = '';
+              }
               check();
             }, () => { residueChecking = false; check(); });
           }
@@ -3900,6 +4817,13 @@ var CLF_DOM = (() => {
           if (!composer()?.isConnected || !composerSubmitReady()) {
             const why = composerNotReadyReason();
             lastObservation = why ? 'composer-not-ready:' + why : 'composer-not-ready';
+            return;
+          }
+          // React may hydrate the draft again. Only real route-watcher ticks,
+          // not DOM mutation bursts, count towards the brief settle period.
+          // No extra timer and never more than three clears.
+          if (residueStableTicks > 0) {
+            if (routeTick === true) residueStableTicks--;
             return;
           }
           if (turns().some(turn => !onKeptPage(turn.node))) {
@@ -3954,7 +4878,8 @@ var CLF_DOM = (() => {
         // for observing the replacement editor after the one permitted click.
         clearTimeout(timer);
         timer = setTimeout(
-          () => finish(false, 'transition-timeout:last=' + lastObservation),
+          () => finish(false, lastObservation.startsWith('composer-not-ready:has-text:')
+            ? 'composer-has-foreign-text' : 'transition-timeout:last=' + lastObservation),
           PROJECT_TRANSITION_MS
         );
         links[0].click();
@@ -3963,7 +4888,7 @@ var CLF_DOM = (() => {
       const observer = new MutationObserver(check);
       observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true });
       // A route rewrite through history.replaceState changes no DOM by itself.
-      const routeWatch = setInterval(check, 250);
+      const routeWatch = setInterval(() => check(true), 250);
       let timer = setTimeout(
         () => finish(false, 'source-ready-timeout:last=' + lastObservation),
         PROJECT_SOURCE_READY_MS
@@ -4141,6 +5066,12 @@ var CLF_DOM = (() => {
     branchInNewChat,
     openQuestionEdit,
     rememberTypedBrief,
+    rememberAppDraft,
+    acceptAppDraftFingerprints,
+    clearOwnInsertion,
+    leaseOwnInsertion,
+    projectDraftEvidence,
+    prepareAppComposer,
     projectCreateControl,
     projectCreateForm,
     revealSidebar,
@@ -4164,6 +5095,7 @@ var CLF_DOM = (() => {
     pluginInstalledButtons,
     pluginManagementIdle,
     selectModelSettings,
+    modelSelectionFailure: () => modelSelectionWhy,
     temporaryChatReady: () => safe(() => {
       // The page's own state, where a mounted turn has published it. The glyph below is the only
       // evidence an empty document has, and a layout that stops drawing it stops proving the
@@ -4213,6 +5145,8 @@ var CLF_DOM = (() => {
     approvalWaiting,
     approvalCard,
     approvalCards,
+    approvalConfirmationDialog,
+    focusPendingApproval,
     answerApprovalCard,
     stopButton,
     stopGeneration,

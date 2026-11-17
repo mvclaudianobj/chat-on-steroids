@@ -3,9 +3,27 @@ import { connect, getStatus, onStatusChange } from '../connection.js';
 import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
-import { enqueueInput, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, type InputArgs, type InputEntry } from './input.js';
+import { getSlotRoutingConfig, owningSlot, slotConnection, slotRoutingReady } from '../slot-routing.js';
+import { enqueueInput, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
 
-function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
+async function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
+  const ownerSlot = await owningSlot(entry.sessionId ?? entry.id);
+  const slot = entry.openingSlot ?? ownerSlot;
+  if (slotRoutingReady()) {
+    if (!slot)
+      throw new Error('O slot de origem desta sessão não pôde ser confirmado.');
+    if (entry.openingSlot && entry.openingSlot !== ownerSlot)
+      throw new Error('A identidade do slot de abertura mudou.');
+    if (slotConnection(slot).state === 'connected') return;
+    // Slot 1 retains its existing external browser launch while the extension
+    // starts. Embedded and additional slots never borrow the global OS browser.
+    if (slot !== 1 || getSlotRoutingConfig(slot)?.browser === 'cos')
+      throw new Error('O navegador do slot da sessão não está conectado ou não tem identidade comprovada.');
+  } else if (slot !== null && slot !== 1) {
+    // A confirmed slot 2/3 opening must remain queued if main did not install
+    // the routing authority, even while the global browser is available.
+    throw new Error('Roteamento de slots indisponível. O navegador do slot adicional não foi aberto.');
+  }
   const marker = `cos-input=${encodeURIComponent(entry.id)}`;
   return wakeBrowserUrl(entry.conversationId ? `https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}` : `https://chatgpt.com/?${marker}#${marker}`, retry, getConfig().ui.backgroundChats === true);
 }
@@ -59,6 +77,9 @@ export async function cancelDesktopInput(id: string): Promise<boolean> {
   const start = starting.get(id);
   start?.abort(new Error('Input cancelled'));
   return await cancelInput(id) || !!start;
+}
+export async function retireDesktopOpening(sessionId: string): Promise<void> {
+  for (const id of await retireRemovedOpening(sessionId)) starting.get(id)?.abort(new Error('Input cancelled'));
 }
 async function startAcceptedInput(entry: InputEntry, controller: AbortController): Promise<void> {
   try {

@@ -147,6 +147,16 @@ it('does not overwrite a focused dirty settings field on an unsolicited state pu
 
   expect(w.document.activeElement).toBe(field);
   expect(field.value).toBe('tunnel_USER_IS_STILL_TYPING');
+  // P1-02: status and permissions must change even while the Settings editor is dirty.
+  w.document.querySelector<HTMLButtonElement>('[data-tab="home"]')?.click();
+  const live = structuredClone(state) as any;
+  live.status.state = 'connected';
+  live.config.capabilities.read = false;
+  stateListener(live);
+  expect(field.value).toBe('tunnel_USER_IS_STILL_TYPING');
+  expect((w.document.querySelector<HTMLInputElement>('[data-cap="read"]'))?.checked).toBe(false);
+  expect(w.document.getElementById('sidebarConnection')?.classList.contains('is-connected')).toBe(true);
+  expect((w.document.getElementById('readOnlyBtn') as HTMLButtonElement).getAttribute('aria-pressed')).toBe('true');
 
   // Log lines already on screen follow a language change, not only the ones added after it.
   const clock = () => w.document.querySelector('#fullFeed time')!.textContent!;
@@ -1235,6 +1245,22 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   expect((doc.getElementById('contextWarningTokens') as HTMLInputElement).value).toBe(String(before.sessions.advisoryTokens));
 });
 
+it('autosaves a 400000 compact threshold from Settings instead of reverting it on repaint', async () => {
+  const mounted = await mountChat();
+  await settle();
+  const field = mounted.window.document.getElementById('autoCompactTokens') as HTMLInputElement;
+  field.value = '400000';
+  field.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
+  await waitFor(() => expect(mounted.calls.at(-1)?.compaction.autoTokens).toBe(400000));
+  await waitFor(() => expect(mounted.window.document.querySelector('.toast')?.textContent).toBe('Saved'));
+  const next = structuredClone(mounted.state);
+  next.config.compaction.autoTokens = 400000;
+  mounted.push(next);
+  await settle();
+  expect(field.value).toBe('400000');
+  expect(mounted.window.document.getElementById('contextThreshold')?.textContent).toBe('400K');
+});
+
 it('draws the inbox when the layout changes before any chat is loaded, and the tree again when it changes back', async () => {
   const mounted = await mountChat();
   await settle();
@@ -1853,11 +1879,9 @@ it.each(['wizConnect', 'connectionPopoverToggle'])(
         live.config = { ...live.config, ...structuredClone(patch) };
         return Promise.resolve({ ok: true as const, data: structuredClone(live) });
       },
-      setApiKey: () => {
-        order.push('key');
-        live.hasApiKey = true;
-        return Promise.resolve({ ok: true as const, data: structuredClone(live) });
-      },
+      // The F3 key must come from a verified preload click/native CEO dialog,
+      // never from this renderer-facing API.
+      setApiKey: () => { throw new Error('untrusted secret:set must not run'); },
       connect
     });
     live = mounted.state;
@@ -1876,9 +1900,22 @@ it.each(['wizConnect', 'connectionPopoverToggle'])(
 
     expect((doc.getElementById(buttonId) as HTMLButtonElement).disabled).toBe(false);
     (doc.getElementById(buttonId) as HTMLButtonElement).click();
-    // The Intel macOS release runner needs more than waitFor's default second for this chain.
-    await waitFor(() => expect(connect).toHaveBeenCalledOnce(), { timeout: 10_000 });
-    expect(order).toEqual(['settings', 'key', 'connect']);
+    await waitFor(() => expect(order).toEqual(['settings']));
+    expect(connect).not.toHaveBeenCalled(); // Simulated click has no native authority.
+    expect(key.value).toBe('sk-valid-setup-draft');
+    // The isolated preload, not this renderer, confirms the real click and
+    // clears only the matching draft after main writes the key. A forged DOM
+    // result must never authorize a connection, even with this flag.
+    live.hasApiKey = true;
+    order.push('key');
+    key.value = '';
+    doc.dispatchEvent(new mounted.window.CustomEvent('secret:setup:trusted-result', {
+      detail: { ok: true, state: structuredClone(live), profileId: live.config.tunnel.profileId ?? 'default',
+        draftUnchanged: true, removed: false, connectAfterSave: true }
+    }));
+    await settle();
+    expect(connect).not.toHaveBeenCalled();
+    expect(order).toEqual(['settings', 'key']);
   }
 );
 

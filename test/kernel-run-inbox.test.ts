@@ -1,10 +1,12 @@
 import { beforeEach, expect, it, vi } from 'vitest';
+vi.mock('../src/main/notification-center.js', () => ({}));
 import { z } from 'zod';
 const broker = vi.hoisted(() => ({ offer: vi.fn(), ack: vi.fn(), bareOffer: vi.fn(), bareAck: vi.fn(), release: vi.fn(), alive: vi.fn(), record: vi.fn() }));
 vi.mock('../src/main/agents.js', async (original) => ({
   ...await original<typeof import('../src/main/agents.js')>(),
   agentForCaller: () => 'worker-1', agentForFinishCaller: () => 'worker-1',
   offerMessagesForCaller: broker.offer, acknowledgeOffersForCaller: broker.ack,
+  acknowledgeOffersForCallerGuarded: broker.ack,
   offerMessages: broker.bareOffer, acknowledgeOffers: broker.bareAck,
   currentRunId: (conversationId?: string) => conversationId ? `run-${conversationId}` : null,
   currentRunForCaller: (caller: { conversationId?: string | null }) => caller.conversationId ? `run-${caller.conversationId}` : null,
@@ -19,7 +21,7 @@ vi.mock('../src/main/session/recorder.js', async (original) => ({
 vi.mock('../src/main/session/store.js', async (original) => ({
   ...await original<typeof import('../src/main/session/store.js')>(), conversationAttachment: async () => 'current'
 }));
-vi.mock('../src/main/session/input.js', () => ({ offerToolInput: async () => ({ messages: [], reminder: '' }), acknowledgeToolInput: async () => undefined, TOOL_INPUT_HEADER: '\n--- New instructions from the user ---\n' }));
+vi.mock('../src/main/session/input.js', () => ({ setProjectHomeResumeProbe: () => undefined, offerToolInput: async () => ({ messages: [], reminder: '' }), acknowledgeToolInput: async () => undefined, TOOL_INPUT_HEADER: '\n--- New instructions from the user ---\n' }));
 import { createRegistrar, dispatch, ok } from '../src/main/mcp/kernel.js';
 import { currentCall } from '../src/main/mcp/call-context.js';
 import { withInboundRequestId } from '../src/main/mcp/inbound.js';

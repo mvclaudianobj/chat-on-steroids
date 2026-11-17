@@ -31,10 +31,15 @@ import { SURFACE_IDS, configuredConnectorName, type SurfaceId } from './surfaces
 import { noteRouteRequestArrived } from '../tunnel/route-settle.js';
 import { providerSessionKey } from './provider-session.js';
 import { observeProviderSessionRequest } from '../session/correlation.js';
+import { CHAT_SLOTS, type ChatSlot } from '../../shared/slots.js';
+import { noteApprovalMcpIngress, revokeApprovalMcpProofs } from '../approval-mcp-proof.js';
+import { installPluginMcpNativeAuthority } from './plugin-native-authority.js';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 export interface McpEndpoint {
+  /** Probe token is owned by this HTTP listener, not by the latest listener started. */
+  probeHeaders?: Record<string, string>;
   /** Reuses the endpoint's actual exposure projection; no tool handlers are executed. */
   publication?: (surface: SurfaceId, observe: Parameters<typeof buildServer>[2]) => void;
   port: number;
@@ -54,6 +59,10 @@ export interface McpEndpoint {
    * which MCP server answers it, and each path is wired to exactly one (see `buildServer`).
    */
   urls: Record<SurfaceId, string>;
+  /** Optional additional slots share the listener, never Slot 1 bearer paths. */
+  slotUrls?: Partial<Record<ChatSlot, Record<SurfaceId, string>>>;
+  /** Synchronous admission fence; already accepted replies are allowed to drain. */
+  drainSlot?: (slot: ChatSlot) => void;
   /**
    * Stops accepting new requests and drains accepted ones.
    *
@@ -235,13 +244,14 @@ interface SurfaceExposure {
  * preserve Core-only feature exposure solely because the other connector was queried first.
  * Monotonicity therefore has to be per surface, which is the same boundary ChatGPT caches.
  */
-const surfaceExposure = new Map<SurfaceId, SurfaceExposure>();
+const surfaceExposure = new Map<string, SurfaceExposure>();
 
-function exposureFor(surface: SurfaceId): SurfaceExposure {
-  let state = surfaceExposure.get(surface);
+function exposureFor(surface: SurfaceId, slot: ChatSlot = 1): SurfaceExposure {
+  const key = `${slot}:${surface}`;
+  let state = surfaceExposure.get(key);
   if (!state) {
     state = { finishTool: false, userRequests: false, caps: null, sessionTools: false, agentTools: false, coreChatTools: false, find: null, linuxDesktop: false };
-    surfaceExposure.set(surface, state);
+    surfaceExposure.set(key, state);
   }
   return state;
 }
@@ -262,33 +272,94 @@ function exposureFor(surface: SurfaceId): SurfaceExposure {
  * tool rather than as a tidy refusal — which is why this is only ever called for a
  * deliberate settings change and never on its own.
  */
-export function forgetExposedSurface(): void {
-  surfaceExposure.clear();
+export function forgetExposedSurface(slot: ChatSlot = 1): void {
+  // A Slot 1 reconnect/settings change cannot erase the tool snapshot of an
+  // unrelated active secondary endpoint. Each slot owns its discovery epoch.
+  for (const key of surfaceExposure.keys()) if (key.startsWith(`${slot}:`)) surfaceExposure.delete(key);
+}
+
+export interface AdditionalMcpSlot {
+  /** Only optional slots may be supplied here; Slot 1 retains the legacy URL. */
+  slot: 2 | 3;
+  getContext: () => ToolContext;
+  /** Every incoming operation needs current external ownership proof. No proof means deny. */
+  admit: (surface: SurfaceId) => boolean;
+  kept?: Partial<Record<SurfaceId, string>>;
 }
 
 export async function startMcpServer(
   getContext: () => ToolContext,
   kept: Partial<Record<SurfaceId, string>> = {},
-  options: { port?: number } = {}
+  options: { port?: number; additionalSlots?: readonly AdditionalMcpSlot[]; dedicatedSlot?: 2 | 3 } = {}
 ): Promise<McpEndpoint> {
-  const providerProfileId = getContext().setupProfileId ?? null;
+  const serverSlot: ChatSlot = options.dedicatedSlot ?? 1;
+  // A dedicated secondary listener owns only that slot's approval receipts.
+  // Starting/restarting it must not revoke a live Slot 1 approval workflow.
+  revokeApprovalMcpProofs(options.dedicatedSlot);
+  // Production bootstrap, not a test stub: no slot tool is admitted without
+  // this AND a matching native browser/session/endpoint witness.
+  installPluginMcpNativeAuthority();
+  // One fresh identity per listener lifetime, even when an opt-in persistent URL
+  // reuses the same bearer path after restart. A slot's provider proof must never
+  // resolve an anchor observed by another slot or an older endpoint generation.
+  const endpointGeneration = randomBytes(16).toString('hex');
   // A per-session token in the path is what authorises callers. It is regenerated on
   // every app start, so a URL that leaks stops working when the app restarts, unless the
   // user opted into keeping it (`mcp.persistentUrls`, see persistent-paths.ts): then the
   // caller passes each surface's stored token, and only a well-formed one is used.
-  requestSeenAt = null;
-  surfaceRequestAt.clear();
-  resetToolClock();
-  selfTestToken = randomBytes(16).toString('hex');
-  tunnelProbeToken = randomBytes(16).toString('hex');
+  if (options.dedicatedSlot === undefined) {
+    requestSeenAt = null;
+    surfaceRequestAt.clear();
+    resetToolClock();
+    selfTestToken = randomBytes(16).toString('hex');
+    tunnelProbeToken = randomBytes(16).toString('hex');
+  } else if (options.additionalSlots?.length !== 1 ||
+             options.additionalSlots[0]?.slot !== options.dedicatedSlot) {
+    throw new Error('Dedicated MCP slot requires one matching owner');
+  }
+  const listenerSelfTestToken = options.dedicatedSlot === undefined ? selfTestToken : randomBytes(16).toString('hex');
+  const listenerProbeToken = options.dedicatedSlot === undefined ? tunnelProbeToken : randomBytes(16).toString('hex');
   // One path per surface, each with its own token. Distinct tokens rather than one shared
   // secret because the two connectors are configured separately in ChatGPT and may be
   // shared, revoked or re-pasted at different times; a single token would make "give me
   // Desktop" and "give me everything" the same act.
-  const surfacePaths = SURFACE_IDS.map((id) => ({
+  const surfacePaths: Array<{
+    id: SurfaceId;
+    slot: ChatSlot;
+    getContext: () => ToolContext;
+    admit: () => boolean;
+    basePath: string;
+  }> = (options.dedicatedSlot === undefined ? SURFACE_IDS : []).map((id) => ({
     id,
+    slot: 1 as ChatSlot,
+    getContext,
+    admit: () => true,
     basePath: `/mcp/${id}/${kept[id] && /^[A-Za-z0-9_-]{43}$/.test(kept[id]!) ? kept[id] : randomBytes(32).toString('base64url')}`
   }));
+  const bearerTokens = new Set(surfacePaths.map(route => route.basePath.split('/').at(-1)!));
+  const seenSlots = new Set<ChatSlot>(options.dedicatedSlot === undefined ? [1] : []);
+  for (const source of options.additionalSlots ?? []) {
+    if (!CHAT_SLOTS.includes(source.slot) || seenSlots.has(source.slot)) {
+      throw new Error('Invalid or duplicate MCP slot owner');
+    }
+    if (!source.getContext().setupProfileId) {
+      throw new Error('Additional MCP slot requires a bound Setup profile');
+    }
+    seenSlots.add(source.slot);
+    for (const id of SURFACE_IDS) {
+      const token = source.kept?.[id];
+      const secret = token && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : randomBytes(32).toString('base64url');
+      if (bearerTokens.has(secret)) throw new Error('MCP route token belongs to another owner');
+      bearerTokens.add(secret);
+      surfacePaths.push({
+        id,
+        slot: source.slot,
+        getContext: source.getContext,
+        admit: () => source.admit(id),
+        basePath: `/mcp/slot-${source.slot}/${id}/${secret}`
+      });
+    }
+  }
 
   // ChatGPT can keep a cached tools/list snapshot for the lifetime of a connector
   // session. If a permission is disabled after that snapshot was loaded, removing the
@@ -298,10 +369,11 @@ export async function startMcpServer(
   // previously exposed tools remain registered, and their handlers return the clear
   // TOOL_DISABLED result while the live capability is off. A fresh app/server start
   // resets the surface to the permissions that are enabled at that point.
-  forgetExposedSurface();
-  const stableContext = (surface: SurfaceId): ToolContext => {
-    const live = getContext();
-    const exposed = exposureFor(surface);
+  forgetExposedSurface(options.dedicatedSlot ?? 1);
+  const stableContext = (surface: SurfaceId, slot: ChatSlot = 1, source: () => ToolContext = getContext,
+    frozenProfileId?: string | null): ToolContext => {
+    const live = { ...source(), ...(frozenProfileId === undefined ? {} : { setupProfileId: frozenProfileId ?? undefined }) };
+    const exposed = exposureFor(surface, slot);
     if (exposed.find === null) exposed.find = !live.caps.command && live.caps.search;
     if (exposed.caps === null) {
       exposed.caps = { ...live.caps };
@@ -320,6 +392,8 @@ export async function startMcpServer(
     exposed.userRequests = exposed.userRequests ||
       (sessionTools && (live.caps.command || (live.readOnly && config.capabilities.command)));
     if (surface === 'desktop') exposed.linuxDesktop ||= config.ui.linuxDesktopEnabled === true;
+    else if (surface === 'core') exposed.linuxDesktop ||= process.platform === 'linux' &&
+      config.ui.linuxDesktopEnabled === true && live.caps.screen === true && live.caps.control === true;
     return {
       ...live,
       sessionTools,
@@ -340,17 +414,31 @@ export async function startMcpServer(
   // advertised: the Core handler has no `computer` registered at all, so a call for it
   // fails as an unknown tool inside the protocol layer, with nothing here to "helpfully"
   // forward it to the other surface.
-  const routes = surfacePaths.map((surface) => ({
-    ...surface,
-    prmPath: `${PRM_PREFIX}${surface.basePath}`,
-    url: '',
-    handler: toNodeHandler(
-      createMcpHandler(() => buildServer(stableContext(surface.id), surface.id, undefined, () => stableContext(surface.id))),
-      { onerror: (error) => logError(`MCP handler error (${surface.id}): ${error.message}`) }
-    )
-  }));
+  const routes = surfacePaths.map((surface) => {
+    const providerProfileId = surface.getContext().setupProfileId ?? null;
+    return {
+      ...surface,
+      draining: false,
+      providerProfileId,
+      prmPath: `${PRM_PREFIX}${surface.basePath}`,
+      url: '',
+      handler: toNodeHandler(
+        createMcpHandler(() => buildServer(
+          stableContext(surface.id, surface.slot, surface.getContext, providerProfileId),
+          surface.id, undefined,
+          () => stableContext(surface.id, surface.slot, surface.getContext, providerProfileId)
+        )),
+        { onerror: (error) => logError(`MCP handler error (${surface.id}): ${error.message}`) }
+      )
+    };
+  });
   const checkHost = localhostHostValidation();
   const checkOrigin = localhostOriginValidation();
+  const mayAdmit = (route: (typeof routes)[number]): boolean => {
+    if (route.draining) return false;
+    try { return route.admit() === true; }
+    catch { return false; }
+  };
 
   // A TCP connection or incomplete body is not an accepted MCP operation. Only
   // requests handed to the adapter own a response that must survive Disconnect.
@@ -368,8 +456,8 @@ export async function startMcpServer(
     const timing = createInboundTiming();
     const url = req.url ?? '';
     const pathOnly = url.split('?')[0] ?? '';
-    const selfTest = req.headers[SELF_TEST_HEADER] === selfTestToken;
-    const tunnelProbe = req.headers[TUNNEL_PROBE_HEADER] === tunnelProbeToken;
+    const selfTest = req.headers[SELF_TEST_HEADER] === listenerSelfTestToken;
+    const tunnelProbe = req.headers[TUNNEL_PROBE_HEADER] === listenerProbeToken;
 
     // Logged for every request, so the Activity tab shows what actually arrived and
     // what it was answered with. The path is reduced to a shape — it carries the
@@ -408,6 +496,10 @@ export async function startMcpServer(
     });
 
     if (prmRoute) {
+      if (!mayAdmit(prmRoute)) {
+        jsonError(res, 503, 'route_unavailable');
+        return;
+      }
       if (!checkHost(req, res)) return;
       if (!checkOrigin(req, res)) return;
       const body = protectedResourceMetadata(prmRoute.url, configuredConnectorName(prmRoute.id));
@@ -424,13 +516,17 @@ export async function startMcpServer(
       jsonError(res, 404, 'not_found');
       return;
     }
+    if (!mayAdmit(route)) {
+      jsonError(res, 503, 'route_unavailable');
+      return;
+    }
     if (!checkHost(req, res)) return;
     if (!checkOrigin(req, res)) return;
 
     // Count only a validated request to the actual MCP endpoint. OAuth metadata,
     // 404s, our own self-test and tunnel-client's startup initialize probe are not
     // evidence that ChatGPT itself reached the connector.
-    if (!selfTest && !tunnelProbe) {
+    if (route.slot === 1 && !selfTest && !tunnelProbe) {
       requestSeenAt = Date.now();
       surfaceRequestAt.set(route.id, requestSeenAt);
       noteConnectorUse(route.id, 'request', requestSeenAt);
@@ -448,10 +544,10 @@ export async function startMcpServer(
     const requestId = requestIdFromHeader(req.headers['x-request-id']);
     if (requestId) noteRouteRequestArrived(requestId);
     const dispatch = async (body?: unknown): Promise<void> => {
-      if (stopping || res.destroyed) {
+      if (stopping || !mayAdmit(route) || res.destroyed) {
         if (!res.destroyed) {
           res.setHeader('connection', 'close');
-          jsonError(res, 503, 'server_stopping');
+          jsonError(res, 503, 'route_unavailable');
         }
         return;
       }
@@ -467,19 +563,30 @@ export async function startMcpServer(
       res.once('finish', release);
       res.once('close', release);
       if ((body as { method?: unknown } | undefined)?.method === 'tools/call' && !selfTest && !tunnelProbe) {
-        const providerKey = providerSessionKey(route.id, providerProfileId, req.headers, body);
+        const params = (body as { params?: { name?: unknown; arguments?: unknown } }).params;
+        // Source of truth: the actual authenticated MCP ingress, NOT React
+        // approval props or a user-supplied tool name inside model arguments.
+        noteApprovalMcpIngress(requestId,(body as {id?:unknown}).id,
+          route.id,route.slot,route.providerProfileId,
+          params?.name,params?.arguments);
+        const providerKey = providerSessionKey(route.id, route.providerProfileId, req.headers, body,
+          { slot: route.slot, endpointGeneration });
         if (requestId && providerKey) {
           try {
             // A conflicting provider key supplies no identity. The registry logs the
             // conflict once; ordinary dispatch still uses any native request proof.
-            await observeProviderSessionRequest(requestId, providerKey);
+            await observeProviderSessionRequest(requestId, providerKey, route.slot);
           } catch {
             logWarn(`MCP provider session binding ignored surface=${route.id} request=${requestId}; durable correlation unavailable; dispatch uses existing request identity`);
           }
         }
       }
       if (res.destroyed) return;
-      withInboundRequestId(requestId, () => void route.handler(req, res, body), timing, publication, !selfTest && !tunnelProbe);
+      withInboundRequestId(requestId, () => void route.handler(req, res, body), timing, publication,
+        !selfTest && !tunnelProbe, {
+          slot: route.slot, setupProfileId: route.providerProfileId,
+          endpointGeneration, isCurrent: () => !stopping && mayAdmit(route)
+        });
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       void readBoundedJsonBody(req).then((parsed) => {
@@ -538,29 +645,43 @@ export async function startMcpServer(
   }
 
   server.on('error', (err) => logError(`Local server error: ${err.message}`));
-  logInfo(`server started on 127.0.0.1:${address.port}`);
+  logInfo(`server started on 127.0.0.1:${address.port}${serverSlot === 1 ? '' : ` [Slot ${serverSlot}]`}`);
 
   // Known only once the OS has handed us a port, and needed by each metadata document as
   // that surface's canonical resource identifier.
   for (const surface of routes) surface.url = `http://127.0.0.1:${address.port}${surface.basePath}`;
-  const urls = Object.fromEntries(routes.map((surface) => [surface.id, surface.url])) as Record<SurfaceId, string>;
+  const primaryUrls = Object.fromEntries(routes.filter(route => route.slot === 1).map((surface) => [surface.id, surface.url])) as Record<SurfaceId, string>;
+  const slotUrls: Partial<Record<ChatSlot, Record<SurfaceId, string>>> = options.dedicatedSlot === undefined ? { 1: primaryUrls } : {};
+  for (const slot of seenSlots) {
+    if (slot === 1) continue;
+    slotUrls[slot] = Object.fromEntries(routes.filter(route => route.slot === slot).map(route => [route.id, route.url])) as Record<SurfaceId, string>;
+  }
+  const urls = options.dedicatedSlot === undefined ? primaryUrls : slotUrls[options.dedicatedSlot]!;
 
   return {
     port: address.port,
+    probeHeaders: { [TUNNEL_PROBE_HEADER]: listenerProbeToken },
     url: urls.core,
     urls,
-    publication: (surface, observe) => { void buildServer(stableContext(surface), surface, observe).close(); },
+    slotUrls,
+    drainSlot: (slot) => {
+      revokeApprovalMcpProofs(slot);
+      for (const route of routes) if (route.slot === slot) route.draining = true;
+    },
+    publication: (surface, observe) => { void buildServer(stableContext(surface,
+      options.dedicatedSlot ?? 1, getContext), surface, observe).close(); },
     stop: (options = {}) => {
       if (!stopping) {
+        revokeApprovalMcpProofs(serverSlot === 1 ? undefined : serverSlot);
         // Publish the admission fence before closing any sockets or receiving late bodies.
         let resolveStop!: () => void;
         stopping = new Promise<void>((resolve) => { resolveStop = resolve; });
         const accepted = [...sockets.values()].reduce((count, responses) => count + responses.size, 0);
-        logInfo(`server stopping: draining ${accepted} accepted response(s)`);
+        logInfo(`server stopping: draining ${accepted} accepted response(s)${serverSlot === 1 ? '' : ` [Slot ${serverSlot}]`}`);
         server.close(() => {
           stopped = true;
           if (forceTimer) clearTimeout(forceTimer);
-          logInfo('server stopped');
+          logInfo(`server stopped${serverSlot === 1 ? '' : ` [Slot ${serverSlot}]`}`);
           resolveStop();
         });
         for (const [socket, responses] of sockets) {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { JSDOM, T0, boot, settle, summary, text, toolCall, waitFor, type InputArgs, type InputEntry, type SessionEvent } from './renderer-timeline.harness.js';
+import { steveCompactSessionFixture, steveContinuationFixture, steveLatestHandoffFixture } from './fixtures/steve-compact-session.fixture.js';
 
 vi.mock('../src/renderer/workspace-terminal.js', () => ({ createWorkspaceTerminal: () => ({
   update: vi.fn(), show: vi.fn(), hide: vi.fn(), hasTabs: () => false,
@@ -114,247 +115,83 @@ it('opens a round with the ChatGPT caption and keeps its mixed tool and agent ac
 });
 
 // The maintainer asked to answer ChatGPT's approval card from the app (2026-10-14): the row shows
-// the card's words and offers Deny and Allow once for exactly that card. Never "always".
-describe('ChatGPT\'s approval card in the timeline', () => {
+// the card's words and the complete per-card action bar. Never "always".
+describe('ChatGPT approval cards use one direct decision bar', () => {
   const waitingRow = { seq: 1, time: T0, source: 'app', kind: 'progress', progressId: 'approval-wait:chat-a:1',
     message: text('ChatGPT is waiting for you to allow or deny a tool call in this chat. Nothing continues until you answer it there.') } as SessionEvent;
+  const choices=['deny','allow-once','chat','project','four-hours','until-restart','global-until-restart'];
 
-  it('shows the card\'s words with Deny and Allow once, and answers that exact card once', async () => {
-    let card: any = { id: 'card-1234567', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'Creates a draft.'], allow: true, answer: null };
-    const answers: string[][] = [];
-    const { w } = await boot([waitingRow], true, [], [], {
-      approvalCard: () => card,
-      answerApproval: (_id, cardId, choice) => { answers.push([cardId, choice]); card = { ...card, answer: { choice, outcome: null } }; return { ok: true }; }
-    });
-    const timeline = w.document.getElementById('timeline')!;
-    await waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Allow ChatGPT to use Gmail?'));
-    // The recorded English is unchanged; the row now says the answer can be given here too.
-    expect(timeline.querySelector('.approval-wait')?.textContent).toContain('here or in the browser');
-    const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')].filter(button => !button.hidden);
-    expect(buttons().map(button => button.textContent)).toEqual(['Deny', 'Allow once']);
-    expect(buttons().every(button => !button.disabled)).toBe(true);
-    buttons()[1]!.click();
-    await waitFor(() => expect(answers).toEqual([['card-1234567', 'allow']]));
-    expect(buttons().every(button => button.disabled)).toBe(true);
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Sending your answer to ChatGPT');
-    // The page found a different card: nothing was pressed, and the row says so.
-    card = { ...card, answer: { choice: 'allow', outcome: 'card_changed' } };
-    await waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Nothing was pressed'), { timeout: 4000 });
+  it.each([
+    ['ordinary', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval'}],
+    ['held worker', {complete:false,allow:true,recognized:true,route:'held',surfaceKind:'unknown'}],
+    ['suspicious', {complete:true,allow:true,suspicious:true,surfaceKind:'tool-approval'}],
+    ['incomplete', {complete:false,allow:true,recognized:false,surfaceKind:'unknown'}]
+  ] as const)('renders the same choice buttons for %s cards',async(_kind,facts)=>{
+    const card={id:'approval-test-card',lines:['Chat Marks Core','Tool: exec_command','Command: git status'],
+      raw:'Tool: exec_command Command: git status',answer:null,...facts};
+    const decisions=vi.fn();
+    const {w}=await boot([waitingRow],true,[],[],{approvalCard:()=>card,answerApproval:decisions});
+    const panel=w.document.querySelector<HTMLElement>('.approval-card')!;
+    await waitFor(()=>expect(panel.querySelectorAll('[data-approval-choice]')).toHaveLength(7));
+    const buttons=[...panel.querySelectorAll<HTMLButtonElement>('[data-approval-choice]')];
+    expect(buttons.map(button=>button.dataset.approvalChoice)).toEqual(choices);
+    expect(buttons.every(button=>button.dataset.cardId===card.id)).toBe(true);
+    expect(buttons[0]!.disabled).toBe(false);
+    buttons[1]!.click(); // Synthetic DOM clicks cannot become trusted CEO input.
+    expect(decisions).not.toHaveBeenCalled();
   });
 
-  it('keeps only the newest unanswered approval row live; older ones read as past, without buttons', async () => {
-    // VM, 2026-10-20: two app restarts while one card waited left three "waiting" rows, each with
-    // its own Deny and Allow once for the same card. A row from an earlier episode was never answered
-    // there, so it says ChatGPT asked, not that it is waiting or answered.
-    const older = { ...waitingRow, seq: 1, progressId: 'approval-wait:chat-a:1' } as SessionEvent;
-    const middle = { ...waitingRow, seq: 2, progressId: 'approval-wait:chat-a:2' } as SessionEvent;
-    const newest = { ...waitingRow, seq: 3, progressId: 'approval-wait:chat-a:3' } as SessionEvent;
-    const { w } = await boot([older, middle, newest], true, [], [], {
-      approvalCard: () => ({ id: 'card-1', lines: ['Allow ChatGPT to use Chat On Steroids Core?', 'Start a worker.'], allow: true, answer: null })
-    });
-    const timeline = w.document.getElementById('timeline')!;
-    await waitFor(() => expect(timeline.querySelectorAll('.approval-card')).toHaveLength(1));
-    const rows = [...timeline.querySelectorAll('.approval-wait')];
-    expect(rows).toHaveLength(3);
-    expect(rows.filter(row => row.classList.contains('is-waiting'))).toHaveLength(1);
-    expect(rows[2]!.classList.contains('is-waiting')).toBe(true);
-    for (const row of rows.slice(0, 2)) {
-      expect(row.textContent).toBe('ChatGPT asked for a tool approval in this chat.');
-      expect(row.querySelector('button')).toBeNull();
+  it('leaves every Allow choice visible but disabled when ChatGPT has disabled Allow',async()=>{
+    const card={id:'approval-disabled-card',lines:['Tool: read_file'],allow:false,allowEnabled:false,
+      complete:false,answer:null};
+    const {w}=await boot([waitingRow],true,[],[],{approvalCard:()=>card});
+    const panel=w.document.querySelector<HTMLElement>('.approval-card')!;
+    await waitFor(()=>expect(panel.querySelectorAll('[data-approval-choice]')).toHaveLength(7));
+    for(const button of panel.querySelectorAll<HTMLButtonElement>('[data-approval-choice]:not([data-approval-choice="deny"])'))
+      expect(button.disabled).toBe(true);
+    expect(panel.querySelector<HTMLButtonElement>('[data-approval-choice="deny"]')!.disabled).toBe(false);
+  });
+
+  it('keeps the shared approval bar visible for an ended worker while disabling every decision',async()=>{
+    const card={id:'ended-worker-approval',lines:['Tool: exec_command','cmd: git status'],allow:true,
+      allowEnabled:true,complete:true,recognized:true,surfaceKind:'tool-approval' as const,
+      actionable:false,answer:null};
+    const {w}=await boot([waitingRow],true,[],[],{approvalCards:()=>[card]});
+    const panel=w.document.querySelector<HTMLElement>('.approval-card')!;
+    await waitFor(()=>expect(panel.querySelectorAll('[data-approval-choice]')).toHaveLength(7));
+    const choices=[...panel.querySelectorAll<HTMLButtonElement>('[data-approval-choice]')];
+    expect(choices.every(button=>button.disabled)).toBe(true);
+    const open=[...panel.querySelectorAll<HTMLButtonElement>('button')]
+      .find(button=>button.textContent?.includes('Open in ChatGPT'));
+    expect(open).toBeTruthy();
+    expect(open!.disabled).toBe(false);
+    expect(panel.textContent).toContain('This chat has ended. Open it in ChatGPT to resume before deciding.');
+  });
+
+  it('preserves exact card ids on simultaneous ordinary and held worker cards',async()=>{
+    const words=['Chat Marks Core','Tool: exec_command'];
+    const cards=[
+      {id:'ordinary-card-A',lines:words,raw:words.join('\n'),complete:true,allow:true,route:'ceo',answer:null},
+      {id:'held-worker-card-B',lines:words,raw:words.join('\n'),complete:false,allow:true,route:'held',answer:null}
+    ];
+    const {w}=await boot([waitingRow],true,[],[],{approvalCards:()=>cards});
+    await waitFor(()=>expect(w.document.querySelectorAll('.approval-card[data-card-id]')).toHaveLength(2));
+    for(const card of cards){
+      const row=w.document.querySelector<HTMLElement>(`.approval-card[data-card-id="${card.id}"]`)!;
+      expect([...row.querySelectorAll<HTMLButtonElement>('[data-approval-choice]')].map(button=>button.dataset.cardId))
+        .toEqual(Array(7).fill(card.id));
     }
   });
 
-  it('offers only Deny where ChatGPT itself disabled Allow once', async () => {
-    const { w } = await boot([waitingRow], true, [], [], {
-      approvalCard: () => ({ id: 'card-7654321', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'External app access is unavailable in this conversation'], allow: false, answer: null })
-    });
-    const timeline = w.document.getElementById('timeline')!;
-    await waitFor(() => expect(timeline.querySelector('.approval-card button')).not.toBeNull());
-    const [deny, allow] = [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card button')];
-    expect(deny!.disabled).toBe(false);
-    expect(allow!.disabled).toBe(true);
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('ChatGPT does not allow it in this chat');
-  });
-
-  it('shows held worker cards for CEO confirmation, highlights the matching line, and does not allow synthetic clicks to approve',async()=>{
-    const card={id:'held-worker-123',lines:['Chat Marks Core','Tool: exec_command','Access tokens: [redigido]'],
-      allow:true,complete:false,suspicious:true,suspiciousReason:'secrets',suspiciousLine:2,
-      route:'held' as const,heldReason:'suspect_secrets',answer:null};
-    const answers:string[][]=[];
-    const {w}=await boot([waitingRow],true,[],[],{
-      approvalCard:()=>card,
-      answerApproval:(_id,cardId,choice)=>{answers.push([cardId,choice]);return {ok:true};}
-    });
-    const timeline=w.document.getElementById('timeline')!;
-    await waitFor(()=>expect(timeline.querySelector('.approval-card')?.textContent).toContain('Access tokens: [redigido]'));
-    expect(timeline.querySelector('.approval-card mark')?.textContent).toBe('Access tokens: [redigido]');
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('suspect_secrets');
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Incomplete text.');
-    const confirm=timeline.querySelector<HTMLButtonElement>('button[data-ceo-held-confirm]')!;
-    const deny=timeline.querySelector<HTMLButtonElement>('.approval-card-actions button')!;
-    expect(confirm.hidden).toBe(false);
-    expect(confirm.disabled).toBe(false);
-    expect(deny.disabled).toBe(false);
-    confirm.click();
-    await Promise.resolve();
-    expect(answers).toEqual([]);
-  });
-
-  it('keeps two same-word card ids as separate stable DOM rows with exact one-shot decisions', async () => {
-    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Tool: exec_command'];
-    let cards: any[] = [
-      { id:'same-words-card-A', lines:words, allow:true, route:'ceo', answer:null },
-      { id:'same-words-card-B', lines:words, allow:true, route:'ceo', answer:null }
-    ];
-    const answers: string[][] = [];
-    const {w} = await boot([waitingRow], true, [], [], {
-      approvalCards: () => cards,
-      answerApproval: (_id, cardId, choice) => {
-        answers.push([cardId, choice]);
-        cards = cards.map(card => card.id === cardId ? { ...card, answer:{choice,outcome:null} } : card);
-        return {ok:true};
-      }
-    });
-    const timeline = w.document.getElementById('timeline')!;
-    const rows = () => [...timeline.querySelectorAll<HTMLElement>('.approval-wait-box .approval-card')];
-    await waitFor(() => expect(rows().map(row => row.dataset.cardId)).toEqual(['same-words-card-A', 'same-words-card-B']));
-    const [first, second] = rows();
-    expect(first!.querySelector('.approval-card-words')!.textContent).toBe(second!.querySelector('.approval-card-words')!.textContent);
-    for (const row of rows()) {
-      expect([...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')].map(button => button.textContent))
-        .toEqual(['Deny', 'Allow once']);
-      expect(row.querySelector('[data-ceo-held-confirm]')).toBeNull();
-    }
-    // Main can return a different order without moving/recreating either visible node.
-    cards = [...cards].reverse();
-    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
-    await waitFor(() => expect(rows()).toHaveLength(2));
-    expect(rows()[0]).toBe(first);
-    expect(rows()[1]).toBe(second);
-    first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.click();
-    await waitFor(() => expect(answers).toEqual([['same-words-card-A','allow']]));
-    expect(first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.disabled).toBe(true);
-    expect(second!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.disabled).toBe(false);
-    first!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[1]!.click();
-    second!.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[0]!.click();
-    await waitFor(() => expect(answers).toEqual([['same-words-card-A','allow'],['same-words-card-B','deny']]));
-  });
-
-  it('keeps only the clicked card disabled during in-flight IPC and after a stale projection', async () => {
-    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Tool: exec_command'];
-    const cards = [
-      { id:'inflight-card-A', lines:words, allow:true, route:'ceo', answer:null },
-      { id:'inflight-card-B', lines:words, allow:true, route:'ceo', answer:null }
-    ];
-    const answers: string[][] = [];
-    let reads = 0;
-    let resolveFirst!: (value: { ok: boolean }) => void;
-    const firstInFlight = new Promise<{ ok: boolean }>(resolve => { resolveFirst = resolve; });
-    const {w} = await boot([waitingRow], true, [], [], {
-      approvalCards: () => { reads++; return cards; }
-    });
-    // Hold the IPC envelope itself, beyond the harness's ordinary immediate
-    // {ok, data} wrapper, to exercise a real concurrent refresh.
-    (w as any).api.answerApproval = (_id: string, cardId: string, choice: string) => {
-      answers.push([cardId, choice]);
-      return cardId === 'inflight-card-A'
-        ? firstInFlight.then(data => ({ok:true, data}))
-        : Promise.resolve({ok:true, data:{ok:true}});
-    };
-    const timeline = w.document.getElementById('timeline')!;
-    const row = (id: string) => timeline.querySelector<HTMLElement>(`.approval-card[data-card-id="${id}"]`)!;
-    const button = (id: string, index: number) =>
-      row(id).querySelectorAll<HTMLButtonElement>('.approval-card-actions button')[index]!;
-    await waitFor(() => expect(row('inflight-card-A')).toBeTruthy());
-    await waitFor(() => expect(row('inflight-card-B')).toBeTruthy());
-    button('inflight-card-A', 1).click();
-    expect(answers).toEqual([['inflight-card-A', 'allow']]);
-    const beforeRefresh = reads;
-    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
-    await waitFor(() => expect(reads).toBeGreaterThan(beforeRefresh));
-    await Promise.resolve();
-    expect(button('inflight-card-A', 1).disabled).toBe(true);
-    expect(button('inflight-card-B', 1).disabled).toBe(false);
-    button('inflight-card-A', 1).click();
-    expect(answers).toEqual([['inflight-card-A', 'allow']]);
-    resolveFirst({ ok:true });
-    await Promise.resolve();
-    const afterAnswer = reads;
-    // Even a stale main projection with answer:null cannot release an accepted local decision.
-    timeline.querySelector('.approval-card-list')!.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
-    await waitFor(() => expect(reads).toBeGreaterThan(afterAnswer));
-    await Promise.resolve();
-    expect(button('inflight-card-A', 1).disabled).toBe(true);
-    expect(button('inflight-card-B', 0).disabled).toBe(false);
-    button('inflight-card-A', 1).click();
-    button('inflight-card-B', 0).click();
-    await waitFor(() => expect(answers).toEqual([['inflight-card-A', 'allow'], ['inflight-card-B', 'deny']]));
-  });
-
-  it('keeps a held card separate from a normal card and reserves its Allow for trusted preload', async () => {
-    const words = ['Chat Marks Core', 'Allow ChatGPT to use Chat Marks Core?', 'Same words for both calls'];
-    const cards = [
-      {id:'ordinary-card-A',lines:words,allow:true,route:'ceo',answer:null},
-      {id:'held-card-B',lines:words,allow:true,route:'held',heldReason:'held-unattributed',answer:null}
-    ];
-    const decisions: string[][] = [];
-    const {w} = await boot([waitingRow],true,[],[],{
-      approvalCards:()=>cards,
-      answerApproval:(_id,cardId,choice)=>{decisions.push([cardId,choice]);return {ok:true};}
-    });
-    const timeline=w.document.getElementById('timeline')!;
-    await waitFor(()=>expect(timeline.querySelectorAll('.approval-wait-box .approval-card')).toHaveLength(2));
-    const ordinary=timeline.querySelector<HTMLElement>('.approval-card[data-card-id="ordinary-card-A"]')!;
-    const held=timeline.querySelector<HTMLElement>('.approval-card[data-card-id="held-card-B"]')!;
-    const buttons=(row:HTMLElement)=>[...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
-    expect(buttons(ordinary).map(button=>button.textContent)).toEqual(['Deny','Allow once']);
-    expect(buttons(held).map(button=>button.textContent)).toEqual(['Deny','Allow (I confirm)']);
-    const confirm=held.querySelector<HTMLButtonElement>('[data-ceo-held-confirm]')!;
-    expect(confirm.dataset.cardId).toBe('held-card-B');
-    expect(confirm.dataset.sessionId).toBeTruthy();
-    expect(confirm.dataset.conversationId).toBeUndefined();
-    confirm.click(); // jsdom isTrusted=false: no native dialog or renderer approval
-    expect(decisions).toEqual([]);
-    buttons(ordinary)[1]!.click();
-    await waitFor(()=>expect(decisions).toEqual([['ordinary-card-A','allow']]));
-    expect(buttons(held)[0]!.disabled).toBe(false);
-    buttons(held)[0]!.click();
-    await waitFor(()=>expect(decisions).toEqual([['ordinary-card-A','allow'],['held-card-B','deny']]));
-  });
-
-  it('presents unattributed cards globally with independent id-only denial and native CEO data', async () => {
-    const words=['Same text','Two provider requests'];
-    let groups=[{conversationId:'unattributed-chat',cards:[
-      {id:'orphan-card-A',lines:words,allow:true,route:'held',answer:null},
-      {id:'orphan-card-B',lines:words,allow:true,route:'held',answer:null}
-    ]}];
-    const denied:string[][]=[];
-    const {w}=await boot([],true,[],[],{
-      unattributedApprovalCards:()=>groups,
-      denyUnattributedApproval:(conversationId,cardId)=>{denied.push([conversationId,cardId]);return {ok:true};}
-    });
-    const section=w.document.getElementById('unattributedApprovalCards')!;
-    const rows=()=>[...section.querySelectorAll<HTMLElement>('.approval-card')];
-    await waitFor(()=>expect(rows().map(row=>row.dataset.cardId)).toEqual(['orphan-card-A','orphan-card-B']));
-    expect(section.hidden).toBe(false);
-    const [a,b]=rows();
-    for(const row of rows()){
-      const actions=[...row.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
-      expect(actions.map(button=>button.textContent)).toEqual(['Deny','Allow (I confirm)']);
-      expect(actions[1]!.dataset.conversationId).toBe('unattributed-chat');
-      expect(actions[1]!.dataset.cardId).toBe(row.dataset.cardId);
-      expect(actions[1]!.dataset.sessionId).toBeUndefined();
-      actions[1]!.click();
-    }
-    expect(denied).toEqual([]);
-    groups=[{...groups[0]!,cards:[...groups[0]!.cards].reverse()}];
-    section.dispatchEvent(new w.Event('chatmarks:approval-refresh'));
-    await waitFor(()=>expect(rows()).toHaveLength(2));
-    expect(rows()[0]).toBe(a);
-    expect(rows()[1]).toBe(b);
-    a!.querySelector<HTMLButtonElement>('.approval-card-actions button')!.click();
-    await waitFor(()=>expect(denied).toEqual([['unattributed-chat','orphan-card-A']]));
-    expect(b!.querySelector<HTMLButtonElement>('.approval-card-actions button')!.disabled).toBe(false);
+  it('keeps reread available without creating an approval decision',async()=>{
+    const card={id:'reread-direct-card',lines:['Unread request'],raw:'Unread request',complete:false,allow:false,answer:null};
+    const decisions=vi.fn();
+    const {w}=await boot([waitingRow],true,[],[],{approvalCard:()=>card,answerApproval:decisions});
+    (w as any).api.rereadApprovalCard=async()=>({ok:true,data:{state:'no_tab',attemptedAt:Date.now()}});
+    const panel=w.document.querySelector<HTMLElement>('.approval-card')!;
+    await waitFor(()=>expect(panel.querySelector('[data-approval-choice="allow-once"]')).not.toBeNull());
+    panel.querySelector<HTMLButtonElement>('button:not([data-approval-choice])')?.click();
+    expect(decisions).not.toHaveBeenCalled();
   });
 });
 
@@ -508,6 +345,43 @@ it('controls the selected session without submitting another user message', asyn
   expect(live.controlCalls.at(-1)).toEqual({ id: summary([]).id, action: 'cancel' });
   w.document.getElementById('newChat')!.click(); await settle();
   expect((w.document.getElementById('sessionControls') as HTMLElement).hidden).toBe(false);
+});
+
+it('projects the real Steve metadata without offering an incomplete fallback as a resumable summary', async () => {
+  const session = { ...summary([]), ...steveCompactSessionFixture };
+  const { w, live, append } = await boot([], true, [], [], { sessions: [session] });
+  const api = (w as any).api;
+  api.getSessionControls = async (id: string) => ({ ok: true, data: {
+    sessionId: id, conversationId: session.conversationId, automation: 'off', objective: '',
+    activeTurnId: null, finishHeld: false, blocked: '', job: null, lastSummary: null
+  } });
+  await append([]);
+
+  const compact = w.document.getElementById('compactSession') as HTMLButtonElement;
+  expect(compact.hidden).toBe(false);
+  expect(compact.disabled).toBe(false);
+  expect((w.document.getElementById('resumeLastSummary') as HTMLButtonElement).hidden).toBe(true);
+  expect(w.document.getElementById('sessionControlStatus')!.textContent)
+    .toContain('no compaction is waiting for a handoff');
+  expect(steveLatestHandoffFixture.notes[0]).toContain('model brief incomplete');
+  expect(steveContinuationFixture).toMatchObject({ pending: false, sessionEntryCount: 0 });
+
+  compact.click();
+  await settle();
+  expect(live.controlCalls.at(-1)).toEqual({ id: session.id, action: 'compact' });
+});
+
+it('keeps Compact visible but fail-closed with a concrete reason when controls cannot be read', async () => {
+  const session = { ...summary([]), ...steveCompactSessionFixture };
+  const { w, append } = await boot([], true, [], [], { sessions: [session] });
+  (w as any).api.getSessionControls = async () => ({ ok: false, error: 'controls_read_failed' });
+  await append([]);
+
+  const compact = w.document.getElementById('compactSession') as HTMLButtonElement;
+  expect(compact.hidden).toBe(false);
+  expect(compact.disabled).toBe(true);
+  expect(w.document.getElementById('sessionControlStatus')!.textContent)
+    .toContain('Compact is paused until the app can confirm this chat is safe to change');
 });
 
 it('offers deliberate helper retry only for the selected source session', async () => {

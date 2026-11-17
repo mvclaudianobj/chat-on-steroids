@@ -3800,7 +3800,7 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     message: text('ChatGPT is waiting for you to allow or deny a tool call in this chat. Nothing continues until you answer it there.') } as SessionEvent;
 
   it('shows the card\'s words with Deny and Allow once, and answers that exact card once', async () => {
-    let card: any = { id: 'card-1234567', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'Creates a draft.'], allow: true, answer: null };
+    let card: any = { id: 'card-1234567', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'Creates a draft.'], complete: true, allow: true, answer: null };
     const answers: string[][] = [];
     const { w } = await boot([waitingRow], true, [], [], {
       approvalCard: () => card,
@@ -3813,13 +3813,15 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
     expect(buttons().map(button => button.textContent)).toEqual(['Deny', 'Allow once']);
     expect(buttons().every(button => !button.disabled)).toBe(true);
+    // Separate grant controls may exist; they never answer this particular ChatGPT card.
+    expect(timeline.querySelector('.approval-card-blanket')).not.toBeNull();
     buttons()[1]!.click();
     await vi.waitFor(() => expect(answers).toEqual([['card-1234567', 'allow']]));
     expect(buttons().every(button => button.disabled)).toBe(true);
     expect(timeline.querySelector('.approval-card')?.textContent).toContain('Sending your answer to ChatGPT');
     // The page found a different card: nothing was pressed, and the row says so.
     card = { ...card, answer: { choice: 'allow', outcome: 'card_changed' } };
-    await vi.waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Nothing was pressed'), { timeout: 4000 });
+    await vi.waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Nothing was authorized'), { timeout: 4000 });
   });
 
   it('keeps only the newest unanswered approval row live; older ones read as past, without buttons', async () => {
@@ -3844,16 +3846,18 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     }
   });
 
-  it('offers only Deny where ChatGPT itself disabled Allow once', async () => {
+  it('keeps Allow once visible but disabled with an explanation where ChatGPT disallows it', async () => {
     const { w } = await boot([waitingRow], true, [], [], {
-      approvalCard: () => ({ id: 'card-7654321', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'External app access is unavailable in this conversation'], allow: false, answer: null })
+      approvalCard: () => ({ id: 'card-7654321', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'External app access is unavailable in this conversation'], complete: true, allow: false, answer: null })
     });
     const timeline = w.document.getElementById('timeline')!;
-    await vi.waitFor(() => expect(timeline.querySelector('.approval-card button')).not.toBeNull());
-    const [deny, allow] = [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card button')];
+    await vi.waitFor(() => expect(timeline.querySelectorAll('.approval-card-actions button')).toHaveLength(4));
+    const [deny, allow] = [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+    expect(deny!.textContent).toBe('Deny');
+    expect(allow!.textContent).toBe('Allow once');
     expect(deny!.disabled).toBe(false);
     expect(allow!.disabled).toBe(true);
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('ChatGPT does not allow it in this chat');
+    expect(timeline.querySelector('.approval-card')?.textContent).toContain('ChatGPT disabled Allow for this request. Open ChatGPT to review the reason.');
   });
 });
 

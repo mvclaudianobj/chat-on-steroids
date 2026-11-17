@@ -5,6 +5,11 @@ import type { Config } from '../shared/types.js';
 export function switchSetupProfile(config: Config, id: string): Config {
   const currentId = config.tunnel.profileId ?? 'default';
   if (id === currentId) return config;
+  // Slot 1's legacy picker must not promote a secondary slot's owned profile.
+  // Promotion removes it from setupProfiles and would leave Slot 2/3 bound to
+  // an absent profile, even when the secondary slot is currently disabled.
+  if (([2, 3] as const).some(slot => config.ui.slots?.[slot]?.setupProfileId === id))
+    throw new Error('Setup profile is assigned to another slot');
   const target = config.setupProfiles?.find(profile => profile.id === id);
   if (!target) throw new Error('Setup profile not found');
   const previous = {
@@ -28,6 +33,18 @@ export function addSetupProfile(config: Config, name: string): Config {
   const id = randomUUID();
   return switchSetupProfile({ ...config, setupProfiles: [...(config.setupProfiles ?? []),
     { id, name: trimmed, tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }] }, id);
+}
+
+/** Create a secondary Setup without selecting it or touching Slot 1 credentials. */
+export function addInactiveSetupProfile(config: Config, name: string): { config: Config; id: string } {
+  if ((config.setupProfiles?.length ?? 0) >= 11) throw new Error('Setup profile limit reached');
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 80) throw new Error('Enter a profile name (1–80 characters)');
+  const id = randomUUID();
+  return { id, config: { ...config, setupProfiles: [
+    ...(config.setupProfiles ?? []),
+    { id, name: trimmed, tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }
+  ] } };
 }
 
 /** Removing the active setup selects a surviving setup in the same config commit. */

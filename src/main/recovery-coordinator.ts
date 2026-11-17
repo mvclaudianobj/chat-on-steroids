@@ -23,6 +23,7 @@ import { wakeBrowserWork } from './browser-wake.js';
 import { logInfo, logWarn } from './logger.js';
 import { HISTORY_WAIT_PROGRESS_PREFIX, historyWaitClock, historyWaitText, type HistoryWaitNotice } from '../shared/history-wait.js';
 import type { SessionSummary } from '../shared/session.js';
+import { owningSlot, slotRoutingReady, slotConnection, getSlotRoutingConfig } from './slot-routing.js';
 
 /** COO > CTO > employees > workers. A chat nobody named counts as an employee. */
 export function recoveryPriorityFor(input: { principal: string | null; worker: boolean; company?: CompanySnapshot | null }): RecoveryPriority {
@@ -147,6 +148,11 @@ export async function installRecovery(): Promise<void> {
   };
   waitManager.configure({
     current: async (sessionId, conversationId) => (await getSession(sessionId))?.conversationId === conversationId,
+    slotAvailable: async (sessionId, slot) => (await owningSlot(sessionId)) === slot &&
+      (!slotRoutingReady() || slotConnection(slot).state === 'connected'),
+    slotHistoryBudgetPerMinute: slot => slotRoutingReady()
+      ? getSlotRoutingConfig(slot)?.historyReadBudgetPerMinute ?? null
+      : undefined,
     // The tab policy releases the tab of every waiting chat on the browser's next status poll.
     closeTab: async () => undefined,
     openBackground: async (conversationId, entry) => openWaitingChatInBackground(conversationId, entry.sessionId, entry.wakeAt),
@@ -162,7 +168,9 @@ export async function installRecovery(): Promise<void> {
     void (async () => {
       const summary = await findSessionByConversation(conversationId, { requireUnique: true });
       if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.archivedAt) return;
-      await waitManager.enterWait({ sessionId: summary.id, conversationId, retryAfter: until, reason: 'history-limit', priority: priorityOf(summary) });
+      const slot = await owningSlot(summary.id);
+      if (!slot) return;
+      await waitManager.enterWait({ sessionId: summary.id, slot, conversationId, retryAfter: until, reason: 'history-limit', priority: priorityOf(summary) });
     })().catch(err => logWarn(`recovery: could not start the wait of ${conversationId} — ${err instanceof Error ? err.message : String(err)}`));
   });
   await waitManager.restore();

@@ -1018,53 +1018,51 @@ describe('surface boundaries', () => {
     everything();
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     expect(agentsTool.description).toBe(
-      'Runs ChatGPT workers. Without model/reasoning_effort, saved app defaults apply; they are set only for a user’s explicit request. A suitable sleeping worker is reused with message, not respawned. ' +
-      'message: prime↔worker. Reports arrive with tool results, not by restarting an idle prime. ' +
-      'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.'
+      'Coordinates ChatGPT worker runs through spawn, message, status and finish actions. Sleeping workers are eligible for message-based revival. Results include worker status and reports.'
     );
     expect(agentsTool.inputSchema.properties.run_id.description).toBe(
-      'Select your returned worker family when status lists several; never grants another caller’s workers.'
+      'Worker family identifier returned by status; scoped to the current caller.'
     );
     expect(agentsTool.inputSchema.properties.context.description).toBe(
-      'spawn: shared instructions prepended to every task, e.g. repo, conventions, edit limits and validation.'
+      'spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.'
     );
     expect(agentsTool.inputSchema.properties.workers.description).toBe(
-      'spawn: fresh workers; status lists sleeping workers that message can revive instead.'
+      'spawn: new worker definitions. Status includes sleeping workers eligible for revival.'
     );
     expect(agentsTool.inputSchema.properties.messages.description).toBe(
-      'message: atomic batch for several recipients in one call.'
+      'message: atomic batch of messages for multiple recipients.'
     );
     expect(agentsTool.inputSchema.properties.to.description).toBe(
-      'message: one recipient; messaging a sleeping worker wakes it.'
+      'message: one worker recipient; sleeping workers are revived on message.'
     );
     expect(agentsTool.inputSchema.properties.result.description).toBe(
-      'finish: factual handoff under RESULT / CHANGES / VALIDATION / BLOCKERS.'
+      'finish: worker report, conventionally organized as RESULT / CHANGES / VALIDATION / BLOCKERS.'
     );
     const targetRun = agentsTool.inputSchema.properties.target_run_id;
     expect(targetRun.description).toBe(
-      'message: existing prime run id; prime-only, no worker/status access.'
+      'message: existing prime run identifier, available to prime callers.'
     );
     expect(targetRun).toMatchObject({ type: 'string', minLength: 1, maxLength: 36 });
     const worker = agentsTool.inputSchema.properties.workers.items;
     // The prime is asked to name every worker: the Sub-agents list shows that name, or a generic "Worker 2".
-    expect(worker.properties.label.description).toBe('Name its job in 1-3 words, e.g. "Tests"; shown to the user.');
+    expect(worker.properties.label.description).toBe('Short worker role label, shown to the user.');
     expect(worker.properties.task.description).toBe(
-      'This worker\'s job: objective, relevant files, constraints and expected handoff.'
+      'Worker task objective, scope, files, constraints and expected handoff.'
     );
     expect(worker.properties.model.description).toBe(
-      'Only for a model the user asked for; app settings supply the default. An exact account-observed model id or provider alias. Invalid overrides return observed ids before opening; the browser checks availability before Send.'
+      'Optional exact model id or provider alias; app settings supply the default.'
     );
     expect(worker.properties.reasoning_effort.description).toBe(
-      'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
+      'Optional reasoning effort; app settings supply the default. This field does not select a model.'
     );
     const targetRunOverhead = Buffer.byteLength(
       `,"target_run_id":${JSON.stringify(agentsTool.inputSchema.properties.target_run_id)}`,
       'utf8'
     );
-    expect(targetRunOverhead).toBe(148);
+    expect(targetRunOverhead).toBe(147);
     // A sleeping worker woken for new work can be renamed for it (the Sub-agents list shows the name).
     const revivalLabel = agentsTool.inputSchema.properties.messages.items.properties.label;
-    expect(revivalLabel.description).toBe('New job name when waking.');
+    expect(revivalLabel.description).toBe('Label for revived worker.');
     expect(Buffer.byteLength(`,"label":${JSON.stringify(revivalLabel)}`, 'utf8')).toBe(97);
   });
 
@@ -1324,7 +1322,7 @@ describe('surface boundaries', () => {
           : tool.name === 'apply_patch'
             ? 5_000
             : tool.name === 'agents'
-              // Main's 3,400-byte guardrail plus the measured 148-byte target_run_id property and
+              // Main's 3,400-byte guardrail plus the measured 147-byte target_run_id property and
               // the measured 97-byte revival label (messages[].label).
               ? 3_645
               : tool.name === 'exec_command'
@@ -1392,22 +1390,15 @@ describe('2025-era clients', () => {
     });
     const instructions: string = reply.body.result.instructions ?? '';
     expect(instructions).toContain('/workspace');
-    expect(instructions).toContain('start_line/end_line range applies to every file the call reads');
+    const readTool = toolList(await core('tools/list')).find((tool) => tool.name === 'read')!;
+    expect(readTool.description).toContain('start_line/end_line ranges apply to every file the call resolves to');
     if (IS_WINDOWS) {
-      // The Windows glob gap, taught once here because it is what most shell retries were for.
-      expect(instructions).toContain('PowerShell does not expand * or ? for native programs');
+      expect(toolList(await core('tools/list')).find((tool) => tool.name === 'exec_command')?.inputSchema.properties.shell.description)
+        .toContain('PowerShell');
     } else {
       expect(instructions).toContain('normal POSIX shell');
-      expect(instructions).not.toContain('PowerShell does not expand * or ? for native programs');
     }
-    // Progress guidance lives once at server level rather than bloating every tool description.
-    expect(instructions).toContain('more than 60 seconds during ongoing work');
-    // The two round-trip levers the recorded sessions actually pay for. Both are instructions
-    // rather than tool descriptions because they are about *how many calls to make*, which is a
-    // decision taken before any one tool's schema is read.
-    expect(instructions).toContain('exec_command cmds');
-    expect(instructions).toContain('Read whole files for orientation');
-    expect(instructions).toContain('look for AGENTS.md');
+    expect(instructions).not.toContain('Read whole files for orientation');
     expect(instructions).not.toContain('/workspace/src/main.ts');
     expect(instructions).not.toMatch(/functions\.|request_user_input|approval auto-review/);
     expect(instructions).toContain('/skills/<id>/SKILL.md');
@@ -1416,7 +1407,7 @@ describe('2025-era clients', () => {
     expect(instructions).toContain(
       'Enabled in Core: ' +
       'browse=on search=on read=on metadata=on create=off edit=off move=off delete=off command=on; ' +
-      'read-only=off; plans=off; workers=off.'
+      'read-only=off; task plans=off; worker tools=off.'
     );
     expect(instructions).not.toContain(approved);
     // Budget the actual native-platform payload, including the full Skills catalogue.
@@ -1444,7 +1435,7 @@ describe('2025-era clients', () => {
     const native = serverInstructions(ctx, 'core', process.platform, catalog);
     const expanded = serverInstructions(ctx, 'core', process.platform, extraCatalog);
     expect(expanded.length - native.length).toBe(extraCatalog.length - catalog.length);
-    expect(expanded.length).toBeGreaterThan(CORE_INSTRUCTIONS_BUDGET);
+    expect(expanded.length).toBeLessThanOrEqual(CORE_INSTRUCTIONS_BUDGET);
   });
 
   it('points at the other connector rather than pretending the capability does not exist', async () => {
@@ -1645,7 +1636,7 @@ describe('capability gating', () => {
     expect(names).toContain('agents');
   });
 
-  it('teaches primes to reuse sleeping workers before spawning replacements', async () => {
+  it('describes worker lifecycle without embedding operational instructions', async () => {
     ctx.agentTools = true;
     const initialized = await core('initialize', {
       protocolVersion: '2025-06-18',
@@ -1653,18 +1644,16 @@ describe('capability gating', () => {
       clientInfo: { name: 'test-client', version: '1.0.0' }
     });
     const instructions: string = initialized.body.result.instructions ?? '';
-    expect(instructions).toMatch(/Reuse\s+a sleeping worker for related follow-up work before spawning a replacement/);
-    expect(instructions).toContain('Only terminal workers whose context is full need replacing');
-    expect(instructions).toContain('Reports arrive only with tool results; they do not restart an idle prime');
-    expect(instructions).toContain('do not claim delegated verification is complete before reading its report');
+    expect(instructions).not.toContain('# Workers');
+    const operationalGuidance = await fs.readFile(path.join(process.cwd(), 'docs/mcp-operational-guidance.md'), 'utf8');
+    expect(operationalGuidance).toContain('Sleeping workers can be revived by message');
+    expect(operationalGuidance).toContain('Worker reports are returned with tool results');
 
     const tools = await core('tools/list');
     const agentsDescription = (tools.body.result.tools as Array<{ name: string; description?: string }>).find(
       (tool) => tool.name === 'agents'
     )?.description;
-    expect(agentsDescription).toContain('A suitable sleeping worker is reused with message, not respawned');
-    expect(agentsDescription).toContain('one call before a final answer collects them');
-    // Facts about the tool, not orders to whoever reads the description.
+    expect(agentsDescription).toContain('Sleeping workers are eligible for message-based revival');
     expect(agentsDescription).not.toMatch(/\b(Never|Do not|Omit|Use status once)\b/);
   });
 
@@ -1676,9 +1665,9 @@ describe('capability gating', () => {
     ctx.agentTools = true;
     const initialized = await core('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1.0.0' } });
     const instructions: string = initialized.body.result.instructions ?? '';
-    const workers = instructions.slice(instructions.indexOf('# Workers'));
-    expect(workers).toContain('# Workers');
-    expect(workers).not.toMatch(/confirm/i);
+    expect(instructions).not.toContain('# Workers');
+    const operationalGuidance = await fs.readFile(path.join(process.cwd(), 'docs/mcp-operational-guidance.md'), 'utf8');
+    expect(operationalGuidance).toContain('`agents` manages worker runs');
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     const texts: string[] = [agentsTool.description];
     const collect = (node: unknown): void => {
@@ -1892,23 +1881,46 @@ describe('desktop capabilities', () => {
     expect(computer?.annotations?.destructiveHint).toBe(true);
   });
 
-  it.runIf(process.platform === 'linux')('requires the independent Linux Desktop opt-in before advertising native tools', async () => {
+  it.runIf(process.platform === 'linux')('advertises Linux observe and act on Core only with the machine opt-in and both permissions', async () => {
     const ui = getConfig().ui;
     const prior = ui.linuxDesktopEnabled;
     try {
       ctx.readOnly = false;
       ctx.caps = allCaps();
       ui.linuxDesktopEnabled = false;
-      expect(toolNames(await desktop('tools/list'))).not.toContain('linux_observe');
+      expect(toolNames(await core('tools/list'))).not.toContain('linux_observe');
       ui.linuxDesktopEnabled = true;
       // A newly published MCP endpoint gets a fresh permitted tool snapshot.
       await endpoint.stop();
       endpoint = await startMcpServer(() => ctx);
-      const names = toolNames(await desktop('tools/list'));
+      const names = toolNames(await core('tools/list'));
       expect(names).toContain('linux_observe');
       expect(names).toContain('linux_act');
+      expect(names).not.toContain('linux_open');
       expect(names).not.toContain('computer');
       expect(names).not.toContain('observe');
+      expect(toolNames(await desktop('tools/list'))).toContain('linux_open');
+      ctx.caps = withCaps({ screen: false, control: true });
+      await endpoint.stop();
+      endpoint = await startMcpServer(() => ctx);
+      const controlWithoutScreen = toolNames(await core('tools/list'));
+      expect(controlWithoutScreen).not.toContain('linux_observe');
+      expect(controlWithoutScreen).not.toContain('linux_act');
+      expect(controlWithoutScreen).not.toContain('linux_open');
+      ctx.caps = withCaps({ screen: true, control: false });
+      await endpoint.stop();
+      endpoint = await startMcpServer(() => ctx);
+      const screenWithoutControl = toolNames(await core('tools/list'));
+      expect(screenWithoutControl).not.toContain('linux_observe');
+      expect(screenWithoutControl).not.toContain('linux_act');
+      expect(screenWithoutControl).not.toContain('linux_open');
+      ctx.caps = withCaps({ screen: true, control: true });
+      await endpoint.stop();
+      endpoint = await startMcpServer(() => ctx);
+      const both = toolNames(await core('tools/list'));
+      expect(both).toContain('linux_observe');
+      expect(both).toContain('linux_act');
+      expect(both).not.toContain('linux_open');
     } finally {
       ui.linuxDesktopEnabled = prior;
     }
@@ -2224,7 +2236,7 @@ describe('sandbox enforcement through the tool layer', () => {
     });
     const instructions: string = reply.body.result.instructions ?? '';
     expect(instructions).toContain('/workspace');
-    expect(instructions).toContain('local tools are read-only');
+    expect(instructions).toContain('The current Core capability set is read-only.');
   });
 
   /**
@@ -2309,7 +2321,7 @@ describe('bounded output', () => {
     // The advertised contract has to match the runtime one, or the model learns the rule
     // from a failed call instead of from the tool list.
     const readTool = toolList(await core('tools/list')).find((tool) => tool.name === 'read')!;
-    expect(String(readTool.description)).toMatch(/apply to every file the call resolves to/i);
+    expect(String(readTool.description)).toMatch(/ranges apply to every file the call resolves to/i);
     expect(String(readTool.description)).toContain('path:12-40');
     expect(String(readTool.inputSchema.properties.start_line.description)).toMatch(/every file/i);
     expect(String(readTool.inputSchema.properties.end_line.description)).toMatch(/every file/i);
@@ -2375,7 +2387,7 @@ describe('bounded output', () => {
     expect(text).not.toContain('continue from line');
   });
 
-  it('reads a typical 1,500-line source file whole by default and tells the model not to pre-paginate', async () => {
+  it('reads a typical 1,500-line source file whole by default and keeps pagination guidance in documentation', async () => {
     const lines = Array.from({ length: 1_500 }, (_, index) =>
       `${String(index + 1).padStart(4, '0')} export const measuredDefaultReadLine = '${'x'.repeat(64)}';`
     );
@@ -2383,7 +2395,8 @@ describe('bounded output', () => {
 
     const readTool = toolList(await core('tools/list')).find((tool) => tool.name === 'read')!;
     expect(String(readTool.description)).toMatch(/1,500-line source file/i);
-    expect(String(readTool.description)).toMatch(/do not pre-paginate/i);
+    expect(String(readTool.description)).toMatch(/typical 1,500-line source file fits the default read response/i);
+    expect(String(readTool.description)).not.toMatch(/pre-paginate/i);
 
     const reply = await core('tools/call', {
       name: 'read',
@@ -3143,6 +3156,48 @@ describe('exec_command and write_stdin', () => {
     ctx.readOnly = false;
     ctx.caps = withCaps({ command: true });
     getConfig().commandAllowlist = { enabled: false, mode: 'allow', rules: [] };
+  });
+
+  it('P1: admits independent approval evidence only while the real HTTP MCP invocation is dispatched', async () => {
+    const proof = await import('../src/main/approval-mcp-proof.js');
+    proof.resetApprovalMcpProofForTests();
+    const source = await createSession({conversationId:'native-grant-real-http'});
+    const requestId='workflow-grant-http-001', invocationId='native-grant-http-001';
+    observeRequestCorrelation({requestId,conversationId:'native-grant-real-http',sessionId:source.id,
+      messageId:'provider-message-001',tool:'exec_command',observedAt:Date.now()});
+    const card={id:'card-real-http-001',nativeRequestId:invocationId,allow:true,complete:true,
+      lines:['Chat Marks Core (marcos)','Permitir que o ChatGPT use Chat Marks Core (marcos)?'],
+      raw:'Permitir que o ChatGPT use Chat Marks Core (marcos)?',
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'pwd'}};
+    const scope={projectId:'11111111-1111-4111-8111-111111111111',agent:'seat-marks2',
+      connector:'chat-marks-core',tool:'exec_command',action:'pwd'};
+    const dishonestReact={...card,structuredTool:{connector:'chat-marks-core',tool:'read_file',
+      action:'read'}};
+    const dishonestScope={...scope,tool:'read_file',action:'read'};
+    const observed: string[]=[];
+    const dispatch=proof.noteApprovalMcpDispatch;
+    const dispatchSpy=vi.spyOn(proof,'noteApprovalMcpDispatch').mockImplementation((...args)=>{
+      dispatch(...args);
+      observed.push(proof.approvalMcpProofReason(scope,card,source.id,'native-grant-real-http',1));
+    });
+    const entered=proof.noteApprovalMcpHandlerRan;
+    const handlerSpy=vi.spyOn(proof,'noteApprovalMcpHandlerRan').mockImplementation((...args)=>{
+      entered(...args);
+      observed.push(proof.approvalMcpProofReason(scope,card,source.id,'native-grant-real-http',1));
+      observed.push(proof.approvalMcpProofReason(dishonestScope,dishonestReact,
+        source.id,'native-grant-real-http',1));
+    });
+    try {
+      const reply=await rawPost(endpoint.urls.core,JSON.stringify({jsonrpc:'2.0',id:invocationId,
+        method:'tools/call',params:{name:'exec_command',arguments:{cmd:'pwd'}}}),
+      {'x-request-id':requestId});
+      expect(reply.status).toBe(200);
+      expect(observed).toContain('native-proof-missing');
+      expect(observed).toContain('matched');
+      expect(observed).toContain('native-tool-mismatch');
+      expect(proof.approvalMcpProofReason(scope,card,source.id,'native-grant-real-http',1))
+        .toBe('native-proof-missing');
+    } finally {dispatchSpy.mockRestore();handlerSpy.mockRestore();proof.resetApprovalMcpProofForTests();}
   });
 
   it('enforces the same optional policy at the shared handler before process launch', async () => {

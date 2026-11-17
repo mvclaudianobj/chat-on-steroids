@@ -23,7 +23,7 @@ export interface BrowserControl {
   navigate(tabId: number, url: string): void;
   reload(tabId: number, bypassCache: boolean): void;
   activate(tabId: number): void;
-  closeTab(tabId: number): void;
+  closeTab(tabId: number, reason?: 'page-cap'): void;
   moveTab(tabId: number, windowId: number, index: number): void;
   closeWindow(windowId: number): void;
   presentWindow(windowId: number, change: { state?: WindowState; focused?: boolean }): void;

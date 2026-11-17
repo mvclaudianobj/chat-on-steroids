@@ -2,7 +2,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: async () => [] }));
+vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn() }));
 import { defaultConfig, getConfig, initConfigPath, loadConfig, saveConfig } from '../src/main/config.js';
 import { initDurableStore, resetDurableForTests } from '../src/main/durable.js';
 import { addRemoteProject, listProjects, projectWorkspace } from '../src/main/projects.js';
@@ -83,6 +85,24 @@ real('projects on a server', () => {
     await expect(addRemoteProject('me@devbox', '~/missing', { connect })).rejects.toThrow(/not found/i);
     await expect(addRemoteProject('-oProxyCommand=x', '/srv', { connect })).rejects.toThrow(/SSH address/);
     await expect(addRemoteProject('me@devbox', 'relative/app', { connect })).rejects.toThrow(/absolute path/);
+  });
+
+  it('persists a stable SSH profile ID on traditional server projects and approved roots', async () => {
+    const profileId = '11111111-1111-4111-8111-111111111111';
+    const project = await addRemoteProject('me@devbox', '~/app', { connect }, {}, profileId);
+    expect(project.remote).toMatchObject({ profileId, host: 'me@devbox', path: path.join(home, 'app') });
+    expect(getConfig().roots[0]?.remote).toMatchObject({ profileId });
+    expect(getConfig().roots[0]?.path).toContain(`profile:${profileId}:`);
+  });
+
+  it('migrates an existing legacy server project to its stable SSH profile identity', async () => {
+    const legacy = await addRemoteProject('me@devbox', '~/app', { connect });
+    const profileId = '22222222-2222-4222-8222-222222222222';
+    const migrated = await addRemoteProject('me@devbox:22', '~/app', { connect }, {}, profileId);
+    expect(migrated.id).toBe(legacy.id);
+    expect(migrated.remote).toMatchObject({ profileId, path: path.join(home, 'app') });
+    expect(getConfig().roots).toHaveLength(1);
+    expect(getConfig().roots[0]?.remote).toMatchObject({ profileId });
   });
 
   // A chat bound to a server project works in that folder: its workspace is the server root.

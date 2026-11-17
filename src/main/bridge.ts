@@ -1,8 +1,10 @@
 import { nextWorkerArchive, onWorkerChatReady, readyForWake, settleWorkerArchive, providerArchiveConfirmed, workerArchiveWritten, queueWorkerArchives, type WorkerArchiveJob } from './worker-archive.js';
 import { getCompany, recordCompanyContextAlert } from './company-store.js';
 import { mixedTransitionOpen } from './mixed-mode/runtime.js';
+import { modelSelectionDiagnostic, type ModelSelectionDiagnostic } from '../shared/model-selection-diagnostic.js';
 import { considerTurnRotation, noteRotationDeclined, noteStopFallback, stopFallbackDue, type RotationDeps } from './turn-rotation.js';
 import { armRotationFence, clearRotationFence, FENCE_MS, restoreRotationFences, rotationFenced, rotationFenceTurn } from './rotation-fence.js';
+import { clearOwedContinue, noteOwedActivity, noteOwedContinue, type OwedDeps } from './owed-continue.js';
 import { conversationProgress } from './session/progress.js';
 import { cosSignInTransfer, SignInTransferError } from './cos-browser/sign-in-transfer.js';
 import { externalBrowserProof, noteExternalInstalled, noteExternalSignedIn, resetBrowserProofForTests } from './browser-proof.js';
@@ -37,6 +39,7 @@ import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pending
 import { attachBrowserWake, wakeBrowserWork } from './browser-wake.js';
 import { noteRouteExistingChatSend, tunnelRouteSettling } from './tunnel/route-settle.js';
 import { noteChatgptProjects } from './chatgpt-project-catalog.js';
+import { appDraftFingerprints, loadAppDraftFingerprints, noteHandoutTyped, rememberHandout } from './app-draft-fingerprints.js';
 import { armProjectCreate, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, markProjectGone, pendingProjectCreates } from './projects.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 let browserWake: ReturnType<typeof attachBrowserWake> | null = null;
@@ -46,7 +49,7 @@ export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
-import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, claimBrowserInput, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, filePromisedStepContinue, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
+import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, onInputChange, claimBrowserInput, releaseUnhandedBrowserInputClaim, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, filePromisedStepContinue, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, setProjectHomeResumeProbe, reserveProjectHomeForResume, releaseProjectHomeResumeReservation, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
 /**
  * The local bridge between the Chrome extension and this app.
  *
@@ -74,7 +77,7 @@ import { uniqueLocalResumeEvidence } from './resume-dispatch-evidence.js';
 import { startResumeNewChatFallback, reconcileResumeNewChatFallback,
   recoverResumeNewChatFallback, resetResumeNewChatFallbackForTests,
   resumeNewChatBrowserAllowed, persistResumeSourceBrowser,
-  readResumeSourceBrowser, resumeNewChatPinnedToBrowser,
+  readResumeSourceBrowser, readResumeSourceSlot, resumeNewChatPinnedToBrowser,
   resumeNewChatFallbackReserved, resumeNewChatSourceHasRescue, resumeNewChatRescueInfo } from './resume-newchat-fallback.js';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
@@ -85,6 +88,15 @@ import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
 import { extensionAppearance } from './extension-appearance.js';
 import { effectiveCapabilities, getConfig, updateConfig } from './config.js';
+import { browserAllowedInSlot, getSlotRoutingConfig, owningSlot, slotRoutingReady,
+  slotConnection, type SlotRoutingBackend,
+  installSlotRoutingBackend, resetSlotRoutingForTests } from './slot-routing.js';
+import type { ChatSlot } from '../shared/slots.js';
+import { mainText } from './main-texts.js';
+import { boundEmbeddedBrowser, embeddedBrowserBindingMatches, embeddedSlotClaimProofMatches,
+  successorEmbeddedBrowser } from './cos-browser/slot-connection.js';
+import { nativeEmbeddedSlotBinding } from './cos-browser/slot-connection.js';
+import { observeNativeSlotRequest } from './slot-request-proof.js';
 import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { bridgeInstance } from './bridge-instance.js';
@@ -153,8 +165,13 @@ import { noteRequestTraces, type RequestTrace } from './session/request-trace.js
 import { noticeApprovalWaiting, noticeChatStopped } from './stuck-notice.js';
 import { cooHostApprover } from './company-coo-approval.js';
 import { matchExactRule, exactRuleStillActive } from './approval-exact-rules.js';
-import { approvalAnswerFor, approvalCardIdForToken, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalCardView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, noteApprovalCard, noteApprovalCards, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, type ApprovalCardFacts, type ApprovalWaitDeps } from './approval-wait.js';
-import { recordApprovalCardDiagnostic, recordApprovalDecision } from './approval-card-diagnostics.js';
+import { approvalAnswerFor, approvalCardIdForToken, approvalAnswerTokenForCard, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer, approvalProjectClaimCandidate, claimProjectGrantedAnswer, approvalGlobalClaimCandidate, claimGlobalGrantedAnswer, approvalCardView, approvalCardsView, approvalCardWaiting, approvalWaitingChats, requestApprovalAnswer, requestProjectGrantedCardAnswer, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited, holdApprovalAnswerForAudit, withdrawApprovalAnswer, noteApprovalCard, noteApprovalCards, parseApprovalCard, parseApprovalResult, requestApprovalBlanketAnswer, resetApprovalWaits, routeApprovalCard, settleApprovalAnswer, approvalRerenderSource, ceoApprovalRerenderConsent, requestCeoClickCardAnswer, markCeoApprovalAnswerAudited, markCeoApprovalRerenderApplied, type ApprovalCardFacts, type ApprovalWaitDeps } from './approval-wait.js';
+import { approvalRereadActive, completeApprovalReread, offerApprovalReread } from './approval-reread.js';
+import { consumeProjectApproval, globalUntilRestartApproval, globalUntilRestartApprovalStillActive,
+  noteGlobalUntilRestartApprovalUse, projectGrantMissReason, projectGrantStillActive } from './approval-project-grants.js';
+import { resolveProjectApprovalScope } from './approval-project-scope.js';
+import { recordApprovalCardDiagnostic, recordApprovalDecision, recordApprovalGrantDiagnostic, recordApprovalRuleDiagnostic, recordApprovalLifecycleEvent } from './approval-card-diagnostics.js';
+import { redactSecretText } from './redaction.js';
 import { suspiciousApprovalCard } from './approval-suspicious.js';
 import { approvalBlanketReason, authorizeApprovalBlanketOnce } from './approval-blanket.js';
 import { queueOutboundNotice } from './notification-center.js';
@@ -178,6 +195,7 @@ import {
   readRecoveryBoundary,
   readCompletedFinal,
   turnHasMcpCall,
+  deliveredQuestionInWorkingChat,
   readActivityEvents,
   readHydratedActivityCall,
   sessionDurableModifiedAt,
@@ -190,7 +208,8 @@ import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtO
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
 import { historyGovernor } from './history-governor.js';
-import { recordHistoryTelemetry } from './history-telemetry.js';
+import { legacySingleSlotTabPolicy, observedSlotForTabPolicy, visibleConversationsForSlot } from './slot-browser-custody.js';
+import { recordHistoryTelemetry, slotHistoryOperationalTotals, resetHistoryTelemetryForTests } from './history-telemetry.js';
 import { waitManager } from './wait-manager.js';
 import { compactionRefileBlocked } from './compaction-guard.js';
 import { briefShortfall, durableRecoveryBrief, resumeBootstrapText } from './session/handoff.js';
@@ -199,6 +218,7 @@ import { ownCoreHint,
   agentConversation,
   agentForConversation,
   agentInfoForOwnedConversation,
+  workerPrimeOwner,
   liveAgentForOwnedConversation,
   primeForOwnedConversation,
   agentForOwnedConversation,
@@ -206,6 +226,7 @@ import { ownCoreHint,
   isModelSlug,
   bindConversation,
   claimWorkerRevival,
+  workerRevivalClaimed,
   closableWorkerConversations,
   completedIdleWorkerAssignments,
   activeRunIds,
@@ -218,6 +239,8 @@ import { ownCoreHint,
   failWorkerRevival,
   finishWorkerConversation,
   noteWorkerRevived,
+  noteWorkerRevivalDeliveryUncertain,
+  clearWorkerRevivalDeliveryUncertain,
   onReviveRequest,
   onSpawnRequest,
   onSwarmChange,
@@ -251,6 +274,7 @@ import { ownCoreHint,
   stageWorkerConversationFinish,
   workerConversationGone,
   workerRevivalDeliveredSince,
+  workerRevivalCommandConfirmed,
   type WorkerRevival
 } from './agents.js';
 import { reviewWaitUntil } from './goal-reviewer.js';
@@ -306,7 +330,7 @@ import {
 import type { ContinuationView } from './session/continuation.js';
 import type { AccountMigrationCorrelation } from '../shared/account-migration.js';
 import { noteResumeOpening } from './session/resume-gate.js';
-import { readDurable, writeDurableNow, writeDurableSoon } from './durable.js';
+import { readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } from './durable.js';
 import { APP_VERSION, BRIDGE_PROTOCOL } from './version.js';
 import { conversationHasMcpCallSince, readHandoff, readHandoffResponse } from './session/store.js';
 import { sessionWorkingAt } from '../shared/session-activity.js';
@@ -522,6 +546,10 @@ type CommandSpec =
 interface Command {
   id: string;
   spec: CommandSpec;
+  /** Resolved from the durable owner, not the currently selected UI slot.
+   * In-memory only: restored commands must recheck their owner on restart. */
+  slot?: ChatSlot | null;
+  slotRetryAt?: number;
   createdAt: number;
   /**
    * When this command was handed to a page, and so when its deadline started.
@@ -532,6 +560,9 @@ interface Command {
    * already on it.
    */
   claimedAt: number | null;
+  /** Conservative claim from a durable leased command reconstructed after restart.
+   * Live leases alone are NOT evidence that the Project composer was handed to anyone. */
+  restoredProjectHomeLease?: true;
   /** Transient uncollected placement, owned by this command and removed on handout. */
   placement?: { conversationId: string | null; background: boolean; browserId?: string };
   /**
@@ -554,12 +585,24 @@ interface Command {
    * Memory only: a command restored from a previous run has no page waiting for it.
    */
   owner: string | null;
+  /** Native service-worker generation that durably owns the current browser lease. */
+  claimBindingId?: string | null;
+  /** Native generation that explicitly accepted the payload, distinct from the lease owner. */
+  deliveryBindingId?: string | null;
+  /** A current native generation accepted the payload before releasing it to the document. */
+  payloadAcceptedAt?: number | null;
+  /** Exact broker inbox rows in the payload prepared for this native/legacy delivery. */
+  payloadMessageIds?: string[];
+  /** Legacy/externally managed pre-response no-replay boundary (not acceptance proof). */
+  payloadHandedOutAt?: number | null;
   /**
    * How far opening this chat got, for the message when it runs out of time. Memory only, and
    * only step names and times: never text, titles or addresses. `opened` says who was asked to
    * open the tab; `step` is the last stage the page reported after it picked up the command.
    */
-  progress?: { opened?: 'browser' | 'os'; browserId?: string; step?: CommandStep; stepAt?: number };
+  progress?: { opened?: 'browser' | 'os'; browserId?: string; step?: CommandStep; stepAt?: number; handoutAt?: number };
+  /** Ephemeral model picker telemetry, never persisted. */
+  modelSelection?: ModelSelectionDiagnostic;
 }
 
 /** Why a page held a queued message back, as the log says it (see `/page-note`, 2026-10-30). */
@@ -603,7 +646,8 @@ function notePageNoteLogged(key: string, now: number): void {
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Bootstrap stages a page reports after redeeming, in order. See `commandProgress`. */
 // `model-unconfirmed`: a wake whose worker model the picker could not confirm goes out anyway (#1952).
-const COMMAND_STEPS = ['revival-waiting', 'revival-busy', 'revival-draft', 'revival-editor', 'composer', 'model', 'model-unconfirmed', 'composer-after-model', 'inserting', 'sending'] as const;
+const COMMAND_STEPS = ['revival-waiting', 'revival-busy', 'revival-draft', 'revival-editor', 'composer', 'model', 'model-unconfirmed', 'composer-after-model', 'inserting', 'sending', 'send-no-control', 'send-ambiguous', 'send-disabled', 'send-draft-changed', 'send-unconfirmed'] as const;
+const IRREVERSIBLE_COMMAND_STEPS = new Set<CommandStep>(['inserting', 'sending', 'send-ambiguous', 'send-unconfirmed']);
 /** Steps a wake reports while it waits, before redeeming. `revival-waiting` is what older pages send. */
 const REVIVAL_WAIT_STEPS = new Set<string>(['revival-waiting', 'revival-busy', 'revival-draft', 'revival-editor']);
 type CommandStep = typeof COMMAND_STEPS[number];
@@ -626,7 +670,12 @@ const COMMAND_STEP_TEXT: Record<CommandStep, string> = {
   'model-unconfirmed': 'going on without the requested model, which the picker could not confirm',
   'composer-after-model': 'waiting for the message box after choosing the model',
   inserting: 'putting the task into the message box',
-  sending: 'sending the task'
+  sending: 'sending the task',
+  'send-no-control': 'Project Send control was not identified',
+  'send-ambiguous': 'Project Send controls were ambiguous',
+  'send-disabled': 'Project Send remained disabled',
+  'send-draft-changed': 'Project draft changed before Send',
+  'send-unconfirmed': 'native Send acceptance remained unproved'
 };
 
 type CommandPhase = 'queued' | 'leased';
@@ -650,6 +699,14 @@ interface DurableCommandRecord {
   claimedAt: number | null;
   owner: string | null;
   lastError: string | null;
+  /** Exact native generation that authorized a browser lease; null for internal/legacy leases. */
+  claimBindingId?: string | null;
+  deliveryBindingId?: string | null;
+  payloadAcceptedAt?: number | null;
+  payloadMessageIds?: string[];
+  payloadHandedOutAt?: number | null;
+  /** Minimal progress needed to prevent post-restart takeover after handout or attempted send. */
+  progress?: { opened?: 'browser' | 'os'; handoutAt?: number; step?: CommandStep; stepAt?: number };
 }
 
 interface DurableCommandSnapshot {
@@ -667,6 +724,8 @@ export interface BridgeCommand {
   expiresAt: number;
   /** Project entry is navigation authority only; the source composer must never receive the brief. */
   projectEntry?: { id: string; sourceConversationId: string; sessionId: string };
+  /** Main-owned fingerprints of texts the app typed in any browser (hashes and lengths only). */
+  appDraftFingerprints?: import('./app-draft-fingerprints.js').AppDraftFingerprint[];
   kind: 'open-chat' | 'stop-turn';
   turnId?: string;
   userMessageId?: string;
@@ -711,6 +770,7 @@ let port: number | null = null;
 let lastSeenAt: number | null = null;
 let browserPresenceTimer: NodeJS.Timeout | null = null;
 let commands: Command[] = [];
+const commandDeliveryInFlight = new Set<string>();
 let commandReceipts: CommandReceipt[] = [];
 
 /**
@@ -757,12 +817,20 @@ const listeners = new Set<() => void>();
 type ObservedExtension = { version: string; build: string | null; host: 'cos' | 'browser' | 'unknown'; engine?: 'gecko'; seenAt: number };
 const extensionVersions = new Map<string, ObservedExtension>();
 /** A resume belongs to one live browser. A same-profile older extension must never win its placement. */
-function resumeBrowser(home: string | null = null, requester: string | null = null): { browserId: string; extension: ObservedExtension } | null {
+function resumeBrowser(home: string | null = null, requester: string | null = null,
+  slot: ChatSlot | null = slotRoutingReady() ? null : 1): { browserId: string; extension: ObservedExtension } | null {
+  if (!slot) return null;
   const now = Date.now();
-  const selected = getConfig().ui.chatBrowser;
+  const selected = getSlotRoutingConfig(slot)?.browser;
+  if (!selected) return null;
+  // Reload preserves one Electron partition/account even if storage loss makes
+  // its replacement worker report a new browserId. The native partition's
+  // explicit rebind, NOT an HTTP header, is the only authority for this alias.
+  if (selected === 'cos') requester = successorEmbeddedBrowser(slot, requester) ?? requester;
   const shipped = shippedExtensionBuild();
   const eligible = [...extensionVersions].filter(([id, row]) =>
     id !== 'unknown' && now - row.seenAt < BROWSER_PRESENT_MS &&
+    browserAllowedInSlot(slot, id) &&
     (!shipped || row.build === shipped) &&
     (row.host === 'cos' || (row.host === 'browser' &&
       (selected === 'cos' || (selected === 'firefox') === (row.engine === 'gecko')))));
@@ -862,7 +930,108 @@ function staleCompanion(req: http.IncomingMessage): boolean {
  * recording and stopping what the person opens in it. Without the built-in browser it works on.
  */
 function notChosenBrowser(req: http.IncomingMessage): boolean {
+  if (slotRoutingReady()) return false; // Authority moves to the exact slot/browser gates.
   return getConfig().ui.chatBrowser === 'cos' && req.headers['x-extension-host'] !== 'cos' && cosExtensionPresent();
+}
+
+/** No command, pending outbox input, tab or chat record is owned by a
+ * different browser merely because it carries the same ChatGPT URL. */
+async function slotAllowsSession(browserId: string | null, sessionId: string | null,
+  conversation: string | null = null): Promise<boolean> {
+  if (!slotRoutingReady()) return true; // Exact legacy slot-1 behavior.
+  const session = sessionId ? await getSession(sessionId).catch(() => null) :
+    conversation ? await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null) : null;
+  if (!session || (conversation && session.conversationId !== conversation)) return false;
+  const slot = await owningSlot(session.id);
+  return slot !== null && browserAllowedInSlot(slot, browserId);
+}
+
+async function slotAllowsInput(browserId: string | null,
+  input: { id?: string; sessionId?: string | null; conversationId?: string | null } | null | undefined): Promise<boolean> {
+  if (!input) return false;
+  if (!slotRoutingReady()) return true;
+  // An opening B uses its deterministic outbox id as its session ID. Existing
+  // chats use the bound session or exact conversation. Never substitute the UI
+  // selected slot, and never accept a mismatched session/conversation pair.
+  const own = input.sessionId ? await getSession(input.sessionId).catch(() => null) :
+    input.id ? await getSession(input.id).catch(() => null) : null;
+  const session = own ?? (input.conversationId
+    ? await findSessionByConversation(input.conversationId, { requireUnique: true }).catch(() => null) : null);
+  if (!session || (own && input.conversationId &&
+      session.conversationId && session.conversationId !== input.conversationId)) return false;
+  const slot = await owningSlot(session.id);
+  return !!slot && browserAllowedInSlot(slot, browserId);
+}
+
+/** Two service workers can share a persisted browserId and bearer token.
+ * Only the current native Electron worker is given this volatile capability. */
+function currentEmbeddedHttpGenerationRefusal(req: http.IncomingMessage): { reason: string; slot: ChatSlot } | null {
+  if (!slotRoutingReady()) return null;
+  const browser = browserOf(req);
+  // A heartbeat without a browser id keeps legacy behavior; it grants no claim authority.
+  if (!browser) return null;
+  for (const slot of [1, 2, 3] as const) {
+    if (getSlotRoutingConfig(slot)?.browser !== 'cos' || !embeddedBrowserBindingMatches(slot, browser)) continue;
+    return embeddedSlotClaimProofMatches(slot, browser, req.headers['x-extension-slot-proof'])
+      ? null : { reason: 'claim-proof-missing-or-mismatch', slot };
+  }
+  return null;
+}
+
+function currentEmbeddedHttpGeneration(req: http.IncomingMessage): boolean {
+  const refusal = currentEmbeddedHttpGenerationRefusal(req);
+  if (!refusal) return true;
+  const route = (req.url ?? '/').split('?')[0] || '/';
+  logWarn(`bridge: embedded HTTP generation refused method=${req.method ?? 'unknown'} route=${route} reason=${refusal.reason} slot=${refusal.slot} browser-id=present slot-proof=${typeof req.headers['x-extension-slot-proof'] === 'string' ? 'present' : 'missing'}`);
+  return false;
+}
+
+/** Unauthenticated provisioning is stricter than an ordinary heartbeat: an
+ * embedded extension must already carry the proof issued by its own native
+ * partition. In particular, HTTP cannot mint a Slot 1/2/3 binding by itself. */
+function embeddedHttpProvisioningBindingRefusal(req: http.IncomingMessage): { reason: string; slot: ChatSlot | null } | null {
+  if (!slotRoutingReady() || req.headers['x-extension-host'] !== 'cos') return null;
+  const browser = browserOf(req);
+  if (!browser) return { reason: 'browser-id-missing-or-invalid', slot: null };
+  let configuredCosSlot = false;
+  for (const slot of [1, 2, 3] as const) {
+    if (getSlotRoutingConfig(slot)?.browser !== 'cos') continue;
+    configuredCosSlot = true;
+    if (!embeddedBrowserBindingMatches(slot, browser)) continue;
+    return embeddedSlotClaimProofMatches(slot, browser, req.headers['x-extension-slot-proof'])
+      ? null : { reason: 'claim-proof-missing-or-mismatch', slot };
+  }
+  // A configured embedded browser must not provision on HTTP alone. Its first
+  // identity is admitted only by that partition's native worker IPC. Protected
+  // work separately requires exact slot ownership and native claim authority.
+  // External-browser compatibility remains unchanged.
+  return { reason: configuredCosSlot ? 'native-binding-not-found' : 'no-enabled-cos-slot', slot: null };
+}
+
+/** Capture the exact native generation for a durable input claim. */
+interface EmbeddedHttpClaimAuthority {
+  bindingId: string;
+  isCurrent: () => boolean;
+}
+
+function embeddedHttpClaimAuthority(req: http.IncomingMessage): EmbeddedHttpClaimAuthority | undefined {
+  if (!slotRoutingReady()) return undefined;
+  const browser = browserOf(req);
+  if (!browser) return undefined;
+  for (const slot of [1, 2, 3] as const) {
+    if (getSlotRoutingConfig(slot)?.browser !== 'cos' || !embeddedBrowserBindingMatches(slot, browser)) continue;
+    const binding = nativeEmbeddedSlotBinding(slot, browser);
+    if (!binding || !embeddedSlotClaimProofMatches(slot, browser, req.headers['x-extension-slot-proof'])) return undefined;
+    return {
+      bindingId: binding.bindingId,
+      isCurrent: () => {
+        const current = nativeEmbeddedSlotBinding(slot, browser);
+        return !!current && current.bindingId === binding.bindingId &&
+          embeddedSlotClaimProofMatches(slot, browser, req.headers['x-extension-slot-proof']);
+      }
+    };
+  }
+  return undefined;
 }
 /**
  * Whether a page in this browser may open new work handed to it: a worker's or a replacement's tab.
@@ -937,7 +1106,11 @@ const browserChats = new Map<string, ReadonlySet<string>>();
 function chatHolders(conversationId: string): string[] {
   const now = Date.now();
   return [...browserChats]
-    .filter(([browser, chats]) => chats.has(conversationId) && now - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS)
+    .filter(([browser, chats]) => chats.has(conversationId) && now - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS &&
+      // An old native CoS worker may keep polling after a newer worker takes
+      // ownership. Its stale tab observation must not veto the successor.
+      !(extensionVersions.get(browser)?.host === 'cos' && ([1, 2, 3] as const).some(slot =>
+        getSlotRoutingConfig(slot)?.browser === 'cos' && successorEmbeddedBrowser(slot, browser) !== null)))
     .map(([browser]) => browser);
 }
 
@@ -1032,8 +1205,14 @@ function takeReveals(browser: string | null): string[] {
  */
 const FOLLOW_TTL_MS = 10_000;
 let pendingFollow: { conversationId: string; at: number } | null = null;
+// The renderer's current chat is a stronger custody fence than background-tab
+// presentation. It remains protected even when follow is disabled or expires.
+let selectedChatForTabPolicy: string | null = null;
 
 export function followChatInBackground(conversationId: string | null): boolean {
+  selectedChatForTabPolicy = conversationId;
+  tabPolicyRevision++;
+  lastTabPolicySnapshot = null;
   if (pendingFollow && pendingFollow.conversationId !== conversationId)
     logInfo('browser follow: a newer selection cancelled the previously queued tab follow');
   pendingFollow = null;
@@ -1587,7 +1766,7 @@ function json(res: http.ServerResponse, status: number, body: unknown, origin: s
   };
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine';
+    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-slot-proof';
     headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
   }
   res.writeHead(status, headers);
@@ -2416,6 +2595,8 @@ export type SessionControlsView = {
    * ChatGPT writing one (2026-11-01): "Continue in a new chat from the last summary" replaces that ticket.
    */
   lastSummary?: { handoffId: string; createdAt: number; earlierChat: boolean; ticket: SavedSummaryTicket } | null;
+  /** Existing outbox-backed New chat rescue; destination identity is informational only. */
+  rescuePending?: Awaited<ReturnType<typeof resumeNewChatRescueInfo>>;
   /**
    * No page picked up this chat's repairs, so recovery gave up (#1787); in memory, lifted when the page
    * polls again. Not the session list's durable `recoveryStopped`.
@@ -2518,7 +2699,8 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session), pageless: pagelessChats.has(id) };
+    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session),
+    rescuePending: await resumeNewChatRescueInfo(sessionId), pageless: pagelessChats.has(id) };
 }
 
 /**
@@ -2560,6 +2742,7 @@ export { STUCK_SUMMARY_MS };
 async function stuckSummaryOffer(sessionId: string, session: SessionSummary): Promise<SessionControlsView['lastSummary']> {
   const job = resumeJobFor(sessionId);
   if (!job || job.stage !== 'handoff-pending' || job.handoffId || Date.now() - job.startedAt < STUCK_SUMMARY_MS) return null;
+  if (sessionActiveTurnFor(session) || sessionHoldsTurn(session)) return null;
   if (!session.lastHandoffId || !await savedSummaryUsable(sessionId, session.lastHandoffId)) return null;
   const saved = await readHandoff(sessionId, session.lastHandoffId).catch(() => null);
   if (!saved) return null;
@@ -2631,6 +2814,8 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   const silenced = repair?.reason === 'silence' && repair.silenceGrant?.turnId === expectedTurnId;
   if (silenced) repairsInFlight.delete(id);
   if (activeUntil.get(id)?.turnId === expectedTurnId) { endActivity(id); ended.push('the silence watch of that answer'); }
+  // A Stop by the person ends what the app owed that chat after its own rotation Stop (#2131).
+  clearOwedContinue(id);
   // A fresh turn the app was starting after that answer is cancelled, as a Stop of it cancels it.
   if (rotationFenceTurn(id) === expectedTurnId) {
     if (!await clearRotationFence(id)) logWarn(`turn rotation: ${id} — the cancelled fresh turn could not be saved; a restart within ${Math.round(FENCE_MS / 1000)} s could still continue after the person's Stop`);
@@ -2654,6 +2839,9 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   };
   await assertCurrent();
   if (!options.rotation) {
+    // A turn the stopped request reopened is the person's to stop: what the app still owed after its own
+    // rotation Stop ends with theirs, or it would file a Continue behind the Stop they asked for (CodeRabbit on #2136).
+    clearOwedContinue(id);
     // The person's Stop takes over a pending fresh-turn Stop of the same turn: no automatic continue
     // may follow the stop they asked for (CodeRabbit on #1954). The saved Stop loses its fresh-turn
     // mark first, so a restart restores neither it nor its fence.
@@ -2714,6 +2902,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     // fallback lift its fence under a Stop still on its way (2.1.44 publish, Linux arm64), and
     // showed the person an error for a Stop that was in fact requested.
     try {
+      if (slotRoutingReady()) return sessionControlsFor(sessionId);
       await wakeBrowserUrl(chatUrl(id), false, getConfig().ui.backgroundChats === true, {
         current: () => bridgeLifecycleEpoch === lifecycle && !bridgeShutdownRequested && commands.includes(command) &&
           Date.now() < command.createdAt + STOP_COMMAND_TIMEOUT_MS &&
@@ -2845,9 +3034,9 @@ function rescuePendingMessage(info: NonNullable<Awaited<ReturnType<typeof resume
 }
 /** One ticket publication boundary shared by browser and app controls. */
 async function fileCompactionTicket(sessionId: string, id: string, automatic = false) {
-  if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
   const rescued = await resumeNewChatRescueInfo(sessionId);
   if (rescued) throw new Error(rescuePendingMessage(rescued));
+  if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
   if (accountMigrationPrincipalBlocked(sessionId, id)) throw new Error('principal_unknown');
   if ((await getSession(sessionId))?.temporaryChat) throw new Error('Temporary chats cannot use Compact & Resume: ChatGPT does not save the conversation in history. Start a new regular chat to continue.');
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
@@ -2864,14 +3053,33 @@ async function fileCompactionTicket(sessionId: string, id: string, automatic = f
   return { opened, started: !existing };
 }
 export async function compactSession(sessionId: string): Promise<SessionControlsView> {
-  const { opened } = await fileCompactionTicket(sessionId, await controlledConversation(sessionId));
-  if (opened.state === 'awaiting-summary') {
-    // The companion owns exact-tab discovery/opening even when Chrome is already
-    // running. A cold process start alone cannot deliver a manual desktop request.
-    queueBrowserRecovery(opened.from, sessionId,
-      `compaction:${opened.token}:${compactionPhaseOf(opened)}:manual`, 'compaction');
+  let phase = 'validate_source';
+  let ticketFiled = false;
+  try {
+    const source = await controlledConversation(sessionId);
+    phase = 'file_ticket';
+    const { opened } = await fileCompactionTicket(sessionId, source);
+    ticketFiled = true;
+    if (opened.state === 'awaiting-summary') {
+      phase = 'queue_browser_recovery';
+      // The companion owns exact-tab discovery/opening even when Chrome is already
+      // running. A cold process start alone cannot deliver a manual desktop request.
+      queueBrowserRecovery(opened.from, sessionId,
+        `compaction:${opened.token}:${compactionPhaseOf(opened)}:manual`, 'compaction');
+    }
+    phase = 'read_controls';
+    return await sessionControlsFor(sessionId);
+  } catch (error) {
+    const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(error.name)
+      ? error.name : 'UnknownError';
+    const errorClass = error instanceof Error && /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(error.constructor?.name ?? '')
+      ? error.constructor.name : 'UnknownError';
+    const raw = error instanceof Error ? error.message : '';
+    const code = /^[a-zA-Z0-9_.:-]{1,80}$/.test(raw) && !/[\\/]|[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(raw)
+      ? raw : 'unclassified';
+    logWarn(`bridge: compact failed phase=${phase} ticket_filed=${ticketFiled} class=${errorClass} name=${name} message=${code}`);
+    throw error;
   }
-  return sessionControlsFor(sessionId);
 }
 /** The exact waiting Compact & Resume ticket a saved-summary request was made for (offer, or the unattended caller). */
 export interface SavedSummaryTicket { token: string; openedAt: number; from: string }
@@ -2885,7 +3093,14 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   // successor, an account migration or a foreign source is refused without touching anything.
   const lifecycle = bridgeLifecycleEpoch;
   const observed = continuationForSession(sessionId);
-  const lineage = (await getSession(sessionId).catch(() => null))?.chatIds.join('\u0000');
+  // Capture the session journal fence before any read that can yield. A source event
+  // arriving during summary validation must keep the existing compaction ticket alive.
+  const initial = await withSessionMutationFence(sessionId, async (summary, historySeq) => ({
+    historySeq,
+    conversationId: summary.conversationId,
+    lineage: summary.chatIds.join('\u0000')
+  }));
+  const lineage = initial.lineage;
   const sameTicket = (entry: ContinuationView | null): boolean => !!entry && !!ticket && entry.token === ticket.token
     && entry.openedAt === ticket.openedAt && entry.from === ticket.from && awaitingCompaction(entry);
   if (observed && !sameTicket(observed)) throw new Error('conversation_changed');
@@ -2893,7 +3108,15 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   const conversation = await controlledConversation(sessionId);
   if (ticket && conversation !== ticket.from) throw new Error('conversation_changed');
   // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
-  if (!await savedSummaryUsable(sessionId, handoffId)) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
+  if (!await savedSummaryUsable(sessionId, handoffId)) {
+    const current = await getSession(sessionId).catch(() => null);
+    if (lifecycle !== bridgeLifecycleEpoch || !current || current.conversationId !== initial.conversationId ||
+        current.chatIds.join('\u0000') !== lineage ||
+        (observed ? !sameTicket(continuationForSession(sessionId)) : continuationForSession(sessionId) !== null)) {
+      throw new Error('conversation_changed');
+    }
+    throw new Error('This summary can no longer be used. Start Compact & Resume again.');
+  }
   // Re-verified after the awaits: what is open now must still be exactly what was observed.
   const waiting = continuationForSession(sessionId);
   const sessionNow = await getSession(sessionId).catch(() => null);
@@ -2904,12 +3127,26 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
     .filter(([, observation]) => observation.open.has(conversation))
     .map(([browserId]) => browserId);
   const sourceBrowser = savedBrowser ?? (observedOwners.length === 1 ? observedOwners[0]! : null);
-  const stable = (): boolean => lifecycle === bridgeLifecycleEpoch && sessionNow?.conversationId === conversation
-    && sessionNow.chatIds.join('\u0000') === lineage;
-  if (!stable() || (observed ? !sameTicket(waiting) : waiting !== null)) throw new Error('conversation_changed');
+  const stable = (current: typeof sessionNow): boolean => lifecycle === bridgeLifecycleEpoch &&
+    current?.conversationId === conversation && current.chatIds.join('\u0000') === lineage;
+  if (!stable(sessionNow) || (observed ? !sameTicket(waiting) : waiting !== null)) throw new Error('conversation_changed');
+  // A turn may start while the saved handoff/browser affinity is being read. Recheck the
+  // exact session, live turn and ticket immediately before the durable cancellation.
+  const latestBeforeCancel = await getSession(sessionId).catch(() => null);
+  const waitingBeforeCancel = continuationForSession(sessionId);
+  if (!stable(latestBeforeCancel) || sessionActiveTurnFor(latestBeforeCancel!) || sessionHoldsTurn(latestBeforeCancel!) ||
+      (observed ? !sameTicket(waitingBeforeCancel) : waitingBeforeCancel !== null)) throw new Error('conversation_changed');
   if (waiting && ticket) {
     logInfo(`bridge: ${sessionId} continues from saved summary ${handoffId}; the Compact & Resume still waiting for ChatGPT's summary is cancelled`);
-    if (!await cancelResumeNow(sessionId, { token: ticket.token, from: ticket.from })) throw new Error('conversation_changed');
+    if (!await cancelResumeNow(sessionId, {
+      token: ticket.token,
+      from: ticket.from,
+      historySeq: initial.historySeq,
+      validate: current => lifecycle === bridgeLifecycleEpoch && current.conversationId === conversation &&
+        current.chatIds.join('\u0000') === lineage && current.lastHandoffId === handoffId &&
+        !sessionActiveTurnFor(current) && !sessionHoldsTurn(current) &&
+        (observed ? sameTicket(continuationForSession(sessionId)) : continuationForSession(sessionId) === null)
+    })) throw new Error('conversation_changed');
   }
   // After the durable abort and before the reopen: same lifecycle and chat, and no third ticket.
   const after = await getSession(sessionId).catch(() => null);
@@ -2917,7 +3154,11 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
       || after.chatIds.join('\u0000') !== lineage || continuationForSession(sessionId)) throw new Error('conversation_changed');
   const opened = await reopenWithHandoffNow(sessionId, handoffId);
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
-  if (sourceBrowser) await persistResumeSourceBrowser(opened.token, sourceBrowser);
+  if (sourceBrowser) {
+    const slot = await owningSlot(sessionId);
+    if (!slot || !browserAllowedInSlot(slot, sourceBrowser)) throw new Error(slotRefusal(slot));
+    await persistResumeSourceBrowser(opened.token, sourceBrowser, slot);
+  }
   queueResumeCommand(sessionId, opened.token, sourceBrowser);
   await deliver();
   changed();
@@ -3016,9 +3257,10 @@ export async function retrySessionResume(sessionId: string): Promise<SessionCont
   const entry = continuationForSession(sessionId);
   if (entry && (migrationPrincipalUnknown(entry.token) || accountMigrationPrincipalBlocked(entry.sessionId, entry.from)))
     throw new Error('principal_unknown: account migration is pending manual review');
-  if (!entry || entry.openingFailures < entry.openingRetryLimit ||
+  const draftBlocked = entry?.error === 'project-home-draft-blocked';
+  if (!entry || entry.openingFailures < (draftBlocked ? 1 : entry.openingRetryLimit) ||
       commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token) ||
-      !await retryResumeOpeningNow(entry.token, entry.openingRetryLimit))
+      !await retryResumeOpeningNow(entry.token, draftBlocked ? 1 : entry.openingRetryLimit))
     throw new Error('This resume is no longer waiting for a retry.');
   queueResumeCommand(sessionId, entry.token);
   await deliver();
@@ -3141,7 +3383,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-slot-proof',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -3153,7 +3395,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   if (!originAllowed) return json(res, 403, { error: 'forbidden_origin' }, null);
 
-  noteExtensionVersion(req);
+  if (route === '/hello' || route === '/pair') {
+    const refusal = embeddedHttpProvisioningBindingRefusal(req);
+    if (refusal) {
+      logWarn(`bridge: ${route} refused embedded slot provisioning reason=${refusal.reason} slot=${refusal.slot ?? 'unknown'} browser-id=${browserOf(req) ? 'present' : 'missing-or-invalid'} slot-proof=${typeof req.headers['x-extension-slot-proof'] === 'string' ? 'present' : 'missing'}`);
+      return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    }
+  }
+
+  // A retired worker may share both browserId and the paired bearer token with
+  // its successor. Do not let a refused generation overwrite its live build
+  // or freshness observation before the authenticated route is checked.
+  if (currentEmbeddedHttpGeneration(req)) noteExtensionVersion(req);
 
   // Identification only. Deliberately says nothing about roots, permissions or state.
   if (route === '/hello') {
@@ -3266,6 +3519,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       origin
     );
   }
+  if (!currentEmbeddedHttpGeneration(req))
+    return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
   // Charge only an authenticated extension. A random local process must not be able to
   // consume the browser's shared budget before failing origin/authentication.
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
@@ -3278,12 +3533,52 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // the authenticated request above already recorded presence and version.
   if (route === '/approval/claim' && req.method === 'POST') {
     let body: { conversationId?: unknown; token?: unknown; card?: unknown };
-    try { body = await readBody(req, 2_000) as typeof body; }
+    try { body = await readBody(req, 16_000) as typeof body; }
     catch { return json(res, 400, { accepted: false }, origin); }
     const id = body?.conversationId, token = body?.token;
     if (typeof id !== 'string' || !/^[0-9a-f-]{8,64}$/i.test(id) || typeof token !== 'string' ||
         !/^[0-9a-f-]{36}$/i.test(token)) return json(res, 400, { accepted: false }, origin);
     const observed = parseApprovalCard(JSON.stringify(body.card ?? null));
+    const projectCandidate = approvalProjectClaimCandidate(id, token);
+    if (projectCandidate) {
+      // The approving HTTP origin must own this exact browser slot and native
+      // request. A separate chat, frame, token or provider request cannot claim it.
+      if (!await slotAllowsSession(browserOf(req), null, id) || !observed ||
+          observed.id !== projectCandidate.card.id ||
+          observed.nativeRequestId !== projectCandidate.card.nativeRequestId ||
+          observed.allow !== projectCandidate.card.allow ||
+          observed.complete !== projectCandidate.card.complete ||
+          observed.raw !== projectCandidate.card.raw ||
+          JSON.stringify(observed.structuredTool ?? null) !==
+            JSON.stringify(projectCandidate.card.structuredTool ?? null) ||
+          JSON.stringify(observed.lines) !== JSON.stringify(projectCandidate.card.lines))
+        return json(res, 409, { accepted: false }, origin);
+      const owner = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      const summary = owner && await getSession(owner.id);
+      if (!summary || summary.endedAt !== null || summary.conversationId !== id)
+        return json(res, 409, { accepted: false }, origin);
+      const scope = await resolveProjectApprovalScope(summary.id,id,projectCandidate.card).catch(() => null);
+      if (!scope || !scope.current() || !projectGrantStillActive(projectCandidate.grantId,scope.scope))
+        return json(res, 409, { accepted: false }, origin);
+      const accepted = claimProjectGrantedAnswer(id,token,projectCandidate.grantId,observed);
+      return json(res, accepted ? 200 : 409, { accepted }, origin);
+    }
+    const globalCandidate = approvalGlobalClaimCandidate(id,token);
+    if (globalCandidate) {
+      const sameCard = !!observed && observed.id===globalCandidate.card.id &&
+        observed.allow===globalCandidate.card.allow && observed.allowEnabled===globalCandidate.card.allowEnabled &&
+        observed.complete===globalCandidate.card.complete && observed.recognized===globalCandidate.card.recognized &&
+        observed.surfaceKind===globalCandidate.card.surfaceKind && observed.raw===globalCandidate.card.raw &&
+        observed.nativeRequestId===globalCandidate.card.nativeRequestId &&
+        JSON.stringify(observed.structuredTool??null)===JSON.stringify(globalCandidate.card.structuredTool??null) &&
+        observed.lines.length===globalCandidate.card.lines.length &&
+        observed.lines.every((line,index)=>line===globalCandidate.card.lines[index]);
+      if (!await slotAllowsSession(browserOf(req),null,id) || !sameCard ||
+          !globalUntilRestartApprovalStillActive(globalCandidate.grantId))
+        return json(res,409,{accepted:false},origin);
+      const accepted=claimGlobalGrantedAnswer(id,token,globalCandidate.grantId,observed!);
+      return json(res,accepted?200:409,{accepted},origin);
+    }
     const candidate = approvalBlanketClaimCandidate(id, token);
     if (!candidate || !observed || observed.id !== candidate.card.id || observed.allow !== candidate.card.allow ||
         observed.lines.length !== candidate.card.lines.length ||
@@ -3516,16 +3811,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         noteExternalLogin(externalExtension.browserId, typeof body.chatGptSignedIn === 'boolean' ? body.chatGptSignedIn : null);
       }
     }
-    const openSet = new Set(openConversations);
+    const browserId = browserOf(req);
+    const approved = await Promise.all(openConversations.map(id => slotAllowsSession(browserId, null, id)));
+    const openSet = new Set(openConversations.filter((_, index) => approved[index]));
+    const ownedLive = (await Promise.all(live.map(async row =>
+      await slotAllowsSession(browserId, row.sessionId, row.conversationId) ? row : null)))
+      .filter((row): row is NonNullable<typeof row> => row !== null);
     if (req.method === 'POST') {
       const key = browserOf(req) ?? '';
       const previous = browserTabObservations.get(key);
       const sequence = previous?.generation === tabObservationGeneration ? previous.sequence + 1 : 1;
-      browserTabObservations.set(key, { generation: tabObservationGeneration, sequence, open: openSet });
+      browserTabObservations.set(key, { generation: tabObservationGeneration, sequence,
+        open: openSet, slot: observedSlotForTabPolicy(browserOf(req)) });
       while (browserTabObservations.size > 32) browserTabObservations.delete(browserTabObservations.keys().next().value!);
     }
     const tabObservation = req.method === 'POST' ? browserTabObservations.get(browserOf(req) ?? '') : undefined;
-    const tabPolicy = await browserTabPolicy(openSet);
+    const tabPolicy = await browserTabPolicy(openSet,
+      req.method === 'POST' ? (tabObservation?.slot ?? null) : observedSlotForTabPolicy(browserId));
     // A discarded or frozen tab still answers the extension's tab query, so neither the close
     // path nor the silence sweep ever fires for it — while its page can neither record nor
     // receive. Each stalled report runs the missing-tab decision minus the close side effects,
@@ -3552,10 +3854,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (repairHeld) noteRepairHeld(repairHeld.slice(0, 64), url.searchParams.get('why'));
     const repairCleared = url.searchParams.get('repairCleared');
     if (repairCleared) noteRepairCleared(repairCleared.slice(0, 64));
-    const revivals = pendingBrowserRevivals();
+    const revivals = (await Promise.all(pendingBrowserRevivals().map(async row =>
+      await slotAllowsSession(browserId, null, row.conversationId) ? row : null)))
+      .filter((row): row is NonNullable<typeof row> => row !== null);
     const revival = revivals[0] ?? null;
     const inputRows = await listInputs();
-    const browser = browserOf(req);
+    const browser = browserId;
     if (browser) browserSeenAt.set(browser, Date.now());
     if (browser && req.method === 'POST') browserChats.set(browser, openSet);
     const canReveal = req.method === 'POST' && revealRequested;
@@ -3571,9 +3875,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const refusedAsStale = staleCompanion(req);
     const takesWork = !otherBrowser && !refusedAsStale;
     const pendingInputs = (await Promise.all((await pendingBrowserInputs()).map(async input =>
+      (await slotAllowsInput(browser, input)) &&
       (await resumeNewChatBrowserAllowed(input.id, browser)) &&
       (!otherBrowser || await resumeNewChatPinnedToBrowser(input.id, browser)) ? input : null)))
       .filter((input): input is NonNullable<typeof input> => input !== null);
+    const ownedInputRows = (await Promise.all(inputRows.map(async row =>
+      await slotAllowsInput(browser, row) ? row : null)))
+      .filter((row): row is NonNullable<typeof row> => row !== null);
     const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
     return json(
@@ -3581,9 +3889,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       200,
       {
         ok: true,
-        conversations: live,
-        stopTurns: await pendingStopCommands(),
-        modelCatalogRequest: otherBrowser ? null : pendingChatModelRequest(),
+        conversations: ownedLive,
+        stopTurns: (await Promise.all((await pendingStopCommands()).map(async row =>
+          await slotAllowsSession(browserId, null, row.conversationId) ? row : null)))
+          .filter((row): row is NonNullable<typeof row> => row !== null),
+        modelCatalogRequest: otherBrowser || slotRoutingReady() ? null : pendingChatModelRequest(),
         // This install's connector names, so the extension recognizes exactly its own traffic.
         connectorNames: connectorNames(getConfig().connectorSuffix),
         // Apps proven to be this install's connectors, so a renamed connector is still recognized.
@@ -3591,11 +3901,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           [surface, apps.map(({ appId, linkId, name }) => ({ appId, linkId, name }))])),
         pluginRefreshRequests: otherBrowser ? [] : (await authorizedPluginRefreshPublications(getConfig().ui.autoRefreshPlugins === true)).map(({ surface, schemaId, connectorName }) => ({ surface, schemaId, connectorName })),
         browserPreferenceRequest: pendingBrowserPreferenceRequest(),
-        projectCreateRequests: otherBrowser ? [] : await pendingProjectCreates(),
-        inputOpeningIds: inputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
+        projectCreateRequests: otherBrowser || slotRoutingReady() ? [] : await pendingProjectCreates(),
+        inputOpeningIds: ownedInputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
         // The ones being sent right now (handed to a browser), not those that only wait in the queue:
         // only these hold the extension's self-update (a blocked chat can keep a queued one for hours).
-        inputSendingIds: inputRows.filter(inBrowserDelivery).map(row => row.id),
+        inputSendingIds: ownedInputRows.filter(inBrowserDelivery).map(row => row.id),
         // A message for the running turn goes in while a call runs: ChatGPT keeps that call's result (#1231).
         // An existing chat waits out a new tunnel-client's takeover, or its next call waits ~2 min (#1220).
         inputs: [...(await Promise.all(pendingInputs.map(async input =>
@@ -3604,7 +3914,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           .filter(input => (!input.conversationId || input.directTurn || runningToolCalls(input.conversationId) === 0) &&
             (!input.conversationId || !tunnelRouteSettling()) &&
             !inputHeldElsewhere(input, browser, chosenBuiltIn)),
-          ...inputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
+          ...ownedInputRows.filter(row => row.lifetime === 'temporary-planner' && ['sent', 'cancelled', 'failed'].includes(row.state))
             // After Send, ChatGPT moves a helper to /c/<id>?temporary-chat=true without its cos-input
             // marker; its chat is the only way a later close pass can find that tab again.
             .map(row => ({ id: row.id, owner: row.owner, lifetime: row.lifetime, close: true,
@@ -3612,7 +3922,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // A new chat's first message ended before Send was ever authorized, so nothing reached
           // ChatGPT. The tab opened for it showed only the start page and stayed open for good
           // (2.1.40 release round); the extension closes it once that page proves it untouched.
-          ...(otherBrowser ? [] : inputRows.filter(row => row.opening === true && ['cancelled', 'failed'].includes(row.state) &&
+          ...(otherBrowser ? [] : ownedInputRows.filter(row => row.opening === true && ['cancelled', 'failed'].includes(row.state) &&
             row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && !row.conversationId &&
             Date.now() - row.createdAt < CANCELLED_OPENING_CLOSE_MS)
             .map(row => ({ id: row.id, conversationId: null, opening: true, close: true })))],
@@ -3622,14 +3932,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         browserOnly: getConfig().ui.browserOnly === true,
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
-        commands: commands.length,
+        commands: slotRoutingReady()
+          ? commands.filter(row => row.slot && browserAllowedInSlot(row.slot, browser)).length
+          : commands.length,
         // Rendering custody follows the actual command ledger, including its retirement.
-        commandIds: commands.map(command => command.id),
+        commandIds: commands.filter(row => !slotRoutingReady() ||
+          (row.slot !== undefined && row.slot !== null && browserAllowedInSlot(row.slot, browser)))
+          .map(command => command.id),
         revival: takesWork ? revival : null,
         revivals: takesWork ? revivals : [],
         // A repair report is answered with no work: its reply is not read, and a placement handed
         // here would be consumed and never placed (CodeRabbit on #2079).
-        placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? pendingBrowserPlacement(null, browser) : null,
+        placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? await pendingBrowserPlacement(null, browser) : null,
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
         ...(follow ? { follow } : {}),
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
@@ -3778,6 +4092,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // observation in the same bridge generation, or any observation after a bridge restart,
     // wins if the conversation is visible again. Wall-clock timestamps are not causal proof.
     if (!observation) return json(res, 503, { error: 'tab_observation_required' }, origin);
+    const slot = summary.slot ?? 1;
+    if (observation.slot !== slot || observedSlotForTabPolicy(browserOf(req)) !== slot ||
+        (slot !== 1 && body.slot !== slot))
+      return json(res, 409, { error: 'tab_slot_mismatch' }, origin);
     if (observation.open.has(id) && (observation.generation !== observationGeneration ||
         observation.sequence > (observationSequence as number)))
       return json(res, 409, { error: 'conversation_reopened' }, origin);
@@ -3822,6 +4140,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         !Number.isSafeInteger(body.tab) || (body.tab as number) < 0 || !['ready', 'preparing'].includes(String(body.stage)))
       return json(res, 400, { error: 'invalid_opening_report' }, origin);
     const browser = browserOf(req);
+    const opening = (await listInputs()).find(row => row.id === body.id);
+    if (!await slotAllowsInput(browser, opening))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
     const ownsOpening = async () => openingCustody.get(body.id as string) === browser && !staleCompanion(req) &&
       (!notChosenBrowser(req) || await resumeNewChatPinnedToBrowser(body.id as string, browser));
     if (!browser || !await ownsOpening())
@@ -3838,6 +4159,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!body || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) || typeof body.owner !== 'string' || body.owner.length > 160) {
       return json(res, 400, { error: 'invalid_input_claim' }, origin);
     }
+    const ownedInput = (await listInputs()).find(row => row.id === body.id);
+    if (!await slotAllowsInput(browserOf(req), ownedInput))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+    if (!currentEmbeddedHttpGeneration(req))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
     if (route === '/input/attachment') {
       const rows = await listInputs();
       const entry = rows.find(row => row.id === body.id && row.owner === body.owner && row.state === 'browser' && row.sendAuthorizedAt === undefined);
@@ -3974,14 +4300,35 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       // The send check can take seconds: an update allowed meanwhile closed the door behind it.
       if (extensionReloading(req)) return json(res, 200, { input: null }, origin);
       if (!(await resumeNewChatBrowserAllowed(body.id, browserOf(req)))) return json(res, 200, { input: null }, origin);
-      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true);
+      if (!currentEmbeddedHttpGeneration(req))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+      const claimAuthority = embeddedHttpClaimAuthority(req);
+      const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true, claimAuthority);
+      if (!currentEmbeddedHttpGeneration(req)) {
+        if (input && claimAuthority)
+          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority.bindingId);
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+      }
       if (input && !(await resumeNewChatBrowserAllowed(body.id, browserOf(req))))
         return json(res, 200, { input: null }, origin);
       // The first message for an existing chat after a new tunnel-client is what the hold learns from.
       if (input && target) noteRouteExistingChatSend(target);
       // The app's own unsent messages for this chat, so the page can replace one left in the composer (#1922).
       const ownUnsent = input && target ? await ownUnsentTexts(target, input.id) : [];
-      return json(res, 200, { input, ...(ownUnsent.length ? { ownUnsent } : {}) }, origin);
+      // This is the final async boundary before disclosure. If native custody
+      // changed while own-unsent history was read, return the durable claim to
+      // the queue; a successor can then collect it exactly once.
+      if (!currentEmbeddedHttpGeneration(req)) {
+        if (input && claimAuthority)
+          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority.bindingId);
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+      }
+      // The exact text this browser will type, kept until the page reports where it typed it; then
+      // only its fingerprint is recorded so any browser can prove a synced draft is the app's own.
+      if (input) rememberHandout(input.id, input.sessionId ? 'session:' + input.sessionId : 'ticket:' + input.id, input.text,
+        !target && typeof body.project === 'string' ? body.project : null, target);
+      return json(res, 200, { input, ...(ownUnsent.length ? { ownUnsent } : {}),
+        ...(input ? { appDraftFingerprints: appDraftFingerprints() } : {}) }, origin);
     } finally {
       claimsInProgress--;
     }
@@ -4055,6 +4402,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    const originBrowser = browserOf(req);
+    const observedSlot = observedSlotForTabPolicy(originBrowser);
+    if (slotRoutingReady()) {
+      const existing = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      const sessionSlot = existing?.slot ?? null;
+      // A secondary slot can only publish native request evidence for an
+      // ALREADY OWNED conversation from its authenticated embedded partition.
+      // In particular, an unknown conversation must never be auto-created in
+      // Slot 1 just because a Slot 2/3 page sent an unverified /correlations.
+      if ((sessionSlot !== null && sessionSlot !== 1) || (observedSlot !== null && observedSlot !== 1)) {
+        if (!originBrowser || !sessionSlot || sessionSlot !== observedSlot ||
+            !browserAllowedInSlot(sessionSlot, originBrowser) ||
+            !nativeEmbeddedSlotBinding(sessionSlot, originBrowser))
+          return json(res, 409, { error: 'slot_request_owner_unverified' }, origin);
+      }
+    }
     const calls = parseCallEvidence(body['calls'], true).filter((call) => call.requestId !== null);
     if (calls.length === 0) return json(res, 400, { error: 'bad_request_evidence' }, origin);
     const reportedAgent = typeof body['agent'] === 'string' && /^[a-z0-9-]{1,40}$/i.test(body['agent'])
@@ -4096,6 +4459,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // first-observation semantics and making this one atomic operation from the page's view.
     const sessionId = await recordRequestEvidence(id, observations);
     const confirmed = requestIds.filter((requestId) => requestCorrelation(requestId)?.conversationId === id);
+    // Native request IDs belong to ChatGPT's message model, not to tool arguments.
+    // Accept their browser provenance only from the paired extension request and
+    // the main-owned session/partition binding. A later contradictory observation
+    // cannot transfer a previously accepted request to another slot or profile.
+    const browserId = originBrowser;
+    const ownerSlot = sessionId ? await owningSlot(sessionId) : null;
+    const browserSlot = browserId ? observedSlot : null;
+    const binding = ownerSlot && browserId ? nativeEmbeddedSlotBinding(ownerSlot, browserId) : null;
+    if (sessionId && ownerSlot && ownerSlot === browserSlot && browserId &&
+        (ownerSlot === 1 || binding !== null) &&
+        (!slotRoutingReady() || browserAllowedInSlot(ownerSlot, browserId))) {
+      for (const requestId of confirmed) {
+        const exact = requestCorrelation(requestId);
+        if (exact?.sessionId !== sessionId || exact.conversationId !== id) continue;
+        observeNativeSlotRequest({ requestId, sessionId, conversationId: id,
+          slot: ownerSlot, browserId,
+          bindingId: binding?.bindingId ?? null, bindingEpoch: binding?.bindingEpoch ?? null });
+      }
+    }
     return json(res, 200, {
       ok: true,
       conversationId: id,
@@ -4116,6 +4498,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    if (slotRoutingReady()) {
+      const browser = browserOf(req);
+      const known = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      // New B may still lack a provider conversation binding, but only a
+      // pre-staged deterministic outbox session can authorize its first event.
+      const candidateIds = Array.isArray(body['events'])
+        ? [...new Set(body['events'].flatMap(event =>
+          event && typeof event === 'object' && typeof event['inputId'] === 'string'
+            ? [event['inputId']] : []))]
+        : [];
+      const staged = !known && candidateIds.length === 1
+        ? await getSession(candidateIds[0]!).catch(() => null) : null;
+      const owner = known ?? staged;
+      const slot = owner ? await owningSlot(owner.id) : null;
+      if (!owner || (known && known.conversationId !== id) ||
+          (staged && staged.conversationId && staged.conversationId !== id) ||
+          !slot || !browserAllowedInSlot(slot, browser))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+    }
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
     // recovery path, but the friendly id (`worker-1`) is reused by every later swarm and is
     // therefore not enough authority on its own. A command-opened document also carries the
@@ -4419,6 +4820,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const since = Number(url.searchParams.get('since') ?? 0);
     const goalClient = (url.searchParams.get('goalClient') ?? '').slice(0, 100);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
+    if (!await slotAllowsSession(browserOf(req), null, id))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
     // A page asking about this chat is the one thing that disproves the no-page verdict, and it
     // is the only thing that lifts it.
     pagelessChats.delete(id);
@@ -4462,10 +4865,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     for (const receipt of approvalReceipts) {
       const receiptCard = approvalCardIdForToken(id, receipt.token);
       const settled = settleApprovalAnswer(id, receipt.token, receipt.outcome);
-      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','not_confirmed'].includes(receipt.outcome)} outcome=${receipt.outcome} settled=${settled}`);
+      if(settled && receiptCard) void recordApprovalLifecycleEvent(id,receiptCard,'click',receipt.outcome,'other')
+        .catch(error=>logWarn(`approval click lifecycle audit failed: ${(error as Error).message}`));
+      if (settled && (receipt.outcome === 'needs-ceo' || receipt.outcome === 'not_confirmed')) {
+        // This browser observation is not an authorization. Reveal the
+        // existing origin tab for the CEO's REAL click; never forge isTrusted.
+        void revealChatInBrowser(id).catch(error =>
+          logWarn(`bridge: could not reveal origin approval tab: ${(error as Error).message}`));
+      }
+      // A transport receipt acknowledges only the browser observation; an
+      // inline card disappearing is not proof the second provider modal passed.
+      logInfo(`bridge: ${id} approval cardId=${receiptCard??'unknown'} pressed=${['clicked','dismissed','waiting-second-step','needs-ceo','allowed','not_confirmed'].includes(receipt.outcome)} outcome=${receipt.outcome} receiptAcknowledged=${settled} secondStep=${receipt.outcome==='waiting-second-step'||receipt.outcome==='needs-ceo'}`);
     }
     // A response must not outrun card observation, COO authority or Blanket's exact-card fence.
     let approvalObservation: Promise<void> | null = null;
+    let reportedApprovalCardIds: string[] = [];
     if (pageApproval === '1' || pageApproval === '0') {
       const list = url.searchParams.get('approvalCards');
       let cards: ApprovalCardFacts[] = [];
@@ -4491,7 +4905,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               if (Array.isArray(ids) && ids.length <= 32) {
                 cards = [...new Set(ids.filter((value):value is string =>
                   typeof value==='string' && /^[a-z0-9-]{8,64}$/i.test(value)))].map(cardId=>({
-                  id:cardId,lines:[],raw:'',complete:false,allow:false
+                  id:cardId,lines:[],raw:'',complete:false,allow:false,recognized:false,
+                  surfaceKind:'unknown' as const,allowEnabled:false
                 }));
               }
             } catch { /* Never promote an invalid identity-only report. */ }
@@ -4501,21 +4916,193 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           }
         }
       }
+      // A bounded/malformed browser report must never make visible approval
+      // surfaces disappear from the CEO's inbox. Preserve an explicit, stable
+      // non-actionable placeholder until the extension can send full details.
+      const transportPlaceholder=(id:string,line:string):ApprovalCardFacts=>({
+        id,lines:[line,mainText('No approval was authorized. Open the originating ChatGPT conversation to inspect it.')],
+        raw:'',complete:false,allow:false,allowEnabled:false,recognized:false,surfaceKind:'unknown'
+      });
+      if(pageApproval==='1'&&cards.length===0) {
+        // Old extensions may send only approvalCard, or a malformed approvalCards
+        // value. Preserve any bounded raw evidence as display-only words; it is
+        // never parsed into action facts or authority.
+        const legacy = parseApprovalCard(url.searchParams.get('approvalCard'));
+        if (legacy) cards.push({...legacy,recognized:false,surfaceKind:'unknown',complete:false,
+          allow:false,allowEnabled:false,structuredTool:undefined});
+        else {
+          const rawEvidence = redactSecretText((list ?? url.searchParams.get('approvalCard') ?? '').slice(0, 3_000));
+          const evidenceLine = rawEvidence ? mainText('Unrecognized raw text (read-only): {0}').replace('{0}',rawEvidence)
+            : mainText('The extension reported an approval but did not send the card details.');
+          cards.push({...transportPlaceholder('approval-transport-incomplete-0001',
+            mainText('Unrecognized approval format. No authorization was sent.')),
+            lines:[evidenceLine,mainText('Open ChatGPT and try reading again.')],raw:rawEvidence});
+        }
+      }
+      if(url.searchParams.get('approvalCardsOverflow')==='1'&&!cards.some(card=>card.id==='approval-transport-overflow-0001'))
+        cards.push(transportPlaceholder('approval-transport-overflow-0001',
+          'Additional visible ChatGPT approval cards exceeded the browser transport limit.'));
+      if(url.searchParams.get('approvalCardsTruncated')==='1'&&!cards.some(card=>card.id==='approval-transport-truncated-0001'))
+        cards.push(transportPlaceholder('approval-transport-truncated-0001',
+          'Some visible ChatGPT approval details were withheld by the bounded browser transport.'));
       const card = cards[0] ?? null;
+      reportedApprovalCardIds = cards.map(card => card.id);
       approvalObservation = (async () => {
         if (url.searchParams.get('approvalCardsOverflow') === '1')
           logWarn(`bridge: ${id} approval card list overflowed the bounded transport; omitted cards have no grant`);
         if (url.searchParams.get('approvalCardsTruncated') === '1')
           logInfo(`bridge: ${id} approval card text omitted by transport budget; those entries fail closed`);
-        if (pageApproval === '1') for (const observed of cards)
-          await recordApprovalCardDiagnostic(id, observed)
-            .catch(error => logWarn(`approval diagnostic persistence failed: ${(error as Error).message}`));
+        if (pageApproval === '1') {
+          const lineage = workerPrimeOwner(id);
+          const worker = agentInfoForOwnedConversation(id);
+          const exactWorker = lineage.owned && !!lineage.primeConversationId && !!lineage.runId &&
+            worker?.role === 'worker' && worker.conversationId === id && worker.id?.startsWith('worker-') &&
+            worker.runId === lineage.runId;
+          const principal = astraSession?.origin?.kind === 'worker' || exactWorker ? 'worker' as const
+            : astraSession?.origin?.kind === 'desktop' ? 'desktop' as const
+            : astraSession?.origin?.kind === 'helper' ? 'api' as const : 'unknown' as const;
+          const diagnosticOwner = { principal, ...(exactWorker ? { primeConversationId:lineage.primeConversationId! } : {}) };
+          for (const observed of cards)
+            await recordApprovalCardDiagnostic(id, observed, diagnosticOwner)
+              .catch(error => logWarn(`approval diagnostic persistence failed: ${(error as Error).message}`));
+        }
         await noteApprovalCards(id, pageApproval === '1', astraSession?.id ?? null, approvalWaitDeps, Date.now(), cards);
+        // This is only a DOM re-observation receipt. In particular it never
+        // issues requestApprovalAnswer or alters the native card identity.
+        const rereadAck = url.searchParams.get('approvalRereadAck');
+        if (rereadAck && /^[a-f0-9-]{36}$/i.test(rereadAck))
+          completeApprovalReread(id, rereadAck, cards);
         if (pageApproval !== '1') return;
-        // More than one native card may stand at once. Until every independent
-        // authority has a per-card decision, additional cards require the CEO.
-        // Never borrow the first card's COO/blanket approval or presentation.
+        // A user-triggered reread is observation ONLY. Do not let the wake or
+        // its acknowledgement route through remembered automatic approvals.
+        if (approvalRereadActive(id) || (rereadAck && /^[a-f0-9-]{36}$/i.test(rereadAck))) return;
+        const globalGrant = globalUntilRestartApproval();
+        const globalDecisionOrigin = astraSession?.origin?.kind === 'worker' ? 'worker' as const :
+          astraSession?.origin?.kind === 'helper' ? 'api' as const : 'desktop' as const;
+        const approveWithGlobalGrant = async (observed: ApprovalCardFacts): Promise<boolean> => {
+          if (!globalGrant || observed.allow !== true || observed.allowEnabled === false ||
+              observed.surfaceKind === 'second-step') return false;
+          const current = approvalCardsView(id).find(row=>row.id===observed.id) ?? null;
+          if (!current || current.id !== observed.id || current.answer || current.allow !== true ||
+              current.allowEnabled === false || current.raw !== observed.raw || current.complete !== observed.complete ||
+              current.nativeRequestId !== observed.nativeRequestId || current.lines.length !== observed.lines.length ||
+              current.lines.some((line,index)=>line!==observed.lines[index]) ||
+              JSON.stringify(current.structuredTool ?? null)!==JSON.stringify(observed.structuredTool ?? null)) return false;
+          let globalAnswerToken:string|null=null;
+          const stillCurrent = (): boolean => {
+            if (!globalUntilRestartApprovalStillActive(globalGrant.id)) return false;
+            const live = approvalCardsView(id).find(row=>row.id===observed.id) ?? null;
+            return !!live && live.id===observed.id &&
+              (globalAnswerToken===null ? !live.answer : approvalAnswerTokenForCard(id,observed.id)===globalAnswerToken) &&
+              live.raw===observed.raw && live.complete===observed.complete &&
+              live.nativeRequestId===observed.nativeRequestId && live.recognized===observed.recognized &&
+              live.surfaceKind===observed.surfaceKind && live.firstSeenAt===current.firstSeenAt &&
+              JSON.stringify(live.lines)===JSON.stringify(observed.lines) &&
+              JSON.stringify(live.structuredTool ?? null)===JSON.stringify(observed.structuredTool ?? null);
+          };
+          try {
+            await recordApprovalRuleDiagnostic(id,observed.id,'global','matched','global-until-restart');
+            await recordApprovalDecision(id,observed.id,{origin:globalDecisionOrigin,route:'global-until-restart',
+              decision:'approved',reason:approvalRerenderSource(id,observed.id)
+                ? 'reapplied_after_rerender' : 'global_until_restart',by:'grant'});
+          } catch {
+            routeApprovalCard(id,observed.id,'held',approvalWaitDeps,Date.now(),'approval_grant_audit');
+            return true;
+          }
+          if (!stillCurrent()) return true;
+          const filed = requestGlobalGrantedCardAnswer(id,observed,globalGrant.id,stillCurrent);
+          if (!filed.ok) {
+            if (filed.error === 'retry_limit')
+              routeApprovalCard(id,observed.id,'ceo',approvalWaitDeps,Date.now(),'global_retry_limit');
+            return true;
+          }
+          globalAnswerToken=filed.token;
+          try {
+            await recordApprovalLifecycleEvent(id,observed.id,'token','issued','grant',Date.now(),
+              'global-until-restart',false);
+          } catch(error) {
+            withdrawApprovalAnswer(id,filed.token);
+            logWarn(`global approval lifecycle audit failed: ${(error as Error).message}`);
+            routeApprovalCard(id,observed.id,'held',approvalWaitDeps,Date.now(),'approval_grant_audit');
+            return true;
+          }
+          if (!stillCurrent() || !markGlobalApprovalAnswerAudited(id,filed.token,globalGrant.id) ||
+              !noteGlobalUntilRestartApprovalUse(globalGrant.id,stillCurrent)) {
+            withdrawApprovalAnswer(id,filed.token);
+            return true;
+          }
+          routeApprovalCard(id,observed.id,'none',approvalWaitDeps);
+          wakeBrowserWork();
+          return true;
+        };
+        const reapplyCeoRerender = async (observed: ApprovalCardFacts): Promise<boolean> => {
+          const sessionId = astraSession?.id ?? null;
+          const turnId = astraSession?.activeTurnId ?? null;
+          const consent = ceoApprovalRerenderConsent(id,sessionId,turnId,observed);
+          if (!consent) return false;
+          if (approvalCardsView(id).find(row=>row.id===observed.id)?.answer) return true;
+          const initialView=approvalCardsView(id).find(row=>row.id===observed.id);
+          if(!initialView)return true;
+          const snapshot = JSON.stringify([observed.id,observed.nativeRequestId,observed.lines,observed.raw,
+            observed.complete,observed.allow,observed.allowEnabled,observed.recognized,observed.surfaceKind,
+            observed.structuredTool,initialView.firstSeenAt]);
+          const stillCurrent = (): boolean => {
+            const live = approvalCardsView(id).find(row=>row.id===observed.id);
+            if (!live || approvalRerenderSource(id,observed.id) === null ||
+                JSON.stringify([live.id,live.nativeRequestId,live.lines,live.raw,live.complete,live.allow,
+                  live.allowEnabled,live.recognized,live.surfaceKind,live.structuredTool,live.firstSeenAt]) !== snapshot)
+              return false;
+            if (sessionId) {
+              const identity = peekSessionApprovalIdentity(sessionId);
+              if (!identity || identity.ended || identity.conversationId!==id || (identity.turnId??null)!==turnId)
+                return false;
+            }
+            return true;
+          };
+          const cardText=[observed.raw,observed.lines.length?`Visible card text:\n${observed.lines.join('\n')}`:'']
+            .filter(Boolean).join('\n\n');
+          try {
+            await recordApprovalLifecycleEvent(id,observed.id,'consent','accepted','ceo',Date.now(),consent.choice as
+              'allow-once'|'chat'|'project'|'four-hours'|'until-restart'|'global-until-restart',false,cardText);
+            await recordApprovalDecision(id,observed.id,{origin:'desktop',route:'ceo-click',
+              decision:'approved',reason:'reapplied_after_rerender',by:'ceo'});
+          } catch {
+            routeApprovalCard(id,observed.id,'held',approvalWaitDeps,Date.now(),'approval_rerender_audit');
+            return true;
+          }
+          if (!stillCurrent()) return true;
+          const filed=requestCeoClickCardAnswer(id,observed,stillCurrent);
+          if (!filed.ok) {
+            routeApprovalCard(id,observed.id,'ceo',approvalWaitDeps,Date.now(),'approval_rerender_changed');
+            return true;
+          }
+          holdApprovalAnswerForAudit(id,filed.token);
+          try {
+            await recordApprovalLifecycleEvent(id,observed.id,'token','issued','ceo',Date.now(),consent.choice as
+              'allow-once'|'chat'|'project'|'four-hours'|'until-restart'|'global-until-restart',false,cardText);
+          } catch {
+            withdrawApprovalAnswer(id,filed.token);
+            routeApprovalCard(id,observed.id,'held',approvalWaitDeps,Date.now(),'approval_rerender_audit');
+            return true;
+          }
+          if (!stillCurrent() || !markCeoApprovalAnswerAudited(id,filed.token) ||
+              !markCeoApprovalRerenderApplied(id,consent.sourceCardId,observed.id)) {
+            withdrawApprovalAnswer(id,filed.token);
+            return true;
+          }
+          routeApprovalCard(id,observed.id,'none',approvalWaitDeps);
+          wakeBrowserWork();
+          return true;
+        };
+        // More than one native card may stand at once. Each needs its own grant
+        // decision; never borrow the first card's COO/blanket approval or presentation.
         for (const extra of cards.slice(1)) {
+          // A filed answer owns this card until its own provider receipt arrives.
+          // Re-routing it on the next poll could replace a global approval with a
+          // misleading held/no-session state while the provider click is in flight.
+          if (approvalCardsView(id).find(row=>row.id===extra.id)?.answer) continue;
+          if (await approveWithGlobalGrant(extra)) continue;
+          if (await reapplyCeoRerender(extra)) continue;
           void recordApprovalDecision(id, extra.id, {origin:astraSession?.origin?.kind==='worker'?'worker':'desktop',
             route:'held',decision:'held',reason:astraSession?'parallel_card':'no_session',by:'none'}).catch(()=>undefined);
           routeApprovalCard(id,extra.id,'held',approvalWaitDeps,Date.now(),astraSession?'parallel_card':'no_session');
@@ -4525,6 +5112,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           routeApprovalCard(id, null, 'ceo', approvalWaitDeps);
           return;
         }
+        // Keep an already-filed answer attached to its exact card. In particular,
+        // later polls must not route an incomplete global-granted card back to CEO.
+        if (approvalCardView(id)?.answer) return;
         // A provider chat without a local session can still have an independently
         // proven Company owner. Give the COO its conversation-scoped decision
         // before holding an unowned card for the CEO; a missing session alone
@@ -4536,14 +5126,80 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'parallel_card');
           return;
         }
+        if (await approveWithGlobalGrant(card)) return;
+        // A remembered CEO grant applies only to a NEW native request in one
+        // verified project/agent/connector/tool/action. It is never a replay of
+        // the previous card's DOM id or native click. Persist use and audit
+        // BEFORE minting a token; any error keeps this card on manual review.
+        if (astraSession && card.nativeRequestId && card.structuredTool) {
+          const proof = await resolveProjectApprovalScope(astraSession.id,id,card).catch(() => null);
+          if (proof) {
+            let match: Awaited<ReturnType<typeof consumeProjectApproval>> = null;
+            try { match = await consumeProjectApproval(proof.scope,card,proof.current,proof.risks); }
+            catch {
+              void recordApprovalGrantDiagnostic(id,card.id,proof.scope,'storage-unavailable').catch(()=>undefined);
+              routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'approval_grant_storage'); return;
+            }
+            if (match) {
+              const valid = () => proof.current() && projectGrantStillActive(match!.grantId,proof.scope);
+              try {
+                if (!valid()) throw Error('Approval context changed');
+                await recordApprovalGrantDiagnostic(id,card.id,proof.scope,'matched');
+                await recordApprovalRuleDiagnostic(id,card.id,'project-grant','matched',
+                  card.complete === true ? 'remembered' : 'saved_rule_incomplete_card');
+                await recordApprovalDecision(id,card.id,{origin:'desktop',route:'blanket-project',
+                  decision:'approved',reason:approvalRerenderSource(id,card.id) ? 'reapplied_after_rerender'
+                    : card.complete === true ? 'project_grant' : 'saved_rule_incomplete_card',by:'grant'});
+                if (!valid()) throw Error('Approval context changed');
+              } catch {
+                routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'approval_grant_audit');
+                return;
+              }
+              const filed = requestProjectGrantedCardAnswer(id,card,match.grantId,valid);
+              if (filed.ok) {
+                void recordApprovalLifecycleEvent(id,card.id,'token','issued','grant')
+                  .catch(error=>logWarn(`project grant lifecycle audit failed: ${(error as Error).message}`));
+                routeApprovalCard(id,card.id,'none',approvalWaitDeps);
+                wakeBrowserWork();
+                return;
+              }
+              routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),'approval_grant_changed');
+              return;
+            }
+            const reason = await projectGrantMissReason(proof.scope,card);
+            void recordApprovalGrantDiagnostic(id,card.id,proof.scope,reason).catch(()=>undefined);
+            void recordApprovalRuleDiagnostic(id,card.id,'project-grant','no-match',reason)
+              .catch(()=>undefined);
+          } else {
+            const reason = card.nativeRequestId && card.structuredTool ? 'native-proof-missing' : 'no-tool';
+            void recordApprovalGrantDiagnostic(id,card.id,null,reason).catch(()=>undefined);
+            void recordApprovalRuleDiagnostic(id,card.id,'project-grant','no-match',reason)
+              .catch(()=>undefined);
+          }
+        }
+        if (card.complete !== true) {
+          void recordApprovalRuleDiagnostic(id,card.id,'project-grant','no-match','card-incomplete')
+            .catch(()=>undefined);
+        }
+        // Provider-owned action identity can carry a saved CEO decision across
+        // an incomplete/unknown presentation. Without a matching saved rule,
+        // those surfaces stay visible and held for an exact manual decision.
+        if (card.recognized !== true || card.complete !== true || card.surfaceKind !== 'tool-approval') {
+          void recordApprovalDecision(id,card.id,{origin:astraSession?.origin?.kind==='worker'?'worker':'desktop',
+            route:'held',decision:'held',reason:card.recognized===false?'unrecognized_approval_layout':'manual_review_required',by:'none'})
+            .catch(()=>undefined);
+          routeApprovalCard(id,card.id,'held',approvalWaitDeps,Date.now(),
+            card.recognized===false?'unrecognized_approval_layout':'manual_review_required');
+          return;
+        }
         const suspectReason = suspiciousApprovalCard(card);
         if (suspectReason) {
-          // This early main-owned hold precedes COO, project/seat blanket and any
-          // async coalesced grant. Native ChatGPT is the only possible Allow.
           void recordApprovalDecision(id, card.id, {
             origin: astraSession?.origin?.kind === 'worker' ? 'worker' : 'desktop',
             route: 'held', decision: 'held', reason: `suspect_${suspectReason}`, by: 'none'
           }).catch(() => undefined);
+          void recordApprovalRuleDiagnostic(id,card.id,'none','held','suspicious')
+            .catch(()=>undefined);
           routeApprovalCard(id, card.id, 'held', approvalWaitDeps);
           return;
         }
@@ -4552,6 +5208,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         let route: 'coo-auto-approve' | 'ceo' | 'held' | 'none';
         try { route = await cooHostApprover().consider(id); }
         catch { routeApprovalCard(id, card.id, 'ceo', approvalWaitDeps); return; }
+        void recordApprovalRuleDiagnostic(id,card.id,'coo',
+          route === 'coo-auto-approve' ? 'matched' : route === 'held' ? 'held' : 'no-match',
+          route === 'coo-auto-approve' ? 'coo-authority' : route === 'held' ? 'coo-held' : 'coo-not-owner')
+          .catch(()=>undefined);
         const decisionOrigin = (astraSession as { origin?: { kind?: string } | null } | null)?.origin?.kind === 'worker' ? 'worker' as const : 'desktop' as const;
         const note = (entry: Parameters<typeof recordApprovalDecision>[2]): void => {
           void recordApprovalDecision(id, card.id, entry).catch(error => logWarn(`approval decision record failed: ${(error as Error).message}`));
@@ -4584,7 +5244,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                 };
                 const filed=requestApprovalAnswer(id,card.id,'allow',Date.now(),proof);
                 if(filed.ok){
-                  note({origin:decisionOrigin,route:'blanket-chat',decision:'approved',reason:'exact',by:'grant'});
+                  void recordApprovalRuleDiagnostic(id,card.id,'exact','matched','saved-rule')
+                    .catch(()=>undefined);
+                  note({origin:decisionOrigin,route:'blanket-chat',decision:'approved',
+                    reason:approvalRerenderSource(id,card.id)?'reapplied_after_rerender':'exact',by:'grant'});
                   routeApprovalCard(id,card.id,'none',approvalWaitDeps);wakeBrowserWork();return;
                 }
               }
@@ -4592,6 +5255,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           }
         }
         let grantedScope: string | null = null;
+        let candidateScope: string | null = null;
         if (astraSession) {
           const currentSession = await getSession(astraSession.id);
           if (currentSession && currentSession.conversationId === id && currentSession.endedAt === null &&
@@ -4607,7 +5271,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                 turnId: currentSession.activeTurnId ?? '', runId: currentRunId(id) };
               // Callback commits only with current session/turn/run/card/epoch/consent identity.
               const authorized = await authorizeApprovalBlanketOnce(card.lines, card.allow, expected, grant => {
+                candidateScope = grant.scope;
                 const live = peekSessionApprovalIdentity(expected.sessionId);
+                // In the current observation epoch, an existing card cannot
+                // inherit a blanket created after that card was first seen.
+                // Earlier live-card exclusion additionally covers DOM remounts.
+                if (!currentCard.firstSeenAt || grant.createdAt >= currentCard.firstSeenAt)
+                  return false;
                 if (!live || live.ended || live.conversationId !== expected.conversationId ||
                     (live.turnId ?? '') !== expected.turnId || currentRunId(id) !== expected.runId ||
                     (grant.scope === 'project' && live.projectId !== grant.projectId)) return false;
@@ -4616,8 +5286,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                   raw: card.raw, complete: card.complete, allow: card.allow }, grant.id);
               }, undefined, card.raw, card.complete).catch(() => false);
               if (authorized) {
+                void recordApprovalRuleDiagnostic(id,card.id,'blanket','matched',grantedScope ?? candidateScope ?? 'matched')
+                  .catch(()=>undefined);
                 note({ origin: decisionOrigin, route: grantedScope === 'project' ? 'blanket-project' : grantedScope === 'seat' ? 'blanket-seat' : 'blanket-chat',
-                  decision: 'approved', reason: 'routine', by: 'grant' });
+                  decision: 'approved', reason: approvalRerenderSource(id,card.id)?'reapplied_after_rerender':'routine', by: 'grant' });
                 // Successful queued token is NOT host ACK. Suppress duplicate cues only.
                 routeApprovalCard(id, card.id, 'none', approvalWaitDeps);
                 wakeBrowserWork();
@@ -4626,19 +5298,33 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             }
           }
         }
+        if (await reapplyCeoRerender(card)) return;
         const heldReason = astraSession
           ? await approvalBlanketReason(card.lines, card.allow, { sessionId: astraSession.id, conversationId: id,
-              turnId: astraSession.activeTurnId ?? '', runId: currentRunId(id) }, card.raw).catch(() => 'unrecognized_command' as const)
+              turnId: astraSession.activeTurnId ?? '', runId: currentRunId(id) }, card.raw, card.complete === true)
+            .catch(() => 'unrecognized_command' as const)
           : 'no_session';
+        void recordApprovalRuleDiagnostic(id,card.id,'blanket','no-match',
+          !astraSession ? 'no-session' : card.complete !== true ? 'card-incomplete'
+            : candidateScope ? 'grant-check-failed' : 'grant-not-matched')
+          .catch(()=>undefined);
         note({ origin: decisionOrigin, route: 'held', decision: 'held', reason: heldReason, by: 'none' });
         routeApprovalCard(id, card.id, !astraSession || route === 'held' ? 'held' : 'ceo', approvalWaitDeps, Date.now(), heldReason);
       })().catch(error => logWarn(`bridge: discreet approval observation refused: ${(error as Error).message}`));
     }
     // An answer waits here for this chat's page, which presses it only on the same card.
-    const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>> } => {
-      const answer = approvalAnswerFor(id);
+    const approvalReply = (): { approvalAnswer?: NonNullable<ReturnType<typeof approvalAnswerFor>>;
+      approvalReread?: { cardId: string; nonce: string } } => {
+      const rereadAcknowledged = /^[a-f0-9-]{36}$/i.test(url.searchParams.get('approvalRereadAck') ?? '');
+      // Never piggy-back an earlier authorization on a user-requested reread.
+      // Existing answer tokens are left queued for the next ordinary poll.
+      const answer = approvalRereadActive(id) || rereadAcknowledged ? null : approvalAnswerFor(id);
       if(answer)logInfo(`bridge: ${id} approval cardId=${answer.cardId} dispatched once to origin page`);
-      return answer ? { approvalAnswer: answer } : {};
+      // The request is offered exclusively on the authenticated activity feed
+      // for the page that reported this exact currently visible card.
+      const reread = offerApprovalReread(id, reportedApprovalCardIds);
+      return { ...(answer ? { approvalAnswer: answer } : {}),
+        ...(reread ? { approvalReread: reread } : {}) };
     };
     const finishOnly = !!astraSession && await astraFinishOnly(astraSession.id, id);
     const silenceSuppressed = finishOnly || await suppressProSilence(id);
@@ -5069,7 +5755,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // a navigation, a dropped socket — so a lost response becomes a correctly placed tab
         // rather than an OS open in whichever window happened to have focus. Same one-shot:
         // whoever collects it first is the one that opens it.
-        placement: opensWork ? pendingBrowserPlacement(id, browserOf(req)) : null,
+        placement: opensWork ? await pendingBrowserPlacement(id, browserOf(req)) : null,
         // Browser recovery is delivered by /status, whose service-worker caller can scan every
         // actual ChatGPT tab immediately before deciding exact reload vs exact open. Keeping it
         // out of this document-local feed also lets a dead content script be recovered.
@@ -5110,6 +5796,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const checkpointToken = typeof body['token'] === 'string' ? body['token'] : '';
     const checkpoint = continuationByToken(checkpointToken);
+    if (slotRoutingReady()) {
+      const id = conversationId(body['conversationId']);
+      const session = checkpoint ? await getSession(checkpoint.sessionId).catch(() => null) :
+        id ? await findSessionByConversation(id, { requireUnique: true }).catch(() => null) : null;
+      const slot = session ? await owningSlot(session.id) : null;
+      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+    }
     if (checkpoint && (migrationPrincipalUnknown(checkpointToken) || accountMigrationPrincipalBlocked(checkpoint.sessionId, checkpoint.from)) &&
         (body['destinationAttempt'] === true || body['destinationDispatch'] === true ||
          body['destinationPreClick'] === true || body['destinationLost'] === true ||
@@ -6084,6 +6778,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const command = commands.find((entry) => entry.id === wanted);
       if (!command || command.spec.type !== 'revive' || revivalDeliveryProven(command)) continue;
       if (command.spec.conversationId !== reportedConversation) continue;
+      if (slotRoutingReady()) {
+        const slot = await ensureCommandSlot(command);
+        if (!slot || !browserAllowedInSlot(slot, browserOf(req))) continue;
+      }
       const revival = revivalFor(command.spec.agent, command.spec.runId);
       if (!revival || revival.conversationId !== reportedConversation) continue;
       pending.push(wanted);
@@ -6105,6 +6803,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
+    // Capture the native capability before any further asynchronous routing or persistence.
+    // The bearer token/browserId only identify the extension; this bindingId fences its generation.
+    const claimAuthority = embeddedHttpClaimAuthority(req);
     tidyCommands();
     const wanted = typeof body['id'] === 'string' ? body['id'] : '';
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
@@ -6113,11 +6814,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 400, { error: 'bad_conversation_id' }, origin);
     }
     const command = commands.find((entry) => entry.id === wanted);
+    if (command && slotRoutingReady()) {
+      const slot = await ensureCommandSlot(command);
+      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+      if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+    }
     if (command?.spec.type === 'resume') {
       const shipped = shippedExtensionBuild();
       if (shipped && extensionBuildOf(req) !== shipped)
         return json(res, 409, { error: 'resume_requires_current_extension' }, origin);
-      const assigned = command.placement?.browserId ?? command.progress?.browserId;
+      const assigned = command.placement ? nativePlacementBrowser(command) : command.progress?.browserId;
       const elected = assigned ? { browserId: assigned } : resumeBrowserForCommand(command);
       if ((assigned || chatHolders(commandHomeConversation(command.spec) ?? '').length > 0) &&
           (!elected || browserOf(req) !== elected.browserId))
@@ -6131,13 +6839,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (command.spec.type === 'stop') {
       if (!client || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || reportedConversation !== command.spec.conversationId || !await stopCommandCurrent(command.spec))
         return json(res, 409, { error: 'stop_turn_changed' }, origin);
-      if (!await persistCommandLease(command, client, Date.now(), false)) return json(res, 409, { error: 'stop_not_owned' }, origin);
+      if (claimAuthority && !claimAuthority.isCurrent()) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+      if (!await persistCommandLease(command, client, Date.now(), false, claimAuthority))
+        return json(res, 409, { error: 'stop_not_owned' }, origin);
+      if (claimAuthority && !claimAuthority.isCurrent()) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
       if (!commands.includes(command) || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || !await stopCommandCurrent(command.spec)) return json(res, 409, { error: 'stop_turn_changed' }, origin);
       return json(res, 200, { command: describe(command, client) }, origin);
     }
-    if (revivalDeliveryProven(command)) {
+    if (revivalDeliveryProven(command) || (command.spec.type === 'revive' &&
+        (command.payloadAcceptedAt != null || command.payloadHandedOutAt != null))) {
       // The browser send already crossed its semantic boundary. Keep the durable command only
-      // as the original 30-second liveness clock; never hand its text to any document again.
+      // as the original liveness clock. Native acceptance is not proof of Send, but a
+      // retry could otherwise receive a newly rendered fallback rather than the same text.
       return json(res, 409, { error: 'command_already_sent', final: true }, origin);
     }
     const resumeFence = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
@@ -6175,10 +6888,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // it, and two replacement chats for one session is the failure the whole continuation
     // transaction exists to make impossible.
     if (!client) return json(res, 400, { error: 'bad_client' }, origin);
+    if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(command.slot ?? null) }, origin);
     // The bootstrap has provably not been typed yet, so a fresh document may take the tab's
     // place — the page that held it is gone, or was never able to type at all.
-    const resumeTakeover = Boolean(resumeFence && sendUnattempted(resumeFence.destinationSend));
-    if (command.owner && command.owner !== client && !resumeTakeover) {
+    const resumeTakeover = Boolean(resumeFence && sendUnattempted(resumeFence.destinationSend) &&
+      !commandHasIrreversibleDelivery(command));
+    const revokedGenerationTakeover = canTakeoverRevokedGeneration(command, client, claimAuthority);
+    if (command.owner && command.owner !== client && !resumeTakeover && !revokedGenerationTakeover) {
       return json(res, 409, { error: 'command_taken' }, origin);
     }
     // Renew rather than count another attempt: the app already spent one opening this page,
@@ -6186,7 +6903,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // handed over, so an app restart cannot reopen the same command into a second tab.
     const claimedAt = Date.now();
     if (command.spec.type === 'revive') {
-      const claimed = await persistRevivalRedeem(command, client, claimedAt);
+      const claimed = await persistRevivalRedeem(command, client, claimedAt, claimAuthority);
       if (claimed === 'stale') {
         // A proven MCP call won `waking -> active` before this browser claimed the wake. No
         // payload has escaped, so the page must not type the same queued words as a second user
@@ -6194,6 +6911,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         retire(command, 'its worker became active before the browser claimed the wake');
         return json(res, 404, { error: 'no_such_command' }, origin);
       }
+      if (claimed === 'revoked') return json(res, 409, { error: 'slot_browser_unverified' }, origin);
       if (claimed === 'taken') return json(res, 409, { error: 'command_taken' }, origin);
       if (claimed === 'broker-not-durable') {
         return json(res, 503, { error: 'worker_revival_claim_not_durable', retryable: true }, origin);
@@ -6201,8 +6919,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (claimed === 'lease-not-durable') {
         return json(res, 503, { error: 'command_lease_not_durable', retryable: true }, origin);
       }
-    } else if (!(await persistCommandLease(command, client, claimedAt, resumeTakeover))) {
-      if (command.owner && command.owner !== client && !resumeTakeover) {
+    } else if (!(await persistCommandLease(command, client, claimedAt, resumeTakeover, claimAuthority))) {
+      if (claimAuthority && !claimAuthority.isCurrent()) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+      if (command.owner && command.owner !== client && !resumeTakeover && !canTakeoverRevokedGeneration(command, client, claimAuthority)) {
         return json(res, 409, { error: 'command_taken' }, origin);
       }
       return json(res, 503, { error: 'command_lease_not_durable', retryable: true }, origin);
@@ -6222,22 +6941,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // afterwards no document redeems again and the marked ChatGPT message finishes it.
         const token = command.spec.token;
         const claimed = await writeCommandTransition(command, async () => {
-          if (!commands.includes(command) || command.owner !== client) return false;
-          const result = await claimContinuationNow(token, command.id);
+          if (!commands.includes(command) || command.owner !== client || (claimAuthority && !claimAuthority.isCurrent())) return false;
+          const result = await claimContinuationNow(token, command.id, claimAuthority?.isCurrent);
           claimedSummary = result?.summary;
-          return !!result;
+          return !!result && (!claimAuthority || claimAuthority.isCurrent());
         });
-        if (!claimed) return json(res, 409, { error: 'continuation_not_claimable' }, origin);
+        if (!claimed) return json(res, 409, { error: claimAuthority && !claimAuthority.isCurrent()
+          ? 'slot_browser_unverified' : 'continuation_not_claimable' }, origin);
         const peer = extensionVersions.get(browserOf(req) ?? '');
         logInfo(`bridge: resume ${token.slice(0, 8)} picked up by ${peer?.host === 'cos' ? 'built-in Chromium' : peer?.engine === 'gecko' ? 'Firefox' : 'external browser'} extension ${peer?.version ?? 'unknown'}${peer?.build ? ` (build ${peer.build})` : ''}; awaiting ChatGPT send proof`);
         // Replace the short page-open timer with the continuation's existing outer lifetime.
         armDeadline(command);
       } catch (err) {
         logWarn(`bridge: could not durably claim ${specKey(command.spec)} — ${err instanceof Error ? err.message : String(err)}`);
-        return json(res, 503, { error: 'continuation_claim_not_durable', retryable: true }, origin);
+        return json(res, claimAuthority && !claimAuthority.isCurrent() ? 409 : 503, {
+          error: claimAuthority && !claimAuthority.isCurrent() ? 'slot_browser_unverified' : 'continuation_claim_not_durable',
+          ...(!claimAuthority || claimAuthority.isCurrent() ? { retryable: true } : {})
+        }, origin);
       }
     }
+    // A newer worker can bind during the durable lease or continuation write.
+    // Never disclose the command to the earlier generation after such a race.
+    if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(command.slot ?? null) }, origin);
     const described = describe(command, client, claimedSummary);
+    if (command.spec.type === 'revive' && command.payloadAcceptedAt == null && command.payloadHandedOutAt == null) {
+      // The text was rendered against this precise broker inbox, not a later wake.
+      command.payloadMessageIds = revivalFor(command.spec.agent, command.spec.runId)?.messageIds ?? [];
+    }
     if (described.text && (command.spec.type === 'worker' || command.spec.type === 'revive')) {
       // The broker knows whether this *exact* worker was allocated an isolated checkout.
       // Its allocation id survives a restart or a new active run incarnation, unlike the
@@ -6305,7 +7036,58 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (command.spec.type === 'resume' && (!liveResume || !sendUnattempted(liveResume.destinationSend)))
       return json(res, 409, { error: 'command_already_sent', final: true }, origin);
     if (described.text.length > MAX_CHATGPT_MESSAGE_CHARS) return json(res, 409, { error: 'command_text_too_large', message: 'The complete prompt and task exceed the browser message limit.' }, origin);
+    // Only the current native worker can opt into the two-stage protocol. Its HTTP fetch
+    // receives the text, but the worker must durably accept it before responding to the
+    // content script. A rebind before that acceptance leaves the lease transferable to B.
+    if (claimAuthority && body['nativeDeliveryAck'] === true) {
+      if (!claimAuthority.isCurrent() || (command.deliveryBindingId && command.deliveryBindingId !== claimAuthority.bindingId))
+        return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+      return json(res, 200, { command: described, nativeDeliveryPending: true }, origin);
+    }
+    // External and previously installed extensions use the conservative legacy protocol:
+    // pre-response handout is ambiguous after a crash, so never infer native acceptance.
+    if (!await persistCommandPayloadHandoutNow(command, client, claimAuthority)) {
+      return json(res, claimAuthority && !claimAuthority.isCurrent() ? 409 : 503,
+        { error: claimAuthority && !claimAuthority.isCurrent() ? 'slot_browser_unverified' : 'command_handout_not_durable', retryable: true }, origin);
+    }
+    if (!(await persistAcceptedRevivalUncertaintyNow(command)))
+      return json(res, 503, { error: 'worker_delivery_uncertainty_not_durable', retryable: true }, origin);
+    if (claimAuthority && !claimAuthority.isCurrent())
+      return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(command.slot ?? null) }, origin);
     return json(res, 200, { command: described }, origin);
+  }
+
+  // The native background worker calls this only after receiving the redeem HTTP body.
+  // Until the durable binding is committed, it MUST NOT expose that body to the page.
+  if (route === '/commands/accept' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try { body = (await readBody(req)) as Record<string, unknown>; }
+    catch (err) {
+      if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    const authority = embeddedHttpClaimAuthority(req);
+    const id = typeof body['id'] === 'string' ? body['id'] : '';
+    const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
+    const command = commands.find(entry => entry.id === id);
+    if (!command || !client) return json(res, 404, { error: 'no_such_command' }, origin);
+    if (!authority || !authority.isCurrent() || !currentEmbeddedHttpGeneration(req))
+      return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    if (slotRoutingReady()) {
+      const slot = await ensureCommandSlot(command);
+      if (!slot || !browserAllowedInSlot(slot, browserOf(req)) || !authority.isCurrent())
+        return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    }
+    if (command.spec.type === 'stop' || command.owner !== client || command.claimedAt === null ||
+        command.claimBindingId !== authority.bindingId ||
+        (command.deliveryBindingId && command.deliveryBindingId !== authority.bindingId))
+      return json(res, 409, { error: 'command_taken' }, origin);
+    if (!(await persistCommandPayloadAcceptanceNow(command, client, authority)))
+      return json(res, authority.isCurrent() ? 503 : 409,
+        { error: authority.isCurrent() ? 'command_accept_not_durable' : 'slot_browser_unverified', retryable: authority.isCurrent() }, origin);
+    if (!(await persistAcceptedRevivalUncertaintyNow(command)))
+      return json(res, 503, { error: 'worker_delivery_uncertainty_not_durable', retryable: true }, origin);
+    return json(res, 200, { ok: true }, origin);
   }
 
   // A page that redeemed a command saying how far it got. Step names only; see `commandProgress`.
@@ -6320,6 +7102,98 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     } catch (err) {
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    if (body?.['note'] === 'send-dom-diagnostic') {
+      const ev = body['evidence'];
+      const record = ev && typeof ev === 'object' && !Array.isArray(ev) ? ev as Record<string, unknown> : null;
+      const id = body['commandId'];
+      const short = (value: unknown, max: number) => typeof value === 'string' && value.length <= max && !/[\r\n\u0000-\u001f]/.test(value);
+      const stages = ['authorize-before', 'authorize-after', 'preclick-before', 'preclick-after', 'click-before', 'click-after', '22s', '30s', 'form-before', 'form-after', 'finish'];
+      const buttons = record?.['candidates'];
+      const alerts = record?.['alerts'];
+      if (!record || typeof id !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(id) ||
+          !stages.includes(String(record['stage'])) || !short(record['result'], 40) ||
+          !['visible', 'hidden'].includes(String(record['visibility'])) ||
+          !['project', 'hidden', 'editorFocused', 'editorConnected', 'sendEnabled', 'formPresent'].every(key => typeof record[key] === 'boolean') ||
+          !['editorLength', 'expectedLength', 'sendCandidates', 'formSubmits'].every(key => Number.isInteger(record[key]) && (record[key] as number) >= 0 && (record[key] as number) <= 120000) ||
+          !(record['clickAt'] === null || (Number.isInteger(record['clickAt']) && (record['clickAt'] as number) >= 0 && (record['clickAt'] as number) <= 9999999999999)) ||
+          !(record['clickControl'] === null || (record['clickControl'] && typeof record['clickControl'] === 'object' &&
+            ['label', 'testid', 'type'].every(key => short((record['clickControl'] as Record<string, unknown>)[key], 80)) &&
+            typeof (record['clickControl'] as Record<string, unknown>)['inForm'] === 'boolean')) ||
+          !Array.isArray(buttons) || buttons.length > 8 || !buttons.every(row => row && typeof row === 'object' &&
+            ['label', 'testid', 'type'].every(key => short(row[key], 80)) &&
+            ['disabled', 'ariaDisabled', 'inForm', 'enabled'].every(key => typeof row[key] === 'boolean')) ||
+          !Array.isArray(alerts) || alerts.length > 3 || !alerts.every(value => short(value, 120)))
+        return json(res, 400, { error: 'bad_request' }, origin);
+      const stage = record['stage'] as string;
+      const key = `send-dom|${id}|${stage}`;
+      const now = Date.now();
+      if (!pageNotesLogged.has(key) || now - (pageNotesLogged.get(key) ?? 0) >= 60_000) {
+        notePageNoteLogged(key, now);
+        const allowed = {
+          stage, result: record['result'], project: record['project'], hidden: record['hidden'],
+          clickAt: record['clickAt'], clickControl: record['clickControl'] === null ? null : {
+            label: (record['clickControl'] as Record<string, unknown>)['label'],
+            testid: (record['clickControl'] as Record<string, unknown>)['testid'],
+            type: (record['clickControl'] as Record<string, unknown>)['type'],
+            inForm: (record['clickControl'] as Record<string, unknown>)['inForm'] },
+          visibility: record['visibility'], editorFocused: record['editorFocused'],
+          editorConnected: record['editorConnected'], editorLength: record['editorLength'],
+          expectedLength: record['expectedLength'], sendCandidates: record['sendCandidates'],
+          sendEnabled: record['sendEnabled'], formPresent: record['formPresent'],
+          formSubmits: record['formSubmits'],
+          candidates: (buttons as Record<string, unknown>[]).map(button => ({
+            label: button['label'], testid: button['testid'], type: button['type'],
+            disabled: button['disabled'], ariaDisabled: button['ariaDisabled'],
+            inForm: button['inForm'], enabled: button['enabled'] })),
+          alerts
+        };
+        logInfo(`bridge: Send DOM ${id}: ` + JSON.stringify(allowed));
+      }
+      return json(res, 200, { ok: true }, origin);
+    }
+    if (body?.['note'] === 'app-draft-typed') {
+      const handoutId = typeof body['handoutId'] === 'string' ? body['handoutId'] : '';
+      const project = typeof body['project'] === 'string' ? body['project'] : null;
+      const mention = typeof body['mention'] === 'string' ? body['mention'] : null;
+      const conversation = typeof body['conversationId'] === 'string' ? body['conversationId'] : null;
+      if (!/^[A-Za-z0-9_-]{8,128}$/.test(handoutId)) return json(res, 400, { error: 'bad_request' }, origin);
+      noteHandoutTyped(handoutId, project, mention, appMentionLabels(), conversation);
+      return json(res, 200, { ok: true }, origin);
+    }
+    if (body?.['note'] === 'project-draft-evidence') {
+      const ev = body['evidence'];
+      const keys = ['contextDeclaredChars', 'contextChars', 'briefChars', 'totalChars',
+        'frameChars', 'matchingOwners', 'appDraftHashes', 'resumeHashes', 'totalHashes'] as const;
+      const record = ev && typeof ev === 'object' && !Array.isArray(ev)
+        ? ev as Record<string, unknown> : null;
+      const commandId = body['commandId'];
+      const stage = body['stage'];
+      if (!record || typeof commandId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(commandId) ||
+          !['blocked', 'inserting'].includes(String(stage)) ||
+          !keys.every(key => Number.isInteger(record[key]) && (record[key] as number) >= 0 &&
+            (record[key] as number) <= 999999) ||
+          typeof record['contextVerified'] !== 'boolean' ||
+          !['framed-resume', 'cos-context', 'resume', 'none'].includes(String(record['marker'])) ||
+          !['empty', 'app-owned-same-scope', 'app-owned-prior-scope', 'marker-unproved', 'foreign'].includes(String(record['classification'])) ||
+          typeof record['ownerScope'] !== 'string' ||
+          !(/^(?:none|multiple)$/.test(record['ownerScope']) ||
+            /^(?:session|ticket):[A-Za-z0-9_-]{8,128}$/.test(record['ownerScope'])))
+        return json(res, 400, { error: 'bad_request' }, origin);
+      const key = `project-draft|${commandId}|${stage}`;
+      const now = Date.now();
+      if (!pageNotesLogged.has(key) || now - (pageNotesLogged.get(key) ?? 0) >= 60_000) {
+        notePageNoteLogged(key, now);
+        const size = (key: typeof keys[number]) => record[key] as number;
+        logInfo(`bridge: Project composer ${stage} command ${commandId}: ` +
+          `cos-context-declared=${size('contextDeclaredChars')} verified=${record['contextVerified']} ` +
+          `context=${size('contextChars')} brief=${size('briefChars')} ` +
+          `framing=${size('frameChars')} total=${size('totalChars')} ` +
+          `marker=${record['marker']} classification=${record['classification']} ` +
+          `owner=${record['ownerScope']} matching-owners=${size('matchingOwners')} ` +
+          `stored-hashes:app=${size('appDraftHashes')} resume=${size('resumeHashes')} total=${size('totalHashes')}`);
+      }
+      return json(res, 200, { ok: true }, origin);
     }
     if (body?.['note'] === 'input-held') {
       const reason = typeof body['reason'] === 'string' && Object.hasOwn(HELD_INPUT_REASONS, body['reason']) ? body['reason'] : null;
@@ -6372,12 +7246,37 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
+    const claimAuthority = embeddedHttpClaimAuthority(req);
+    const diagnosticOnly = body.step === 'model-diagnostic';
     const step = COMMAND_STEPS.find(candidate => candidate === body['step']);
     const command = commands.find(entry => entry.id === body['id']);
+    if (command && slotRoutingReady()) {
+      const slot = await ensureCommandSlot(command);
+      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+      if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
+        return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    }
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
-    if (!step || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
+    if (claimAuthority && !REVIVAL_WAIT_STEPS.has(step ?? '') && !commandNativeReportAllowed(command, claimAuthority))
+      return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
+    // Telemetry returns before execution progress can renew any deadline.
+    if (diagnosticOnly) return json(res, 200, { ok: observeModelSelection(command, body.modelSelection) }, origin);
+    if (!step) return json(res, 200, { ok: false }, origin);
+    // Final failure details share the continuation step, so a delayed telemetry RPC cannot lose them.
+    if (step === 'model-unconfirmed') observeModelSelection(command, body.modelSelection);
+    const previousProgress = command.progress;
     command.progress = { ...command.progress, step, stepAt: Date.now() };
+    if (IRREVERSIBLE_COMMAND_STEPS.has(step)) {
+      if (!await persistCommandProgressNow(command, claimAuthority)) {
+        command.progress = previousProgress;
+        return json(res, claimAuthority && !claimAuthority.isCurrent() ? 409 : 503,
+          { error: claimAuthority && !claimAuthority.isCurrent() ? 'slot_browser_unverified' : 'command_progress_not_durable', retryable: true }, origin);
+      }
+    }
     if (step === 'model-unconfirmed' && command.spec.type === 'revive') {
       const wanted = commandModelSelection(command);
       logWarn(`bridge: ${command.spec.agent}'s wake in ${command.spec.conversationId} goes out on ChatGPT's current model: ` +
@@ -6403,6 +7302,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
+    const claimAuthority = embeddedHttpClaimAuthority(req);
+    const currentAckAuthority = (command: Command) =>
+      currentEmbeddedHttpGeneration(req) && commandNativeReportAllowed(command, claimAuthority);
     const id = typeof body['id'] === 'string' ? body['id'] : '';
     // A protocol-1 extension sends no status and only ever acknowledges a success, so
     // a missing status still means "sent".
@@ -6420,7 +7322,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       : /^project-entry:(source-ready-timeout|transition-timeout):last=(source-not-ready|source-route|source-route-rewritten|source-turns-remain|composer-not-ready|candidate-count-[0-9]{1,3})(?=[:#]|$)/.exec(rawDetail)?.[0]
         ?.slice('project-entry:'.length).replace(/[:#]$/, '') ?? null;
     const projectEntryPreSend = projectEntryDetail !== null &&
-      /^(?:user-interrupted|invalid-entry|current-lost|wrong-route-(?:before|after)-click|(?:source-ready|transition)-timeout:last=[a-z0-9:=.-]+)$/.test(projectEntryDetail);
+      /^(?:composer-has-foreign-text|user-interrupted|invalid-entry|current-lost|wrong-route-(?:before|after)-click|(?:source-ready|transition)-timeout:last=[a-z0-9:=.-]+)$/.test(projectEntryDetail);
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
     const conversation = conversationId(body['conversationId']);
     const priorReceipt = receiptFor(id);
@@ -6436,6 +7338,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, receiptReply(priorReceipt), origin);
     }
     const ownedCommand = commands.find((command) => command.id === id) ?? null;
+    if (ownedCommand && slotRoutingReady()) {
+      const slot = await ensureCommandSlot(ownedCommand);
+      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
+    }
+    if (ownedCommand && !currentAckAuthority(ownedCommand))
+      return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     // Every current page echoes its per-document client. If its command has already expired,
     // been cancelled or been superseded, accepting the late ACK as success strands a real
     // tab whose model can never be bound to the worker/session it was opened for. Legacy
@@ -6501,6 +7410,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 404, { error: 'no_such_command' }, origin);
     }
     if (command.spec.type === 'stop') return json(res, 409, { error: 'command_identity_changed' }, origin);
+    if (!currentAckAuthority(command)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     if (client && command.owner !== client) {
       return json(res, 409, { error: 'command_owner_changed' }, origin);
     }
@@ -6528,7 +7438,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           workerRevivalDeliveredSince(revive.agent, conversation, command.id, command.claimedAt, revive.runId);
         // The send is an *offer*, not an acknowledgement: the words are in the worker's chat,
         // and the worker's own next authenticated call is what retires them from its inbox.
-        const woke = alreadySent || (revival ? noteWorkerRevived(revive.agent, conversation, revival.messageIds, command.id, revive.runId) : false);
+        // Acceptance fences exactly the rows in the original payload; current revival
+        // plans intentionally exclude uncertain rows and cannot supply this receipt's ids.
+        const offeredIds = command.payloadMessageIds ?? revival?.messageIds ?? [];
+        const woke = alreadySent || (revival ? noteWorkerRevived(revive.agent, conversation, offeredIds, command.id, revive.runId) : false);
         if (woke) {
           receipt = {
             id,
@@ -6705,17 +7618,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // this page immediately, but must never abandon the exact saved brief.
         // All Project-entry failures use one bounded, durable three-attempt
         // budget; only after the third may Edith's exact-source rescue run.
+        const draftBlocked = projectEntryDetail === 'composer-has-foreign-text';
         const failure = await failResumeOpeningNow(command.spec.token, command.id,
-          'Project entry failed before Send', false, PROJECT_ENTRY_MAX_ATTEMPTS,
+          draftBlocked ? 'project-home-draft-blocked' : 'Project entry failed before Send', false, PROJECT_ENTRY_MAX_ATTEMPTS,
           [PROJECT_ENTRY_QUIET_MS]);
         if (!failure) return json(res, 503, { error: 'resume_project_entry_not_durable', retryable: true }, origin);
+        const failedSlot = await owningSlot(command.spec.sessionId);
+        if (failedSlot) recordHistoryTelemetry('resume-opening-failed',
+          { slot: failedSlot, conversationId: state?.from ?? null });
         const interrupted = projectEntryDetail === 'user-interrupted';
-        const message = interrupted
+        const message = draftBlocked
+          ? 'Há um rascunho não enviado na home do Project. Apague ou envie esse texto e depois escolha Tentar de novo.'
+          : interrupted
           ? 'Você mexeu na aba; tentando de novo após 60 segundos sem interação.'
           : 'O Project não abriu; tentando novamente após 60 segundos.';
         // No draft text, raw error or native element identifiers enter logs.
-        logInfo(`bridge: ${specKey(command.spec)} — Project entry pre-Send ${interrupted ? 'user-interrupted' : 'not-ready'} ${failure.failures}/${PROJECT_ENTRY_MAX_ATTEMPTS}; saved brief retained`);
-        void recordNote(command.spec.sessionId, failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS
+        logInfo(`bridge: ${specKey(command.spec)} — Project entry pre-Send ${draftBlocked ? 'composer-has-foreign-text' : interrupted ? 'user-interrupted' : 'not-ready'} ${failure.failures}/${PROJECT_ENTRY_MAX_ATTEMPTS}; saved brief retained`);
+        void recordNote(command.spec.sessionId, draftBlocked ? message : failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS
           ? 'Compact & Resume: entrada no Project interrompida após 3 tentativas. Resgate do briefing preservado será avaliado.'
           : message, command.spec.token).catch(() => undefined);
         receipt = {
@@ -6724,7 +7643,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           conversationId: conversation,
           outcome: 'terminal-failure',
           committed: false,
-          error: failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS ? 'Project entry exhausted three safe attempts; briefing preserved for rescue' : message,
+          error: draftBlocked ? message : failure.failures >= PROJECT_ENTRY_MAX_ATTEMPTS ? 'Project entry exhausted three safe attempts; briefing preserved for rescue' : message,
           completedAt: Date.now()
         };
       } else {
@@ -6757,7 +7676,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const why = error
         ? `the worker's chat did not take the message — ${error}`
         : "the browser could not reopen the worker's chat";
-      failWorkerRevival(command.spec.agent, why, command.spec.runId, { transient: transientFailure && !!error });
+      // The extension emits `transient` exclusively for refusals before native Send.
+      // After inserting/sending, the outcome is ambiguous even with a failed page ACK.
+      const beforeSendProven = transientFailure && !!error &&
+        (!command.progress?.step || !IRREVERSIBLE_COMMAND_STEPS.has(command.progress.step));
+      if (beforeSendProven && (command.payloadAcceptedAt != null || command.payloadHandedOutAt != null)) {
+        if (!clearWorkerRevivalDeliveryUncertain(command.spec.agent, command.spec.conversationId,
+          command.id, command.spec.runId)) return json(res, 503, { error: 'delivery_release_unproved', retryable: true }, origin);
+        try {
+          if (!(await persistCriticalSwarmNow())) throw new Error('missing broker persistence');
+        } catch {
+          // A failed snapshot may still be retried in the background; supersede it with
+          // the conservative uncertainty before admitting any subsequent wake.
+          noteWorkerRevivalDeliveryUncertain(command.spec.agent, command.spec.conversationId,
+            revivalPayloadIds(command), command.id, command.spec.runId);
+          return json(res, 503, { error: 'delivery_release_not_durable', retryable: true }, origin);
+        }
+      }
+      failWorkerRevival(command.spec.agent, why, command.spec.runId, {
+        transient: transientFailure && !!error,
+        deliveryUncertain: (command.payloadAcceptedAt != null || command.payloadHandedOutAt != null) && !beforeSendProven
+      });
       receipt = {
         id,
         client: client || command.owner,
@@ -7163,6 +8102,7 @@ export function startBridge(): Promise<number | null> {
   }
 
   bridgeDesiredRunning = true;
+  void loadAppDraftFingerprints();
   const epoch = ++bridgeLifecycleEpoch;
   const request = enqueueBridgeLifecycle(async () => {
     if (!bridgeDesiredRunning || epoch !== bridgeLifecycleEpoch) return null;
@@ -7635,7 +8575,18 @@ function durableCommand(command: Command): DurableCommandRecord {
     phase: commandPhase(command),
     claimedAt: command.claimedAt,
     owner: command.owner,
-    lastError: command.lastError
+    lastError: command.lastError,
+    claimBindingId: command.claimBindingId ?? null,
+    deliveryBindingId: command.deliveryBindingId ?? null,
+    payloadAcceptedAt: command.payloadAcceptedAt ?? null,
+    ...(command.payloadMessageIds ? { payloadMessageIds: command.payloadMessageIds } : {}),
+    payloadHandedOutAt: command.payloadHandedOutAt ?? null,
+    ...(command.progress ? { progress: {
+      ...(command.progress.opened ? { opened: command.progress.opened } : {}),
+      ...(command.progress.handoutAt !== undefined ? { handoutAt: command.progress.handoutAt } : {}),
+      ...(command.progress.step ? { step: command.progress.step } : {}),
+      ...(command.progress.stepAt !== undefined ? { stepAt: command.progress.stepAt } : {})
+    } } : {})
   };
 }
 
@@ -7679,6 +8630,30 @@ function persistCommands(): void {
   writeDurableSoon(COMMANDS_STATE, commandSnapshot());
 }
 
+/** Persist only the progress needed to fence a later lease takeover after restart. */
+async function persistCommandProgressNow(
+  command: Command,
+  authority?: EmbeddedHttpClaimAuthority
+): Promise<boolean> {
+  return writeCommandTransition(command, async () => {
+    if (!commands.includes(command) || (authority && !authority.isCurrent())) return false;
+    const record = durableCommand(command);
+    try {
+      const snapshot = commandSnapshot({ commandOverride: { command, record } });
+      if (authority) {
+        return await writeDurableNowIf(COMMANDS_STATE, snapshot,
+          () => commands.includes(command) && authority.isCurrent(), true);
+      }
+      await writeDurableNow(COMMANDS_STATE, snapshot);
+      return true;
+    } catch (err) {
+      persistCommands();
+      logWarn(`bridge: could not persist progress for ${specKey(command.spec)} — ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  });
+}
+
 /** Browser operations are independent; their shared durable ledger commits serially. */
 async function writeCommandTransition(command: Command, transition: () => Promise<boolean>): Promise<boolean> {
   if (commandWrites.size) {
@@ -7691,6 +8666,137 @@ async function writeCommandTransition(command: Command, transition: () => Promis
   finally {
     if (commandWrites.get(command.id) === work) commandWrites.delete(command.id);
   }
+}
+
+/** A lease past this boundary may already have caused text to enter a real chat. */
+function revivalPayloadIds(command: Command): string[] {
+  if (command.spec.type !== 'revive') return [];
+  // Pre-upgrade durable commands may lack an explicit array, but the original queued
+  // broker ids were also captured in their immutable wake spec. Never use the *current*
+  // pending plan, which may include newer messages that were not in this payload.
+  return command.payloadMessageIds ?? command.spec.wake.split(' ').filter(Boolean);
+}
+
+/** Broker side of the durable accepted-but-unconfirmed delivery. The COMMANDS WAL is
+ * written first; startup reconciles that side if the app crashes before this snapshot.
+ * A failed broker fsync cannot release text to the extension, even though the earlier
+ * command acceptance record conservatively remains no-replay. */
+async function persistAcceptedRevivalUncertaintyNow(command: Command): Promise<boolean> {
+  if (command.spec.type !== 'revive') return true;
+  const ids = revivalPayloadIds(command);
+  if (ids.length === 0) return false;
+  if (!noteWorkerRevivalDeliveryUncertain(command.spec.agent, command.spec.conversationId,
+    ids, command.id, command.spec.runId)) return false;
+  try { return await persistCriticalSwarmNow(); }
+  catch (err) {
+    logWarn(`bridge: accepted worker wake is not yet durably reconciled — ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+/** A lease past this boundary may already have caused text to enter a real chat. */
+function commandHasIrreversibleDelivery(command: Command): boolean {
+  const step = command.progress?.step;
+  // A resume's durable destination checkpoint, not the HTTP response, arms
+  // its Send. Before that checkpoint becomes dispatched-unresolved, the page
+  // can be replaced without resending a committed ChatGPT message. Worker
+  // and revival payloads have no such destination checkpoint and continue to
+  // treat native acceptance/legacy HTTP handout as no-replay boundaries.
+  const resumePreClick = command.spec.type === 'resume' &&
+    sendUnattempted(continuationByToken(command.spec.token)?.destinationSend ??
+      { state: 'dispatched-unresolved', messageId: null, conversationId: null });
+  // progress.handoutAt means an opening/placement was offered, NOT that any page received
+  // the command body. A revoked generation cannot strand its successor merely by opening a tab.
+  return (!resumePreClick && (command.payloadAcceptedAt != null || command.payloadHandedOutAt != null)) ||
+    (!!step && IRREVERSIBLE_COMMAND_STEPS.has(step)) || revivalDeliveryProven(command) ||
+    (command.spec.type === 'resume' && !sendUnattempted(continuationByToken(command.spec.token)?.destinationSend ??
+      { state: 'dispatched-unresolved', messageId: null, conversationId: null }));
+}
+
+/** Commit native acceptance only after the current service worker has received the HTTP payload.
+ * The background worker must never forward the text to a page before this commit succeeds. */
+async function persistCommandPayloadAcceptanceNow(
+  command: Command, client: string, authority: EmbeddedHttpClaimAuthority
+): Promise<boolean> {
+  return writeCommandTransition(command, async () => {
+    if (!commands.includes(command) || command.owner !== client || command.claimedAt === null ||
+        command.claimBindingId !== authority.bindingId || !authority.isCurrent() ||
+        (command.deliveryBindingId && command.deliveryBindingId !== authority.bindingId) ||
+        (command.payloadHandedOutAt != null && command.deliveryBindingId !== authority.bindingId)) return false;
+    const payloadAcceptedAt = command.payloadAcceptedAt ?? Date.now();
+    const record: DurableCommandRecord = { ...durableCommand(command),
+      deliveryBindingId: authority.bindingId, payloadAcceptedAt };
+    try {
+      const accepted = await writeDurableNowIf(COMMANDS_STATE,
+        commandSnapshot({ commandOverride: { command, record } }),
+        () => commands.includes(command) && command.owner === client &&
+          command.claimBindingId === authority.bindingId && authority.isCurrent(), true);
+      if (!accepted) return false;
+      command.deliveryBindingId = authority.bindingId;
+      command.payloadAcceptedAt = payloadAcceptedAt;
+      return true;
+    } catch (err) {
+      persistCommands();
+      logWarn(`bridge: could not persist native acceptance for ${specKey(command.spec)} — ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  });
+}
+
+/** Persist the no-replay boundary before returning any bootstrap text to a browser document. */
+async function persistCommandPayloadHandoutNow(
+  command: Command,
+  client: string,
+  authority?: EmbeddedHttpClaimAuthority
+): Promise<boolean> {
+  return writeCommandTransition(command, async () => {
+    if (!commands.includes(command) || command.owner !== client || (authority && !authority.isCurrent())) return false;
+    const handedOutAt = command.payloadHandedOutAt ?? Date.now();
+    const record: DurableCommandRecord = { ...durableCommand(command), payloadHandedOutAt: handedOutAt };
+    const snapshot = commandSnapshot({ commandOverride: { command, record } });
+    try {
+      if (authority) {
+        const accepted = await writeDurableNowIf(COMMANDS_STATE, snapshot,
+          () => commands.includes(command) && command.owner === client && authority.isCurrent(), true);
+        if (!accepted) return false;
+      } else {
+        await writeDurableNow(COMMANDS_STATE, snapshot);
+      }
+      command.payloadHandedOutAt = handedOutAt;
+      return true;
+    } catch (err) {
+      persistCommands();
+      logWarn(`bridge: could not persist payload handout for ${specKey(command.spec)} — ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  });
+}
+
+/** A successor may replace only a lease explicitly tied to a different, now-stale native binding. */
+function canTakeoverRevokedGeneration(
+  command: Command,
+  owner: string | null,
+  authority?: EmbeddedHttpClaimAuthority
+): boolean {
+  return owner !== null && command.owner !== null && command.owner !== owner && !!authority &&
+    !!command.claimBindingId && command.claimBindingId !== authority.bindingId &&
+    !commandHasIrreversibleDelivery(command);
+}
+
+function nativeGenerationMayRedeem(command: Command, authority?: EmbeddedHttpClaimAuthority): boolean {
+  if (!authority || command.claimBindingId === authority.bindingId) return true;
+  // A legacy lease with an owner but no recorded native generation is ambiguous, not a
+  // transferable lease. Only an unowned queued/system-opened command can be adopted.
+  if (!command.claimBindingId) return command.owner === null;
+  return !commandHasIrreversibleDelivery(command);
+}
+
+/** Post-redeem traffic may report only for the generation that owns the accepted delivery. */
+function commandNativeReportAllowed(command: Command, authority?: EmbeddedHttpClaimAuthority): boolean {
+  if (!authority) return !command.claimBindingId;
+  return authority.isCurrent() && command.claimBindingId === authority.bindingId &&
+    (!command.deliveryBindingId || command.deliveryBindingId === authority.bindingId) &&
+    (command.spec.type === 'stop' || command.payloadAcceptedAt != null || command.payloadHandedOutAt != null);
 }
 
 /** A fresh-turn Stop the person's own Stop takes over: saved without its mark (CodeRabbit on #1954). */
@@ -7714,19 +8820,42 @@ async function persistCommandLease(
   command: Command,
   owner: string | null,
   claimedAt: number,
-  allowOwnerTakeover = false
+  allowOwnerTakeover = false,
+  authority?: EmbeddedHttpClaimAuthority
 ): Promise<boolean> {
   return writeCommandTransition(command, async () => {
-    if (!commands.includes(command)) return false;
-    if (owner !== null && command.owner !== null && command.owner !== owner && !allowOwnerTakeover) return false;
+    if (!commands.includes(command) || (authority && !authority.isCurrent()) || !nativeGenerationMayRedeem(command, authority)) return false;
+    if (!authority && owner === null && command.owner !== null && commandHasIrreversibleDelivery(command)) return false;
+    const revokedGenerationTakeover = canTakeoverRevokedGeneration(command, owner, authority);
+    const explicitOwnerTakeover = allowOwnerTakeover && !commandHasIrreversibleDelivery(command);
+    if (owner !== null && command.owner !== null && command.owner !== owner && !explicitOwnerTakeover && !revokedGenerationTakeover) return false;
+    const claimBindingId = authority?.bindingId ?? null;
+    // A resumed chat may replace its pre-click page even after A durably accepted
+    // the bootstrap. The old acceptance belongs to A, not B: atomically move the
+    // delivery generation with the lease and require B to accept its own payload.
+    // Past an irreversible Send checkpoint neither generation can transfer it.
+    const preClickGenerationTakeover = command.spec.type === 'resume' &&
+      !!authority && !!command.claimBindingId && command.claimBindingId !== claimBindingId &&
+      !commandHasIrreversibleDelivery(command);
     const record: DurableCommandRecord = {
       ...durableCommand(command),
       phase: 'leased',
       claimedAt,
-      owner
+      owner,
+      claimBindingId,
+      ...(preClickGenerationTakeover ? { deliveryBindingId: claimBindingId,
+        payloadAcceptedAt: null, payloadHandedOutAt: null } : {})
     };
     try {
-      await writeDurableNow(COMMANDS_STATE, commandSnapshot({ commandOverride: { command, record } }));
+      const snapshot = commandSnapshot({ commandOverride: { command, record } });
+      if (authority) {
+        const accepted = await writeDurableNowIf(COMMANDS_STATE, snapshot,
+          () => commands.includes(command) && authority.isCurrent() &&
+            (!preClickGenerationTakeover || !commandHasIrreversibleDelivery(command)), true);
+        if (!accepted) return false;
+      } else {
+        await writeDurableNow(COMMANDS_STATE, snapshot);
+      }
     } catch (err) {
       // The staged lease did not become authoritative. Supersede durable.ts's retained failed
       // generation with the still-authoritative queued/current snapshot so a background retry
@@ -7738,11 +8867,17 @@ async function persistCommandLease(
     if (!commands.includes(command)) return false;
     command.claimedAt = claimedAt;
     command.owner = owner;
+    command.claimBindingId = claimBindingId;
+    if (preClickGenerationTakeover) {
+      command.deliveryBindingId = claimBindingId;
+      command.payloadAcceptedAt = null;
+      command.payloadHandedOutAt = null;
+    }
     return true;
   });
 }
 
-type RevivalRedeemResult = 'ok' | 'stale' | 'taken' | 'broker-not-durable' | 'lease-not-durable';
+type RevivalRedeemResult = 'ok' | 'stale' | 'revoked' | 'taken' | 'broker-not-durable' | 'lease-not-durable';
 
 /**
  * Makes `/commands/redeem` the wake arbitration cut, including process crashes.
@@ -7762,7 +8897,8 @@ type RevivalRedeemResult = 'ok' | 'stale' | 'taken' | 'broker-not-durable' | 'le
 async function persistRevivalRedeem(
   command: Command,
   client: string,
-  claimedAt: number
+  claimedAt: number,
+  authority?: EmbeddedHttpClaimAuthority
 ): Promise<RevivalRedeemResult> {
   const earlier = commandRedeems.get(command.id);
   let release!: () => void;
@@ -7775,18 +8911,24 @@ async function persistRevivalRedeem(
   try {
     if (earlier) await earlier;
     if (!commands.includes(command)) return 'stale';
-    if (command.owner && command.owner !== client) return 'taken';
+    if (authority && !authority.isCurrent()) return 'revoked';
+    if (!nativeGenerationMayRedeem(command, authority)) return 'revoked';
+    if (command.owner && command.owner !== client && !canTakeoverRevokedGeneration(command, client, authority)) return 'taken';
     if (command.spec.type !== 'revive') return 'stale';
 
     // Re-check after waiting for a prior redeemer. An MCP call is allowed to win only before
     // the browser-owned broker claim is installed.
     const revival = revivalFor(command.spec.agent, command.spec.runId);
     if (!revival || revival.conversationId !== command.spec.conversationId) return 'stale';
+    if (authority && !authority.isCurrent()) return 'revoked';
+    const brokerClaimAlreadyHeld = workerRevivalClaimed(command.spec.conversationId);
     if (!claimWorkerRevival(command.spec.agent, command.spec.conversationId, command.spec.runId)) return 'stale';
 
     let brokerDurable = false;
     try {
-      brokerDurable = await persistCriticalSwarmNow();
+      brokerDurable = authority
+        ? await persistCriticalSwarmNow(authority.isCurrent, true)
+        : await persistCriticalSwarmNow();
     } catch (err) {
       logWarn(
         `bridge: could not persist the broker claim for ${specKey(command.spec)} — ${err instanceof Error ? err.message : String(err)}`
@@ -7797,8 +8939,14 @@ async function persistRevivalRedeem(
       // any failed durable generation with that safe snapshot. If storage itself remains down,
       // the command is still not handed out; a later retry/restart can recover from either safe
       // durable side without duplicate injection.
-      if (rollbackWorkerRevivalClaim(command.spec.agent, command.spec.conversationId, command.spec.runId)) {
+      const revoked = !!authority && !authority.isCurrent();
+      // A retry may be completing a broker claim that was durably committed before a crash
+      // split the broker and command ledgers. Never roll that pre-existing durable claim back
+      // merely because this successor's idempotent broker rewrite failed or was revoked.
+      if (!brokerClaimAlreadyHeld && rollbackWorkerRevivalClaim(command.spec.agent, command.spec.conversationId, command.spec.runId)) {
         try {
+          // Rollback is a safe restoration of the pre-claim arbitration state, not a grant.
+          // It must be durable even when the browser generation that attempted the claim is gone.
           await persistCriticalSwarmNow();
         } catch (err) {
           logWarn(
@@ -7806,15 +8954,16 @@ async function persistRevivalRedeem(
           );
         }
       }
-      return 'broker-not-durable';
+      return revoked ? 'revoked' : 'broker-not-durable';
     }
 
-    if (!(await persistCommandLease(command, client, claimedAt))) {
+    if (!(await persistCommandLease(command, client, claimedAt, false, authority))) {
       // Do NOT roll the broker claim back here. It is already the authoritative durable cut.
       // Keeping the worker browser-owned prevents an MCP call from taking the queued text while
       // the same page retries the owner write. If a different page already owns the lease, that
       // owner remains the only one allowed to finish the wake.
-      if (command.owner && command.owner !== client) return 'taken';
+      if (authority && !authority.isCurrent()) return 'revoked';
+      if (command.owner && command.owner !== client && !canTakeoverRevokedGeneration(command, client, authority)) return 'taken';
       return 'lease-not-durable';
     }
     return 'ok';
@@ -7843,6 +8992,7 @@ function receiptReply(receipt: CommandReceipt): Record<string, unknown> {
 async function finalizeCommand(command: Command, receipt: CommandReceipt): Promise<boolean> {
   return writeCommandTransition(command, async () => {
     if (!commands.includes(command)) return receiptFor(receipt.id) !== null;
+    const project = commandProject(command);
     try {
       // The receipt and command retirement are one durable state transition. Publishing either
       // side in memory first recreates the lost-response ambiguity this tombstone exists to end.
@@ -7855,6 +9005,7 @@ async function finalizeCommand(command: Command, receipt: CommandReceipt): Promi
     if (command.timer) clearTimeout(command.timer);
     command.timer = null;
     commands = commands.filter((entry) => entry !== command);
+    if (project) releaseProjectHomeResumeReservation(project, command.id);
     commandReceipts = [...commandReceipts.filter((entry) => entry.id !== receipt.id), receipt].slice(-MAX_COMMAND_RECEIPTS);
     // A fresh-turn Stop the page could not send protects nothing any more: no stop and no continue
     // follow, so its chat's calls run again at once (CodeRabbit on #1954). A Stop that went out keeps
@@ -7887,6 +9038,11 @@ function queue(spec: CommandSpec): Command {
       // pages echo their document client on ACK, so a late result from that old payload is
       // refused by /commands/ack rather than applied to this newer one.
       existing.owner = null;
+      existing.claimBindingId = null;
+      existing.deliveryBindingId = null;
+      existing.payloadAcceptedAt = null;
+      existing.payloadMessageIds = undefined;
+      existing.payloadHandedOutAt = null;
       if (existing.timer) clearTimeout(existing.timer);
       existing.timer = null;
       // A newer handoff for the same chat replaces the older one in place. The queued job
@@ -8034,6 +9190,8 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
       ? 'done'
       : entry.state === 'aborted'
         ? 'failed'
+        : entry.error === 'project-home-draft-blocked' && !command
+          ? 'failed'
         : entry.openingFailures >= entry.openingRetryLimit && !command && entry.openingRetryAt === null
           ? 'failed'
         : entry.state === 'awaiting-summary'
@@ -8055,8 +9213,9 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
     ...(pickup ? { pickup } : {}),
     openingAttempts: entry.openingFailures,
     retryAt: entry.openingRetryAt,
-    canRetry: stage === 'failed' && entry.state !== 'aborted' &&
-      entry.openingFailures >= entry.openingRetryLimit && entry.destinationSend.state === 'not-attempted',
+    canRetry: entry.state !== 'aborted' && entry.destinationSend.state === 'not-attempted' && !command &&
+      (stage === 'failed' && entry.openingFailures >= entry.openingRetryLimit ||
+       entry.error === 'project-home-draft-blocked' && entry.openingFailures > 0),
     canRecreate: entry.destinationSend.state === 'not-attempted' &&
       (entry.state === 'aborted'
         ? !entry.recreatedFrom && preSendAbandonRescuable(entry)
@@ -8122,9 +9281,13 @@ let failedResumeRescueSweep: Promise<void> | null = null;
  * explain why automatic rescue must wait for a proven source identity. */
 const rescueOriginRefusals = new Set<string>();
 async function provenRescueSourceBrowser(sessionId: string, token: string, from: string): Promise<string | null> {
-  const durable = await readResumeSourceBrowser(token);
+  const [durable, durableSlot, ownerSlot] = await Promise.all([
+    readResumeSourceBrowser(token), readResumeSourceSlot(token), owningSlot(sessionId)
+  ]);
   const inProcess = resumeSourceBrowserByToken.get(token);
-  if (durable && (!inProcess || inProcess === durable)) return durable;
+  if (durable && ownerSlot && durableSlot === ownerSlot &&
+      browserAllowedInSlot(ownerSlot, durable) &&
+      (!inProcess || inProcess === durable)) return durable;
   if (!rescueOriginRefusals.has(token)) {
     rescueOriginRefusals.add(token);
     const conflicting = !!durable && !!inProcess && durable !== inProcess;
@@ -8157,6 +9320,8 @@ async function rescueAutomaticOpeningThroughNewChat(entry: { token: string; sess
   }
   logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} queued its saved briefing as one new chat after three missing pickups`);
   await abortContinuationNow(entry.token, 'browser never picked up the saved handoff after 3 attempts; its briefing continues in a new chat');
+  const abandonedSlot = await owningSlot(entry.sessionId);
+  if (abandonedSlot) recordHistoryTelemetry('resume-abandoned', { slot: abandonedSlot, eventKey: entry.token });
   return true;
 }
 
@@ -8164,6 +9329,8 @@ export function retryFailedResumeRescues(): Promise<void> {
   if (failedResumeRescueSweep) return failedResumeRescueSweep;
   const run = (async () => {
     for (const failed of failedResumesAwaitingRecreation()) {
+      const abandonedSlot = await owningSlot(failed.sessionId);
+      if (abandonedSlot) recordHistoryTelemetry('resume-abandoned', { slot: abandonedSlot, eventKey: failed.token });
       if (await resumeNewChatFallbackReserved(failed.token)) continue;
       if (!await recreationSourceQuiet(failed.sessionId, failed.from, failed.handoffId!)) continue;
       await recreateFailedResume(failed.sessionId, failed.token, true);
@@ -8209,8 +9376,9 @@ export function cancelResume(sessionId: string): boolean {
   if (unresolvedDestinationForSession(sessionId)) return false;
   const token = sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
-  const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
   const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId);
+  const project = queued ? commandProject(queued) : null;
+  const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
   const afterAbort = entry ? continuationByToken(entry.token) : null;
   if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) {
     // The durable transaction crossed its abort boundary. Removing its transport here would
@@ -8220,6 +9388,7 @@ export function cancelResume(sessionId: string): boolean {
   }
   if (queued) {
     commands = commands.filter((command) => command !== queued);
+    if (project) releaseProjectHomeResumeReservation(project, queued.id);
     if (queued.timer) clearTimeout(queued.timer);
     queued.timer = null;
     persistCommands();
@@ -8236,7 +9405,12 @@ export function cancelResume(sessionId: string): boolean {
  * safe: restoreCommands refuses a resume whose authoritative continuation is already aborted.
  */
 export async function cancelResumeNow(
-  sessionId: string, expected?: { token: string; from: string }
+  sessionId: string, expected?: {
+    token: string;
+    from: string;
+    historySeq?: number;
+    validate?: (summary: Readonly<SessionSummary>) => boolean;
+  }
 ): Promise<boolean> {
   if (unresolvedDestinationForSession(sessionId)) return false;
   const current = continuationForSession(sessionId);
@@ -8245,13 +9419,16 @@ export async function cancelResumeNow(
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
   const queued = commands.find((command) => command.spec.type === 'resume' &&
     command.spec.sessionId === sessionId && (!expected || command.spec.token === expected.token)) ?? null;
+  const queuedProject = queued ? commandProject(queued) : null;
 
   if (expected && (!entry || entry.sessionId !== sessionId || entry.from !== expected.from)) return false;
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
   if (entry && entry.state !== 'aborted') {
     aborted = await abortContinuationNow(entry.token, 'cancelled',
-      expected ? { sessionId, from: expected.from } : undefined);
+      expected?.historySeq !== undefined && expected.validate
+        ? { sessionId, from: expected.from, historySeq: expected.historySeq, validate: expected.validate }
+        : expected ? { sessionId, from: expected.from } : undefined);
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
   }
@@ -8269,6 +9446,7 @@ export async function cancelResumeNow(
       logWarn(`bridge: resume ${sessionId} was aborted but its command retirement will retry — ${err instanceof Error ? err.message : String(err)}`);
     }
     commands = commands.filter((command) => command !== queued);
+    if (queuedProject) releaseProjectHomeResumeReservation(queuedProject, queued.id);
     logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
   }
   if (!aborted && entry?.state !== 'aborted' && !queued) return false;
@@ -8418,8 +9596,89 @@ function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: s
 }
 
 function resumeBrowserForCommand(command: Command): ReturnType<typeof resumeBrowser> {
+  const slot = command.slot === undefined ? (slotRoutingReady() ? null : 1) : command.slot;
   return resumeBrowser(commandHomeConversation(command.spec), command.spec.type === 'resume'
-    ? command.spec.sourceBrowserId ?? resumeSourceBrowserByToken.get(command.spec.token) ?? null : null);
+    ? command.spec.sourceBrowserId ?? resumeSourceBrowserByToken.get(command.spec.token) ?? null : null, slot);
+}
+
+/**
+ * A pending browser placement may follow a newer native incarnation of the
+ * SAME Electron partition. A placement already handed out or owned never
+ * migrates: another tab could already have acted on it.
+ */
+function nativePlacementBrowser(command: Command): string | undefined {
+  const assigned = command.placement?.browserId;
+  if (!assigned || command.owner || command.progress?.handoutAt || !command.slot ||
+      getSlotRoutingConfig(command.slot)?.browser !== 'cos') return assigned;
+  const replacement = successorEmbeddedBrowser(command.slot, assigned);
+  return replacement && browserAllowedInSlot(command.slot, replacement) ? replacement : assigned;
+}
+
+/** The only bridge-facing hook to Ester's durable slot store and the observed
+ * per-slot extension host; extension HTTP requests cannot mutate it. */
+export function installBridgeSlotRouting(backend: SlotRoutingBackend): void {
+  installSlotRoutingBackend({
+    ...backend,
+    // For Electron hosts, the authenticated native worker owns the slot
+    // binding. A generic profile label or external-browser heartbeat is not
+    // sufficient even if an untrusted extension sends the same browserId.
+    connection: slot => backend.getSlotConfig(slot)?.browser === 'cos'
+      ? observedEmbeddedSlotConnection(slot) : backend.connection(slot)
+  });
+}
+
+/** Extension presence is observed by HTTP; slot custody is bound separately
+ * by the *native* worker of the persistent Electron partition. Both required. */
+export function observedEmbeddedSlotConnection(slot: ChatSlot): import('../shared/slots.js').SlotConnection {
+  const id = boundEmbeddedBrowser(slot);
+  const entry = id ? extensionVersions.get(id) : null;
+  const fresh = !!id && !!entry && entry.host === 'cos' &&
+    Date.now() - entry.seenAt >= 0 && Date.now() - entry.seenAt < BROWSER_PRESENT_MS &&
+    embeddedBrowserBindingMatches(slot, id);
+  return {
+    slot, state: fresh ? 'connected' : 'disconnected',
+    browserId: fresh ? id : null, seenAt: fresh ? entry!.seenAt : null
+  };
+}
+
+/** External browser profiles have no native per-profile binding yet. Keep the
+ * existing selected browser usable in slot 1 only when one recent extension
+ * identifies it; never assign a Chrome/Firefox profile to slots 2 or 3. */
+export function observedExternalSlotConnection(slot: ChatSlot): import('../shared/slots.js').SlotConnection {
+  const browser = getSlotRoutingConfig(slot)?.browser;
+  const disconnected = { slot, state: 'disconnected' as const, browserId: null, seenAt: null };
+  if (slot !== 1 || !browser || browser === 'cos') return disconnected;
+  const now = Date.now();
+  const peers = [...extensionVersions].filter(([id, entry]) =>
+    id !== 'unknown' && entry.host === 'browser' &&
+    (entry.engine === 'gecko') === (browser === 'firefox') &&
+    now - entry.seenAt >= 0 && now - entry.seenAt < BROWSER_PRESENT_MS);
+  if (peers.length !== 1) return disconnected;
+  const [browserId, observed] = peers[0]!;
+  return { slot, state: 'connected', browserId, seenAt: observed.seenAt };
+}
+
+async function commandOwnerSlot(command: Command): Promise<ChatSlot | null> {
+  if (!slotRoutingReady()) return 1; // Legacy commands need no new owner lookup.
+  if (command.spec.type === 'resume' || command.spec.type === 'stop')
+    return owningSlot(command.spec.sessionId);
+  const home = command.spec.type === 'worker'
+    ? primeConversation(command.spec.runId)
+    : command.spec.conversationId;
+  if (!home) return slotRoutingReady() ? null : 1;
+  const session = await findSessionByConversation(home, { requireUnique: true });
+  return session ? owningSlot(session.id) : (slotRoutingReady() ? null : 1);
+}
+
+async function ensureCommandSlot(command: Command): Promise<ChatSlot | null> {
+  const slot = await commandOwnerSlot(command);
+  command.slot = slot;
+  return slot;
+}
+
+function slotRefusal(slot: ChatSlot | null): string {
+  return mainText('Slot {0} is disconnected or its browser identity is unverified. The chat action was blocked.')
+    .replace('{0}', String(slot ?? '?'));
 }
 
 // ----------------------------------------------------------------- delivery
@@ -8674,13 +9933,16 @@ async function captureCompactionBrief(
         logWarn(`bridge: compaction ${sessionId} exhausted model briefs; using durable recovery summary`);
         void recordNote(sessionId,
           'Compact & Resume: ChatGPT produced three incomplete handoffs. The app saved a recovery brief from the recorded session history and is opening the next chat.', token);
-        await persistResumeSourceBrowser(token, requestingBrowser);
+        const sourceSlot = await owningSlot(sessionId);
+        if (slotRoutingReady() && (!sourceSlot || !browserAllowedInSlot(sourceSlot, requestingBrowser)))
+          return { status: 409, body: { error: 'slot_browser_unverified', message: slotRefusal(sourceSlot) } };
+        await persistResumeSourceBrowser(token, requestingBrowser, sourceSlot);
         queueResumeCommand(sessionId, token, requestingBrowser);
         placementCollector = conversationId;
         placementCollectorBrowser = requestingBrowser;
         try { await deliver(); } finally { placementCollector = null; placementCollectorBrowser = null; }
         return { status: 200, body: { stored: true, fallback: true, sessionId,
-          handoffId: saved.id, placement: collectPlacement ? pendingBrowserPlacement(conversationId, requestingBrowser) : null,
+          handoffId: saved.id, placement: collectPlacement ? await pendingBrowserPlacement(conversationId, requestingBrowser) : null,
           job: resumeJobFor(sessionId) } };
       }
       return { status: 409, body: { error: 'brief_not_current', sessionId, job: resumeJobFor(sessionId) } };
@@ -8737,7 +9999,10 @@ async function captureCompactionBrief(
       }
     };
   }
-  await persistResumeSourceBrowser(token, requestingBrowser);
+  const sourceSlot = await owningSlot(sessionId);
+  if (slotRoutingReady() && (!sourceSlot || !browserAllowedInSlot(sourceSlot, requestingBrowser)))
+    return { status: 409, body: { error: 'slot_browser_unverified', message: slotRefusal(sourceSlot) } };
+  await persistResumeSourceBrowser(token, requestingBrowser, sourceSlot);
   const command = queueResumeCommand(sessionId, token, requestingBrowser);
   // This request is chat A's own page asking for the handoff it is in the middle of, so the
   // reply below can hand it the successor to open. Delivery may hold the OS opener back for
@@ -8763,7 +10028,7 @@ async function captureCompactionBrief(
       commandId: command?.id ?? null,
       // Chat B, for A's own browser to open in A's own window. Null whenever delivery
       // already opened it through the OS, which is every path that has no page to tell.
-      placement: collectPlacement ? pendingBrowserPlacement(conversationId, requestingBrowser) : null,
+      placement: collectPlacement ? await pendingBrowserPlacement(conversationId, requestingBrowser) : null,
       job: resumeJobFor(sessionId)
     }
   };
@@ -8808,12 +10073,34 @@ async function captureRecordedBrief(
  * opens a URL in whichever browser it resolves to, which with the extension in two browsers is
  * not necessarily the one chat A is in.
  */
+/** How long one operation may keep a Project's home composer to itself. Memory only, derived from the command. */
+const PROJECT_HOME_LEASE_MS = 3 * 60_000;
+/** Another resume already handed to a page for this Project's home, or an outbox new chat opened in it. */
+function projectHomeHeldByOther(project: string | null, command: Command): boolean {
+  if (!project) return false;
+  const now = Date.now();
+  return commands.some(other => {
+    if (other === command || other.spec.type !== 'resume' || commandProject(other) !== project || other.placement) return false;
+    // A live lease may have stopped before placement or OS handout; it never owns the
+    // Project composer just because its delivery timer started. After restart we no
+    // longer know whether a leased command had a real handout, so retain a short
+    // conservative fence using its durable claimedAt only for restored leased rows.
+    const handoutAt = other.progress?.handoutAt ??
+      (other.restoredProjectHomeLease ? other.claimedAt : null);
+    return handoutAt !== null && handoutAt !== undefined && now - handoutAt < PROJECT_HOME_LEASE_MS;
+  });
+}
+setProjectHomeResumeProbe(project => projectHomeHeldByOther(project, null as unknown as Command));
+
 function offerPlacement(command: Command): boolean {
   const home = commandHomeConversation(command.spec);
+  const slot = command.slot === undefined ? (slotRoutingReady() ? null : 1) : command.slot;
+  if (!slot || (slotRoutingReady() && slotConnection(slot).state !== 'connected')) return false;
   const preferred = command.spec.type === 'resume'
     ? resumeBrowser(home, command.spec.sourceBrowserId ??
-      (placementCollector === home ? placementCollectorBrowser : null)) : null;
-  const worker = command.spec.type === 'worker' && browserWakeConnected();
+      (placementCollector === home ? placementCollectorBrowser : null), slot) : null;
+  const worker = command.spec.type === 'worker' && browserWakeConnected() &&
+    (!slotRoutingReady() || (slotConnection(slot).browserId !== null));
   const holders = command.spec.type === 'resume' && home ? chatHolders(home) : [];
   const held = preferred !== null && holders.includes(preferred.browserId);
   // A has a known holder, but it is not an eligible companion. Waiting is
@@ -8838,19 +10125,52 @@ function offerPlacement(command: Command): boolean {
  * collects the placement for its own chat; a browser's maintenance pass collects a worker's, and
  * a replacement's only while that browser holds the replacement's source chat.
  */
-function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null): {
+async function pendingBrowserPlacement(conversationId: string | null, browser: string | null = null): Promise<{
   id: string; model: string | null; reasoningEffort: ReasoningEffort | null;
   background?: true; active: boolean; homeConversationId: string | null; project: string | null;
-} | null {
+} | null> {
   const command = commands.find(entry => entry.owner === null && entry.placement &&
-    (!entry.placement.browserId || entry.placement.browserId === browser) &&
+    // One app write into a Project's home composer at a time: a second resume waits placed, unclaimed
+    // and without spending a pickup, until the live one ends or its lease runs out.
+    !(entry.spec.type === 'resume' && projectHomeHeldByOther(commandProject(entry), entry)) &&
+    (!slotRoutingReady() || (entry.slot !== undefined && entry.slot !== null &&
+      browserAllowedInSlot(entry.slot, browser))) &&
+    (!entry.placement.browserId || nativePlacementBrowser(entry) === browser) &&
     (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
       (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
         chatHolders(entry.placement.conversationId).includes(browser))))));
   if (!command?.placement) return null;
+  const project = command.spec.type === 'resume' ? commandProject(command) : null;
+  const placementAtElection = command.placement;
+  const claimedAtElection = command.claimedAt;
+  const specAtElection = command.spec;
+  const slotAtElection = command.slot;
+  const lifecycleAtElection = bridgeLifecycleEpoch;
+  const offerBrowserAtElection = placementAtElection.browserId;
+  const offerConversationAtElection = placementAtElection.conversationId;
+  if (project && !(await reserveProjectHomeForResume(project, command.id))) return null;
+  // Recheck the exact command and offer after the asynchronous home arbitration.
+  if (bridgeLifecycleEpoch !== lifecycleAtElection || !commands.includes(command) || command.spec !== specAtElection ||
+      (command.spec.type === 'resume' && commandProject(command) !== project) ||
+      command.placement !== placementAtElection || command.placement?.browserId !== offerBrowserAtElection ||
+      command.placement?.conversationId !== offerConversationAtElection || command.slot !== slotAtElection ||
+      command.claimedAt !== claimedAtElection || command.owner !== null ||
+      (!slotRoutingReady() ? false : command.slot === null || command.slot === undefined ||
+        !browserAllowedInSlot(command.slot, browser))) {
+    if (project) releaseProjectHomeResumeReservation(project, command.id);
+    return null;
+  }
   const placement = command.placement;
+  const previousProgress = command.progress;
   delete command.placement;
-  command.progress = { ...command.progress, opened: 'browser', ...(browser ? { browserId: browser } : {}) };
+  command.progress = { ...command.progress, opened: 'browser', handoutAt: Date.now(), ...(browser ? { browserId: browser } : {}) };
+  if (!await persistCommandProgressNow(command)) {
+    command.progress = previousProgress;
+    if (commands.includes(command)) command.placement = placementAtElection;
+    if (project) releaseProjectHomeResumeReservation(project, command.id);
+    return null;
+  }
+  if (project) releaseProjectHomeResumeReservation(project, command.id);
   if (command.spec.type === 'resume' && browser) {
     const seen = extensionVersions.get(browser);
     logInfo(`bridge: resume ${command.spec.token.slice(0, 8)} placed through ${seen?.host ?? 'browser'} extension ${seen?.version ?? 'unknown'}${seen?.build ? ` (build ${seen.build})` : ''}`);
@@ -9991,7 +11311,9 @@ async function historyRetryView(conversationId: string, sessionId: string | null
 }
 
 
-function noteProviderHistoryBackoff(conversationId: string, observations: readonly ChatObservation[]): void {
+async function noteProviderHistoryBackoff(conversationId: string, observations: readonly ChatObservation[],
+  sessionId: string | null = null): Promise<void> {
+  const slot = sessionId ? await owningSlot(sessionId) : null;
   const now = Date.now();
   for (const [id, deadline] of providerHistoryBackoffUntil) if (deadline <= now) providerHistoryBackoffUntil.delete(id);
   for (const [id, streak] of providerHistoryStreaks) if (now - streak.until > PROVIDER_HISTORY_STREAK_RESET_MS) providerHistoryStreaks.delete(id);
@@ -10014,7 +11336,11 @@ function noteProviderHistoryBackoff(conversationId: string, observations: readon
     providerHistoryStreaks.set(conversationId, { strikes, until: Math.max(streak && strikes ? streak.until : 0, until) });
     // The shared governor spaces wake attempts; the session's visible deadline
     // retains ChatGPT's exact Retry-After instead of exposing its extra jitter.
-    historyGovernor.noteLimited(conversationId, { retryAt: until, at: item.time });
+    // A slot is a durable session property, never an account/IP guess.
+    // With B routing installed, an unproven owner cannot charge slot 1 for
+    // another browser's provider notice. Legacy unconfigured mode stays slot 1.
+    if (slot || !slotRoutingReady())
+      historyGovernor.noteLimited(conversationId, { retryAt: until, at: item.time }, slot ?? 1);
     historyLimitSeenAt.set(conversationId, Math.max(item.time, historyLimitSeenAt.get(conversationId) ?? 0));
     if (historyLimitSeenAt.size > 500) for (const old of [...historyLimitSeenAt.keys()].slice(0, 100)) historyLimitSeenAt.delete(old);
     waitManager.noteLimit(conversationId, until);
@@ -10405,6 +11731,7 @@ function rememberProviderDeferredColdStart(conversationId: string, repair: Repai
 
 /** Retry-After expiry may need to restart a browser that disappeared after the original handout. */
 function wakeProviderDeferredColdStart(conversationId: string, deferred: ProviderDeferredColdStart): void {
+  if (slotRoutingReady()) return; // Never cold-launch the wrong account/browser profile.
   const { repair, pickup, ticketToken } = deferred;
   if (getConfig().ui.browserOnly === true) return;
   if (repairsInFlight.get(conversationId) !== repair ||
@@ -10556,7 +11883,8 @@ function queueBrowserRecovery(
   if ((reason === 'goal' || reason === 'compaction') && providerUntil !== null && notBefore > now) {
     rememberProviderDeferredColdStart(conversationId, repair);
     armSilenceSweep(now);
-  } else if ((reason === 'goal' || reason === 'compaction') && getConfig().ui.browserOnly !== true) {
+  } else if ((reason === 'goal' || reason === 'compaction') &&
+      getConfig().ui.browserOnly !== true && !slotRoutingReady()) {
     const pickup = pickupWatch.get(conversationId);
     const ticket = continuationForSession(sessionId);
     const lifecycle = bridgeLifecycleEpoch;
@@ -10584,6 +11912,27 @@ function queueBrowserRecovery(
   }
   return true;
 }
+
+/**
+ * What the owed after-Stop Continue (#2131) needs to know: whether it was sent, whether the chat moved on
+ * without it, and whether a turn is running. Read from the session and its inputs at the time of the check.
+ */
+const owedContinueDeps: OwedDeps = {
+  now: () => Date.now(),
+  file: (sessionId, turnId) => fileRotationContinueAfterStop(sessionId, turnId),
+  state: async (sessionId, conversationId, since) => {
+    const session = await getSession(sessionId);
+    if (!session || session.conversationId !== conversationId) return 'gone';
+    const rows = (await listInputs()).filter(row => row.sessionId === sessionId && row.createdAt >= since - 1_000);
+    if (rows.some(row => row.purpose === 'rotation' && row.afterStop === true &&
+        (row.state === 'sent' || (row.state === 'browser' && row.sendAuthorizedAt !== undefined)))) return 'delivered';
+    // Anything the person wrote after the Stop (here or in ChatGPT) is the chat's next turn: the Continue is not owed any more.
+    if (rows.some(row => !(row.purpose === 'rotation' && row.afterStop === true) && row.state !== 'cancelled' && row.state !== 'failed')) return 'moved';
+    const [lastQuestion] = await readRecentEvents(sessionId, 1, { kinds: ['user_message'] });
+    if (lastQuestion && lastQuestion.time > since) return 'moved';
+    return session.activeTurnId ? 'busy' : 'open';
+  }
+};
 
 /**
  * Meaningful page/call activity is the episode boundary; empty polling is intentionally absent.
@@ -10614,6 +11963,7 @@ async function noteRecoveryObservations(
   const accessLimit = (item: ChatObservation): boolean => item.kind === 'chat_error' &&
     (item.blocking === true ||
       /^too many requests\b.*temporarily limited.*access.*few minutes/i.test((item.text ?? '').replace(/\s+/g, ' ')));
+  const telemetrySlot = sessionId ? await owningSlot(sessionId) : null;
   for (const item of observations) {
     if (!accessLimit(item) || item.authoredTime === true || !Number.isFinite(item.time)) continue;
     const seenAt = providerWarningTelemetrySeenAt.get(conversationId) ?? 0;
@@ -10622,12 +11972,15 @@ async function noteRecoveryObservations(
     const now = Date.now();
     recordHistoryTelemetry('provider-limit-observed', {
       at: now, conversationId, browserId: source.browserId, browserKind: source.browserKind,
+      ...(telemetrySlot ? { slot: telemetrySlot } : {}),
+      ...(sessionId ? { eventKey: `${sessionId}:${item.time}:${item.retryAt ?? 'none'}` } : {}),
       retryAtObserved: Number.isFinite(item.retryAt) && item.retryAt! > now && item.retryAt! - item.time <= 24 * 60 * 60_000
     });
   }
   if (providerWarningTelemetrySeenAt.size > 500)
     for (const old of [...providerWarningTelemetrySeenAt.keys()].slice(0, 100)) providerWarningTelemetrySeenAt.delete(old);
-  noteProviderHistoryBackoff(conversationId, observations);
+  await noteProviderHistoryBackoff(conversationId, observations, sessionId);
+  if (observations.length) noteOwedActivity(conversationId);
   // A second chat limited within ten minutes makes the pause every chat's (#1694, only while that
   // setting is on). Every access-limit notice counts, with or without a retry time, at the time the
   // page saw it, so a replayed old notice is not new evidence (CodeRabbit on #2051).
@@ -10740,6 +12093,9 @@ async function noteRecoveryObservations(
   const fencedTurn = rotationFenceTurn(conversationId);
   if (lastEnd === 'stopped' && sessionId && fencedTurn && ended?.turnId === fencedTurn) {
     void clearRotationFence(conversationId);
+    // Owed from here until it is sent: a page that refuses it before Send, or a stopped request that keeps
+    // working, no longer leaves the chat idle (#2131).
+    noteOwedContinue(conversationId, sessionId, fencedTurn, owedContinueDeps);
     void fileRotationContinueAfterStop(sessionId, fencedTurn).then(row => {
       logInfo(row ? `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; continuing in a fresh turn`
         : `turn rotation: ${conversationId} — turn ${fencedTurn} stopped; a message was already waiting, so it goes instead of the continue`);
@@ -11021,8 +12377,18 @@ const automaticallyClosedConversations = new Set<string>();
 /** Explicit new work may reopen its chat even while background agent recovery is disabled. */
 const explicitTabReopenConversations = new Set<string>();
 let tabObservationGeneration = randomUUID();
-const browserTabObservations = new Map<string, { generation: string; sequence: number; open: Set<string> }>();
+const browserTabObservations = new Map<string, { generation: string; sequence: number; open: Set<string>; slot: ChatSlot | null }>();
 export function automaticClosedTabCounts(): typeof closedTabCounts { return { ...closedTabCounts }; }
+/** Diagnostics alongside the existing global totals, without conflating ChatGPT accounts. */
+export function bridgeSlotCounters() {
+  const governor = historyGovernor.countersBySlot();
+  const telemetry = slotHistoryOperationalTotals();
+  return { slots: Object.fromEntries(([1, 2, 3] as const).map(slot => [slot, {
+    ...telemetry[slot],
+    historyReads: governor[slot].admitted,
+    historyDenied: governor[slot].deniedBucket + governor[slot].deniedHold + governor[slot].deniedInFlight
+  }])), waits: waitManager.countersBySlot() };
+}
 
 /**
  * Performance panel: the person asked to release one quiet tab now. This only shortens the idle
@@ -11033,6 +12399,10 @@ export function automaticClosedTabCounts(): typeof closedTabCounts { return { ..
 const IDLE_TAB_CLOSE_REQUEST_MS = 10 * 60_000;
 const idleTabCloseRequests = new Map<string, number>();
 let lastTabPolicySnapshot: { at: number; reusable: ReadonlySet<string>; protectedChats: ReadonlySet<string>; managed: ReadonlySet<string> } | null = null;
+let tabPolicyRevision = 0;
+// A page-cap decision is synchronous but input admission is durable/async. Revoke
+// the previous poll's eviction authority as soon as the outbox changes.
+onInputChange(() => { tabPolicyRevision++; lastTabPolicySnapshot = null; });
 
 /** Conversations the last browser poll found safe to release now, and those it refused to touch. */
 export function tabReleaseView(): { reusable: ReadonlySet<string>; protectedChats: ReadonlySet<string>; managed: ReadonlySet<string> } {
@@ -11045,8 +12415,11 @@ export function tabReleaseView(): { reusable: ReadonlySet<string>; protectedChat
 
 /** The browser's page cap may retire this conversation's page: quiet, app-owned and nothing owed to it. */
 export function tabEvictable(conversationId: string): boolean {
+  if (selectedChatForTabPolicy === conversationId) return false;
   const view = tabReleaseView();
-  return view.reusable.has(conversationId) && view.managed.has(conversationId) && !view.protectedChats.has(conversationId);
+  return view.reusable.has(conversationId) && view.managed.has(conversationId) && !view.protectedChats.has(conversationId) &&
+    !chatIsWorkingNow(conversationId) && runningToolCalls(conversationId) === 0 && !approvalCardWaiting(conversationId) &&
+    !goalActiveFor(conversationId) && !pendingContinuations().some(entry => entry.from === conversationId);
 }
 
 /** Marks one quiet, app-owned conversation for release at the next browser poll; false if it is not eligible. */
@@ -11081,11 +12454,17 @@ function noticeRefusal(key: string, message: string): void {
  * default releases an unused ordinary renderer (or Never keeps it indefinitely).
  * The extension still proves the exact document has no draft or generation before closing.
  */
-async function browserTabPolicy(openConversations: Set<string>) {
-  const closeIdleMinutes: number | null = getConfig().ui.closeIdleTabsMinutes ?? (getConfig().ui.closeIdleTabsMinutes === null ? null : 30);
+async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
+  // Any durable input mutation during this whole poll revokes its eviction authority.
+  // Capture before either outbox read: otherwise a commit between listInputs() and
+  // pendingBrowserInputs() could make the latter newer while the former stays stale.
+  const policyRevision = tabPolicyRevision;
+  const summaries = await listUsageSessions();
+  const openConversations = slot === 1 && legacySingleSlotTabPolicy() ? visible
+    : visibleConversationsForSlot(summaries, visible, slot);
+  const closeIdleMinutes: number | null = slot ? getSlotRoutingConfig(slot)?.closeIdleTabsMinutes ?? null : null;
   const idleCloseAfterMs = closeIdleMinutes === null ? null : closeIdleMinutes * 60_000;
   // Existing cached metadata is the ownership index; never scan transcripts per browser poll.
-  const summaries = await listUsageSessions();
   const tabCloseEpochs = new Map(summaries.filter(row => row.conversationId && openConversations.has(row.conversationId))
     .map(row => [row.conversationId!, row.tabCloseEpoch ?? 0] as const));
   // A page visible again in Chrome is a newer fact than an unacknowledged close.
@@ -11113,6 +12492,8 @@ async function browserTabPolicy(openConversations: Set<string>) {
     if (openConversations.has(id)) managed.add(id);
   for (const agent of swarmState().agents) if (agent.conversationId && openConversations.has(agent.conversationId)) managed.add(agent.conversationId);
   const protectedChats = new Set(nonDiscardableAgentConversations());
+  if (selectedChatForTabPolicy && openConversations.has(selectedChatForTabPolicy))
+    protectedChats.add(selectedChatForTabPolicy);
   for (const row of summaries) if (row.conversationId && row.activeTurnId) protectedChats.add(row.conversationId);
   for (const id of approvalWaitingChats()) protectedChats.add(id);
   for (const entry of pendingContinuations()) protectedChats.add(entry.from);
@@ -11120,6 +12501,10 @@ async function browserTabPolicy(openConversations: Set<string>) {
   // running tools, automation/broker obligation and fresh page proof protect pruning.
   for (const [id, grant] of activeUntil) if (grant.until > Date.now()) protectedChats.add(id);
   const inputs = await listInputs();
+  const pendingInputs = await pendingBrowserInputs();
+  const reopenableInputChats = new Set<string>();
+  for (const row of pendingInputs)
+    if (row.conversationId && !(await queuedInputOfferBlocker(row.id))) reopenableInputChats.add(row.conversationId);
   // New admitted work is an explicit reason to reopen a previously retired
   // page. Clear its durable suppression before recovery/election can run.
   const newWork = new Set(inputs.filter(row => ['queued', 'browser', 'decision'].includes(row.state) && row.conversationId)
@@ -11138,6 +12523,14 @@ async function browserTabPolicy(openConversations: Set<string>) {
     tabCloseEpochs.set(id, reopened.tabCloseEpoch ?? 0);
     automaticallyClosedConversations.delete(id);
     explicitTabReopenConversations.add(id);
+    // A new authored input can arrive after a quiet page was already retired.
+    // Reuse the normal no-tab repair path (which carries slot ownership and
+    // Retry-After fencing) instead of leaving the outbox waiting for a page.
+    if (!openConversations.has(id) && reopenableInputChats.has(id)) {
+      queueBrowserRecovery(id, current.id,
+        `no-tab:new-work:${inputs.filter(row => row.conversationId === id && ['queued', 'browser', 'decision'].includes(row.state)).map(row => row.id).sort().join(',')}`,
+        'no-tab', 0);
+    }
   }
   // A cancelled send remains a tombstone, not a renderer lease. Only the durable
   // dedicated-helper role and exact claim permit retirement. Opening helpers have no
@@ -11226,8 +12619,12 @@ async function browserTabPolicy(openConversations: Set<string>) {
     .map(row => row.conversationId!));
   const approvals = new Set(approvalWaitingChats());
   const waitClosable = waitManager.waitingConversations().filter(id => openConversations.has(id) && !inDelivery.has(id) &&
-    !approvals.has(id) && !isChatBlocked(id) && ![...pendingContinuations()].some(entry => entry.from === id));
-  for (const id of waitClosable) { managed.add(id); protectedChats.delete(id); }
+    !protectedChats.has(id) && !approvals.has(id) && !isChatBlocked(id) &&
+    ![...pendingContinuations()].some(entry => entry.from === id));
+  // A queued message remains owned work even while the Wait Manager holds the
+  // provider history limit. Keep it protected from page-cap/LRU; the explicit
+  // Wait Manager close is represented separately below and may still retire it.
+  for (const id of waitClosable) managed.add(id);
   const idle = [...terminal].filter(id => !protectedChats.has(id) &&
     lastActivity.has(id) && Date.now() - lastActivity.get(id)! >= 120_000);
   const available = [...managed].filter(id => {
@@ -11250,9 +12647,20 @@ async function browserTabPolicy(openConversations: Set<string>) {
     (!agentInfoForOwnedConversation(id) || agentInfoForOwnedConversation(id)?.role !== 'worker' ||
       completedWorkers.has(id)) && ((idleCloseAfterMs !== null && quietFor(id, idleCloseAfterMs)) ||
       (idleTabCloseRequests.has(id) && quietFor(id, 120_000))));
+  // Slot 1 retains the legacy host page cap exactly as before. Secondary
+  // slots may retire ONLY their own verified quiet app-owned pages above cap.
+  const slotCap = slot === null || slot === 1 ? null : getSlotRoutingConfig(slot)?.tabsToKeepOpen ?? null;
+  // Page-cap pressure may retire a quiet page, but it must honor the slot's
+  // idle retention window rather than treating two minutes as sufficient.
+  const pageCapQuietMs = Math.max(120_000, idleCloseAfterMs ?? 30 * 60_000);
+  const overflow = slotCap === null ? [] : [...available]
+    .filter(id => quietFor(id, pageCapQuietMs))
+    .sort((a, b) => (lastActivity.get(a) ?? 0) - (lastActivity.get(b) ?? 0))
+    .slice(0, Math.max(0, openConversations.size - slotCap));
   const reusableNow = available.filter(id => quietFor(id, 120_000) && !isGoalDecisionChat(id) &&
     !supersededSourceConversations().includes(id)).sort();
-  lastTabPolicySnapshot = { at: Date.now(), reusable: new Set(reusableNow), protectedChats: new Set(protectedChats), managed: new Set(managed) };
+  if (policyRevision === tabPolicyRevision)
+    lastTabPolicySnapshot = { at: Date.now(), reusable: new Set(reusableNow), protectedChats: new Set(protectedChats), managed: new Set(managed) };
   const archivedPages = [...providerArchived].filter(id => managed.has(id) && !protectedChats.has(id));
   const finishedWorkers = [...completedWorkers].filter(id => managed.has(id) && !protectedChats.has(id));
   return {
@@ -11261,17 +12669,19 @@ async function browserTabPolicy(openConversations: Set<string>) {
     cancelledDecisionClaims: cancelledDecisionClaims.map(row => ({ id: row.id, owner: row.owner, conversationId: row.conversationId })),
     // Only terminal/blocked helpers and superseded sources grant close authority.
     retiredConversations: [...new Set([...idle, ...waitClosable, ...archivedPages, ...finishedWorkers, ...loopBreakerClosable, ...supersededSourceConversations()])]
-      .filter(id => openConversations.has(id) && !protectedChats.has(id)).sort(),
+      .filter(id => openConversations.has(id) && (!protectedChats.has(id) || waitClosable.includes(id))).sort(),
     conversationActivityAt: Object.fromEntries(lastActivity),
     managedConversations: [...managed].sort(),
     reusableConversations: reusableNow,
     nonDiscardableConversations: [...protectedChats].sort(),
     blockedConversations: blocked.sort(),
-    closableConversations: [...new Set([...idlePages, ...idle, ...waitClosable, ...archivedPages, ...finishedWorkers, ...loopBreakerClosable, ...supersededSourceConversations().filter(id => openConversations.has(id) && !protectedChats.has(id))])].sort(),
+    closableConversations: [...new Set([...idlePages, ...overflow, ...idle, ...waitClosable, ...archivedPages, ...finishedWorkers, ...loopBreakerClosable, ...supersededSourceConversations().filter(id => openConversations.has(id) && !protectedChats.has(id))])].sort(),
     // Explicit provider archive and delivered worker reports outrank generic idle.
-    closureReasons: Object.fromEntries([...new Set([...idle, ...waitClosable, ...idlePages, ...archivedPages, ...finishedWorkers, ...loopBreakerClosable])]
-      .map(id => [id, providerArchived.has(id) ? 'archived' : loopBreakerClosable.includes(id) ? 'worker-loop-breaker' : completedWorkers.has(id) ? 'worker-finished' : 'idle'])),
-    tabCloseEpochs: Object.fromEntries(tabCloseEpochs)
+    closureReasons: Object.fromEntries([...new Set([...idle, ...waitClosable, ...idlePages, ...overflow, ...archivedPages, ...finishedWorkers, ...loopBreakerClosable])]
+      .map(id => [id, providerArchived.has(id) ? 'archived' : loopBreakerClosable.includes(id) ? 'worker-loop-breaker' :
+        completedWorkers.has(id) ? 'worker-finished' : waitClosable.includes(id) ? 'wait-manager' : 'idle'])),
+    tabCloseEpochs: Object.fromEntries(tabCloseEpochs),
+    ...(slot !== null ? { tabPolicySlot: slot } : {})
   };
 }
 
@@ -11326,6 +12736,7 @@ const silenceNotes = new Set<string>();
  */
 async function answerHasMcpCall(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   if (await turnHasMcpCall(sessionId, conversationId, turnId)) return true;
+  if (await deliveredQuestionInWorkingChat(sessionId, conversationId, turnId)) return true;
   const turns = (await getSession(sessionId))?.timelineTurns;
   const turn = turns?.[turnId];
   if (!turn?.questionId) return false;
@@ -12544,6 +13955,8 @@ function noteCallAttribution(
     // when Chrome, the tab or a reload destroyed the page's local turn projection.
     const sourceTurnId = filedSession?.activeTurnId ?? previous?.turnId ??
       goalPendingReplyFor(conversationId)?.silenceSourceTurnId ?? filedSession?.finishTurn?.turnId ?? null;
+    // A call of a request the app stopped (ChatGPT may keep it running) is activity: the owed Continue waits (#2131).
+    noteOwedActivity(conversationId);
     grantActivity(conversationId, sessionId, continuingMcp ? Date.now() : pro ? Math.min(Date.now(), startedAt) : Date.now(), CHAT_SILENCE_MS,
       { turnId: sourceTurnId, model: pro ? 'pro' : previous?.model ?? 'unknown', mcpBacked: true });
     // #1402: a long turn continues in a fresh one, right after this tool result. Pro thinks long on
@@ -12830,6 +14243,9 @@ async function takePendingRepairs(
     continueFollows?: boolean;
   }> = [];
   for (const [conversationId, repair] of repairsInFlight) {
+    // Wrong-slot poll cannot consume the browser offer, or advance its
+    // unclaimed-attempt counter while the actual slot is offline.
+    if (!await slotAllowsSession(browser, repair.sessionId, conversationId)) continue;
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -12937,7 +14353,11 @@ async function takePendingRepairs(
         if (repair.reason !== 'silence' && repair.reason !== 'goal' &&
             !unclaimed && !waitManager.isWaiting(conversationId) &&
             !(priorLimit && Date.now() - priorLimit.until <= PROVIDER_HISTORY_STREAK_RESET_MS)) {
-          const admission = historyGovernor.admit(conversationId);
+          const slot = await owningSlot(repair.sessionId);
+          if (!slot) continue;
+          const budget = getSlotRoutingConfig(slot)?.historyReadBudgetPerMinute;
+          if (budget === undefined) continue;
+          const admission = historyGovernor.admit(conversationId, slot, budget);
           if (!admission.ok) {
             repair.notBefore = Math.max(repair.notBefore, admission.retryAt);
             repair.governorRetryAt = admission.retryAt;
@@ -13317,7 +14737,28 @@ async function deliver(): Promise<void> {
 async function deliverOne(): Promise<void> {
   tidyCommands();
   const command = nextDeliverable();
-  if (!command) return;
+  if (!command || commandDeliveryInFlight.has(command.id)) return;
+  commandDeliveryInFlight.add(command.id);
+  try {
+  // The legacy dispatcher acquired its first lease synchronously. Introducing
+  // an await before that lease makes concurrent scheduler ticks open the same
+  // worker twice; preserve that ordering for the single-slot installation.
+  const slot = slotRoutingReady() ? await ensureCommandSlot(command) : 1;
+  if (!slotRoutingReady()) command.slot = 1;
+  if (!slot || (slotRoutingReady() && slotConnection(slot).state !== 'connected')) {
+    command.slotRetryAt = Date.now() + 5_000;
+    noticeRefusal(`slot:command:${command.id}`,
+      `bridge: ${specKey(command.spec)} — ${slotRefusal(slot)}`);
+    const commandId = command.id;
+    const lifecycle = bridgeLifecycleEpoch;
+    const retry = setTimeout(() => {
+      if (bridgeLifecycleEpoch === lifecycle && commands.some(row => row.id === commandId))
+        scheduleDeliver();
+    }, 5_000);
+    retry.unref?.();
+    return; // No lease, browser launch, tab or send while the slot is unproved.
+  }
+  command.slotRetryAt = undefined;
   if (command.spec.type === 'resume') {
     const entry = continuationByToken(command.spec.token);
     if (entry && (migrationPrincipalUnknown(entry.token) || accountMigrationPrincipalBlocked(entry.sessionId, entry.from))) {
@@ -13340,8 +14781,32 @@ async function deliverOne(): Promise<void> {
     deliverAfterLaunchWindow();
     return;
   }
+  // Project home is one composer, shared with the outbox. Wait *before* obtaining a
+  // durable opening lease: waiting for another legitimate owner is not a failed attempt.
+  const project = command.spec.type === 'resume' ? commandProject(command) : null;
+  const expectedSpec = command.spec;
+  const expectedSlot = command.slot;
+  if (project && !(await reserveProjectHomeForResume(project, command.id))) {
+    command.slotRetryAt = Date.now() + 5_000;
+    const epoch = bridgeLifecycleEpoch;
+    const id = command.id;
+    const retry = setTimeout(() => {
+      if (bridgeLifecycleEpoch === epoch && commands.some(row => row.id === id)) scheduleDeliver();
+    }, 5_000);
+    retry.unref?.();
+    return;
+  }
+  if (!commands.includes(command) || command.claimedAt !== null || command.spec !== expectedSpec ||
+      command.slot !== expectedSlot || (project && commandProject(command) !== project)) {
+    if (project) releaseProjectHomeResumeReservation(project, command.id);
+    return;
+  }
+  command.slotRetryAt = undefined;
   const claimedAt = Date.now();
-  if (!(await persistCommandLease(command, null, claimedAt))) return;
+  if (!(await persistCommandLease(command, null, claimedAt))) {
+    if (project) releaseProjectHomeResumeReservation(project, command.id);
+    return;
+  }
   armDeadline(command);
   changed();
   // The recorder can see a brand-new ChatGPT conversation before that page's content script has
@@ -13384,6 +14849,9 @@ async function deliverOne(): Promise<void> {
   } finally {
     scheduleDeliver();
   }
+  } finally {
+    commandDeliveryInFlight.delete(command.id);
+  }
 }
 
 /**
@@ -13414,9 +14882,13 @@ const PLACEMENT_FALLBACK_MS = 60_000;
  * proof a page took it, and the lookup by id is what makes a stale timer harmless.
  */
 function armPlacementFallback(command: Command): void {
+  const offered = command.placement;
+  const spec = command.spec;
   const timer = setTimeout(() => {
     const current = commands.find((entry) => entry.id === command.id);
-    if (!current || current.owner !== null) return;
+    if (!current || current !== command || current.owner !== null || current.spec !== spec ||
+        current.placement !== offered || current.progress?.opened === 'os') return;
+    if (slotRoutingReady()) { wakeBrowserWork(); return; } // No OS fallback across slot profiles.
     if (current.spec.type === 'resume' && current.progress?.opened === 'browser') {
       // A browser already collected the placement. Its new page may be hydrating;
       // waiting for the lease to expire avoids a second tab with the same handoff.
@@ -13470,38 +14942,66 @@ function commandProject(command: Command): string | null {
   return continuationByToken(command.spec.token)?.project ?? null;
 }
 
+/** Release only this command's ephemeral home reservation, never a successor's. */
+function releaseCommandProjectHome(command: Command, project = commandProject(command)): void {
+  if (project) releaseProjectHomeResumeReservation(project, command.id);
+}
+
 async function openFreshChatInBrowser(command: Command): Promise<void> {
-  if (command.spec.type === 'resume' && offerPlacement(command)) {
-    armPlacementFallback(command);
-    return;
-  }
-  // Two missed, already opened URLs exhausted the original owner's authority.
-  // Its one recreated descendant must wait for a companion to elect a browser;
-  // calling the system opener here would create an unowned third tab.
-  if (command.spec.type === 'resume' && continuationByToken(command.spec.token)?.recreatedFrom) return;
-  if (!openInBrowser) {
-    drop(command, 'this app has no way to open a browser window');
-    return;
-  }
-  logInfo(`bridge: opening a fresh ChatGPT chat for ${specKey(command.spec)}`);
+  const project = command.spec.type === 'resume' ? commandProject(command) : null;
+  // Also fence the timeout/OS fallback, not just the regular browser handout.
+  // An outbox claim that won while this command was idle must not be overwritten.
+  if (project && !(await reserveProjectHomeForResume(project, command.id))) return;
   try {
-    // Stamped whether or not a browser was already running: this process cannot tell the
-    // difference, and the window it opens is only ever spent by a browser failing to appear.
-    if (!browserPresent()) lastBrowserLaunchAt = Date.now();
-    command.progress = { ...command.progress, opened: 'os' };
-    await openInBrowser(
-      command.spec.type === 'worker'
-        ? commandUrl(command.id, command.spec.model, command.spec.reasoningEffort, null, null, command.spec.temporaryChat === true)
-        : commandUrl(command.id, null, null, commandProject(command), commandHomeConversation(command.spec))
-    );
-  } catch (err) {
-    // One command is one browser-open attempt. A rejected opener can never produce an ACK,
-    // so leaving the row unleased merely blocks everything behind it until some unrelated
-    // future action calls deliver() again. End it honestly and immediately, then advance.
-    const why = `the browser could not be opened (${err instanceof Error ? err.message : String(err)})`;
-    command.lastError = why;
-    drop(command, why);
-    await deliver();
+    if (!commands.includes(command) || command.owner !== null ||
+        (project && commandProject(command) !== project)) {
+      return;
+    }
+    if (command.spec.type === 'resume' && offerPlacement(command)) {
+      armPlacementFallback(command);
+      return;
+    }
+    // Two missed, already opened URLs exhausted the original owner's authority.
+    // Its one recreated descendant must wait for a companion to elect a browser;
+    // calling the system opener here would create an unowned third tab.
+    if (command.spec.type === 'resume' && continuationByToken(command.spec.token)?.recreatedFrom) return;
+    if (slotRoutingReady()) {
+      logWarn(`bridge: ${specKey(command.spec)} waits for its own slot extension; global OS browser opening is forbidden`);
+      wakeBrowserWork();
+      return;
+    }
+    if (!openInBrowser) {
+      drop(command, 'this app has no way to open a browser window');
+      return;
+    }
+    logInfo(`bridge: opening a fresh ChatGPT chat for ${specKey(command.spec)}`);
+    try {
+      // Stamped whether or not a browser was already running: this process cannot tell the
+      // difference, and the window it opens is only ever spent by a browser failing to appear.
+      if (!browserPresent()) lastBrowserLaunchAt = Date.now();
+      const previousProgress = command.progress;
+      command.progress = { ...command.progress, opened: 'os', ...(project ? { handoutAt: Date.now() } : {}) };
+      if (project && !await persistCommandProgressNow(command)) {
+        command.progress = previousProgress;
+        scheduleDeliver();
+        return;
+      }
+      await openInBrowser(
+        command.spec.type === 'worker'
+          ? commandUrl(command.id, command.spec.model, command.spec.reasoningEffort, null, null, command.spec.temporaryChat === true)
+          : commandUrl(command.id, null, null, commandProject(command), commandHomeConversation(command.spec))
+      );
+    } catch (err) {
+      // One command is one browser-open attempt. A rejected opener can never produce an ACK,
+      // so leaving the row unleased merely blocks everything behind it until some unrelated
+      // future action calls deliver() again. End it honestly and immediately, then advance.
+      const why = `the browser could not be opened (${err instanceof Error ? err.message : String(err)})`;
+      command.lastError = why;
+      drop(command, why);
+      await deliver();
+    }
+  } finally {
+    releaseCommandProjectHome(command, project);
   }
 }
 
@@ -13696,6 +15196,25 @@ function commandExpiryReason(command: Command): string {
     : 'the browser did not claim this command before its deadline';
 }
 
+/** Diagnostics never authorize work. Ignore reordered phases and earlier announcement-retry attempts. */
+function observeModelSelection(command: Command, value: unknown): boolean {
+  const diagnostic = modelSelectionDiagnostic.safeParse(value), step = command.progress?.step;
+  if (!diagnostic.success || command.spec.type === 'stop' ||
+      (diagnostic.data.outcome === 'pending' && step !== 'model')) return false;
+  const trace = diagnostic.data;
+  const previous = command.modelSelection;
+  if (previous && (previous.attempt > trace.attempt ||
+      (previous.attempt === trace.attempt && previous.outcome !== 'pending' && trace.outcome === 'pending'))) return false;
+  command.modelSelection = trace;
+  if (previous?.attempt === trace.attempt && previous.outcome === trace.outcome) return true;
+  const changed = (trace.requested.effort && trace.resolved?.effort !== trace.requested.effort) ||
+    (trace.selected && (trace.after?.model !== trace.selected.model || trace.after?.effort !== trace.selected.effort));
+  const line = `bridge: model selection command=${command.id} type=${command.spec.type} owner=${specKey(command.spec)} ${JSON.stringify(trace)}`;
+  if (trace.outcome === 'failed' || (trace.outcome === 'confirmed' && changed)) logWarn(line);
+  else if (trace.outcome === 'confirmed' && trace.attempt > 1) logInfo(line);
+  return true;
+}
+
 /**
  * Where a claimed command stopped, in words a bug report can carry. Before this, a worker that
  * hung while choosing its model and one whose tab never loaded both read "did not report back
@@ -13710,7 +15229,9 @@ function commandProgress(command: Command, now = Date.now()): string {
       return 'nothing recorded how the chat was opened';
     }
     if (!progress.step || REVIVAL_WAIT_STEPS.has(progress.step) || progress.stepAt === undefined) return 'the page picked up its task, then reported nothing more';
-    return `last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${Math.max(0, Math.round((now - progress.stepAt) / 1000))} s before the app gave up`;
+    const model = progress.step === 'model' && command.modelSelection
+      ? `; model selection command=${command.id} ${JSON.stringify(command.modelSelection)}` : '';
+    return `last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${Math.max(0, Math.round((now - progress.stepAt) / 1000))} s before the app gave up${model}`;
   }
   const peerId = progress.browserId ?? command.placement?.browserId;
   const peer = peerId ? extensionVersions.get(peerId) : null;
@@ -13722,16 +15243,20 @@ function commandProgress(command: Command, now = Date.now()): string {
   }
   if (!progress.step || REVIVAL_WAIT_STEPS.has(progress.step) || progress.stepAt === undefined) return `${browserLabel} page picked up its task, then reported nothing more`;
   const seconds = Math.max(0, Math.round((now - progress.stepAt) / 1000));
-  return `${browserLabel}; last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${seconds} s before the app gave up`;
+  const model = progress.step === 'model' && command.modelSelection
+    ? `; model selection command=${command.id} ${JSON.stringify(command.modelSelection)}` : '';
+  return `${browserLabel}; last step: ${COMMAND_STEP_TEXT[progress.step]}, reported ${seconds} s before the app gave up${model}`;
 }
 
 /** Finishes a command that has nothing left to do, timer and all. */
 function retire(command: Command, why: string): void {
+  const project = commandProject(command);
   if (command.timer) clearTimeout(command.timer);
   command.timer = null;
   delete command.placement;
   if (!commands.includes(command)) return;
   commands = commands.filter((entry) => entry !== command);
+  releaseCommandProjectHome(command, project);
   logInfo(`bridge: ${specKey(command.spec)} is done — ${why}`);
   changed();
   persistCommands();
@@ -13836,6 +15361,12 @@ function commandModelSelection(command: Command): { model: string | null; reason
   return wakeModelSelection(agent, command.id);
 }
 
+/** The connector names this app mentions after its own text (never a person's words). */
+function appMentionLabels(): string[] {
+  const names = connectorNames(getConfig().connectorSuffix);
+  return [names.core, names.plugins];
+}
+
 function describe(command: Command, client: string | null, claimedSummary?: string): BridgeCommand {
   const spec = command.spec;
   // Only what this ChatGPT account offers: a Free plan has no picker to confirm a model with (#1766).
@@ -13849,10 +15380,15 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
       ? bootstrapText(spec, claimedSummary)
       : ''
     : bootstrapText(spec, '');
+  // Only a text actually handed to a browser document is recorded (a command shown to app/UI
+  // code has no client). The scope matches the page's own: a resume types for its session.
+  if (client && text) rememberHandout(command.id, spec.type === 'resume' ? 'session:' + spec.sessionId : 'ticket:' + command.id, text,
+    commandProject(command), 'conversationId' in spec ? spec.conversationId : null);
   return {
     id: command.id,
     expiresAt,
     kind: 'open-chat',
+    ...(client ? { appDraftFingerprints: appDraftFingerprints() } : {}),
     ...(spec.type === 'resume' && commandProject(command) ? {
       projectEntry: { id: commandProject(command)!, sourceConversationId: continuationByToken(spec.token)!.from,
         sessionId: spec.sessionId }
@@ -13872,6 +15408,7 @@ function describe(command: Command, client: string | null, claimedSummary?: stri
 function drop(command: Command, why: string, options: { startTimedOut?: boolean } = {}): boolean {
   if (!commands.includes(command)) return false;
   const resumeEntry = command.spec.type === 'resume' ? continuationByToken(command.spec.token) : null;
+  const project = resumeEntry?.project ?? null;
   const retryableResume = resumeEntry && resumeEntry.state !== 'committing' && resumeEntry.state !== 'committed' &&
     (resumeEntry.automatic || (command.owner === null && openInBrowser !== null && resumeEntry.destinationSend.state === 'not-attempted'));
   if (retryableResume) {
@@ -13889,6 +15426,11 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
           entry.openingRetryLimit, entry.openingRetryLimit === PROJECT_ENTRY_MAX_ATTEMPTS
             ? [PROJECT_ENTRY_QUIET_MS] : RESUME_OPEN_BACKOFF_MS)
         : null;
+      if (failure) {
+        const failedSlot = await owningSlot(entry.sessionId);
+        if (failedSlot) recordHistoryTelemetry('resume-opening-failed',
+          { slot: failedSlot, conversationId: entry.from });
+      }
       // An uncertain Send remains protected; only a proven pre-Send loss can
       // justify typing the same bootstrap into another ChatGPT conversation.
       if (failure?.failures === entry.openingRetryLimit &&
@@ -13902,6 +15444,7 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       if (command.timer) clearTimeout(command.timer);
       command.timer = null;
       commands = commands.filter(candidate => candidate !== command);
+      releaseCommandProjectHome(command, project);
       logWarn(`bridge: released ${specKey(command.spec)} browser attempt${failure?.failures === entry.openingRetryLimit &&
           entry.openingRetryLimit !== PROJECT_ENTRY_MAX_ATTEMPTS ? ' and its failed ticket' : ' without closing its ticket'} — ${why}`);
       if (failure?.retryAt !== null && failure && failure.failures < entry.openingRetryLimit) {
@@ -13960,6 +15503,7 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
   if (command.timer) clearTimeout(command.timer);
   command.timer = null;
   commands = commands.filter((entry) => entry !== command);
+  releaseCommandProjectHome(command, project);
   // Giving up on a worker's chat has to end the worker, not just the command. Deleting
   // the command alone left the slot `invited` for good: it counted towards the worker
   // limit, it held the one in-flight agent-bearing bootstrap so the next worker never
@@ -13972,7 +15516,8 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
   // A revival that never happened is not a worker that failed. Nothing was typed into its
   // chat, so it goes back to sleeping with its inbox intact and its slot released, and the
   // prime is told the message it sent is still waiting to be delivered.
-  if (command.spec.type === 'revive') failWorkerRevival(command.spec.agent, why, command.spec.runId);
+  if (command.spec.type === 'revive') failWorkerRevival(command.spec.agent, why, command.spec.runId,
+    { deliveryUncertain: command.payloadAcceptedAt != null || command.payloadHandedOutAt != null });
   logWarn(`bridge: gave up on ${specKey(command.spec)} — ${why}`);
   changed();
   persistCommands();
@@ -14066,6 +15611,7 @@ function nextDeliverable(): Command | null {
   if (commandWrites.size > 0) return null;
   // A spent lease stays spent even after its deadline; only expiry settles it.
   return commands.find((command) => command.claimedAt === null &&
+    (command.slotRetryAt ?? 0) <= Date.now() &&
     (command.spec.type === 'worker' ||
       (command.spec.type === 'resume' &&
         (continuationByToken(command.spec.token)?.openingRetryAt ?? 0) <= Date.now()))) ?? null;
@@ -14222,6 +15768,7 @@ interface CommandRestorePlan {
   expiredRevivals: Array<{
     id: string;
     spec: Extract<CommandSpec, { type: 'revive' }>;
+    accepted: boolean;
   }>;
   /** Resume tokens discovered in the durable command file, published only with the plan. */
   resumeTokens: Array<{ sessionId: string; token: string }>;
@@ -14252,6 +15799,23 @@ function restoredReceipt(raw: Partial<CommandReceipt>, now: number): CommandRece
     error: typeof raw.error === 'string' ? raw.error.slice(0, 200) : null,
     completedAt: Number(raw.completedAt)
   };
+}
+
+function restoredCommandProgress(raw: unknown, now: number): Command['progress'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const progress: NonNullable<Command['progress']> = {};
+  if (value['opened'] === 'browser' || value['opened'] === 'os') progress.opened = value['opened'];
+  if (typeof value['handoutAt'] === 'number' && Number.isFinite(value['handoutAt']) && value['handoutAt'] > 0) {
+    // A future clock stamp is still treated as a handout. Recovery must prefer refusing a
+    // possible duplicate over deciding that an already-dispatched bootstrap was never sent.
+    progress.handoutAt = Math.min(value['handoutAt'], now);
+  }
+  const step = COMMAND_STEPS.find(candidate => candidate === value['step']);
+  if (step) progress.step = step;
+  if (step && typeof value['stepAt'] === 'number' && Number.isFinite(value['stepAt']) && value['stepAt'] > 0)
+    progress.stepAt = Math.min(value['stepAt'], now);
+  return Object.keys(progress).length ? progress : undefined;
 }
 
 /**
@@ -14389,6 +15953,7 @@ function planCommandRestore(
   const expiredRevivals: Array<{
     id: string;
     spec: Extract<CommandSpec, { type: 'revive' }>;
+    accepted: boolean;
   }> = [];
   const resumeTokens: Array<{ sessionId: string; token: string }> = plannedCommands
     .filter(
@@ -14435,7 +16000,8 @@ function planCommandRestore(
       ? now - createdAt >= REVIVAL_ACTIVITY_MS
       : now - createdAt > COMMAND_TTL_MS;
     if (stale) {
-      if (spec.type === 'revive') expiredRevivals.push({ id: raw.id!, spec });
+      if (spec.type === 'revive') expiredRevivals.push({ id: raw.id!, spec,
+        accepted: raw.payloadAcceptedAt != null || raw.payloadHandedOutAt != null });
       continue;
     }
 
@@ -14447,14 +16013,28 @@ function planCommandRestore(
     let claimedAt = leased && typeof raw.claimedAt === 'number' && Number.isFinite(raw.claimedAt) ? raw.claimedAt : null;
     if (leased && claimedAt === null) claimedAt = now;
     if (claimedAt !== null && claimedAt > now + COMMAND_DEADLINE_MS) claimedAt = now;
+    const progress = restoredCommandProgress(raw.progress, now);
     plannedCommands.push({
       id: raw.id!,
       spec,
       createdAt,
       claimedAt,
-        timer: null,
+      ...(spec.type === 'resume' && leased ? { restoredProjectHomeLease: true as const } : {}),
+      timer: null,
       lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
-      owner: leased && typeof raw.owner === 'string' ? raw.owner.slice(0, 64) : null
+      owner: leased && typeof raw.owner === 'string' ? raw.owner.slice(0, 64) : null,
+      claimBindingId: leased && typeof raw.claimBindingId === 'string' && UUID_SHAPE.test(raw.claimBindingId)
+        ? raw.claimBindingId : null,
+      deliveryBindingId: leased && typeof raw.deliveryBindingId === 'string' && UUID_SHAPE.test(raw.deliveryBindingId)
+        ? raw.deliveryBindingId : null,
+      payloadAcceptedAt: leased && typeof raw.payloadAcceptedAt === 'number' && Number.isFinite(raw.payloadAcceptedAt)
+        ? Math.min(raw.payloadAcceptedAt, now) : null,
+      payloadMessageIds: leased && Array.isArray(raw.payloadMessageIds)
+        ? raw.payloadMessageIds.filter((value): value is string => typeof value === 'string' && /^[a-z0-9-]{1,64}$/i.test(value)).slice(0, 4096)
+        : undefined,
+      payloadHandedOutAt: leased && typeof raw.payloadHandedOutAt === 'number' && Number.isFinite(raw.payloadHandedOutAt)
+        ? Math.min(raw.payloadHandedOutAt, now) : null,
+      ...(progress ? { progress } : {})
     });
     restored += 1;
   }
@@ -14465,7 +16045,8 @@ function planCommandRestore(
   const expiredRetainedRevivalIds = new Set<string>();
   for (const command of plannedCommands) {
     if (command.spec.type !== 'revive' || now < revivalDeadlineAt(command)) continue;
-    expiredRevivals.push({ id: command.id, spec: command.spec });
+    expiredRevivals.push({ id: command.id, spec: command.spec,
+      accepted: command.payloadAcceptedAt != null || command.payloadHandedOutAt != null });
     expiredRetainedRevivalIds.add(command.id);
   }
   const commandsAfterExpiredRevival = plannedCommands.filter(
@@ -14497,6 +16078,38 @@ export async function restoreCommands(): Promise<void> {
     receipts?: unknown;
   }>(COMMANDS_STATE);
   if (!saved) return;
+  // COMMANDS_STATE commits acceptance before SWARM_STATE records the uncertainty.
+  // Crash after the first rename may leave the broker believing these messages were
+  // never handed out. Reconcile every still-authoritative accepted command BEFORE
+  // expiring it or allowing any new wake. Do not guess from tab placement alone.
+  let reconciledAcceptedWake = false;
+  for (const row of Array.isArray(saved.commands) ? saved.commands : []) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const raw = row as Partial<DurableCommandRecord>;
+    if (raw.phase !== 'leased' || typeof raw.id !== 'string' || !raw.id || raw.id.length > 64 ||
+        !raw.owner || (raw.payloadAcceptedAt == null && raw.payloadHandedOutAt == null) ||
+        raw.spec?.type !== 'revive') continue;
+    const spec = restoredCommandSpec(4, raw.spec);
+    if (!spec || spec.type !== 'revive') continue;
+    const messageIds = Array.isArray(raw.payloadMessageIds)
+      ? raw.payloadMessageIds.filter((value): value is string => typeof value === 'string' && /^[a-z0-9-]{1,64}$/i.test(value)).slice(0, 4096)
+      : spec.wake.split(' ').filter(Boolean);
+    if (!messageIds.length) continue;
+    // /commands/ack fsyncs SWARM_STATE before retiring its COMMANDS_STATE lease. The
+    // exact positive marker can therefore outlive both the command and its already-
+    // consumed queue rows. Do not reopen a successfully delivered Send as uncertain.
+    if (workerRevivalCommandConfirmed(spec.agent, spec.conversationId, raw.id, spec.runId)) continue;
+    // For genuinely unconfirmed Sends, fence every still-present payload row. A missing
+    // id is NOT proof that the Send failed or succeeded: it cannot be replayed from this
+    // broker snapshot, and a stale command must not abort recovery of unrelated chats.
+    // Keep the leased WAL authority for its normal deadline/ACK retry, and log the
+    // inconsistency rather than silently declaring the delivery successful.
+    if (!noteWorkerRevivalDeliveryUncertain(spec.agent, spec.conversationId, messageIds, raw.id, spec.runId))
+      logWarn(`bridge: accepted revival ${raw.id} refers to missing broker payload rows; retained available no-replay fences`);
+    reconciledAcceptedWake = true;
+  }
+  if (reconciledAcceptedWake && !(await persistCriticalSwarmNow()))
+    throw new Error('accepted revival uncertainty is not durable; bridge startup must retry');
   const now = Date.now();
   const plan = planCommandRestore(saved, now);
   if (!plan) return;
@@ -14517,7 +16130,8 @@ export async function restoreCommands(): Promise<void> {
         (entry) => entry.id === revive.agent && entry.conversationId === revive.conversationId && entry.runId === revive.runId
       );
       if (!owed) continue;
-      failWorkerRevival(revive.agent, 'its durable revival expired while the app was not running', revive.runId);
+      failWorkerRevival(revive.agent, 'its durable revival expired while the app was not running', revive.runId,
+        { deliveryUncertain: expired.accepted === true });
     }
 
     if (brokerRelevant) {
@@ -14598,6 +16212,9 @@ export function workerBriefForTests(agent: string, task: string): string {
 }
 
 export function resetBridgeForTests(): void {
+  resetSlotRoutingForTests();
+  resetHistoryTelemetryForTests();
+  commandDeliveryInFlight.clear();
   resetApprovalWaits();
   clearCompanionDiagnostics();
   for (const command of commands) if (command.timer) clearTimeout(command.timer);

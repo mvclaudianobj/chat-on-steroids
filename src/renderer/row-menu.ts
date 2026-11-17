@@ -20,6 +20,8 @@ export interface RowMenuItem {
   icon?: string;
   /** A longer explanation, as the item's tooltip. */
   title?: () => string;
+  /** Full accessible name when the visible label is intentionally abbreviated. */
+  ariaLabel?: () => string;
   /** A second, smaller line under the label, e.g. why a disabled item cannot be used now. */
   detail?: () => string;
   danger?: boolean;
@@ -217,6 +219,7 @@ function itemButton(item: RowMenuItem, menu: HTMLElement, depth: number): HTMLBu
   }
   if (item.shortcut) button.append(el('kbd', 'row-menu-shortcut', item.shortcut));
   if (item.title) ui(button, 'title', item.title);
+  if (item.ariaLabel) ui(button, 'aria-label', item.ariaLabel);
   if (item.submenu) {
     button.setAttribute('aria-haspopup', 'menu');
     button.setAttribute('aria-expanded', 'false');

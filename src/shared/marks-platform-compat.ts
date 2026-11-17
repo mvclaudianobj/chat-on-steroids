@@ -20,7 +20,8 @@ export const MARKS_FEATURES = {
   company: { name: 'Company', portable: true },
   workers: { name: 'Workers', portable: true },
   'linux-clipboard': { name: 'Linux clipboard', portable: false },
-  'linux-screen-input': { name: 'Screen and input (Linux X11 only)', portable: false },
+  'linux-screen-input': { name: 'Native Linux mouse and keyboard input', portable: false },
+  'linux-screen-capture': { name: 'Composer screenshot capture (Linux X11)', portable: false },
   notifications: { name: 'Notifications', portable: true },
   cluster: { name: 'Cluster', portable: false }
 } as const;
@@ -67,19 +68,23 @@ export function resolveMarksCompatibility(host: MarksHost): MarksCompatibility {
     const linuxOnly = !feature.portable;
     let status: MarksSupport = verifiedDistro ? 'verified'
       : host.os === 'linux' || !linuxOnly ? 'experimental' : 'unavailable';
-    // Native Linux screen and input require an X11 session; Wayland has no portal backend.
-    if (id === 'linux-screen-input' && (host.os !== 'linux' || host.session !== 'x11'))
-      status = 'unavailable';
+    // Physical Linux input is supported only in an X11 session. The main-process
+    // host probe separately verifies the installed XTest library and xinput listener.
+    if (id === 'linux-screen-input' && (host.os !== 'linux' || host.session !== 'x11')) status = 'unavailable';
+    // Composer screenshot capture is a separate read-only X11 capability.
+    if (id === 'linux-screen-capture' && (host.os !== 'linux' || host.session !== 'x11')) status = 'unavailable';
     // Linux clipboard integration requires an identified graphical session.
     if (id === 'linux-clipboard' && host.os === 'linux' && host.session !== 'x11' && host.session !== 'wayland')
       status = 'unavailable';
     // The distributed cluster is still a design, not an available production feature.
     if (id === 'cluster') status = 'unavailable';
     if (host.os === 'win32' && windowsBlocked.has(id as MarksFeature)) status = 'unavailable';
-    const reason = id === 'linux-screen-input' && host.session === 'wayland' && host.os === 'linux'
-      ? 'Wayland is unavailable: the native input backend requires Linux X11/XTest and no Wayland RemoteDesktop/ScreenCast portal is implemented.'
-      : id === 'linux-screen-input' && status === 'unavailable'
-        ? 'Screen and native input are available only on Linux X11 with XTest and required tools.'
+    const reason = id === 'linux-screen-input' && status === 'unavailable'
+      ? 'Native Linux mouse and keyboard input requires Linux X11 and an available XTest backend; Linux AT-SPI actions remain separately authorized.'
+      : id === 'linux-screen-capture' && host.session === 'wayland' && host.os === 'linux'
+        ? 'Composer screenshot capture requires Linux X11; Wayland screen capture is available only through the separately authorized Linux Desktop portal path.'
+      : id === 'linux-screen-capture' && status === 'unavailable'
+        ? 'Composer screenshot capture is available only on Linux X11 with python3, xwd and ffmpeg.'
       : status === 'verified' ? ''
       : status === 'experimental' ? 'This feature has not been verified on this system.'
       : id === 'cluster' ? 'This feature has not been released yet.'
@@ -88,7 +93,8 @@ export function resolveMarksCompatibility(host: MarksHost): MarksCompatibility {
       : linuxOnly ? 'This feature is available only on supported Linux systems.'
       : 'This feature requires a supported graphical session.';
     return [id, { name: feature.name, status, reason,
-      verifiedOn: id === 'linux-screen-input' ? 'Linux X11 only (requires XTest, xwd, ffmpeg and python3)'
+      verifiedOn: id === 'linux-screen-input' ? 'Linux X11 only (XTest plus physical xinput emergency-stop listener)'
+        : id === 'linux-screen-capture' ? 'Linux X11 only (requires xwd, ffmpeg and python3)'
         : 'Linux (Ubuntu/Debian, X11/Wayland where applicable)' }];
   })) as MarksCompatibility;
 }

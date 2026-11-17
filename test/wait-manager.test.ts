@@ -47,6 +47,25 @@ function rig(options: { probe?: (conv: string) => ProbeResult; opened?: boolean 
 beforeEach(() => { durable.value = null; });
 
 describe('wait manager', () => {
+  it('retains a slot-2 wait while its browser is offline and wakes only on its own connection', async () => {
+    const r = rig();
+    let connected = false;
+    r.manager.configure({ ...r.hooks,
+      slotAvailable: async (_sessionId: string, slot: number) => slot === 2 && connected });
+    await r.manager.enterWait({ sessionId: 's2', slot: 2, conversationId: 'c2',
+      retryAfter: r.clock.t + MIN, reason: 'provider history limited', priority: 'employee' });
+    expect(r.manager.waitFor('s2')?.slot).toBe(2);
+    await r.advance(MIN + 1);
+    expect(r.log.opened).toEqual([]);
+    expect(r.manager.waitFor('s2')).toMatchObject({ state: 'waiting', slot: 2, failures: 0 });
+    expect(r.manager.countersBySlot()[2]?.waiting).toBe(1);
+    connected = true;
+    await r.advance(MIN + 1);
+    expect(r.log.opened).toEqual(['c2']);
+    expect(r.log.resumed).toEqual(['s2']);
+    expect(r.manager.countersBySlot()[2]?.wakes).toBe(1);
+    expect(r.manager.countersBySlot()[1]?.wakes).toBe(0);
+  });
   it('persists the wait, closes the tab and wakes it once, in the background', async () => {
     const r = rig();
     await r.manager.enterWait({ sessionId: 's1', conversationId: 'c1', retryAfter: r.clock.t + 3 * MIN, reason: 'history-limit', priority: 'employee' });

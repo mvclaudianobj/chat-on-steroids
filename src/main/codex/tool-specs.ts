@@ -47,8 +47,8 @@ export const BROWSER_LAUNCH_GUIDANCE =
   'Browsers: do not spawn a new browser, profile or debug port per attempt — each stays resident and heats the CPU. Keep to one or two windows you actually use and reuse the one already open.';
 
 export const EXEC_COMMAND_DESCRIPTION = IS_WINDOWS
-  ? `Runs a command and returns output or a session ID. Use write_stdin for progress, input, or retained output. Background results also arrive on later responses.\n\n${WINDOWS_SHELL_GUIDANCE}\n\n${BROWSER_LAUNCH_GUIDANCE}`
-  : `Runs a command and returns output or a session ID. Use write_stdin for progress, input, or retained output. Background results also arrive on later responses.\n\n${BROWSER_LAUNCH_GUIDANCE}`;
+  ? 'Runs a command in Windows and returns output or a session ID. Background command results are also attached to later responses.'
+  : 'Runs a command in the configured shell and returns output or a session ID. Background command results are also attached to later responses.';
 
 /**
  * Codex's text is 'Shell command to execute.'; two measured additions.
@@ -60,11 +60,11 @@ export const EXEC_COMMAND_DESCRIPTION = IS_WINDOWS
  * re-sent every turn while the session instructions are read once.
  */
 export const EXEC_COMMAND_CMD_DESCRIPTION = LAUNCHES_WINDOWS_POWERSHELL_5
-  ? 'Shell command to execute. To read a file, use the read tool instead. This shell is Windows PowerShell 5.1, which has no && or ||: use the cmds array for a sequence, or A; if ($?) { B }.'
-  : 'Shell command to execute. To read a file, use the read tool instead.';
+  ? 'Shell command text. File reading is available through the read tool. Windows PowerShell 5.1 does not support && or ||.'
+  : 'Shell command text. File reading is available through the read tool.';
 
 export const EXEC_COMMAND_CMDS_DESCRIPTION =
-  'Use cmd or cmds, not both. cmds runs sequentially in one shell session; sections show exit codes. It continues after ordinary non-zero exits; first non-zero exit wins.';
+  'Command list. Runs sequentially in one shell session; output sections include exit codes. Ordinary non-zero exits do not stop later sections; the first non-zero exit is returned.';
 
 export const EXEC_COMMAND_WORKDIR_DESCRIPTION = 'Working directory for the command. Defaults to the turn cwd.';
 
@@ -72,8 +72,8 @@ export const EXEC_COMMAND_TTY_DESCRIPTION =
   'True allocates a PTY for the command; false or omitted uses plain pipes.';
 
 export const EXEC_COMMAND_YIELD_TIME_DESCRIPTION = IS_WINDOWS
-  ? 'Wait up to 10000 ms (250-30000 on Windows). Finished commands return immediately; otherwise return a session ID.'
-  : 'Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms.';
+  ? 'Initial wait duration in milliseconds. Windows default is 10000 ms; accepted range is 250-30000 ms. Finished commands return immediately; otherwise the result contains a session ID.'
+  : 'Initial wait duration in milliseconds. Default is 10000 ms; accepted range is 250-30000 ms.';
 
 /**
  * `max_output_tokens` is retired from the model-facing surface, a divergence from Codex.
@@ -88,21 +88,21 @@ export const EXEC_COMMAND_YIELD_TIME_DESCRIPTION = IS_WINDOWS
  * migration advice on every result only amplified stale-schema calls into transcript noise.
  */
 export const MAX_OUTPUT_TOKENS_DESCRIPTION =
-  'Ignored; still accepted so older cached schemas keep working. Omit it.';
+  'Accepted for compatibility with older cached schemas; the value is ignored.';
 
 export const EXEC_COMMAND_SHELL_DESCRIPTION = "Shell binary to launch. Defaults to the user's default shell.";
 
 export const EXEC_COMMAND_LOGIN_DESCRIPTION =
   IS_WINDOWS
-    ? 'True loads the shell profile; false disables it. Defaults to false on Windows for deterministic commands.'
-    : 'True runs the shell with -l/-i semantics; false disables them. Defaults to true.';
+    ? 'Whether the shell profile is loaded. Default is false on Windows.'
+    : 'Whether the shell uses -l/-i semantics. Default is true.';
 
 export const WRITE_STDIN_DESCRIPTION =
   // Plain function only, close to Codex's own wording. ChatGPT's safety check flagged "including
   // automatic delivery; never reruns work" (2026-10-15) and then "Empty chars read the session
   // output … Completed processes reject input" (2026-11-06) as a Suspicious Instruction, and held a
   // long run on an approval card each time: never say how empty input or a finished process is treated.
-  'Writes characters to a session started by exec_command and returns its recent output, also after the command finished. Keeps the latest 64 results in this app, 256 KiB each.';
+  'Writes input to a session created by exec_command and returns recent output, including output from completed sessions. The app retains the latest 64 results, up to 256 KiB each.';
 
 export const WRITE_STDIN_SESSION_ID_DESCRIPTION = 'Returned running or completed session ID.';
 
@@ -110,7 +110,7 @@ export const WRITE_STDIN_CHARS_DESCRIPTION =
   'Bytes to write to stdin (may be empty to poll).';
 
 export const WRITE_STDIN_YIELD_TIME_DESCRIPTION =
-  'Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait up to 5000-300000 ms by default but return early when the first output arrives.';
+  'Wait duration for the response. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls default to 5000 ms and accept up to 300000 ms, returning when output arrives.';
 
 /**
  * `APPLY_PATCH_LARK_GRAMMAR` (`core/src/tools/handlers/apply_patch.lark`).
@@ -149,13 +149,7 @@ eof_line: "*** End of File" LF
  * the grammar the Freeform spec would otherwise supply. Matching and update semantics stay
  * ported from Codex; local guidance and bounded mismatch diagnostics help callers correct edits.
  */
-export const APPLY_PATCH_DESCRIPTION = `The \`apply_patch\` tool can be used to edit files. Pass the patch text as the \`patch\` string; everything else about the format below is unchanged.
-
-Within each Update File block, put edits in file order. Quote the current file text for old/context lines; matching searches forward and does not reconstruct reformatted code. On a mismatch, use the diagnostic to correct the patch before retrying.
-
-The patch must match this grammar:
-
-${APPLY_PATCH_LARK_GRAMMAR}`;
+export const APPLY_PATCH_DESCRIPTION = `Edits files through a structured patch payload in the \`patch\` field. The patch syntax is:\n\n${APPLY_PATCH_LARK_GRAMMAR}`;
 
 export const APPLY_PATCH_ARGUMENT_DESCRIPTION =
-  'The patch text, from *** Begin Patch through *** End Patch, exactly as the grammar describes it.';
+  'Structured patch text beginning with *** Begin Patch and ending with *** End Patch.';

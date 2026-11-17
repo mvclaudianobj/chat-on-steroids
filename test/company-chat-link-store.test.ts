@@ -2,10 +2,17 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-const sessions = vi.hoisted(() => ({ conversationChanged: new Set<string>(), archived: new Set<string>() }));
+const sessions = vi.hoisted(() => ({
+  conversationChanged: new Set<string>(), archived: new Set<string>(),
+  ended: new Set<string>(), withoutConversation: new Set<string>(), workers: new Set<string>()
+}));
 vi.mock('../src/main/session/store.js', () => ({
-  getSession: async (id: string) => ({ id, conversationId: sessions.conversationChanged.has(id) ? 'other-chat' : id,
-    archivedAt: sessions.archived.has(id) ? 12 : null, endedAt: null, origin: null })
+  getSession: async (id: string) => ({ id,
+    conversationId: sessions.withoutConversation.has(id) ? null :
+      sessions.conversationChanged.has(id) ? 'other-chat' : id,
+    archivedAt: sessions.archived.has(id) ? 12 : null,
+    endedAt: sessions.ended.has(id) ? 99 : null,
+    origin: sessions.workers.has(id) ? { kind: 'worker' } : null })
 }));
 import { getCompany, initCompanyStore, mutateCompany, resetCompanyStoreForTests } from '../src/main/company-store.js';
 
@@ -22,11 +29,24 @@ const bind = async (operation: 'link' | 'unlink', principal: string, sessionId: 
 
 beforeEach(async () => {
   sessions.conversationChanged.clear(); sessions.archived.clear();
+  sessions.ended.clear(); sessions.withoutConversation.clear(); sessions.workers.clear();
   root = await fs.mkdtemp(path.join(tmpdir(), 'marks-chat-link-')); initCompanyStore(root);
 });
 afterEach(async () => { resetCompanyStoreForTests(); await fs.rm(root, { recursive: true, force: true }); });
 
 describe('atomic CEO chat binding mutation', () => {
+  it('binds a locally ended Jarvis session with the same active ChatGPT conversation', async () => {
+    sessions.ended.add(a);
+    await bind('link', 'marks1', a);
+    expect((await getCompany()).confirmedChatBindings.marks1).toMatchObject({
+      sessionId: a, conversationId: a, confirmedBy: 'ceo'
+    });
+  });
+  it('rejects a locally ended session without a current conversation', async () => {
+    sessions.ended.add(a); sessions.withoutConversation.add(a);
+    await expect(bind('link', 'marks1', a)).rejects.toThrow('Chat changed');
+    expect((await getCompany()).confirmedChatBindings.marks1).toBeUndefined();
+  });
   it('writes a confirmed seat with CEO identity and durable audit, then unlinks', async () => {
     await bind('link', 'marks2', a);
     expect((await getCompany()).confirmedChatBindings.marks2).toMatchObject({
@@ -62,5 +82,26 @@ describe('atomic CEO chat binding mutation', () => {
     sessions.archived.add(a);
     await expect(bind('link', 'marks1', a)).rejects.toThrow('Chat changed');
     expect((await getCompany()).confirmedChatBindings.marks1).toBeUndefined();
+  });
+  it('applies the same eligibility to legacy internal bindings and exact seat confirmations', async () => {
+    sessions.ended.add(a);
+    await mutateCompany('bindChat', { principal: 'marks-coo', sessionId: a });
+    expect((await getCompany()).chatBindings['marks-coo']).toBe(a);
+    sessions.workers.add(b);
+    await expect(mutateCompany('bindChat', { principal: 'marks-cto', sessionId: b }))
+      .rejects.toThrow('Chat changed');
+    await expect(mutateCompany('confirmChatBindings', { entries: [
+      { seat: 'marks2', sessionId: b, conversationId: b }
+    ] })).rejects.toThrow('Chat changed');
+    sessions.workers.delete(b);
+    sessions.conversationChanged.add(b);
+    await expect(mutateCompany('confirmChatBindings', { entries: [
+      { seat: 'marks2', sessionId: b, conversationId: b }
+    ] })).rejects.toThrow('Chat changed');
+    sessions.conversationChanged.delete(b);
+    await mutateCompany('confirmChatBindings', { entries: [
+      { seat: 'marks2', sessionId: b, conversationId: b }
+    ] });
+    expect((await getCompany()).confirmedChatBindings.marks2?.conversationId).toBe(b);
   });
 });

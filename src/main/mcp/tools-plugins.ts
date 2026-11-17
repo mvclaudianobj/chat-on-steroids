@@ -4,6 +4,7 @@ import { pluginManager } from '../plugins/manager.js';
 import { getConfig } from '../config.js';
 import { noteOutcome } from './call-context.js';
 import { inboundRequestId } from './inbound.js';
+import { inboundSlotRoute } from './inbound.js';
 import { dispatch, fail, reviewerRefusal, type ToolResult } from './kernel.js';
 import { canAddCodeMode, codeModeDeclaration, codeModeHandler } from './code-mode-tool.js';
 import { toolSchemaJson } from './tool-declarations.js';
@@ -24,7 +25,11 @@ async function runPluginTool(name: string, args: unknown): Promise<ToolResult> {
  * Admission is checked by the manager on every call, including stale cached tool names.
  */
 export function registerPluginTools(server: McpServer, setupProfileId: string | null = null): PluginToolSchema[] {
-  const tools = pluginManager.tools();
+  const route = inboundSlotRoute();
+  const tools = route?.slot === 2 || route?.slot === 3
+    ? route.isCurrent() && route.setupProfileId === setupProfileId && setupProfileId
+      ? pluginManager.catalogForSlotRoute(route.slot, setupProfileId) : []
+    : pluginManager.tools();
   const codeMode = canAddCodeMode(tools);
   const declaration = codeModeDeclaration();
   const runCode = codeModeHandler(() => tools.map(tool => ({ name: tool.name, description: tool.description ?? '' })),

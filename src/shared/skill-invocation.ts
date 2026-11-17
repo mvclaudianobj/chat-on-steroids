@@ -7,6 +7,9 @@ export function skillDirectives(text: string): { ids: string[]; prefix: string; 
     const command = /^\/([a-z0-9][a-z0-9._-]*)(?=\s|$)/i.exec(rest);
     if (!command) break; // Native/virtual paths and punctuation are ordinary authored text.
     let id = command[1]!;
+    // This command belongs to Chat Marks itself; its optional mode argument is
+    // never a Skill directive, even if a Skill with the same id is installed.
+    if (id.toLowerCase() === 'controlar-maquina') break;
     rest = rest.slice(command[0].length).trimStart();
     if (id === 'prompt') {
       const argument = /^([a-z0-9][a-z0-9._-]*)(?=\s|$)/i.exec(rest);

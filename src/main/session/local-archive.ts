@@ -134,6 +134,21 @@ function latestFamilyBatch(ownerSessionId: string): FamilyArchiveBatch | undefin
     .sort((a, b) => b.sequence - a.sequence)[0];
 }
 
+/** Read-only crash repair proof: the exact family WAL committed the owner's
+ * local archive generation and every child item. An arbitrary archivedAt
+ * timestamp without this receipt is never enough to retire a rescue fence. */
+export function committedOwnerFamilyArchiveReceipt(ownerSessionId: string,
+  ownerConversationId: string, archivedAt: number): boolean {
+  if (!familyLedgerReady || familyLedgerError) return false;
+  const batch = latestFamilyBatch(ownerSessionId);
+  return !!batch && batch.state === 'committed' &&
+    batch.ownerConversationId === ownerConversationId &&
+    batch.items.some(item => item.role === 'owner' && item.sessionId === ownerSessionId &&
+      item.conversationId === ownerConversationId && item.archivedAtAfter === archivedAt) &&
+    batch.items.every(item => item.archivedAtBefore !== null ||
+      typeof item.archivedAtAfter === 'number');
+}
+
 function archiveUndoDays(): number { return getConfig().ui.archiveRetentionDays ?? DEFAULT_UNDO_DAYS; }
 
 async function withOwnerOperation<T>(ownerConversationId: string, operation: () => Promise<T>): Promise<T> {

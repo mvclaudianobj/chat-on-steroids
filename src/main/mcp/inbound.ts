@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { OutputPublication } from '../codex/unified-exec.js';
+import type { ChatSlot } from '../../shared/slots.js';
 
 /**
  * The id ChatGPT puts on the HTTP request that carries a tool call.
@@ -23,7 +24,16 @@ export interface InboundTiming {
   calls: number;
   phases: Record<InboundPhase, number>;
 }
-const store = new AsyncLocalStorage<{ requestId: string | null; timing?: InboundTiming; publication?: OutputPublication; providerRequest: boolean }>();
+/** From the matched local MCP route ONLY. Neither the request header nor the
+ * model can provide or override these fields. */
+export interface InboundSlotRoute {
+  readonly slot: ChatSlot;
+  readonly setupProfileId: string | null;
+  readonly endpointGeneration: string;
+  readonly isCurrent: () => boolean;
+}
+const store = new AsyncLocalStorage<{ requestId: string | null; timing?: InboundTiming; publication?: OutputPublication;
+  providerRequest: boolean; route?: Readonly<InboundSlotRoute> }>();
 
 /** Fixed-size, process-local numbers only: no payload, credential, path or chat identity. */
 export function createInboundTiming(): InboundTiming {
@@ -57,10 +67,12 @@ export function formatInboundTiming(timing: InboundTiming): string {
 }
 
 /** Runs `body` with the request id of the HTTP request currently being served. */
-export function withInboundRequestId<T>(requestId: string | null, body: () => T, timing?: InboundTiming, publication?: OutputPublication, providerRequest = false): T {
-  return store.run({ requestId, timing, publication, providerRequest }, body);
+export function withInboundRequestId<T>(requestId: string | null, body: () => T, timing?: InboundTiming,
+  publication?: OutputPublication, providerRequest = false, route?: Readonly<InboundSlotRoute>): T {
+  return store.run({ requestId, timing, publication, providerRequest, route }, body);
 }
 export function inboundProviderRequest(): boolean { return store.getStore()?.providerRequest === true; }
+export function inboundSlotRoute(): Readonly<InboundSlotRoute> | null { return store.getStore()?.route ?? null; }
 
 /** Shared by calls in one HTTP response; socket completion alone is not a remote receipt. */
 export function inboundPublication(): OutputPublication | undefined {

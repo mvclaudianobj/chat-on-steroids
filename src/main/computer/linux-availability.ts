@@ -8,14 +8,30 @@ export function linuxSession(env: NodeJS.ProcessEnv = process.env): 'x11' | 'way
 
 const PROBE = `import ctypes,sys
 try:
+ x=ctypes.CDLL('libX11.so.6')
+ x.XOpenDisplay.argtypes=[ctypes.c_char_p]; x.XOpenDisplay.restype=ctypes.c_void_p
+ x.XDefaultScreen.argtypes=[ctypes.c_void_p]; x.XDefaultScreen.restype=ctypes.c_int
+ x.XDisplayWidth.argtypes=[ctypes.c_void_p,ctypes.c_int]; x.XDisplayWidth.restype=ctypes.c_int
+ x.XDisplayHeight.argtypes=[ctypes.c_void_p,ctypes.c_int]; x.XDisplayHeight.restype=ctypes.c_int
+ x.XCloseDisplay.argtypes=[ctypes.c_void_p]
+ d=x.XOpenDisplay(None)
+ if not d: sys.exit(1)
+ screen=x.XDefaultScreen(d)
+ ok=x.XDisplayWidth(d,screen)>0 and x.XDisplayHeight(d,screen)>0
+ x.XCloseDisplay(d)
+ sys.exit(0 if ok else 1)
+except Exception: sys.exit(1)`;
+
+const XTEST_PROBE = `import ctypes,sys
+try:
  x=ctypes.CDLL('libX11.so.6'); t=ctypes.CDLL('libXtst.so.6')
  x.XOpenDisplay.argtypes=[ctypes.c_char_p]; x.XOpenDisplay.restype=ctypes.c_void_p
  x.XCloseDisplay.argtypes=[ctypes.c_void_p]
- t.XTestQueryExtension.argtypes=[ctypes.c_void_p]*5; t.XTestQueryExtension.restype=ctypes.c_int
+ t.XTestQueryExtension.argtypes=[ctypes.c_void_p]+[ctypes.c_void_p]*4; t.XTestQueryExtension.restype=ctypes.c_int
  d=x.XOpenDisplay(None)
  if not d: sys.exit(1)
- a=[ctypes.c_int() for _ in range(4)]
- ok=t.XTestQueryExtension(d,*(ctypes.byref(v) for v in a))
+ a=ctypes.c_int(); b=ctypes.c_int(); c=ctypes.c_int(); e=ctypes.c_int()
+ ok=t.XTestQueryExtension(d,ctypes.byref(a),ctypes.byref(b),ctypes.byref(c),ctypes.byref(e))
  x.XCloseDisplay(d)
  sys.exit(0 if ok else 1)
 except Exception: sys.exit(1)`;
@@ -28,7 +44,7 @@ function executable(name: string, path: string): boolean {
   return false;
 }
 
-export function probeLinuxX11(env: NodeJS.ProcessEnv = process.env): boolean {
+export function probeLinuxScreenCapture(env: NodeJS.ProcessEnv = process.env): boolean {
   if (linuxSession(env) !== 'x11') return false;
   if (!['python3', 'xwd', 'ffmpeg'].every(binary => executable(binary, env.PATH ?? ''))) return false;
   try {
@@ -38,11 +54,29 @@ export function probeLinuxX11(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 let cached: { key: string; at: number; value: boolean } | undefined;
-export function linuxNativeAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+export function linuxScreenCaptureAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
   if (linuxSession(env) !== 'x11') return false;
   const key = [env.DISPLAY, env.XDG_SESSION_TYPE, env.WAYLAND_DISPLAY, env.XAUTHORITY, env.PATH].join('\0');
   if (cached?.key === key && Date.now() - cached.at < 5000) return cached.value;
-  const value = probeLinuxX11(env);
+  const value = probeLinuxScreenCapture(env);
   cached = { key, at: Date.now(), value };
+  return value;
+}
+
+export function probeLinuxPhysicalInput(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (linuxSession(env) !== 'x11' || !['python3', 'xinput'].every(binary => executable(binary, env.PATH ?? ''))) return false;
+  try {
+    const result = spawnSync('python3', ['-c', XTEST_PROBE], { env, shell: false, timeout: 1800, stdio: 'ignore' });
+    return result.status === 0 && !result.error;
+  } catch { return false; }
+}
+
+let inputCached: { key: string; at: number; value: boolean } | undefined;
+export function linuxPhysicalInputAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (linuxSession(env) !== 'x11') return false;
+  const key = [env.DISPLAY, env.XDG_SESSION_TYPE, env.WAYLAND_DISPLAY, env.XAUTHORITY, env.PATH].join('\0');
+  if (inputCached?.key === key && Date.now() - inputCached.at < 5000) return inputCached.value;
+  const value = probeLinuxPhysicalInput(env);
+  inputCached = { key, at: Date.now(), value };
   return value;
 }

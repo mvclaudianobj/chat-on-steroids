@@ -7,9 +7,10 @@
  */
 import { createHash } from 'node:crypto';
 import { readDurable, writeDurableNow } from './durable.js';
-import { compareAndSetSessionArchived, getSession, readFirstOutboxAnswer, renameSession } from './session/store.js';
-import { savedBriefForNewChat, recreationSourceQuiet } from './session/continuation.js';
-import { listInputs, type InputEntry } from './session/input.js';
+import { compareAndSetSessionArchived, getSession, readFirstOutboxAnswer, renameSession,
+  withSessionMutationFence } from './session/store.js';
+import { savedBriefForNewChat, recreationSourceQuiet, sourceAdvancedAfterHandoff } from './session/continuation.js';
+import { fenceUnprovenRescueInput, listInputs, retireNeverOfferedRescueInput, type InputEntry } from './session/input.js';
 import { archiveAnsweredResumeSourceLocally } from './session/local-archive.js';
 import { providerArchiveConfirmed, providerUnarchiveConfirmed, queueWorkerArchives,
   requestWorkerArchiveRestore, workerArchiveIntentAfter, workerArchiveWritten } from './worker-archive.js';
@@ -17,15 +18,32 @@ import { resumeBootstrapText } from './session/handoff.js';
 import { logInfo, logWarn } from './logger.js';
 import { onSessionChange } from './session/recorder.js';
 import type { CompanySnapshot } from '../shared/company.js';
+import { getConfig } from './config.js';
+import { browserAllowedInSlot, owningSlot, prepareRescueSlot } from './slot-routing.js';
+import type { ChatSlot } from '../shared/slots.js';
 
 const KEY = 'resume-newchat-fallback';
 const ORIGIN_KEY = 'resume-newchat-browser-origins';
 const RESERVATION_TTL_MS = 10 * 60_000;
+const STALE_RESCUE_REVIEW_MS = 2 * 60 * 60_000;
+const STALE_RESCUE_TOKEN_MULTIPLIER = 2;
+const STALE_RESCUE_PROOF_RECHECK_MS = 60_000;
 type Fallback = {
   sourceSessionId: string; sourceConversationId: string; handoffId: string;
   failedToken: string; inputId: string; projectId: string | null;
-  title: string; acceptedAt: number; sourceBrowserId?: string;
-  stage: 'reserved' | 'orphan-expired' | 'admitted' | 'answered' | 'locally-archived' | 'archived' | 'restore-pending' | 'undo-ready' | 'restored';
+  title: string; acceptedAt: number; sourceBrowserId?: string; sourceSlot?: ChatSlot;
+  stage: 'reserved' | 'orphan-expired' | 'admitted' | 'answered' | 'locally-archived' | 'archived' | 'restore-pending' | 'undo-ready' | 'restored' | 'stale-unproven' | 'superseded-unoffered' | 'superseded-by-continuation' | 'migrated-archived' | 'discarded-by-ceo';
+  /** Archive-family WAL is authoritative for the family; this receipt
+   * removes only the fallback's old Compact fence. */
+  migratedArchivedAt?: number;
+  migratedUnproven?: boolean;
+  /** CEO explicitly accepted unknown Send; never means B was not sent. */
+  staleUnprovenClosedAt?: number;
+  staleUnprovenBy?: 'ceo';
+  /** CEO explicitly abandoned an already-answered rescue after its destination
+   * was archived and the original source conversation was durably retired. */
+  discardedAt?: number;
+  discardedBy?: 'ceo';
   /** Durable proof from B's first outbox turn. Later questions and outbox pruning cannot undo it. */
   firstAnswer?: { conversationId: string; inputMessageId: string; answerMessageId: string };
   localArchivedAt?: number;
@@ -37,8 +55,16 @@ type Fallback = {
   seatUndoCompletedAt?: number;
 };
 const rescueDone = (job: Fallback): boolean =>
-  job.stage === 'restored' && typeof job.seatUndoCompletedAt === 'number' &&
-  Number.isSafeInteger(job.seatUndoCompletedAt) && job.seatUndoCompletedAt >= 0;
+  job.stage === 'superseded-unoffered' ||
+  job.stage === 'superseded-by-continuation' ||
+  (job.stage === 'restored' && typeof job.seatUndoCompletedAt === 'number' &&
+    Number.isSafeInteger(job.seatUndoCompletedAt) && job.seatUndoCompletedAt >= 0) ||
+  (job.stage === 'migrated-archived' && Number.isSafeInteger(job.migratedArchivedAt)) ||
+  (job.stage === 'stale-unproven' && job.staleUnprovenBy === 'ceo' &&
+    typeof job.staleUnprovenClosedAt === 'number' &&
+    Number.isSafeInteger(job.staleUnprovenClosedAt) && job.staleUnprovenClosedAt >= 0) ||
+  (job.stage === 'discarded-by-ceo' && job.discardedBy === 'ceo' &&
+    typeof job.discardedAt === 'number' && Number.isSafeInteger(job.discardedAt) && job.discardedAt >= 0);
 
 function companyPrincipalsAt(company: CompanySnapshot, sessionId: string, conversationId: string): string[] {
   return [
@@ -52,9 +78,14 @@ function companyPrincipalsAt(company: CompanySnapshot, sessionId: string, conver
 let ledger: Fallback[] | null = null;
 let loading: Promise<void> | null = null;
 let writes = Promise.resolve();
-let originBindings: Array<{ token: string; browserId: string }> | null = null;
+let originBindings: Array<{ token: string; browserId: string; slot?: ChatSlot }> | null = null;
 const companyArchiveNotices = new Set<string>();
+/** Rate-limit repeated identical auto-archive blockers; new reasons and first
+ * failures are always recorded, without flooding the log every 15 seconds. */
+const archiveDeferrals = new Map<string, { reason: string; at: number }>();
+const ARCHIVE_DEFERRAL_NOTICE_MS = 10 * 60_000;
 let monitor: NodeJS.Timeout | null = null;
+let lastStaleProofReviewAt = 0;
 let unwatchSource: (() => void) | null = null;
 /** A native turn_end can be recorded before its canonical assistant final.
  * Recheck the same durable evidence on a bounded background cadence rather
@@ -89,23 +120,29 @@ function inputId(token: string): string {
   const hex = createHash('sha256').update(`chatmarks-resume-newchat:${token}`).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
-async function savedBrowserOrigins(): Promise<Array<{ token: string; browserId: string }>> {
+async function savedBrowserOrigins(): Promise<Array<{ token: string; browserId: string; slot?: ChatSlot }>> {
   if (!originBindings) {
-    const saved = await readDurable<{ version: 1; entries: Array<{ token: string; browserId: string }> }>(ORIGIN_KEY);
+    const saved = await readDurable<{ version: 1; entries: Array<{ token: string; browserId: string; slot?: ChatSlot }> }>(ORIGIN_KEY);
     originBindings = saved?.version === 1 && Array.isArray(saved.entries)
       ? saved.entries.filter(row => !!row && typeof row.token === 'string' &&
-          typeof row.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(row.browserId)).slice(-512) : [];
+          typeof row.browserId === 'string' && /^[a-z0-9]{16,64}$/.test(row.browserId) &&
+          (row.slot === undefined || [1, 2, 3].includes(row.slot))).slice(-512) : [];
   }
   return originBindings;
 }
 /** Capture the initiating page's browser identity before acknowledging the
  * saved handoff. The ordinary command WAL retires its last ticket on failure;
  * that must not erase account/profile custody across an app restart. */
-export function persistResumeSourceBrowser(token: string, browserId: string | null): Promise<void> {
-  if (!browserId || !/^[a-z0-9]{16,64}$/.test(browserId)) return Promise.resolve();
+export function persistResumeSourceBrowser(token: string, browserId: string | null, slot: ChatSlot | null = 1): Promise<void> {
+  if (!browserId || !/^[a-z0-9]{16,64}$/.test(browserId) || !slot) return Promise.resolve();
   return serialize(async () => {
     const saved = await savedBrowserOrigins();
-    const next = [...saved.filter(row => row.token !== token), { token, browserId }].slice(-512);
+    const existing = saved.find(row => row.token === token);
+    // A different slot/browser cannot supersede an already-fsynced ownership
+    // claim for the same handoff token; the old durable ticket remains intact.
+    if (existing && (existing.browserId !== browserId || (existing.slot ?? 1) !== slot))
+      throw new Error('A origem persistida do Compact & Resume pertence a outro slot ou navegador.');
+    const next = [...saved.filter(row => row.token !== token), { token, browserId, slot }].slice(-512);
     // The process cache must not claim browser ownership that never crossed
     // the durable write. On fsync failure retain the previous verified ledger.
     await writeDurableNow(ORIGIN_KEY, { version: 1, entries: next });
@@ -118,6 +155,12 @@ export async function readResumeSourceBrowser(token: string): Promise<string | n
   // settings, another page, a URL, or the newest extension build.
   await writes;
   return (await savedBrowserOrigins()).find(row => row.token === token)?.browserId ?? null;
+}
+/** The saved token→browserId→slot is the only source-profile custody proof. */
+export async function readResumeSourceSlot(token: string): Promise<ChatSlot | null> {
+  await writes;
+  const row = (await savedBrowserOrigins()).find(item => item.token === token);
+  return row ? row.slot ?? 1 : null;
 }
 /** A durable reservation already owns this failed ticket's one New chat. */
 export async function resumeNewChatFallbackReserved(token: string): Promise<boolean> {
@@ -136,6 +179,216 @@ export type ResumeSeatTransferOffer = {
   stage: Fallback['stage'];
   action: 'transfer' | 'undo' | 'restore' | 'pending';
 };
+
+/** Read-only ledger evidence for the CEO's migrated-source archive cards.
+ * A title/other B chat never substitutes for a firstAnswer persisted here. */
+export type MigratedRescueEvidence = {
+  token: string; inputId: string; sourceSessionId: string;
+  sourceConversationId: string; handoffId: string; projectId: string | null;
+  destinationConversationId: string | null; firstAnswerMessageId: string | null;
+  stage: Fallback['stage']; acceptedAt: number;
+};
+
+export function migratedRescueEvidence(): Promise<MigratedRescueEvidence[]> {
+  return serialize(async () => {
+    const jobs = await load();
+    const result: MigratedRescueEvidence[] = [];
+    for (const job of jobs.slice(-128)) {
+      const b = await getSession(job.inputId);
+      if (!b || b.archivedAt || (b.projectId ?? null) !== job.projectId) continue;
+      const answerProved = !!job.firstAnswer &&
+        job.firstAnswer.conversationId === b.conversationId &&
+        !!job.firstAnswer.inputMessageId && !!job.firstAnswer.answerMessageId;
+      result.push({ token: job.failedToken, inputId: job.inputId,
+        sourceSessionId: job.sourceSessionId, sourceConversationId: job.sourceConversationId,
+        handoffId: job.handoffId, projectId: job.projectId,
+        destinationConversationId: b.conversationId ?? null,
+        firstAnswerMessageId: answerProved ? job.firstAnswer!.answerMessageId : null,
+        stage: job.stage, acceptedAt: job.acceptedAt });
+    }
+    return result;
+  });
+}
+
+/**
+ * Archive is separately committed by archive-family WAL. This after-archive
+ * idempotent receipt releases the prior fallback fence without deleting its
+ * briefing or changing the firstAnswer proof. A crash in between leaves a
+ * recoverable archived A and its original rescue ledger, never a new Send.
+ */
+export function finalizeMigratedRescueArchive(token: string, sourceId: string,
+  archivedAt: number, proof: symbol): Promise<boolean> {
+  return serialize(async () => {
+    const { MIGRATED_ARCHIVE_NATIVE_PROOF } = await import('./resume-seat-transfer-proof.js');
+    if (proof !== MIGRATED_ARCHIVE_NATIVE_PROOF) return false;
+    const job = (await load()).find(row => row.failedToken === token &&
+      row.sourceSessionId === sourceId);
+    if (!job) return false;
+    if (job.stage === 'migrated-archived' && job.migratedArchivedAt === archivedAt) return true;
+    const a = await getSession(sourceId);
+    if (!a || a.conversationId !== job.sourceConversationId ||
+        a.archivedAt !== archivedAt || (a.projectId ?? null) !== job.projectId) return false;
+    const previous = job.stage;
+    job.stage = 'migrated-archived';
+    job.migratedArchivedAt = archivedAt;
+    job.migratedUnproven = !job.firstAnswer;
+    try { await persist(); }
+    catch (error) {
+      job.stage = previous;
+      delete job.migratedArchivedAt;
+      delete job.migratedUnproven;
+      throw error;
+    }
+    logInfo(`CEO arquivou resgate ${token.slice(0, 12)}: A ${sourceId}; primeira resposta ${job.migratedUnproven ? 'não provada' : 'provada'}; histórico mantido`);
+    return true;
+  });
+}
+
+/** Observation only. It is not proof that B did or did not send the briefing,
+ * nor permission to move a Company seat or archive either conversation. */
+export type StaleUnprovenRescueOffer = {
+  token: string; inputId: string;
+  sourceSessionId: string; sourceConversationId: string;
+  destinationSessionId: string; destinationConversationId: string | null;
+  sourceTitle: string; destinationTitle: string;
+  stage: 'admitted' | 'answered'; acceptedAt: number;
+  sourceUpdatedAt: number; destinationUpdatedAt: number;
+  outboxState: InputEntry['state'];
+  principals: string[];
+  reason: 'age' | 'context';
+};
+
+async function staleUnprovenOffer(job: Fallback): Promise<StaleUnprovenRescueOffer | null> {
+  if (job.firstAnswer || (job.stage !== 'admitted' && job.stage !== 'answered')) return null;
+  const source = await getSession(job.sourceSessionId);
+  const destination = await getSession(job.inputId);
+  if (!source || source.conversationId !== job.sourceConversationId ||
+      source.lastHandoffId !== job.handoffId || source.archivedAt ||
+      (source.projectId ?? null) !== job.projectId || !destination ||
+      destination.id !== job.inputId || destination.archivedAt ||
+      (destination.projectId ?? null) !== job.projectId) return null;
+  const threshold = getConfig().compaction.autoTokens;
+  const old = Number.isFinite(job.acceptedAt) && Date.now() - job.acceptedAt >= STALE_RESCUE_REVIEW_MS;
+  const large = threshold > 0 && source.contextTokens >= threshold * STALE_RESCUE_TOKEN_MULTIPLIER;
+  if (!old && !large) return null;
+  const input = (await listInputs()).find(row => row.id === job.inputId && row.sessionId === job.inputId &&
+    row.opening === true);
+  if (!input || !['queued', 'browser', 'sent', 'failed', 'cancelled'].includes(input.state)) return null;
+  // There is no established answer to B and no authority to rebind a chair.
+  // If someone already moved a role to B, this shortcut cannot safely undo it.
+  const { getCompany } = await import('./company-store.js');
+  const company = await getCompany();
+  if (destination.conversationId &&
+      companyPrincipalsAt(company, destination.id, destination.conversationId).length) return null;
+  return {
+    token: job.failedToken, inputId: job.inputId,
+    sourceSessionId: source.id, sourceConversationId: job.sourceConversationId,
+    destinationSessionId: destination.id, destinationConversationId: destination.conversationId,
+    sourceTitle: source.title.slice(0, 120), destinationTitle: destination.title.slice(0, 120),
+    stage: job.stage, acceptedAt: job.acceptedAt,
+    sourceUpdatedAt: source.updatedAt, destinationUpdatedAt: destination.updatedAt,
+    outboxState: input.state,
+    principals: companyPrincipalsAt(company, source.id, job.sourceConversationId),
+    reason: old ? 'age' : 'context'
+  };
+}
+
+/** A read-only offer AFTER the same canonical first-answer reconciliation that
+ * supplies transfer cards. No alternate journal-first/final heuristic. */
+export async function listStaleUnprovenRescueOffers(): Promise<StaleUnprovenRescueOffer[]> {
+  // The existing 15s monitor is the primary proof reader. When a CEO opens
+  // this panel, perform a bounded catch-up for old records, but do not rescan
+  // huge local journals on every Company UI refresh.
+  if (Date.now() - lastStaleProofReviewAt >= STALE_RESCUE_PROOF_RECHECK_MS) {
+    lastStaleProofReviewAt = Date.now();
+    await reconcileResumeNewChatFallback();
+  }
+  return serialize(async () => {
+    const jobs = (await load()).filter(row => !rescueDone(row)).slice(-32);
+    const offers: StaleUnprovenRescueOffer[] = [];
+    for (const job of jobs) {
+      const offer = await staleUnprovenOffer(job);
+      if (offer) offers.push(offer);
+    }
+    return offers;
+  });
+}
+
+/** No ordinary API/COO/agent can pass this main-only proof. First fence B's
+ * outbox durably, then and only then retire A's old blocking rescue in WAL.
+ * A failed WAL write keeps A blocked and leaves B's canceled outbox intact. */
+export function closeStaleUnprovenRescue(token: string, id: string,
+  expected: StaleUnprovenRescueOffer, proof: symbol): Promise<boolean> {
+  return serialize(async () => {
+    const { STALE_RESCUE_NATIVE_PROOF } = await import('./resume-seat-transfer-proof.js');
+    if (proof !== STALE_RESCUE_NATIVE_PROOF) return false;
+    const job = (await load()).find(row => row.failedToken === token && row.inputId === id);
+    if (!job || rescueDone(job)) return false;
+    const offer = await staleUnprovenOffer(job);
+    if (!offer || JSON.stringify(offer) !== JSON.stringify(expected)) return false;
+    // A final may have arrived while the native dialog was open. The SAME
+    // canonical store proof as ordinary reconciliation wins over stale closure.
+    const currentInput = (await listInputs()).find(row => row.id === id);
+    if (currentInput?.state === 'sent' && currentInput.messageId &&
+        offer.destinationConversationId === currentInput.conversationId) {
+      const answer = await readFirstOutboxAnswer(id, currentInput.conversationId!,
+        currentInput.messageId, id);
+      if (answer) {
+        const still = await getSession(id);
+        if (still?.conversationId === currentInput.conversationId && !still.archivedAt &&
+            (still.projectId ?? null) === job.projectId) {
+          const previousStage = job.stage;
+          job.firstAnswer = { conversationId: currentInput.conversationId!,
+            inputMessageId: currentInput.messageId, answerMessageId: answer.messageId };
+          if (job.stage === 'admitted') job.stage = 'answered';
+          try { await persist(); }
+          catch (error) {
+            delete job.firstAnswer;
+            job.stage = previousStage;
+            throw error;
+          }
+        }
+        return false;
+      }
+    }
+    if (!await fenceUnprovenRescueInput(id, proof)) return false;
+    // Outbox changed to terminal but no provider outcome was inferred. Recheck
+    // the exact A/B pair and the Company bindings after the separate fsync.
+    const source = await getSession(job.sourceSessionId);
+    const destination = await getSession(job.inputId);
+    const { getCompany } = await import('./company-store.js');
+    const company = await getCompany();
+    if (job.firstAnswer || (job.stage !== 'admitted' && job.stage !== 'answered') ||
+        !source || source.conversationId !== offer.sourceConversationId ||
+        source.lastHandoffId !== job.handoffId || source.archivedAt ||
+        source.updatedAt !== offer.sourceUpdatedAt ||
+        (source.projectId ?? null) !== job.projectId ||
+        !destination || destination.conversationId !== offer.destinationConversationId ||
+        destination.updatedAt !== offer.destinationUpdatedAt ||
+        (destination.projectId ?? null) !== job.projectId ||
+        JSON.stringify(companyPrincipalsAt(company, source.id, job.sourceConversationId)) !==
+          JSON.stringify(offer.principals) ||
+        (destination.conversationId &&
+          companyPrincipalsAt(company, destination.id, destination.conversationId).length)) return false;
+    // No archival or Company move occurs here. Unlike the normal archive
+    // path, a human-approved closure may release the old fence even while A
+    // is working; the NEXT automatic Compact still requires its own normal
+    // completed-turn boundary and is not started by this action.
+    const previous = job.stage;
+    job.stage = 'stale-unproven';
+    job.staleUnprovenClosedAt = Date.now();
+    job.staleUnprovenBy = 'ceo';
+    try { await persist(); }
+    catch (error) {
+      job.stage = previous;
+      delete job.staleUnprovenClosedAt;
+      delete job.staleUnprovenBy;
+      throw error;
+    }
+    logInfo(`CEO encerrou resgate sem prova de envio: ticket ${token.slice(0, 12)}, A ${source.id}, B ${destination.id}; vínculo preservado, novo envio não autorizado`);
+    return true;
+  });
+}
 
 /** Read-only card caption while rescued B still has no confirmed Company seat.
  * Admission is not a grant and is not first-answer proof. */
@@ -164,15 +417,68 @@ export function untransferredResumeSeatContext(destinationSessionId: string): Pr
 }
 
 /** Read-only UI status: not a token or authority to send/transfer anything. */
-export function resumeNewChatRescueInfo(sourceSessionId: string): Promise<{
-  destinationSessionId: string; destinationConversationId: string | null; title: string; stage: Fallback['stage']
-} | null> {
+export type ResumeNewChatRescueInfo = {
+  destinationSessionId: string; destinationConversationId: string | null; title: string;
+  stage: Fallback['stage']; canDiscard: boolean;
+  sourceConversationId: string; destinationArchived: boolean;
+};
+
+async function answeredRescueDiscardSnapshot(job: Fallback): Promise<ResumeNewChatRescueInfo | null> {
+  if (job.stage !== 'answered' || !job.firstAnswer) return null;
+  const [source, destination] = await Promise.all([getSession(job.sourceSessionId), getSession(job.inputId)]);
+  if (!source || !destination || source.conversationId === job.sourceConversationId ||
+      !source.chatIds.includes(job.sourceConversationId) ||
+      !Number.isSafeInteger(source.retiredChatAt?.[job.sourceConversationId]) ||
+      (source.retiredChatAt?.[job.sourceConversationId] ?? 0) < job.acceptedAt ||
+      (source.projectId ?? null) !== job.projectId ||
+      destination.conversationId !== job.firstAnswer.conversationId || !destination.archivedAt ||
+      (destination.projectId ?? null) !== job.projectId) return null;
+  return {
+    destinationSessionId: job.inputId, destinationConversationId: destination.conversationId,
+    title: destination.title.slice(0, 120), stage: job.stage, canDiscard: true,
+    sourceConversationId: job.sourceConversationId, destinationArchived: true
+  };
+}
+
+/** CEO abandonment is narrower than stale-unproven closure: B must have a
+ * durable first-answer proof, B must already be archived, and A's original
+ * conversation must be durably retired. It never cancels/deletes B or moves a seat. */
+export function discardAnsweredResumeNewChatRescue(sourceSessionId: string,
+  expected: ResumeNewChatRescueInfo, proof: symbol): Promise<boolean> {
   return serialize(async () => {
+    const { ANSWERED_RESCUE_DISCARD_NATIVE_PROOF } = await import('./resume-seat-transfer-proof.js');
+    if (proof !== ANSWERED_RESCUE_DISCARD_NATIVE_PROOF) return false;
     const job = (await load()).find(row => row.sourceSessionId === sourceSessionId && !rescueDone(row));
+    if (!job) return false;
+    const current = await answeredRescueDiscardSnapshot(job);
+    if (!current || JSON.stringify(current) !== JSON.stringify(expected)) return false;
+    const previous = { stage: job.stage, discardedAt: job.discardedAt, discardedBy: job.discardedBy };
+    job.stage = 'discarded-by-ceo';
+    job.discardedAt = Date.now();
+    job.discardedBy = 'ceo';
+    try { await persist(); }
+    catch (error) {
+      job.stage = previous.stage;
+      if (previous.discardedAt === undefined) delete job.discardedAt; else job.discardedAt = previous.discardedAt;
+      if (previous.discardedBy === undefined) delete job.discardedBy; else job.discardedBy = previous.discardedBy;
+      throw error;
+    }
+    logInfo(`CEO descartou acompanhamento do rescue respondido ${job.failedToken.slice(0, 12)}; A ${sourceSessionId}, B ${job.inputId}; histórico e vínculos preservados`);
+    return true;
+  });
+}
+
+export function resumeNewChatRescueInfo(sourceSessionId: string): Promise<ResumeNewChatRescueInfo | null> {
+  return serialize(async () => {
+    const jobs = await load();
+    await retireRescuesSupersededByContinuation(jobs, sourceSessionId);
+    const job = jobs.find(row => row.sourceSessionId === sourceSessionId && !rescueDone(row));
     if (!job) return null;
     const next = await getSession(job.inputId).catch(() => null);
+    const discard = await answeredRescueDiscardSnapshot(job);
     return { destinationSessionId: job.inputId, destinationConversationId: next?.conversationId ?? null,
-      title: next?.title ?? job.title, stage: job.stage };
+      title: next?.title ?? job.title, stage: job.stage, canDiscard: !!discard,
+      sourceConversationId: job.sourceConversationId, destinationArchived: !!next?.archivedAt };
   });
 }
 
@@ -337,11 +643,82 @@ export function prepareResumeSeatTransferUndo(token: string, inputId: string,
 
 /** Prevent a newer failed native ticket from replacing the saved handoff while
  * its one outbox-backed B is waiting for an answer or source archive. */
+async function retireRescuesSupersededByContinuation(jobs: Fallback[], sourceSessionId: string): Promise<void> {
+  // Only an admitted opening without a confirmed answer is a stale source
+  // admission fence. Answered/archive/undo stages carry separate first-answer
+  // and Company obligations which a newer continuation must not erase.
+  const pending = jobs.filter(job => job.sourceSessionId === sourceSessionId && job.stage === 'admitted');
+  if (!pending.length || !await getSession(sourceSessionId).catch(() => null)) return;
+  // A different *current* conversation is not by itself proof: a stale or
+  // uncommitted owner observation must never release an uncertain provider Send.
+  // Serialize this decision and the ledger fsync with rebindSession's session
+  // queue so that an intervening A<-C move cannot revive an admitted A.
+  await withSessionMutationFence(sourceSessionId, async source => {
+    if (!source.conversationId || !source.chatIds.includes(source.conversationId)) return;
+    const superseded = pending.filter(job => {
+      const edge = source.committedResumeHandoffBySource?.[job.sourceConversationId];
+      return source.conversationId !== job.sourceConversationId &&
+        source.chatIds.includes(job.sourceConversationId) &&
+        // A later B→C or unrelated A→B move cannot serve as proof for A's
+        // original continuation. The exact edge was fsynced with that rebind.
+        !!edge && source.chatIds.includes(edge.to) && edge.to !== job.sourceConversationId &&
+        source.retiredChatAt?.[job.sourceConversationId] === edge.retiredAt &&
+        Number.isSafeInteger(edge.retiredAt) && edge.retiredAt >= job.acceptedAt;
+    });
+    if (!superseded.length) return;
+    const previous = superseded.map(job => job.stage);
+    for (const job of superseded) job.stage = 'superseded-by-continuation';
+    try { await persist(); }
+    catch (error) {
+      superseded.forEach((job, index) => { job.stage = previous[index]!; });
+      throw error;
+    }
+    for (const job of superseded) logInfo(
+      `resume new-chat fallback: rescue ${job.failedToken.slice(0, 8)} superseded-by-continuation; old source is no longer current, no resend`);
+  });
+}
+
 export async function resumeNewChatSourceHasRescue(sourceSessionId: string): Promise<boolean> {
   return serialize(async () => {
     const jobs = await load();
+    await retireRescuesSupersededByContinuation(jobs, sourceSessionId);
     await releaseOrphanedReservations(jobs);
     await settleNativeSeatUndo(jobs);
+    for (const job of jobs) {
+      if (job.sourceSessionId !== sourceSessionId || rescueDone(job) ||
+          !['reserved', 'orphan-expired', 'admitted'].includes(job.stage)) continue;
+      // A newer completed source turn makes this old brief obsolete. This is
+      // enough to retire an opening only if its Send was never offered. Anything
+      // offered, sent, answered or ambiguous retains the existing CEO fence.
+      if (!await sourceAdvancedAfterHandoff(sourceSessionId, job.handoffId)) continue;
+      const source = await getSession(sourceSessionId);
+      const destination = await getSession(job.inputId);
+      if (!source || source.conversationId !== job.sourceConversationId ||
+          source.lastHandoffId !== job.handoffId || source.archivedAt ||
+          (source.projectId ?? null) !== job.projectId ||
+          (destination && (destination.conversationId || destination.archivedAt ||
+            (destination.projectId ?? null) !== job.projectId))) continue;
+      const input = (await listInputs()).find(row => row.id === job.inputId);
+      if (input) {
+        if (!destination || !await retireNeverOfferedRescueInput(job.inputId)) continue;
+      } else if (destination || (job.stage !== 'reserved' && job.stage !== 'orphan-expired')) {
+        // Missing rows may be pruned AFTER admission. Absence is not evidence
+        // of no provider Send; only a pre-admission reservation can use it.
+        continue;
+      }
+      // The old B now has no Send authority; retire its ledger fence even if A
+      // advanced again while the outbox fsync was pending. Leaving it open would
+      // strand future auto-compaction behind a delivery we already cancelled.
+      const previous = job.stage;
+      job.stage = 'superseded-unoffered';
+      try { await persist(); }
+      catch (error) {
+        // No in-memory permission to re-file until the supersession is durable.
+        job.stage = previous;
+        throw error;
+      }
+      logInfo(`resume new-chat fallback: retired never-offered obsolete rescue ${job.failedToken.slice(0, 8)} for ${sourceSessionId}; newer source work completed`);
+    }
     // An expired unadmitted reservation still owns its original failed ticket.
     // The live retry may reclaim its input ID; a new compaction must not
     // supersede that ticket in the gap between expiry and retry.
@@ -358,7 +735,7 @@ async function load(): Promise<Fallback[]> {
       (!job.firstAnswer || (typeof job.firstAnswer.conversationId === 'string' &&
         typeof job.firstAnswer.inputMessageId === 'string' &&
         typeof job.firstAnswer.answerMessageId === 'string')) &&
-      ['reserved', 'orphan-expired', 'admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready', 'restored'].includes(job.stage))
+      ['reserved', 'orphan-expired', 'admitted', 'answered', 'locally-archived', 'archived', 'restore-pending', 'undo-ready', 'restored', 'stale-unproven', 'superseded-unoffered', 'superseded-by-continuation', 'migrated-archived', 'discarded-by-ceo'].includes(job.stage))
       .slice(-128).map(job => job.stage === 'restored' && !rescueDone(job)
         ? { ...job, stage: 'undo-ready' as const } : job) : [];
   })();
@@ -456,12 +833,17 @@ export function startResumeNewChatFallback(sourceSessionId: string, sourceConver
     if (!sourceBrowserId || !/^[a-z0-9]{16,64}$/.test(sourceBrowserId)) return false;
     // Even an internal caller cannot introduce a guessed browser into the
     // durable outbox. The token→browserId must already have crossed fsync.
-    const verified = (await savedBrowserOrigins()).find(row => row.token === failedToken)?.browserId;
-    if (verified !== sourceBrowserId) return false;
+    const ownerSlot = await owningSlot(sourceSessionId);
+    const verified = (await savedBrowserOrigins()).find(row => row.token === failedToken);
+    if (!ownerSlot || !verified || verified.browserId !== sourceBrowserId ||
+        (verified.slot ?? 1) !== ownerSlot ||
+        !browserAllowedInSlot(ownerSlot, sourceBrowserId)) return false;
     const jobs = await load();
+    await retireRescuesSupersededByContinuation(jobs, sourceSessionId);
     await releaseOrphanedReservations(jobs);
     const existing = jobs.find(job => job.failedToken === failedToken);
     if (existing) {
+      if ((existing.sourceSlot ?? 1) !== ownerSlot || existing.sourceBrowserId !== sourceBrowserId) return false;
       if (existing.stage === 'orphan-expired') {
         // Retry this exact failed handoff, reusing the same input id. No third
         // marked ticket and no new provider-bound input identity are minted.
@@ -481,9 +863,11 @@ export function startResumeNewChatFallback(sourceSessionId: string, sourceConver
     if (!source || source.conversationId !== sourceConversationId || source.archivedAt ||
         source.lastHandoffId !== handoffId ||
         !(await recreationSourceQuiet(sourceSessionId, sourceConversationId, handoffId))) return false;
+    const nextId = inputId(failedToken);
+    if (!await prepareRescueSlot(sourceSessionId, nextId, ownerSlot)) return false;
     const job: Fallback = { sourceSessionId, sourceConversationId, handoffId, failedToken,
-      inputId: inputId(failedToken), projectId: source.projectId ?? null,
-      sourceBrowserId,
+      inputId: nextId, projectId: source.projectId ?? null,
+      sourceBrowserId, sourceSlot: ownerSlot,
       title: source.title.slice(0, 120), acceptedAt: Date.now(), stage: 'reserved' };
     jobs.push(job);
     await persist();
@@ -499,6 +883,11 @@ export async function resumeNewChatBrowserAllowed(inputId: string, browserId: st
   if (!job) return true;
   if (job.stage !== 'admitted' && job.stage !== 'answered') return false;
   if (!job.sourceBrowserId || job.sourceBrowserId !== browserId) return false;
+  const slot = await owningSlot(job.sourceSessionId);
+  const persisted = (await savedBrowserOrigins()).find(row => row.token === job.failedToken);
+  if (!slot || (job.sourceSlot ?? 1) !== slot ||
+      (persisted?.slot ?? 1) !== slot || persisted?.browserId !== browserId ||
+      !browserAllowedInSlot(slot, browserId)) return false;
   const source = await getSession(job.sourceSessionId);
   return !!source && source.conversationId === job.sourceConversationId &&
     source.lastHandoffId === job.handoffId && !source.archivedAt &&
@@ -523,7 +912,7 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
     const jobs = await load();
     await settleNativeSeatUndo(jobs);
     for (const job of jobs) {
-      if (job.seatUndoAuthorizedAt || job.stage === 'reserved' || job.stage === 'restored' || job.stage === 'undo-ready' ||
+      if (job.seatUndoAuthorizedAt || job.stage === 'reserved' || rescueDone(job) || job.stage === 'undo-ready' ||
           (sessionId && sessionId !== job.inputId && sessionId !== job.sourceSessionId)) continue;
       const archiveKey = `resume:${job.failedToken}`;
       const restoreKey = `${archiveKey}:restore`;
@@ -602,10 +991,16 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
         const current = await getSession(job.inputId);
         if (current?.conversationId !== firstConversationId || current.archivedAt ||
             current.projectId !== job.projectId) continue;
+        const previousStage = job.stage;
         job.firstAnswer = { conversationId: firstConversationId,
           inputMessageId: row.messageId, answerMessageId: answer.messageId };
         if (job.stage === 'admitted') job.stage = 'answered';
-        await persist();
+        try { await persist(); }
+        catch (error) {
+          delete job.firstAnswer;
+          job.stage = previousStage;
+          throw error;
+        }
       }
       const source = await getSession(job.sourceSessionId);
       if (!source || source.conversationId !== job.sourceConversationId ||
@@ -656,7 +1051,7 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
         continue;
       }
       if (job.stage === 'locally-archived') continue;
-      if (
+      if (await (await import('./migrated-archive.js')).migratedArchiveSourceInFlight(job.sourceSessionId) ||
           !(await recreationSourceQuiet(job.sourceSessionId, job.sourceConversationId, job.handoffId))) continue;
       try {
         const archived = await archiveAnsweredResumeSourceLocally(job.sourceSessionId, {
@@ -679,7 +1074,13 @@ export function reconcileResumeNewChatFallback(sessionId?: string, conversationI
         await ensureProviderArchive();
         logInfo(`resume new-chat fallback: source ${job.sourceSessionId} locally archived after new chat ${job.inputId} answered; provider ACK ${providerArchiveConfirmed(job.sourceConversationId, `resume:${job.failedToken}`) ? 'confirmed' : 'pending'}`);
       } catch (error) {
-        logWarn(`resume new-chat fallback: archive deferred for ${job.sourceSessionId}: ${String(error)}`);
+        const reason = error instanceof Error ? error.message : String(error);
+        const previous = archiveDeferrals.get(job.sourceSessionId);
+        if (!previous || previous.reason !== reason || Date.now() - previous.at >= ARCHIVE_DEFERRAL_NOTICE_MS) {
+          logWarn(`resume new-chat fallback: archive deferred for ${job.sourceSessionId}: ${reason}`);
+          archiveDeferrals.set(job.sourceSessionId, { reason, at: Date.now() });
+          if (archiveDeferrals.size > 128) archiveDeferrals.delete(archiveDeferrals.keys().next().value!);
+        }
       }
     }
   });
@@ -705,6 +1106,8 @@ export function resetResumeNewChatFallbackForTests(): void {
   if (monitor) clearInterval(monitor);
   unwatchSource?.(); unwatchSource = null;
   monitor = null;
+  lastStaleProofReviewAt = 0;
   ledger = null; loading = null; writes = Promise.resolve(); originBindings = null;
   companyArchiveNotices.clear();
+  archiveDeferrals.clear();
 }

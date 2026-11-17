@@ -15,6 +15,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AssetRef, FileChange, RunningToolActivity, ToolOutcome } from '../../shared/session.js';
 import type { OutputPublication, ProcessCompletion } from '../codex/unified-exec.js';
+import type { ChatSlot } from '../../shared/slots.js';
+
+/** Internal-only MCP authority. Neither tool schemas nor model arguments can populate it.
+ * Until the native bridge supplies a verified binding, its fields stay null; a
+ * configured secondary slot must never inherit the legacy slot-1 authority. */
+export interface McpSlotIdentity {
+  readonly slot: ChatSlot | null;
+  readonly bindingId: string | null;
+  readonly bindingEpoch: number | null;
+  readonly endpoint: string | null;
+}
 
 export interface CallEvidence {
   processCompletion?: Promise<ProcessCompletion>;
@@ -78,6 +89,13 @@ export interface CallCaller {
 }
 
 export interface CallContext {
+  /** Frozen only at final tool-entry admission. Nested calls inherit it; a
+   * durable Slot move invalidates plugin effects under the previous revision. */
+  slotAuthorityRevision?: number;
+  /** Native in-process API/CLI provenance; not part of any model tool schema. */
+  localOrigin?: boolean;
+  /** Frozen endpoint/native provenance, inherited unchanged by functions.exec children. */
+  slotIdentity?: Readonly<McpSlotIdentity>;
   /** Presentation witness captured at admission; never consumed by caller/permission routing. */
   recordingContext?: import('../session/recorder.js').RecordingContext | null;
   /** Result publication belongs to the transport, not to the generation-wide request ID. */

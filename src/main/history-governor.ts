@@ -11,6 +11,7 @@
  * server's own wait, and counters for diagnostics. Clock and randomness are injected for tests.
  */
 import { recordHistoryTelemetry } from './history-telemetry.js';
+import type { ChatSlot } from '../shared/slots.js';
 
 export type RecoveryPriority = 'coo' | 'cto' | 'employee' | 'worker';
 export const PRIORITY_RANK: Record<RecoveryPriority, number> = { coo: 0, cto: 1, employee: 2, worker: 3 };
@@ -24,6 +25,8 @@ export interface GovernorOptions {
   refillMs?: number;
   /** A read that never reported back stops holding the chat's single flight after this long. */
   flightTtlMs?: number;
+  /** Internal owner of telemetry for a per-slot child governor. */
+  slot?: ChatSlot;
 }
 
 export type Admission =
@@ -55,6 +58,11 @@ export class HistoryReadGovernor {
   private readonly capacity: number;
   private readonly refillMs: number;
   private readonly flightTtlMs: number;
+  private readonly slot: ChatSlot;
+  /** Slot 1 is this object: its original capacity 2 / refill 20s is untouched. */
+  private readonly otherSlots = new Map<2 | 3, HistoryReadGovernor>();
+  private readonly minuteReads = new Map<ChatSlot, number[]>();
+  private readonly activeGlobal = new Map<string, number>();
   private tokens: number;
   private refilledAt: number;
   private readonly holds = new Map<string, Streak>();
@@ -71,6 +79,7 @@ export class HistoryReadGovernor {
     this.capacity = Math.max(1, options.capacity ?? 2);
     this.refillMs = Math.max(1, options.refillMs ?? 20_000);
     this.flightTtlMs = Math.max(1_000, options.flightTtlMs ?? 90_000);
+    this.slot = options.slot ?? 1;
     this.tokens = this.capacity;
     this.refilledAt = this.now();
   }
@@ -96,7 +105,9 @@ export class HistoryReadGovernor {
    * Returns the hold actually applied: never shorter than the server's wait, longer for each
    * limit that came back after its wait, jittered, and spread away from other chats' holds.
    */
-  noteLimited(conversationId: string, observed: { retryAt?: number | null; at?: number } = {}): number {
+  noteLimited(conversationId: string, observed: { retryAt?: number | null; at?: number } = {},
+    slot: ChatSlot = this.slot): number {
+    if (this.slot === 1 && slot !== 1) return this.child(slot).noteLimited(conversationId, observed);
     const now = observed.at ?? this.now();
     const prior = this.holds.get(conversationId);
     let strikes = 0;
@@ -122,8 +133,8 @@ export class HistoryReadGovernor {
     this.holds.set(conversationId, { strikes, until: Math.max(until, prior && strikes === prior.strikes ? prior.until : 0), lastAt: now });
     this.stats.limited++;
     if (again) this.stats.limitedAgain++;
-    recordHistoryTelemetry('governor-limited', { at: now, conversationId });
-    if (again) recordHistoryTelemetry('governor-limited-again', { at: now, conversationId });
+    recordHistoryTelemetry('governor-limited', { at: now, conversationId, slot: this.slot });
+    if (again) recordHistoryTelemetry('governor-limited-again', { at: now, conversationId, slot: this.slot });
     return this.holds.get(conversationId)!.until;
   }
 
@@ -138,10 +149,11 @@ export class HistoryReadGovernor {
   }
 
   /** The chat read its history fine: the episode is over. */
-  noteRecovered(conversationId: string): void {
+  noteRecovered(conversationId: string, slot: ChatSlot = this.slot): void {
+    if (this.slot === 1 && slot !== 1) { this.child(slot).noteRecovered(conversationId); return; }
     if (this.holds.delete(conversationId)) {
       this.stats.recovered++;
-      recordHistoryTelemetry('governor-recovered', { at: this.now(), conversationId });
+      recordHistoryTelemetry('governor-recovered', { at: this.now(), conversationId, slot: this.slot });
     }
     this.flights.delete(conversationId);
   }
@@ -150,6 +162,10 @@ export class HistoryReadGovernor {
   forget(conversationId: string): void {
     this.holds.delete(conversationId);
     this.flights.delete(conversationId);
+    if (this.slot === 1) {
+      for (const governor of this.otherSlots.values()) governor.forget(conversationId);
+      for (const key of this.activeGlobal.keys()) if (key.endsWith(':' + conversationId)) this.activeGlobal.delete(key);
+    }
   }
 
   /**
@@ -157,42 +173,114 @@ export class HistoryReadGovernor {
    * from an earlier limit, and the shared token bucket all apply. A granted admission must be
    * released (the token is spent either way: a read that fails still cost the server).
    */
-  admit(conversationId: string): Admission {
+  admit(conversationId: string, slot: ChatSlot = 1, perMinute?: number): Admission {
+    if (this.slot === 1 && slot !== 1) {
+      return this.slotAdmission(this.child(slot), conversationId, slot, perMinute);
+    }
+    if (this.slot === 1 && (perMinute !== undefined || this.otherSlots.size > 0))
+      return this.slotAdmission(this, conversationId, 1, perMinute);
+    return this.admitLegacy(conversationId);
+  }
+
+  private child(slot: 2 | 3): HistoryReadGovernor {
+    let child = this.otherSlots.get(slot);
+    if (!child) {
+      child = new HistoryReadGovernor({ now: this.now, random: this.random, capacity: this.capacity,
+        refillMs: this.refillMs, flightTtlMs: this.flightTtlMs, slot });
+      this.otherSlots.set(slot, child);
+    }
+    return child;
+  }
+
+  private slotAdmission(child: HistoryReadGovernor, conversationId: string, slot: ChatSlot, perMinute?: number): Admission {
+    const now = this.now();
+    // Explicit per-slot rolling budget does not refill the legacy token bucket;
+    // it is a separate ceiling. No account identity is inferred from slot.
+    const budget = perMinute === undefined ? 120 : Math.max(1, Math.floor(perMinute));
+    const recent = (this.minuteReads.get(slot) ?? []).filter(at => at > now - 60_000 && at <= now);
+    this.minuteReads.set(slot, recent);
+    if (recent.length >= budget) {
+      child.stats.deniedBucket++;
+      recordHistoryTelemetry('governor-denied-bucket', { at: now, conversationId, slot });
+      return { ok: false, retryAt: recent[0]! + 60_000, reason: 'bucket' };
+    }
+    for (const [key, at] of this.activeGlobal) if (now - at >= this.flightTtlMs) this.activeGlobal.delete(key);
+    const earlierLegacyStarts = this.slot === 1 ? [...this.flights].filter(([id, at]) =>
+      now >= at && now - at < this.flightTtlMs && !this.activeGlobal.has('1:' + id))
+      .map(([, at]) => at) : [];
+    // Retain the old slot-1 behavior until multiple slots are used; in multi-slot
+    // mode never multiply the number of concurrently running history reads.
+    if (this.activeGlobal.size + earlierLegacyStarts.length >= this.capacity) {
+      child.stats.deniedInFlight++;
+      recordHistoryTelemetry('governor-denied-in-flight', { at: now, conversationId, slot });
+      return { ok: false, retryAt: Math.min(...this.activeGlobal.values(),
+        ...earlierLegacyStarts) + this.flightTtlMs, reason: 'in-flight' };
+    }
+    const admitted = child.admitLegacy(conversationId);
+    if (!admitted.ok) return admitted;
+    recent.push(now);
+    const key = slot + ':' + conversationId;
+    this.activeGlobal.set(key, now);
+    return { ok: true, release: () => {
+      admitted.release();
+      if (this.activeGlobal.get(key) === now) this.activeGlobal.delete(key);
+    } };
+  }
+
+  private admitLegacy(conversationId: string): Admission {
     const now = this.now();
     this.refill(now);
     const hold = this.holdUntil(conversationId, now);
     if (hold !== null) {
       this.stats.deniedHold++;
-      recordHistoryTelemetry('governor-denied-hold', { at: now, conversationId });
+      recordHistoryTelemetry('governor-denied-hold', { at: now, conversationId, slot: this.slot });
       return { ok: false, retryAt: hold, reason: 'hold' };
     }
     const started = this.flights.get(conversationId);
     if (started !== undefined && now - started < this.flightTtlMs) {
       this.stats.deniedInFlight++;
-      recordHistoryTelemetry('governor-denied-in-flight', { at: now, conversationId });
+      recordHistoryTelemetry('governor-denied-in-flight', { at: now, conversationId, slot: this.slot });
       return { ok: false, retryAt: started + this.flightTtlMs, reason: 'in-flight' };
     }
     if (this.tokens < 1) {
       this.stats.deniedBucket++;
-      recordHistoryTelemetry('governor-denied-bucket', { at: now, conversationId });
+      recordHistoryTelemetry('governor-denied-bucket', { at: now, conversationId, slot: this.slot });
       return { ok: false, retryAt: this.refilledAt + this.refillMs, reason: 'bucket' };
     }
     this.tokens -= 1;
     this.flights.set(conversationId, now);
     this.stats.admitted++;
-    recordHistoryTelemetry('governor-admitted', { at: now, conversationId });
+    recordHistoryTelemetry('governor-admitted', { at: now, conversationId, slot: this.slot });
     let released = false;
     return { ok: true, release: () => { if (!released) { released = true; if (this.flights.get(conversationId) === now) this.flights.delete(conversationId); } } };
   }
 
   counters(): GovernorCounters {
-    return { ...this.stats, tracked: this.holds.size };
+    if (this.slot !== 1 || this.otherSlots.size === 0) return { ...this.stats, tracked: this.holds.size };
+    const totals = { ...this.stats, tracked: this.holds.size };
+    for (const governor of this.otherSlots.values()) {
+      const counters = governor.counters();
+      for (const key of Object.keys(totals) as (keyof GovernorCounters)[]) totals[key] += counters[key];
+    }
+    return totals;
+  }
+
+  /** Independent admissions, globally aggregated only by counters(). */
+  countersBySlot(): Record<ChatSlot, GovernorCounters> {
+    const own = { ...this.stats, tracked: this.holds.size };
+    const zero = (): GovernorCounters => ({ admitted: 0, deniedHold: 0, deniedInFlight: 0,
+      deniedBucket: 0, limited: 0, limitedAgain: 0, recovered: 0, tracked: 0 });
+    return { 1: own, 2: this.otherSlots.get(2)?.counters() ?? zero(),
+      3: this.otherSlots.get(3)?.counters() ?? zero() };
   }
 
   resetForTests(): void {
     this.holds.clear(); this.flights.clear();
     Object.keys(this.stats).forEach(key => { (this.stats as Record<string, number>)[key] = 0; });
     this.tokens = this.capacity; this.refilledAt = this.now();
+    this.otherSlots.clear();
+    this.minuteReads.clear();
+    this.activeGlobal.clear();
   }
 }
 

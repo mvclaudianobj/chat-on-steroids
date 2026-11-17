@@ -3,7 +3,7 @@ import { requireMarkspanelAccess } from '../markspanel-ipc-guard.js';
 import { BrowserWindow, dialog } from 'electron';
 import { requireMarksFeature } from '../platform.js';
 import { z } from 'zod';
-import { listRemoteHosts, listRemovedHosts, restoreRemoteHost, saveRemoteHostWithPassword, installMasterKeyFromVault, deleteRemoteHost, previewRemoteTargets, remoteHostByName, executeRemoteHost, hostKeyCandidate, trustHostKeys, installMasterKeyWithPassword, unlockMasterKeyFromVault, type HostProfile } from './hosts.js';
+import { listRemoteHosts, listRemovedHosts, restoreRemoteHost, saveRemoteHostWithPassword, installMasterKeyFromVault, deleteRemoteHost, previewRemoteTargets, remoteHostByName, executeRemoteHost, hostKeyCandidate, trustHostKeys, installMasterKeyWithPassword, unlockMasterKeyFromVault, cancelRemoteHostOperation, onRemoteHostOperation, endpointHost, hostAttemptOrder, assertPeerHostKey, type HostProfile } from './hosts.js';
 import { remoteApprovals, decideRemoteApproval, onRemoteApprovalsChanged } from './approval.js';
 import { addRemoteProject, listProjects } from '../projects.js';
 import { listVault, vaultStatus } from '../marks-vault.js';
@@ -13,10 +13,16 @@ import { remoteModeView, setChatRemoteMode } from './mode.js';
 import { prepareMasterKeyPair } from './master-key.js';
 import { RESERVED_HOST_NAME_MESSAGE } from '../../shared/remote-host-names.js';
 import { onRemoteCredentialNeeded, answerRemoteCredential, onRemoteMasterKeyNeeded, answerRemoteMasterKey } from './credential-prompt.js';
+import { logWarn } from '../logger.js';
 
 let preview: HostProfile[] | null = null;
 const fingerprints = new Map<string, { fingerprint: string; keys: string }>();
 export function registerRemoteHostsIpc(getWindow: () => BrowserWindow | null): void {
+  onRemoteHostOperation(event => {
+    const window = getWindow();
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+      window.webContents.send('remoteHosts:operation', event);
+  });
   onRemoteCredentialNeeded(request => {
     const window = getWindow();
     if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
@@ -39,12 +45,20 @@ export function registerRemoteHostsIpc(getWindow: () => BrowserWindow | null): v
     }
     catch (error) {
       const reason = error instanceof Error ? error.message : '';
+      // Only fixed, non-secret classifications may cross IPC or enter logs.
+      const category = /SSH host key changed|Alternate SSH host key differs/i.test(reason) ? 'SSH host key mismatch' :
+        /Both host addresses require SSH fingerprint trust|This server is not trusted/i.test(reason) ? 'SSH host address not trusted' :
+          /timed out|did not answer in time/i.test(reason) ? 'Remote operation timed out' :
+            /cancelled|revoked/i.test(reason) ? 'Remote operation cancelled' :
+              /Permission denied|did not accept your SSH key|refused the server password/i.test(reason) ? 'SSH authentication rejected' :
+                'Remote operation failed. Check the host, SSH trust and key.';
+      logWarn(`remote-host ${action} failed: ${category}`);
       return { ok: false, error: [RESERVED_HOST_NAME_MESSAGE, 'Host name already exists', 'Remote host not found',
         'Host name or identity already exists', 'Removed host is no longer available for recovery',
         'Restored host identity must match its original address',
         'Restore the removed host identity before creating this endpoint',
         'Restore the removed host identity before importing this endpoint', 'Ambiguous remote host name'].includes(reason)
-        ? reason : 'Remote operation failed. Check the host, SSH trust and key.' };
+        ? reason : category };
     }
   });
   const name = z.object({ name: z.string().min(1).max(80) }).strict();
@@ -77,7 +91,9 @@ export function registerRemoteHostsIpc(getWindow: () => BrowserWindow | null): v
     return answerRemoteMasterKey(answer.id, answer);
   });
   register('save', async raw => {
-    const parsed = z.object({ name: z.string(), type: z.string(), host: z.string(), port: z.number(), user: z.string(), id: z.string().optional(), password: z.string().optional() }).strict().parse(raw);
+    const parsed = z.object({ name: z.string(), type: z.string(), host: z.string(), port: z.number(), user: z.string(),
+      internalHost: z.string().optional(), preferredAddress: z.enum(['external', 'internal']).optional(),
+      id: z.string().optional(), password: z.string().optional() }).strict().parse(raw);
     const { password, ...profile } = parsed;
     return saveRemoteHostWithPassword(profile, password);
   });
@@ -89,36 +105,46 @@ export function registerRemoteHostsIpc(getWindow: () => BrowserWindow | null): v
     return executeRemoteHost(host, 'true');
   });
   register('install', async raw => {
-    const data = name.extend({ password: z.string().min(1).max(4096).optional(), remember: z.boolean().optional() }).strict().parse(raw);
+    const data = name.extend({ password: z.string().min(1).max(4096).optional(), remember: z.boolean().optional(), operationId: z.string().uuid() }).strict().parse(raw);
     const host = await remoteHostByName(data.name);
     requireMarkspanelAccess();
     if (data.password) {
       if (data.remember) await saveRemoteHostWithPassword(host, data.password);
       requireMarkspanelAccess();
-      await installMasterKeyWithPassword(host, data.password);
-    } else await installMasterKeyFromVault(host);
+      await installMasterKeyWithPassword(host, data.password, {}, data.operationId);
+    } else await installMasterKeyFromVault(host, data.operationId);
     return true;
+  });
+  register('cancel', async raw => {
+    const args = z.object({ operationId: z.string().uuid() }).strict().parse(raw);
+    requireMarkspanelAccess();
+    return cancelRemoteHostOperation(args.operationId);
   });
   register('unlock', async () => { await unlockMasterKeyFromVault(); return true; });
   register('prepareKey', async raw => {
     const args = z.object({ confirmed: z.literal(true), passphrase: z.string().max(1024).optional() }).strict().parse(raw);
     return prepareMasterKeyPair({ ...args, assertAuthorized: requireMarkspanelAccess });
   });
+  const addressRequest = name.extend({ address: z.enum(['external','internal']).optional() });
   register('fingerprint', async raw => {
-    const host = await remoteHostByName(name.parse(raw).name);
-    const candidate = await hostKeyCandidate(host);
+    const request = addressRequest.strict().parse(raw);
+    const host = await remoteHostByName(request.name);
+    const address = request.address ?? hostAttemptOrder(host)[0]!;
+    const candidate = await hostKeyCandidate(endpointHost(host, address));
     requireMarkspanelAccess();
-    fingerprints.delete(host.id);
-    if (!candidate.known) fingerprints.set(host.id, { fingerprint: candidate.fingerprint, keys: candidate.keys });
-    return { known: candidate.known, fingerprint: candidate.fingerprint };
+    fingerprints.delete(`${host.id}:${address}`);
+    if (!candidate.known) fingerprints.set(`${host.id}:${address}`, { fingerprint: candidate.fingerprint, keys: candidate.keys });
+    return { known: candidate.known, fingerprint: candidate.fingerprint, address };
   });
   register('trust', async raw => {
-    const data = name.extend({ fingerprint: z.string().min(1).max(4096) }).strict().parse(raw);
+    const data = addressRequest.extend({ fingerprint: z.string().min(1).max(4096) }).strict().parse(raw);
     const host = await remoteHostByName(data.name);
-    const offered = fingerprints.get(host.id); fingerprints.delete(host.id);
+    const address = data.address ?? hostAttemptOrder(host)[0]!;
+    const offered = fingerprints.get(`${host.id}:${address}`); fingerprints.delete(`${host.id}:${address}`);
     if (!offered || offered.fingerprint !== data.fingerprint) throw new Error('Fingerprint preview required');
-    const current = await hostKeyCandidate(host);
+    const current = await hostKeyCandidate(endpointHost(host, address));
     if (current.known || current.fingerprint !== offered.fingerprint || current.keys !== offered.keys) throw new Error('Host key changed');
+    await assertPeerHostKey(host, address, current.keys);
     requireMarkspanelAccess();
     await trustHostKeys(current.keys);
     return true;
@@ -128,7 +154,7 @@ export function registerRemoteHostsIpc(getWindow: () => BrowserWindow | null): v
     const host = await remoteHostByName(args.name);
     requireMarkspanelAccess();
     if (host.type !== 'ssh') throw new Error('Only SSH profiles can become projects');
-    return addRemoteProject(`${host.user}@${host.host}:${host.port}`, args.folder);
+    return addRemoteProject(`${host.user}@${host.host}:${host.port}`, args.folder, {}, {}, host.id);
   });
   register('preview', async () => {
     preview = null;

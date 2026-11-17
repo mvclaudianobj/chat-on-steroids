@@ -36,7 +36,7 @@ export interface WhatsAppDuplexDeps {
   send(sessionId: string, text: string): Promise<{ id: string; state: string }>;
   approvals(): DuplexApproval[];
   /** Page observation only; never proof of an actual host grant. */
-  approvalStatus?(conversationId: string, cardId: string): 'pending' | 'clicked' | 'dismissed' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | 'revoked' | null;
+  approvalStatus?(conversationId: string, cardId: string): 'pending' | 'clicked' | 'dismissed' | 'allowed' | 'waiting-second-step' | 'needs-ceo' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | 'revoked' | null;
   answer(conversationId: string, cardId: string, choice: 'allow' | 'deny'): { ok: true } | { ok: false; error: string };
   latest(sessionId: string): Promise<{ id: string; text: string; seq: number } | null>;
   completedSince?(sessionId: string, afterSeq: number): Promise<Array<{id:string; text:string; seq:number}>>;

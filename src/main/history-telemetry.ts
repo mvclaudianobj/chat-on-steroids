@@ -4,6 +4,7 @@
  * Conversation and browser ids stay in memory only so a diagnostics snapshot can count distinct
  * sources without publishing their identities.
  */
+import type { ChatSlot } from '../shared/slots.js';
 export type HistoryTelemetryKind =
   | 'governor-admitted'
   | 'governor-denied-hold'
@@ -13,9 +14,13 @@ export type HistoryTelemetryKind =
   | 'governor-limited-again'
   | 'governor-recovered'
   | 'provider-limit-observed'
-  | 'resume-opening-failed';
+  | 'resume-opening-failed'
+  | 'resume-abandoned';
 
 export interface HistoryTelemetryDetails {
+  slot?: ChatSlot;
+  /** Opaque in-memory idempotency key; never appears in snapshots or logs. */
+  eventKey?: string;
   at?: number;
   conversationId?: string | null;
   /** Random extension installation id. It does not identify a ChatGPT account. */
@@ -68,9 +73,12 @@ export interface HistoryTelemetrySnapshot {
   retainedEvents: number;
   droppedEvents: number;
   windows: HistoryTelemetryWindow[];
+  /** Breakdown of the same bounded observations; never an account or IP proof. */
+  bySlot?: Record<ChatSlot, HistoryTelemetryWindow[]>;
 }
 
 interface Event extends Required<Pick<HistoryTelemetryDetails, 'at'>> {
+  slot?: ChatSlot;
   kind: HistoryTelemetryKind;
   conversationId?: string;
   browserId?: string;
@@ -84,10 +92,35 @@ const MAX_EVENTS = 8192;
 const RETENTION_MS = 60 * 60_000;
 const events: Event[] = [];
 let droppedEvents = 0;
+const seenKeys = new Set<string>();
+const slotLifetime = new Map<ChatSlot, { limitWarnings: number; abandonedResumes: number }>();
+
+/** Source-of-truth operational totals. Admission totals come from the governor,
+ * not an overlapping routing-layer counter or second bucket. */
+export function slotHistoryOperationalTotals(): Record<ChatSlot, { limitWarnings: number; abandonedResumes: number }> {
+  const rows = Object.fromEntries(([1, 2, 3] as const).map(slot =>
+    [slot, { ...(slotLifetime.get(slot) ?? { limitWarnings: 0, abandonedResumes: 0 }) }]));
+  return rows as Record<ChatSlot, { limitWarnings: number; abandonedResumes: number }>;
+}
 
 export function recordHistoryTelemetry(kind: HistoryTelemetryKind, details: HistoryTelemetryDetails = {}): void {
+  if (details.eventKey && (kind === 'resume-abandoned' || kind === 'provider-limit-observed')) {
+    const key = kind + ':' + details.eventKey;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    if (seenKeys.size > 2000) seenKeys.delete(seenKeys.values().next().value!);
+  }
   const at = Number.isFinite(details.at) ? Number(details.at) : Date.now();
   const event: Event = { at, kind };
+  if (details.slot === 1 || details.slot === 2 || details.slot === 3) {
+    event.slot = details.slot;
+    if (kind === 'provider-limit-observed' || kind === 'resume-abandoned') {
+      const counts = slotLifetime.get(details.slot) ?? { limitWarnings: 0, abandonedResumes: 0 };
+      if (kind === 'provider-limit-observed') counts.limitWarnings++;
+      else counts.abandonedResumes++;
+      slotLifetime.set(details.slot, counts);
+    }
+  }
   if (typeof details.conversationId === 'string' && details.conversationId.length > 0 && details.conversationId.length <= 256)
     event.conversationId = details.conversationId;
   if (typeof details.browserId === 'string' && /^[a-z0-9]{16,64}$/i.test(details.browserId))
@@ -112,9 +145,10 @@ function prune(now: number): void {
 
 export function historyTelemetrySnapshot(now = Date.now()): HistoryTelemetrySnapshot {
   prune(now);
-  const windows = WINDOW_MINUTES.map(minutes => {
+  const summarize = (slot: ChatSlot | null) => WINDOW_MINUTES.map(minutes => {
     const floor = now - minutes * 60_000;
-    const rows = events.filter(event => event.at >= floor && event.at <= now);
+    const rows = events.filter(event => event.at >= floor && event.at <= now &&
+      (slot === null || event.slot === slot));
     const count = (kind: HistoryTelemetryKind) => rows.reduce((total, event) => total + Number(event.kind === kind), 0);
     const governorRows = rows.filter(event => event.kind.startsWith('governor-'));
     const providerRows = rows.filter(event => event.kind === 'provider-limit-observed');
@@ -163,11 +197,15 @@ export function historyTelemetrySnapshot(now = Date.now()): HistoryTelemetrySnap
       truncated: events.length >= MAX_EVENTS && events.some(event => event.at >= floor)
     };
   });
-  return { capacity: MAX_EVENTS, retainedEvents: events.length, droppedEvents, windows };
+  const windows = summarize(null);
+  return { capacity: MAX_EVENTS, retainedEvents: events.length, droppedEvents, windows,
+    bySlot: { 1: summarize(1), 2: summarize(2), 3: summarize(3) } };
 }
 
 /** Test-only reset. Production owners never clear measurement history. */
 export function resetHistoryTelemetryForTests(): void {
   events.length = 0;
   droppedEvents = 0;
+  seenKeys.clear();
+  slotLifetime.clear();
 }
