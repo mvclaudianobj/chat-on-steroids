@@ -6750,5 +6750,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Daha sonra Compact & Resume, A’nın mevcut konuşmasından yeni bir devam oluşturabilir.",
   "Discard rescue (CEO confirms)": "Kurtarmayı sil (CEO onayı)",
   "Chat Marks — rescue discard declined": "Chat Marks — kurtarma silinemedi",
-  "Could not discard the answered rescue.": "Yanıtlanmış kurtarma silinemedi."
+  "Could not discard the answered rescue.": "Yanıtlanmış kurtarma silinemedi.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Üç hesap yuvası, denetlenebilir onaylar ve Linux masaüstü denetimi.",
+  "Use three isolated account slots": "Üç yalıtılmış hesap yuvası kullanın",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "2. ve 3. yuvalar ayrı tarayıcı profilleri kullanır ve bağımsız yeniden bağlanır. Varsayılan olarak kapalıdır ve 1. yuvanın kimlik bilgilerini asla kullanmaz.",
+  "Review approvals in one place": "Onayları tek yerde inceleyin",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Onay kartlarının tamamını görün. Yeniden başlatılana kadar tümünü onaylamak yerel onay gerektirir; her karar denetlenir ve kapsamı sınırlıdır.",
+  "Control the Linux desktop": "Linux masaüstünü denetleyin",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "X11 üzerinde /controlar-maquina, sohbet başına fare ve klavye işlemlerini güncel ekran görüntüleri ve acil durdurmayla sağlar. Yalnızca Linux’ta doğrulandı.",
+  "Keep chats and resumes safe": "Sohbetleri ve devamları koruyun",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume isteği korur ve gönderim kanıtı ister. Boşta sekmeler ve önbellekler site verileri silinmeden temizlenir."
 }

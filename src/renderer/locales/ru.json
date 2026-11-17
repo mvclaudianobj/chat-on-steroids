@@ -6924,5 +6924,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Позже Compact & Resume сможет создать новое продолжение из текущей беседы A.",
   "Discard rescue (CEO confirms)": "Удалить восстановление (подтверждение CEO)",
   "Chat Marks — rescue discard declined": "Chat Marks — отказ в удалении восстановления",
-  "Could not discard the answered rescue.": "Не удалось удалить подтверждённое восстановление."
+  "Could not discard the answered rescue.": "Не удалось удалить подтверждённое восстановление.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Три слота учётных записей, проверяемые подтверждения и управление рабочим столом Linux.",
+  "Use three isolated account slots": "Используйте три изолированных слота",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Слоты 2 и 3 используют отдельные профили браузера и подключаются независимо. Изначально они выключены и никогда не используют учётные данные слота 1.",
+  "Review approvals in one place": "Проверяйте подтверждения в одном месте",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Просматривайте полные карточки. Подтверждение всех действий до перезапуска требует системного подтверждения; каждое решение записывается и ограничено областью действия.",
+  "Control the Linux desktop": "Управляйте рабочим столом Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "В X11 команда /controlar-maquina разрешает действия мышью и клавиатурой для конкретного чата, с новыми снимками экрана и аварийной остановкой. Проверено только в Linux.",
+  "Keep chats and resumes safe": "Защитите чаты и продолжение",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume сохраняет задачу и требует доказательство отправки. Неактивные вкладки и кэш очищаются без удаления данных сайтов."
 }

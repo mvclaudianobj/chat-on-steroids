@@ -6663,5 +6663,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "後で Compact & Resume を実行すると、A の現在の会話から新しい継続を作成できます。",
   "Discard rescue (CEO confirms)": "レスキューを破棄（CEO が確認）",
   "Chat Marks — rescue discard declined": "Chat Marks — レスキューの破棄を拒否",
-  "Could not discard the answered rescue.": "応答済みレスキューを破棄できませんでした。"
+  "Could not discard the answered rescue.": "応答済みレスキューを破棄できませんでした。",
+  "Three account slots, audited approvals, and Linux desktop control.": "3つのアカウントスロット、監査可能な承認、Linuxデスクトップ操作。",
+  "Use three isolated account slots": "3つの独立したアカウントスロット",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "スロット2と3は別々のブラウザープロファイルを使い、個別に再接続します。初期状態では無効で、スロット1の認証情報を引き継ぎません。",
+  "Review approvals in one place": "承認を1か所で確認",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "承認カード全体を確認できます。「再起動まで一括承認」にはネイティブ確認が必要で、決定はすべて記録され範囲も限定されます。",
+  "Control the Linux desktop": "Linuxデスクトップを操作",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "X11では /controlar-maquina によりチャット単位でマウスとキーボードを操作し、最新の画面を確認できます。緊急停止にも対応。Linuxのみで検証済みです。",
+  "Keep chats and resumes safe": "チャットと再開を保護",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume は依頼内容を保持し、送信の証拠を要求します。サイトデータを消さずにアイドル状態のタブとキャッシュを整理します。"
 }

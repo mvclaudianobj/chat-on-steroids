@@ -6837,5 +6837,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Um Compact & Resume posterior poderá criar uma nova continuação a partir da conversa atual de A.",
   "Discard rescue (CEO confirms)": "Descartar retoma (confirmação do CEO)",
   "Chat Marks — rescue discard declined": "Chat Marks — rejeição do descarte da retoma",
-  "Could not discard the answered rescue.": "Não foi possível descartar a retoma respondida."
+  "Could not discard the answered rescue.": "Não foi possível descartar a retoma respondida.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Três slots de conta, aprovações auditadas e controlo do ambiente de trabalho Linux.",
+  "Use three isolated account slots": "Use três slots de conta isolados",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Os slots 2 e 3 usam perfis de navegador separados e voltam a ligar-se de forma independente. Começam desligados e nunca reutilizam as credenciais do slot 1.",
+  "Review approvals in one place": "Reveja aprovações num só local",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Consulte os cartões completos. Aprovar tudo até reiniciar exige confirmação nativa; cada decisão permanece auditada e limitada ao seu âmbito.",
+  "Control the Linux desktop": "Controle o ambiente de trabalho Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "No X11, /controlar-maquina permite ações de rato e teclado por chat, com capturas recentes e paragem de emergência. Verificado apenas em Linux.",
+  "Keep chats and resumes safe": "Proteja conversas e retomas",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume preserva o pedido e exige prova de envio. Separadores inativos e caches são limpos sem apagar o armazenamento dos sites."
 }

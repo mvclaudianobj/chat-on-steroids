@@ -6663,5 +6663,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "之后可以通过 Compact & Resume 从 A 的当前对话创建新的后续会话。",
   "Discard rescue (CEO confirms)": "丢弃恢复任务（CEO 确认）",
   "Chat Marks — rescue discard declined": "Chat Marks — 拒绝丢弃恢复任务",
-  "Could not discard the answered rescue.": "无法丢弃已收到回复的恢复任务。"
+  "Could not discard the answered rescue.": "无法丢弃已收到回复的恢复任务。",
+  "Three account slots, audited approvals, and Linux desktop control.": "三个账户槽位、可审计的批准和 Linux 桌面控制。",
+  "Use three isolated account slots": "使用三个相互隔离的账户槽位",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "槽位 2 和 3 使用独立浏览器配置并分别重新连接。它们默认关闭，绝不会借用槽位 1 的凭据。",
+  "Review approvals in one place": "在一处查看批准",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "查看完整的批准卡片。“批准全部直到重启”需要系统原生确认；每项决定都会记录并限制适用范围。",
+  "Control the Linux desktop": "控制 Linux 桌面",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "在 X11 上，/controlar-maquina 可按聊天执行鼠标和键盘操作，并使用最新截图和紧急停止。仅在 Linux 上验证。",
+  "Keep chats and resumes safe": "保护聊天和续接",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume 会保留任务并要求发送凭据。清理空闲标签页和缓存时不会清除网站存储。"
 }

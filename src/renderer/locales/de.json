@@ -6750,5 +6750,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Ein späteres Compact & Resume kann eine neue Fortsetzung aus dem aktuellen Chat A erstellen.",
   "Discard rescue (CEO confirms)": "Rescue verwerfen (vom CEO bestätigt)",
   "Chat Marks — rescue discard declined": "Chat Marks — Rescue konnte nicht verworfen werden",
-  "Could not discard the answered rescue.": "Der beantwortete Rescue konnte nicht verworfen werden."
+  "Could not discard the answered rescue.": "Der beantwortete Rescue konnte nicht verworfen werden.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Drei Kontoslots, geprüfte Freigaben und Linux-Desktopsteuerung.",
+  "Use three isolated account slots": "Drei getrennte Kontoslots verwenden",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Slots 2 und 3 verwenden getrennte Browserprofile und verbinden sich unabhängig neu. Sie sind standardmäßig aus und übernehmen niemals Zugangsdaten von Slot 1.",
+  "Review approvals in one place": "Freigaben an einem Ort prüfen",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Sieh vollständige Freigabekarten. Alle bis zum Neustart freizugeben erfordert eine native Bestätigung; jede Entscheidung bleibt protokolliert und eingeschränkt.",
+  "Control the Linux desktop": "Linux-Desktop steuern",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "Unter X11 ermöglicht /controlar-maquina chatgebundene Maus- und Tastatureingaben mit frischen Bildschirmbildern und Not-Aus. Nur unter Linux verifiziert.",
+  "Keep chats and resumes safe": "Chats und Fortsetzungen schützen",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume bewahrt den Auftrag und verlangt einen Versandnachweis. Inaktive Tabs und Caches werden bereinigt, ohne Website-Speicher zu löschen."
 }

@@ -6837,5 +6837,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Un Compact & Resume posterior puede crear una nueva continuación desde la conversación actual de A.",
   "Discard rescue (CEO confirms)": "Descartar rescate (confirmación del CEO)",
   "Chat Marks — rescue discard declined": "Chat Marks — no se pudo descartar el rescate",
-  "Could not discard the answered rescue.": "No se pudo descartar el rescate respondido."
+  "Could not discard the answered rescue.": "No se pudo descartar el rescate respondido.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Tres espacios de cuenta, aprobaciones auditadas y control del escritorio Linux.",
+  "Use three isolated account slots": "Usa tres espacios de cuenta aislados",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Los espacios 2 y 3 usan perfiles de navegador separados y se reconectan por separado. Empiezan desactivados y nunca toman credenciales del espacio 1.",
+  "Review approvals in one place": "Revisa las aprobaciones en un solo lugar",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Consulta las tarjetas completas. Aprobar todo hasta reiniciar requiere confirmación nativa; cada decisión queda auditada y limitada a su alcance.",
+  "Control the Linux desktop": "Controla el escritorio Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "En X11, /controlar-maquina permite acciones de ratón y teclado por chat, con capturas recientes y parada de emergencia. Verificado solo en Linux.",
+  "Keep chats and resumes safe": "Protege chats y continuaciones",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume conserva el encargo y exige prueba de envío. Se limpian pestañas inactivas y cachés sin borrar el almacenamiento del sitio."
 }

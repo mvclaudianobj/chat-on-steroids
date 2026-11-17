@@ -6837,5 +6837,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Um Compact & Resume posterior poderá criar uma nova continuação a partir da conversa atual de A.",
   "Discard rescue (CEO confirms)": "Descartar retomada (confirmação do CEO)",
   "Chat Marks — rescue discard declined": "Chat Marks — descarte da retomada recusado",
-  "Could not discard the answered rescue.": "Não foi possível descartar a retomada respondida."
+  "Could not discard the answered rescue.": "Não foi possível descartar a retomada respondida.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Três slots de conta, aprovações auditadas e controle do desktop Linux.",
+  "Use three isolated account slots": "Use três slots de conta isolados",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Os slots 2 e 3 usam perfis de navegador separados e se reconectam de forma independente. Eles começam desligados e nunca reutilizam as credenciais do slot 1.",
+  "Review approvals in one place": "Revise aprovações em um só lugar",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Veja os cartões completos. Aprovar tudo até reiniciar exige confirmação nativa; cada decisão continua auditada e limitada ao seu escopo.",
+  "Control the Linux desktop": "Controle o desktop Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "No X11, /controlar-maquina permite ações de mouse e teclado por chat, com capturas recentes e parada de emergência. Verificado apenas no Linux.",
+  "Keep chats and resumes safe": "Proteja chats e retomadas",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume preserva o pedido e exige prova de envio. Abas ociosas e caches são limpos sem apagar o armazenamento dos sites."
 }

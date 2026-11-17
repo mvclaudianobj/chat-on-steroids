@@ -6663,5 +6663,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "나중에 Compact & Resume를 실행하면 A의 현재 대화에서 새 이어가기를 만들 수 있습니다.",
   "Discard rescue (CEO confirms)": "복구 작업 폐기 (CEO 확인)",
   "Chat Marks — rescue discard declined": "Chat Marks — 복구 작업 폐기 실패",
-  "Could not discard the answered rescue.": "응답된 복구 작업을 폐기할 수 없습니다."
+  "Could not discard the answered rescue.": "응답된 복구 작업을 폐기할 수 없습니다.",
+  "Three account slots, audited approvals, and Linux desktop control.": "계정 슬롯 3개, 감사 가능한 승인, Linux 데스크톱 제어.",
+  "Use three isolated account slots": "분리된 계정 슬롯 3개 사용",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "슬롯 2와 3은 별도 브라우저 프로필을 사용하고 각각 다시 연결됩니다. 기본적으로 꺼져 있으며 슬롯 1의 자격 증명을 가져오지 않습니다.",
+  "Review approvals in one place": "한곳에서 승인 검토",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "전체 승인 카드를 확인하세요. 재시작 전까지 모두 승인하려면 기본 확인이 필요하며, 모든 결정은 기록되고 범위가 제한됩니다.",
+  "Control the Linux desktop": "Linux 데스크톱 제어",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "X11에서 /controlar-maquina은 채팅별 마우스·키보드 동작을 허용하고 최신 화면과 긴급 정지를 제공합니다. Linux에서만 검증되었습니다.",
+  "Keep chats and resumes safe": "채팅과 재개 보호",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume은 요청을 보존하고 전송 증거를 요구합니다. 사이트 저장소는 지우지 않고 유휴 탭과 캐시를 정리합니다."
 }

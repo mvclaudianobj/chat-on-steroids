@@ -31,6 +31,15 @@ const RELEASES: Readonly<Record<string, Release>> = {
       { icon: 'i-chat', title: () => t("Write mid-answer in any language"), text: () => t("A message sent while ChatGPT is answering now goes out on pages in every language.") }
     ]
   },
+  '2.1.53.42': {
+    lead: () => t("Three account slots, audited approvals, and Linux desktop control."),
+    highlights: [
+      { icon: 'i-chat', title: () => t("Use three isolated account slots"), text: () => t("Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.") },
+      { icon: 'i-check-circle', title: () => t("Review approvals in one place"), text: () => t("See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.") },
+      { icon: 'i-monitor', title: () => t("Control the Linux desktop"), text: () => t("On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.") },
+      { icon: 'i-retry', title: () => t("Keep chats and resumes safe"), text: () => t("Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.") }
+    ]
+  },
   '2.1.51': {
     lead: () => t("Steps for you, a limit on busy chats, and Telegram notifications."),
     highlights: [

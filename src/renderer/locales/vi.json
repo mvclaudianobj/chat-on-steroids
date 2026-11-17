@@ -6663,5 +6663,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Lần Compact & Resume sau có thể tạo phần tiếp nối mới từ cuộc trò chuyện hiện tại của A.",
   "Discard rescue (CEO confirms)": "Loại bỏ phiên cứu hộ (CEO xác nhận)",
   "Chat Marks — rescue discard declined": "Chat Marks — không thể loại bỏ phiên cứu hộ",
-  "Could not discard the answered rescue.": "Không thể loại bỏ phiên cứu hộ đã có phản hồi."
+  "Could not discard the answered rescue.": "Không thể loại bỏ phiên cứu hộ đã có phản hồi.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Ba vị trí tài khoản, phê duyệt có kiểm toán và điều khiển màn hình Linux.",
+  "Use three isolated account slots": "Dùng ba vị trí tài khoản riêng biệt",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Vị trí 2 và 3 dùng hồ sơ trình duyệt riêng và kết nối lại độc lập. Chúng mặc định tắt và không bao giờ dùng thông tin đăng nhập của vị trí 1.",
+  "Review approvals in one place": "Xem xét phê duyệt tại một nơi",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Xem toàn bộ thẻ phê duyệt. Phê duyệt tất cả đến khi khởi động lại cần xác nhận gốc; mọi quyết định đều được ghi lại và giới hạn phạm vi.",
+  "Control the Linux desktop": "Điều khiển màn hình Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "Trên X11, /controlar-maquina cho phép thao tác chuột và bàn phím theo từng chat, kèm ảnh màn hình mới và dừng khẩn cấp. Chỉ được xác minh trên Linux.",
+  "Keep chats and resumes safe": "Bảo vệ chat và tiếp tục",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume giữ nguyên yêu cầu và cần bằng chứng gửi. Tab nhàn rỗi và bộ nhớ đệm được dọn mà không xóa dữ liệu trang web."
 }

@@ -6837,5 +6837,14 @@
   "A later Compact & Resume may create a new continuation from A's current conversation.": "Un prochain Compact & Resume pourra créer une nouvelle suite à partir de la conversation actuelle de A.",
   "Discard rescue (CEO confirms)": "Abandonner le secours (confirmation du CEO)",
   "Chat Marks — rescue discard declined": "Chat Marks — abandon du secours refusé",
-  "Could not discard the answered rescue.": "Impossible d’abandonner le secours avec réponse."
+  "Could not discard the answered rescue.": "Impossible d’abandonner le secours avec réponse.",
+  "Three account slots, audited approvals, and Linux desktop control.": "Trois espaces de compte, validations auditées et contrôle du bureau Linux.",
+  "Use three isolated account slots": "Utiliser trois espaces de compte isolés",
+  "Slots 2 and 3 use separate browser profiles and reconnect independently. They start off and never borrow Slot 1 credentials.": "Les espaces 2 et 3 utilisent des profils de navigateur séparés et se reconnectent indépendamment. Ils sont désactivés au départ et ne reprennent jamais les identifiants de l’espace 1.",
+  "Review approvals in one place": "Vérifier les validations au même endroit",
+  "See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.": "Consultez les cartes complètes. Tout approuver jusqu’au redémarrage exige une confirmation native ; chaque décision reste auditée et limitée à son périmètre.",
+  "Control the Linux desktop": "Contrôler le bureau Linux",
+  "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "Sous X11, /controlar-maquina active les actions de souris et de clavier propres au chat, avec des captures récentes et un arrêt d’urgence. Vérifié uniquement sous Linux.",
+  "Keep chats and resumes safe": "Protéger les chats et reprises",
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume conserve la demande et exige une preuve d’envoi. Les onglets inactifs et caches sont nettoyés sans effacer les données des sites."
 }

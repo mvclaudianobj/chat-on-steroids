@@ -9,6 +9,33 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.53.42] — Three account slots, audited approvals, and Linux desktop control
+
+Three isolated ChatGPT account slots reconnect independently. Approval cards now share one audited flow, and Linux adds per-chat X11 desktop control. Compact & Resume, idle browser cleanup, and credential recovery are safer.
+
+### 👉 After updating
+
+- Nothing to do. Reload the matching browser extension if the app asks.
+- Linux desktop control needs the external `agent-desktop` 1.0.2 in `~/.local/bin`; it is not bundled yet.
+
+### ✨ New
+
+- **Three isolated account slots.** Slots 2 and 3 use separate browser profiles, credentials, and reconnect flows; they remain off until enabled.
+- **Linux desktop control.** `/controlar-maquina` enables chat-scoped mouse and keyboard actions on X11, with a fresh screenshot after each action and an emergency stop. This behavior is verified on Linux only; it does not establish Windows or macOS parity.
+
+### 💪 Better
+
+- **One approval flow.** Full provider cards appear in the app. A native confirmation can approve matching actions until restart; decisions are scoped and audited, and suspicious cards keep their stronger confirmation.
+- **Safer Compact & Resume.** Rescues retain their exact source, brief and send checkpoints; recovery recognizes only proven app-owned Project drafts and does not erase user text.
+- **Cleaner background browsing.** Idle app-owned tabs close while active/recent tabs and pins are protected; HTTP/code caches may be cleared without removing site storage.
+- **Credential recovery.** Delayed and unavailable keyrings no longer trigger broad credential loss or repeated prompts.
+
+### 🛠 Fixed
+
+- Slot setup, browser ownership and reconnect operations stay bound to the selected account and its own extension.
+- Approval redraws and retries retain the exact card and decision scope.
+- Linux physical actions are checked against a fresh frame before each action and return explicit outcomes.
+
 ## [2.1.53.1] — Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH
 Compact & Resume now works in Projects where the app started chats, a Goal chat no longer stalls after a failed Continue, and saving a file over SSH can no longer lose the original. A message sent while ChatGPT answers goes out on pages in any language.
 
