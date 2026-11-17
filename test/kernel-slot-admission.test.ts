@@ -10,7 +10,7 @@ vi.mock('../src/main/session/recorder.js', async original => ({
   recordToolCall: vi.fn(async () => null)
 }));
 vi.mock('../src/main/session/input.js', () => ({
-  setProjectHomeResumeProbe: () => undefined, offerToolInput: async () => ({ messages: [], reminder: '' }),
+  onInputChange: () => () => {}, setProjectHomeResumeProbe: () => undefined, offerToolInput: async () => ({ messages: [], reminder: '' }),
   acknowledgeToolInput: vi.fn(async () => {}), TOOL_INPUT_HEADER: ''
 }));
 vi.mock('../src/main/session/store.js', async original => ({

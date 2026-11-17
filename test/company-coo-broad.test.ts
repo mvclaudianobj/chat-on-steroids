@@ -301,7 +301,7 @@ describe('broad mode in the approver', () => {
   let audit: Array<Record<string, unknown>>;
   let deps: CooApprovalDeps;
   let card = 0;
-  const show = (lines: string[]) => noteApprovalCard(WORKER_CHAT, true, null, waitDeps, Date.now(), { id: `card-broad-${++card}`, lines, allow: true });
+  const show = (lines: string[], complete = true) => noteApprovalCard(WORKER_CHAT, true, null, waitDeps, Date.now(), { id: `card-broad-${++card}`, lines, complete, allow: true });
   beforeEach(() => {
     resetApprovalWaits();
     snapshot = company('broad');
@@ -343,7 +343,7 @@ describe('broad mode in the approver', () => {
   ])('holds %s for the CEO', async (label, lines, reason) => {
     if (label === 'a CEO risk term') snapshot = company('broad', ['git push']);
     const approver = createCooHostApprover(deps);
-    await show(lines);
+    await show(lines, label !== 'a cut-off card');
     await approver.consider(WORKER_CHAT);
     expect(approvalAnswerFor(WORKER_CHAT)).toBeNull();
     expect(audit).toEqual([expect.objectContaining({ decision: 'held-risk', mode: 'broad', reason })]);

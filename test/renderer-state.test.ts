@@ -672,7 +672,7 @@ it('shows a pending new-chat rescue and continues by opening its exact existing 
   doc.querySelector<HTMLElement>(`[data-id="${source.id}"]`)!.click();
   const continueButton = doc.getElementById('continuePendingNewChatRescue') as HTMLButtonElement;
   await waitFor(() => expect(continueButton.hidden).toBe(false));
-  expect(continueButton.textContent).toContain('Há uma retomada pendente');
+  expect(continueButton.textContent).toContain('Continue this pending resume');
   expect((doc.getElementById('resumeNewChatRescueDiscard') as HTMLButtonElement).hidden).toBe(false);
   continueButton.click();
   await waitFor(() => expect(opened).toHaveBeenCalledWith(destinationId));

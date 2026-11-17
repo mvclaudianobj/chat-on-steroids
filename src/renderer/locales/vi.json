@@ -6672,5 +6672,16 @@
   "Control the Linux desktop": "Điều khiển màn hình Linux",
   "On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.": "Trên X11, /controlar-maquina cho phép thao tác chuột và bàn phím theo từng chat, kèm ảnh màn hình mới và dừng khẩn cấp. Chỉ được xác minh trên Linux.",
   "Keep chats and resumes safe": "Bảo vệ chat và tiếp tục",
-  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume giữ nguyên yêu cầu và cần bằng chứng gửi. Tab nhàn rỗi và bộ nhớ đệm được dọn mà không xóa dữ liệu trang web."
+  "Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.": "Compact & Resume giữ nguyên yêu cầu và cần bằng chứng gửi. Tab nhàn rỗi và bộ nhớ đệm được dọn mà không xóa dữ liệu trang web.",
+  "Part of the request could not be read. Review the text shown on this card before choosing an action.": "Không thể đọc hết nội dung yêu cầu. Hãy xem lại phần văn bản trên thẻ này trước khi chọn thao tác.",
+  "Your decision was recorded; waiting for ChatGPT confirmation.": "Quyết định đã được ghi nhận; đang chờ ChatGPT xác nhận.",
+  "Review the card text before choosing an approval action.": "Hãy xem lại nội dung thẻ trước khi chọn thao tác phê duyệt.",
+  "The pending rescue was discarded. Its destination chat and history were preserved.": "Đã loại bỏ lần tiếp tục đang chờ. Chat đích và lịch sử vẫn được giữ nguyên.",
+  "The pending rescue was not discarded. Refresh and review its current state.": "Không loại bỏ lần tiếp tục đang chờ. Hãy làm mới và kiểm tra trạng thái hiện tại.",
+  "The selected chat changed or is no longer active.": "Chat đã chọn đã thay đổi hoặc không còn hoạt động.",
+  "The Chat Marks window changed during confirmation.": "Cửa sổ Chat Marks đã thay đổi trong lúc xác nhận.",
+  "The selected chat changed during confirmation.": "Chat đã chọn đã thay đổi trong lúc xác nhận.",
+  "Continue this pending resume: {0}": "Tiếp tục lần tiếp tục đang chờ này: {0}",
+  "Discard pending resume (CEO)": "Loại bỏ lần tiếp tục đang chờ (CEO)",
+  "Continue pending resume": "Tiếp tục lần tiếp tục đang chờ"
 }

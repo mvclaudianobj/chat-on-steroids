@@ -45,10 +45,11 @@ describe('REVIEW-MODAL R6', () => {
     await wait(() => !modal().open);
     expect(pending).toHaveLength(0);
   });
-  it('reopens remote approval after Escape + unchanged pending refresh without duplicating actions', async () => {
+  it('keeps remote approval closed on passive refresh and reopens only on explicit review', async () => {
     const ids = ['remoteMessage','remoteRows','remotePreviewRows','remotePending','remoteTerminalMount','remoteName','remoteType',
       'remoteAddress','remotePort','remoteUser','remotePassword','remoteSave','remoteNew','remoteFormTitle','remoteTrashRows','remoteUnlock','remotePreview','remoteImport','remoteTerminalClose'];
-    const dom = fixture(`<div id="remoteHosts">${ids.map(id => `<input id="${id}" />`).join('')}</div>`);
+    const dom = fixture(`<div id="remoteHosts">${ids.map(id => id === 'remotePending'
+      ? '<div id="remotePending"></div>' : `<input id="${id}" />`).join('')}</div>`);
     let changed: (() => void) | undefined;
     const calls: Array<[string, unknown]> = [];
     const api = {
@@ -61,10 +62,17 @@ describe('REVIEW-MODAL R6', () => {
     };
     initRemoteHostsUi(api as never);
     const modal = () => dom.window.document.querySelector<HTMLDialogElement>('#remoteApprovalBanner')!;
+    const review = () => dom.window.document.querySelector<HTMLButtonElement>('#remotePending button');
+    await wait(() => Boolean(review()));
+    expect(modal().open).toBe(false);
+    review()!.click();
     await wait(() => modal().open && modal().querySelectorAll('button').length===3);
     modal().close();
     expect(modal().open).toBe(false);
     changed!();
+    await wait(() => calls.filter(([action])=>action==='pending').length>=2);
+    expect(modal().open).toBe(false);
+    review()!.click();
     await wait(() => modal().open);
     expect(modal().querySelectorAll('button')).toHaveLength(3);
     expect(modal().querySelectorAll('.pane')).toHaveLength(1);

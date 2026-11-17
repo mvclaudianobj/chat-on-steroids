@@ -24,7 +24,13 @@ describe('isolated static ChatGPT illustration policy', () => {
     const modules = readFileSync(new URL('../src/main/modules.ts', import.meta.url), 'utf8');
     expect(modules).toContain('partition: `marks-cli-proxy-console-${randomUUID()}`');
     expect(modules).toContain('window.webContents.session.webRequest.onBeforeRequest');
-    expect(registrations).toEqual(['index.ts', 'modules.ts']);
+    // The embedded browser uses its own per-slot partition; its diagnostics listener is not the
+    // app's default-session gate and cannot replace it.
+    expect(registrations).toEqual(['host.ts', 'index.ts', 'modules.ts']);
+    const host = readFileSync(new URL('../src/main/cos-browser/host.ts', import.meta.url), 'utf8');
+    const partitions = readFileSync(new URL('../src/main/cos-browser/slot-partitions.ts', import.meta.url), 'utf8');
+    expect(host).toContain('session.fromPartition(this.partition)');
+    expect(partitions).toContain('cosPartitionForSlot');
   });
   it('allows only the first-party image origin, not remote scripts, frames, network calls or wildcard hosts', () => {
     const directives = new Map(RENDERER_CONTENT_SECURITY_POLICY.split(';').map(part => {

@@ -3793,13 +3793,13 @@ it('opens a round with the ChatGPT caption and keeps its mixed tool and agent ac
   expect(timeline.children[0]!.className).toContain('ev-progress');
 });
 
-// The maintainer asked to answer ChatGPT's approval card from the app (2026-10-14): the row shows
-// the card's words and offers Deny and Allow once for exactly that card. Never "always".
+// The maintainer asked for the full approval card in the app: every choice is bound to this exact
+// card and retains the main process's current risk, identity and consent checks.
 describe('ChatGPT\'s approval card in the timeline', () => {
   const waitingRow = { seq: 1, time: T0, source: 'app', kind: 'progress', progressId: 'approval-wait:chat-a:1',
     message: text('ChatGPT is waiting for you to allow or deny a tool call in this chat. Nothing continues until you answer it there.') } as SessionEvent;
 
-  it('shows the card\'s words with Deny and Allow once, and answers that exact card once', async () => {
+  it('shows the unified decisions on the exact card and rejects synthetic clicks', async () => {
     let card: any = { id: 'card-1234567', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'Creates a draft.'], complete: true, allow: true, answer: null };
     const answers: string[][] = [];
     const { w } = await boot([waitingRow], true, [], [], {
@@ -3811,17 +3811,22 @@ describe('ChatGPT\'s approval card in the timeline', () => {
     // The recorded English is unchanged; the row now says the answer can be given here too.
     expect(timeline.querySelector('.approval-wait')?.textContent).toContain('here or in the browser');
     const buttons = () => [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
-    expect(buttons().map(button => button.textContent)).toEqual(['Deny', 'Allow once']);
+    expect(buttons().map(button => button.textContent)).toEqual([
+      'Deny', 'Allow once', 'Approve all in this chat', 'Remember in this project', 'For 4 hours',
+      'Approve this action until app restart', 'Approve all requests until app restart', 'Open in ChatGPT'
+    ]);
     expect(buttons().every(button => !button.disabled)).toBe(true);
-    // Separate grant controls may exist; they never answer this particular ChatGPT card.
-    expect(timeline.querySelector('.approval-card-blanket')).not.toBeNull();
-    buttons()[1]!.click();
-    await vi.waitFor(() => expect(answers).toEqual([['card-1234567', 'allow']]));
-    expect(buttons().every(button => button.disabled)).toBe(true);
-    expect(timeline.querySelector('.approval-card')?.textContent).toContain('Sending your answer to ChatGPT');
-    // The page found a different card: nothing was pressed, and the row says so.
-    card = { ...card, answer: { choice: 'allow', outcome: 'card_changed' } };
-    await vi.waitFor(() => expect(timeline.querySelector('.approval-card')?.textContent).toContain('Nothing was authorized'), { timeout: 4000 });
+    // The choices are on the card itself and carry the exact card identity.
+    expect(timeline.querySelector('.approval-card-blanket')).toBeNull();
+    expect(buttons().filter(button => button.dataset.approvalChoice).map(button => button.dataset.approvalChoice))
+      .toEqual(['deny', 'allow-once', 'chat', 'project', 'four-hours', 'until-restart', 'global-until-restart']);
+    expect(buttons().filter(button => button.dataset.approvalChoice).every(button =>
+      button.dataset.cardId === 'card-1234567')).toBe(true);
+    buttons()[1]!.click(); // Only a trusted native CEO gesture may file a decision.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(answers).toEqual([]);
+    expect(buttons()[1]!.disabled).toBe(false);
+    expect(timeline.querySelector('.approval-card')?.textContent).not.toContain('Sending your answer to ChatGPT');
   });
 
   it('keeps only the newest unanswered approval row live; older ones read as past, without buttons', async () => {
@@ -3851,12 +3856,15 @@ describe('ChatGPT\'s approval card in the timeline', () => {
       approvalCard: () => ({ id: 'card-7654321', lines: ['Gmail', 'Allow ChatGPT to use Gmail?', 'External app access is unavailable in this conversation'], complete: true, allow: false, answer: null })
     });
     const timeline = w.document.getElementById('timeline')!;
-    await vi.waitFor(() => expect(timeline.querySelectorAll('.approval-card-actions button')).toHaveLength(4));
-    const [deny, allow] = [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+    await vi.waitFor(() => expect(timeline.querySelectorAll('.approval-card-actions button')).toHaveLength(9));
+    const buttons = [...timeline.querySelectorAll<HTMLButtonElement>('.approval-card-actions button')];
+    const [deny, allow] = buttons;
     expect(deny!.textContent).toBe('Deny');
     expect(allow!.textContent).toBe('Allow once');
     expect(deny!.disabled).toBe(false);
     expect(allow!.disabled).toBe(true);
+    expect(buttons.slice(2, 7).every(button => button.disabled)).toBe(true);
+    expect(buttons.slice(7).every(button => !button.disabled)).toBe(true);
     expect(timeline.querySelector('.approval-card')?.textContent).toContain('ChatGPT disabled Allow for this request. Open ChatGPT to review the reason.');
   });
 });

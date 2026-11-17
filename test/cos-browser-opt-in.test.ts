@@ -33,7 +33,7 @@ vi.mock('electron', () => ({
   ipcMain: { on: (channel: string, listener: any) => app.ipc.set(channel, listener) }
 }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => app.config }));
-vi.mock('../src/main/logger.js', () => ({ logWarn: vi.fn() }));
+vi.mock('../src/main/logger.js', () => ({ logError: vi.fn(), logInfo: vi.fn(), logWarn: vi.fn() }));
 vi.mock('../src/main/bridge.js', () => ({
   bridgeStatus: app.bridgeStatus,
   tabEvictable: () => false,

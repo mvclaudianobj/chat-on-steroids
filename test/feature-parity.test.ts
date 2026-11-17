@@ -91,6 +91,8 @@ describe('portable browser-backed feature parity', () => {
       'chatmarks_status',
       'chatmarks_wait',
       'chatmarks_session_import',
+      'linux_observe',
+      'linux_act',
       'exec'
     ]);
     expect(surfaceIsUseful('core', config.capabilities, 'darwin')).toBe(true);

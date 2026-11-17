@@ -10,7 +10,7 @@ vi.mock('../src/main/session/recorder.js', async original => ({
 vi.mock('../src/main/session/store.js', async original => ({
   ...await original<typeof import('../src/main/session/store.js')>(), conversationAttachment: fixture.attachment
 }));
-vi.mock('../src/main/session/input.js', () => ({ setProjectHomeResumeProbe: () => undefined, offerToolInput: async () => ({ messages: [], reminder: '' }), acknowledgeToolInput: async () => {}, TOOL_INPUT_HEADER: '' }));
+vi.mock('../src/main/session/input.js', () => ({ onInputChange: () => () => {}, setProjectHomeResumeProbe: () => undefined, offerToolInput: async () => ({ messages: [], reminder: '' }), acknowledgeToolInput: async () => {}, TOOL_INPUT_HEADER: '' }));
 vi.mock('../src/main/session/blocked-chats.js', () => ({
   BLOCKED_CHAT_REFUSAL: 'CHAT_BLOCKED', anyChatBlocked: () => fixture.blocked, isChatBlocked: () => fixture.blocked
 }));

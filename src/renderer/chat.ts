@@ -4401,12 +4401,12 @@ async function refreshSessionControls(): Promise<void> {
   continueRescue.dataset.destinationSessionId = rescue?.destinationSessionId ?? '';
   continueRescue.disabled = !rescue || summaryActions.has(id);
   continueRescue.querySelector('span')!.textContent = rescue
-    ? `Há uma retomada pendente — continuar nela: ${rescue.title}` : 'Há uma retomada pendente — continuar nela';
+    ? t('Continue this pending resume: {0}', [rescue.title]) : t('Continue pending resume');
   const discardRescue = $<HTMLButtonElement>('resumeNewChatRescueDiscard');
   discardRescue.hidden = !rescue?.canDiscard;
   discardRescue.disabled = !rescue?.canDiscard;
   discardRescue.dataset.rescueSourceSession = rescue?.canDiscard ? id : '';
-  discardRescue.querySelector('span')!.textContent = 'Descartar retomada pendente (CEO)';
+  discardRescue.querySelector('span')!.textContent = t('Discard pending resume (CEO)');
   // The offer appears on its own once the 15 minutes pass, also in a quiet chat nothing else repaints
   // (CodeRabbit on #2019), and is said to screen readers, since the dot and the popover are not.
   if (lastSummaryTimer) { clearTimeout(lastSummaryTimer); lastSummaryTimer = null; }
