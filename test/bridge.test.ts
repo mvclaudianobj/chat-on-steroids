@@ -7293,6 +7293,91 @@ describe('delivering a bootstrap', () => {
     expect(storedAfterRetry?.commands?.some((entry: any) => entry?.id === id)).toBe(false);
   });
 
+  it.each([false, true])('restores a positively acknowledged revival with a stale leased command (consumed=%s)', async (consumed) => {
+    await pair();
+    spawn({ workers: [{ task: 'finish once and wake for confirmed-delivery recovery' }], caller: { conversationId: PRIME_CHAT } });
+    const bootstrap = await redeem();
+    const conversationId = 'aeaeaeae-7654-3210-fedc-ba9876543211';
+    expect((await request('POST', '/commands/ack', {
+      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
+    })).status).toBe(200);
+    finishAgent({ conversationId }, 'sleep before the confirmed wake');
+    const oldText = 'A positively confirmed wake must never be sent twice';
+    wake([{ to: 'worker-1', text: oldText }]);
+    const { id } = await waitForRevival();
+    const client = 'confirmed-revival';
+    expect((await request('POST', '/commands/redeem', { body: { id, client, conversationId } })).status).toBe(200);
+    const delivered = await request('POST', '/commands/ack', {
+      body: { id, client, status: 'sent', conversationId }
+    });
+    expect(delivered.status, JSON.stringify(delivered.body)).toBe(200);
+    expect(delivered.body.committed).toBe(true);
+    if (consumed) {
+      expect(noteAgentAlive(conversationId, 'call')?.revived).toBe(true);
+      const queued = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
+      expect(queued).toHaveLength(1);
+      expect(acknowledgeOffers('worker-1', false, queued[0]!.offeredAt! + 1)).toHaveLength(1);
+      expect(await persistCriticalSwarmNow()).toBe(true);
+    }
+    await flushDurable();
+    const broker = await readDurable<any>('swarm');
+    const ledger = await readDurable<any>('bridge-commands');
+    expect(ledger?.commands?.find((row: any) => row.id === id)).toMatchObject({ phase: 'leased' });
+    const persistedWorker = [...(broker?.activeRuns ?? []), ...(broker?.dormantRuns ?? [])]
+      .flatMap((run: any) => run.agents ?? []).find((row: any) => row.info?.id === 'worker-1');
+    expect(persistedWorker?.info?.lastRevivalCommandId).toBe(id);
+    expect(persistedWorker?.queue).toHaveLength(consumed ? 0 : 1);
+    resetSwarm();
+    resetBridgeForTests();
+    restoreSwarm(broker);
+    await expect(restoreCommands()).resolves.toBeUndefined();
+    expect(offerMessages('worker-1')).toEqual([]);
+    if (!consumed) expect(noteAgentAlive(conversationId, 'call')?.revived).toBe(true);
+    wake([{ to: 'worker-1', text: 'New work after the positively confirmed Send' }]);
+    const after = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
+    expect(after.some(row => row.text === oldText)).toBe(!consumed);
+    expect(after.some(row => row.text === 'New work after the positively confirmed Send')).toBe(true);
+  });
+
+  it('retains no-replay fences for surviving payload ids when an unconfirmed old command has missing broker rows', async () => {
+    await pair();
+    spawn({ workers: [{ task: 'sleep before a partial broker recovery' }], caller: { conversationId: PRIME_CHAT } });
+    const bootstrap = await redeem();
+    const conversationId = 'aeaeaeae-7654-3210-fedc-ba9876543212';
+    expect((await request('POST', '/commands/ack', {
+      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
+    })).status).toBe(200);
+    finishAgent({ conversationId }, 'sleep before a partial snapshot');
+    wake([{ to: 'worker-1', text: 'Unconfirmed first payload' }, { to: 'worker-1', text: 'Unconfirmed second payload' }]);
+    const revival = pendingWorkerRevivals()[0]!;
+    expect(revival.messageIds).toHaveLength(1);
+    const { id } = await waitForRevival();
+    expect((await request('POST', '/commands/redeem', {
+      body: { id, client: 'partially-restored', conversationId }
+    })).status).toBe(200);
+    await flushDurable();
+    const ledger = await readDurable<any>('bridge-commands');
+    const accepted = ledger.commands.find((row: any) => row.id === id);
+    expect(accepted).toBeDefined();
+    // Force the exact WAL-first crash boundary; no browser sent ACK exists.
+    accepted.payloadAcceptedAt = Date.now();
+    accepted.payloadMessageIds = [...revival.messageIds];
+    await writeDurableNow('bridge-commands', ledger);
+    const broker = await readDurable<any>('swarm');
+    const persistedWorker = [...(broker?.activeRuns ?? []), ...(broker?.dormantRuns ?? [])]
+      .flatMap((run: any) => run.agents ?? []).find((row: any) => row.info?.id === 'worker-1');
+    expect(persistedWorker?.queue).toHaveLength(2);
+    persistedWorker.queue = persistedWorker.queue.filter((row: any) => row.id === revival.messageIds[0]);
+    resetSwarm();
+    resetBridgeForTests();
+    restoreSwarm(broker);
+    await expect(restoreCommands()).resolves.toBeUndefined();
+    const survivor = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
+    expect(survivor).toEqual([expect.objectContaining({ id: revival.messageIds[0],
+      revivalDeliveryUncertainCommandId: id, offeredViaRevival: false })]);
+    expect(offerMessages('worker-1')).toEqual([]);
+  });
+
   it('hands the browser every pending wake, not only the oldest (#882)', async () => {
     await pair();
     spawn({ workers: [{ task: 'first audit' }, { task: 'second audit' }], caller: { conversationId: PRIME_CHAT } });

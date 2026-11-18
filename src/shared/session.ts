@@ -1126,6 +1126,9 @@ export interface AgentInfo {
    * may be revived; it only makes a retry of that exact browser ACK idempotent.
    */
   lastRevivalCommandId?: string | null;
+  /** One prime-authored task accepted as the worker's current pipeline step. Later inbox rows
+   * stay in the broker until this exact worker conversation finishes the step. */
+  activeTaskMessageId?: string | null;
   /**
    * When this agent last stopped working without ending, or null.
    *

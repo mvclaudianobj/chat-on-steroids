@@ -2034,6 +2034,58 @@ describe('a worker that is sleeping', () => {
     expect(owed[0]?.messageIds).toHaveLength(1);
   });
 
+  it('delivers queued worker instructions as one durable step at a time', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'first piece done');
+    const staged = stageMessages(prime, [
+      { to: 'worker-1', text: 'first queued instruction' },
+      { to: 'worker-1', text: 'second queued instruction' }
+    ]);
+    staged.commit();
+
+    const first = pendingWorkerRevivals()[0]!;
+    expect(first.messageIds).toHaveLength(1);
+    expect(first.text).toContain('first queued instruction');
+    expect(first.text).not.toContain('second queued instruction');
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', first.messageIds)).toBe(true);
+    expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
+    expect(offerMessages('worker-1')).toEqual([]);
+
+    finishAgent(worker.caller, 'first queued instruction complete');
+    expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.pending).toBe(1);
+    const next = stageQueuedWorkerRevivals(['worker-1']);
+    expect(next.waking).toEqual(['worker-1']);
+    next.commit();
+    const second = pendingWorkerRevivals()[0]!;
+    expect(second.messageIds).toHaveLength(1);
+    expect(second.text).toContain('second queued instruction');
+    expect(second.text).not.toContain('first queued instruction');
+  });
+
+  it('restores the current worker plan step without offering later steps after restart', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'first piece done');
+    stageMessages(prime, [
+      { to: 'worker-1', text: 'current durable instruction' },
+      { to: 'worker-1', text: 'later durable instruction' }
+    ]).commit();
+    const first = pendingWorkerRevivals()[0]!;
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', first.messageIds)).toBe(true);
+    expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
+
+    const saved = snapshotSwarm()!;
+    resetAgentsForTests();
+    restoreSwarm(saved);
+    expect(offerMessages('worker-1')).toEqual([]);
+    expect(pendingCount('worker-1')).toBe(2);
+    expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({
+      state: 'active',
+      activeTaskMessageId: first.messageIds[0]
+    });
+  });
+
   it('keeps same-named workers isolated across prime histories and revives the original exact chat later', async () => {
     await setEnabled(true, 1);
     startSwarm(1);

@@ -3124,6 +3124,10 @@ export function offerMessages(id: string, onFinish = false, runId?: string): Age
 }
 
 function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX_OFFER_CHARS): AgentMessage[] {
+  // A browser revival is one pipeline step. Keep later prime-authored rows in the durable
+  // broker until this exact worker turn finishes; otherwise its first MCP call can expose the
+  // rest of the queue before the current step has completed.
+  if (agent.info.role === 'worker' && agent.info.activeTaskMessageId) return [];
   // Once the browser owns a wake, its queued text has exactly one delivery path: the real user
   // message the content script is about to submit. Letting an MCP result carry the same inbox
   // while `waking` would duplicate that instruction before the browser ACK. And after the ACK,
@@ -3507,6 +3511,7 @@ function finishTarget(caller: Caller): Agent {
 
 function planFinish(agent: Agent, result: string): { info: AgentInfo; report: AgentMessage } {
   const run = runForAgent(agent);
+  const activeTaskMessageId = agent.info.activeTaskMessageId ?? null;
   // What the prime told this worker and cannot be shown to have reached it. Taken before
   // terminalisation and said out loud, because this app cannot prove a tool result arrived —
   // the guarantee it can keep is "either the worker got it or you are told it may not have".
@@ -3520,6 +3525,7 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     .filter(
       (message) =>
         message.ackedAt === null && (message.offeredAt === null || message.offeredOnFinish)
+        && message.id !== activeTaskMessageId
     )
     .map((message) => message.id);
   // A finish is evidence that this piece of work is over, and nothing more than that. The
@@ -3535,6 +3541,9 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     sleptAt: now,
     detachedAt: null,
     result: result.slice(0, MAX_MESSAGE_CHARS),
+    // The current revival step ends with this worker turn. Persist releasing it with
+    // the finish so the next queued instruction can be staged only after this barrier.
+    activeTaskMessageId: null,
     completedReportAckedAt: null,
     revivable: !terminal,
     silenceParked: false,
@@ -3634,11 +3643,21 @@ function publishFinish(agent: Agent, info: AgentInfo, report: AgentMessage, dura
   // Only the authority fields are committed from the plan. Liveness/detach telemetry may
   // legitimately have advanced while an immediate disk write was awaiting I/O and must not be
   // rewound to the copy captured before that await.
+  const completedTaskId = agent.info.activeTaskMessageId ?? null;
   agent.info.state = info.state;
   agent.info.finishedAt = info.finishedAt;
   agent.info.sleptAt = info.sleptAt;
   agent.info.detachedAt = null;
   agent.info.result = info.result;
+  agent.info.activeTaskMessageId = info.activeTaskMessageId ?? null;
+  if (completedTaskId) {
+    const completedTask = agent.queue.find(message => message.id === completedTaskId);
+    if (completedTask && completedTask.ackedAt === null) {
+      completedTask.ackedAt = Date.now();
+      agent.info.delivered += 1;
+      recount(agent);
+    }
+  }
   agent.info.completedReportId = report.id;
   agent.info.completedReportAckedAt = null;
   uncommittedCompletedReportAcks.delete(agent);
@@ -3691,7 +3710,10 @@ function stageFinish(agent: Agent, result: string, acknowledgedMessageIds: reado
     run,
     agent,
     ...planned,
-    acknowledgedMessageIds: [...new Set(acknowledgedMessageIds)],
+    acknowledgedMessageIds: [...new Set([
+      ...acknowledgedMessageIds,
+      ...(agent.info.activeTaskMessageId ? [agent.info.activeTaskMessageId] : [])
+    ])],
     settled: false
   };
   activeFinishStages.set(agent, stage);
@@ -4238,6 +4260,9 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
     if (waiting.length > 0 && chars + message.text.length > MAX_INBOX_OFFER_CHARS) break;
     waiting.push(message);
     chars += message.text.length;
+    // Existing inbox rows are the legacy work queue. Preserve their order and migrate them
+    // lazily: one exact message becomes the next user turn; the rest remain app-owned.
+    break;
   }
   const body = waiting.map((message) => message.text).join('\n\n');
   const text =
@@ -4278,7 +4303,7 @@ function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   if (label !== undefined) agent.info.label = label;
   agent.info.task = agent.queue
     .filter((message) => message.ackedAt === null && !message.offeredViaRevival && !message.revivalDeliveryUncertainCommandId)
-    .map((message) => message.text).join('\n\n').slice(0, MAX_TASK_CHARS);
+    .slice(0, 1).map((message) => message.text).join('').slice(0, MAX_TASK_CHARS);
   agent.info.result = null;
   agent.info.completedReportAckedAt = null;
   agent.info.completedReportId = null;
@@ -4329,6 +4354,7 @@ export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string
     if (
       agent.info.role !== 'worker' ||
       !wanted.has(agent.info.id) ||
+      agent.info.activeTaskMessageId ||
       agent.info.state !== 'sleeping' ||
       !agent.info.revivable ||
       !agent.info.conversationId ||
@@ -4441,6 +4467,9 @@ export function noteWorkerRevived(
     message.offeredViaRevival = true;
     message.revivalDeliveryUncertainCommandId = null;
   }
+  // The accepted browser payload owns exactly one step. A legacy command may have carried
+  // several ids; in that case retain the oldest as the current step and do not replay the rest.
+  agent.info.activeTaskMessageId ??= agent.queue.find(message => offered.has(message.id))?.id ?? null;
   recount(agent);
   logInfo(`multi-agent: revival message reached ${id} in conversation ${conversationId}; waiting for worker liveness`);
   changed('critical');
@@ -6047,6 +6076,7 @@ function serializeAgents(agents: Map<string, Agent>, includeUnpublished: boolean
               finishedAt: finish.info.finishedAt,
               sleptAt: finish.info.sleptAt,
               result: finish.info.result,
+              activeTaskMessageId: finish.info.activeTaskMessageId ?? null,
               completedReportId: finish.report.id,
               completedReportAckedAt: null,
               revivable: finish.info.revivable,
@@ -6391,6 +6421,17 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
       })
     };
     if (agent.info.role === 'worker') {
+      if (typeof agent.info.activeTaskMessageId === 'string' && agent.info.activeTaskMessageId) {
+        // Current snapshots carry the active task independently of queue receipt retention.
+        // Do not infer completion just because an ACK or queue bound removed its row.
+      } else if (!Object.prototype.hasOwnProperty.call(entry.info, 'activeTaskMessageId')) {
+        // Legacy snapshots could have grouped several already-sent inbox rows into one turn.
+        // Keep that turn fenced until it finishes; do not replay its tail as separate steps.
+        agent.info.activeTaskMessageId = agent.queue.find(message => message.offeredViaRevival === true)?.id ?? null;
+        if (agent.info.activeTaskMessageId) repaired = true;
+      } else {
+        agent.info.activeTaskMessageId = null;
+      }
       if (agent.info.state === 'invited' && agent.info.conversationId) {
         agent.info.state = 'active';
         agent.info.activatedAt ??= savedAt || Date.now();
