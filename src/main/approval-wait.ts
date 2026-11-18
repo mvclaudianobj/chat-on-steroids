@@ -183,6 +183,7 @@ interface Wait {
   globalUnavailableRetry?: GlobalUnavailableRetry;
   /** Automatic grants cannot create another token for a still-visible episode. */
   blanketIssued: { cardId: string; lines: string[]; raw?: string; complete?: boolean; nativeRequestId?: string;
+    recognized?: boolean; surfaceKind?: ApprovalCardFacts['surfaceKind'];
     structuredTool?: ApprovalCardFacts['structuredTool']; allow: boolean } | null;
   /** A newly created grant applies only to NEXT approval episodes, never
    * to an already visible card (even if React remounts it in this episode). */
@@ -489,8 +490,9 @@ export function approvalInbox(now = Date.now()): ApprovalInboxEntry[] {
   for (const [conversationId, wait] of waits) {
     if (!approvalCardWaiting(conversationId, now)) continue;
     for (const card of approvalCardsView(conversationId, now)) {
-      // A terminal provider receipt no longer belongs in the pending inbox. A
-      // waiting-second-step/needs-ceo receipt deliberately remains visible.
+      // Keep unresolved receipts visible for status, but terminal provider
+      // receipts no longer belong in the pending inbox. Any remaining answer
+      // is a one-shot decision and must not expose another choice.
       if (card.answer?.outcome === 'allowed' || card.answer?.outcome === 'dismissed') continue;
       entries.push({ conversationId, sessionId: wait.sessionId, card });
     }
@@ -727,6 +729,24 @@ export async function noteApprovalCard(
   }
   if (card) {
     const prior = wait.card ?? wait.lastCard;
+    const priorAnswer = wait.answer;
+    const automaticRetryAfterProviderChange = !!prior && !!card && prior.id !== card.id &&
+      priorAnswer?.choice === 'allow' && priorAnswer.outcome === 'card_changed' &&
+      !priorAnswer.nativeConfirmed &&
+      (!!priorAnswer.valid || !!priorAnswer.blanketGrantId || !!priorAnswer.projectGrantId || !!priorAnswer.globalGrantId) &&
+      sameNativeAction(prior, card);
+    if (automaticRetryAfterProviderChange) {
+      // A provider receipt says the previous DOM card was replaced. Re-arm only
+      // the same provider request, so COO/Blanket must run their current policy
+      // against the fresh card before minting another token. A CEO click never
+      // transfers: nativeConfirmed is deliberately excluded above.
+      const intent = intents.get(conversationId);
+      if (intent?.source === 'auto') intents.delete(conversationId);
+      if (wait.blanketIssued?.cardId === prior.id) wait.blanketIssued = null;
+      wait.answer = null;
+      changedCard = true;
+      deps.log(`bridge: ${conversationId} re-registered the same provider approval after card_changed; automatic authority must be checked again`);
+    }
     const changedIdentity = !!prior && (prior.id !== card.id || !sameWords(prior, card) || prior.allow !== card.allow);
     if (wait.globalUnavailableRetry &&
         (wait.globalUnavailableRetry.cardId !== card.id || (prior && !sameWords(prior,card))))
@@ -923,6 +943,8 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
   const source = typeof validOrSource === 'string' ? validOrSource : 'human';
   const valid = typeof validOrSource === 'function' ? validOrSource : grantedValid;
   const globalGrantValid = source === 'global_grant' && !!valid?.();
+  const automatedAuthority = source === 'blanket' || source === 'project_grant' ||
+    source === 'global_grant' || typeof validOrSource === 'function' || typeof grantedValid === 'function';
   if (choice !== 'allow' && choice !== 'deny') return { ok: false, error: 'bad_choice' };
   const wait = waits.get(conversationId);
   const extra=wait?.extraCards?.get(cardId);
@@ -931,7 +953,8 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
     if(extra.answer || decisionReceipts.has(decisionKey(conversationId,cardId)) ||
       (choice==='allow'&&humanAllowedCards.has(decisionKey(conversationId,cardId))))
       return {ok:false,error:'answer_pending'};
-    if(choice==='allow'&&!extra.card.allow)return {ok:false,error:'allow_unavailable'};
+    if(choice==='allow'&&(!extra.card.allow || extra.card.allowEnabled===false&&!automatedAuthority))
+      return {ok:false,error:'allow_unavailable'};
     if(choice==='allow'&&extra.card.complete===false&&source!=='ceo_native'&&source!=='project_grant'&&!globalGrantValid)
       return {ok:false,error:'suspicious_approval'};
     if(choice==='allow'&&suspiciousApprovalCard(extra.card) && !globalGrantValid &&
@@ -966,7 +989,8 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
     return { ok: false, error: 'suspicious_approval' };
   if (choice === 'allow' && source !== 'ceo_native' && source !== 'project_grant' &&
       source !== 'global_grant' && suspiciousHold(conversationId, wait.card)) return { ok: false, error: 'suspicious_approval' };
-  if (choice === 'allow' && !wait.card.allow) return { ok: false, error: 'allow_unavailable' };
+  if (choice === 'allow' && (!wait.card.allow || wait.card.allowEnabled===false&&!automatedAuthority))
+    return { ok: false, error: 'allow_unavailable' };
   if (source === 'blanket' && (wait.blanketIssued || wait.answer))
     return { ok: false, error: 'answer_pending' };
   expire(wait, now);
@@ -1000,6 +1024,7 @@ export function requestApprovalAnswer(conversationId: string, cardId: string, ch
   wait.answer = { token: randomUUID(), cardId, choice, at: now, outcome: null, delivered: false, valid };
   if (source === 'blanket') wait.blanketIssued = { cardId, lines: [...wait.card.lines], raw: wait.card.raw,
     complete: wait.card.complete, nativeRequestId: wait.card.nativeRequestId,
+    recognized: wait.card.recognized, surfaceKind: wait.card.surfaceKind,
     structuredTool: wait.card.structuredTool ? { ...wait.card.structuredTool } : undefined, allow: wait.card.allow };
   if (choice !== 'allow') intents.delete(conversationId);
   else if (retrying && intent) {
@@ -1400,7 +1425,7 @@ export function parseApprovalCard(raw: string | null): ApprovalCardFacts | null 
         ...(candidate.argsDigest !== undefined ? {argsDigest:candidate.argsDigest} : {})} : undefined;
     const surfaceKind = value.surfaceKind === 'tool-approval' || value.surfaceKind === 'second-step' ||
       value.surfaceKind === 'data-sharing' || value.surfaceKind === 'unknown' ? value.surfaceKind : 'unknown';
-    return { id: value.id, lines, allow: allowEnabled === true, ...(allowEnabled === undefined ? {} : {allowEnabled}), raw: rawText.slice(0, 4000), complete, recognized,
+    return { id: value.id, lines, allow: value.allow === true, ...(allowEnabled === undefined ? {} : {allowEnabled}), raw: rawText.slice(0, 4000), complete, recognized,
       ...(surfaceKind ? {surfaceKind} : {}),
       ...(nativeRequestId ? {nativeRequestId} : {}),
       ...(nativeRequestId && structuredTool ? {structuredTool} : {}) };

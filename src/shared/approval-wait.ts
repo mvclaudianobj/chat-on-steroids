@@ -37,6 +37,7 @@ export interface ApprovalCardView {
   /** Exact native approval's structured identity, not its descriptive lines. */
   structuredTool?: {connector:string;tool:string;action?:string;command?:string;argsDigest?:string};
   lines: string[];
+  /** Whether this exact card exposes an Allow action; transient readiness is allowEnabled. */
   allow: boolean;
   /** Native page's real Allow button state. Undefined means not observed, never disabled. */
   /** null = native button could not be identified, not provider-disabled. */

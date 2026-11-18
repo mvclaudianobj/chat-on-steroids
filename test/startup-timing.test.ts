@@ -38,6 +38,21 @@ describe('startup timing', () => {
     expect(timer.lines()[0]).toBe('This start: usable after 2.00 s (app window ready 2.00 s); ChatGPT tunnel 2.90 s, browser extension 3.40 s, window loaded 3.60 s');
   });
 
+  it('records account, plugin, restored-state and pet-overlay phases independently', () => {
+    const { timer, logged, at } = timing();
+    at(400); timer.mark('ready');
+    at(600); timer.mark('config');
+    at(1_200); timer.mark('account');
+    at(1_700); timer.mark('plugins');
+    at(2_100); timer.mark('state');
+    at(2_500); timer.mark('restored');
+    at(2_700); timer.mark('renderer');
+    expect(logged).toEqual(['startup: usable after 2.70 s (Electron ready 0.40 s, settings 0.60 s, Workspace account verified 1.20 s, Plugins initialized 1.70 s, Chat and worker state restored 2.10 s, chats restored 2.50 s, app window ready 2.70 s)']);
+    at(3_200); timer.mark('petOverlay');
+    expect(timer.lines()[0]).toContain('Pet overlay ready 3.20 s');
+    expect(logged[1]).toBe('startup: Pet overlay ready after 3.20 s');
+  });
+
   it('keeps the last ten starts, drops damaged ones, and compares this start with the earlier ones', () => {
     const earlier = [
       ...Array.from({ length: 11 }, (_, index) => ({ at: index, version: '2.1.46', steps: { renderer: 1_000 + index * 100 } })),

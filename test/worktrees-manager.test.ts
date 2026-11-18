@@ -451,6 +451,31 @@ describe('automatic worker Git worktrees', () => {
     await finalizeWorkerWorkspace({ lease, reason: 'cancelled', discardChanges: true, branch: { mode: 'discard' } });
   });
 
+  it('shares a source-repository check across restores without accepting a changed worker branch', async () => {
+    const first = await allocate();
+    const second = await allocWorkerWorkspace({
+      runId: RUN_ID,
+      agentId: 'worker-2',
+      primeWorkspace: { real: repo, virtual: '/approved/repo' },
+      approvedRoots: roots
+    });
+    git(second.worktreePath, ['checkout', '--detach']);
+    resetWorkerWorktreeRegistryForTests();
+
+    const restored = await restoreManagedWorktrees(roots, [
+      { runId: first.runId, agentId: first.agentId },
+      { runId: second.runId, agentId: second.agentId }
+    ]);
+
+    expect(restored.restored.map(row => row.agentId)).toEqual(['worker-1']);
+    expect(restored.rejected).toHaveLength(1);
+    expect(restored.rejected[0]?.error).toContain('WORKTREE_BRANCH_CHANGED');
+    expect(lookupWorkerWorkspace({ runId: RUN_ID, agentId: 'worker-1' })?.ownershipToken).toBe(first.ownershipToken);
+    expect(lookupWorkerWorkspace({ runId: RUN_ID, agentId: 'worker-2' })).toBeNull();
+
+    await finalizeWorkerWorkspace({ lease: first, reason: 'cancelled', discardChanges: true, branch: { mode: 'discard' } });
+  });
+
   it('leaves an unaccepted managed checkout untouched without reading its damaged marker', async () => {
     const orphan = await allocate();
     const markerPath = path.join(path.dirname(orphan.worktreePath), 'owner.json');

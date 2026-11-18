@@ -1295,7 +1295,9 @@ var CLF_DOM = (() => {
       return { node, lines, text, structured, argsWitness,
         nativeRequestId, structuredTool,
         complete:complete&&recognized, recognized, surfaceKind:approvalSurfaceKind(node),
-        allowEnabled, allow: allowEnabled === true };
+        // `allow` says this exact card exposes Allow once; readiness is a
+        // separate transient observation and must not change consent identity.
+        allowEnabled, allow: !!allowCandidate };
     }, null);
   }
 
@@ -1381,6 +1383,32 @@ var CLF_DOM = (() => {
     // CEO confirmation does not turn the synthetic DOM click into isTrusted.
     if (isModal) return 'needs-ceo';
     const initialCard = approvalCards().find(item => item?.node === card);
+    // ChatGPT can render the exact card before its Allow control is enabled.
+    // Keep the one authorized answer with this same physical card while the
+    // control settles; readiness is not part of card identity.
+    if (choice === 'allow' && initialCard) {
+      let waited = 0;
+      let delay = 100;
+      while (true) {
+        if (expected?.conversationId && expected.conversationId !== conversationId()) return 'card_changed';
+        const current = approvalCards().find(item => item?.node === card);
+        if (!card?.isConnected || !current || current.text !== initialCard.text ||
+            current.allow !== initialCard.allow || current.structured !== initialCard.structured ||
+            current.nativeRequestId !== initialCard.nativeRequestId ||
+            (expected && (current.text !== expected.raw || current.allow !== expected.allow ||
+              (!current.structured && expected.globalApproval !== true) || current.structured !== expected.structured ||
+              (expected.nativeRequestId !== undefined &&
+                (!expected.nativeRequestId || current.nativeRequestId !== expected.nativeRequestId)))))
+          return 'card_changed';
+        const candidate = approvalButtonCandidate(card, choice);
+        if (candidate && !candidate.disabled && candidate.getAttribute('aria-disabled') !== 'true') break;
+        if (waited >= 4_000) return 'unavailable';
+        const interval = Math.min(delay, 4_000 - waited);
+        await new Promise(resolve => setTimeout(resolve, interval));
+        waited += interval;
+        delay = Math.min(delay * 2, 800);
+      }
+    }
     // Capture BEFORE the first button press: the host can open its second
     // dialog synchronously in a click handler.
     const beforeDialogs = new Set([...document.querySelectorAll(

@@ -10,6 +10,7 @@ export const STOP_NOTICE_TEXTS = [
   'Its last turn produced nothing and nothing followed. Send a message there to start a fresh turn.',
   'Its last turn failed and nothing followed. Send a message there to start a fresh turn.',
   'Recovery stopped',
+  'The assigned Slot browser reported no live tab for this chat. Open the conversation there to continue.',
   "The browser did not pick up this chat's repair, so the app stopped retrying. Open its tab again and recovery resumes.",
   'ChatGPT is waiting for your approval',
   'A chat is paused until you allow or deny a tool call in ChatGPT. Click to answer it in the app.',

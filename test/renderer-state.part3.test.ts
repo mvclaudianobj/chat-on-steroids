@@ -1050,6 +1050,90 @@ it('offers to ask before using the mouse and keyboard, off by default, under the
   expect(row.hidden).toBe(false); // Linux X11 has its native consent dialog.
 });
 
+it('shows the X11 monitor allow-list and real capture state, and persists only the selected outputs', async () => {
+  const monitorState = {
+    session: 'x11' as const, captureAvailable: true, gnomePortalCompatible: false,
+    monitors: [
+      { id: 'DP-1', name: 'DP-1', width: 1920, height: 1080, x: 0, y: 0, primary: true },
+      { id: 'HDMI-1', name: 'HDMI-1', width: 1920, height: 1080, x: 1920, y: 0, primary: false }
+    ], allowedMonitorIds: ['DP-1']
+  };
+  const saveMonitors = vi.fn(async (ids: string[]) => ({ ok: true as const, data: { ...monitorState, allowedMonitorIds: ids } }));
+  const mounted = await mountChat({ platform: { family: 'linux', name: 'Linux', desktopAutomation: false } }, [], {
+    linuxMonitorsGet: async () => ({ ok: true as const, data: monitorState }),
+    linuxMonitorsSet: saveMonitors
+  });
+  const doc = mounted.window.document;
+  const row = doc.getElementById('linuxMonitorSelectionRow')!;
+  await waitFor(() => expect(doc.querySelectorAll('#linuxMonitorList input[data-monitor-id]').length).toBe(2));
+  expect(row.hidden).toBe(false);
+  expect(doc.getElementById('linuxMonitorStatus')!.textContent).toContain('X11 screenshot capture is available.');
+  expect(doc.querySelector<HTMLElement>('.linux-consent-row')!.hidden).toBe(true);
+  const checkboxes = [...doc.querySelectorAll<HTMLInputElement>('#linuxMonitorList input[data-monitor-id]')];
+  expect(checkboxes.map(input => [input.dataset.monitorId, input.checked])).toEqual([['DP-1', true], ['HDMI-1', false]]);
+  checkboxes[1]!.checked = true;
+  checkboxes[1]!.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
+  await waitFor(() => expect(saveMonitors).toHaveBeenCalledWith(['DP-1', 'HDMI-1']));
+  expect([...doc.querySelectorAll<HTMLInputElement>('#linuxMonitorList input[data-monitor-id]:checked')]
+    .map(input => input.dataset.monitorId)).toEqual(['DP-1', 'HDMI-1']);
+});
+
+it('shows the GNOME portal consent test only for compatible GNOME Wayland', async () => {
+  const compatible = {
+    session: 'wayland' as const, captureAvailable: false, gnomePortalCompatible: true,
+    monitors: [], allowedMonitorIds: []
+  };
+  const mounted = await mountChat({ platform: { family: 'linux', name: 'Linux', desktopAutomation: false } }, [], {
+    linuxMonitorsGet: async () => ({ ok: true as const, data: compatible })
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector<HTMLElement>('.linux-consent-row')!.hidden).toBe(false));
+  expect(doc.getElementById('linuxMonitorSelectionRow')!.hidden).toBe(true);
+  expect((doc.getElementById('linuxScreenshotConsent') as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('shows the X11 monitor allow-list and real capture state, and persists only the selected outputs', async () => {
+  const monitorState = {
+    session: 'x11' as const, captureAvailable: true, gnomePortalCompatible: false,
+    monitors: [
+      { id: 'DP-1', name: 'DP-1', width: 1920, height: 1080, x: 0, y: 0, primary: true },
+      { id: 'HDMI-1', name: 'HDMI-1', width: 1920, height: 1080, x: 1920, y: 0, primary: false }
+    ], allowedMonitorIds: ['DP-1']
+  };
+  const saveMonitors = vi.fn(async (ids: string[]) => ({ ok: true as const, data: { ...monitorState, allowedMonitorIds: ids } }));
+  const mounted = await mountChat({ platform: { family: 'linux', name: 'Linux', desktopAutomation: false } }, [], {
+    linuxMonitorsGet: async () => ({ ok: true as const, data: monitorState }),
+    linuxMonitorsSet: saveMonitors
+  });
+  const doc = mounted.window.document;
+  const row = doc.getElementById('linuxMonitorSelectionRow')!;
+  await waitFor(() => expect(doc.querySelectorAll('#linuxMonitorList input[data-monitor-id]').length).toBe(2));
+  expect(row.hidden).toBe(false);
+  expect(doc.getElementById('linuxMonitorStatus')!.textContent).toContain('X11 screenshot capture is available.');
+  expect(doc.querySelector<HTMLElement>('.linux-consent-row')!.hidden).toBe(true);
+  const checkboxes = [...doc.querySelectorAll<HTMLInputElement>('#linuxMonitorList input[data-monitor-id]')];
+  expect(checkboxes.map(input => [input.dataset.monitorId, input.checked])).toEqual([['DP-1', true], ['HDMI-1', false]]);
+  checkboxes[1]!.checked = true;
+  checkboxes[1]!.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
+  await waitFor(() => expect(saveMonitors).toHaveBeenCalledWith(['DP-1', 'HDMI-1']));
+  expect([...doc.querySelectorAll<HTMLInputElement>('#linuxMonitorList input[data-monitor-id]:checked')]
+    .map(input => input.dataset.monitorId)).toEqual(['DP-1', 'HDMI-1']);
+});
+
+it('shows the GNOME portal consent test only for compatible GNOME Wayland', async () => {
+  const compatible = {
+    session: 'wayland' as const, captureAvailable: false, gnomePortalCompatible: true,
+    monitors: [], allowedMonitorIds: []
+  };
+  const mounted = await mountChat({ platform: { family: 'linux', name: 'Linux', desktopAutomation: false } }, [], {
+    linuxMonitorsGet: async () => ({ ok: true as const, data: compatible })
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector<HTMLElement>('.linux-consent-row')!.hidden).toBe(false));
+  expect(doc.getElementById('linuxMonitorSelectionRow')!.hidden).toBe(true);
+  expect((doc.getElementById('linuxScreenshotConsent') as HTMLButtonElement).disabled).toBe(true); // Native opt-in is still off.
+});
+
 // CodeRabbit on #1864 (Haz's keyboard condition): the question waits in the app's window too, reachable by keyboard.
 it('shows a waiting desktop question in the app without taking the focus, and answers it from there', async () => {
   let listener: ((pending: unknown) => void) | null = null;

@@ -6,7 +6,7 @@
  */
 import type { Config, TunnelSettings } from '../shared/types.js';
 import type { ChatSlot } from '../shared/slots.js';
-import { effectiveCapabilities, getConfig } from './config.js';
+import { effectiveCapabilities, getConfig, updateConfig } from './config.js';
 import { getSecret } from './secrets.js';
 import { slotSetupApiKeyRef } from './slot-vault-identity.js';
 import type { AdditionalMcpSlot, McpEndpoint } from './mcp/server.js';
@@ -17,12 +17,16 @@ import type { SurfaceId } from './mcp/surfaces.js';
 import { slotVaultGeneration } from './marks-vault-approval.js';
 import { markspanelAccessBlocked, markspanelAdmissionEpoch } from './markspanel-auth.js';
 import { pluginManager } from './plugins/manager.js';
-import { nativePluginWitnessForSlot } from './mcp/plugin-native-authority.js';
+import { nativePluginWitnessForSlot, onNativePluginWitnessChanged } from './mcp/plugin-native-authority.js';
 import { currentNativeSlotAccount, probeNativeSlotAccount } from './slot-native-account.js';
+import { secondarySlotPortCandidates } from './slot-ports.js';
+import { startSecondarySlotBridge, stopSecondarySlotBridge } from './bridge.js';
+import { clearSlotIngress, lastSlotIngressAt, onSlotIngress } from './slot-ingress.js';
 
 type SecondarySlot = 2 | 3;
 type TransportState = 'off' | 'starting' | 'connected' | 'offline' | 'error' | 'stopping';
 type SurfaceState = { state: TransportState; lastChangeAt: number | null; detail: string };
+type RoutingDiagnostic = { registeredTunnelId: string | null; lastIngressAt: number | null };
 export type SlotRuntimeState = {
   slot: ChatSlot;
   setupProfileId: string | null;
@@ -31,6 +35,8 @@ export type SlotRuntimeState = {
   /** Monotonic publication sequence, including changes within one connection generation. */
   revision: number;
   tunnels: Record<SurfaceId, SurfaceState>;
+  /** IDs selected in this slot's live tunnel lifetime plus local ingress evidence. */
+  routing?: Record<SurfaceId, RoutingDiagnostic>;
   account: { state: 'unverified' | 'verified' | 'unavailable'; identity: string | null;
     bindingEpoch: number | null; verifiedAt: number | null; expiresAt: number | null };
   plugin: { state: 'unverified' | 'verified' | 'unavailable'; identity: string | null;
@@ -52,13 +58,14 @@ const freshState = (slot: ChatSlot): SlotRuntimeState => ({
   lastTest: null
 });
 type Lifetime = { generation: number; owner: Owner; handles: Partial<Record<SurfaceId, TunnelHandle>> };
-type RouteLease = { generation: number | null; retired: boolean };
+type RouteLease = { generation: number | null; retired: boolean; unavailableReason?: string };
 const lifetimes = new Map<SecondarySlot, Lifetime>();
 const routeLeases = new Map<SecondarySlot, RouteLease>();
 const slotEndpoints = new Map<SecondarySlot, McpEndpoint>();
 const uncertainStops = new Set<SecondarySlot>();
 const states = new Map<SecondarySlot, SlotRuntimeState>([[2, freshState(2)], [3, freshState(3)]]);
 const listeners = new Set<(slot: SecondarySlot, state: SlotRuntimeState) => void>();
+const automaticTests = new Set<SecondarySlot>();
 let generation = 0;
 let stateRevision = 0;
 
@@ -73,13 +80,18 @@ export function getSecondarySlotConnectionState(slot: SecondarySlot): SlotRuntim
 function projectVerified(slot: SecondarySlot, current: SlotRuntimeState): SlotRuntimeState {
   const connected = current.tunnels.core.state === 'connected' &&
     current.tunnels.plugins.state === 'connected';
-  const plugin = pluginManager.verificationForSlot(slot, current.tunnels.plugins.state === 'connected');
+  const pluginReceipt = pluginManager.verificationForSlot(slot, current.tunnels.plugins.state === 'connected');
+  const pluginWitness = nativePluginWitnessForSlot(slot);
+  const plugin = pluginReceipt.state === 'verified' ? pluginReceipt : pluginWitness
+    ? { state: 'verified' as const, identity: pluginWitness.identity,
+      bindingEpoch: pluginWitness.bindingEpoch, verifiedAt: pluginWitness.verifiedAt,
+      expiresAt: pluginWitness.expiresAt }
+    : pluginReceipt;
   const signIn = currentNativeSlotAccount(slot);
   const account = signIn
     ? { state: 'verified' as const, identity: signIn.identity,
       bindingEpoch: signIn.bindingEpoch, verifiedAt: signIn.verifiedAt, expiresAt: signIn.expiresAt }
     : { state: 'unverified' as const, identity: null, bindingEpoch: null, verifiedAt: null, expiresAt: null };
-  const pluginWitness = nativePluginWitnessForSlot(slot);
   const now = Date.now();
   const bothCurrent = connected && account.state === 'verified' && plugin.state === 'verified' &&
     account.identity !== null && plugin.identity !== null &&
@@ -105,6 +117,26 @@ function publish(slot: SecondarySlot, state: SlotRuntimeState): void {
   states.set(slot, next);
   for (const listener of listeners) listener(slot, structuredClone(next));
 }
+onSlotIngress(({ slot, surface: id }) => {
+  if (slot !== 2 && slot !== 3) return;
+  const current = states.get(slot)!;
+  if (!lifetimes.has(slot)) return;
+  publish(slot, { ...current, routing: { ...current.routing,
+    [id]: { ...(current.routing?.[id] ?? { registeredTunnelId: null }), lastIngressAt: lastSlotIngressAt(slot, id) }
+  } as Record<SurfaceId, RoutingDiagnostic> });
+});
+onNativePluginWitnessChanged(slot => {
+  if (!lifetimes.has(slot)) return;
+  const current = states.get(slot)!;
+  publish(slot, current);
+  const witness = nativePluginWitnessForSlot(slot);
+  if (!witness || automaticTests.has(slot)) return;
+  const prior = current.lastTest;
+  if (prior?.ok && prior.connectionGeneration === current.connectionGeneration &&
+      prior.bindingEpoch === witness.bindingEpoch && prior.pluginIdentity === witness.identity) return;
+  automaticTests.add(slot);
+  void testSecondarySlot(slot).catch(() => undefined).finally(() => automaticTests.delete(slot));
+});
 /** A verified plugin receipt may arrive after the tunnel's own connected event. */
 pluginManager.onChanged(() => {
   for (const slot of [2, 3] as const) {
@@ -116,8 +148,12 @@ pluginManager.onChanged(() => {
 });
 function surface(slot: SecondarySlot, id: SurfaceId, state: TransportState, detail = ''): void {
   const current = states.get(slot)!;
+  const registeredTunnelId = ['starting', 'connected'].includes(state)
+    ? current.routing?.[id]?.registeredTunnelId ?? null : null;
   publish(slot, { ...current, tunnels: { ...current.tunnels,
-    [id]: { state, detail, lastChangeAt: Date.now() } } });
+    [id]: { state, detail, lastChangeAt: Date.now() } },
+    ...(current.routing ? { routing: { ...current.routing,
+      [id]: { ...current.routing[id], registeredTunnelId } } } : {}) });
 }
 
 /** Never source profile or IDs from the global active Setup for a secondary slot. */
@@ -196,7 +232,7 @@ export function secondarySlotRoutes(config: Config, only?: SecondarySlot): Addit
       return routeLeases.get(slot) === lease && !lease.retired &&
         live !== undefined && lease.generation === live.generation &&
         live.owner.profileId === owner.profileId && sameOwner(owner);
-    } }];
+    }, unavailableReason: () => lease.unavailableReason ?? null }];
   });
 }
 
@@ -211,10 +247,63 @@ export async function startIsolatedSecondarySlot(slot: SecondarySlot, current = 
   const routes = secondarySlotRoutes(config, slot);
   if (routes.length !== 1) throw new Error('Secondary Slot has no valid route owner');
   const route = routes[0]!;
-  const endpoint = await startMcpServer(route.getContext, {}, { additionalSlots: routes, dedicatedSlot: slot });
+  const bridgeCandidates = secondarySlotPortCandidates(config, slot, 'bridgePort');
+  const selectedBridgePort = await startSecondarySlotBridge(slot, bridgeCandidates);
+  if (config.ui.slots?.[slot]?.bridgePort !== selectedBridgePort) {
+    try {
+      await updateConfig(latest => {
+        const slots = latest.ui.slots;
+        const row = slots?.[slot] ?? config.ui.slots?.[slot];
+        if (!slots || !row) throw new Error(`Slot ${slot} configuration unavailable while saving Browser Bridge port`);
+        return { ...latest, ui: { ...latest.ui, slots: {
+          ...slots, [slot]: { ...row, bridgePort: selectedBridgePort }
+        } } };
+      });
+    } catch (error) {
+      await stopSecondarySlotBridge(slot).catch(() => undefined);
+      throw error;
+    }
+  }
+  const portCandidates = secondarySlotPortCandidates(config, slot, 'mcpPort');
+  let endpoint: McpEndpoint | null = null;
+  let selectedPort: number | null = null;
+  let lastPortError: unknown;
+  for (const candidate of portCandidates) {
+    try {
+      endpoint = await startMcpServer(route.getContext, {}, {
+        port: candidate, additionalSlots: routes, dedicatedSlot: slot
+      });
+      selectedPort = candidate;
+      break;
+    } catch (error) {
+      lastPortError = error;
+      logWarn(`Slot ${slot} MCP listener port ${candidate} unavailable; trying next dedicated port`);
+    }
+  }
+  if (!endpoint || selectedPort === null) {
+    await stopSecondarySlotBridge(slot).catch(() => undefined);
+    throw lastPortError instanceof Error ? lastPortError : new Error(`Slot ${slot} has no available dedicated MCP port`);
+  }
+  if (config.ui.slots?.[slot]?.mcpPort !== selectedPort) {
+    try {
+      await updateConfig(latest => {
+        const slots = latest.ui.slots;
+        const row = slots?.[slot] ?? config.ui.slots?.[slot];
+        if (!slots || !row) throw new Error(`Slot ${slot} configuration unavailable while saving MCP port`);
+        return { ...latest, ui: { ...latest.ui, slots: {
+          ...slots, [slot]: { ...row, mcpPort: selectedPort }
+        } } };
+      });
+    } catch (error) {
+      await endpoint.stop();
+      await stopSecondarySlotBridge(slot).catch(() => undefined);
+      throw error;
+    }
+  }
   if (!current() || routeLeases.get(slot)?.retired || !secondarySlotConfigured(slot) || markspanelAccessBlocked() ||
       secondarySlotRouteSignature(getConfig(), slot) !== initialOwnerSignature) {
     await endpoint.stop();
+    await stopSecondarySlotBridge(slot).catch(() => undefined);
     throw new Error('Secondary Slot authority changed before listener admission');
   }
   slotEndpoints.set(slot, endpoint);
@@ -245,6 +334,8 @@ export async function stopIsolatedSecondarySlot(slot: SecondarySlot): Promise<vo
   }
   try { await disconnectSecondarySlot(slot); }
   catch { failed = true; }
+  try { await stopSecondarySlotBridge(slot); }
+  catch { failed = true; logWarn(`slot ${slot} Browser Bridge stop was not confirmed`); }
   if (failed) {
     uncertainStops.add(slot);
     surface(slot, 'core', 'error', 'Slot transport teardown was not confirmed');
@@ -252,9 +343,12 @@ export async function stopIsolatedSecondarySlot(slot: SecondarySlot): Promise<vo
   }
 }
 
-export function retireSecondarySlotRoute(slot: SecondarySlot): void {
+export function retireSecondarySlotRoute(slot: SecondarySlot, reason?: string): void {
   const lease = routeLeases.get(slot);
-  if (lease) lease.retired = true;
+  if (lease) {
+    lease.retired = true;
+    if (reason) lease.unavailableReason = reason;
+  }
 }
 
 
@@ -272,10 +366,14 @@ export async function connectSecondarySlot(slot: SecondarySlot, endpoint: McpEnd
     return;
   }
   if (lifetimes.has(slot)) return; // A new lifetime requires new route tokens.
+  clearSlotIngress(slot);
   const lifetime: Lifetime = { generation: ++generation, owner, handles: {} };
   lease.generation = lifetime.generation;
   lifetimes.set(slot, lifetime);
-  publish(slot, { ...freshState(slot), setupProfileId: owner.profileId, connectionGeneration: lifetime.generation });
+  publish(slot, { ...freshState(slot), setupProfileId: owner.profileId, connectionGeneration: lifetime.generation,
+    routing: { core: { registeredTunnelId: null, lastIngressAt: lastSlotIngressAt(slot, 'core') },
+      desktop: { registeredTunnelId: null, lastIngressAt: lastSlotIngressAt(slot, 'desktop') },
+      plugins: { registeredTunnelId: null, lastIngressAt: lastSlotIngressAt(slot, 'plugins') } } });
   const current = () => lifetimes.get(slot) === lifetime && sameOwner(owner);
   let apiKey: string | null;
   try { apiKey = await getSecret(slotSetupApiKeyRef(slot, owner.profileId)); }
@@ -313,6 +411,10 @@ export async function connectSecondarySlot(slot: SecondarySlot, endpoint: McpEnd
       });
       if (!current()) { await handle.stop(); break; }
       lifetime.handles[id] = handle;
+      const routing = states.get(slot)!.routing;
+      if (routing) publish(slot, { ...states.get(slot)!, routing: { ...routing,
+        [id]: { ...routing[id], registeredTunnelId: tunnelId }
+      } });
     } catch {
       surface(slot, id, 'error', 'Tunnel failed to start');
       logWarn(`slot ${slot} ${id} tunnel failed to start`);

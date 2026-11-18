@@ -28,6 +28,7 @@ vi.mock('electron', () => ({
 
 const { initConfigPath } = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
+const { initCluster } = await import('../src/main/cluster.js');
 const controlApi = await import('../src/main/control-api.js');
 
 let dir: string;
@@ -36,6 +37,7 @@ beforeAll(async () => {
   dir = await makeTempDir('clf-control-api-');
   initConfigPath(dir);
   initSecretsPath(dir);
+  initCluster(dir);
   controlApi.initControlApiPath(dir);
 });
 
@@ -145,8 +147,21 @@ describe('local control API listener', () => {
     const health = await request(port, '/v1/health', { headers: auth });
     expect(health.body).toMatchObject({
       protocol: 1,
-      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview', '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config']
+      routes: ['/v1/health', '/v1/status', '/v1/sessions', '/v1/automations', '/v1/sessions/{id}', '/v1/sessions/{id}/events', '/v1/sessions/{id}/events/stream', '/v1/inputs', '/v1/agents', '/v1/workers/{ownerId}', '/v1/workers/{ownerId}/reports', '/v1/log', '/v1/models', '/v1/session-import/sources', '/v1/session-import/sessions', '/v1/session-import/preview', '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config', '/v1/cluster/identity']
     });
+  });
+
+  it('projects the local cluster identity through the authenticated control API without exposing private material', async () => {
+    await controlApi.startControlApi();
+    const { port, token } = await readEndpoint();
+    const auth = { authorization: `Bearer ${token}` };
+    const before = await request(port, '/v1/cluster/identity', { headers: auth });
+    expect(before.status).toBe(200);
+    expect(before.body).toMatchObject({ version: 1, nickname: '' });
+    expect(before.body.installationId).toMatch(/^[a-f0-9]{32}$/);
+
+    expect(before.body).not.toHaveProperty('privateKey');
+    expect(before.body).not.toHaveProperty('secret');
   });
 
   it('serves status from the live owners without a secret path or token', async () => {

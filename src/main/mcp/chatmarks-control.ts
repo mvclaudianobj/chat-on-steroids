@@ -3,12 +3,14 @@ import { z } from 'zod';
 import { getConfig } from '../config.js';
 import { listProjects } from '../projects.js';
 import { getSession } from '../session/store.js';
+import { getCompany } from '../company-store.js';
 import { onSessionChange } from '../session/recorder.js';
 import { RequestError } from '../control-request-error.js';
 import type { ControlApiEvent, ControlApiEvents, ControlApiSessionDetail } from '../../shared/control-api.js';
 import { currentCaller } from './call-context.js';
 import { REASONING_EFFORTS } from '../../shared/session.js';
 import { AGENT_ENGINE_IDS } from '../../shared/agent-engine.js';
+import { companyChiefSchema, companyRoleAssignmentSchema, companyRoleSchema, companySeatSchema } from '../../shared/company.js';
 import { fail, failIdentity, guard, ok, type SurfaceRegistrar, type ToolResult } from './kernel.js';
 
 /** The CEO-designated Empresa project, shared with the Company's approval scope. */
@@ -21,8 +23,25 @@ const statusSchema = z.object({ sessionId: id }).strict();
 const sendSchema = z.object({ id: messageId.optional(), sessionId: id, text: content, interrupt: z.boolean().optional(),
   delivery: z.enum(['queue', 'immediate']).optional() }).strict();
 const newSchema = z.object({ id: messageId.optional(), text: content, engine: z.enum(AGENT_ENGINE_IDS).optional(),
-  title: z.string().trim().min(1).max(160).optional(), ...modelFields }).strict();
+  title: z.string().trim().min(1).max(160).optional(), projectPrincipal: companyChiefSchema.optional(),
+  slot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(), ...modelFields })
+  .strict().refine(args => args.engine === undefined || args.slot === undefined,
+    { path: ['slot'], message: 'slot is only available for ChatGPT chats' });
 const waitSchema = z.object({ sessionId: id, from: z.number().int().min(0).max(10_000_000).optional(), timeoutSeconds: z.number().int().min(1).max(60).optional() }).strict();
+const companyControlSchema = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('read') }).strict(),
+  z.object({ action: z.literal('read_chat'), sessionId: id }).strict(),
+  z.object({ action: z.literal('read_bindings') }).strict(),
+  z.object({ action: z.literal('configure_seats'), name: z.string().trim().min(1).max(100), seatCount: z.number().int().min(1).max(10) }).strict(),
+  z.object({ action: z.literal('assign_role'), role: companyRoleSchema, assignment: companyRoleAssignmentSchema }).strict(),
+  z.object({ action: z.literal('set_worker_limits'), maxWorkers: z.number().int().min(1).max(8), globalMaxWorkers: z.number().int().min(0).max(64) }).strict(),
+  z.object({ action: z.literal('set_goal'), sessionId: id, enabled: z.boolean(), mode: z.enum(['goal', 'loop']) }).strict(),
+  z.object({ action: z.literal('set_access'), sessionId: id, mode: z.enum(['blocked', 'trusted', 'normal']) }).strict(),
+  z.object({ action: z.literal('confirm_bindings'), entries: z.array(z.object({ seat: companySeatSchema,
+    sessionId: id, conversationId: z.string().min(1).max(160) }).strict()).min(1).max(10) }).strict(),
+  z.object({ action: z.literal('revoke_binding'), seat: companySeatSchema }).strict(),
+  z.object({ action: z.literal('bind_role_chat'), principal: companyRoleSchema, sessionId: id.nullable() }).strict()
+]);
 
 function enabled(): boolean {
   const { enabled, allowActions, coreTools } = getConfig().controlApi;
@@ -42,6 +61,13 @@ async function companyOwner(): Promise<string> {
   if (matches.length !== 1 || session.projectId !== matches[0]!.id) throw new RequestError(403, 'company_project_required');
   if (!enabled()) throw new RequestError(403, 'core_tools_disabled');
   return session.projectId;
+}
+
+async function companyPrincipal(value: z.infer<typeof companyChiefSchema> | undefined): Promise<void> {
+  if (!value) return;
+  const { company } = await getCompany();
+  if (!company.seats.includes(value) && !company.roles.some(role => role === value))
+    throw new RequestError(404, 'company_principal_not_found');
 }
 
 async function companyTarget(projectId: string, sessionId: string, callerId: string | null): Promise<void> {
@@ -157,12 +183,28 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
       ...(args.interrupt ? { interrupt: true } : {}), ...(args.delivery ? { delivery: args.delivery } : {}) }, args.sessionId);
   }));
   reg.register('chatmarks_new_chat', {
-    description: 'Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. Optional UUID idempotency key. The result contains the session id and admission receipt.',
+    description: 'Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. For ChatGPT, slot selects an exact ready account slot (1, 2 or 3); a disconnected slot is refused. Optional projectPrincipal names the configured company seat or role this chat is intended to serve. Optional UUID idempotency key.',
     inputSchema: newSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   }, args => execute('chatmarks_new_chat', async () => {
     if (reg.ctx.readOnly) return fail('TOOL_DISABLED: chatmarks_new_chat requires Read-only mode off.');
     const projectId = await companyOwner();
+    await companyPrincipal(args.projectPrincipal);
     return scopedAction({ id: args.id ?? randomUUID(), projectId, text: args.text,
+      ...(args.slot !== undefined ? { slot: args.slot } : {}),
+      ...(args.projectPrincipal ? { projectPrincipal: args.projectPrincipal } : {}),
+      ...(args.engine ? { engine: args.engine } : {}), ...(args.title ? { title: args.title } : {}),
+      ...(args.model ? { model: args.model } : {}), ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) });
+  }));
+  reg.register('chatmarks_ask', {
+    description: 'Creates a new chat in Empresa with an initial request. Optional slot selects an exact ready ChatGPT account slot (1, 2 or 3); disconnected slots are refused. API agents can be selected with engine. projectPrincipal names the configured company seat or role this chat is intended to serve.',
+    inputSchema: newSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+  }, args => execute('chatmarks_ask', async () => {
+    if (reg.ctx.readOnly) return fail('TOOL_DISABLED: chatmarks_ask requires Read-only mode off.');
+    const projectId = await companyOwner();
+    await companyPrincipal(args.projectPrincipal);
+    return scopedAction({ id: args.id ?? randomUUID(), projectId, text: args.text,
+      ...(args.slot !== undefined ? { slot: args.slot } : {}),
+      ...(args.projectPrincipal ? { projectPrincipal: args.projectPrincipal } : {}),
       ...(args.engine ? { engine: args.engine } : {}), ...(args.title ? { title: args.title } : {}),
       ...(args.model ? { model: args.model } : {}), ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}) });
   }));
@@ -210,4 +252,53 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
     await companyOwner();
     return ok(JSON.stringify(result));
   }));
+  reg.register('chatmarks_company_control', {
+    description: 'Reads Company configuration and chat bindings, or requests a Company change through the existing Local Control API owner. Every change still requires the CEO native confirmation; external cluster/network operations are not available here.',
+    inputSchema: companyControlSchema,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  }, args => execute('chatmarks_company_control', async () => {
+    const projectId = await companyOwner();
+    if (args.action === 'read' || args.action === 'read_chat' || args.action === 'read_bindings') {
+      if ((await import('../control-api.js')).rateLimited()) throw new RequestError(429, 'rate_limited');
+      const sessionId = args.action === 'read_chat' ? args.sessionId : undefined;
+      if (sessionId) await companyTarget(projectId, sessionId, currentCaller().sessionId ?? null);
+      const route = args.action === 'read_bindings' ? '/v1/company/bindings' : '/v1/company/config';
+      const params = sessionId ? new URLSearchParams({ sessionId }) : new URLSearchParams();
+      const result = await (await import('../control-reads.js')).serveRead(route, params);
+      await companyOwner();
+      if (sessionId) await companyTarget(projectId, sessionId, currentCaller().sessionId ?? null);
+      if (result === undefined) throw new RequestError(404, 'not_found');
+      return ok(JSON.stringify(result));
+    }
+    if (reg.ctx.readOnly || getConfig().readOnly === true)
+      return fail('TOOL_DISABLED: Company changes require Read-only mode off.');
+    const { actionRateLimited, runAction } = await import('../control-api.js');
+    if (actionRateLimited()) throw new RequestError(429, 'rate_limited');
+    const request = companyActionRequest(args);
+    const result = await runAction(async () => {
+      if (reg.ctx.readOnly || getConfig().readOnly === true) throw new RequestError(403, 'read_only');
+      const liveProjectId = await companyOwner();
+      if (liveProjectId !== projectId) throw new RequestError(409, 'company_project_changed');
+      const targetSession = 'sessionId' in args ? args.sessionId : undefined;
+      if (targetSession) await companyTarget(projectId, targetSession, currentCaller().sessionId ?? null);
+      const answer = await (await import('../control-actions.js')).serveAction(request.method, request.route, request.body);
+      if (!answer) throw new RequestError(404, 'not_found');
+      return answer;
+    });
+    return result.status >= 400 ? fail(JSON.stringify(result.body)) : ok(JSON.stringify(result.body));
+  }));
+}
+
+function companyActionRequest(args: z.infer<typeof companyControlSchema>): { method: string; route: string; body: unknown } {
+  switch (args.action) {
+    case 'configure_seats': return { method: 'POST', route: '/v1/company/config/seats', body: { name: args.name, seatCount: args.seatCount } };
+    case 'assign_role': return { method: 'POST', route: '/v1/company/config/roles', body: { role: args.role, assignment: args.assignment } };
+    case 'set_worker_limits': return { method: 'POST', route: '/v1/company/config/limits', body: { maxWorkers: args.maxWorkers, globalMaxWorkers: args.globalMaxWorkers } };
+    case 'set_goal': return { method: 'POST', route: '/v1/company/config/goal', body: { sessionId: args.sessionId, enabled: args.enabled, mode: args.mode } };
+    case 'set_access': return { method: 'POST', route: '/v1/company/config/access', body: { sessionId: args.sessionId, mode: args.mode } };
+    case 'confirm_bindings': return { method: 'POST', route: '/v1/company/bindings/confirm', body: { entries: args.entries } };
+    case 'revoke_binding': return { method: 'POST', route: '/v1/company/bindings/revoke', body: { seat: args.seat } };
+    case 'bind_role_chat': return { method: 'POST', route: '/v1/company/bindings/role', body: { principal: args.principal, sessionId: args.sessionId } };
+    default: throw new RequestError(400, 'invalid_body');
+  }
 }

@@ -16,6 +16,9 @@ const epochs = new Map<ChatSlot, number>();
 const bindingIds = new Map<ChatSlot, string>();
 /** Volatile, native-issued HTTP generation capabilities. Never persisted or returned by HTTP. */
 const claimProofs = new Map<ChatSlot, string>();
+/** A same-browser rebind may overlap HTTP already sent with the prior native worker. */
+const previousClaimProofs = new Map<ChatSlot, { browserId: string; proof: string; expiresAt: number }>();
+const CLAIM_PROOF_GRACE_MS = 2_000;
 /** Only a native rebind within the same living partition can carry old browser custody forward. */
 const superseded = new Map<ChatSlot, Set<string>>();
 const VALID_BROWSER_ID = /^[a-z0-9]{16,64}$/;
@@ -51,6 +54,7 @@ export function bindEmbeddedSlotBrowser(slot: ChatSlot, browserId: string | null
     epochs.set(slot, (epochs.get(slot) ?? 0) + 1);
     bindingIds.set(slot, randomUUID());
     claimProofs.set(slot, randomBytes(32).toString('base64url'));
+    previousClaimProofs.delete(slot);
   }
   identities.set(slot, browserId);
   return true;
@@ -65,6 +69,12 @@ export function rebindEmbeddedSlotBrowser(slot: ChatSlot, browserId: string | nu
   hostRunning: boolean): boolean {
   if (!browserId || embeddedSlotBindingRefusalReason(slot, browserId, hostRunning, 'rebind')) return false;
   const prior = identities.get(slot);
+  const priorProof = claimProofs.get(slot);
+  if (prior === browserId && priorProof) {
+    previousClaimProofs.set(slot, { browserId, proof: priorProof, expiresAt: Date.now() + CLAIM_PROOF_GRACE_MS });
+  } else {
+    previousClaimProofs.delete(slot);
+  }
   if (prior && prior !== browserId) {
     const aliases = superseded.get(slot) ?? new Set<string>();
     aliases.add(prior);
@@ -91,9 +101,10 @@ export function successorEmbeddedBrowser(slot: ChatSlot, previous: string | null
   return identities.get(slot) ?? null;
 }
 
-/** A newer Electron service worker was detected; even outstanding HTTP calls lose authority. */
+/** A sign-out revokes current and grace-window HTTP authority immediately. */
 export function suspendEmbeddedSlotClaimProof(slot: ChatSlot): void {
   claimProofs.delete(slot);
+  previousClaimProofs.delete(slot);
 }
 
 /** Only the native service-worker IPC handler may pass this opaque value to its worker. */
@@ -105,8 +116,11 @@ export function nativeEmbeddedSlotClaimProof(slot: ChatSlot, browserId: string |
 export function embeddedSlotClaimProofMatches(slot: ChatSlot, browserId: string | null,
   proof: unknown): boolean {
   const current = nativeEmbeddedSlotClaimProof(slot, browserId);
-  if (!current || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return false;
-  return timingSafeEqual(Buffer.from(current), Buffer.from(proof));
+  if (typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return false;
+  if (current && timingSafeEqual(Buffer.from(current), Buffer.from(proof))) return true;
+  const previous = previousClaimProofs.get(slot);
+  return !!browserId && previous?.browserId === browserId && previous.expiresAt > Date.now() &&
+    timingSafeEqual(Buffer.from(previous.proof), Buffer.from(proof));
 }
 
 /** One native partition incarnation. Clearing/rebinding cannot resurrect its old authority. */
@@ -130,6 +144,7 @@ export function clearEmbeddedSlotBrowser(slot: ChatSlot): void {
   identities.delete(slot);
   bindingIds.delete(slot);
   claimProofs.delete(slot);
+  previousClaimProofs.delete(slot);
   superseded.delete(slot);
 }
 
@@ -138,5 +153,6 @@ export function resetEmbeddedSlotBindingsForTests(): void {
   epochs.clear();
   bindingIds.clear();
   claimProofs.clear();
+  previousClaimProofs.clear();
   superseded.clear();
 }

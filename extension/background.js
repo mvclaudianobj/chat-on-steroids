@@ -31,6 +31,8 @@ const activeTabs = globalThis.chrome?.debugger ? createActiveTabs(chrome) : null
 // The app's Auto order (src/shared/browser-bridge.ts): the primary range, then two fallback ranges
 // for when Windows reserves 8765-8769 (#1314). Refused local ports fail at once, so scanning is cheap.
 const PORTS = [8765, 8766, 8767, 8768, 8769, 18765, 18766, 18767, 18768, 18769, 38765, 38766, 38767, 38768, 38769];
+let nativeBridgePort = null;
+let nativeSlotNumber = null;
 const HELLO_TIMEOUT_MS = 1200;
 const REQUEST_TIMEOUT_MS = 10_000;
 /**
@@ -249,6 +251,8 @@ let tabConversations = {};
 let tabDocuments = {};
 /** Highest same-document SPA navigation generation accepted for each tab. */
 let tabEpochs = {};
+/** In-memory idempotency for approval reveal delivery; duplicate status replies never re-open a tab. */
+const approvalRevealReceipts = new Map();
 let retiredDocuments = {};
 /** Durable terminal lease; cleared only when a different browser document speaks. */
 let terminalDocuments = {};
@@ -399,9 +403,16 @@ async function loadOnce() {
     let lastError = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        const issued = await globalThis.__cosBrowserWorker.call('app.slotBinding', [browserId]);
-        if (typeof issued === 'string' && /^[A-Za-z0-9_-]{43}$/.test(issued)) {
-          nativeSlotProof = issued;
+        const binding = await requestNativeSlotBinding();
+        if (binding) {
+          nativeSlotProof = binding.proof;
+          nativeBridgePort = binding.bridgePort;
+          nativeSlotNumber = binding.slot;
+          // The embedded profile may contain a legacy/global bridge port from before
+          // slot listeners existed. The native owner decides the only eligible port.
+          port = nativeBridgePort;
+          portCheckedAt = 0;
+          portCompatible = null;
           lastError = null;
           break;
         }
@@ -1253,6 +1264,24 @@ let workerStampValue = '';
 let browserId = '';
 // Issued only by the current Electron partition worker; never stored in chrome.storage.
 let nativeSlotProof = '';
+/** Startup and discovery share one native bind so overlapping callers use one proof. */
+let nativeSlotBindingFlight = null;
+function requestNativeSlotBinding() {
+  if (!globalThis.__cosBrowserWorker || !browserId) return Promise.resolve(null);
+  nativeSlotBindingFlight ??= globalThis.__cosBrowserWorker.call('app.slotBinding', [browserId])
+    .then(issued => {
+      const proof = typeof issued === 'string' ? issued : issued?.proof;
+      const bridgePort = typeof issued === 'object' && issued !== null ? issued.bridgePort : null;
+      const slot = typeof issued === 'object' && issued !== null ? issued.slot : null;
+      if (typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof) ||
+          (bridgePort !== null && (!Number.isInteger(bridgePort) || bridgePort < 1024 || bridgePort > 65535)) ||
+          (slot !== null && slot !== 1 && slot !== 2 && slot !== 3)) return null;
+      return { proof, bridgePort, slot };
+    })
+    .catch(() => null)
+    .finally(() => { nativeSlotBindingFlight = null; });
+  return nativeSlotBindingFlight;
+}
 const workerStampReady = (async () => {
   try {
     const stamped = await (await fetch(chrome.runtime.getURL('build-stamp.txt'))).text();
@@ -1293,10 +1322,42 @@ function versionHeaders() {
  */
 /** One unforced discovery at a time: requests arriving together share its answer. */
 let discoveryFlight = null;
+let discoveryFailures = 0;
+let discoveryRetryAt = 0;
+let lastDiscoveryWarningAt = 0;
 function discover(force = false) {
   if (force) return discoverNow(true);
+  if (Date.now() < discoveryRetryAt) return Promise.resolve(null);
   discoveryFlight ??= discoverNow(false).finally(() => { discoveryFlight = null; });
-  return discoveryFlight;
+  return discoveryFlight.then(found => {
+    if (found) {
+      discoveryFailures = 0;
+      discoveryRetryAt = 0;
+    } else if (globalThis.__cosBrowserWorker) {
+      void refreshNativeSlotBinding();
+      discoveryFailures = Math.min(discoveryFailures + 1, 7);
+      discoveryRetryAt = Date.now() + Math.min(30_000, 500 * 2 ** (discoveryFailures - 1));
+    }
+    return found;
+  });
+}
+
+async function refreshNativeSlotBinding() {
+  try {
+    const binding = await requestNativeSlotBinding();
+    if (!binding || (binding.slot !== 1 && binding.slot !== 2 && binding.slot !== 3)) return false;
+    nativeSlotProof = binding.proof;
+    nativeBridgePort = binding.bridgePort;
+    nativeSlotNumber = binding.slot;
+    if (port !== binding.bridgePort) {
+      port = binding.bridgePort;
+      portCheckedAt = 0;
+      portCompatible = null;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function cleanInstance(value) {
@@ -1372,7 +1433,10 @@ async function discoverNow(force, anyInstance = false) {
     }
   }
   let fallback = null;
-  for (const candidate of PORTS) {
+  const candidates = globalThis.__cosBrowserWorker
+    ? (nativeSlotNumber === 2 || nativeSlotNumber === 3
+      ? (Number.isInteger(nativeBridgePort) ? [nativeBridgePort] : []) : PORTS) : PORTS;
+  for (const candidate of candidates) {
     const body = await hello(candidate);
     if (!body) continue;
     // Another app instance (an installed app beside `npm run dev`): not ours, keep looking.
@@ -1485,6 +1549,10 @@ async function call(path, init = {}, retried = false) {
     // request simply outlived the wait — so keep the port, and say so in a way the caller can
     // act on. Dropping it here made every slow answer cost a rediscovery as well.
     if (detail === TIMED_OUT) return { ok: false, status: 0, error: detail, retryable: true };
+    if (globalThis.__cosBrowserWorker && Date.now() - lastDiscoveryWarningAt >= 10_000) {
+      lastDiscoveryWarningAt = Date.now();
+      console.warn(`[Chat Marks] Bridge connection failed on 127.0.0.1:${found.port}; rediscovery will back off.`);
+    }
     // Anything else never reached anything, so the belief that the app is on this port is
     // exactly what has just been disproved. Next call looks properly.
     forgetPort();
@@ -3849,6 +3917,97 @@ async function syncKeepAwake(tabs, everyTab = true) {
   }
 }
 
+async function showExactConversation(conversationId, authorizeAction = null) {
+  const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_URLS });
+  const matching = (Array.isArray(tabs) ? tabs : []).filter(candidate => candidate && Number.isInteger(candidate.id) &&
+    conversationFromUrl(candidate.url) === conversationId);
+  const candidates = matching.filter(candidate =>
+    !candidate.pendingUrl && candidate.status !== 'loading' && !candidate.discarded && !candidate.frozen &&
+    ownsDocument({ tab: candidate.id, documentId: tabDocuments[String(candidate.id)],
+      navigationEpoch: tabEpochs[String(candidate.id)] }));
+  // Exact conversation first, then the active tab, then the most recently accessed tab. If the
+  // best two are indistinguishable, refusing is safer than silently choosing by tab.id/query order.
+  candidates.sort((a, b) => Number(b.active === true) - Number(a.active === true) ||
+    (Number(b.lastAccessed) || 0) - (Number(a.lastAccessed) || 0));
+  const tab = candidates[0] ?? null;
+  let tabId;
+  let windowId;
+  let source = null;
+  const currentExact = async (requireActive = false) => {
+    const latest = await chrome.tabs.get(tabId).catch(() => null);
+    if (!latest || latest.pendingUrl || latest.status === 'loading' || latest.discarded || latest.frozen ||
+        conversationFromUrl(latest.url) !== conversationId || latest.windowId !== windowId ||
+        (requireActive && latest.active !== true)) throw new Error('stale_tab');
+    if (source && (tabDocuments[String(tabId)] !== source.documentId ||
+        tabEpochs[String(tabId)] !== source.navigationEpoch || !ownsDocument(source)))
+      throw new Error('stale_tab');
+    return latest;
+  };
+  if (tab) {
+    const second = candidates[1];
+    if (second && Number(tab.active === true) === Number(second.active === true) &&
+        (Number(tab.lastAccessed) || 0) === (Number(second.lastAccessed) || 0))
+      throw new Error('ambiguous_tabs');
+    tabId = tab.id;
+    windowId = tab.windowId;
+    source = { tab: tab.id, documentId: tabDocuments[String(tab.id)],
+      navigationEpoch: tabEpochs[String(tab.id)] };
+    if (!source.documentId || !ownsDocument(source)) throw new Error('stale_tab');
+    await currentExact();
+    if (authorizeAction) await authorizeAction('open');
+    await currentExact();
+    if (authorizeAction) await authorizeAction('activate');
+    await currentExact();
+    const shown = await chrome.tabs.update(tab.id, { active: true });
+    if (!shown || shown.id !== tab.id) throw new Error('stale_tab');
+    await currentExact(true);
+  } else {
+    // A matching but loading/discarded/frozen tab may be the previous worker's in-flight open.
+    // Refuse rather than creating a duplicate after a service-worker restart.
+    if (matching.length) throw new Error('stale_tab');
+    if (authorizeAction) await authorizeAction('open');
+    const created = await createUserWindowTab(`https://chatgpt.com/c/${conversationId}`, false);
+    if (!Number.isInteger(created?.id)) throw new Error('open_failed');
+    tabId = created.id;
+    const latest = await chrome.tabs.get(tabId).catch(() => null);
+    if (!latest || conversationFromUrl(latest.url) !== conversationId || latest.discarded || latest.frozen ||
+        latest.active === true)
+      throw new Error('stale_tab');
+    windowId = latest.windowId ?? created.windowId;
+  }
+  if (!Number.isInteger(windowId)) throw new Error('focus_failed');
+  // A worker tab can sit in the app's minimized background window; the user asked to see it.
+  const window = await chrome.windows.get(windowId).catch(() => null);
+  if (!window) throw new Error('focus_failed');
+  if (!tab && !source) {
+    // A newly created inactive tab must also claim the activation stage. Without this,
+    // the main process correctly rejects the success receipt as missing a claim.
+    if (authorizeAction) await authorizeAction('activate');
+    const activated = await chrome.tabs.update(tabId, { active: true });
+    if (!activated || activated.id !== tabId) throw new Error('stale_tab');
+  }
+  if (source) await currentExact(true);
+  else {
+    const latest = await chrome.tabs.get(tabId).catch(() => null);
+    if (!latest || conversationFromUrl(latest.url) !== conversationId || latest.discarded || latest.frozen ||
+        latest.windowId !== windowId || latest.active !== true)
+      throw new Error('stale_tab');
+  }
+  if (authorizeAction) await authorizeAction('focus');
+  try {
+    await chrome.windows.update(windowId, window.state === 'minimized'
+      ? { state: 'normal', focused: true } : { focused: true });
+  } catch { throw new Error('focus_failed'); }
+  if (source) await currentExact(true);
+  else {
+    const latest = await chrome.tabs.get(tabId).catch(() => null);
+    if (!latest || conversationFromUrl(latest.url) !== conversationId || latest.discarded || latest.frozen ||
+        latest.windowId !== windowId || latest.active !== true)
+      throw new Error('stale_tab');
+  }
+  return { tabId, windowId };
+}
+
 async function revealChats(ids) {
   if (!Array.isArray(ids)) return;
   for (const raw of ids.slice(0, 5)) {
@@ -3869,6 +4028,67 @@ async function revealChats(ids) {
       // Taking the chat is not showing it: say so, so the app does not count it as shown (CodeRabbit on #2027).
       await call('/reveal/failed', { method: 'POST', body: JSON.stringify({ conversationId }) }).catch(() => undefined);
     }
+  }
+}
+
+/** Emergency approval reveal: the bridge sends this only to the current browserId bound to the
+ * owning session's slot. This path only opens/focuses the page and reports a receipt; it never
+ * sends a page message, clicks a provider control, or invokes an approval action. */
+async function revealApprovalChats(requests) {
+  if (!Array.isArray(requests)) return;
+  for (const request of requests.slice(0, 5)) {
+    if (!request || typeof request.requestId !== 'string') continue;
+    const previous = approvalRevealReceipts.get(request.requestId);
+    if (previous) {
+      const receipt = await previous.promise;
+      if (!previous.sent) {
+        if (!previous.sending) previous.sending = call('/approval/reveal/result', {
+          method: 'POST', body: JSON.stringify(receipt)
+        }).then(() => { previous.sent = true; }).catch(() => undefined).finally(() => { previous.sending = null; });
+        await previous.sending;
+      }
+      continue;
+    }
+    let resolveReceipt;
+    const inFlight = new Promise(resolve => { resolveReceipt = resolve; });
+    const state = { promise: inFlight, sent: false, sending: null };
+    approvalRevealReceipts.set(request.requestId, state);
+    while (approvalRevealReceipts.size > 128)
+      approvalRevealReceipts.delete(approvalRevealReceipts.keys().next().value);
+    let ok = false;
+    let reason = 'open_failed';
+    if (typeof request.browserId !== 'string' || request.browserId !== browserId) {
+      reason = 'wrong_browser';
+    } else {
+      const conversationId = cleanConversationId(request.conversationId);
+      if (!conversationId || !Number.isInteger(request.slot) || request.slot < 1 || request.slot > 3 ||
+          typeof request.sessionId !== 'string' || typeof request.cardId !== 'string') {
+        reason = 'open_failed';
+      } else {
+        try {
+          const authorizeAction = async stage => {
+            const claim = await call('/approval/reveal/claim', {
+              method: 'POST', body: JSON.stringify({ requestId: request.requestId, stage })
+            });
+            if (!claim.ok) throw new Error('claim_refused');
+          };
+          await showExactConversation(conversationId, authorizeAction);
+          ok = true;
+          reason = '';
+        } catch (error) {
+          const code = error instanceof Error ? error.message : '';
+          reason = code === 'claim_refused' ? 'claim_refused' :
+            code === 'ambiguous_tabs' ? 'ambiguous_tabs' :
+              code === 'stale_tab' ? 'stale_tab' : code === 'focus_failed' ? 'focus_failed' : 'open_failed';
+        }
+      }
+    }
+    const receipt = { requestId: request.requestId, ok, ...(ok ? {} : { reason }) };
+    resolveReceipt(receipt);
+    if (reason === 'claim_refused') { state.sent = true; continue; }
+    state.sending = call('/approval/reveal/result', { method: 'POST', body: JSON.stringify(receipt) })
+      .then(() => { state.sent = true; }).catch(() => undefined).finally(() => { state.sending = null; });
+    await state.sending;
   }
 }
 
@@ -4030,6 +4250,7 @@ async function maintainOnce() {
   void followApp(reply.data).catch(() => undefined);
   followAppearance(reply.data.appearance);
   void revealChats(reply.data.reveals).catch(() => undefined);
+  void revealApprovalChats(reply.data.approvalReveals).catch(() => undefined);
   void followChat(reply.data.follow).catch(() => undefined);
   void runImageExports(reply.data.imageExports).catch(() => undefined);
   // Only the app's own list of open messages may call a marked page left over; an older app sends none.

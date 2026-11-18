@@ -37,6 +37,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '..
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
 import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, LogEntry, SettingsBackupChoice } from '../shared/types.js';
+import type { ClusterIdentityView } from '../shared/cluster.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -540,11 +541,6 @@ if (typeof document !== 'undefined') document.addEventListener('change', event =
     .finally(() => { if (select.isConnected) select.disabled = false; });
 }, true);
 
-if (typeof document !== 'undefined') document.addEventListener('click', event => {
-  if (!event.isTrusted || !(event.target instanceof Element) || !event.target.closest('#newChat')) return;
-  void ipcRenderer.invoke('slots:chooseNewChat', { slot: 1 }).catch(() => undefined);
-}, true);
-
 // Private preload path: only a real user click on the exact, visible app button
 // can request native confirmation. No AppApi method exposes this operation.
 if (typeof document !== 'undefined') document.addEventListener('click', event => {
@@ -1033,8 +1029,10 @@ const api = {
   desktopAskPending: () => call<DesktopAskPending | null>('desktopAsk:pending'),
   computerControlGet: (sessionId: string, conversationId: string) =>
     call<import('../main/computer/control-session.js').ComputerControlState | null>('computerControl:get', { sessionId, conversationId }),
-  computerControlSet: (sessionId: string, conversationId: string, mode: 'safe' | 'complete') =>
-    call<{ state: import('../main/computer/control-session.js').ComputerControlState; desktopConnectorInUse: boolean } | null>('computerControl:set', { sessionId, conversationId, mode }),
+  computerControlAuthorizeCommand: (sessionId: string, conversationId: string) =>
+    call<string | null>('computerControl:authorizeCommand', { sessionId, conversationId }),
+  computerControlSet: (sessionId: string, conversationId: string, mode: 'safe' | 'complete', monitorIds: string[], commandTicket: string) =>
+    call<{ state: import('../main/computer/control-session.js').ComputerControlState; desktopConnectorInUse: boolean } | null>('computerControl:set', { sessionId, conversationId, mode, monitorIds, commandTicket }),
   computerControlStop: (sessionId: string, conversationId: string) =>
     call<boolean>('computerControl:stop', { sessionId, conversationId }),
   onComputerControlChanged: (listener: (state: import('../main/computer/control-session.js').ComputerControlState | null) => void): (() => void) => {
@@ -1042,6 +1040,9 @@ const api = {
     ipcRenderer.on('computerControl:changed', wrapped);
     return () => ipcRenderer.removeListener('computerControl:changed', wrapped);
   },
+  linuxMonitorsGet: () => call<import('../shared/linux-monitors.js').LinuxMonitorState>('desktop:linuxMonitors'),
+  linuxMonitorsSet: (monitorIds: string[]) =>
+    call<import('../shared/linux-monitors.js').LinuxMonitorState>('desktop:linuxMonitorsSet', { monitorIds }),
   /** Explicit one-time GNOME screenshot consent check, never returns the screenshot itself. */
   linuxScreenshotConsent: () => call<{ pngBytes: number }>('desktop:linuxScreenshotConsent'),
   answerDesktopAsk: (id: string, choice: 'go' | 'not-now') => call<boolean>('desktopAsk:answer', { id, choice }),
@@ -1162,6 +1163,10 @@ const api = {
     ipcRenderer.on('vault:pending-changed', wrapped);
     return () => ipcRenderer.removeListener('vault:pending-changed', wrapped);
   },
+  cluster: (action: 'view' | 'update', payload?: { nickname?: string }) =>
+    action === 'view'
+      ? call<ClusterIdentityView>('cluster:request', { action: 'view' })
+      : call<ClusterIdentityView>('cluster:request', { action: 'update', payload }),
   remoteHosts: (action: string, payload?: unknown) => {
     if (!['list', 'save', 'delete', 'impact', 'trash', 'restore', 'test', 'install', 'cancel', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
     return call<unknown>(`remoteHosts:${action}`, payload);
@@ -1449,6 +1454,10 @@ const api = {
   setZoom: (factor: number) => call<number>('window:zoom', { factor }),
   getZoom: () => call<number>('window:getZoom'),
   openSessionChat: (id: string) => call<boolean>('sessions:openChat', { id }),
+  openConversationChat: (conversationId: string) => call<boolean>('sessions:openConversationChat', { conversationId }),
+  /** Opens only the exact approval conversation in the browser proven to own its session/slot. */
+  openApprovalInBrowser: (target: { sessionId: string; cardId: string }) =>
+    call<boolean>('sessions:openApprovalInBrowser', target),
   /** ChatGPT's tool approval card in this chat's page, as the app may show it (2.1.38). */
   approvalCard: (id: string) => call<ApprovalCardView | null>('sessions:approvalCard', { id }),
   approvalCards: (id: string) => call<ApprovalCardView[]>('sessions:approvalCards', { id }),

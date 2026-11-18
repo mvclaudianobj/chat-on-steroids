@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { approvalAnswerFor, resetApprovalWaits } from '../src/main/approval-wait.js';
 import { APPROVAL_REREAD_TIMEOUT_MS, completeApprovalReread, offerApprovalReread,
-  requestApprovalReread, resetApprovalRereadsForTests } from '../src/main/approval-reread.js';
+  requestApprovalReread, requestApprovalResync, resetApprovalRereadsForTests } from '../src/main/approval-reread.js';
 
 const chat = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const cardId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -77,4 +77,17 @@ it('same-card double click is single-flight; another card cannot claim the outst
   expect(completeApprovalReread(chat, offered.nonce, [{ id: cardId, complete: true, allow: false }])).toBe(true);
   expect(await first).toMatchObject({ state: 'updated' });
   expect(wake).toHaveBeenCalledTimes(1);
+});
+
+it('a stale approval click can request a fresh card inventory without carrying its choice', async () => {
+  const wake = vi.fn();
+  const pending = requestApprovalResync(chat, null, () => true, wake);
+  expect(wake).toHaveBeenCalledExactlyOnceWith(chat);
+  expect(offerApprovalReread(chat, [])).toBeNull();
+  const offered = offerApprovalReread(chat, [otherCard]);
+  expect(offered).toMatchObject({ cardId: '*', nonce: expect.any(String) });
+  expect(completeApprovalReread(chat, offered!.nonce,
+    [{ id: otherCard, complete: true, allow: true }])).toBe(true);
+  expect(await pending).toMatchObject({ state: 'updated' });
+  expect(approvalAnswerFor(chat)).toBeNull();
 });

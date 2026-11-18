@@ -96,6 +96,7 @@ export function initSlots(api: SlotsApi, options: Options): {
   }
   function paintRuntime(slot: ChatSlot, terminal?: { action: 'connect' | 'disconnect' | 'test' | 'activate'; ok: boolean; error?: string | null }): void {
     const wizard = runtimeWizard(slot);
+    if (snapshot) paintConnectionBadges(snapshot.connections);
     const oldTimer = expiryTimers.get(slot);
     if (oldTimer) { clearTimeout(oldTimer); expiryTimers.delete(slot); }
     if (!wizard) return;
@@ -183,7 +184,7 @@ export function initSlots(api: SlotsApi, options: Options): {
       const name = make('strong'); name.textContent = t('Slot {0}', [String(slot)]);
       const state = make('span', 'slot-connection-state');
       state.dataset.connection = connection.state;
-      const observation = connection.state === 'connected' ? t('Connected (account not verified)')
+      const observation = connection.state === 'connected' ? connectedLabel(slot)
         : connection.seenAt === null ? t('Connection not verified') : t('Disconnected');
       state.textContent = observation;
       state.setAttribute('role', 'status');
@@ -306,8 +307,9 @@ export function initSlots(api: SlotsApi, options: Options): {
     const heading = make('strong');
     heading.textContent = t('Slot {0}', [String(slot)]);
     const status = make('p');
+    status.dataset.slotConnectionSummary = String(slot);
     status.textContent = connection.state === 'connected'
-      ? t('Connected (account not verified)') : t('Connection not verified');
+      ? connectedLabel(slot) : t('Connection not verified');
     status.setAttribute('role', 'status');
     const selector = make('select');
     selector.dataset.slotSetupProfile = '';
@@ -377,7 +379,7 @@ export function initSlots(api: SlotsApi, options: Options): {
         hint.tabIndex = -1;
         hint.hidden = choice.enabled !== true;
         hint.textContent = choice.enabled === true
-          ? t('Saving changed tunnel IDs will disable this slot until it is enabled again.') : '';
+          ? t('Saving changed tunnel IDs will reconnect this slot with the updated Setup profile.') : '';
         editor.append(hint);
       }
       const other = CHAT_SLOTS.filter(candidate => candidate !== slot);
@@ -532,9 +534,12 @@ export function initSlots(api: SlotsApi, options: Options): {
     if (!detail || !safeSlot(detail.slot) || detail.slot === 1 ||
         detail.state?.slot !== detail.slot ||
         detail.state.setupProfileId !== (snapshot?.slots[detail.slot]?.setupProfileId ?? null)) return;
+    const oldAccountState = runtimeStates.get(detail.slot)?.account.state;
     if (!acceptRuntime(detail.slot, detail.state)) return;
     runtimeReadGeneration.set(detail.slot, (runtimeReadGeneration.get(detail.slot) ?? 0) + 1);
     paintRuntime(detail.slot);
+    if (runtimeStates.get(detail.slot)?.account.state !== oldAccountState)
+      void refreshBrowserStatus(detail.slot);
   };
   // The written contract names slot-runtime:changed; Steve's current isolated
   // preload forwards slots:runtime-changed. Both carry the same native projection.
@@ -618,15 +623,26 @@ export function initSlots(api: SlotsApi, options: Options): {
   }
 
   function paintConnectionBadges(connections: SlotsSnapshot['connections']): void {
+    for (const summary of setupDetails?.querySelectorAll<HTMLElement>('[data-slot-connection-summary]') ?? []) {
+      const slot = Number(summary.dataset.slotConnectionSummary);
+      if (!safeSlot(slot)) continue;
+      summary.textContent = connections[slot].state === 'connected' ? connectedLabel(slot) :
+        connections[slot].seenAt === null ? t('Connection not verified') : t('Disconnected');
+    }
     for (const badge of setupDetails?.querySelectorAll<HTMLElement>('[data-slot-card] .slot-connection-state') ?? []) {
       const slot = Number(badge.closest<HTMLElement>('[data-slot-card]')?.dataset.slotCard);
       if (!safeSlot(slot)) continue;
       const connection = connections[slot];
-      const label = connection.state === 'connected' ? t('Connected (account not verified)') :
+      const label = connection.state === 'connected' ? connectedLabel(slot) :
         connection.seenAt === null ? t('Connection not verified') : t('Disconnected');
       if (badge.dataset.connection !== connection.state) badge.dataset.connection = connection.state;
       if (badge.textContent !== label) badge.textContent = label;
     }
+  }
+
+  function connectedLabel(slot: ChatSlot): string {
+    return slot !== 1 && runtimeStates.get(slot)?.account.state === 'verified'
+      ? t('Connected (account verified)') : t('Connected (account not verified)');
   }
 
   function reconcileControls(previous: SlotsSnapshot, next: SlotsSnapshot): void {
@@ -642,7 +658,7 @@ export function initSlots(api: SlotsApi, options: Options): {
       if (tunnelWarning) {
         tunnelWarning.hidden = !tunnelEditingBlocked;
         tunnelWarning.textContent = tunnelEditingBlocked
-          ? t('Saving changed tunnel IDs will disable this slot until it is enabled again.') : '';
+          ? t('Saving changed tunnel IDs will reconnect this slot with the updated Setup profile.') : '';
       }
       for (const input of tunnelInputs) input.disabled = tunnelEditingBlocked;
       if (tunnelEditingBlocked && focusedTunnel) tunnelWarning?.focus();
@@ -806,12 +822,6 @@ export function initSlots(api: SlotsApi, options: Options): {
     const detail = (event as CustomEvent<{ ok: boolean; error: string | null }>).detail;
     if (!detail?.ok) options.toast(detail?.error || t('Chat stayed in its original slot.'));
     else { options.toast(t('Chat slot updated.')); void refresh(); }
-  });
-  document.addEventListener('click', event => {
-    if ((event.target as Element).closest?.('#newChat')) {
-      picker.value = '1';
-      updatePickerHelp();
-    }
   });
   window.addEventListener('jarvis:selection', () => { syncNotice(); void refresh(); });
   onLanguageChange(() => {

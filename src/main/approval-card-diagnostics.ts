@@ -66,9 +66,9 @@ const lifecycleSchema = z.object({
   card: z.string().regex(/^[a-f0-9]{12}$/),
   /** Full bounded card text after the existing secret redactor; raw secrets never enter audit. */
   cardText: z.string().max(14_000).optional(),
-  phase: z.enum(['consent','token','click','revoke']),
+  phase: z.enum(['consent','token','click','revoke','open']),
   outcome: z.enum(['accepted','issued','clicked','dismissed','allowed','waiting-second-step','needs-ceo','not_confirmed',
-    'card_changed','unavailable','already_pressed','expired','revoked']),
+    'card_changed','unavailable','already_pressed','expired','revoked','opened-in-browser']),
   actor: z.enum(['ceo','grant','coo','other']),
   choice: z.enum(['allow-once','chat','task','project','four-hours','seat','until-restart','global-until-restart','deny']).optional(),
   persistent: z.boolean().optional()
@@ -248,6 +248,6 @@ export async function copyableApprovalCardDiagnostics(): Promise<string> {
     'Chat Marks — últimos cartões de aprovação (dados redigidos)',
     ...entries.map(row => `${new Date(row.at).toISOString()} | chat ${row.chat} | cartão ${row.card} | origem ${row.principal ?? 'unknown'}${row.prime ? ` · prime ${row.prime}` : ''} | layout ${row.layout ?? 'unavailable'} | ferramenta ${row.tool} | conector ${row.connector ?? 'não comprovado'} | hash ação ${row.actionHash ?? 'indisponível'} | chave ${row.grantKey ?? 'indisponível'} | grant ${row.grantReason ?? 'sem avaliação'} | regra ${row.rule ?? 'sem avaliação'}/${row.ruleResult ?? 'sem resultado'}${row.ruleReason ? `/${row.ruleReason}` : ''} | ${row.status} | ${row.allow ? 'Allow disponível' : 'Allow indisponível'}${row.decision ? ` | ${row.decision.route}/${row.decision.decision}/${row.decision.reason}` : ''}\n  ${row.excerpt.join(' · ')}`),
     'Ciclo da aprovação: consentimento != token != clique; dismissed = cartão desapareceu, não prova aceite do provedor',
-    ...lifecycle.map(row => `${new Date(row.at).toISOString()} | chat ${row.chat} | cartão ${row.card} | ${row.phase}/${row.outcome}/${row.actor}${row.choice ? `/${row.choice}` : ''}${row.cardText ? `\n  cartão (segredos redigidos): ${row.cardText}` : ''}`)
+    ...lifecycle.map(row => `${new Date(row.at).toISOString()} | chat ${row.chat} | cartão ${row.card} | ${row.phase === 'open' && row.outcome === 'opened-in-browser' ? 'aberto no navegador' : `${row.phase}/${row.outcome}/${row.actor}`}${row.choice ? `/${row.choice}` : ''}${row.cardText ? `\n  cartão (segredos redigidos): ${row.cardText}` : ''}`)
   ].join('\n').slice(0, 150_000);
 }

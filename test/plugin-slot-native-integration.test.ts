@@ -63,8 +63,8 @@ async function rpc(url: string, method: string, params: Record<string, unknown>,
   return { status: response.status, body: JSON.parse(data) };
 }
 
-it('executes a Slot 2 plugin only with its exact native session and route proof', async () => {
-  dir = await makeTempDir('plugin-native-slot2-');
+it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native session and route proof', async slot => {
+  dir = await makeTempDir(`plugin-native-slot${slot}-`);
   initConfigPath(dir);
   await loadConfig();
   initDurableStore(dir);
@@ -80,60 +80,64 @@ it('executes a Slot 2 plugin only with its exact native session and route proof'
     });
     const pluginId = installed.plugins[0]!.id;
     const config = getConfig();
-    const profile = 'native-slot2-profile';
-    const browserId = '1234567890123456';
-    config.ui.slots![2] = { ...config.ui.slots![2], enabled: true,
+    const profile = `native-slot${slot}-profile`;
+    const other = slot === 2 ? 3 : 2;
+    const otherProfile = `native-slot${other}-profile`;
+    const browserId = slot === 2 ? '1234567890123456' : 'abcdefghijklmnop';
+    config.ui.slots![slot] = { ...config.ui.slots![slot], enabled: true,
       setupProfileId: profile, allowedPlugins: [pluginId], pluginPolicyEpoch: 1 };
-    config.ui.slots![3] = { ...config.ui.slots![3], enabled: true,
-      setupProfileId: 'native-slot3-profile', allowedPlugins: [], pluginPolicyEpoch: 1 };
-    const nativeSlots = Object.fromEntries([1, 2, 3].map(slot => [slot,
-      { ...config.ui.slots![slot as 1 | 2 | 3], slot,
-        browser: slot === 2 ? 'cos' : 'chrome' }])) as Record<1 | 2 | 3, SlotConfig>;
+    config.ui.slots![other] = { ...config.ui.slots![other], enabled: true,
+      setupProfileId: otherProfile, allowedPlugins: [], pluginPolicyEpoch: 1 };
+    const nativeSlots = Object.fromEntries([1, 2, 3].map(candidate => [candidate,
+      { ...config.ui.slots![candidate as 1 | 2 | 3], slot: candidate,
+        browser: candidate === 1 || candidate === slot ? 'cos' : 'chrome' }])) as Record<1 | 2 | 3, SlotConfig>;
     installSlotRoutingBackend({ getSlotConfig: slot => nativeSlots[slot],
-      slotOfSession: async () => 2,
-      connection: slot => ({ slot, state: slot === 2 ? 'connected' : 'disconnected',
-        browserId: slot === 2 ? browserId : null, seenAt: Date.now() }) });
-    expect(bindEmbeddedSlotBrowser(2, browserId, true)).toBe(true);
-    const binding = nativeEmbeddedSlotBinding(2, browserId)!;
+      slotOfSession: async () => slot,
+      connection: candidate => ({ slot: candidate, state: candidate === slot ? 'connected' : 'disconnected',
+        browserId: candidate === slot ? browserId : null, seenAt: Date.now() }) });
+    expect(bindEmbeddedSlotBrowser(slot, browserId, true)).toBe(true);
+    const binding = nativeEmbeddedSlotBinding(slot, browserId)!;
     let routeActive = true;
     const context = (setupProfileId: string) => () => ({
       roots: [], caps: config.capabilities, readOnly: false, sessionTools: false,
       agentTools: false, setupProfileId
     });
     endpoint = await startMcpServer(context('legacy-slot1'), {}, { additionalSlots: [
-      { slot: 2, getContext: context(profile), admit: () => routeActive },
-      { slot: 3, getContext: context('native-slot3-profile'), admit: () => true }
+      { slot: 2, getContext: context(slot === 2 ? profile : otherProfile), admit: () => slot === 2 ? routeActive : true },
+      { slot: 3, getContext: context(slot === 3 ? profile : otherProfile), admit: () => slot === 3 ? routeActive : true }
     ] });
     const slot2Url = endpoint.slotUrls![2]!.plugins;
     const slot3Url = endpoint.slotUrls![3]!.plugins;
-    const catalog = await rpc(slot2Url, 'tools/list', {});
+    const allowedUrl = slot === 2 ? slot2Url : slot3Url;
+    const deniedUrl = slot === 2 ? slot3Url : slot2Url;
+    const catalog = await rpc(allowedUrl, 'tools/list', {});
     expect(catalog.status).toBe(200);
     expect(catalog.body.result.tools.some((item: { name: string }) => item.name === 'Scoped.Echo')).toBe(true);
-    const slot3Catalog = await rpc(slot3Url, 'tools/list', {});
-    expect(slot3Catalog.body.result.tools.some((item: { name: string }) => item.name === 'Scoped.Echo')).toBe(false);
+    const deniedCatalog = await rpc(deniedUrl, 'tools/list', {});
+    expect(deniedCatalog.body.result.tools.some((item: { name: string }) => item.name === 'Scoped.Echo')).toBe(false);
 
     // The route bearer is not sufficient: with no native request proof,
     // even the advertised tool must never reach its external process.
-    const missing = await rpc(slot2Url, 'tools/call',
+    const missing = await rpc(allowedUrl, 'tools/call',
       { name: 'Scoped.Echo', arguments: { value: 'without-proof' } }, 'unproved-native-request');
     expect(missing.body.result.isError).toBe(true);
     expect(JSON.stringify(missing.body)).toContain('MCP_SLOT_PROOF_REQUIRED');
     await expect(fs.readFile(calls, 'utf8')).rejects.toThrow();
 
     const conversationId = randomUUID();
-    const session = await createSession({ conversationId, title: 'Slot 2 native plugin' });
+    const session = await createSession({ conversationId, title: `Slot ${slot} native plugin` });
     const requestId = 'wfr_native_plugin_' + randomUUID().replaceAll('-', '');
     expect(observeRequestCorrelation({ requestId, sessionId: session.id, conversationId,
-      messageId: 'slot2-message', tool: 'Scoped.Echo', observedAt: Date.now() })).toBeTruthy();
-    expect(observeNativeSlotRequest({ requestId, sessionId: session.id, conversationId, slot: 2,
+      messageId: `slot${slot}-message`, tool: 'Scoped.Echo', observedAt: Date.now() })).toBeTruthy();
+    expect(observeNativeSlotRequest({ requestId, sessionId: session.id, conversationId, slot,
       browserId, bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch })).toBe(true);
-    const admitted = await rpc(slot2Url, 'tools/call',
+    const admitted = await rpc(allowedUrl, 'tools/call',
       { name: 'Scoped.Echo', arguments: { value: 'authorized' } }, requestId);
     expect(admitted.status, JSON.stringify(admitted.body)).toBe(200);
     expect(admitted.body.result.isError, JSON.stringify(admitted.body)).not.toBe(true);
     expect(JSON.stringify(admitted.body.result)).toContain('slot-two:authorized');
     expect(await fs.readFile(calls, 'utf8')).toBe('call\n');
-    const receipt = (pluginManager as any).verifiedSlots.get(2);
+    const receipt = (pluginManager as any).verifiedSlots.get(slot);
     expect(receipt?.identity).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
     expect(receipt?.proof.setupProfileId).toBe(profile);
     expect(receipt?.proof.bindingEpoch).toBe(binding.bindingEpoch);
@@ -143,7 +147,7 @@ it('executes a Slot 2 plugin only with its exact native session and route proof'
     });
 
     routeActive = false;
-    const retired = await rpc(slot2Url, 'tools/call',
+    const retired = await rpc(allowedUrl, 'tools/call',
       { name: 'Scoped.Echo', arguments: { value: 'stale' } }, requestId);
     expect(retired.status).toBe(503);
     expect(pluginManager.statusForSlot(receipt.proof, true).verification.state).toBe('unverified');

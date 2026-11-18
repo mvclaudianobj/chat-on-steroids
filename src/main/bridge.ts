@@ -199,6 +199,8 @@ import {
   readActivityEvents,
   readHydratedActivityCall,
   sessionDurableModifiedAt,
+  slotAuthorityOfSession,
+  sessionSlotAuthorityRevision,
   turnEndedDurably,
   requestTurnOwnershipCutoff
 } from './session/store.js';
@@ -1157,7 +1159,203 @@ function logUpdateHold(hold: string, line: string): void {
  */
 const REVEAL_COLLECT_MS = 4_000;
 const revealBrowsers = new Map<string, number>();
-const pendingReveals: Array<{ conversationId: string; settle: (shown: boolean) => void }> = [];
+const pendingReveals: Array<{ conversationId: string; slot: ChatSlot; settle: (shown: boolean) => void }> = [];
+
+/** A manual approval reveal is addressed to one session-owned browser, never to any browser
+ * which happens to report the same ChatGPT URL. The receipt is separate from approval consent. */
+const APPROVAL_REVEAL_TIMEOUT_MS = 15_000;
+type ApprovalRevealTarget = {
+  requestId: string;
+  sessionId: string;
+  conversationId: string;
+  cardId: string;
+  slot: ChatSlot;
+  browserId: string;
+  slotAuthorityEpoch: string;
+  slotAuthorityRevision: number;
+  profileId: string | null;
+  browser: string;
+  enabled: boolean;
+};
+type PendingApprovalReveal = ApprovalRevealTarget & {
+  createdAt: number;
+  deliveredAt: number | null;
+  claimedAt: number | null;
+  activateClaimedAt: number | null;
+  focusClaimedAt: number | null;
+  claimInFlight: 'open' | 'activate' | 'focus' | null;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (result: { ok: boolean; error?: string }) => void;
+};
+const pendingApprovalReveals = new Map<string, PendingApprovalReveal>();
+
+function approvalRevealMessage(reason: 'owner' | 'profile' | 'disconnected' | 'stale' |
+  'ambiguous' | 'tab' | 'focus' | 'timeout'): string {
+  switch (reason) {
+    case 'owner': return mainText('Could not prove which chat session owns this approval card.');
+    case 'profile': return mainText('Could not prove which browser profile owns this chat.');
+    case 'disconnected': return mainText('The browser assigned to this slot is not connected or cannot show this chat.');
+    case 'stale': return mainText('This approval card is no longer current. Refresh it and try again.');
+    case 'ambiguous': return mainText('More than one matching tab has the same activity; open the conversation manually in the owning browser.');
+    case 'tab': return mainText('The chat tab changed while it was being opened. Try again.');
+    case 'focus': return mainText('The correct browser window could not be focused. Open the conversation manually.');
+    case 'timeout': return mainText('The owning browser did not confirm that it opened the conversation. No approval was made.');
+  }
+}
+
+function settleApprovalReveal(entry: PendingApprovalReveal, result: { ok: boolean; error?: string }): boolean {
+  if (pendingApprovalReveals.get(entry.requestId) !== entry) return false;
+  pendingApprovalReveals.delete(entry.requestId);
+  clearTimeout(entry.timer);
+  entry.resolve(result);
+  return true;
+}
+
+/** Recheck every authority from the main process. The renderer and the extension cannot pick a
+ * different slot/browser, and a session/card rebind while the request waits cancels the reveal. */
+async function approvalRevealRefusal(entry: ApprovalRevealTarget): Promise<string | null> {
+  if (!slotRoutingReady()) return approvalRevealMessage('profile');
+  const session = await getSession(entry.sessionId).catch(() => null);
+  if (!session || session.conversationId !== entry.conversationId)
+    return approvalRevealMessage('owner');
+  const uniqueOwner = await findSessionByConversation(entry.conversationId, { requireUnique: true }).catch(() => null);
+  if (!uniqueOwner || uniqueOwner.id !== entry.sessionId) return approvalRevealMessage('owner');
+  const cardIsSafeToReveal = (card: ReturnType<typeof approvalCardsView>[number] | undefined): boolean =>
+    !!card && card.id === entry.cardId && card.recognized === true && card.complete === true &&
+    card.surfaceKind === 'tool-approval' &&
+    !['waiting-second-step', 'needs-ceo', 'card_changed', 'expired', 'unavailable'].includes(card.answer?.outcome ?? '');
+  if (!approvalCardsView(entry.conversationId).some(card => cardIsSafeToReveal(card)))
+    return approvalRevealMessage('stale');
+  const authority = await slotAuthorityOfSession(entry.sessionId).catch(() => null);
+  if (!authority || authority.slot !== entry.slot || authority.epoch !== entry.slotAuthorityEpoch ||
+      sessionSlotAuthorityRevision(entry.sessionId) !== entry.slotAuthorityRevision)
+    return approvalRevealMessage('profile');
+  const slot = await owningSlot(entry.sessionId);
+  if (slot !== entry.slot) return approvalRevealMessage('profile');
+  const config = getSlotRoutingConfig(slot);
+  const connection = slotConnection(slot);
+  if (!config || connection.state !== 'connected' || connection.browserId !== entry.browserId ||
+      !browserAllowedInSlot(slot, entry.browserId) || config.browser !== entry.browser ||
+      (config.profileId ?? null) !== entry.profileId || (config.enabled === true) !== entry.enabled)
+    return approvalRevealMessage('disconnected');
+  const observed = extensionVersions.get(entry.browserId);
+  const revealAt = revealBrowsers.get(entry.browserId);
+  const now = Date.now();
+  const hostMatches = config.browser === 'cos'
+    ? observed?.host === 'cos'
+    : observed?.host === 'browser' && ((config.browser === 'firefox') === (observed.engine === 'gecko'));
+  if (!observed || now - observed.seenAt < 0 || now - observed.seenAt >= OPENING_CUSTODY_MS ||
+      revealAt === undefined || now - revealAt < 0 || now - revealAt >= OPENING_CUSTODY_MS || !hostMatches)
+    return approvalRevealMessage('disconnected');
+  // Re-read the session after the asynchronous slot lookup; a Compact & Resume rebind must not
+  // turn an old card into an instruction for the new conversation.
+  const latest = await getSession(entry.sessionId).catch(() => null);
+  if (!latest || latest.conversationId !== entry.conversationId)
+    return approvalRevealMessage('owner');
+  const latestOwner = await findSessionByConversation(entry.conversationId, { requireUnique: true }).catch(() => null);
+  if (!latestOwner || latestOwner.id !== entry.sessionId) return approvalRevealMessage('owner');
+  const latestAuthority = await slotAuthorityOfSession(entry.sessionId).catch(() => null);
+  if (!latestAuthority || latestAuthority.slot !== entry.slot || latestAuthority.epoch !== entry.slotAuthorityEpoch ||
+      sessionSlotAuthorityRevision(entry.sessionId) !== entry.slotAuthorityRevision)
+    return approvalRevealMessage('profile');
+  if (await owningSlot(entry.sessionId) !== entry.slot) return approvalRevealMessage('profile');
+  if (!approvalCardsView(entry.conversationId).some(card => cardIsSafeToReveal(card)))
+    return approvalRevealMessage('stale');
+  const latestConfig = getSlotRoutingConfig(entry.slot);
+  if (!latestConfig || latestConfig.browser !== entry.browser || (latestConfig.profileId ?? null) !== entry.profileId ||
+      (latestConfig.enabled === true) !== entry.enabled) return approvalRevealMessage('profile');
+  const current = slotConnection(entry.slot);
+  if (current.state !== 'connected' || current.browserId !== entry.browserId ||
+      !browserAllowedInSlot(entry.slot, entry.browserId)) return approvalRevealMessage('disconnected');
+  const latestObserved = extensionVersions.get(entry.browserId);
+  const latestRevealAt = revealBrowsers.get(entry.browserId);
+  const latestHostMatches = latestConfig.browser === 'cos'
+    ? latestObserved?.host === 'cos'
+    : latestObserved?.host === 'browser' && ((latestConfig.browser === 'firefox') === (latestObserved.engine === 'gecko'));
+  if (!latestObserved || Date.now() - latestObserved.seenAt < 0 ||
+      Date.now() - latestObserved.seenAt >= OPENING_CUSTODY_MS || latestRevealAt === undefined ||
+      Date.now() - latestRevealAt < 0 || Date.now() - latestRevealAt >= OPENING_CUSTODY_MS || !latestHostMatches)
+    return approvalRevealMessage('disconnected');
+  return null;
+}
+
+/** Called only by the dedicated approval-card IPC. It never answers the card or creates a grant. */
+export async function requestApprovalCardReveal(target: {
+  sessionId: string; cardId: string
+}): Promise<void> {
+  const session = await getSession(target.sessionId).catch(() => null);
+  if (!session?.conversationId) throw new Error(approvalRevealMessage('owner'));
+  const uniqueOwner = await findSessionByConversation(session.conversationId, { requireUnique: true }).catch(() => null);
+  if (!uniqueOwner || uniqueOwner.id !== session.id) throw new Error(approvalRevealMessage('owner'));
+  const currentCard = approvalCardsView(session.conversationId).find(card => card.id === target.cardId);
+  if (!currentCard || currentCard.recognized !== true || currentCard.complete !== true ||
+      currentCard.surfaceKind !== 'tool-approval' ||
+      ['waiting-second-step', 'needs-ceo', 'card_changed', 'expired', 'unavailable']
+        .includes(currentCard.answer?.outcome ?? ''))
+    throw new Error(approvalRevealMessage('stale'));
+  if (!slotRoutingReady()) throw new Error(approvalRevealMessage('profile'));
+  const authority = await slotAuthorityOfSession(session.id).catch(() => null);
+  const slot = await owningSlot(session.id);
+  if (!authority || slot === null || authority.slot !== slot)
+    throw new Error(approvalRevealMessage('profile'));
+  const config = getSlotRoutingConfig(slot);
+  const connection = slotConnection(slot);
+  const browserId = connection.browserId;
+  if (!config || connection.state !== 'connected' || !browserId || !browserAllowedInSlot(slot, browserId))
+    throw new Error(approvalRevealMessage('disconnected'));
+  const slotAuthorityRevision = sessionSlotAuthorityRevision(session.id);
+  const requestId = randomUUID();
+  const targetEntry: ApprovalRevealTarget = {
+    requestId, sessionId: session.id, conversationId: session.conversationId,
+    cardId: target.cardId, slot, browserId, slotAuthorityEpoch: authority.epoch,
+    slotAuthorityRevision, profileId: config.profileId ?? null, browser: config.browser,
+    enabled: config.enabled === true
+  };
+  const refusal = await approvalRevealRefusal(targetEntry);
+  if (refusal) throw new Error(refusal);
+  if (pendingApprovalReveals.size >= 32) throw new Error(approvalRevealMessage('timeout'));
+  const result = await new Promise<{ ok: boolean; error?: string }>(resolve => {
+    const entry = {
+      ...targetEntry,
+      createdAt: Date.now(),
+      deliveredAt: null,
+      claimedAt: null,
+      activateClaimedAt: null,
+      focusClaimedAt: null,
+      claimInFlight: null,
+      timer: setTimeout(() => settleApprovalReveal(entry, { ok: false, error: approvalRevealMessage('timeout') }),
+        APPROVAL_REVEAL_TIMEOUT_MS),
+      resolve
+    } satisfies PendingApprovalReveal;
+    entry.timer.unref?.();
+    pendingApprovalReveals.set(requestId, entry);
+    try { wakeBrowserWork(); }
+    catch { settleApprovalReveal(entry, { ok: false, error: approvalRevealMessage('disconnected') }); }
+  });
+  if (!result.ok) throw new Error(result.error ?? approvalRevealMessage('timeout'));
+}
+
+async function takeApprovalReveals(browserId: string | null): Promise<Array<Pick<ApprovalRevealTarget,
+  'requestId' | 'sessionId' | 'conversationId' | 'cardId' | 'slot' | 'browserId'>>> {
+  if (!browserId) return [];
+  const rows: Array<Pick<ApprovalRevealTarget,
+    'requestId' | 'sessionId' | 'conversationId' | 'cardId' | 'slot' | 'browserId'>> = [];
+  for (const entry of pendingApprovalReveals.values()) {
+    if (entry.browserId !== browserId ||
+        entry.claimedAt !== null || entry.claimInFlight !== null ||
+        (entry.deliveredAt !== null && Date.now() - entry.deliveredAt < 2_000)) continue;
+    const refusal = await approvalRevealRefusal(entry);
+    if (refusal) {
+      settleApprovalReveal(entry, { ok: false, error: refusal });
+      continue;
+    }
+    entry.deliveredAt = Date.now();
+    rows.push({ requestId: entry.requestId, sessionId: entry.sessionId,
+      conversationId: entry.conversationId, cardId: entry.cardId, slot: entry.slot, browserId: entry.browserId });
+    if (rows.length >= 5) break;
+  }
+  return rows;
+}
 
 /** Browsers whose extension can fetch a generated image's original for the image export (#889). */
 const imageExportBrowsers = new Map<string, number>();
@@ -1172,10 +1370,18 @@ function revealCapable(): boolean {
 }
 
 /** Resolves true once a browser took the chat, false when the caller should open it itself. */
-export function revealChatInBrowser(conversationId: string): Promise<boolean> {
-  if (!browserWakeConnected() || !revealCapable()) return Promise.resolve(false);
+export async function revealChatInBrowser(conversationId: string, requestedSlot?: ChatSlot): Promise<boolean> {
+  let slot: ChatSlot | null = requestedSlot ?? 1;
+  if (slotRoutingReady()) {
+    const session = await findSessionByConversation(conversationId, { requireUnique: true }).catch(() => null);
+    const owner = session ? await owningSlot(session.id) : null;
+    if (owner === null || (requestedSlot !== undefined && requestedSlot !== owner)) return false;
+    slot = owner;
+  }
+  if (slot === null || !getSlotRoutingConfig(slot)) return false;
+  if (!browserWakeConnected() || !revealCapable()) return false;
   return new Promise(resolve => {
-    const entry = { conversationId, settle: (shown: boolean) => { clearTimeout(timer); resolve(shown); } };
+    const entry = { conversationId, slot: slot!, settle: (shown: boolean) => { clearTimeout(timer); resolve(shown); } };
     const timer = setTimeout(() => {
       const index = pendingReveals.indexOf(entry);
       if (index >= 0) pendingReveals.splice(index, 1);
@@ -1188,7 +1394,8 @@ export function revealChatInBrowser(conversationId: string): Promise<boolean> {
 }
 
 function takeReveals(browser: string | null): string[] {
-  const taken = pendingReveals.filter(entry => !chatHeldElsewhere(entry.conversationId, browser));
+  const taken = pendingReveals.filter(entry => browserAllowedInSlot(entry.slot, browser) &&
+    !chatHeldElsewhere(entry.conversationId, browser));
   for (const entry of taken) {
     pendingReveals.splice(pendingReveals.indexOf(entry), 1);
     entry.settle(true);
@@ -1663,6 +1870,11 @@ function keepsExternalRecord(req: http.IncomingMessage): boolean {
 
 function noteExternalExtension(req: http.IncomingMessage): boolean {
   if (req.headers['x-extension-host'] === 'cos') {
+    // An unbound embedded worker may send a harmless status heartbeat while its
+    // native Slot 1/2/3 binding is being established. Keep that HTTP activity
+    // from projecting the app-owned browser as connected; only the exact bound
+    // partition's current proof establishes its presence.
+    if (embeddedHttpProvisioningBindingRefusal(req)) return false;
     const appeared = !cosExtensionPresent();
     cosExtensionSeenAt = Date.now();
     return appeared;
@@ -3372,11 +3584,25 @@ const goalSlotWaits = new Map<string, { at: number; paused: boolean }>();
 /** Ready Goal messages held at the native Send by Chats working at once; true while ChatGPT's pause holds them. */
 const goalSendSlotWaits = new Map<string, boolean>();
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, listenerSlot?: 2 | 3): Promise<void> {
   const receivedAt = Date.now();
   const { ok: originAllowed, origin } = originOf(req);
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const route = url.pathname;
+
+  // Wake is a hint only. It carries no delivery authority and extensions may
+  // probe it before /hello has established their slot proof.
+  if (listenerSlot !== undefined && route === '/wake' && req.method === 'GET' && req.headers.upgrade !== 'websocket') {
+    return json(res, 204, {}, originOf(req).origin);
+  }
+
+  if (listenerSlot !== undefined && req.method !== 'OPTIONS') {
+    const browser = browserOf(req);
+    if (!browser || !embeddedSlotClaimProofMatches(listenerSlot, browser, req.headers['x-extension-slot-proof'])) {
+      logWarn(`bridge: dedicated slot listener refused method=${req.method ?? 'unknown'} route=${route} slot=${listenerSlot} browser-id=${browser ? 'present' : 'missing-or-invalid'} slot-proof=${typeof req.headers['x-extension-slot-proof'] === 'string' ? 'present' : 'missing'}`);
+      return json(res, 403, { error: 'slot_port_proof_mismatch' }, originOf(req).origin);
+    }
+  }
 
   if (req.method === 'OPTIONS') {
     // A preflight always carries an Origin, so a missing one here is not our extension.
@@ -3821,7 +4047,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const key = browserOf(req) ?? '';
       const previous = browserTabObservations.get(key);
       const sequence = previous?.generation === tabObservationGeneration ? previous.sequence + 1 : 1;
-      browserTabObservations.set(key, { generation: tabObservationGeneration, sequence,
+      browserTabObservations.set(key, { generation: tabObservationGeneration, sequence, observedAt: Date.now(),
         open: openSet, slot: observedSlotForTabPolicy(browserOf(req)) });
       while (browserTabObservations.size > 32) browserTabObservations.delete(browserTabObservations.keys().next().value!);
     }
@@ -3945,6 +4171,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // here would be consumed and never placed (CodeRabbit on #2079).
         placement: takesWork && !repairFailed && !repairHeld && !repairCleared ? await pendingBrowserPlacement(null, browser) : null,
         ...(canReveal ? { reveals: takeReveals(browser) } : {}),
+        ...(canReveal ? { approvalReveals: await takeApprovalReveals(browser) } : {}),
         ...(follow ? { follow } : {}),
         ...(req.method === 'POST' && imageExportRequested ? { imageExports: pendingImageExports() } : {}),
         // A failure report closes this request. Reissuing the repair in the same response would
@@ -4718,6 +4945,79 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const id = conversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     unclaimedChatShowFailed(id);
+    return json(res, 200, { ok: true }, origin);
+  }
+
+  if (route === '/approval/reveal/claim' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try { body = (await readBody(req, 4_000)) as Record<string, unknown>; }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    const requestId = typeof body.requestId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
+      ? body.requestId : null;
+    const stage = body.stage === 'open' || body.stage === 'activate' || body.stage === 'focus' ? body.stage : null;
+    if (!requestId || !stage || Object.keys(body).length !== 2)
+      return json(res, 400, { error: 'invalid_approval_reveal_claim' }, origin);
+    const entry = pendingApprovalReveals.get(requestId);
+    const browser = browserOf(req);
+    if (!entry || !browser || entry.browserId !== browser || entry.deliveredAt === null ||
+        entry.claimInFlight !== null ||
+        (stage === 'open' && entry.claimedAt !== null) ||
+        (stage === 'activate' && (entry.claimedAt === null || entry.activateClaimedAt !== null)) ||
+        (stage === 'focus' && (entry.activateClaimedAt === null || entry.focusClaimedAt !== null)))
+      return json(res, 409, { error: 'approval_reveal_claim_refused' }, origin);
+    entry.claimInFlight = stage;
+    let refusal: string | null;
+    try { refusal = await approvalRevealRefusal(entry); }
+    catch { refusal = approvalRevealMessage('disconnected'); }
+    if (pendingApprovalReveals.get(requestId) !== entry) return json(res, 409, { error: 'approval_reveal_expired' }, origin);
+    entry.claimInFlight = null;
+    if (refusal) {
+      settleApprovalReveal(entry, { ok: false, error: refusal });
+      return json(res, 409, { error: 'approval_reveal_stale' }, origin);
+    }
+    if (stage === 'open') entry.claimedAt = Date.now();
+    else if (stage === 'activate') entry.activateClaimedAt = Date.now();
+    else entry.focusClaimedAt = Date.now();
+    return json(res, 200, { ok: true }, origin);
+  }
+
+  if (route === '/approval/reveal/result' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try { body = (await readBody(req)) as Record<string, unknown>; }
+    catch { return json(res, 400, { error: 'bad_request' }, origin); }
+    const requestId = typeof body.requestId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId)
+      ? body.requestId : null;
+    if (!requestId || typeof body.ok !== 'boolean') return json(res, 400, { error: 'invalid_receipt' }, origin);
+    const entry = pendingApprovalReveals.get(requestId);
+    const browser = browserOf(req);
+    if (!entry || !browser || entry.browserId !== browser || entry.deliveredAt === null)
+      return json(res, 409, { error: 'approval_reveal_not_owned' }, origin);
+    if (body.ok === false) {
+      const reason = body.reason === 'ambiguous_tabs' ? 'ambiguous' :
+        body.reason === 'stale_tab' ? 'tab' : body.reason === 'focus_failed' ? 'focus' :
+          body.reason === 'wrong_browser' ? 'profile' : 'timeout';
+      settleApprovalReveal(entry, { ok: false, error: approvalRevealMessage(reason) });
+      return json(res, 200, { ok: true }, origin);
+    }
+    if (entry.claimedAt === null || entry.activateClaimedAt === null || entry.focusClaimedAt === null)
+      return json(res, 409, { error: 'approval_reveal_claim_missing' }, origin);
+    const refusal = await approvalRevealRefusal(entry);
+    if (refusal) {
+      settleApprovalReveal(entry, { ok: false, error: refusal });
+      return json(res, 409, { error: 'approval_reveal_stale' }, origin);
+    }
+    try {
+      // This is a separate lifecycle phase, not consent, token issuance or an approval click.
+      await recordApprovalLifecycleEvent(entry.conversationId, entry.cardId,
+        'open', 'opened-in-browser', 'ceo');
+    } catch {
+      settleApprovalReveal(entry, { ok: false,
+        error: mainText('The browser opened, but the audit record could not be saved. No approval was made.') });
+      return json(res, 503, { error: 'approval_reveal_audit_unavailable' }, origin);
+    }
+    settleApprovalReveal(entry, { ok: true });
     return json(res, 200, { ok: true }, origin);
   }
 
@@ -8072,6 +8372,9 @@ let bridgeShutdownRequested = false;
 let bridgeRecovering = false;
 let bridgeError: string | null = null;
 const bridgeDrains = new Set<Promise<void>>();
+const secondaryBridgeServers = new Map<2 | 3, {
+  server: http.Server; port: number; wake: ReturnType<typeof attachBrowserWake>
+}>();
 let dropSpawnRequestListener: (() => void) | null = null;
 let dropReviveRequestListener: (() => void) | null = null;
 let dropWorkerChatReadyListener: (() => void) | null = null;
@@ -8142,6 +8445,65 @@ function createBridgeListener(): http.Server {
   instance.headersTimeout = 15_000;
   instance.requestTimeout = 30_000;
   return instance;
+}
+
+/** Dedicated Browser Bridge socket for an embedded secondary slot. The shared bridge
+ * state remains authoritative, while the listener admits only that slot's native proof. */
+export async function startSecondarySlotBridge(slot: 2 | 3, candidates: readonly number[]): Promise<number> {
+  const current = secondaryBridgeServers.get(slot);
+  if (current) return current.port;
+  if (!bridgeDesiredRunning && await startBridge() === null)
+    throw new Error('Primary Browser Bridge is unavailable');
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    const instance = http.createServer((req, res) => {
+      if (secondaryBridgeServers.get(slot)?.server !== instance || bridgeRecovering || !bridgeDesiredRunning) {
+        json(res, 503, { error: 'bridge_recovering', retryable: true }, originOf(req).origin);
+        return;
+      }
+      handle(req, res, slot).catch((err: Error) => {
+        logWarn(`bridge slot ${slot} request failed: ${err.message}`);
+        if (!res.headersSent) json(res, 500, { error: 'internal' }, originOf(req).origin);
+      });
+    });
+    const wake = attachBrowserWake(instance, req => secondaryBridgeServers.get(slot)?.server === instance &&
+      !bridgeRecovering && bridgeDesiredRunning && originOf(req).ok,
+    async candidate => {
+      const stored = await getSecret('bridgeToken');
+      return !!stored && stored !== BROWSER_DISCONNECTED && safeEqual(candidate, stored);
+    }, changed);
+    instance.headersTimeout = 15_000;
+    instance.requestTimeout = 30_000;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: NodeJS.ErrnoException): void => { instance.removeListener('listening', onListening); reject(error); };
+        const onListening = (): void => { instance.removeListener('error', onError); resolve(); };
+        instance.once('error', onError);
+        instance.once('listening', onListening);
+        instance.listen(candidate, '127.0.0.1');
+      });
+      const address = instance.address();
+      if (address === null || typeof address === 'string') throw new Error('Dedicated bridge port unavailable');
+      instance.on('error', error => logWarn(`bridge slot ${slot} server error: ${error.message}`));
+      secondaryBridgeServers.set(slot, { server: instance, port: address.port, wake });
+      logInfo(`bridge server started on 127.0.0.1:${address.port} [Slot ${slot}]`);
+      return address.port;
+    } catch (error) {
+      lastError = error;
+      wake.dispose();
+      if (instance.listening) await new Promise<void>(resolve => instance.close(() => resolve()));
+      logWarn(`Slot ${slot} Browser Bridge port ${candidate} unavailable; trying next dedicated port`);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Slot ${slot} has no available dedicated Browser Bridge port`);
+}
+
+export async function stopSecondarySlotBridge(slot: 2 | 3): Promise<void> {
+  const current = secondaryBridgeServers.get(slot);
+  if (!current) return;
+  secondaryBridgeServers.delete(slot);
+  current.wake.dispose();
+  await drainBridgeListener(current.server);
 }
 
 type PreparedBridge = { instance: http.Server; actual: number };
@@ -9288,6 +9650,31 @@ async function provenRescueSourceBrowser(sessionId: string, token: string, from:
   if (durable && ownerSlot && durableSlot === ownerSlot &&
       browserAllowedInSlot(ownerSlot, durable) &&
       (!inProcess || inProcess === durable)) return durable;
+  // An older ticket may predate the durable token→browser write. After restart,
+  // recover that missing fact only from one currently observed holder of A in
+  // the session's own slot. Multiple profiles, stale tabs, or a conflicting
+  // in-process claim remain ambiguous and never inherit the briefing.
+  if (!durable && ownerSlot && (!inProcess || browserAllowedInSlot(ownerSlot, inProcess))) {
+    const holders = chatHolders(from);
+    const holder = holders.length === 1 ? holders[0] : null;
+    if (holder && (!inProcess || inProcess === holder) && browserAllowedInSlot(ownerSlot, holder)) {
+      try {
+        await persistResumeSourceBrowser(token, holder, ownerSlot);
+        const [latestSlot, latestOrigin] = await Promise.all([
+          owningSlot(sessionId), readResumeSourceBrowser(token)
+        ]);
+        if (latestSlot === ownerSlot && latestOrigin === holder &&
+            chatHolders(from).length === 1 && chatHolders(from)[0] === holder &&
+            browserAllowedInSlot(ownerSlot, holder)) {
+          rescueOriginRefusals.delete(token);
+          logInfo(`bridge: resgate ${token.slice(0, 8)} reidentified its source browser from one live holder in Slot ${ownerSlot}`);
+          return holder;
+        }
+      } catch (error) {
+        logWarn(`bridge: resgate ${token.slice(0, 8)} could not persist the reidentified source browser: ${String(error)}`);
+      }
+    }
+  }
   if (!rescueOriginRefusals.has(token)) {
     rescueOriginRefusals.add(token);
     const conflicting = !!durable && !!inProcess && durable !== inProcess;
@@ -12377,7 +12764,7 @@ const automaticallyClosedConversations = new Set<string>();
 /** Explicit new work may reopen its chat even while background agent recovery is disabled. */
 const explicitTabReopenConversations = new Set<string>();
 let tabObservationGeneration = randomUUID();
-const browserTabObservations = new Map<string, { generation: string; sequence: number; open: Set<string>; slot: ChatSlot | null }>();
+const browserTabObservations = new Map<string, { generation: string; sequence: number; observedAt: number; open: Set<string>; slot: ChatSlot | null }>();
 export function automaticClosedTabCounts(): typeof closedTabCounts { return { ...closedTabCounts }; }
 /** Diagnostics alongside the existing global totals, without conflating ChatGPT accounts. */
 export function bridgeSlotCounters() {
@@ -14246,6 +14633,22 @@ async function takePendingRepairs(
     // Wrong-slot poll cannot consume the browser offer, or advance its
     // unclaimed-attempt counter while the actual slot is offline.
     if (!await slotAllowsSession(browser, repair.sessionId, conversationId)) continue;
+    if (slotRoutingReady() && browser) {
+      const slot = await owningSlot(repair.sessionId);
+      const observation = browserTabObservations.get(browser);
+      if (slot !== null && slot !== 1 && observation?.slot === slot &&
+          Date.now() - observation.observedAt >= 0 && Date.now() - observation.observedAt < BROWSER_PRESENT_MS &&
+          !observation.open.has(conversationId)) {
+        repairsInFlight.delete(conversationId);
+        pagelessChats.add(conversationId);
+        const message = mainText('Slot {0} unavailable: no live tab was reported by its browser. Open this conversation in Slot {0} to continue.')
+          .replaceAll('{0}', String(slot));
+        void recordNote(repair.sessionId, message).catch(() => undefined);
+        noticeChatStopped('Recovery stopped', 'The assigned Slot browser reported no live tab for this chat. Open the conversation there to continue.', repair.sessionId);
+        logWarn(`bridge: ${conversationId} recovery stopped: slot=${slot} has no live tab in its fresh browser observation`);
+        continue;
+      }
+    }
     // Another browser holds this chat. Offered here, a reload finds no tab and opens a copy. Not for
     // the chosen built-in browser: the holder may not claim it, and the chat would sit (#1960, as
     // inputs do since #1516).
@@ -16270,6 +16673,8 @@ export function resetBridgeForTests(): void {
   revealBrowsers.clear();
   imageExportBrowsers.clear();
   for (const entry of pendingReveals.splice(0)) entry.settle(false);
+  for (const entry of [...pendingApprovalReveals.values()])
+    settleApprovalReveal(entry, { ok: false, error: approvalRevealMessage('timeout') });
   pendingFollow = null;
   openingCustody.clear();
   extensionVersions.clear();

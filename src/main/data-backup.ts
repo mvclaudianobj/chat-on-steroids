@@ -66,7 +66,9 @@ const EXCLUDED_TOP = new Set([
   'SharedStorage', 'Trust Tokens', 'Trust Tokens-journal', 'TransportSecurity', 'DIPS', 'DIPS-wal', 'Visited Links', 'Shortcuts',
   'BrowserMetrics', 'BrowserMetrics-spare.pma', 'Singleton', 'SingletonLock', 'SingletonCookie', 'SingletonSocket', 'lockfile',
   // Backup preferences are per computer and must survive a restore.
-  'data-backup-settings.json'
+  'data-backup-settings.json',
+  // Installation identity is bound to this installation and must never clone through a data restore.
+  'cluster-identity.json'
 ]);
 const EXCLUDED_PREFIX = ['brain/engine-mcp'];
 const EXCLUDED_SUFFIX = /\.(log|tmp|partial|sock|lock)$|\.log\.\d+$/;

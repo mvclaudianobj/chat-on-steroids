@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
+import { AGENT_DESKTOP, RIPGREP, TUNNEL_CLIENT } from './packaging-versions.mjs';
 import { normalizeArch, normalizePlatform, PLATFORM_INFO } from './packaging-targets.mjs';
 import { productVersion } from './release-version.mjs';
 
@@ -104,6 +104,15 @@ for (const relative of [
   `app.asar.unpacked/node_modules/tree-sitter/prebuilds/${nativeDir}/tree-sitter.node`,
   `app.asar.unpacked/node_modules/tree-sitter-bash/prebuilds/${nativeDir}/tree-sitter-bash.node`
 ]) required(relative);
+
+if (targetPlatform === 'linux') {
+  const version = readFileSync(required('agent-desktop/VERSION'), 'utf8').trim();
+  if (version !== AGENT_DESKTOP.version) throw new Error(`Packaged agent-desktop ${version} != ${AGENT_DESKTOP.version}`);
+  for (const file of ['agent-desktop', 'agent-desktop-linux-clipboard-owner']) {
+    const executable = required(`agent-desktop/${file}`);
+    if ((statSync(executable).mode & 0o111) === 0) throw new Error(`Packaged Linux desktop component is not executable: ${file}`);
+  }
+}
 
 if (targetPlatform === 'win32') {
   required(`THIRD-PARTY-NOTICES-sharp-win32-${targetArch}.md`);

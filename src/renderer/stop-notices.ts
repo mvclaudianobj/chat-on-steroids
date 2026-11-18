@@ -15,6 +15,8 @@ export function stopNoticeTexts(): Record<(typeof STOP_NOTICE_TEXTS)[number], st
     'Its last turn failed and nothing followed. Send a message there to start a fresh turn.':
       t('Its last turn failed and nothing followed. Send a message there to start a fresh turn.'),
     'Recovery stopped': t('Recovery stopped'),
+    'The assigned Slot browser reported no live tab for this chat. Open the conversation there to continue.':
+      t('The assigned Slot browser reported no live tab for this chat. Open the conversation there to continue.'),
     "The browser did not pick up this chat's repair, so the app stopped retrying. Open its tab again and recovery resumes.":
       t("The browser did not pick up this chat's repair, so the app stopped retrying. Open its tab again and recovery resumes."),
     'ChatGPT is waiting for your approval': t('ChatGPT is waiting for your approval'),

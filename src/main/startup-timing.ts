@@ -1,3 +1,5 @@
+import { mainText } from './main-texts.js';
+
 /**
  * How long the app takes to start, step by step, so a slow start can be seen and compared.
  *
@@ -8,7 +10,7 @@
  * Numbers only: nothing here names a chat, a folder or a person.
  */
 
-export const STARTUP_STEPS = ['ready', 'config', 'restored', 'window', 'renderer', 'tunnel', 'extension'] as const;
+export const STARTUP_STEPS = ['ready', 'config', 'account', 'plugins', 'state', 'petOverlay', 'restored', 'window', 'renderer', 'tunnel', 'extension'] as const;
 export type StartupStep = typeof STARTUP_STEPS[number];
 export interface StartupRun { at: number; version: string; steps: Partial<Record<StartupStep, number>> }
 
@@ -17,7 +19,8 @@ const MAX_RUNS = 10;
 /** The step that makes the app usable; the ones after it are reported apart. */
 const USABLE: StartupStep = 'renderer';
 const LABELS: Record<StartupStep, string> = {
-  ready: 'Electron ready', config: 'settings', restored: 'chats restored', window: 'window loaded',
+  ready: 'Electron ready', config: 'settings', account: mainText('Workspace account verified'), plugins: mainText('Plugins initialized'),
+  state: mainText('Chat and worker state restored'), petOverlay: mainText('Pet overlay ready'), restored: 'chats restored', window: 'window loaded',
   renderer: 'app window ready', tunnel: 'ChatGPT tunnel', extension: 'browser extension'
 };
 
@@ -69,6 +72,8 @@ export function createStartupTiming(deps: {
       run.steps[step] = Math.round(deps.clock());
       if (run.steps[USABLE] === undefined) return;
       if (step === USABLE) deps.log(`startup: usable after ${seconds(run.steps[USABLE]!)} (${stepsText(before)})`);
+      else if (step === 'petOverlay' && after(run.steps[step]!))
+        deps.log(`startup: ${mainText('Pet overlay ready')} after ${seconds(run.steps[step]!)}`);
       deps.save([...earlier, run]);
     },
     current(): StartupRun { return run; },

@@ -21,7 +21,7 @@ import { archiveSessionLocally } from './session/local-archive.js';
 import { queueWorkerArchives } from './worker-archive.js';
 import { getCompany, recordLiveDelegation, updateLiveDelegation } from './company-store.js';
 import { requireMarkspanelAccess } from './markspanel-ipc-guard.js';
-import { companySeatSchema, companyStateNameSchema } from '../shared/company.js';
+import { companyChiefSchema, companySeatSchema, companyStateNameSchema } from '../shared/company.js';
 import { getSession, renameSession } from './session/store.js';
 import { AGENT_ENGINE_IDS } from '../shared/agent-engine.js';
 import { engineForChat } from './agent-engine/registry.js';
@@ -30,6 +30,7 @@ import { controlModelId, verifyControlModel } from './control-model-validation.j
 import { isProjectActionPath, serveProjectAction } from './control-project-actions.js';
 import { acknowledgeNotification } from './control-notification-inbox.js';
 import { isAutomationActionPath, serveAutomationAction } from './control-automation-actions.js';
+import { slotConnection, slotRoutingReady } from './slot-routing.js';
 import { isCompanyBindingActionPath, serveCompanyBindingAction } from './control-company-bindings.js';
 import { isCompanyConfigActionPath, serveCompanyConfigAction } from './control-company-config.js';
 import { apiChatEffort, apiChatSendKnown, createApiChatAndSend, isApiChat, sendToApiChat, stopApiChatTurn } from './control-api-chats.js';
@@ -72,6 +73,9 @@ const sendBody = z
     sessionId: z.string().regex(/^[0-9a-z-]{8,64}$/).optional(),
     // The project a new chat starts in. An existing chat keeps the one it has.
     projectId: lowerUuid.optional(),
+    /** Optional company role/seat whose chat this request is intended to become. */
+    projectPrincipal: companyChiefSchema.optional(),
+    slot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
     temporaryChat: z.boolean().optional(),
     text: z.string().max(MAX_TEXT).refine((value) => value.trim().length > 0, 'text is empty'),
     // Consent to a send that would stop the answer ChatGPT is writing right now.
@@ -91,6 +95,8 @@ const sendBody = z
   .refine((body) => body.sessionId === undefined || body.title === undefined, { path: ['title'], message: 'a title belongs to a new chat' })
   .refine((body) => body.engine === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'an API chat cannot be temporary' })
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
+  .refine((body) => body.sessionId === undefined || body.projectPrincipal === undefined, { path: ['projectPrincipal'], message: 'projectPrincipal belongs to a new chat' })
+  .refine((body) => body.slot === undefined || body.sessionId === undefined, { path: ['slot'], message: 'a slot belongs to a new chat' })
   .refine((body) => body.sessionId === undefined || body.temporaryChat !== true, { path: ['temporaryChat'], message: 'a temporary chat must be new' })
   .refine((body) => body.engine !== undefined || (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' })
   .refine((body) => !(body.interrupt && body.delivery === 'queue'), { path: ['delivery'], message: 'queue and interrupt are mutually exclusive' });
@@ -185,16 +191,18 @@ function chosenModel(model: string | undefined, effort: ReasoningEffort | undefi
 
 async function send(rawBody: unknown): Promise<ActionReply> {
   const body = parse(sendBody, rawBody);
+  const projectId = body.projectId;
   const text = body.text.trim();
   const allowed = (): void => {
     if (!actionsAllowed()) throw new RequestError(403, 'actions_disabled');
   };
   if (body.engine !== undefined) {
+    if (body.projectPrincipal !== undefined) throw new RequestError(400, 'invalid_body', 'projectPrincipal requires a ChatGPT chat');
     if (await find(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
-    if (body.projectId !== undefined && !(await getProject(body.projectId))) throw new RequestError(404, 'project_not_found');
+    if (projectId !== undefined && !(await getProject(projectId))) throw new RequestError(404, 'project_not_found');
     const effort = apiChatEffort(body.reasoningEffort);
     return createApiChatAndSend({
-      id: body.id, engine: body.engine, text, ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
+      id: body.id, engine: body.engine, text, ...(projectId !== undefined ? { projectId } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}), ...(effort ? { effort } : {}), ...(body.title !== undefined ? { title: body.title } : {})
     }, allowed);
   }
@@ -224,16 +232,28 @@ async function send(rawBody: unknown): Promise<ActionReply> {
         (queuedPart ? queuedPart.text !== text : existing.text !== text) ||
         existing.model !== selection.model || existing.reasoningEffort !== selection.reasoningEffort ||
         (existing.temporaryChat === true) !== (body.temporaryChat === true) ||
-        (existing.openingTitle ?? undefined) !== body.title) {
+        (existing.openingTitle ?? undefined) !== body.title ||
+        (existing.projectId ?? undefined) !== projectId ||
+        (existing.slot ?? undefined) !== body.slot ||
+        (existing.projectPrincipal ?? undefined) !== body.projectPrincipal) {
       throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
     }
     const replay: ControlApiSendResult = { input: projectInput(existing), replayed: true, ...(queuedPart ? { requestId: body.id } : {}) };
     return { status: 200, body: replay };
   }
+  if (body.slot !== undefined && body.engine !== undefined)
+    throw new RequestError(400, 'invalid_body', 'slot is only available for a ChatGPT chat');
+  if (body.slot !== undefined && (!slotRoutingReady() || slotConnection(body.slot).state !== 'connected'))
+    throw new RequestError(409, 'slot_not_ready', `Slot ${body.slot} is not ready; chat was not created`);
+  if (body.projectPrincipal !== undefined) {
+    const company = await getCompany();
+    if (!company.company.seats.includes(body.projectPrincipal) && !company.company.roles.some(role => role === body.projectPrincipal))
+      throw new RequestError(404, 'company_principal_not_found');
+  }
 
   let queued = false;
   if (body.sessionId === undefined) {
-    if (body.projectId !== undefined && !(await getProject(body.projectId))) throw new RequestError(404, 'project_not_found');
+    if (projectId !== undefined && !(await getProject(projectId))) throw new RequestError(404, 'project_not_found');
     // The new chat is filed under the message id; a chat already there (an API chat this id created) is not reopened.
     if (await readSession(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');
   } else {
@@ -264,7 +284,9 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     id: body.id,
     // The outbox opens a chat for a message without a session, exactly as the composer's New chat does.
     sessionId: body.sessionId ?? null,
-    ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
+    ...(projectId !== undefined ? { projectId } : {}),
+    ...(body.projectPrincipal !== undefined ? { projectPrincipal: body.projectPrincipal } : {}),
+    ...(body.slot !== undefined ? { slot: body.slot } : {}),
     ...(body.temporaryChat === true ? { temporaryChat: true as const } : {}),
     ...(body.title !== undefined ? { openingTitle: body.title } : {}),
     text,

@@ -40,6 +40,7 @@ for (const arch of arches) {
   const targetArgs = ['--platform', platform, '--arch', arch];
   run(node, ['scripts/fetch-tunnel-client.mjs', ...targetArgs]);
   run(node, ['scripts/fetch-ripgrep.mjs', ...targetArgs]);
+  if (platform === 'linux') run(node, ['scripts/fetch-agent-desktop.mjs', ...targetArgs]);
   run(node, ['scripts/prepare-packaging-native.mjs', ...targetArgs]);
   run(node, ['scripts/prepare-macos-desktop-helper.mjs', ...targetArgs]);
 

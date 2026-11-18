@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindEmbeddedSlotBrowser, rebindEmbeddedSlotBrowser, successorEmbeddedBrowser,
-  clearEmbeddedSlotBrowser, nativeEmbeddedSlotBinding,
+  clearEmbeddedSlotBrowser, embeddedSlotClaimProofMatches, nativeEmbeddedSlotBinding,
+  nativeEmbeddedSlotClaimProof,
   resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
 import { nativeSlotRequestProof, observeNativeSlotRequest,
   resetNativeSlotRequestProofsForTests } from '../src/main/slot-request-proof.js';
@@ -46,6 +47,40 @@ describe('main-owned slot provenance', () => {
     clearEmbeddedSlotBrowser(1);
     expect(successorEmbeddedBrowser(1, browserA)).toBeNull();
     expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+  });
+
+  it('keeps an in-flight same-browser request valid across concurrent bind and rebind, then expires the prior proof', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+      const prior = nativeEmbeddedSlotClaimProof(2, browserA)!;
+
+      const results = await Promise.all([
+        Promise.resolve().then(() => rebindEmbeddedSlotBrowser(2, browserA, true)),
+        Promise.resolve().then(() => bindEmbeddedSlotBrowser(2, browserA, true))
+      ]);
+      expect(results).toEqual([true, true]);
+      const current = nativeEmbeddedSlotClaimProof(2, browserA)!;
+      expect(current).not.toBe(prior);
+      expect(embeddedSlotClaimProofMatches(2, browserA, prior)).toBe(true);
+      expect(embeddedSlotClaimProofMatches(3, browserA, prior)).toBe(false);
+
+      vi.advanceTimersByTime(2_001);
+      expect(embeddedSlotClaimProofMatches(2, browserA, prior)).toBe(false);
+      expect(embeddedSlotClaimProofMatches(2, browserA, current)).toBe(true);
+
+      resetEmbeddedSlotBindingsForTests();
+      expect(bindEmbeddedSlotBrowser(2, browserA, true)).toBe(true);
+      const secondPrior = nativeEmbeddedSlotClaimProof(2, browserA)!;
+      const reversed = await Promise.all([
+        Promise.resolve().then(() => bindEmbeddedSlotBrowser(2, browserA, true)),
+        Promise.resolve().then(() => rebindEmbeddedSlotBrowser(2, browserA, true))
+      ]);
+      expect(reversed).toEqual([true, true]);
+      expect(embeddedSlotClaimProofMatches(2, browserA, secondPrior)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not let the same provider request ID replay from a different slot, session or binding', () => {

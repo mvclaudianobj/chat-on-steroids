@@ -139,6 +139,24 @@ describe('extension release metadata', () => {
   });
 });
 
+it('coalesces startup and recovery slot bindings through the same native request', () => {
+  const requestStart = backgroundSource.indexOf('function requestNativeSlotBinding()');
+  const requestEnd = backgroundSource.indexOf('\n}', requestStart);
+  const request = backgroundSource.slice(requestStart, requestEnd);
+  const startupStart = backgroundSource.indexOf('async function loadOnce');
+  const startupEnd = backgroundSource.indexOf('\n}\n', startupStart);
+  const startup = backgroundSource.slice(startupStart, startupEnd);
+  const refreshStart = backgroundSource.indexOf('async function refreshNativeSlotBinding()');
+  const refreshEnd = backgroundSource.indexOf('\n}', refreshStart);
+  const refresh = backgroundSource.slice(refreshStart, refreshEnd);
+
+  expect(request).toContain('nativeSlotBindingFlight ??=');
+  expect(request).toContain("call('app.slotBinding', [browserId])");
+  expect(startup).toContain('requestNativeSlotBinding()');
+  expect(refresh).toContain('requestNativeSlotBinding()');
+  expect(backgroundSource.match(/call\('app\.slotBinding'/g)).toHaveLength(1);
+});
+
 describe('simultaneous approval card transport', () => {
   const encode = (message: Record<string, unknown>) => {
     const start = backgroundSource.indexOf('function approvalQuery(message) {');
@@ -7478,6 +7496,30 @@ describe('discovery finds the app instance this browser paired with', () => {
     expect(requests.length).toBeGreaterThan(0);
     expect(requests.every(row => row.headers['x-extension-slot-proof'] === proof)).toBe(true);
     expect(requests.every(row => row.headers['x-extension-host'] === 'cos')).toBe(true);
+  });
+
+  it('uses only the native Slot 2 Browser Bridge port, ignoring a persisted global port', async () => {
+    const proof = 'p'.repeat(43);
+    const cosWorker = { call: vi.fn(async (name: string) => {
+      if (name === 'app.slotBinding') return { proof, bridgePort: 48_760, slot: 2 };
+      if (name === 'app.bridgeInstance') return PROD;
+      throw new Error(`unexpected ${name}`);
+    }), subscribe: () => undefined };
+    const ports: number[] = [];
+    const fetch = vi.fn(async (input: string) => {
+      const url = new URL(input);
+      ports.push(Number(url.port));
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', instance: PROD, paired: true });
+      if (url.pathname === '/status') return response(200, { ok: true });
+      return response(404, {});
+    });
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 8765, token: 'slot-2-token', appInstance: PROD }),
+      session: new FakeStorageArea(), fetch, cosWorker
+    });
+    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 48_760 });
+    expect(ports.length).toBeGreaterThan(0);
+    expect(new Set(ports)).toEqual(new Set([48_760]));
   });
 
   it('does not discover or pair when the native Slot binding never succeeds', async () => {

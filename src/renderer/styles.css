@@ -1738,6 +1738,20 @@ main {
   overflow-wrap: anywhere;
 }
 
+.tools .linux-monitor-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
+.tools .linux-monitor-status { display: block; margin-top: 8px; color: var(--soft); }
+.tools .linux-monitor-option { padding: 8px 10px; }
+.tools .linux-monitor-option em { display: block; margin-top: 2px; color: var(--soft); font-style: normal; }
+.tools .linux-monitor-selection-row button { margin-top: 8px; }
+.desktop-monitor-options { text-align: start; }
+.desktop-monitor-option { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; border-radius: 12px; cursor: pointer; }
+.desktop-monitor-option:hover { background: var(--hover); }
+.desktop-monitor-option input { flex: none; margin-top: 3px; }
+.desktop-monitor-option span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.desktop-monitor-option strong { font-size: calc(13px * var(--text-scale, 1)); font-weight: 600; }
+.desktop-monitor-option em { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); font-style: normal; line-height: 1.45; }
+.desktop-monitor-option input:disabled { opacity: .45; }
+
 /* The tools this group actually publishes, named as the model sees them. Set apart from
    the rows above because it is a fact about the connector, not another thing to tick. */
 .tool-names {
@@ -5919,6 +5933,7 @@ select option::checkmark { order: 1; margin-inline-start: auto; color: var(--ink
 
 /* All user-decision surfaces share a centered, responsive modal with a backdrop. */
 .decision-modal { width: min(620px, calc(100vw - 40px)); max-height: calc(100dvh - 40px); margin: auto; padding: 20px; overflow-y: auto; }
+.decision-modal.is-passive { position: fixed; inset: 14px 14px auto auto; width: min(420px, calc(100vw - 28px)); max-height: min(55dvh, calc(100dvh - 28px)); margin: 0; box-shadow: 0 8px 32px #0008; }
 .decision-modal::backdrop { background: #0007; backdrop-filter: blur(3px); }
 
 .perf-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 4px 0 8px; }

@@ -9,8 +9,13 @@ exports[`snapshots the published Core and Desktop tool and field descriptions 1`
       "schemaDescriptions": [],
     },
     {
-      "description": "Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. Optional UUID idempotency key. The result contains the session id and admission receipt.",
+      "description": "Creates a chat in Empresa with an initial message. ChatGPT is the default engine; API agents can be selected with engine. For ChatGPT, slot selects an exact ready account slot (1, 2 or 3); a disconnected slot is refused. Optional projectPrincipal names the configured company seat or role this chat is intended to serve. Optional UUID idempotency key.",
       "name": "chatmarks_new_chat",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Creates a new chat in Empresa with an initial request. Optional slot selects an exact ready ChatGPT account slot (1, 2 or 3); disconnected slots are refused. API agents can be selected with engine. projectPrincipal names the configured company seat or role this chat is intended to serve.",
+      "name": "chatmarks_ask",
       "schemaDescriptions": [],
     },
     {
@@ -26,6 +31,11 @@ exports[`snapshots the published Core and Desktop tool and field descriptions 1`
     {
       "description": "Read-only discovery of bounded MarksCode/OpenCode, Claude Code and Codex CLI session imports. Actions expose source lists, paged filtered sessions and redacted untrusted previews. Importing or exporting is performed by a person in the Chat Marks window.",
       "name": "chatmarks_session_import",
+      "schemaDescriptions": [],
+    },
+    {
+      "description": "Reads Company configuration and chat bindings, or requests a Company change through the existing Local Control API owner. Every change still requires the CEO native confirmation; external cluster/network operations are not available here.",
+      "name": "chatmarks_company_control",
       "schemaDescriptions": [],
     },
     {

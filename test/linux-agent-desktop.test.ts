@@ -1,14 +1,31 @@
-import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, chmod, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkLinuxDesktopVersion, linuxDesktopArgs, runLinuxDesktop } from '../src/main/computer/linux-agent-desktop.js';
 import { MAX_LINUX_DESKTOP_REF_LENGTH, validLinuxDesktopRef } from '../src/main/computer/linux-desktop-ref.js';
+import { resolveLinuxDesktopBinary } from '../src/main/computer/linux-agent-desktop-path.js';
 
 let directory: string | undefined;
 afterEach(async () => { if (directory) await rm(directory, { recursive: true, force: true }); directory = undefined; });
 
 describe('Linux desktop subprocess boundary', () => {
+  it('prefers the packaged backend and falls back to the per-user install', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'cos-linux-desktop-path-'));
+    const resourcesPath = join(directory, 'resources');
+    const homeDirectory = join(directory, 'home');
+    const packaged = join(resourcesPath, 'agent-desktop', 'agent-desktop');
+    const user = join(homeDirectory, '.local', 'bin', 'agent-desktop');
+    await mkdir(join(packaged, '..'), { recursive: true });
+    await mkdir(join(user, '..'), { recursive: true });
+    await writeFile(user, 'user backend');
+    expect(resolveLinuxDesktopBinary({ resourcesPath, homeDirectory })).toBe(user);
+    await writeFile(packaged, 'packaged backend');
+    expect(resolveLinuxDesktopBinary({ resourcesPath, homeDirectory })).toBe(packaged);
+    await rm(packaged);
+    expect(resolveLinuxDesktopBinary({ resourcesPath, homeDirectory })).toBe(user);
+  });
+
   it('uses a display target for screenshots and rejects invalid indices', () => {
     expect(linuxDesktopArgs({ kind: 'screenshot', display: 0 })).toEqual(['screenshot', '--screen', '0']);
     expect(() => linuxDesktopArgs({ kind: 'screenshot', display: -1 })).toThrow();

@@ -13,7 +13,10 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 export const LEGACY_PROFILE_NAME = 'chat-on-steroids';
+/** Historical productName used by packaged Windows builds before the package-name slug. */
+export const LEGACY_PRODUCT_PROFILE_NAME = 'Chat On Steroids';
 export const CHATMARKS_PROFILE_NAME = 'chatmarks';
+export const LEGACY_PROFILE_NAMES = [LEGACY_PROFILE_NAME, LEGACY_PRODUCT_PROFILE_NAME] as const;
 const WORK_NAME = '.chatmarks-profile-migration';
 const MAX_FILES = 200_000;
 const MAX_BYTES = 32 * 1024 * 1024 * 1024;
@@ -34,6 +37,8 @@ interface FileEntry { rel: string; bytes: number; sha256: string; link?: string 
 interface MigrationState {
   version: 1;
   phase: 'staging' | 'swapping' | 'done';
+  /** Exact recognized source directory; absent only in migration journals written by older builds. */
+  sourceName?: typeof LEGACY_PROFILE_NAMES[number];
   sourceDigest: string;
   files: FileEntry[];
   archive: string | null;
@@ -42,6 +47,7 @@ interface MigrationState {
   previousFiles: FileEntry[] | null;
 }
 export interface MigrationNotice {
+  sourceName: typeof LEGACY_PROFILE_NAMES[number];
   destinationExists: boolean;
   destinationHasData: boolean;
   interrupted: boolean;
@@ -76,6 +82,13 @@ async function plainDirectory(dir: string, optional = false): Promise<boolean> {
   }
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Migration refuses linked or non-directory profile');
   return true;
+}
+
+async function legacyProfileNames(parent: string): Promise<(typeof LEGACY_PROFILE_NAMES[number])[]> {
+  const found: (typeof LEGACY_PROFILE_NAMES[number])[] = [];
+  for (const name of LEGACY_PROFILE_NAMES)
+    if (await plainDirectory(path.join(parent, name), true)) found.push(name);
+  return found;
 }
 
 async function hashFile(file: string): Promise<{ bytes: number; sha256: string }> {
@@ -177,12 +190,12 @@ const equals = (a: FileEntry, b: FileEntry): boolean =>
  * ChatMarks profile and its safety archive NEVER use that projection: they may
  * contain a distinct, still-active secrets.bin and vault.
  */
-async function verifyTree(root: string, files: FileEntry[], layout: 'staging' | 'original'): Promise<void> {
+async function verifyTree(root: string, files: FileEntry[], layout: 'staging' | 'original', sourceName = LEGACY_PROFILE_NAME): Promise<void> {
   await plainDirectory(root);
   const present = await filesIn(root);
   const parent = path.basename(root) === 'staging' ? path.dirname(path.dirname(root)) : path.dirname(root);
   const expected = await Promise.all(files.map(file => layout === 'staging'
-    ? projectedEntry(file, path.join(parent, LEGACY_PROFILE_NAME), path.join(parent, CHATMARKS_PROFILE_NAME))
+    ? projectedEntry(file, path.join(parent, sourceName), path.join(parent, CHATMARKS_PROFILE_NAME))
     : file));
   expected.sort((a, b) => a.rel.localeCompare(b.rel));
   const sortedPresent = present.sort((a, b) => a.rel.localeCompare(b.rel));
@@ -277,6 +290,7 @@ async function loadState(root: string): Promise<MigrationState | null> {
   if (!state || typeof state !== 'object') throw Error('Invalid migration state');
   const value = state as MigrationState;
   if (value.version !== 1 || !['staging', 'swapping', 'done'].includes(value.phase) ||
+    (value.sourceName !== undefined && !LEGACY_PROFILE_NAMES.includes(value.sourceName)) ||
     !/^[a-f0-9]{64}$/.test(value.sourceDigest) || !Array.isArray(value.files) ||
     value.files.length > MAX_FILES || typeof value.hadCurrent !== 'boolean' ||
     !(value.previousFiles === null || (Array.isArray(value.previousFiles) &&
@@ -296,11 +310,9 @@ async function loadState(root: string): Promise<MigrationState | null> {
 export async function migrateLegacyData(options: MigrationOptions): Promise<MigrationOutcome> {
   const parent = path.resolve(options.appData);
   await plainDirectory(parent);
-  const legacy = path.join(parent, LEGACY_PROFILE_NAME);
   const current = path.join(parent, CHATMARKS_PROFILE_NAME);
   const work = path.join(parent, WORK_NAME);
   const staging = path.join(work, 'staging');
-  if (!(await plainDirectory(legacy, true))) return 'nothing-to-migrate';
   const workExists = await plainDirectory(work, true);
   let state = workExists ? await loadState(work) : null;
   const currentExists = await plainDirectory(current, true);
@@ -308,6 +320,17 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     if (!currentExists) throw Error('Migrated profile is missing; manual recovery required');
     return 'already-migrated';
   }
+  const foundLegacyNames = await legacyProfileNames(parent);
+  if (foundLegacyNames.length > 1)
+    throw Error('Multiple recognized legacy profiles exist; migration was not started');
+  const sourceName = state?.sourceName ?? foundLegacyNames[0] ?? LEGACY_PROFILE_NAME;
+  if (state?.sourceName && foundLegacyNames[0] !== state.sourceName)
+    throw Error('The legacy profile selected by the interrupted migration is missing or changed; migration was not started');
+  if (!foundLegacyNames.length) {
+    if (state) throw Error('Legacy profile is missing during an interrupted migration; manual review required');
+    return 'nothing-to-migrate';
+  }
+  const legacy = path.join(parent, sourceName);
 
   const archive = state?.archive ?? `chatmarks.before-migration-${randomUUID()}`;
   const archived = path.join(parent, archive);
@@ -323,14 +346,14 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     } else if (archivedExists) {
       throw Error('Unexpected safety archive; manual reconciliation required');
     }
-    await verifyTree(current, state.files, 'staging');
+    await verifyTree(current, state.files, 'staging', sourceName);
     state.phase = 'done';
     await storeState(work, state);
     return 'already-migrated';
   }
   const hasData = currentExists && (await fs.readdir(current)).length > 0;
   if (!(await options.confirm({
-    destinationExists: currentExists, destinationHasData: hasData,
+    sourceName, destinationExists: currentExists, destinationHasData: hasData,
     interrupted: !!state, archive: archived
   }))) return 'declined';
 
@@ -372,7 +395,7 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     throw Error('Legacy data changed during an interrupted migration; manual review required');
   if (!workExists) await fs.mkdir(work, { mode: 0o700 });
   if (!state) {
-    state = { version: 1, phase: 'staging', sourceDigest: digest, files: sourceFiles, archive,
+    state = { version: 1, phase: 'staging', sourceName, sourceDigest: digest, files: sourceFiles, archive,
       hadCurrent: currentExists, previousFiles: null };
     await storeState(work, state);
   }
@@ -410,7 +433,7 @@ export async function migrateLegacyData(options: MigrationOptions): Promise<Migr
     }
     await options.testHook?.('copied-file');
   }
-  await verifyTree(staging, sourceFiles, 'staging');
+  await verifyTree(staging, sourceFiles, 'staging', sourceName);
   const latest = await filesIn(legacy, true);
   if (latest.length !== sourceFiles.length || latest.some((file, i) => !equals(file, sourceFiles[i]!)))
     throw Error('Migration source changed; no data was replaced');
@@ -460,7 +483,9 @@ export async function completedLegacyProfileFor(userData: string): Promise<strin
   const work = path.join(parent, WORK_NAME);
   if (!(await plainDirectory(work, true))) return null;
   const state = await loadState(work);
-  return state?.phase === 'done' ? path.join(parent, LEGACY_PROFILE_NAME) : null;
+  return state?.phase === 'done'
+    ? path.join(parent, state.sourceName ?? LEGACY_PROFILE_NAME)
+    : null;
 }
 
 /** Rebase only paths belonging to the plugin's own installed generation; never external paths. */

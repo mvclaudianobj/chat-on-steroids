@@ -913,7 +913,7 @@ describe('surface boundaries', () => {
       expect(toolNames(await core('tools/list'))).not.toContain('chatmarks_send');
       getConfig().controlApi = { enabled: true, allowActions: true, coreTools: true };
       const names = toolNames(await core('tools/list'));
-      for (const name of ['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait']) expect(names).toContain(name);
+      for (const name of ['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_ask', 'chatmarks_status', 'chatmarks_wait']) expect(names).toContain(name);
       expect(toolNames(await desktop('tools/list'))).not.toContain('chatmarks_send');
       const schema = toolList(await core('tools/list')).find(tool => tool.name === 'chatmarks_send')!;
       expect(Object.keys(schema.inputSchema.properties).sort()).toEqual(['delivery', 'id', 'interrupt', 'sessionId', 'text']);

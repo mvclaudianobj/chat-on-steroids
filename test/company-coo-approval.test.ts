@@ -475,6 +475,31 @@ describe('background answer through the existing exact-card path', () => {
     await approver.consider(WORKER_CHAT);
     expect(audit).toHaveLength(2);
   });
+  it('revalidates COO authority on a replacement card for the same provider request', async () => {
+    const providerCard = (id: string) => ({
+      id, lines: SAFE, raw: SAFE.join(' '), complete: true, allow: true,
+      nativeRequestId: 'provider-request-redraw-1', recognized: true,
+      surfaceKind: 'tool-approval' as const,
+      structuredTool: { connector: 'chat-marks-core', tool: 'exec_command', argsDigest: 'a'.repeat(64) }
+    });
+    const first = providerCard('coo-card-A-001');
+    await noteApprovalCard(WORKER_CHAT, true, null, waitDeps, Date.now(), first);
+    const approver = createCooHostApprover(deps);
+    expect(await approver.consider(WORKER_CHAT)).toBe('coo-auto-approve');
+    const answer = approvalAnswerFor(WORKER_CHAT)!;
+    expect(settleApprovalAnswer(WORKER_CHAT, answer.token, 'card_changed')).toBe(true);
+
+    const replacement = providerCard('coo-card-B-002');
+    await noteApprovalCard(WORKER_CHAT, true, null, waitDeps, Date.now(), replacement);
+    expect(approvalCardView(WORKER_CHAT)?.answer).toBeNull();
+    const replacementRoute = await approver.consider(WORKER_CHAT);
+    expect(replacementRoute).toBe('coo-auto-approve');
+    expect(approvalAnswerPreview(WORKER_CHAT)).toMatchObject({ cardId: replacement.id, choice: 'allow' });
+    expect(audit).toEqual(expect.arrayContaining([
+      expect.objectContaining({ cardId: first.id, decision: 'allowed' }),
+      expect.objectContaining({ cardId: replacement.id, decision: 'allowed' })
+    ]));
+  });
 
   it.each([
     ['clicked', 'coo-auto-approve', 'clicked'],

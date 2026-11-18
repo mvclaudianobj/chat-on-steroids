@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { logInfo } from '../logger.js';
+import { resolveLinuxDesktopBinary } from './linux-agent-desktop-path.js';
 
 /** Screenshots are the ONLY native Linux operations admitted in this stage. */
 export type LinuxScreenshotCommand = { kind: 'version' } | { kind: 'screenshot'; display: number };
@@ -23,7 +22,7 @@ export function linuxScreenshotArgs(command: LinuxScreenshotCommand): string[] {
 /** The backend runs without a shell, arbitrary arguments or physical-input commands. */
 export function runLinuxScreenshot(
   command: LinuxScreenshotCommand,
-  binary = join(homedir(), '.local', 'bin', 'agent-desktop')
+  binary = resolveLinuxDesktopBinary()
 ): Promise<LinuxDesktopEnvelope> {
   const args = linuxScreenshotArgs(command);
   const timeout = command.kind === 'screenshot' ? 45_000 : 15_000;
@@ -49,7 +48,7 @@ export function runLinuxScreenshot(
     child.stderr.resume();
     child.once('error', () => {
       clearTimeout(timer);
-      reject(new Error('Cannot start the verified Linux screenshot backend'));
+      reject(new Error('agent-desktop 1.0.2 is missing or could not start. Update or reinstall Chat Marks.'));
     });
     child.once('close', () => {
       clearTimeout(timer);

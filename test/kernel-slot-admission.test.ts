@@ -75,7 +75,8 @@ it('admits Slot 2 only when the native browser binding and exact MCP route gener
     sessionId: 'native-session', slot: 2, browserId: BROWSER_ID,
     bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch })).toBe(true);
   let validRoute = true;
-  const route = { slot: 2 as const, setupProfileId: profileId, endpointGeneration: 'endpoint-generation-2',
+  let route: { slot: 1 | 2; setupProfileId: string; endpointGeneration: string; isCurrent: () => boolean } = {
+    slot: 2, setupProfileId: profileId, endpointGeneration: 'endpoint-generation-2',
     isCurrent: () => validRoute };
   const executed = vi.fn(async () => {
     expect(currentCall()?.slotIdentity).toEqual({
@@ -95,6 +96,11 @@ it('admits Slot 2 only when the native browser binding and exact MCP route gener
     const stale = await call();
     expect(stale.isError).toBe(true);
     expect(JSON.stringify(stale)).toContain(MCP_SLOT_PROOF_REQUIRED);
+    expect(executed).toHaveBeenCalledOnce();
+    validRoute = true;
+    route = { ...route, slot: 1 as const };
+    const crossed = await call();
+    expect(JSON.stringify(crossed)).toContain('This chat is bound to Slot 2, but the request arrived through Slot 1');
     expect(executed).toHaveBeenCalledOnce();
   } finally {
     if (savedProfile === undefined) delete config.ui.slots![2].setupProfileId;

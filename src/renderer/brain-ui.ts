@@ -199,7 +199,7 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
       const pending = await request<Array<{ id: string; chat: string; content: string }>>(api, 'pending.list');
       element('brainApprovalsSection').classList.toggle('has-pending', pending.length > 0);
       if (!pending.length) {
-        presentDecisionModal(approvalBanner, false);
+        presentDecisionModal(approvalBanner, false, { blocking: false });
         approvalBanner.hidden = true;
         host.append(plain(t('No pending memory approvals.')));
         return;
@@ -222,9 +222,9 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
         approvalBanner.append(bannerLine);
       }
       approvalBanner.hidden = false;
-      presentDecisionModal(approvalBanner, true);
+      presentDecisionModal(approvalBanner, true, { blocking: false });
     } catch {
-      presentDecisionModal(approvalBanner, false);
+      presentDecisionModal(approvalBanner, false, { blocking: false });
       approvalBanner.hidden = true;
       host.append(plain(t('Could not load pending memory approvals.')));
     }

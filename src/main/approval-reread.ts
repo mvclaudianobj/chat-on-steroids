@@ -11,7 +11,8 @@ export type ApprovalRereadResult = {
 
 type Card = { id: string; complete?: boolean; allow?: boolean; nativeRequestId?: string | null };
 type Pending = {
-  cardId: string; nonce: string; attemptedAt: number; offered: boolean;
+  /** null requests a fresh inventory because the displayed card has no live wait. */
+  cardId: string | null; nonce: string; attemptedAt: number; offered: boolean;
   timer: ReturnType<typeof setTimeout>;
   finish: (result: ApprovalRereadResult) => void;
   result: Promise<ApprovalRereadResult>;
@@ -28,8 +29,15 @@ export function approvalRereadActive(conversationId: string): boolean {
 
 export function requestApprovalReread(conversationId: string, cardId: string,
   tabOpen: () => boolean, wake: (id: string) => void): Promise<ApprovalRereadResult> {
+  return requestApprovalResync(conversationId, cardId, tabOpen, wake);
+}
+
+/** Refresh the live card inventory after a stale inbox click, without carrying its choice. */
+export function requestApprovalResync(conversationId: string, cardId: string | null,
+  tabOpen: () => boolean, wake: (id: string) => void): Promise<ApprovalRereadResult> {
   const attemptedAt = Date.now();
-  if (!ID.test(conversationId) || !ID.test(cardId)) return Promise.resolve({ state: 'changed', attemptedAt });
+  if (!ID.test(conversationId) || (cardId !== null && !ID.test(cardId)))
+    return Promise.resolve({ state: 'changed', attemptedAt });
   if (!tabOpen()) return Promise.resolve({ state: 'no_tab', attemptedAt });
   const prior = pending.get(conversationId);
   if (prior) return prior.cardId === cardId ? prior.result : Promise.resolve({ state: 'changed', attemptedAt });
@@ -55,9 +63,11 @@ export function requestApprovalReread(conversationId: string, cardId: string,
 export function offerApprovalReread(conversationId: string, observedIds: readonly string[]):
   { cardId: string; nonce: string } | null {
   const request = pending.get(conversationId);
-  if (!request || request.offered || !observedIds.includes(request.cardId)) return null;
+  if (!request || request.offered || (request.cardId === null
+      ? observedIds.length === 0 : !observedIds.includes(request.cardId))) return null;
   request.offered = true;
-  return { cardId: request.cardId, nonce: request.nonce };
+  // The page treats '*' as a full-card rescan request; it is not a provider card id.
+  return { cardId: request.cardId ?? '*', nonce: request.nonce };
 }
 
 /** A second DOM scan must arrive through /activity with the nonce of the offer.
@@ -66,7 +76,8 @@ export function completeApprovalReread(conversationId: string, nonce: string | n
   cards: readonly Card[]): boolean {
   const request = pending.get(conversationId);
   if (!request || !request.offered || !nonce || request.nonce !== nonce) return false;
-  const card = cards.find(item => item.id === request.cardId);
+  const card = request.cardId === null ? cards.find(item => item.complete) ?? cards[0]
+    : cards.find(item => item.id === request.cardId);
   if (!card) request.finish({ state: 'changed', attemptedAt: request.attemptedAt });
   // A fully read card can legitimately have Allow disabled by ChatGPT. That
   // is an UPDATED card, not an incomplete read or a new permission grant.

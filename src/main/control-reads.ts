@@ -34,6 +34,7 @@ import { serveProjectRead } from './control-project-actions.js';
 import { listNotificationInbox } from './control-notification-inbox.js';
 import { companyBindingRead } from './control-company-bindings.js';
 import { companyConfigRead } from './control-company-config.js';
+import { clusterIdentityView } from './cluster.js';
 
 /**
  * The read routes of the local control API: sessions, their events, the input outbox, agents
@@ -452,6 +453,8 @@ export function projectInput(entry: InputEntry): ControlApiInput {
   return {
     id: entry.id,
     sessionId: entry.sessionId,
+    ...(entry.openingSlot !== undefined ? { slot: entry.openingSlot } : {}),
+    ...(entry.projectPrincipal !== undefined ? { projectPrincipal: entry.projectPrincipal } : {}),
     deliveredSessionId: entry.deliveredSessionId ?? null,
     conversationId: entry.conversationId,
     state: entry.state,
@@ -573,6 +576,7 @@ const SESSION_ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})(\/events)?$/;
 export async function serveRead(route: string, params: URLSearchParams): Promise<unknown | undefined> {
   if (route === '/v1/company/config') return companyConfigRead(params);
   if (route === '/v1/company/bindings') return companyBindingRead(params);
+  if (route === '/v1/cluster/identity') { parseQuery(params, {}); return clusterIdentityView(); }
   if (route === '/v1/notifications') {
     const { limit } = parseQuery(params, { limit: integer(1, 50).optional() });
     return listNotificationInbox(limit ?? 50);

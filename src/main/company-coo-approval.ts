@@ -310,7 +310,21 @@ const FOREIGN_RECHECK_MS = 60_000;
 export type CooApprovalRoute = 'coo-auto-approve' | 'ceo' | 'held' | 'none';
 interface Pending {
   conversationId: string; cardId: string; fingerprint: string; token: string; entry: CooHostApprovalAudit;
+  nativeRequestId?: string; surfaceKind?: ApprovalCardView['surfaceKind'];
+  structuredTool?: NonNullable<ApprovalCardView['structuredTool']>;
   identityRevision?: number; authorityRevision: number;
+}
+
+/** A changed DOM node can inherit a fresh COO evaluation only for the same provider request. */
+function sameProviderApprovalRequest(pending: Pending, card: ApprovalCardView | null): boolean {
+  const before = pending.structuredTool, after = card?.structuredTool;
+  return !!card && card.id !== pending.cardId && card.allow === true &&
+    pending.surfaceKind === 'tool-approval' && card.surfaceKind === pending.surfaceKind &&
+    !!pending.nativeRequestId &&
+    card.nativeRequestId === pending.nativeRequestId && !!before?.argsDigest &&
+    !!after?.argsDigest && before.argsDigest === after.argsDigest &&
+    before.connector === after.connector && before.tool === after.tool &&
+    (before.action ?? '') === (after.action ?? '') && (before.command ?? '') === (after.command ?? '');
 }
 
 export function createCooHostApprover(deps: CooApprovalDeps): {
@@ -359,8 +373,15 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
         pending.delete(conversationId);
         const decision=currentStatus==='clicked'?'clicked':currentStatus==='dismissed'?'dismissed':'unconfirmed';
         await write({ ...filed.entry, at: Date.now(), decision, reason: currentStatus ? `page reported ${currentStatus}` : 'approval receipt expired or was no longer available' });
+        const replacement = currentStatus === 'card_changed' ? deps.card(conversationId) : null;
+        const sameProviderRequest = currentStatus === 'card_changed' &&
+          sameProviderApprovalRequest(filed, replacement);
         const route: CooApprovalRoute = currentStatus === 'clicked' ? 'coo-auto-approve' : currentStatus === 'dismissed' ? 'none' : 'ceo';
         decided.set(key(conversationId, filed.cardId, filed.fingerprint), route);
+        // Continue this poll only when the page already supplied a distinct DOM
+        // card backed by the same provider request. decide() then rechecks current
+        // Company ownership, role, risk policy and grant epoch for that card.
+        if (sameProviderRequest) return null;
         return route;
       }
       const now=Date.now();
@@ -388,8 +409,11 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
     pending.delete(conversationId);
     const decision = status === 'clicked' ? 'clicked' : status === 'dismissed' ? 'dismissed' : 'unconfirmed';
     await write({ ...filed.entry, at: Date.now(), decision, reason: status ? `page reported ${status}` : 'no page report' });
+    const replacement = status === 'card_changed' ? deps.card(conversationId) : null;
+    const sameProviderRequest = status === 'card_changed' && sameProviderApprovalRequest(filed, replacement);
     const route: CooApprovalRoute = status === 'clicked' ? 'coo-auto-approve' : status === 'dismissed' ? 'none' : 'ceo';
     decided.set(key(conversationId, filed.cardId, filed.fingerprint), route);
+    if (sameProviderRequest) return null;
     return route;
   };
 
@@ -542,6 +566,9 @@ export function createCooHostApprover(deps: CooApprovalDeps): {
       return 'ceo';
     }
     pending.set(conversationId, { conversationId, cardId: card.id, fingerprint, token: answer.token, entry,
+      ...(card.nativeRequestId ? {nativeRequestId:card.nativeRequestId} : {}),
+      ...(card.surfaceKind ? {surfaceKind:card.surfaceKind} : {}),
+      ...(card.structuredTool ? {structuredTool:{...card.structuredTool}} : {}),
       ...(revision!==undefined?{identityRevision:revision}:{}), authorityRevision:authority.revision });
     deps.log(`company: ${actingCoo} acting COO allowed ${tool} in ${conversationId} (${owner.seat ?? 'chief'}, epoch ${policy.epoch})`);
     deps.wake(conversationId);

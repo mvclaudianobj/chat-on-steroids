@@ -40,12 +40,18 @@ import { asksForImage } from './image-request.js';
 import { readyForWake } from '../worker-archive.js';
 import { promisesImmediateNextStep } from '../../shared/next-step-continue.js';
 import type { ChatSlot } from '../../shared/slots.js';
+import { companyChiefSchema } from '../../shared/company.js';
+import { slotConnection, slotRoutingReady } from '../slot-routing.js';
 import { automaticPauseRefusal, automaticSendRefusal } from '../chats-at-once.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const inputArgs = z.object({
   projectId: z.string().uuid().nullable().optional(),
+  /** Company principal the caller intends this newly opened chat to serve. */
+  projectPrincipal: companyChiefSchema.optional(),
+  /** Exact account slot for a new conversation; persisted as openingSlot at admission. */
+  slot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   automation: z.enum(['off', 'goal', 'loop']).optional(),
   loopAfterTurn: z.boolean().optional(),
   objective: z.string().trim().max(16000).optional(),
@@ -1233,6 +1239,13 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       if (!terminal(prior)) await materializeOpening(prior);
       return { ...prior };
     }
+    if (input.slot !== undefined) {
+      if (input.sessionId !== null) throw new Error('A slot can only be selected for a new chat');
+      if (authorizedSlot !== undefined && authorizedSlot !== input.slot)
+        throw new Error('Requested slot does not match the selected browser slot');
+      if (!slotRoutingReady() || slotConnection(input.slot).state !== 'connected')
+        throw new Error(`Slot ${input.slot} is not connected. Open and sign in to its browser, then retry; chat was not created.`);
+    }
     if (input.controlQueued) {
       if (!input.sessionId || (input.mode !== 'after-turn' && input.mode !== 'auto') || input.delivery || input.attachments?.length || input.images?.length ||
           finishOwner || input.stages?.length) throw new Error('A control queue needs an existing chat and plain text');
@@ -1310,7 +1323,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const transportIntent = input.controlQueued ? 'browser' as const : toolDelivery ? 'tool' as const : input.attachments?.length ? 'browser' as const : input.mode === 'auto' && !finishOwner
       ? policy?.canInject ? 'tool' as const : !policy || policy.browserAllowed || policy.directTurn ? 'browser' as const : undefined : undefined;
     const directTurn = !input.controlQueued && !toolDelivery && input.mode === 'auto' && !finishOwner && input.dueAt <= Date.now() ? policy?.directTurn : null;
-    const entry: InputEntry = { ...input, ...(authorizedSlot ? { openingSlot: authorizedSlot } : {}), ...(input.controlQueued ? { controlQueueParts: [{ id: input.id, text: input.text }] } : {}),
+    const entry: InputEntry = { ...input, ...((input.slot ?? authorizedSlot) ? { openingSlot: input.slot ?? authorizedSlot } : {}), ...(input.controlQueued ? { controlQueueParts: [{ id: input.id, text: input.text }] } : {}),
       ...(queuedTurn ? { queuedTurn } : {}), ...(toolImages ? { toolImages } : {}), ...(directTurn ? { directTurn } : {}),
       ...(injectionOwner ? { toolTurnId: injectionOwner.turnId } : {}), ...(transportIntent ? { transportIntent } : {}),
       ...(requestedMode !== input.mode ? { requestedMode } : {}), ...(finishOwner ? { finishOwner } : {}), state: 'queued', owner: null, createdAt: Date.now(), conversationId: null };
@@ -2938,7 +2951,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (!committed) return null;
     if (!requiresAuthorization && completedTurnId && entry.sessionId && conversationId)
       await consumeGoalReplyForInputNow(conversationId, entry.sessionId, completedTurnId);
-    logInfo(`input ${id}: browser claimed after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
+    logInfo(`input ${id}: browser claimed slot=${session?.slot ?? entry.openingSlot ?? 1} after ${Math.max(0, Date.now() - entry.createdAt)} ms`);
     const withoutMention = await imageRequestWithoutMention(entry, session, companion);
     if (authority && !authority.isCurrent()) {
       const committedRows = await load();

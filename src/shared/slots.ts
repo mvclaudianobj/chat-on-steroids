@@ -16,6 +16,10 @@ export interface SlotConfig {
   profileId?: string;
   /** Existing Setup profile identity, independent of browser profileId and encrypted key storage. */
   setupProfileId?: string;
+  /** Durable loopback bridge port used only by this embedded browser slot. */
+  bridgePort?: number;
+  /** Durable MCP listener port used only by this slot's OpenAI tunnels. */
+  mcpPort?: number;
   /** Explicit plugin install IDs allowed on this slot. Missing means legacy Slot 1 only. */
   allowedPlugins?: string[];
   /** Bumped whenever the per-slot plugin permission changes; never a native browser proof. */
@@ -48,6 +52,14 @@ export interface SlotBrowserStatus {
   account: 'verified' | 'unverified';
 }
 
+export const SLOT_SETUP_STEPS = ['browser', 'folder', 'access', 'tunnel', 'key', 'connect', 'chatgpt', 'ready'] as const;
+export type SlotSetupStep = (typeof SLOT_SETUP_STEPS)[number];
+export interface SlotSetupStepStatus {
+  ok: boolean;
+  /** Translated by main using renderer-published MAIN_TEXTS; null means this step needs no action. */
+  missing: string | null;
+}
+
 /** Main-owned IPC surface shared by Settings, the chat menu and the main process. */
 export const SLOTS_IPC = {
   get: 'slots:get',
@@ -70,10 +82,10 @@ export interface SlotSetupDiagnostics {
   browserConnected: boolean;
   tunnelConfigured: boolean;
   pluginPolicyConfigured: boolean;
-  /** End-to-end connector proof is not available until F3/slot routing is delivered. */
-  connectorVerified: false;
-  accountVerified: false;
+  connectorVerified: boolean;
+  accountVerified: boolean;
   keyState: 'saved' | 'missing' | 'unavailable';
+  steps: Record<SlotSetupStep, SlotSetupStepStatus>;
 }
 
 export interface SlotsSnapshot {

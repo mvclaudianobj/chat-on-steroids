@@ -1002,6 +1002,15 @@ it('preserves the CEO selected slot across an unrelated no-window opening and co
       ...getConfig().ui.slots![2], enabled: true, setupProfileId: 'slot-2-choose-fixture'
     }
   } } });
+  let slotTwoConnected = true;
+  bridgeModule.installBridgeSlotRouting({
+    getSlotConfig: slot => ({ ...getConfig().ui.slots![slot], slot,
+      enabled: slot === 1 || getConfig().ui.slots![slot]?.enabled === true, browser: 'chrome' }),
+    slotOfSession: async id => (await getSession(id))?.slot ?? null,
+    connection: slot => ({ slot, state: slot !== 2 || slotTwoConnected ? 'connected' : 'disconnected',
+      browserId: slot !== 2 || slotTwoConnected ? `slot-browser-${slot}` : null,
+      seenAt: slot !== 2 || slotTwoConnected ? Date.now() : null })
+  });
   vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
   const choose = handlers.get('slots:chooseNewChat')!;
   expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
@@ -1013,7 +1022,11 @@ it('preserves the CEO selected slot across an unrelated no-window opening and co
   const next = '10000000-0000-4000-8000-000000000003';
   const unrelatedSend = send(null, input(unrelated));
   const selectedSend = send(event, input(selected));
-  await Promise.all([unrelatedSend, selectedSend]);
+  const sendResults = await Promise.all([unrelatedSend, selectedSend]) as Array<{ ok: boolean; error?: string }>;
+  const unrelatedResult = sendResults[0]!;
+  const selectedResult = sendResults[1]!;
+  expect(unrelatedResult.ok).toBe(true);
+  expect(selectedResult.ok, selectedResult.error).toBe(true);
   await send(event, input(next));
   expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true });
   const simultaneousA = '10000000-0000-4000-8000-000000000004';
@@ -1023,9 +1036,30 @@ it('preserves the CEO selected slot across an unrelated no-window opening and co
   const rows = await listInputs();
   expect(rows.find(row => row.id === unrelated)?.openingSlot).toBeUndefined();
   expect(rows.find(row => row.id === selected)?.openingSlot).toBe(2);
+  expect((await getSession(selected))?.slot).toBe(2);
   expect(rows.find(row => row.id === next)?.openingSlot).toBeUndefined();
   expect(rows.find(row => row.id === simultaneousA)?.openingSlot).toBe(2);
   expect(rows.find(row => row.id === simultaneousB)?.openingSlot).toBeUndefined();
+
+  await choose(event, { slot: 2 });
+  slotTwoConnected = false;
+  const refusedId = '10000000-0000-4000-8000-000000000006';
+  const refused = await send(event, input(refusedId)) as { ok: boolean; error?: string };
+  expect(refused.ok).toBe(false);
+  expect(refused.error).toContain('Slot 2 is not connected');
+  expect(await getSession(refusedId)).toBeNull();
+  slotTwoConnected = true;
+  const retryId = '10000000-0000-4000-8000-000000000007';
+  expect(await send(event, input(retryId))).toMatchObject({ ok: true });
+  expect((await getSession(retryId))?.slot).toBe(2);
+
+  const linked = await createSession({ title: 'Slot 1 account chat', conversationId: 'slot-one-account-chat' });
+  vi.mocked(dialog.showMessageBox).mockClear();
+  const move = await handlers.get('slots:moveSession')!(event, { sessionId: linked.id, slot: 2 }) as { ok: boolean; error?: string };
+  expect(move.ok).toBe(false);
+  expect(move.error).toContain('stays with its original browser account');
+  expect((await getSession(linked.id))?.slot ?? 1).toBe(1);
+  expect(dialog.showMessageBox).not.toHaveBeenCalled();
 });
 
 it('revokes MarksPanel access during slots:update native consent without changing saved slots', async () => {
@@ -1035,7 +1069,10 @@ it('revokes MarksPanel access during slots:update native consent without changin
     isDestroyed: () => false, webContents: contents };
   const event = { sender: contents, senderFrame: frame };
   const before = structuredClone(getConfig().ui.slots![2]);
-  const change = { ...before, label: 'Forbidden after sign-out' };
+  const change = { slot: 2 as const, label: 'Forbidden after sign-out', browser: before.browser,
+    ...(before.profileId ? { profileId: before.profileId } : {}),
+    tabsToKeepOpen: before.tabsToKeepOpen, closeIdleTabsMinutes: before.closeIdleTabsMinutes,
+    historyReadBudgetPerMinute: before.historyReadBudgetPerMinute, enabled: before.enabled };
   let approve!: (choice: { response: number }) => void;
   vi.mocked(dialog.showMessageBox).mockImplementation(() =>
     new Promise(resolve => { approve = resolve as typeof approve; }) as never);
@@ -1180,43 +1217,30 @@ it('keeps one owned Setup profile per secondary slot, allows native-confirmed re
     name: 'Studio Renamed', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
   expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Renamed');
   // A name-only edit preserves the active route. Changing tunnel destinations
-  // atomically disables this slot and advances its permission epoch.
+  // keeps the slot enabled and waits for its new runtime lifetime to be ready.
   const active = getConfig();
   const ownedTunnel = 'tunnel_' + 'e'.repeat(32);
   await saveConfig({ ...active, setupProfiles: active.setupProfiles?.map(profile => profile.id === id
     ? { ...profile, tunnelId: ownedTunnel } : profile), ui: { ...active.ui, slots: {
     ...active.ui.slots!, 2: { ...active.ui.slots![2], enabled: true }
   } } });
-  const connection = await import('../src/main/connection.js');
-  let releaseDrain!: () => void;
-  const drain = new Promise<void>(resolve => { releaseDrain = resolve; });
-  const disconnectSlot = vi.spyOn(connection, 'disconnectSlot').mockReturnValue(drain);
   expect(await edit({ action: 'edit', slot: 2, profileId: id,
     name: 'Studio Final', tunnelId: ownedTunnel, desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
   expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Final');
-  const pendingEdit = edit({ action: 'edit', slot: 2, profileId: id,
+  const changed = await edit({ action: 'edit', slot: 2, profileId: id,
     name: 'Updated tunnels', tunnelId: 'tunnel_' + 'a'.repeat(32),
     desktopTunnelId: '', pluginsTunnelId: '' });
-  await vi.waitFor(() => expect(disconnectSlot).toHaveBeenCalledExactlyOnceWith(2));
-  let editSettled = false;
-  void pendingEdit.then(() => { editSettled = true; });
-  await Promise.resolve();
-  expect(editSettled).toBe(false);
-  releaseDrain();
-  const changed = await pendingEdit;
   expect(changed).toMatchObject({ ok: true, data: { profileId: id } });
-  expect(getConfig().ui.slots![2].enabled).toBe(false);
-  expect(getConfig().ui.slots![2].pluginPolicyEpoch).toBe(active.ui.slots![2].pluginPolicyEpoch! + 1);
+  expect(getConfig().ui.slots![2].enabled).toBe(true);
+  expect(getConfig().ui.slots![2].pluginPolicyEpoch).toBe(active.ui.slots![2].pluginPolicyEpoch);
   expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
-  expect(disconnectSlot).toHaveBeenCalledExactlyOnceWith(2);
   expect(getConfig().ui.slots![1]).toEqual(oldSlot1);
   expect(getConfig().tunnel).toEqual(oldTunnel);
   const reloaded = await loadConfig();
-  expect(reloaded.ui.slots![2]).toMatchObject({ enabled: false, setupProfileId: id });
+  expect(reloaded.ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: id });
   expect(reloaded.setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
   expect(reloaded.ui.slots![1]).toEqual(oldSlot1);
   expect(reloaded.tunnel).toEqual(oldTunnel);
-  disconnectSlot.mockRestore();
 });
 
 it('adopts an orphan Setup profile only with native CEO consent, then enables Slot 2 without changing Slot 1', async () => {
@@ -1281,7 +1305,15 @@ it('checks only the requested secondary slot without exposing credentials or run
   expect(reply).toMatchObject({ ok: true, data: { slot: 2,
     profileId: created.data.profileId, browserConnected: false, tunnelConfigured: false,
     pluginPolicyConfigured: false, connectorVerified: false,
-    accountVerified: false, keyState: 'missing' } });
+    accountVerified: false, keyState: 'missing', steps: {
+      browser: { ok: false, missing: 'Open and connect this slot browser.' },
+      folder: { ok: true, missing: null }, access: { ok: true, missing: null },
+      tunnel: { ok: false, missing: 'Configure unique Core and Plugins tunnel IDs for this slot.' },
+      key: { ok: false, missing: 'Save the API key for this slot.' },
+      connect: { ok: false, missing: 'Connect this slot and allow an enabled plugin.' },
+      chatgpt: { ok: false, missing: 'Use a plugin in a chat on Slot 2 to finish verification.' },
+      ready: { ok: false, missing: 'Open and connect this slot browser.' }
+    } } });
   expect(reply.data).not.toHaveProperty('secretRef');
   expect(reply.data).not.toHaveProperty('apiKey');
   expect(await check({ slot: 1, profileId: before.tunnel.profileId ?? 'default' })).toMatchObject({ ok: false });
@@ -1561,7 +1593,7 @@ it('refuses slots:update when MarksPanel is revoked after the temporary disk wri
   }
 });
 
-it('revokes MarksPanel access during slots:moveSession native consent without moving the session', async () => {
+it('refuses moving a linked chat across browser slots before native consent', async () => {
   const { installSlotRoutingBackend, resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
   const frame = {};
   const contents = { send: vi.fn(), mainFrame: frame };
@@ -1587,15 +1619,10 @@ it('revokes MarksPanel access during slots:moveSession native consent without mo
       : null
   });
   try {
-    let approve!: (choice: { response: number }) => void;
-    vi.mocked(dialog.showMessageBox).mockImplementation(() =>
-      new Promise(resolve => { approve = resolve as typeof approve; }) as never);
-    const pending = handlers.get('slots:moveSession')!(event, { sessionId: chat.id, slot: 2 });
-    await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledTimes(1));
-    credentialAuth.revoked = true;
-    approve({ response: 1 });
-    const refused = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
+    const refused = await handlers.get('slots:moveSession')!(event, { sessionId: chat.id, slot: 2 }) as { ok: boolean; error?: string };
     expect(refused.ok).toBe(false);
+    expect(refused.error).toContain('stays with its original browser account');
+    expect(dialog.showMessageBox).not.toHaveBeenCalled();
     expect((await getSession(chat.id))?.slot).toBe(1);
   } finally {
     resetSlotRoutingForTests();
@@ -1644,6 +1671,41 @@ it('keeps an ended worker approval visible through the shared card endpoint with
     expect(refused).toMatchObject({ ok: false, error: 'Session unavailable' });
     expect(approval.approvalAnswerFor(conversationId)).toBeNull();
   } finally { approval.resetApprovalWaits(); }
+});
+
+it('resynchronizes the exact Slot 2 origin page when a CEO clicks a stale card with no live wait', async () => {
+  const approvals = await import('../src/main/approval-wait.js');
+  const reread = await import('../src/main/approval-reread.js');
+  approvals.resetApprovalWaits();
+  reread.resetApprovalRereadsForTests();
+  const conversationId = '11111111-2222-4333-8444-555555555562';
+  const slot1ConversationId = '11111111-2222-4333-8444-555555555563';
+  const slot1 = await createSession({ title: 'Slot 1 decoy approval', conversationId: slot1ConversationId, slot: 1 });
+  const session = await createSession({ title: 'Slot 2 stale approval projection', conversationId, slot: 2 });
+  expect(session.slot).toBe(2);
+  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+  const observed = vi.spyOn(bridgeModule, 'chatTabObserved').mockImplementation(id => id === conversationId);
+  const blockingReread = vi.spyOn(reread, 'requestApprovalReread');
+  try {
+    const result = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
+      { id: session.id, cardId: 'stale-card-1234', choice: 'allow-once' }) as any;
+    expect(result).toMatchObject({ ok: false, error: 'Card changed or expired' });
+    expect(blockingReread).not.toHaveBeenCalled();
+    expect(reread.approvalRereadActive(conversationId)).toBe(true);
+    expect(reread.approvalRereadActive(slot1ConversationId)).toBe(false);
+    expect(observed).toHaveBeenCalledWith(conversationId);
+    expect(slot1.slot).toBe(1);
+    const offered = reread.offerApprovalReread(conversationId, ['new-live-card-1234']);
+    expect(offered).toMatchObject({ cardId: '*', nonce: expect.any(String) });
+    expect(approvals.approvalAnswerFor(conversationId)).toBeNull();
+    expect(dialog.showMessageBox).not.toHaveBeenCalled();
+  } finally {
+    blockingReread.mockRestore();
+    observed.mockRestore();
+    reread.resetApprovalRereadsForTests();
+    approvals.resetApprovalWaits();
+  }
 });
 
 it('refuses forged credential recovery confirmations before showing a native dialog', async () => {
@@ -1783,6 +1845,33 @@ it('accepts an ownerless CEO choice only for its exact live conversation and car
     {conversationId,cardId:card.id,choice:'allow-once'})).toMatchObject({ok:true,data:{filed:true}});
   expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow'});
   approval.resetApprovalWaits();
+});
+
+it('resynchronizes a stale CEO approval-list click without reusing it as consent', async () => {
+  const approval = await import('../src/main/approval-wait.js');
+  const reread = await import('../src/main/approval-reread.js');
+  approval.resetApprovalWaits();
+  reread.resetApprovalRereadsForTests();
+  const conversationId = '22222222-2222-4222-8222-222222222223';
+  const staleCardId = 'stale-approval-card-1234';
+  const session = await createSession({ title: 'Stale approval row', conversationId });
+  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
+  const observed = vi.spyOn(bridgeModule, 'chatTabObserved').mockReturnValue(true);
+  const blockingReread = vi.spyOn(reread, 'requestApprovalReread');
+  try {
+    const result = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
+      { id: session.id, cardId: staleCardId, choice: 'allow-once' }) as any;
+    expect(blockingReread).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: 'Card changed or expired' });
+    expect(reread.approvalRereadActive(conversationId)).toBe(true);
+    expect(approval.approvalAnswerFor(conversationId)).toBeNull();
+  } finally {
+    blockingReread.mockRestore();
+    observed.mockRestore();
+    reread.resetApprovalRereadsForTests();
+    approval.resetApprovalWaits();
+  }
 });
 
 it('audits the direct decision and withholds its token if the exact card changes during audit',async()=>{
@@ -3870,10 +3959,10 @@ describe('session IPC contracts', () => {
     });
     const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
     expect(reply.ok, reply.error).toBe(true);
-    // An explicit user action: only the CoS browser uses `reveal`, to bring its window forward.
+    // The selected Slot 1 host is passed explicitly; no browser default may override it.
     expect(openInPreferredBrowser).toHaveBeenCalledWith(
       'https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      { reveal: true }
+      { browser: 'chrome', reveal: true }
     );
 
     const unattributed = await createSession({ title: 'no conversation', conversationId: null });
@@ -3899,7 +3988,8 @@ describe('session IPC contracts', () => {
       const session = await createSession({ title: 'route by browser preference', conversationId });
       const reveal = vi.spyOn(bridgeModule, 'revealChatInBrowser').mockResolvedValue(extensionClaimsChat);
       try {
-        await saveConfig({ ...original, ui: { ...original.ui, chatBrowser: browser } });
+        await saveConfig({ ...original, ui: { ...original.ui, chatBrowser: browser,
+          slots: original.ui.slots ? { ...original.ui.slots, 1: { ...original.ui.slots[1]!, browser } } : undefined } });
         vi.mocked(openInPreferredBrowser).mockClear();
 
         const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
@@ -3908,13 +3998,13 @@ describe('session IPC contracts', () => {
         const url = `https://chatgpt.com/c/${conversationId}`;
         if (browser === 'cos') {
           expect(reveal).not.toHaveBeenCalled();
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser: 'cos', reveal: true });
         } else if (extensionClaimsChat) {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
+          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
           expect(openInPreferredBrowser).not.toHaveBeenCalled();
         } else {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
+          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser, reveal: true });
         }
       } finally {
         reveal.mockRestore();
@@ -3922,6 +4012,66 @@ describe('session IPC contracts', () => {
       }
     }
   );
+
+  it('opens a Slot 2 conversation only in the Slot 2 browser host', async () => {
+    const conversationId = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
+    await createSession({ title: 'Slot 2 open', conversationId, slot: 2 });
+    const selection = await import('../src/main/cos-browser/selection.js');
+    const running = vi.spyOn(selection, 'additionalSlotBrowserRunning').mockReturnValue(false);
+    const start = vi.spyOn(selection, 'openConfirmedSlotBrowser').mockResolvedValue();
+    const open = vi.spyOn(selection, 'openAdditionalSlotUrl').mockResolvedValue();
+    const dialogChoice = vi.spyOn(dialog, 'showMessageBox').mockResolvedValue({ response: 1 } as never);
+    const slotRouting = await import('../src/main/slot-routing.js');
+    slotRouting.installSlotRoutingBackend({
+      getSlotConfig: slot => ({ ...getConfig().ui.slots![slot]!, slot,
+        enabled: slot === 1 || slot === 2, browser: slot === 2 ? 'cos' : 'chrome' }),
+      slotOfSession: async sessionId => (await getSession(sessionId))?.slot ?? null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null })
+    });
+    try {
+      vi.mocked(openInPreferredBrowser).mockClear();
+      const reply = await handlers.get('sessions:openConversationChat')!(null, { conversationId }) as any;
+      expect(reply.ok, reply.error).toBe(true);
+      expect(dialogChoice).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledWith(2, expect.any(Function), `https://chatgpt.com/c/${conversationId}`);
+      expect(open).not.toHaveBeenCalled();
+      expect(openInPreferredBrowser).not.toHaveBeenCalled();
+    } finally {
+      slotRouting.resetSlotRoutingForTests();
+      dialogChoice.mockRestore(); open.mockRestore(); start.mockRestore(); running.mockRestore();
+    }
+  });
+
+  it('does not guess a browser for an approval conversation without a unique session owner', async () => {
+    const conversationId = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const reply = await handlers.get('sessions:openConversationChat')!(null, { conversationId }) as any;
+    expect(reply).toMatchObject({ ok: false, error: 'No unique ChatGPT session owns this conversation.' });
+    expect(openInPreferredBrowser).not.toHaveBeenCalled();
+  });
+
+  it('reuses the running Slot 2 host for an explicit session open', async () => {
+    const conversationId = 'dddddddd-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const session = await createSession({ title: 'Slot 2 running', conversationId, slot: 2 });
+    const selection = await import('../src/main/cos-browser/selection.js');
+    const running = vi.spyOn(selection, 'additionalSlotBrowserRunning').mockReturnValue(true);
+    const open = vi.spyOn(selection, 'openAdditionalSlotUrl').mockResolvedValue();
+    const slotRouting = await import('../src/main/slot-routing.js');
+    slotRouting.installSlotRoutingBackend({
+      getSlotConfig: slot => ({ ...getConfig().ui.slots![slot]!, slot,
+        enabled: slot === 1 || slot === 2, browser: slot === 2 ? 'cos' : 'chrome' }),
+      slotOfSession: async sessionId => (await getSession(sessionId))?.slot ?? null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null })
+    });
+    try {
+      const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
+      expect(reply.ok, reply.error).toBe(true);
+      expect(open).toHaveBeenCalledWith(2, `https://chatgpt.com/c/${conversationId}`, true, expect.any(Function));
+      expect(openInPreferredBrowser).not.toHaveBeenCalled();
+    } finally {
+      slotRouting.resetSlotRoutingForTests();
+      open.mockRestore(); running.mockRestore();
+    }
+  });
 });
 
 it('follows only the newest chat selection when an earlier lookup finishes last (#1249, #1267)', async () => {

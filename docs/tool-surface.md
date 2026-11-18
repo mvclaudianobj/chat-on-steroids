@@ -255,7 +255,11 @@ capture; a move/resize invalidates the frame and requires a fresh observation. C
 missing capture, refused/unknown outcome, Stop or permission revocation. Never retry
 an unknown action. It cannot target browser windows or Chat Marks in Safe mode.
 The backend version probe accepts only a `version` command response for Linux
-agent-desktop 1.0.2. Ref tokens (`@s<snapshot>:e<element>`) are capped at
+agent-desktop 1.0.2. AppImage/DEB builds bundle the pinned CLI and its helper; runtime
+lookup checks packaged resources first and then the user's `~/.local/bin/agent-desktop`.
+`/controlar-maquina` verifies the version before enabling the chat, and reports a translated
+update/reinstall message if the component is missing or unsupported. Ref tokens
+(`@s<snapshot>:e<element>`) are capped at
 128 characters by observation collection, the action schema and the native
 subprocess adapter, so oversized backend refs never become actionable.
 An invalid ref or a tree that would be truncated by the 24-depth, 200-children

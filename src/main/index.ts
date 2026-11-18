@@ -1,5 +1,5 @@
 import './dev-profile.js';
-import { migrateLegacyData } from './legacy-data-migration.js';
+import { LEGACY_PROFILE_NAMES, migrateLegacyData } from './legacy-data-migration.js';
 import { migrationCopy } from './legacy-data-migration-copy.js';
 import { abortPublishedCliInstallations } from './cli-source-install.js';
 import { closeRemoteSessions } from './remote/ssh.js';
@@ -133,6 +133,7 @@ import { performance } from 'node:perf_hooks';
 import { createStartupTiming, installStartupTiming, markStartup, STARTUP_STATE } from './startup-timing.js';
 import { loadConnectorIdentity } from './connector-identity.js';
 import { initControlApiPath, shutdownControlApi, startControlApi } from './control-api.js';
+import { initCluster } from './cluster.js';
 import { bindControlNativeConsent } from './control-native-consent.js';
 import { startMobilePanel, type MobilePanelInstance } from './mobile-panel.js';
 import { getCompany } from './company-store.js';
@@ -174,7 +175,8 @@ import { setUpdateProgressStep, showUpdateProgress, untilInstallerTakesOver } fr
 import { resumeUpdateRefresh } from './update-all.js';
 import { UI_BASE_ZOOM, windowLayoutForDisplays, windowPlacementWasMaximized, titleBarOverlayForTheme, windowBackgroundForTheme } from './window-layout.js';
 import { openInPreferredBrowser } from './browser.js';
-import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser, openConfirmedSlotBrowser } from './cos-browser/selection.js';
+import { loadedCosBrowser, onCosBrowserLoaded, syncCosBrowser, openConfirmedSlotBrowser,
+  guardAdditionalSlotNavigations } from './cos-browser/selection.js';
 import { getSlotRoutingConfig, slotRoutingReady } from './slot-routing.js';
 import {
   applyLoginStartup,
@@ -791,9 +793,11 @@ void app.whenReady().then(async () => {
     try {
       const labels = migrationCopy(app.getLocale());
       let existingProfileHasData = false;
+      let migrationSourceName: string | null = null;
       const outcome = await migrateLegacyData({
         appData: app.getPath('appData'),
         confirm: async notice => {
+          migrationSourceName = notice.sourceName;
           existingProfileHasData = notice.destinationHasData;
           if (quitting) return false;
           const detail = notice.destinationHasData
@@ -814,13 +818,13 @@ void app.whenReady().then(async () => {
         app.quit();
         return;
       }
-      if (outcome === 'migrated') logInfo('Legacy profile migrated with source and destination protection; vault recovery may be required');
+      if (outcome === 'migrated') logInfo(`Legacy profile migrated from ${path.join(app.getPath('appData'), migrationSourceName ?? 'recognized legacy profile')} to ${app.getPath('userData')}; source and destination preserved, vault recovery may be required`);
     } catch (error) {
       const labels = migrationCopy(app.getLocale());
       await dialog.showMessageBox({
         type: 'error', title: labels.title,
         message: labels.failed,
-        detail: `${labels.failedDetail}\n\n${path.join(app.getPath('appData'), 'chat-on-steroids')}\n${error instanceof Error ? error.message.slice(0, 350) : ''}`,
+        detail: `${labels.failedDetail}\n\n${LEGACY_PROFILE_NAMES.map(name => path.join(app.getPath('appData'), name)).join('\n')}\n${error instanceof Error ? error.message.slice(0, 350) : ''}`,
         buttons: [labels.close], noLink: true
       });
       logError(`Legacy data migration blocked: ${error instanceof Error ? error.message : 'unknown error'}`);
@@ -856,6 +860,7 @@ void app.whenReady().then(async () => {
   initWorkerArchivePath(userData);
   initBrowserProofPath(userData);
   initSecretsPath(userData);
+  initCluster(userData);
   initMarksVault(userData);
   // The backup folder is made from the data folder the app really uses; nothing assumes its name.
   initDataBackup({ userData, defaultParent: app.getPath('documents'), appVersion: app.getVersion() });
@@ -963,6 +968,7 @@ void app.whenReady().then(async () => {
     try { await writeDurableNow(MARKSPANEL_RECOVERY_HOLD, null); }
     catch { logError('MarksPanel recovery hold could not be cleared'); quitAfterAuthSuspension(); return; }
   }
+  markStartup('account');
   stopBrainAutoCapture = startBrainAutoCapture();
   if (windowActivation.isDisabled()) return;
   await warmVaultRedaction();
@@ -982,6 +988,7 @@ void app.whenReady().then(async () => {
   // that listener is live plugin calls remain conservatively denied.
   await pluginManager.initialize(userData);
   await reconcilePendingSlotVaultRetirements();
+  markStartup('plugins');
   // Codex's "Prevent sleep while running": a sleeping computer stops a long run (#1086).
   const keepAwake = createKeepAwake({
     sessions: async () => (await listSessions()).map(summary => ({ ...summary, activityExpiresAt: sessionActivityExpiresAt(summary) })),
@@ -1246,8 +1253,9 @@ void app.whenReady().then(async () => {
     try {
       // Recovery is authorized only by the durable broker workers loaded above, not by
       // self-asserting filesystem markers left from unaccepted or pruned allocations.
+      const restoreStarted = performance.now();
       const recovered = await restoreManagedWorktrees(getConfig().roots, managedWorkerRecoveryIdentities());
-      logInfo(`worktrees: restored ${recovered.restored.length} worker workspace(s); refused ${recovered.rejected.length} invalid marker(s)`);
+      logInfo(`worktrees: restored ${recovered.restored.length} worker workspace(s); refused ${recovered.rejected.length} invalid marker(s) in ${Math.round(performance.now() - restoreStarted)} ms`);
       if (recovered.rejected.length) {
         // The reason is actionable, whereas "invalid marker" hides missing
         // directories and changed filesystem identities behind one count.
@@ -1298,6 +1306,7 @@ void app.whenReady().then(async () => {
   if (windowActivation.isDisabled()) return;
   await reconcileAgentRequestOwners();
   if (windowActivation.isDisabled()) return;
+  markStartup('state');
   // Runtime GC consumes restored broker/session/exec ownership only. It owns no worker lifecycle
   // state and does not run until its first coarse interval after this point.
   startAgentRuntimeGc();
@@ -1466,7 +1475,11 @@ void app.whenReady().then(async () => {
   if (!isBackgroundLaunch(process.argv)) windowActivation.request();
   // The desktop pet overlay is independent of the main window once started; it stays hidden
   // until a pet is enabled.
-  await startPetOverlay(() => window, () => windowActivation.request());
+  // The pet has its own window and readiness state. Its package/page load must not hold the
+  // workspace window hostage; the renderer reads the current overlay state when it loads.
+  void startPetOverlay(() => window, () => windowActivation.request())
+    .then(() => markStartup('petOverlay'))
+    .catch(error => logWarn(`pet overlay startup failed: ${error instanceof Error ? error.message : String(error)}`));
   // macOS `activate` can fire on first launch, so do not wire it at module load where it could
   // create a BrowserWindow before Electron is ready. Once the initial window path is established,
   // Dock activation/re-launch can safely recreate or focus it.
@@ -1752,6 +1765,5 @@ app.on('will-quit', (event) => {
 app.on('web-contents-created', (_event, contents) => {
   if (loadedCosBrowser()?.browses(contents)) return;
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  contents.on('will-navigate', (event) => event.preventDefault());
-  contents.on('will-redirect', (event) => event.preventDefault());
+  guardAdditionalSlotNavigations(contents);
 });

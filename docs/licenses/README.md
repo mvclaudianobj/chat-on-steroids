@@ -21,3 +21,7 @@ license from their npm tarballs. `napi-rs-canvas-LICENSE` is the complete MIT li
 their parent `@napi-rs/canvas` package from the same release and repository.
 The packaging pipeline separately supplies the target-specific tunnel, ripgrep, image-library
 and Electron/Chromium notices alongside those binaries.
+
+`agent-desktop` 1.0.2 is bundled as an upstream Linux binary and is licensed Apache-2.0. Its
+release archive is verified by the upstream per-architecture SHA-256 before staging; the full
+license is included in `agent-desktop/LICENSE-2.0.txt` and the generated third-party notices.

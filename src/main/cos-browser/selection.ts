@@ -6,6 +6,7 @@
  */
 import { getConfig } from '../config.js';
 import { logWarn } from '../logger.js';
+import type { Event as ElectronEvent, WebContents } from 'electron';
 import type { CosBrowser } from './host.js';
 
 type CosBrowserModule = typeof import('./index.js');
@@ -19,6 +20,26 @@ const additionalUnsubscribe = new Map<2 | 3, () => void>();
 /** The built-in browser if it was ever selected in this process, else null without loading it. */
 export function loadedCosBrowser(): CosBrowser | null {
   return loaded?.cosBrowser ?? null;
+}
+
+/** App-wide navigation lockdown exception, consulted only after the primary host check. */
+export function guardAdditionalSlotNavigation(
+  event: ElectronEvent, contents: WebContents, url: string, redirect: boolean
+): void {
+  if ((event as ElectronEvent & { isMainFrame?: boolean }).isMainFrame === false) {
+    event.preventDefault();
+    return;
+  }
+  if (loaded?.allowsAdditionalSlotNavigation(contents, url, redirect) === true) return;
+  event.preventDefault();
+}
+
+/** Install the shell lockdown for every navigation entry point, including subframes. */
+export function guardAdditionalSlotNavigations(contents: WebContents): void {
+  contents.on('will-navigate', (event, url) => guardAdditionalSlotNavigation(event, contents, url, false));
+  contents.on('will-redirect', (event, url) => guardAdditionalSlotNavigation(event, contents, url, true));
+  contents.on('will-frame-navigate', event =>
+    guardAdditionalSlotNavigation(event, contents, event.url, false));
 }
 
 /** Runs once the module loads, or at once if it already has. */
@@ -47,16 +68,25 @@ export async function loadCosBrowser(): Promise<CosBrowser> {
 
 /** Do not use from startup, worker routing or automation: the one caller is the
  * main window's trusted real-click IPC after native CEO consent. */
-export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean = () => true): Promise<void> {
+export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean | Promise<boolean> = () => true,
+  initialUrl?: string): Promise<void> {
   const module = await load();
   if (!stillAllowed()) throw new Error('Application is shutting down');
-  await module.openConfirmedSlotBrowser(slot, stillAllowed);
+  await module.openConfirmedSlotBrowser(slot, stillAllowed, initialUrl);
   const browser = module.loadedAdditionalCosBrowser(slot);
   if (browser && !additionalUnsubscribe.has(slot))
     additionalUnsubscribe.set(slot, browser.onChange(() => {
       for (const listener of additionalListeners.get(slot) ?? []) listener();
     }));
   for (const listener of additionalListeners.get(slot) ?? []) listener();
+}
+
+/** Opens an existing conversation in its exact, already consented slot host. */
+export async function openAdditionalSlotUrl(slot: 2 | 3, url: string, reveal: boolean,
+  stillAllowed: () => boolean | Promise<boolean> = () => true): Promise<void> {
+  const module = await load();
+  if (!(await stillAllowed())) throw new Error('Application is shutting down');
+  await module.openAdditionalSlotUrl(slot, url, reveal, stillAllowed);
 }
 
 /** Read-only lifecycle query; unlike `loadCosBrowser`, this never loads or starts a host. */

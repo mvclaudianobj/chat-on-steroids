@@ -9,6 +9,8 @@
 import { checkLinuxScreenshotVersion, runLinuxScreenshot, type LinuxScreenshotCommand, type LinuxDesktopEnvelope } from './linux-screenshot-backend.js';
 import { parseLinuxScreenshot } from './linux-screenshot.js';
 import { logInfo } from '../logger.js';
+import { linuxGnomePortalCompatible } from './linux-availability.js';
+import { mainText } from '../main-texts.js';
 
 export interface LinuxScreenshotConsentDependencies {
   focused: () => boolean;
@@ -22,6 +24,10 @@ export async function testLinuxScreenshotConsent(deps: LinuxScreenshotConsentDep
   if (process.platform !== 'linux') {
     logInfo('linux screenshot consent: refused because the platform is not Linux');
     throw new Error('Native Linux screenshot consent is available only on Linux.');
+  }
+  if (!linuxGnomePortalCompatible()) {
+    logInfo('linux screenshot consent: refused because the current session is not GNOME Wayland');
+    throw new Error(mainText('GNOME screenshot permission test is available only in a compatible GNOME Wayland session.'));
   }
   if (!deps.enabled() || !deps.screenAllowed()) {
     logInfo('linux screenshot consent: refused because native Linux Desktop or Screen access is disabled');

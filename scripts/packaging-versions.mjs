@@ -20,6 +20,18 @@ export const TUNNEL_CLIENT = Object.freeze({
   })
 });
 
+// Linux desktop backend. These SHA-256 values come from the upstream v1.0.2 release's
+// checksums.txt; keep the CLI and its required clipboard helper together in the package.
+export const AGENT_DESKTOP = Object.freeze({
+  version: '1.0.2',
+  targets: Object.freeze({
+    linux: Object.freeze({
+      x64: Object.freeze({ upstreamArch: 'x86_64', triple: 'unknown-linux-gnu', sha256: 'ad661b7a3fd8f990a769243f4889a240ca0e2c8dab3ef5bddd6019086c71e0b4' }),
+      arm64: Object.freeze({ upstreamArch: 'aarch64', triple: 'unknown-linux-gnu', sha256: '864cb782e0afc8bf0df19622016b24bdbd1a83fc7749f784ee82aa49a7f845eb' })
+    })
+  })
+});
+
 export const RIPGREP = Object.freeze({
   version: '15.2.0',
   targets: Object.freeze({

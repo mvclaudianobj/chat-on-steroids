@@ -336,6 +336,15 @@
                 <div class="setting"><span class="setting-text"><b>Sign out from MarksPanel</b><em>Clears the encrypted local login and closes Chat Marks. You will authenticate on the next start.</em></span><button id="marksPanelLogout" type="button" class="btn">Sign out</button></div>
               </div>
             </section>
+            <section class="appearance-section" id="clusterSection">
+              <header class="settings-section-head"><div><h2>Cluster identity</h2><p>Local installation identity. Cluster networking and enrollment remain disabled in this phase.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card" id="clusterSettings">
+                <div class="setting"><span class="setting-text"><b>Installation ID</b><em>Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><code id="clusterIdentity"></code></div>
+                <label class="setting"><span class="setting-text"><b>Installation nickname</b><em>Optional local name shown to future cluster controls.</em></span><input id="clusterNickname" type="text" maxlength="80" autocomplete="off" spellcheck="false" /></label>
+                <button type="button" class="btn" id="clusterSave">Save cluster identity</button>
+                <p id="clusterStatus" role="status" aria-live="polite"></p>
+              </div>
+            </section>
             <section class="appearance-section" id="aboutSection">
               <header class="settings-section-head"><div><h2>About</h2><p>The versions of this installation, for a support message.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">

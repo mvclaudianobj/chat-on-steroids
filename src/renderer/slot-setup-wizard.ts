@@ -10,6 +10,7 @@
  */
 import type { ChatSlot, SlotsSnapshot } from '../shared/slots.js';
 import { t } from './i18n.js';
+import { SETUP_WIZARD_STEPS, presentSetupReadyChecks, presentSetupWizardStep, type SetupWizardStep } from './setup-wizard-view.js';
 
 /** The non-secret projection owned by the per-slot main runtime contract. */
 export type SlotRuntimeState = import('../main/slot-runtime.js').SlotRuntimeState;
@@ -58,24 +59,24 @@ export function updateSecondarySetupRuntime(
   const slot = Number(wizard.dataset.slotWizard);
   if (slot !== 2 && slot !== 3) return;
   if (state && (state.slot !== slot || state.setupProfileId !== wizard.dataset.setupProfileId)) return;
-  const set = (name: string, value: string): void => {
-    const target = wizard.querySelector<HTMLElement>(`[data-slot-runtime-${name}]`);
-    if (target && target.textContent !== value) target.textContent = value;
+  // Preserve diagnostic data for regression/diagnostic tooling, but keep the
+  // implementation details out of the person-facing wizard.
+  const setDiagnostic = (name: string, value: string): void => {
+    for (const target of wizard.querySelectorAll<HTMLElement>(`[data-slot-runtime-${name}]`)) {
+      target.textContent = value;
+      target.hidden = true;
+    }
   };
   const statuses = surfaces.map(surface => {
     const status = state?.tunnels[surface];
     const label = surface === 'core' ? 'Core' : surface === 'plugins' ? 'Plugins' : 'Desktop';
-    const summary = `${label}: ${status ? runtimeLabel(status.state) : t('Unavailable')}`;
-    // Authentication failures carry the actionable fix. Keep it as a separate
-    // wrapped line rather than collapsing the full message into a clipped status.
-    return status?.detail ? `${summary}\n${t(status.detail)}` : summary;
+    return `${label}: ${status ? runtimeLabel(status.state) : t('Unavailable')}${status?.detail ? `\n${t(status.detail)}` : ''}`;
   });
-  set('tunnels', statuses.join('\n\n'));
-  set('account', `${t('Account')}: ${state ? runtimeLabel(state.account.state) : t('Unavailable')}`);
-  set('plugin', `${t('Plugin')}: ${state ? runtimeLabel(state.plugin.state) : t('Unavailable')}`);
-  set('last-test', state?.lastTest ?
-    `${t('Last test')}: ${state.lastTest.ok ? t('Passed') : t('Failed')}${state.lastTest.detail ? ` · ${state.lastTest.detail}` : ''}` :
-    `${t('Last test')}: ${t('Not verified')}`);
+  setDiagnostic('tunnels', statuses.join('\n\n'));
+  setDiagnostic('routing-help', '');
+  setDiagnostic('account', `${t('Account')}: ${state ? runtimeLabel(state.account.state) : t('Unavailable')}`);
+  setDiagnostic('plugin', `${t('Plugin')}: ${state ? runtimeLabel(state.plugin.state) : t('Unavailable')}`);
+  setDiagnostic('last-test', state?.lastTest ? `${t('Last test')}: ${state.lastTest.ok ? t('Passed') : t('Failed')}` : `${t('Last test')}: ${t('Not verified')}`);
   const missing: string[] = [];
   if (!state) missing.push(t('Slot runtime unavailable'));
   else {
@@ -86,9 +87,39 @@ export function updateSecondarySetupRuntime(
   // A refused native test must not leave a stale previous success painted green.
   if (terminal?.action === 'test' && !terminal.ok)
     missing.push(`${t('Last test')}: ${terminal.error ? t(terminal.error) : t('Failed')}`);
-  const ready = missing.length === 0;
+  const ready = missing.length === 0 && wizard.dataset.slotEnabled === 'true' && wizard.dataset.slotHasKey === 'true';
   wizard.dataset.slotRuntimeReady = String(ready);
-  set('ready', ready ? t('Ready') : `${t('Not verified')}: ${missing.join(' · ')}`);
+  const guidance = ready ? t('You’re all set!') : missing.some(item => item.includes(t('Plugin')))
+    ? t('Install and test this slot’s plugin in its own ChatGPT account. A Slot 1 test does not verify this slot.')
+    : missing.some(item => item.includes(t('Account'))) ? t('Open Slot {0} browser', [slot]) : t('Connect this slot');
+  setDiagnostic('ready', ready ? t('Ready') : `${t('Not verified')}: ${missing.join(' · ')}`);
+  const title = wizard.querySelector<HTMLElement>('[data-slot-ready-title]');
+  if (title) title.textContent = ready ? t('You’re all set!') : t('Almost there');
+  const lead = wizard.querySelector<HTMLElement>('[data-slot-ready-lead]');
+  if (lead) lead.textContent = ready ? t('ChatGPT can now work in your folders. Ask it anything in a new chat.') : guidance;
+  const start = wizard.querySelector<HTMLButtonElement>('[data-slot-ready-start]');
+  if (start) start.hidden = !ready;
+  const checklist = wizard.querySelector<HTMLElement>('[data-slot-ready-checks]');
+  if (checklist) presentSetupReadyChecks(checklist, [
+    { label: t('Browser connected'), done: state?.account.state === 'verified' },
+    { label: t('Folder shared'), done: true },
+    { label: t('ChatGPT can edit files and run commands'), done: true },
+    { label: t('Tunnel created'), done: !!state && state.tunnels.core.state === 'connected' },
+    { label: t('API key stored'), done: wizard.dataset.slotHasKey === 'true' },
+    { label: t('Tunnel running'), done: surfaces.every(surface => state?.tunnels[surface].state === 'connected') },
+    { label: t('Plugin added in ChatGPT'), done: !!state && slotVerificationProblems(state).length === 0 }
+  ]);
+  const overview = wizard.querySelector<HTMLElement>('[data-slot-ready-overview]');
+  const readyBody = wizard.querySelector<HTMLElement>('.step[data-step="ready"] .step-body');
+  if (overview && readyBody) {
+    overview.replaceChildren(...Array.from(readyBody.children).filter(child => !child.classList.contains('step-nav'))
+      .map(child => child.cloneNode(true)));
+    const readyButton = overview.querySelector<HTMLButtonElement>('[data-slot-ready-start]');
+    if (readyButton) readyButton.hidden = !ready;
+    overview.hidden = !ready;
+  }
+  const editor = wizard.querySelector<HTMLElement>('[data-slot-setup-editor]');
+  if (editor) editor.hidden = ready && wizard.dataset.slotSetupExpanded !== 'true';
   for (const [step, done] of [['connect', surfaces.every(surface => state?.tunnels[surface].state === 'connected')],
     ['chatgpt', state ? slotVerificationProblems(state).length === 0 : false],
     ['ready', ready]] as const) {
@@ -107,7 +138,7 @@ export function updateSecondarySetupRuntime(
     button.disabled = busy || isMoving || (action === 'connect' && !enabled) || (action === 'connect' && !!state &&
       surfaces.every(surface => state.tunnels[surface].state === 'connected'));
   }
-  if (terminal) set('result', terminal.ok ? `${runtimeLabel(terminal.action)}: ${t('Completed')}` :
+  if (terminal) setDiagnostic('result', terminal.ok ? `${runtimeLabel(terminal.action)}: ${t('Completed')}` :
     `${runtimeLabel(terminal.action)}: ${terminal.error ? t(terminal.error) : t('Unavailable')}` +
       (terminal.action === 'connect' ? ` · ${t('Slot remains enabled. Review the tunnel states and retry Connect when ready.')}` : ''));
 }
@@ -115,7 +146,11 @@ export function updateSecondarySetupRuntime(
 export function secondarySlotBrowserStatusText(status: import('../shared/slots.js').SlotBrowserStatus | null): string {
   return status === null ? t('Browser status unavailable') :
     status.state === 'closed' ? t('Browser closed') :
-      status.signIn === 'signed-in' ? t(status.visible ? 'Browser open · ChatGPT session detected; account not verified' : 'Browser running in background · ChatGPT session detected; account not verified') :
+      status.signIn === 'signed-in' ? t(status.account === 'verified'
+        ? status.visible ? 'Browser open · ChatGPT session detected; account verified'
+          : 'Browser running in background · ChatGPT session detected; account verified'
+        : status.visible ? 'Browser open · ChatGPT session detected; account not verified'
+          : 'Browser running in background · ChatGPT session detected; account not verified') :
         status.signIn === 'signed-out' ? t(status.visible ? 'Browser open · ChatGPT not signed in' : 'Browser running in background · ChatGPT not signed in') :
           t(status.visible ? 'Browser open · ChatGPT sign-in not checked' : 'Browser running in background · ChatGPT sign-in not checked');
 }
@@ -131,8 +166,8 @@ export function updateSecondarySlotBrowserStatus(wizard: HTMLElement, status: im
   }
 }
 
-type StepName = 'browser' | 'folder' | 'access' | 'tunnel' | 'key' | 'connect' | 'chatgpt' | 'ready';
-const ORDER: readonly StepName[] = ['browser', 'folder', 'access', 'tunnel', 'key', 'connect', 'chatgpt', 'ready'];
+type StepName = SetupWizardStep;
+const ORDER = SETUP_WIZARD_STEPS;
 
 /** Reuse the canonical #wizard markup and step headings, with no duplicate IDs. */
 export function mountSecondarySetupWizard(
@@ -157,6 +192,13 @@ export function mountSecondarySetupWizard(
   // The browser partition identity is not the Setup/tunnel profile identity.
   wrapper.dataset.slotProfileId = snapshot.slots[slot].profileId ?? '';
   wrapper.dataset.slotEnabled = String(snapshot.slots[slot].enabled === true);
+  const setup = snapshot.setup?.profiles.find(profile => profile.id === snapshot.slots[slot].setupProfileId);
+  wrapper.dataset.slotHasKey = String(setup?.hasApiKey === true);
+  if (setup) {
+    wrapper.dataset.slotTunnelCore = setup.tunnelId;
+    wrapper.dataset.slotTunnelDesktop = setup.desktopTunnelId;
+    wrapper.dataset.slotTunnelPlugins = setup.pluginsTunnelId;
+  }
   const rail = document.querySelector<HTMLElement>('.setup-rail')?.cloneNode(true) as HTMLElement | undefined;
   if (rail) {
     rail.removeAttribute('aria-label');
@@ -176,12 +218,14 @@ export function mountSecondarySetupWizard(
   for (const input of wizard.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input,select,textarea')) {
     input.disabled = true;
     input.removeAttribute('name');
+    if (input.tagName === 'INPUT' || input.tagName === 'TEXTAREA') input.value = '';
   }
   let open: StepName = ORDER.includes(selectedStep as StepName) ? selectedStep as StepName : 'browser';
   const body = (name: StepName): HTMLElement => {
     const step = wizard.querySelector<HTMLElement>(`.step[data-step="${name}"]`)!;
     const panel = step.querySelector<HTMLElement>('.step-body')!;
-    panel.replaceChildren();
+    const heading = Array.from(panel.children).filter(child => child.matches('h3, .step-lead'));
+    panel.replaceChildren(...heading);
     return panel;
   };
   const description = (node: HTMLElement, message: string): void => {
@@ -202,8 +246,16 @@ export function mountSecondarySetupWizard(
   openBrowser.textContent = t('Open Slot {0} browser', [String(slot)]);
   openBrowser.hidden = snapshot.slots[slot].browser !== 'cos';
   browserBody.append(openBrowser);
-  description(body('folder'), 'Slot 2/3 use the existing application folder permissions.');
-  description(body('access'), 'Slot 2/3 use the existing application access permissions.');
+  for (const name of ['folder', 'access'] as const) {
+    const canonical = source.querySelector<HTMLElement>(`.step[data-step="${name}"] .step-body`);
+    const target = wizard.querySelector<HTMLElement>(`.step[data-step="${name}"] .step-body`);
+    if (canonical && target) {
+      target.replaceChildren(...Array.from(canonical.children).map(child => child.cloneNode(true)));
+      for (const control of target.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>('input,select,button'))
+        control.disabled = true;
+      for (const node of target.querySelectorAll<HTMLElement>('[id]')) node.removeAttribute('id');
+    }
+  }
   body('tunnel').append(...parts.tunnel);
   body('key').append(...parts.key);
   const connectionBody = body('connect');
@@ -224,6 +276,7 @@ export function mountSecondarySetupWizard(
     target.append(node);
   };
   indicator(connectionBody, 'tunnels');
+  indicator(connectionBody, 'routing-help');
   indicator(connectionBody, 'account');
   indicator(connectionBody, 'last-test');
   const controls = document.createElement('div'); controls.className = 'slot-runtime-actions';
@@ -246,18 +299,33 @@ export function mountSecondarySetupWizard(
   indicator(plugins, 'plugin');
   description(plugins, 'Install and test this slot’s plugin in its own ChatGPT account. A Slot 1 test does not verify this slot.');
   plugins.append(...parts.plugins);
-  indicator(body('ready'), 'ready');
+  const readyBody = wizard.querySelector<HTMLElement>('.step[data-step="ready"] .step-body')!;
+  const readinessDiagnostic = document.createElement('p');
+  readinessDiagnostic.dataset.slotRuntimeReady = '';
+  readinessDiagnostic.hidden = true;
+  readinessDiagnostic.setAttribute('aria-hidden', 'true');
+  readyBody.append(readinessDiagnostic);
+  readyBody.querySelector<HTMLElement>('.ready-hero h3')?.setAttribute('data-slot-ready-title', '');
+  readyBody.querySelector<HTMLElement>('.ready-hero .step-lead')?.setAttribute('data-slot-ready-lead', '');
+  readyBody.querySelector<HTMLElement>('.ready-checks')?.setAttribute('data-slot-ready-checks', '');
+  readyBody.querySelector<HTMLElement>('.ready-limited')?.remove();
+  const start = readyBody.querySelector<HTMLButtonElement>('.step-actions button');
+  if (start) { start.dataset.slotReadyStart = String(slot); start.hidden = true; }
+  const editor = document.createElement('div'); editor.dataset.slotSetupEditor = '';
+  const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'btn slot-setup-expand';
+  toggle.dataset.slotSetupToggle = String(slot); toggle.textContent = t('Slot {0}', [slot]);
+  toggle.setAttribute('aria-expanded', 'true');
+  const overview = document.createElement('section'); overview.className = 'slot-ready-overview';
+  overview.dataset.slotReadyOverview = ''; overview.hidden = true;
+  toggle.addEventListener('click', () => {
+    const expanded = wrapper.dataset.slotSetupExpanded !== 'true';
+    wrapper.dataset.slotSetupExpanded = String(expanded); editor.hidden = !expanded;
+    toggle.setAttribute('aria-expanded', String(expanded));
+  });
   const show = (name: StepName): void => {
     open = name;
     onStepChange?.(name);
-    for (const step of wizard.querySelectorAll<HTMLElement>('.step[data-step]')) {
-      step.hidden = step.dataset.step !== name;
-      step.classList.toggle('is-open', step.dataset.step === name);
-    }
-    for (const button of rail?.querySelectorAll<HTMLButtonElement>('[data-rail-step]') ?? []) {
-      if (button.dataset.railStep === name) button.setAttribute('aria-current', 'step');
-      else button.removeAttribute('aria-current');
-    }
+    presentSetupWizardStep(wizard, rail ?? null, ORDER, name, { hideInactive: true });
   };
   for (const old of wizard.querySelectorAll<HTMLElement>('.step-nav')) old.remove();
   for (const name of ORDER) {
@@ -280,7 +348,9 @@ export function mountSecondarySetupWizard(
     if (button && ORDER.includes(button.dataset.railStep as StepName)) show(button.dataset.railStep as StepName);
   });
   wizard.hidden = false;
-  wrapper.append(wizard);
+  if (rail) editor.append(rail);
+  editor.append(wizard);
+  wrapper.append(toggle, overview, editor);
   destination.append(wrapper);
   show(open);
   updateSecondarySetupRuntime(wrapper, null);

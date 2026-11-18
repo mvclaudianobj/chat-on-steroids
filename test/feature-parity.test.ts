@@ -88,9 +88,11 @@ describe('portable browser-backed feature parity', () => {
       // Declared with the surface; exposed only while the opt-in Core chat control setting is on.
       'chatmarks_send',
       'chatmarks_new_chat',
+      'chatmarks_ask',
       'chatmarks_status',
       'chatmarks_wait',
       'chatmarks_session_import',
+      'chatmarks_company_control',
       'linux_observe',
       'linux_act',
       'exec'

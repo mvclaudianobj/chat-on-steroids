@@ -133,6 +133,28 @@ it('P2 records separate durable CEO consent, emitted token and confirmed browser
   expect((await copyableApprovalCardDiagnostics())).toContain('consentimento != token != clique');
 });
 
+it('reports opening an approval in the browser without counting it as a decision or exposing secrets', async () => {
+  const card = 'browser-card-0001';
+  const now = 1_800_000_000_000;
+  const cardText = 'Tool: exec_command\nAuthorization: Bearer syntheticBearerCredential0123456789\nendpoint: /mcp/core/syntheticEndpointSecret0123456789';
+  await recordApprovalLifecycleEvent(chat, card, 'open', 'opened-in-browser', 'ceo', now,
+    undefined, undefined, cardText);
+
+  const [event] = await approvalLifecycleEvents();
+  expect(event).toMatchObject({phase: 'open', outcome: 'opened-in-browser', actor: 'ceo'});
+  expect(event?.cardText).toBeTruthy();
+  const summary = await approvalDecisionSummary(now);
+  expect(summary).toMatchObject({auto: 0, ceo: 0, held: 0, recent: []});
+  expect(await approvalCardDiagnostics()).toHaveLength(0);
+
+  const exported = await copyableApprovalCardDiagnostics();
+  expect(exported).toContain('aberto no navegador');
+  for (const sensitive of [chat, card, 'syntheticBearerCredential0123456789', 'syntheticEndpointSecret0123456789']) {
+    expect(JSON.stringify(store.lifecycle)).not.toContain(sensitive);
+    expect(exported).not.toContain(sensitive);
+  }
+});
+
 it('records the exact temporary grant scope and whether four hours survive restart', async () => {
   await recordApprovalLifecycleEvent(chat,'native-card-002','consent','accepted','ceo',1_800_000_000_000,
     'four-hours',true);

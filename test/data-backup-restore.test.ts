@@ -135,14 +135,17 @@ describe('restore', () => {
 
   it('brings back the backed-up state exactly, keeps the undo copy and leaves caches alone', async () => {
     await stateA();
+    await put('cluster-identity.json', '{"version":1,"installationId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","nickname":"local A"}');
     const before = await snapshot();
     const meta = await createBackup({ userData, folder, appVersion: '2.1.51', now: t(1), kind: 'manual' });
     await stateB();
+    await put('cluster-identity.json', '{"version":1,"installationId":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","nickname":"local B"}');
     const seen: unknown[] = [];
     const result = await restoreBackup({ userData, folder, name: meta.name, appVersion: '2.1.51', now: t(2), confirm: async preview => { seen.push(preview); return true; } });
     expect(result.restored).toBe(true);
     expect(await snapshot()).toEqual(before);
     expect(await fs.readFile(path.join(userData, 'Cache', 'junk'), 'utf8')).toBe('cache stays');
+    expect(await fs.readFile(path.join(userData, 'cluster-identity.json'), 'utf8')).toContain('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
     expect((await fs.readdir(userData)).filter(name => name.startsWith('.restore-'))).toEqual([]);
     expect(seen).toHaveLength(1);
     // The undo: restoring the safety copy returns to state B.

@@ -11,6 +11,7 @@ describe('centralized decision surfaces', () => {
     const dom = new JSDOM('<main></main>'); doms.push(dom);
     vi.stubGlobal('document', dom.window.document);
     dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+    dom.window.HTMLDialogElement.prototype.show = function () { this.open = true; this.setAttribute('open', ''); };
     dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); this.dispatchEvent(new dom.window.Event('close')); };
     const dialog = createDecisionModal(id, 'Approval needed');
     const button = dom.window.document.createElement('button'); button.textContent = 'Deny'; dialog.append(button);
@@ -25,6 +26,22 @@ describe('centralized decision surfaces', () => {
     presentDecisionModal(dialog, true); // pending approval may be re-opened
     expect(dialog.open).toBe(true);
     presentDecisionModal(dialog, false);
+    expect(dialog.open).toBe(false);
+  });
+  it('keeps passive Vault and Brain requests visible without making the rest of the app inert', () => {
+    const dom = new JSDOM('<main><input id="settings-field"></main>'); doms.push(dom);
+    vi.stubGlobal('document', dom.window.document);
+    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+    dom.window.HTMLDialogElement.prototype.show = function () { this.open = true; this.setAttribute('open', ''); };
+    dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; this.removeAttribute('open'); };
+    const dialog = createDecisionModal('marksVaultApprovalBanner', 'Secret approval required');
+    const button = dom.window.document.createElement('button'); dialog.append(button);
+    presentDecisionModal(dialog, true, { blocking: false });
+    expect(dialog.open).toBe(true);
+    expect(dialog.classList.contains('is-passive')).toBe(true);
+    expect(dom.window.document.activeElement).not.toBe(button);
+    expect(dom.window.document.querySelector<HTMLInputElement>('#settings-field')!.disabled).toBe(false);
+    presentDecisionModal(dialog, false, { blocking: false });
     expect(dialog.open).toBe(false);
   });
   it('shares responsive centered CSS and backdrop with standard plugin dialogs', () => {

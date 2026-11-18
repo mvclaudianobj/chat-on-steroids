@@ -129,7 +129,8 @@ export function initMarksVaultUi(api: AppApi): void {
       floating.append(block);
     }
     pending.textContent = requests.length ? t('{0} chat secret request(s) awaiting approval. No value will be shown to the model.', [requests.length]) : '';
-    presentDecisionModal(floating, requests.length > 0);
+    // An unanswered secret request must not make the rest of Settings or the built-in browser inert.
+    presentDecisionModal(floating, requests.length > 0, { blocking: false });
   }
   const buttons: Record<string, () => Promise<VaultResult>> = {
     vaultCreate: () => call('create', { password: pass() }),

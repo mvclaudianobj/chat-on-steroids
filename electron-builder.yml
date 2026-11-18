@@ -176,6 +176,9 @@ linux:
   extraResources:
     - from: build/runtime-icon.png
       to: runtime-icon.png
+    - from: resources/packaging/desktop/linux/${arch}
+      to: agent-desktop
+      filter: ['agent-desktop', 'agent-desktop-linux-clipboard-owner', 'VERSION']
     - from: resources/packaging/native/linux/${arch}/node_modules/@img/sharp-libvips-linux-${arch}/README.md
       to: THIRD-PARTY-NOTICES-sharp-libvips-linux-${arch}.md
     - from: resources/packaging/tunnel/linux/${arch}

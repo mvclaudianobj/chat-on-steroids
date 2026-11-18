@@ -10,6 +10,7 @@ function fixture(html: string) {
   doms.push(dom); vi.stubGlobal('document', dom.window.document); vi.stubGlobal('window', dom.window);
   const proto = dom.window.HTMLDialogElement.prototype;
   proto.showModal = function () { this.open = true; this.setAttribute('open', ''); };
+  proto.show = function () { this.open = true; this.setAttribute('open', ''); };
   proto.close = function () { this.open = false; this.removeAttribute('open'); this.dispatchEvent(new dom.window.Event('close')); };
   return dom;
 }

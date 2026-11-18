@@ -16,6 +16,7 @@ import type { PluginSlotProof, NativePluginSlotVerification } from '../plugins/s
 import { installPluginSlotVerifier, installNativePluginSlotTestVerifier,
   installNativePluginSlotLeaseVerifier } from '../plugins/slot-policy.js';
 import { verifyNativePluginSlot } from '../plugins/native-slot-verifier.js';
+import { owningSlot } from '../slot-routing.js';
 
 const admitted = new WeakSet<CallContext>();
 const identitySalt = randomBytes(32);
@@ -25,11 +26,64 @@ interface Lease {
   browserId: string;
 }
 const receipts = new Map<string, Lease>();
+const ingressListeners = new Set<(slot: 2 | 3) => void>();
+type AttributedPluginIngress = {
+  slot: 2 | 3; requestId: string; sessionId: string; conversationId: string; browserId: string;
+  bindingId: string; bindingEpoch: number; setupProfileId: string; endpoint: string;
+  route: Readonly<InboundSlotRoute>; identity: string; verifiedAt: number; expiresAt: number;
+  policyEpoch: number; vaultGeneration: number;
+};
+const ingressReceipts = new Map<number, AttributedPluginIngress>();
 
 /** Called only at the end of kernel's successful native gate. */
 export function markPluginNativeCallAdmitted(context: CallContext): void {
   if (context.slotIdentity?.slot === 2 || context.slotIdentity?.slot === 3)
     admitted.add(context);
+}
+
+/** A Plugins-surface ingress is evidence only after its exact page request and
+ * durable session slot agree with the native browser and listener generation. */
+export async function noteAttributedPluginIngress(input: {
+  slot: 2 | 3; requestId: string | null; route: Readonly<InboundSlotRoute> | undefined; at: number;
+}): Promise<boolean> {
+  const { slot, requestId, route, at } = input;
+  if (!requestId || !route || route.slot !== slot || !route.setupProfileId || !route.isCurrent()) return false;
+  const correlation = requestCorrelation(requestId);
+  const native = nativeSlotRequestProof(requestId);
+  if (!correlation?.sessionId || !correlation.conversationId || !native ||
+      native.requestId !== requestId || native.sessionId !== correlation.sessionId ||
+      native.conversationId !== correlation.conversationId || native.slot !== slot) return false;
+  if (await owningSlot(correlation.sessionId) !== slot) return false;
+  const current = requestCorrelation(requestId);
+  const nativeNow = nativeSlotRequestProof(requestId);
+  const binding = nativeEmbeddedSlotBinding(slot, native.browserId);
+  const owner = getConfig().ui.slots?.[slot];
+  if (!route.isCurrent() || current?.sessionId !== correlation.sessionId ||
+      current.conversationId !== correlation.conversationId || nativeNow !== native ||
+      !browserAllowedInSlot(slot, native.browserId) || !nativeEmbeddedSlotClaimProof(slot, native.browserId) || !binding ||
+      binding.bindingId !== native.bindingId || binding.bindingEpoch !== native.bindingEpoch ||
+      !owner?.enabled || owner.setupProfileId !== route.setupProfileId) return false;
+  const now = Date.now();
+  if (!Number.isFinite(at) || at > now || now - at > 2 * 60_000) return false;
+  ingressReceipts.set(slot, {
+    slot, requestId, sessionId: correlation.sessionId, conversationId: correlation.conversationId,
+    browserId: native.browserId, bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch,
+    setupProfileId: route.setupProfileId, endpoint: route.endpointGeneration, route,
+    identity: createHash('sha256').update(identitySalt)
+      .update(JSON.stringify(['plugin-ingress', slot, native.browserId, correlation.sessionId, route.endpointGeneration]))
+      .digest('base64url'),
+    verifiedAt: at, expiresAt: now + 2 * 60_000,
+    policyEpoch: owner.pluginPolicyEpoch ?? 0, vaultGeneration: slotVaultGeneration(slot)
+  });
+  for (const listener of ingressListeners) {
+    try { listener(slot); } catch { /* A UI projection cannot change ingress authority. */ }
+  }
+  return true;
+}
+
+export function onNativePluginWitnessChanged(listener: (slot: 2 | 3) => void): () => void {
+  ingressListeners.add(listener);
+  return () => ingressListeners.delete(listener);
 }
 
 function witnessed(proof: PluginSlotProof): { route: Readonly<InboundSlotRoute>; browserId: string;
@@ -121,15 +175,33 @@ export function currentNativePluginReceipt(receipt: NativePluginSlotVerification
  * call can NEVER manufacture evidence of a signed-in ChatGPT account. */
 export function nativePluginWitnessForSlot(slot: 2 | 3): Readonly<{
   browserId: string; bindingId: string; bindingEpoch: number;
-  setupProfileId: string; endpoint: string; identity: string
+  setupProfileId: string; endpoint: string; identity: string; verifiedAt: number; expiresAt: number
 }> | null {
   for (const lease of [...receipts.values()].reverse()) {
     const { receipt } = lease;
     if (receipt.proof.slot !== slot || !currentNativePluginReceipt(receipt)) continue;
     return { browserId: lease.browserId, bindingId: receipt.proof.bindingId,
       bindingEpoch: receipt.proof.bindingEpoch, setupProfileId: receipt.proof.setupProfileId,
-      endpoint: receipt.proof.endpoint, identity: receipt.identity };
+      endpoint: receipt.proof.endpoint, identity: receipt.identity,
+      verifiedAt: receipt.verifiedAt, expiresAt: receipt.expiresAt };
   }
+  const ingress = ingressReceipts.get(slot);
+  if (ingress && ingress.route.isCurrent() && ingress.expiresAt > Date.now() &&
+      requestCorrelation(ingress.requestId)?.sessionId === ingress.sessionId &&
+      requestCorrelation(ingress.requestId)?.conversationId === ingress.conversationId &&
+      nativeSlotRequestProof(ingress.requestId)?.slot === slot &&
+      nativeSlotRequestProof(ingress.requestId)?.browserId === ingress.browserId &&
+      browserAllowedInSlot(slot, ingress.browserId) &&
+      !!nativeEmbeddedSlotClaimProof(slot, ingress.browserId) &&
+      nativeEmbeddedSlotBinding(slot, ingress.browserId)?.bindingId === ingress.bindingId &&
+      nativeEmbeddedSlotBinding(slot, ingress.browserId)?.bindingEpoch === ingress.bindingEpoch &&
+      getConfig().ui.slots?.[slot]?.setupProfileId === ingress.setupProfileId &&
+      (getConfig().ui.slots?.[slot]?.pluginPolicyEpoch ?? 0) === ingress.policyEpoch &&
+      slotVaultGeneration(slot) === ingress.vaultGeneration)
+    return { browserId: ingress.browserId, bindingId: ingress.bindingId,
+      bindingEpoch: ingress.bindingEpoch, setupProfileId: ingress.setupProfileId,
+      endpoint: ingress.endpoint, identity: ingress.identity,
+      verifiedAt: ingress.verifiedAt, expiresAt: ingress.expiresAt };
   return null;
 }
 

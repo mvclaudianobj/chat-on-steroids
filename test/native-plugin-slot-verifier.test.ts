@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const fixture = vi.hoisted(() => ({
   revision: 3,
   routeCurrent: true,
+  sessionSlot: 2 as 1 | 2 | 3,
   owner: {
     caller: { requestId: 'native-request', sessionId: 'session-2', conversationId: 'conversation-2',
       setupProfileId: 'secondary' },
@@ -33,9 +34,11 @@ vi.mock('../src/main/cos-browser/slot-connection.js', () => ({
   nativeEmbeddedSlotBinding: () => ({ slot: 2, browserId: 'native-browser',
     bindingId: 'native-binding', bindingEpoch: 5 })
 }));
-vi.mock('../src/main/slot-routing.js', () => ({ browserAllowedInSlot: () => true }));
+vi.mock('../src/main/slot-routing.js', () => ({ browserAllowedInSlot: () => true,
+  owningSlot: async () => fixture.sessionSlot }));
 
-import { installPluginMcpNativeAuthority, markPluginNativeCallAdmitted } from '../src/main/mcp/plugin-native-authority.js';
+import { installPluginMcpNativeAuthority, markPluginNativeCallAdmitted,
+  nativePluginWitnessForSlot, noteAttributedPluginIngress } from '../src/main/mcp/plugin-native-authority.js';
 import { installPluginSlotVerifier, slotPluginAdmission } from '../src/main/plugins/slot-policy.js';
 
 const proof = { slot: 2 as const, setupProfileId: 'secondary', bindingId: 'native-binding',
@@ -43,8 +46,21 @@ const proof = { slot: 2 as const, setupProfileId: 'secondary', bindingId: 'nativ
 
 beforeEach(() => {
   fixture.revision = 3;
+  fixture.sessionSlot = 2;
   fixture.owner.slotAuthorityRevision = 3;
   fixture.routeCurrent = true;
+});
+
+it('accepts a Plugins-surface ingress only when its request belongs to the session’s own native slot', async () => {
+  const route = { ...fixture.route, slot: 2 as const, isCurrent: () => fixture.routeCurrent };
+  expect(await noteAttributedPluginIngress({ slot: 2, requestId: 'native-request', route, at: Date.now() })).toBe(true);
+  expect(nativePluginWitnessForSlot(2)).toMatchObject({
+    browserId: 'native-browser', bindingId: 'native-binding', bindingEpoch: 5,
+    setupProfileId: 'secondary', endpoint: fixture.route.endpointGeneration,
+    verifiedAt: expect.any(Number), expiresAt: expect.any(Number)
+  });
+  fixture.sessionSlot = 1;
+  expect(await noteAttributedPluginIngress({ slot: 2, requestId: 'native-request', route, at: Date.now() })).toBe(false);
 });
 afterEach(() => installPluginSlotVerifier(null));
 

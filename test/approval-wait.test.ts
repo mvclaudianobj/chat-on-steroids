@@ -9,7 +9,8 @@ import {
   , requestCeoClickCardAnswer, requestProjectGrantedCardAnswer, approvalProjectClaimCandidate,
   claimProjectGrantedAnswer, approvalCardIdForToken
   , parseApprovalCard, requestGlobalGrantedCardAnswer, approvalGlobalClaimCandidate,
-  claimGlobalGrantedAnswer, markGlobalApprovalAnswerAudited, withdrawGlobalApprovalGrantAnswers,
+  claimGlobalGrantedAnswer, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer,
+  markGlobalApprovalAnswerAudited, withdrawGlobalApprovalGrantAnswers,
   rememberCeoApprovalRerenderConsent, ceoApprovalRerenderConsent, approvalRerenderSource,
   markCeoApprovalRerenderApplied
 } from '../src/main/approval-wait.js';
@@ -24,6 +25,8 @@ describe('host approval delivery versus acceptance', () => {
       .toMatchObject({allowEnabled:false,allow:false,complete:false,recognized:false,surfaceKind:'unknown'});
     expect(parseApprovalCard(JSON.stringify({...base,allow:true,allowEnabled:true})))
       .toMatchObject({allowEnabled:true,allow:true,complete:false,recognized:false,surfaceKind:'unknown'});
+    expect(parseApprovalCard(JSON.stringify({...base,allow:true,allowEnabled:false})))
+      .toMatchObject({allowEnabled:false,allow:true});
   });
   it('fails closed for legacy cards without recognized or surfaceKind metadata',()=>{
     const legacy={id:'legacy-approval-0001',lines:['Tool: exec_command','cmd: git status'],
@@ -416,6 +419,41 @@ describe('approval card episodes', () => {
     const redraw = { ...first, id: 'redraw-card-2' };
     await noteApprovalCard('redraw-chat', true, 'session', deps, now + 2, redraw);
     expect(requestApprovalAnswer('redraw-chat', redraw.id, 'allow', now + 3, 'blanket').ok).toBe(false);
+  });
+
+  it('rechecks automatic Blanket policy after card_changed only for the same provider request', async () => {
+    const providerCard = (id: string, argsDigest = 'a'.repeat(64)) => ({
+      id, lines: ['Chat Marks Core (marcos)', 'Permitir que o ChatGPT use Chat Marks Core (marcos)?',
+        'Tool: exec_command', 'cmd: git status'],
+      raw: 'Chat Marks Core (marcos) Permitir que o ChatGPT use Chat Marks Core (marcos)? Tool: exec_command cmd: git status',
+      complete: true, allow: true, nativeRequestId: 'provider-request-0001', recognized: true,
+      surfaceKind: 'tool-approval' as const,
+      structuredTool: { connector: 'chat-marks-core', tool: 'exec_command', argsDigest }
+    });
+    const first = providerCard('provider-card-A-001');
+    await noteApprovalCard('redraw-chat', true, 'session', deps, Date.now(), first);
+    expect(requestApprovalBlanketAnswer('redraw-chat', first, 'blanket-grant-1')).toBe(true);
+    const sent = approvalAnswerFor('redraw-chat')!;
+    const claim = approvalBlanketClaimCandidate('redraw-chat', sent.token)!;
+    expect(claimApprovalBlanketAnswer('redraw-chat', sent.token, claim.grantId, claim.card)).toBe(true);
+    expect(settleApprovalAnswer('redraw-chat', sent.token, 'card_changed')).toBe(true);
+
+    const sameRequest = providerCard('provider-card-B-002');
+    await noteApprovalCard('redraw-chat', true, 'session', deps, Date.now(), sameRequest);
+    expect(approvalCardView('redraw-chat')?.answer).toBeNull();
+    expect(requestApprovalBlanketAnswer('redraw-chat', sameRequest, 'blanket-grant-1')).toBe(true);
+
+    resetApprovalWaits();
+    await noteApprovalCard('redraw-chat', true, 'session', deps, Date.now(), first);
+    expect(requestApprovalBlanketAnswer('redraw-chat', first, 'blanket-grant-1')).toBe(true);
+    const second = approvalAnswerFor('redraw-chat')!;
+    const secondClaim = approvalBlanketClaimCandidate('redraw-chat', second.token)!;
+    expect(claimApprovalBlanketAnswer('redraw-chat', second.token, secondClaim.grantId, secondClaim.card)).toBe(true);
+    expect(settleApprovalAnswer('redraw-chat', second.token, 'card_changed')).toBe(true);
+    const changedRequest = providerCard('provider-card-C-003', 'b'.repeat(64));
+    await noteApprovalCard('redraw-chat', true, 'session', deps, Date.now(), changedRequest);
+    expect(requestApprovalBlanketAnswer('redraw-chat', changedRequest, 'blanket-grant-1')).toBe(false);
+    expect(approvalAnswerFor('redraw-chat')).toBeNull();
   });
 
   it('writes the row at once, notices once after the grace, and rewrites the row when answered', async () => {
@@ -907,6 +945,37 @@ describe('answering the card from the app', () => {
     expect(inbox.find(row=>row.card.id==='inbox-shared-card')?.card.lines.join('\n'))
       .toContain('Physical Address: /media/example');
   });
+  it('keeps a clicked approval visible as status and refuses a second decision', async () => {
+    const now=Date.now();
+    const card={id:'clicked-approval-001',lines:['Tool: exec_command','cmd: git status'],
+      raw:'Tool: exec_command cmd: git status',allow:true,complete:true,recognized:true,
+      surfaceKind:'tool-approval' as const};
+    await noteApprovalCards('chat-clicked-approval',true,'session-clicked',deps,now,[card]);
+    const filed=requestApprovalAnswer('chat-clicked-approval',card.id,'allow',now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(approvalAnswerFor('chat-clicked-approval',now+2)?.token).toBe(filed.token);
+    expect(approvalInbox(now+2).map(row=>row.card.answer?.outcome)).toEqual([null]);
+    expect(settleApprovalAnswer('chat-clicked-approval',filed.token,'clicked')).toBe(true);
+    expect(approvalInbox(now+3).map(row=>row.card.answer?.outcome)).toEqual(['clicked']);
+    expect(requestApprovalAnswer('chat-clicked-approval',card.id,'allow',now+4))
+      .toMatchObject({ok:false,error:'answer_pending'});
+  });
+  it('treats Allow readiness as a transient fact, not a replacement of the same consent', async () => {
+    const now=Date.now();
+    const card={id:'readiness-card-001',lines:['Tool: exec_command','cmd: git status'],
+      raw:'Tool: exec_command cmd: git status',allow:true,allowEnabled:true,complete:true,recognized:true,
+      surfaceKind:'tool-approval' as const};
+    await noteApprovalCards('chat-readiness',true,'session-readiness',deps,now,[card]);
+    const filed=requestApprovalAnswer('chat-readiness',card.id,'allow',now+1);
+    expect(filed.ok).toBe(true);
+    if(!filed.ok)return;
+    expect(approvalAnswerFor('chat-readiness',now+2)?.token).toBe(filed.token);
+    await noteApprovalCards('chat-readiness',true,'session-readiness',deps,now+3,[{...card,allowEnabled:false}]);
+    expect(approvalCardView('chat-readiness',now+3)).toMatchObject({id:card.id,allow:true,allowEnabled:false,
+      answer:{choice:'allow',outcome:null}});
+    expect(settleApprovalAnswer('chat-readiness',filed.token,'clicked')).toBe(true);
+  });
   it('keeps two simultaneous identical-word cards independent, including unseated CEO consent', async () => {
     const now=Date.now();
     const a={id:'card-independent-A',lines:['Chat Marks Core','Tool: exec_command','preservarei isTrusted+native'],
@@ -1217,9 +1286,31 @@ describe('the page detector', () => {
     main.innerHTML = liveCard();
     expect(api.approvalCard()).toMatchObject({ lines: ['Gmail', 'ChatGPT erlauben, Gmail zu verwenden?', 'Erstellt einen Entwurf.'], allow: true });
     main.innerHTML = liveCard(true);
-    expect(api.approvalCard()?.allow).toBe(false);
+    expect(api.approvalCard()).toMatchObject({allow:true,allowEnabled:false});
     main.innerHTML = '';
     expect(api.approvalCard()).toBeNull();
+  });
+
+  it('waits for the same Allow button to become enabled before spending the answer', async () => {
+    const main=dom.window.document.querySelector('main')!;
+    main.innerHTML=liveCard(true);
+    const found=api.approvalCard()!;
+    const allow=[...main.querySelectorAll('button')].find(button=>button.textContent.includes('⏎'))!;
+    let clicks=0;
+    allow.addEventListener('click',()=>{clicks++;main.innerHTML='';});
+    dom.window.setTimeout(()=>{allow.disabled=false;},500);
+    expect(await api.answerApprovalCard(found.node,'allow')).toBe('waiting-second-step');
+    expect(clicks).toBe(1);
+  });
+
+  it('bounds readiness waiting and reports unavailable without pressing a disabled button', async () => {
+    const main=dom.window.document.querySelector('main')!;
+    main.innerHTML=liveCard(true);
+    const found=api.approvalCard()!;
+    let clicks=0;
+    main.querySelectorAll('button')[2]!.addEventListener('click',()=>{clicks++;});
+    expect(await api.answerApprovalCard(found.node,'allow')).toBe('unavailable');
+    expect(clicks).toBe(0);
   });
 
   // Rows the live card may also produce: a term or value wrapped in its own div, two terms in a row,
@@ -1266,7 +1357,9 @@ describe('the page detector', () => {
     expect(clicks).toEqual(['AblehnenEsc', 'Einmal zulassen⏎']);
     expect(await api.answerApprovalCard(found.node, 'always')).toBe('unavailable');
     main.innerHTML = liveCard(true);
-    expect(await api.answerApprovalCard(api.approvalCard()!.node, 'allow')).toBe('unavailable');
+    const unavailable=api.answerApprovalCard(api.approvalCard()!.node, 'allow');
+    await vi.advanceTimersByTimeAsync(4_100);
+    expect(await unavailable).toBe('unavailable');
     // A card that is gone, or another one, is never answered by the old reference.
     const old = api.approvalCard()!.node;
     main.innerHTML = liveCard();

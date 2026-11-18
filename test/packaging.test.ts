@@ -16,7 +16,7 @@ import { assertReleaseAbsent } from '../scripts/check-release-absent.mjs';
 import { assertCurrentTunnelRelease } from '../scripts/verify-current-tunnel.mjs';
 // @ts-ignore Build scripts are intentionally plain ESM JavaScript.
 import * as macOSAuditUtils from '../scripts/macos-audit-utils.mjs';
-const { RIPGREP, TUNNEL_CLIENT } = packagingVersions;
+const { AGENT_DESKTOP, RIPGREP, TUNNEL_CLIENT } = packagingVersions;
 const {
   assertCompatibleMacOSDeploymentTargets,
   assertNoTrustBearingMacCodeSignature,
@@ -72,6 +72,22 @@ describe('cross-platform packaging targets', () => {
     }
     expect(RIPGREP.targets.linux.x64.triple).toBe('unknown-linux-musl');
     expect(RIPGREP.targets.linux.arm64.triple).toBe('unknown-linux-musl');
+  });
+  it('pins and packages the Apache-2.0 Linux desktop backend for both supported architectures', () => {
+    expect(AGENT_DESKTOP.version).toBe('1.0.2');
+    for (const arch of SUPPORTED_ARCHES) {
+      expect(AGENT_DESKTOP.targets.linux[arch].sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(AGENT_DESKTOP.targets.linux[arch].triple).toBe('unknown-linux-gnu');
+    }
+    const config = yamlFile('electron-builder.yml');
+    expect(config.linux.extraResources).toContainEqual({
+      from: 'resources/packaging/desktop/linux/${arch}', to: 'agent-desktop',
+      filter: ['agent-desktop', 'agent-desktop-linux-clipboard-owner', 'VERSION']
+    });
+    const pipeline = readFileSync(path.join(root, 'scripts/package.mjs'), 'utf8');
+    expect(pipeline).toContain("if (platform === 'linux') run(node, ['scripts/fetch-agent-desktop.mjs', ...targetArgs]);");
+    const notices = readFileSync(path.join(root, 'scripts/generate-third-party-notices.mjs'), 'utf8');
+    expect(notices).toContain('agent-desktop Apache License 2.0');
   });
 
   it('fails closed unless the pinned tunnel-client is OpenAI\'s current stable release', async () => {

@@ -321,6 +321,11 @@ hooks precede browser traffic. Then the secure window/tray, bridge for recording
 the opt-in local control API, optional connector
 auto-connect and updater lifetime begin.
 
+Secondary slots start only from an explicit slot connection request or `ui.autoConnect`. If the
+slot's scoped API key read races a temporarily unavailable OS keyring, the connection owner retries
+that same slot/profile/intent only after `onStoredSecretsRestored`; an explicit disconnect, newer
+profile/config epoch or shutdown invalidates the retry. It never falls back to another slot's key.
+
 Packaged Chat Marks uses the `chatmarks` userData directory. After winning the single-instance
 lock and before any credential/config/session initialization, `legacy-data-migration.ts`
 checks for the older `chat-on-steroids` profile and asks through a native Electron dialog
@@ -2877,6 +2882,11 @@ the page carries each token out once and reports `approvalResult` (`clicked`, `c
 `unavailable`) on its next poll. A new card drops an unsent answer; one nobody took within 30 s is
 `expired`. A standing card polls at the active cadence (2 s) even in a hidden tab.
 `sessions:approvalCard { id }` gives the panel the card and the last answer's outcome.
+An automated COO/Blanket answer whose page receipt is `card_changed` may be re-evaluated only when a
+different DOM card is observed with the same provider `nativeRequestId` and structured action digest;
+current Company ownership, policy and grant authority are checked again before a new token. A CEO
+click is never carried across that redraw. If a CEO clicks a stale inbox card with no live wait, the
+trusted click can request a full origin-page card rescan, but does not carry Allow or Deny into it.
 
 Unified approval choices are a CEO-directed target (2026-11-17), not yet a complete implementation:
 Allow once, remember for this chat, remember for this project, four hours, until app restart, and
@@ -3945,9 +3955,13 @@ as soon as it loads), stops it when another browser is chosen, and the app stops
   pass after its first failure (2026-10-12). `ExtensionWorkerLink` keeps its worker alive and
   queues events while none can take them.
 - **Navigation lock.** The app-wide `will-navigate`/`will-redirect`/window-open lockdown exempts
-  only web contents the host owns (`cosBrowser.browses(contents)`): a browser has to navigate, and
-  signing in is redirects. The host sets their rules: ChatGPT, OpenAI and sign-in pages open as its
-  own tabs (`opensInCosBrowser`); every other link opens in the system browser.
+  the primary browser's owned contents (`cosBrowser.browses(contents)`). Additional-slot main
+  contents pass only HTTPS ChatGPT `/auth/*` and exact `auth.openai.com`/`auth0.openai.com`
+  destinations. The ChatGPT `/api/auth/*` callback is allowed only from an OpenAI auth page, and
+  an HTTPS redirect from that chain may return to ChatGPT, including its root after the callback.
+  Other navigation remains blocked. Auth popups use the host's own HTTPS allowlist, including its
+  challenge-provider rules. ChatGPT, OpenAI and sign-in pages open as the browser's own tabs
+  (`opensInCosBrowser`); every other link opens in the system browser.
 - **Sign-in.** `AppState.cosBrowserSignedIn` is read from ChatGPT's session cookie in that
   partition (null while the browser is not running) and pushed on every change. The toolbar has a
   partition of its own (`cos-browser-ui`), so ChatGPT's zoom never reaches it. Setup's and the
@@ -7400,6 +7414,13 @@ running, pending approval) and a `live` whose only fact is `activeTurnId`. Appro
 chat's mode from the app: under `ask` a turn waits for the app window, never for this API. Worker
 and helper chats stay refused.
 
+Core `chatmarks_company_control` is available only to a verified caller in the CEO-designated
+Company project, with the local Control API and Core chat tools enabled. It reads the allowlisted
+Company config/bindings and routes configuration, Goal/access and binding changes through the
+existing Local Control API handlers. Those handlers retain native CEO confirmation, current
+Company checks and action limits. The tool does not grant approval authority or expose cluster
+network operations; those require their own main-process owner and consent contract.
+
 Direct worker control uses protocol 1 and the `/v1/workers/{ownerId}` routes
 advertised by health. `control-workers.ts` accepts a lowercase UUID as `ownerId`.
 It identifies a local caller under the existing filesystem token grant. It grants no
@@ -7528,11 +7549,15 @@ provide frames for physical actions. `linux_act` supports semantic click/set_val
 chat-owned refs and typed physical actions (move, click, double-click, scroll, drag,
 brush_stroke, keypress, type and sequence) through X11/XTest. Physical actions require a fresh
 single-use frame and exact active chat lease; Safe mode additionally requires ownership of
-the exact launched window/process incarnation. `linux_open` launches allowlisted GIMP in
-Safe mode and a validated desktop app ID in Complete mode. The physical backend refuses
+the exact launched window/process incarnation. `linux_open` launches allowlisted GIMP with
+`--new-instance` in Safe mode so the launched process can own its window, and a validated
+desktop app ID in Complete mode. The physical backend refuses
 Wayland: the screenshot portal is not a RemoteDesktop input session and there is no XTest
-fallback. Physical Escape×3 is available only on X11 when the xinput listener starts; it
-counts three physical Escape presses within one second and ignores synthetic XTEST events.
+fallback. `linux_open` re-enumerates windows for up to 10 seconds after launch; only one newly
+observed app-matching window is accepted, and Safe mode additionally requires the launched PID
+before recording chat ownership. Expiry remains an unknown outcome. Physical Escape×3 is
+available only on X11 when the xinput listener starts; it counts three physical Escape presses
+within one second and ignores synthetic XTEST events.
 Preserve Stop/revocation/emergency fences, single-use frames/refs and per-chat ownership.
 Windows uses the bounded PowerShell/Win32/
 UIA helper; macOS uses Swift ScreenCaptureKit/AX/CGEvent through an architecture-matched N-API
@@ -7544,9 +7569,15 @@ default-off `ui.linuxDesktopEnabled` setting is saved by `config.ts`, projected 
 `shared/types.ts`, edited through Settings/IPC and treated as wider access in settings imports.
 Neither browser permission nor native Control permission enables it. `linux_observe` admits
 apps/windows/displays, one-window AT-SPI snapshots and `what:'screenshot',display:0`; a nonzero
-display is rejected even on an internal direct call. The Wayland portal route is screenshot
-only and does not create a physical-input frame. The X11 route can capture a frame for
-physical actions. Its registrar requires live `screen` capability and Linux opt-in before
+display is rejected even on an internal direct call. On X11, `xrandr --query` supplies connected
+outputs with name, resolution, signed position and primary marker. `ui.linuxAllowedMonitors` is
+the global allow-list: absent means only the primary output; an explicit empty list denies all.
+Settings persists the allow-list in the main process. `/controlar-maquina` chooses a per-chat
+subset bound to the exact session/conversation generation and never wider than the global list.
+X11 `linux_observe` captures each selected output separately; unselected output pixels are never
+acquired. Blank canvas regions are composed in memory, and a window spanning an unselected
+monitor or gap is refused. The Wayland portal route is screenshot only and does not create a
+physical-input frame. The X11 route can capture a frame for physical actions. Its registrar requires live `screen` capability and Linux opt-in before
 and after backend waits, image decoding and portal consent; a revoked grant emits no image.
 The checked `agent-desktop` 1.0.2 subprocess adapter (`linux-screenshot-backend.ts`)
 admits only `version` and `screenshot`, never uses a shell, bounds output and validates
@@ -7556,8 +7587,10 @@ A full-display capture is never a per-window screenshot.
 
 The Settings button calls `linuxScreenshotConsent` via preload →
 `desktop:linuxScreenshotConsent` only from the focused CoS main window. It triggers one
-GNOME screenshot portal request and returns only the PNG byte count; no image is saved or sent
-to the renderer. Aborted/denied portal prompts are not retried. Saved opt-in changes invalidate
+GNOME screenshot portal request only in a compatible GNOME Wayland session and returns only
+the PNG byte count; no image is saved or sent to the renderer. X11 instead reports the real
+XRandR/X11-grab capture probe state and does not show the GNOME test. Non-GNOME Wayland does not
+show or invoke that test. Aborted/denied portal prompts are not retried. Saved opt-in changes invalidate
 MCP surface exposure so a removed tool is not retained in model-facing discovery. Tests cover
 the backend command boundary, malformed PNG, opt-in and Screen revocation mid-capture, Settings
 consent and twelve locale catalogs.
@@ -7565,8 +7598,17 @@ consent and twelve locale catalogs.
 **Native Linux control.** Semantic accessibility snapshots and physical X11/XTest input
 share the proven profile/session/conversation owner (32 owners maximum, 120-second ref
 expiry). Unattributed observations cannot act. `linux_act` supports click/set_value on fresh
-refs and typed physical actions against a fresh, single-use X11 frame; it rejects stale or
-foreign refs/frames, browsers, changed owners, ambiguous process incarnations and revoked
+refs and typed physical actions against a fresh, single-use X11 frame; native XTest preflight
+re-enumerates XRandR and fail-closes unless every point belongs to a chat-authorized output.
+Drag and brush-stroke segments must be continuously covered by the selected-output union, so
+crossing an unselected monitor or gap is refused before any input. The native helper checks the
+full topology before dispatch and before every physical point/button/key event. Before each XTest
+key event, it checks in the same native process that X11 focus descends from the unique native
+window matching the fresh authorized process and bounds, and that the window's complete bounds
+remain inside the allowed monitor union. It holds the X server while proving focus and sending a
+key event, so another client cannot change focus between the check and dispatch. Keyboard input
+without a targeted window frame is refused. It rejects stale
+or foreign refs/frames, browsers, changed owners, ambiguous process incarnations and revoked
 Control/Read-only permission. Safe mode requires exact window ownership; Complete mode stays
 scoped to the selected chat and its explicit native confirmation.
 CoS's own windows are excluded by its main process PID and recognized app IDs

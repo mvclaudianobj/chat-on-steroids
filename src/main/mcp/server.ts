@@ -33,7 +33,8 @@ import { providerSessionKey } from './provider-session.js';
 import { observeProviderSessionRequest } from '../session/correlation.js';
 import { CHAT_SLOTS, type ChatSlot } from '../../shared/slots.js';
 import { noteApprovalMcpIngress, revokeApprovalMcpProofs } from '../approval-mcp-proof.js';
-import { installPluginMcpNativeAuthority } from './plugin-native-authority.js';
+import { installPluginMcpNativeAuthority, noteAttributedPluginIngress } from './plugin-native-authority.js';
+import { noteSlotIngress } from '../slot-ingress.js';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
@@ -284,6 +285,8 @@ export interface AdditionalMcpSlot {
   getContext: () => ToolContext;
   /** Every incoming operation needs current external ownership proof. No proof means deny. */
   admit: (surface: SurfaceId) => boolean;
+  /** A short-lived setup change can provide a safe, non-sensitive explanation for 503s. */
+  unavailableReason?: () => string | null;
   kept?: Partial<Record<SurfaceId, string>>;
 }
 
@@ -328,12 +331,14 @@ export async function startMcpServer(
     slot: ChatSlot;
     getContext: () => ToolContext;
     admit: () => boolean;
+    unavailableReason: () => string | null;
     basePath: string;
   }> = (options.dedicatedSlot === undefined ? SURFACE_IDS : []).map((id) => ({
     id,
     slot: 1 as ChatSlot,
     getContext,
     admit: () => true,
+    unavailableReason: () => null,
     basePath: `/mcp/${id}/${kept[id] && /^[A-Za-z0-9_-]{43}$/.test(kept[id]!) ? kept[id] : randomBytes(32).toString('base64url')}`
   }));
   const bearerTokens = new Set(surfacePaths.map(route => route.basePath.split('/').at(-1)!));
@@ -356,6 +361,7 @@ export async function startMcpServer(
         slot: source.slot,
         getContext: source.getContext,
         admit: () => source.admit(id),
+        unavailableReason: () => source.unavailableReason?.() ?? null,
         basePath: `/mcp/slot-${source.slot}/${id}/${secret}`
       });
     }
@@ -480,7 +486,9 @@ export async function startMcpServer(
           : pathOnly.slice(0, 40);
       const method = req.method ?? '?';
       const who = selfTest ? ' (self-test)' : tunnelProbe ? ' (tunnel probe)' : '';
-      const line = `${method} ${shape} → ${res.statusCode} in ${Date.now() - startedAt}ms${who}${formatInboundTiming(timing)}`;
+      const routeDetail = res.statusCode === 503 ? route?.unavailableReason() ?? prmRoute?.unavailableReason() ?? null : null;
+      const detail = routeDetail ? ` (${routeDetail})` : '';
+      const line = `${method} ${shape} → ${res.statusCode} in ${Date.now() - startedAt}ms${who}${detail}${formatInboundTiming(timing)}`;
       // Streamable HTTP makes the server-opened SSE stream and session deletion
       // optional, and 405 is the prescribed answer for a server that offers
       // neither. ChatGPT probes for both on every connect, so treating those two
@@ -497,7 +505,7 @@ export async function startMcpServer(
 
     if (prmRoute) {
       if (!mayAdmit(prmRoute)) {
-        jsonError(res, 503, 'route_unavailable');
+        jsonError(res, 503, prmRoute.unavailableReason?.() ? 'slot_config_reconnecting' : 'route_unavailable');
         return;
       }
       if (!checkHost(req, res)) return;
@@ -517,19 +525,24 @@ export async function startMcpServer(
       return;
     }
     if (!mayAdmit(route)) {
-      jsonError(res, 503, 'route_unavailable');
+      jsonError(res, 503, route.unavailableReason?.() ? 'slot_config_reconnecting' : 'route_unavailable');
       return;
     }
     if (!checkHost(req, res)) return;
     if (!checkOrigin(req, res)) return;
+    const requestId = requestIdFromHeader(req.headers['x-request-id']);
 
     // Count only a validated request to the actual MCP endpoint. OAuth metadata,
     // 404s, our own self-test and tunnel-client's startup initialize probe are not
     // evidence that ChatGPT itself reached the connector.
-    if (route.slot === 1 && !selfTest && !tunnelProbe) {
-      requestSeenAt = Date.now();
-      surfaceRequestAt.set(route.id, requestSeenAt);
-      noteConnectorUse(route.id, 'request', requestSeenAt);
+    if (!selfTest && !tunnelProbe) {
+      const arrivedAt = Date.now();
+      noteSlotIngress(route.slot, route.id, arrivedAt);
+      if (route.slot === 1) {
+        requestSeenAt = arrivedAt;
+        surfaceRequestAt.set(route.id, arrivedAt);
+        noteConnectorUse(route.id, 'request', arrivedAt);
+      }
     }
 
     const declaredHeader = req.headers['content-length'];
@@ -541,7 +554,6 @@ export async function startMcpServer(
 
     // The tool dispatch reads this back to join the call to the page request that issued
     // it; see inbound.ts for why it cannot be taken from the MCP call context.
-    const requestId = requestIdFromHeader(req.headers['x-request-id']);
     if (requestId) noteRouteRequestArrived(requestId);
     const dispatch = async (body?: unknown): Promise<void> => {
       if (stopping || !mayAdmit(route) || res.destroyed) {
@@ -562,6 +574,16 @@ export async function startMcpServer(
       };
       res.once('finish', release);
       res.once('close', release);
+      if ((route.slot === 2 || route.slot === 3) && route.id === 'plugins' && requestId &&
+          (body as { method?: unknown } | undefined)?.method === 'tools/call') {
+        const at = Date.now();
+        const ingressRoute = {
+          slot: route.slot, setupProfileId: route.providerProfileId, endpointGeneration,
+          isCurrent: () => !stopping && mayAdmit(route)
+        } as const;
+        noteSlotIngress(route.slot, route.id, at, requestId, ingressRoute);
+        await noteAttributedPluginIngress({ slot: route.slot, requestId, route: ingressRoute, at }).catch(() => false);
+      }
       if ((body as { method?: unknown } | undefined)?.method === 'tools/call' && !selfTest && !tunnelProbe) {
         const params = (body as { params?: { name?: unknown; arguments?: unknown } }).params;
         // Source of truth: the actual authenticated MCP ingress, NOT React
@@ -637,7 +659,11 @@ export async function startMcpServer(
       break;
     }
   }
-  if (!listening) await listen(0);
+  if (!listening) {
+    if (options.dedicatedSlot !== undefined && options.port !== undefined)
+      throw new Error(`Dedicated Slot ${options.dedicatedSlot} MCP port ${options.port} is unavailable`);
+    await listen(0);
+  }
 
   const address = server.address();
   if (address === null || typeof address === 'string') {

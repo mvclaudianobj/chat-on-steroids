@@ -16,7 +16,7 @@ import { logError, logInfo, logWarn } from './logger.js';
 import { lastRequestAt, startMcpServer, tunnelProbeHeaders, type McpEndpoint } from './mcp/server.js';
 import { lastToolCallAt } from './mcp/tools.js';
 import { SURFACE_LIST, configuredConnectorName, liveConnectorName, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
-import { getSecret } from './secrets.js';
+import { getSecret, onStoredSecretsRestored, secretsRevision, storedSecretsKeyringPending } from './secrets.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
 import { activeSlotSetupProblem } from './slot-setup-profiles.js';
 import { startTunnel, TunnelError, type TunnelHandle } from './tunnel/index.js';
@@ -760,6 +760,8 @@ export { onSlotRuntimeChanged };
 const isolatedSlotQueue = new Map<2 | 3, Promise<void>>();
 const secondarySettingsFingerprint = new Map<2 | 3, string>();
 const secondaryIntentEpoch = new Map<2 | 3, number>();
+type SecondaryStartIntent = { kind: 'manual' | 'auto'; epoch: number; signature: string };
+const keyringDeferredSecondaryStarts = new Map<2 | 3, SecondaryStartIntent>();
 function nextSecondaryIntent(slot: 2 | 3): number {
   const epoch = (secondaryIntentEpoch.get(slot) ?? 0) + 1;
   secondaryIntentEpoch.set(slot, epoch);
@@ -772,6 +774,53 @@ function queueSlotAction(slot: 2 | 3, action: () => Promise<void>): Promise<void
   void next.finally(() => { if (isolatedSlotQueue.get(slot) === next) isolatedSlotQueue.delete(slot); }).catch(() => undefined);
   return next;
 }
+async function startSecondarySlotForIntent(slot: 2 | 3, epoch: number, kind: SecondaryStartIntent['kind']): Promise<void> {
+  const signature = secondarySlotRouteSignature(getConfig(), slot);
+  const intent = { kind, epoch, signature } satisfies SecondaryStartIntent;
+  const secretsAtStart = secretsRevision();
+  try {
+    await startIsolatedSecondarySlot(slot,
+      () => !shutdownRequested && secondaryIntentEpoch.get(slot) === epoch &&
+        secondarySlotRouteSignature(getConfig(), slot) === signature);
+    if (keyringDeferredSecondaryStarts.get(slot)?.epoch === epoch) keyringDeferredSecondaryStarts.delete(slot);
+  } catch (error) {
+    if (storedSecretsKeyringPending()) keyringDeferredSecondaryStarts.set(slot, intent);
+    else if (keyringDeferredSecondaryStarts.get(slot)?.epoch === epoch) keyringDeferredSecondaryStarts.delete(slot);
+    // A keyring recovery can finish while listener teardown is still awaiting. In that race the
+    // restore event precedes this catch, so use the existing secrets revision to schedule the same
+    // exact start intent once the failed lifetime has left the per-slot queue.
+    if (!storedSecretsKeyringPending() && secretsRevision() !== secretsAtStart)
+      scheduleSecondarySlotRestoreRetry(slot, intent);
+    throw error;
+  }
+}
+function scheduleSecondarySlotRestoreRetry(slot: 2 | 3, intent: SecondaryStartIntent): void {
+  void queueSlotAction(slot, async () => {
+    if (shutdownRequested || secondaryIntentEpoch.get(slot) !== intent.epoch ||
+        secondarySlotRouteSignature(getConfig(), slot) !== intent.signature ||
+        !secondarySlotConfigured(slot) || isolatedSecondarySlotActive(slot)) return;
+    const config = getConfig();
+    if (intent.kind === 'auto' && !config.ui.autoConnect) return;
+    const epoch = nextSecondaryIntent(slot);
+    await startSecondarySlotForIntent(slot, epoch, intent.kind);
+  }).catch(() => logWarn(`slot ${slot} reconnect after secure storage restore failed`));
+}
+function resumeSecondarySlotsAfterSecretsRestore(): void {
+  const config = getConfig();
+  for (const slot of [2, 3] as const) {
+    const pending = keyringDeferredSecondaryStarts.get(slot);
+    if (pending && (secondaryIntentEpoch.get(slot) !== pending.epoch ||
+        secondarySlotRouteSignature(config, slot) !== pending.signature ||
+        !secondarySlotConfigured(slot) || (pending.kind === 'auto' && !config.ui.autoConnect))) {
+      keyringDeferredSecondaryStarts.delete(slot);
+      continue;
+    }
+    if (!pending) continue;
+    keyringDeferredSecondaryStarts.delete(slot);
+    scheduleSecondarySlotRestoreRetry(slot, pending);
+  }
+}
+onStoredSecretsRestored(resumeSecondarySlotsAfterSecretsRestore);
 export function connectSlot(slot: ChatSlot): Promise<void> {
   if (slot === 1) return connect();
   if (shutdownRequested) return Promise.resolve();
@@ -781,43 +830,45 @@ export function connectSlot(slot: ChatSlot): Promise<void> {
     if (!secondarySlotConfigured(slot))
       throw new Error('Slot requires an enabled, unique Setup profile and tunnel IDs');
     if (shutdownRequested) throw new Error('Runtime shutting down');
-    await startIsolatedSecondarySlot(slot,
-      () => !shutdownRequested && secondaryIntentEpoch.get(slot) === epoch);
+    await startSecondarySlotForIntent(slot, epoch, 'manual');
   });
 }
 export function disconnectSlot(slot: ChatSlot): Promise<void> {
   if (slot === 1) return disconnect();
   nextSecondaryIntent(slot);
+  keyringDeferredSecondaryStarts.delete(slot);
   retireSecondarySlotRoute(slot);
   return queueSlotAction(slot, () => stopIsolatedSecondarySlot(slot));
 }
 /** Secondary Setup changes reconfigure only the affected secondary listener.
  * Called independently from the legacy applySettings lifecycle. */
-export function refreshSecondarySlotSettings(): void {
+export function refreshSecondarySlotSettings(only?: 2 | 3): Promise<void> {
   const config = getConfig();
+  const pending: Promise<void>[] = [];
   for (const slot of [2, 3] as const) {
+    if (only !== undefined && slot !== only) continue;
     const signature = secondarySlotRouteSignature(config, slot);
     if (secondarySettingsFingerprint.get(slot) === signature) continue;
     secondarySettingsFingerprint.set(slot, signature);
     const epoch = nextSecondaryIntent(slot);
     if (isolatedSecondarySlotActive(slot)) {
-      retireSecondarySlotRoute(slot);
-      void queueSlotAction(slot, async () => {
+      retireSecondarySlotRoute(slot, 'Slot configuration changed; reconnecting');
+      logWarn(`slot ${slot} configuration changed; reconnecting`);
+      pending.push(queueSlotAction(slot, async () => {
         await stopIsolatedSecondarySlot(slot);
         if (shutdownRequested || secondaryIntentEpoch.get(slot) !== epoch ||
             secondarySlotRouteSignature(getConfig(), slot) !== signature || !secondarySlotConfigured(slot)) return;
-        await startIsolatedSecondarySlot(slot, () => !shutdownRequested &&
-          secondaryIntentEpoch.get(slot) === epoch);
-      }).catch(() => logWarn(`slot ${slot} Setup reconfiguration failed`));
+        await startSecondarySlotForIntent(slot, epoch, 'manual');
+      }).catch(() => logWarn(`slot ${slot} Setup reconfiguration failed`)));
     } else if (secondarySlotConfigured(slot) && config.ui.autoConnect) {
-      void queueSlotAction(slot, async () => {
+      pending.push(queueSlotAction(slot, async () => {
         if (shutdownRequested || secondaryIntentEpoch.get(slot) !== epoch ||
             secondarySlotRouteSignature(getConfig(), slot) !== signature) return;
-        await startIsolatedSecondarySlot(slot, () => !shutdownRequested &&
-          secondaryIntentEpoch.get(slot) === epoch);
-      }).catch(() => logWarn(`slot ${slot} automatic connection unavailable`));
+        await startSecondarySlotForIntent(slot, epoch, 'auto');
+      }).catch(() => logWarn(`slot ${slot} automatic connection unavailable`)));
     }
   }
+  return Promise.all(pending).then(() => undefined);
 }
 export function testSlot(slot: ChatSlot): Promise<SlotRuntimeState> {
   return slot === 1 ? Promise.resolve(getSlotConnectionState(slot)) : testSecondarySlot(slot);

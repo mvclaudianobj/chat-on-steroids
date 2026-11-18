@@ -139,8 +139,9 @@ it('keeps slot mutations out of AppApi, requires exact real-click witnesses, and
   const enableWitness = clicks.find(fn => String(fn).includes('button[data-slot-wizard-enable]'))!;
   const moveWitness = clicks.find(fn => String(fn).includes('data-slot-move-session'))!;
   const choiceWitness = changes.find(fn => String(fn).includes('#newChatSlot'))!;
-  const newChatWitness = clicks.find(fn => String(fn).includes('#newChat'))!;
-  expect([saveWitness, setupWitness, diagnosticsWitness, profileWitness, runtimeWitness, enableWitness, moveWitness, choiceWitness, newChatWitness].every(Boolean)).toBe(true);
+  const newChatWitness = clicks.find(fn => String(fn).includes('#newChat'));
+  expect([saveWitness, setupWitness, diagnosticsWitness, profileWitness, runtimeWitness, enableWitness, moveWitness, choiceWitness].every(Boolean)).toBe(true);
+  expect(newChatWitness).toBeUndefined();
   const runtimeButton = dom.window.document.querySelector<HTMLButtonElement>('[data-slot-runtime-action]')!;
   const runtimeResults: Array<{ slot: number; ok: boolean; action: string; error?: string }> = [];
   dom.window.document.addEventListener('slots:runtime-result', event => runtimeResults.push((event as CustomEvent).detail));
@@ -249,7 +250,7 @@ it('keeps slot mutations out of AppApi, requires exact real-click witnesses, and
   });
   await vi.waitFor(() => expect(setupSave.disabled).toBe(false));
   harness.invoke.mockClear();
-  for (const [witness, element] of [[saveWitness, save], [moveWitness, move], [choiceWitness, choice], [newChatWitness, newChat]] as const)
+  for (const [witness, element] of [[saveWitness, save], [moveWitness, move], [choiceWitness, choice]] as const)
     witness({ isTrusted: false, target: element } as never);
   expect(harness.invoke).not.toHaveBeenCalled();
   saveWitness({ isTrusted: true, target: save } as never);
@@ -265,8 +266,8 @@ it('keeps slot mutations out of AppApi, requires exact real-click witnesses, and
   choiceWitness({ isTrusted: true, target: choice } as never);
   expect(harness.invoke).toHaveBeenCalledWith('slots:chooseNewChat', { slot: 2 });
   harness.invoke.mockClear();
-  newChatWitness({ isTrusted: true, target: newChat } as never);
-  expect(harness.invoke).toHaveBeenCalledWith('slots:chooseNewChat', { slot: 1 });
+  newChat.click();
+  expect(harness.invoke).not.toHaveBeenCalled();
   dom.window.close();
 });
 

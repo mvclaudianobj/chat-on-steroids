@@ -1,9 +1,10 @@
 import nodePath from 'node:path';
 import { getConfig } from './config.js';
-import { noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
+import { agentInfoForOwnedConversation, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
 import { setWorkspaceFor } from './workspace.js';
-import { findSessionByConversation, setSessionTabAutoClosed } from './session/store.js';
+import { createSession, currentSessionOwnersForConversation, findSessionByConversation, setSessionTabAutoClosed } from './session/store.js';
+import { noteChatOrigin, sessionForConversation } from './session/recorder.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
 
@@ -42,15 +43,67 @@ export async function measureSleepingWorkers(caller: Caller): Promise<void> {
 }
 
 /** Persist one reopen fence per exact worker chat before the broker can accept its wake. */
+const workerWakeFences = new Map<string, Promise<void>>();
+
+async function withWorkerWakeFence<T>(conversationId: string, work: () => Promise<T>): Promise<T> {
+  const previous = workerWakeFences.get(conversationId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => current);
+  workerWakeFences.set(conversationId, tail);
+  await previous;
+  try { return await work(); }
+  finally {
+    release();
+    if (workerWakeFences.get(conversationId) === tail) workerWakeFences.delete(conversationId);
+  }
+}
+
+async function ensureWorkerWakeSession(conversationId: string) {
+  const owners = await currentSessionOwnersForConversation(conversationId);
+  if (!owners.complete) throw new Error('The durable session catalog is incomplete; worker wake fencing was not attempted. Retry the wake.');
+  if (owners.sessions.length > 1)
+    throw new Error(`Worker wake has ${owners.sessions.length} durable sessions for its conversation; refusing to fence an ambiguous owner.`);
+  if (owners.sessions.length === 1) return owners.sessions[0]!;
+
+  // No current durable session exists. Do not create a shadow if this conversation is already
+  // retained as historical lineage: that would resurrect a superseded worker chat.
+  if (owners.historicalSessions.length)
+    throw new Error('Worker conversation is historical in an existing session lineage; refusing to create a competing session.');
+
+  const worker = agentInfoForOwnedConversation(conversationId);
+  if (!worker || worker.role !== 'worker' || worker.conversationId !== conversationId)
+    throw new Error('Worker ownership is unavailable; refusing to create an unowned wake session.');
+  const parent = worker.primeConversationId
+    ? await findSessionByConversation(worker.primeConversationId, { requireUnique: true }).catch(() => null)
+    : null;
+  const origin = { kind: 'worker' as const, fromSessionId: parent?.id ?? null,
+    agentId: worker.id, task: worker.task, ...(worker.temporaryChat ? { temporaryChat: true } : {}) };
+  let sessionId: string | null = null;
+  if (getConfig().sessions.record) {
+    await noteChatOrigin(conversationId, origin);
+    sessionId = await sessionForConversation(conversationId, 'Worker session');
+  } else {
+    // Recording can be disabled while the worker still needs a durable close-epoch identity.
+    // This clean metadata-only session contains no copied transcript or inferred events.
+    sessionId = (await createSession({ conversationId, title: 'Worker session', origin })).id;
+  }
+  if (!sessionId) throw new Error('A clean durable session could not be created for the worker wake.');
+  const created = await currentSessionOwnersForConversation(conversationId);
+  if (!created.complete || created.sessions.length !== 1 || created.sessions[0]!.id !== sessionId ||
+      created.historicalSessions.some(summary => summary.id !== sessionId))
+    throw new Error('The new worker session did not become the unique durable owner; refusing to fence an ambiguous chat.');
+  return created.sessions[0]!;
+}
+
 export async function persistWorkerWakeEpochs(conversationIds: readonly string[]): Promise<void> {
   for (const conversationId of new Set(conversationIds.filter(Boolean))) {
-    const session = await findSessionByConversation(conversationId, { requireUnique: true });
-    if (!session || session.conversationId !== conversationId) {
-      throw new Error('A worker wake has no unique durable session to fence its previous tab-close receipt.');
-    }
-    // This write is intentionally not rolled back if broker admission later fails: any old
-    // removal receipt must stay stale across both accepted wakes and rejected/rolled-back ones.
-    await setSessionTabAutoClosed(session.id, null);
+    await withWorkerWakeFence(conversationId, async () => {
+      const session = await ensureWorkerWakeSession(conversationId);
+      // This write is intentionally not rolled back if broker admission later fails: any old
+      // removal receipt must stay stale across both accepted wakes and rejected/rolled-back ones.
+      await setSessionTabAutoClosed(session.id, null);
+    });
   }
 }
 

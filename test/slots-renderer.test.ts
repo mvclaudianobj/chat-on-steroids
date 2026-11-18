@@ -349,7 +349,7 @@ describe('three-slot renderer controls', () => {
     await view.refresh();
     expect(core.disabled).toBe(true);
     expect(warning.hidden).toBe(false);
-    expect(warning.textContent).toContain('Saving changed tunnel IDs will disable this slot');
+    expect(warning.textContent).toContain('Saving changed tunnel IDs will reconnect this slot');
     expect(core.value).toBe('unsaved-core-draft');
     expect(document.activeElement).toBe(warning);
     expect(menu.isConnected).toBe(true);
@@ -384,7 +384,7 @@ describe('three-slot renderer controls', () => {
     expect(fields.every(input => input.disabled === enabled)).toBe(true);
     expect(warning.hidden).toBe(!enabled);
     expect(warning.textContent).toBe(enabled
-      ? 'Saving changed tunnel IDs will disable this slot until it is enabled again.' : '');
+      ? 'Saving changed tunnel IDs will reconnect this slot with the updated Setup profile.' : '');
   });
   it('shows native browser lifecycle and sign-in separately from tunnel state, with open actions in both wizard steps and chat notice', async () => {
     const { initSlots } = await import('../src/renderer/slots.js');
@@ -393,6 +393,7 @@ describe('three-slot renderer controls', () => {
       { id: 'owner-two', name: 'Independent', tunnelId: 'core-two', desktopTunnelId: '', pluginsTunnelId: '', hasApiKey: false }
     ], plugins: [] };
     state.slots[2] = { ...slot(2, true), setupProfileId: 'owner-two' };
+    state.connections[2] = { slot: 2, state: 'connected', browserId: 'browser-two', seenAt: Date.now() };
     api.slotsBrowserStatus.mockResolvedValue({ ok: true, data: {
       state: 'open', visible: false, signIn: 'signed-in', account: 'unverified'
     } });
@@ -403,6 +404,26 @@ describe('three-slot renderer controls', () => {
     await vi.waitFor(() => expect(wizard.querySelector('[data-slot-browser-status]')?.textContent)
       .toContain('Browser running in background'));
     expect(wizard.querySelector('[data-slot-browser-status]')?.textContent).toContain('account not verified');
+    api.slotsBrowserStatus.mockResolvedValue({ ok: true, data: {
+      state: 'open', visible: false, signIn: 'signed-in', account: 'verified'
+    } });
+    document.dispatchEvent(new dom.window.CustomEvent('slots:browser-changed', { detail: {
+      slot: 2, state: { state: 'open', visible: false, signIn: 'signed-in', account: 'verified' }
+    } }));
+    expect(wizard.querySelector('[data-slot-browser-status]')?.textContent).toContain('account verified');
+    const now = Date.now();
+    document.dispatchEvent(new dom.window.CustomEvent('slots:runtime-changed', { detail: { slot: 2, state: {
+      slot: 2, setupProfileId: 'owner-two', connectionGeneration: 3, revision: 1,
+      tunnels: { core: { state: 'connected' }, plugins: { state: 'connected' }, desktop: { state: 'connected' } },
+      account: { state: 'verified', identity: 'native-account', bindingEpoch: 2,
+        verifiedAt: now - 100, expiresAt: now + 10000 },
+      plugin: { state: 'unverified', identity: null, bindingEpoch: null, verifiedAt: null, expiresAt: null },
+      lastTest: null
+    } } }));
+    await vi.waitFor(() => expect(document.querySelector('[data-slot-card="2"] .slot-connection-state')?.textContent)
+      .toBe('Connected (account verified)'));
+    expect(document.querySelector('[data-slot-connection-summary="2"]')?.textContent)
+      .toBe('Connected (account verified)');
     const openButtons = wizard.querySelectorAll<HTMLButtonElement>('[data-slot-browser-open]');
     expect(openButtons).toHaveLength(2);
     expect([...openButtons].every(button => !button.hidden)).toBe(true);
@@ -415,6 +436,8 @@ describe('three-slot renderer controls', () => {
     wizard.querySelector<HTMLButtonElement>('[data-rail-step="connect"]')!.click();
     expect(wizard.querySelector('[data-slot-browser-status]')).toBeTruthy();
     expect(wizard.querySelector('[data-slot-browser-open]')).toBeTruthy();
+    state.connections[2] = { slot: 2, state: 'disconnected', browserId: null, seenAt: Date.now() };
+    await view.refresh();
     const selected = document.querySelector<HTMLElement>('.sess.is-sel')!;
     selected.dataset.slot = '2';
     window.dispatchEvent(new dom.window.Event('jarvis:selection'));
@@ -552,7 +575,11 @@ describe('three-slot renderer controls', () => {
     document.querySelector<HTMLButtonElement>('[data-setup-slot="3"]')!.click();
     const third = document.querySelector<HTMLElement>('[data-slot-wizard="3"]')!;
     expect(third.querySelector('[data-slot-card="3"]')).toBeTruthy();
+    expect(third.querySelectorAll('.wizard > .step[data-step]')).toHaveLength(8);
     expect((third.querySelector('[data-slot-profile-name-edit]') as HTMLInputElement).value).toBe('Independent Three');
+    expect(third.querySelector('[data-slot-setup-key-save]')).not.toBeNull();
+    expect(third.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.type).toBe('password');
+    expect(third.querySelector('[data-slot-runtime-action="test"][data-slot-runtime-slot="3"]')).toBeTruthy();
     document.querySelector<HTMLButtonElement>('[data-setup-slot="1"]')!.click();
     expect(document.querySelector('[data-slot-wizard]')).toBeNull();
     expect(document.getElementById('wizard')).toBe(sourceWizard);
@@ -640,6 +667,8 @@ describe('three-slot renderer controls', () => {
     expect(picker.value).toBe('2');
     expect(picker.options[1]!.textContent).toBe('Slot 2');
     expect(picker.title).toContain(longLabel);
+    document.getElementById('newChat')!.click();
+    expect(picker.value).toBe('2');
     document.dispatchEvent(new dom.window.CustomEvent('slots:new-chat-result', {
       detail: { ok: false, slot: 1, error: 'Cancelled' }
     }));

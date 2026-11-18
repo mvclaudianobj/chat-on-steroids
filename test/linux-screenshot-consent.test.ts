@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { testLinuxScreenshotConsent } from '../src/main/computer/linux-screenshot-consent.js';
 import { logInfo } from '../src/main/logger.js';
+import { linuxGnomePortalCompatible } from '../src/main/computer/linux-availability.js';
 
 vi.mock('../src/main/logger.js', () => ({ logInfo: vi.fn() }));
+vi.mock('../src/main/computer/linux-availability.js', () => ({ linuxGnomePortalCompatible: vi.fn(() => true) }));
 
 const tinyPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 function context() {
@@ -25,7 +27,16 @@ function context() {
 }
 
 describe.skipIf(process.platform !== 'linux')('manual GNOME screenshot permission probe', () => {
-  beforeEach(() => vi.mocked(logInfo).mockClear());
+  beforeEach(() => { vi.mocked(logInfo).mockClear(); vi.mocked(linuxGnomePortalCompatible).mockReturnValue(true); });
+
+  it('refuses GNOME portal consent in XFCE/X11 before version checks or capture', async () => {
+    const deps = context();
+    vi.mocked(linuxGnomePortalCompatible).mockReturnValue(false);
+    await expect(testLinuxScreenshotConsent(deps)).rejects.toThrow('compatible GNOME Wayland session');
+    expect(deps.checkVersion).not.toHaveBeenCalled();
+    expect(deps.run).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledExactlyOnceWith('linux screenshot consent: refused because the current session is not GNOME Wayland');
+  });
 
   it('translates the generic permission failure instead of exposing unknown backend error text', () => {
     const key = 'GNOME screenshot permission could not be confirmed.';

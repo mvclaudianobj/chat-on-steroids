@@ -103,7 +103,7 @@ const CORE: SurfaceDefinition = {
   description: 'Local files, repository search, patch editing, terminal commands, retained command sessions, generated-file export, task plans and optional worker coordination.',
   cardSummary: 'Files, patches and terminal.',
   required: true,
-  tools: ['read', 'view_image', 'find', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'vault_use', 'memory_search', 'memory_save', 'remote_exec', 'chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'linux_observe', 'linux_act', 'exec']
+  tools: ['read', 'view_image', 'find', 'apply_patch', 'save_image', 'exec_command', 'write_stdin', 'ask_user_to_run', 'user_request_status', 'update_plan', 'agents', 'session_finish', 'usage', 'vault_use', 'memory_search', 'memory_save', 'remote_exec', 'chatmarks_send', 'chatmarks_new_chat', 'chatmarks_ask', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'chatmarks_company_control', 'linux_observe', 'linux_act', 'exec']
 };
 
 /**

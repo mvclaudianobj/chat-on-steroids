@@ -40,7 +40,7 @@ import { boundEmbeddedBrowser } from './slot-connection.js';
  * zoom then scaled the bar and pushed the companion button under the caption controls.
  */
 const TOOLBAR_HEIGHT = 40;
-const HOME_URL = 'https://chatgpt.com/';
+export const HOME_URL = 'https://chatgpt.com/';
 const LOGIN_URL = 'https://chatgpt.com/auth/login';
 
 /**
@@ -66,6 +66,36 @@ function safeHost(raw: string | undefined | null): string {
   try { return new URL(raw).hostname.toLowerCase().slice(0, 180) || 'none'; }
   catch { return 'invalid'; }
 }
+
+/** Path-only diagnostic projection. Never include query, fragment, credentials or port. */
+function safePath(raw: string | undefined | null): string {
+  if (!raw) return '/';
+  try { return new URL(raw).pathname.slice(0, 240) || '/'; } catch { return '/invalid'; }
+}
+
+const AUTH_HOSTS = new Set(['auth.openai.com', 'auth0.openai.com']);
+const SLOT_LOGIN_HOSTS = new Set(['chatgpt.com', ...AUTH_HOSTS]);
+function isSlotLoginDiagnosticHost(raw: string | undefined | null): boolean {
+  const host = safeHost(raw);
+  return AUTH_HOSTS.has(host) || host === 'chatgpt.com' || host.endsWith('.chatgpt.com') ||
+    host === 'accounts.google.com' || host === 'challenges.cloudflare.com' || host === 'arkoselabs.com' ||
+    host.endsWith('.arkoselabs.com');
+}
+const AUTH_CONTINUE_CLICK_MARKER = 'chatmarks-slot-auth:continue-click';
+/** Observe only a trusted click on the Continue control; never read or report form values or page copy. */
+const AUTH_CONTINUE_CLICK_PROBE = `(() => {
+  const marker = '__chatMarksSlotAuthContinueProbe';
+  if (window[marker]) return;
+  window[marker] = true;
+  document.addEventListener('click', event => {
+    if (!event.isTrusted || !(event.target instanceof Element)) return;
+    const control = event.target.closest('button,[role="button"],input[type="submit"],a');
+    if (!control) return;
+    const label = (control.getAttribute('aria-label') || control.innerText || control.textContent ||
+      (control instanceof HTMLInputElement ? control.value : '')).trim().replace(/\\s+/g, ' ').toLowerCase();
+    if (/^continue(?:\\b|$)/.test(label)) console.info('${AUTH_CONTINUE_CLICK_MARKER}');
+  }, true);
+})();`;
 
 function traceIds(args: unknown[]): string {
   return args.map(arg => typeof arg === 'number' ? String(arg)
@@ -182,6 +212,8 @@ export class CosBrowser {
   /** The session outlives a stop: its preload and listeners are installed once per process. */
   private configured: Session | null = null;
   private readonly listeners = new Set<() => void>();
+  /** Popups have their own stricter allowlist, which the shell guard must not pre-empt. */
+  private readonly authPopups = new WeakSet<WebContents>();
   private popup: BrowserWindow | null = null;
   private readonly favicons = new Map<number, string>();
   /** Worker lifecycle can race loadExtension(); replay statuses after the IPC link exists. */
@@ -239,6 +271,30 @@ export class CosBrowser {
    */
   browses(contents: WebContents): boolean {
     return this.configured !== null && contents.session === this.configured;
+  }
+
+  /**
+   * The shell normally blocks every navigation. Additional slot browsers receive only the
+   * HTTPS destinations on the exact ChatGPT/OpenAI login host family through that guard;
+   * ordinary hosts and non-HTTPS destinations remain blocked.
+   */
+  allowsSlotLoginNavigation(contents: WebContents, rawUrl: string, _redirect: boolean): boolean {
+    if (this.slot === 1 || !this.running() || !this.ses || contents.session !== this.ses) return false;
+    const parseHttps = (raw: string): URL | null => {
+      try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:' || url.username || url.password || url.port) return null;
+        return url;
+      } catch { return null; }
+    };
+    const destination = parseHttps(rawUrl);
+    if (!destination) return false;
+    return SLOT_LOGIN_HOSTS.has(destination.hostname);
+  }
+
+  /** This popup is admitted by `wireAuthPopup`, which applies its own HTTPS allowlist. */
+  usesSlotPopupNavigationGuard(contents: WebContents): boolean {
+    return this.slot !== 1 && this.running() && contents.session === this.ses && this.authPopups.has(contents);
   }
 
   /** Whether any CoS browser window is on screen. */
@@ -350,6 +406,30 @@ export class CosBrowser {
   }
 
   /** Setup's first step is done once ChatGPT has a session in this browser. */
+  /**
+   * ChatGPT refreshes its chunked session cookie routinely while signed in. Treating every refresh
+   * as a possible account switch wiped the slot claim proof every few seconds, so the slot's own
+   * extension was refused on its dedicated listener. Settle the jar first: only a sign-out (no
+   * session cookie left) ends the account receipt and the claim proof; a new sign-in then goes
+   * through the native account verification again before any plugin lease is honoured.
+   */
+  private sessionCookieCheck: NodeJS.Timeout | null = null;
+  private scheduleSessionCookieCheck(ses: Session): void {
+    if (this.sessionCookieCheck) clearTimeout(this.sessionCookieCheck);
+    const epoch = this.browserEpoch;
+    this.sessionCookieCheck = setTimeout(() => {
+      this.sessionCookieCheck = null;
+      void ses.cookies.get({ url: HOME_URL }).then(cookies => {
+        if (this.ses !== ses || epoch !== this.browserEpoch || this.slot === 1) return;
+        if (cookies.some(item => CHATGPT_SESSION_COOKIE.test(item.name))) return;
+        clearNativeSlotAccount(this.slot as 2 | 3);
+        suspendEmbeddedSlotClaimProof(this.slot);
+        this.toWorker('runtime.onStartup', []);
+      }).catch(() => undefined);
+    }, 1500);
+    this.sessionCookieCheck.unref?.();
+  }
+
   private async readSignIn(ses: Session): Promise<void> {
     if (this.importingSignIn) return;
     const epoch = this.browserEpoch;
@@ -416,39 +496,15 @@ export class CosBrowser {
       if (this.slot !== 1 && !allowed) logWarn(`cos browser: slot ${this.slot} permission check denied type=${permission} host=${safeHost(requestingOrigin)} reason=not-allowed`);
       return allowed;
     });
-    // Bounded diagnostics for isolated slots only.
-    // Electron 44.3 exposes subframes but no explicit serviceWorker resourceType;
-    // service-worker lifecycle is logged separately below. Never log URL paths,
-    // query, headers, cookies, upload data or response bodies.
-    if (this.slot !== 1) {
-      const filter = { urls: ['<all_urls>'] };
-      ses.webRequest.onBeforeRequest(filter, (details, callback) => {
-        logInfo(`cos browser: slot ${this.slot} request type=${details.resourceType} host=${safeHost(details.url)}`);
-        callback({});
-      });
-      ses.webRequest.onBeforeRedirect(filter, details => {
-        logInfo(`cos browser: slot ${this.slot} redirect type=${details.resourceType} status=${details.statusCode} from=${safeHost(details.url)} to=${safeHost(details.redirectURL)}`);
-      });
-      ses.webRequest.onCompleted(filter, details => {
-        logInfo(`cos browser: slot ${this.slot} response type=${details.resourceType} status=${details.statusCode} host=${safeHost(details.url)}`);
-      });
-      ses.webRequest.onErrorOccurred(filter, details => {
-        const reason = /^net::ERR_[A-Z_]+$/.test(details.error) ? details.error : 'request-failed';
-        logWarn(`cos browser: slot ${this.slot} request error type=${details.resourceType} host=${safeHost(details.url)} reason=${reason}`);
-      });
-    }
+    // Do not observe webRequest in isolated account sessions. An onBeforeRequest
+    // callback makes every page request wait on Electron's main process; the
+    // navigation events below provide the bounded sign-in diagnostics we need.
     ses.registerPreloadScript({ type: 'service-worker', filePath: path.join(this.assets.preloadDir, 'cos-browser-worker.js') });
     // Signing in or out of ChatGPT, read again from the jar rather than from the one event: the
     // session cookie comes in numbered chunks, and replacing one removes it before setting it.
     ses.cookies.on('changed', (_event, cookie) => {
       if (/(^|\.)chatgpt\.com$/.test(cookie.domain ?? '') && CHATGPT_SESSION_COOKIE.test(cookie.name)) {
-        if (this.slot !== 1) {
-          clearNativeSlotAccount(this.slot as 2 | 3);
-          // Even if a session cookie is replaced without a logged-out frame,
-          // old plugin leases cannot be reused by a potentially new account.
-          suspendEmbeddedSlotClaimProof(this.slot);
-          this.toWorker('runtime.onStartup', []);
-        }
+        if (this.slot !== 1) this.scheduleSessionCookieCheck(ses);
         void this.readSignIn(ses);
       }
     });
@@ -522,7 +578,8 @@ export class CosBrowser {
       } else {
         logInfo(`cos browser: slot ${this.slot} app.slotBinding accepted mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation} proof=issued`);
       }
-      return { ok: true, value: proof };
+      const bridgePort = this.slot === 1 ? null : getConfig().ui.slots?.[this.slot]?.bridgePort ?? null;
+      return { ok: true, value: { proof, bridgePort, slot: this.slot } };
     }
     // Every chrome.* IPC call is gated on the exact worker generation, not
     // just app.slotBinding. An old worker cannot create/close/move tabs after
@@ -578,8 +635,10 @@ export class CosBrowser {
    * Opens a URL the app chose. `reveal` is for an explicit user action such as "open this chat":
    * the window comes forward. Anything else opens in a background window that stays hidden.
    */
-  async open(url: string, options: { reveal: boolean }): Promise<void> {
+  async open(url: string, options: { reveal: boolean; stillAllowed?: () => boolean | Promise<boolean> }): Promise<void> {
     await this.start();
+    if (options.stillAllowed && !(await options.stillAllowed()))
+      throw new Error(mainText('The session browser slot is unavailable.'));
     if (options.reveal) {
       const existing = this.model.query({}).find(tab => tab.url === url || tab.pendingUrl === url);
       if (existing) {
@@ -879,6 +938,8 @@ export class CosBrowser {
 
   private wire(contents: WebContents): void {
     const id = contents.id;
+    const sessionOwner = contents.session === this.ses ? 'slot-session' : 'unexpected-session';
+    if (this.slot !== 1) logInfo(`cos browser: slot ${this.slot} navigation wired webContents=${id} partition=${this.partition} session=${sessionOwner}`);
     const externalSignIn = (event: Electron.Event & { isMainFrame?: boolean }, url: string) => {
       if (this.slot !== 1) return; // No cross-profile Google cookie import.
       if (event.isMainFrame === false || !isGoogleSignIn(url)) return;
@@ -888,14 +949,39 @@ export class CosBrowser {
     contents.on('will-navigate', externalSignIn);
     contents.on('will-redirect', externalSignIn);
     contents.on('did-start-navigation', details => {
+      if (this.slot !== 1 && isSlotLoginDiagnosticHost(details.url))
+        logInfo(`cos browser: slot ${this.slot} did-start-navigation webContents=${id} partition=${this.partition} host=${safeHost(details.url)} mainFrame=${details.isMainFrame} sameDocument=${details.isSameDocument}`);
       if (details.isMainFrame && !details.isSameDocument) this.model.navigationStarted(id, details.url);
     });
+    if (this.slot !== 1) {
+      contents.on('will-navigate', (event, url) => {
+        const prevented = Boolean((event as Electron.Event & { defaultPrevented?: boolean }).defaultPrevented);
+        logInfo(`cos browser: slot ${this.slot} will-navigate webContents=${id} partition=${this.partition} host=${safeHost(url)} path=${safePath(url)} prevented=${prevented}`);
+      });
+      contents.on('will-redirect', (event, url) => {
+        const prevented = Boolean((event as Electron.Event & { defaultPrevented?: boolean }).defaultPrevented);
+        logInfo(`cos browser: slot ${this.slot} will-redirect webContents=${id} partition=${this.partition} host=${safeHost(url)} path=${safePath(url)} prevented=${prevented}`);
+      });
+      contents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+        if (isMainFrame) logWarn(`cos browser: slot ${this.slot} did-fail-load webContents=${id} partition=${this.partition} host=${safeHost(validatedURL)} path=${safePath(validatedURL)} code=${errorCode} mainFrame=true`);
+      });
+      contents.on('dom-ready', () => {
+        if (!AUTH_HOSTS.has(safeHost(contents.getURL()))) return;
+        void contents.executeJavaScript(AUTH_CONTINUE_CLICK_PROBE).catch(() => {
+          logWarn(`cos browser: slot ${this.slot} auth Continue probe unavailable webContents=${id} partition=${this.partition}`);
+        });
+      });
+    }
     contents.on('did-navigate', (_event, url) => this.model.navigationCommitted(id, url));
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => { if (isMainFrame) this.model.sameDocumentNavigated(id, url); });
     contents.on('did-stop-loading', () => this.model.loadingStopped(id));
     contents.on('page-title-updated', (_event, title) => this.model.titleChanged(id, title));
     if (this.slot !== 1) contents.on('console-message', (_event, level, message, lineNumber) => {
-      if (level >= 2 && /auth\.openai\.com|accounts\.google\.com|turnstile|arkose|challenge|captcha/i.test(message))
+      if (message === AUTH_CONTINUE_CLICK_MARKER && AUTH_HOSTS.has(safeHost(contents.getURL()))) {
+        logInfo(`cos browser: slot ${this.slot} auth Continue clicked webContents=${id} partition=${this.partition} host=${safeHost(contents.getURL())}`);
+        return;
+      }
+      if (level >= 2 && isSlotLoginDiagnosticHost(contents.getURL()) && /turnstile|arkose|challenge|captcha/i.test(message))
         logWarn(`cos browser: slot ${this.slot} auth console level=${level} line=${lineNumber} ${message.slice(0, 240)}`);
     });
     contents.on('page-favicon-updated', (_event, favicons) => {
@@ -917,6 +1003,7 @@ export class CosBrowser {
     contents.setWindowOpenHandler(({ url }) => {
       if (this.slot === 1 && isGoogleSignIn(url)) this.googleSignIn(contents);
       else if (this.slot !== 1 && (opensInCosBrowser(url) || isGoogleSignIn(url))) {
+        if (isSlotLoginDiagnosticHost(url)) logInfo(`cos browser: slot ${this.slot} setWindowOpenHandler webContents=${id} partition=${this.partition} host=${safeHost(url)} action=allow-slot-popup`);
         // OAuth/challenge popups must remain real child windows: replacing window.open
         // with tabs.create loses window.opener and the provider's postMessage callback.
         // Electron inherits the opener's Session; pin it explicitly to this slot's jar.
@@ -930,9 +1017,16 @@ export class CosBrowser {
         const windowId = this.model.tab(id)?.windowId;
         if (windowId !== undefined) this.control.createTab(windowId, url, { active: true, openerTabId: id });
       } else if (this.slot === 1 && /^https?:/i.test(url)) void shell.openExternal(url);
+      if (this.slot !== 1 && isSlotLoginDiagnosticHost(url))
+        logInfo(`cos browser: slot ${this.slot} setWindowOpenHandler webContents=${id} partition=${this.partition} host=${safeHost(url)} action=${opensInCosBrowser(url) ? 'open-tab' : 'deny'}`);
       return { action: 'deny' };
     });
-    if (this.slot !== 1) contents.on('did-create-window', child => this.wireAuthPopup(child.webContents));
+    if (this.slot !== 1) contents.on('did-create-window', child => {
+      const childContents = child.webContents;
+      const childSession = childContents.session === this.ses ? 'slot-session' : 'unexpected-session';
+      logInfo(`cos browser: slot ${this.slot} popup-created opener=${id} webContents=${childContents.id} partition=${this.partition} session=${childSession}`);
+      this.wireAuthPopup(childContents);
+    });
     contents.debugger.on('message', (_event, method, params, sessionId) => {
       this.toWorker('debugger.onEvent', [{ tabId: id, ...(sessionId ? { sessionId } : {}) }, method, params]);
     });
@@ -1202,6 +1296,8 @@ export class CosBrowser {
 
   /** Every OAuth popup generation stays in this host's Session and HTTPS allowlist. */
   private wireAuthPopup(contents: WebContents): void {
+    const id = contents.id;
+    this.authPopups.add(contents);
     const allowed = (raw: string) => {
       if (this.slot === 1) return false;
       if (opensInCosBrowser(raw) || isGoogleSignIn(raw)) return true;
@@ -1214,14 +1310,36 @@ export class CosBrowser {
           url.hostname.endsWith('.arkoselabs.com');
       } catch { return false; }
     };
-    contents.setWindowOpenHandler(({ url }) => allowed(url)
-      ? { action: 'allow', overrideBrowserWindowOptions: {
+    contents.setWindowOpenHandler(({ url }) => {
+      const admitted = allowed(url);
+      if (isSlotLoginDiagnosticHost(url))
+        logInfo(`cos browser: slot ${this.slot} setWindowOpenHandler popup=${id} partition=${this.partition} host=${safeHost(url)} action=${admitted ? 'allow-slot-popup' : 'deny'}`);
+      return admitted ? { action: 'allow', overrideBrowserWindowOptions: {
           webPreferences: { session: this.ses!, contextIsolation: true, nodeIntegration: false, sandbox: true }
-        } }
-      : { action: 'deny' });
-    contents.on('will-navigate', (event, url) => { if (!allowed(url)) event.preventDefault(); });
-    contents.on('will-redirect', (event, url) => { if (!allowed(url)) event.preventDefault(); });
-    contents.on('did-create-window', child => this.wireAuthPopup(child.webContents));
+        } } : { action: 'deny' };
+    });
+    contents.on('will-navigate', (event, url) => {
+      const admitted = allowed(url);
+      if (!admitted) event.preventDefault();
+      logInfo(`cos browser: slot ${this.slot} popup-will-navigate webContents=${id} partition=${this.partition} host=${safeHost(url)} path=${safePath(url)} action=${admitted ? 'allow' : 'prevent'}`);
+    });
+    contents.on('will-redirect', (event, url) => {
+      const admitted = allowed(url);
+      if (!admitted) event.preventDefault();
+      logInfo(`cos browser: slot ${this.slot} popup-will-redirect webContents=${id} partition=${this.partition} host=${safeHost(url)} path=${safePath(url)} action=${admitted ? 'allow' : 'prevent'}`);
+    });
+    contents.on('did-start-navigation', details => {
+      if (isSlotLoginDiagnosticHost(details.url)) logInfo(`cos browser: slot ${this.slot} popup-did-start-navigation webContents=${id} partition=${this.partition} host=${safeHost(details.url)} mainFrame=${details.isMainFrame} sameDocument=${details.isSameDocument}`);
+    });
+    contents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame) logWarn(`cos browser: slot ${this.slot} popup-did-fail-load webContents=${id} partition=${this.partition} host=${safeHost(validatedURL)} path=${safePath(validatedURL)} code=${errorCode} mainFrame=true`);
+    });
+    contents.on('did-create-window', child => {
+      const childContents = child.webContents;
+      const childSession = childContents.session === this.ses ? 'slot-session' : 'unexpected-session';
+      logInfo(`cos browser: slot ${this.slot} popup-created opener=${id} webContents=${childContents.id} partition=${this.partition} session=${childSession}`);
+      this.wireAuthPopup(childContents);
+    });
   }
 
   private contentsOf(tabId: number): WebContents {

@@ -6,7 +6,7 @@ const state = vi.hoisted(() => ({
   claimLive: true,
   config: { ui: { slots: {
     2: { enabled: true, setupProfileId: 'setup-two', pluginPolicyEpoch: 3, vaultResetPending: false },
-    3: { enabled: false, setupProfileId: null, pluginPolicyEpoch: 0 }
+    3: { enabled: false, setupProfileId: null as string | null, pluginPolicyEpoch: 0, vaultResetPending: false }
   } } }
 }));
 
@@ -19,7 +19,7 @@ vi.mock('../src/main/markspanel-auth.js', () => ({
 vi.mock('../src/main/cos-browser/slot-connection.js', () => ({
   nativeEmbeddedSlotClaimProof: () => state.claimLive ? 'native-claim' : null,
   nativeEmbeddedSlotBinding: (slot: number, browserId: string | null) =>
-    slot === 2 && browserId === state.browserId ? {
+    (slot === 2 || slot === 3) && browserId === state.browserId ? {
       slot, browserId, bindingId: state.bindingId, bindingEpoch: state.bindingEpoch
     } : null
 }));
@@ -40,9 +40,17 @@ beforeEach(() => {
   state.config.ui.slots[2].setupProfileId = 'setup-two';
   state.config.ui.slots[2].pluginPolicyEpoch = 3;
   state.config.ui.slots[2].vaultResetPending = false;
+  state.config.ui.slots[3].enabled = false;
+  state.config.ui.slots[3].setupProfileId = null;
+  state.config.ui.slots[3].pluginPolicyEpoch = 0;
+  state.config.ui.slots[3].vaultResetPending = false;
   clearNativeSlotAccount(2);
+  clearNativeSlotAccount(3);
 });
-afterEach(() => { installEmbeddedSlotSignInProbe(2, null); clearNativeSlotAccount(2); });
+afterEach(() => {
+  installEmbeddedSlotSignInProbe(2, null); installEmbeddedSlotSignInProbe(3, null);
+  clearNativeSlotAccount(2); clearNativeSlotAccount(3);
+});
 
 it('requires the native partition sign-in observation, not a plugin call or browser label', async () => {
   expect(currentNativeSlotAccount(2)).toBeNull();
@@ -86,6 +94,19 @@ it('rejects account evidence from a different slot or unbound external browser',
   observeEmbeddedSlotSignIn(2, 'unbound-browser', true);
   expect(currentNativeSlotAccount(2)).toBeNull();
   observeEmbeddedSlotSignIn(3, state.browserId, true);
+  expect(currentNativeSlotAccount(3)).toBeNull();
+});
+
+it('issues Slot 3 account evidence only from its own enabled Setup and native partition binding', () => {
+  state.config.ui.slots[3].enabled = true;
+  state.config.ui.slots[3].setupProfileId = 'setup-three';
+  state.config.ui.slots[3].pluginPolicyEpoch = 8;
+  observeEmbeddedSlotSignIn(3, state.browserId, true);
+  expect(currentNativeSlotAccount(3)).toMatchObject({ slot: 3, setupProfileId: 'setup-three',
+    browserId: state.browserId, bindingId: state.bindingId, bindingEpoch: state.bindingEpoch });
+  expect(currentNativeSlotSignInState(3)).toBe(true);
+  expect(currentNativeSlotAccount(2)).toBeNull();
+  state.config.ui.slots[3].setupProfileId = 'changed-owner';
   expect(currentNativeSlotAccount(3)).toBeNull();
 });
 

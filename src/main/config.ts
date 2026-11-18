@@ -54,6 +54,7 @@ import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HA
 import { logError, logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
 import { RESERVED_ROOT_NAMES } from './sandbox.js';
+import { defaultSecondarySlotPorts } from './slot-ports.js';
 import { capabilitiesForPlatform } from './platform.js';
 import {
   MAX_COMMAND_ALLOWLIST_RULES,
@@ -70,6 +71,8 @@ const slotConfigSchema = z.object({
   browser: z.enum(CHAT_BROWSERS),
   profileId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9._:-]+$/).optional(),
   setupProfileId: z.string().min(1).max(64).optional(),
+  bridgePort: z.number().int().min(1024).max(65535).optional(),
+  mcpPort: z.number().int().min(1024).max(65535).optional(),
   allowedPlugins: z.array(z.string().min(1).max(80)).max(24).optional(),
   pluginPolicyEpoch: z.number().int().nonnegative().optional(),
   vaultResetPending: z.boolean().optional(),
@@ -98,9 +101,9 @@ function defaultSlots(legacy: Pick<Config['ui'], 'chatBrowser' | 'tabsToKeepOpen
       tabsToKeepOpen: legacy.tabsToKeepOpen ?? null,
       closeIdleTabsMinutes: legacy.closeIdleTabsMinutes === undefined ? 30 : legacy.closeIdleTabsMinutes,
       historyReadBudgetPerMinute: 6 },
-    2: { slot: 2, enabled: false, label: 'Slot 2', browser: 'chrome', tabsToKeepOpen: null,
+    2: { slot: 2, enabled: false, label: 'Slot 2', browser: 'chrome', ...defaultSecondarySlotPorts(2), tabsToKeepOpen: null,
       closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 },
-    3: { slot: 3, enabled: false, label: 'Slot 3', browser: 'chrome', tabsToKeepOpen: null,
+    3: { slot: 3, enabled: false, label: 'Slot 3', browser: 'chrome', ...defaultSecondarySlotPorts(3), tabsToKeepOpen: null,
       closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 }
   };
 }
@@ -470,6 +473,7 @@ const configSchema = z.object({
       return undefined;
     }),
     linuxDesktopEnabled: z.boolean().optional().default(false).catch(false),
+    linuxAllowedMonitors: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)).max(16).optional().catch(undefined),
     developerMode: z.boolean().optional(),
     playfulStatus: z.boolean().optional(),
     playfulContinue: z.boolean().optional(),

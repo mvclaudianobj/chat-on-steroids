@@ -15,10 +15,15 @@ const testState = vi.hoisted(() => ({
   ,controlMode: 'safe' as 'safe' | 'complete' | null, spawn: vi.fn(),
   capture: null as { width: number; height: number; nativeWidth: number; nativeHeight: number; data: string } | null,
   physicalAct: vi.fn(), actionController: null as AbortController | null, session: 'wayland' as 'x11' | 'wayland', generation: 5,
-  opened: vi.fn(), captureCallback: vi.fn()
+monitors: [
+    { id: 'DP-1', name: 'DP-1', width: 200, height: 100, x: 0, y: 0, primary: true },
+    { id: 'HDMI-1', name: 'HDMI-1', width: 200, height: 100, x: 200, y: 0, primary: false }
+  ], monitorCaptureIds: [] as string[], topologyFingerprint: '[ ["DP-1",0,0,200,100,true],["HDMI-1",200,0,200,100,false] ]'.replaceAll(' ', ''),
+  chatMonitorIds: ['DP-1'] as string[], globalMonitorIds: undefined as string[] | undefined,
+  opened: vi.fn(), captureCallback: vi.fn(), placement: vi.fn()
 }));
 vi.mock('../src/main/config.js', () => ({
-  getConfig: () => ({ ui: { linuxDesktopEnabled: testState.enabled, desktopUnattributed: testState.allowedUnknown },
+  getConfig: () => ({ ui: { linuxDesktopEnabled: testState.enabled, desktopUnattributed: testState.allowedUnknown, linuxAllowedMonitors: testState.globalMonitorIds },
     readOnly: testState.readOnly, capabilities: { screen: testState.screen, control: testState.control, clipboardWrite: testState.clipboardWrite } }),
   effectiveCapabilities: () => ({ screen: testState.screen, control: testState.control && !testState.readOnly, clipboardWrite: testState.clipboardWrite })
 }));
@@ -33,7 +38,7 @@ vi.mock('../src/main/computer/linux-agent-desktop.js', () => ({
   checkLinuxDesktopVersion: (...args: unknown[]) => testState.version(...args)
 }));
 vi.mock('../src/main/computer/control-session.js', () => ({
-  currentComputerControl: async () => testState.controlMode ? { mode: testState.controlMode, generation: testState.generation } : null,
+  currentComputerControl: async () => testState.controlMode ? { mode: testState.controlMode, generation: testState.generation, monitorIds: testState.chatMonitorIds } : null,
   computerWindowAllowed: () => true,
   recordComputerWindowOpened: (...args: unknown[]) => { testState.opened(...args); return true; },
   beginComputerAction: () => { const controller = new AbortController(); testState.actionController = controller;
@@ -43,15 +48,25 @@ vi.mock('../src/main/computer/control-session.js', () => ({
 vi.mock('../src/main/computer/linux-native.js', () => ({
   linuxAct: (...args: unknown[]) => testState.physicalAct(...args),
   linuxCapture: async () => { testState.captureCallback(); return testState.capture; },
+  linuxDimensions: async () => ({ width: 400, height: 100 }),
+  linuxPlaceAndMaximizeWindow: (...args: unknown[]) => testState.placement(...args),
+  linuxMonitors: async () => testState.monitors,
+  linuxCaptureMonitor: async (id: string) => {
+    testState.captureCallback();
+    testState.monitorCaptureIds.push(id);
+    const monitor = testState.monitors.find(item => item.id === id)!;
+    return { monitor, topologyFingerprint: testState.topologyFingerprint, data: testState.capture?.data ?? '' };
+  },
   linuxSession: () => testState.session
 }));
+vi.mock('../src/main/computer/linux-availability.js', () => ({ linuxSession: () => testState.session }));
 vi.mock('node:child_process', () => ({ spawn: (...args: unknown[]) => testState.spawn(...args) }));
 vi.mock('../src/main/mcp/kernel.js', () => ({
   fail: (text: string) => ({ isError: true, content: [{ type: 'text', text }] })
 }));
 import { registerLinuxDesktopTools } from '../src/main/mcp/tools-desktop-linux-readonly.js';
 
-const window = { id: 'w-1.3-test', app_name: 'test-gtk', pid: 304, process_instance: 'boot:4', title: 'Test', x: 10, y: 20, width: 50, height: 40 };
+const window = { id: 'w-1.42-org-a11y-atspi-accessible-1', app_name: 'test-gtk', pid: 304, process_instance: 'boot:4', title: 'Test', x: 10, y: 20, width: 50, height: 40 };
 const browser = { ...window, id: 'w-browser', app_name: 'chrome' };
 function handlers() {
   const entries = new Map<string, (args: any) => Promise<any>>();
@@ -85,7 +100,16 @@ beforeEach(() => {
   testState.capture = null; testState.physicalAct.mockReset(); testState.actionController = null;
   testState.captureCallback.mockReset();
   testState.session = 'wayland';
+  testState.monitors = [
+    { id: 'DP-1', name: 'DP-1', width: 200, height: 100, x: 0, y: 0, primary: true },
+    { id: 'HDMI-1', name: 'HDMI-1', width: 200, height: 100, x: 200, y: 0, primary: false }
+  ];
+  testState.topologyFingerprint = '[["DP-1",0,0,200,100,true],["HDMI-1",200,0,200,100,false]]';
+  testState.chatMonitorIds = ['DP-1']; testState.monitorCaptureIds = [];
+  testState.globalMonitorIds = undefined;
   testState.generation = 5; testState.opened.mockReset();
+  testState.placement.mockReset(); testState.placement.mockResolvedValue({ ok: true, reason: 'PLACED_AND_MAXIMIZED',
+    bounds: { pid: window.pid, x: 0, y: 0, width: 200, height: 100 }, outerBounds: { x: 0, y: 0, width: 200, height: 100 } });
   testState.physicalAct.mockResolvedValue({ receipts: [{ index: 0, type: 'click', outcome: 'delivered' }] });
 });
 
@@ -126,6 +150,26 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
     expect(testState.physicalAct.mock.calls[0]![0]).toEqual([{ type: 'click', x: 12, y: 23 }]);
     expect(testState.physicalAct.mock.calls[0]![1].signal).toBeInstanceOf(AbortSignal);
     expect(testState.physicalAct.mock.calls[0]![1].authorize).toBeTypeOf('function');
+    expect(testState.physicalAct.mock.calls[0]![1]).toMatchObject({ allowedMonitorIds: ['DP-1'],
+      expectedTopologyFingerprint: testState.topologyFingerprint, expectedWindow: { id: window.id, pid: window.pid,
+        x: window.x, y: window.y, width: window.width, height: window.height } });
+    expect(testState.monitorCaptureIds).toEqual(['DP-1', 'DP-1']);
+  });
+  it('binds physical keyboard input to the exact observed X11 window id', async () => {
+    const { observe, act } = handlers();
+    testState.session = 'x11';
+    const png = await sharp({ create: { width: 200, height: 100, channels: 4, background: '#ffffff' } }).png().toBuffer();
+    testState.capture = { width: 200, height: 100, nativeWidth: 200, nativeHeight: 100, data: png.toString('base64') };
+    testState.backend.mockImplementation(async ({ kind }: { kind: string }) => kind === 'windows'
+      ? good('list-windows', [window]) : good(kind, {}));
+    const observed = await observe({ what: 'screenshot', display: 0, window_id: window.id });
+    const frame = JSON.parse(observed.content[0].text);
+    const result = await act({ action: 'physical', frame_id: frame.frame_id, window_id: window.id,
+      input: { type: 'keypress', keys: ['ctrl', 's'] } });
+    expect(result.structuredContent?.value).toMatchObject({ receipts: [{ outcome: 'delivered', type: 'keypress' }] });
+    expect(testState.physicalAct).toHaveBeenCalledWith([{ type: 'keypress', keys: ['ctrl', 's'] }],
+      expect.objectContaining({ expectedWindow: { id: window.id, pid: window.pid, x: window.x, y: window.y,
+        width: window.width, height: window.height } }));
   });
   it('executes a bounded physical sequence with a new frame and screenshot after each action', async () => {
     const { observe, act } = handlers();
@@ -149,6 +193,16 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
     expect(testState.physicalAct).toHaveBeenCalledTimes(2);
     expect(testState.physicalAct.mock.calls[0]![0][0]).toMatchObject({ type: 'brush_stroke', path: [{ x: 15, y: 25 }, { x: 30, y: 32 }, { x: 45, y: 25 }] });
     expect(testState.physicalAct.mock.calls[1]![0][0]).toMatchObject({ type: 'click', x: 50, y: 50 });
+    for (const [, options] of testState.physicalAct.mock.calls) {
+      expect(options).toMatchObject({ allowedMonitorIds: ['DP-1'], expectedTopologyFingerprint: testState.topologyFingerprint });
+    }
+    expect(testState.monitorCaptureIds).toEqual(['DP-1', 'DP-1', 'DP-1']);
+    const frameMetadata = result.content.filter((part: any) => part.type === 'text').slice(1)
+      .map((part: any) => JSON.parse(part.text));
+    expect(frameMetadata).toEqual(expect.arrayContaining([
+      expect.objectContaining({ monitor_ids: ['DP-1'], topology_fingerprint: testState.topologyFingerprint }),
+      expect.objectContaining({ monitor_ids: ['DP-1'], topology_fingerprint: testState.topologyFingerprint })
+    ]));
     expect(result.structuredContent.value.instruction).toContain('Compare each image');
   });
   it('refuses XTest dispatch when the observed window moves or resizes before input', async () => {
@@ -372,7 +426,7 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
       ? good('list-windows', [{ ...window, x: 180, y: 20, width: 50, height: 40 }]) : good(kind, {}));
     const result = await observe({ what: 'screenshot', display: 0, window_id: window.id });
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('WINDOW_BOUNDS_INVALID');
+    expect(result.content[0].text).toContain('WINDOW_OUTSIDE_AUTHORIZED_MONITORS');
     expect(result.content.every((part: { type: string }) => part.type !== 'image')).toBe(true);
   });
   it('smoke: permission off refuses, then /controlar-maquina enables observe and physical act for its GIMP window', async () => {
@@ -818,11 +872,65 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
       .toMatchObject({ outcome: 'refused', reason: 'STALE_OR_FOREIGN_REF' });
     expect(testState.backend.mock.calls.filter(([arg]) => arg.kind === 'click')).toHaveLength(before);
   });
-  it('opens a new application without a shell and records only its uniquely observed window as Safe-owned', async () => {
+  it.each(['safe', 'complete'] as const)('%s mode places and maximizes a delayed application window on the authorized monitor, then returns its fresh frame', async mode => {
     const { open } = handlers();
+    testState.session = 'x11';
+    testState.controlMode = mode;
+    testState.capture = { width: 200, height: 100, nativeWidth: 200, nativeHeight: 100,
+      data: (await sharp({ create: { width: 200, height: 100, channels: 4, background: '#123456' } }).png().toBuffer()).toString('base64') };
     const child = new EventEmitter() as EventEmitter & { unref: () => void; pid: number };
     child.unref = vi.fn();
     child.pid = 4242;
+    testState.spawn.mockImplementation(() => { queueMicrotask(() => child.emit('spawn')); return child; });
+    let inventories = 0;
+    let geometryPlaced = false;
+    testState.backend.mockImplementation(async ({ kind }: { kind: string }) => {
+      if (kind !== 'windows') return good(kind, {});
+      inventories++;
+      if (inventories < 5) return good('list-windows', []);
+      const candidate = { ...window, pid: child.pid, app_name: 'gimp',
+        ...(geometryPlaced ? { x: 0, y: 0, width: 200, height: 100 } : {}) };
+      return good('list-windows', [candidate]);
+    });
+    testState.placement.mockImplementation(async (target: { pid: number; x: number }) => {
+      expect(target).toMatchObject({ pid: child.pid, x: 10 });
+      geometryPlaced = true;
+      return { ok: true, reason: 'PLACED_AND_MAXIMIZED', bounds: { pid: child.pid, x: 0, y: 0, width: 200, height: 100 },
+        outerBounds: { x: 0, y: 0, width: 200, height: 100 } };
+    });
+    const result = await open({ appId: 'org.gimp.GIMP' });
+    expect(testState.spawn).toHaveBeenCalledWith(mode === 'safe' ? 'gimp' : 'gtk-launch',
+      mode === 'safe' ? ['--new-instance'] : ['org.gimp.GIMP'],
+      { shell: false, detached: true, stdio: 'ignore' });
+    expect(result.structuredContent?.value).toMatchObject({ outcome: 'delivered', reason: 'APP_WINDOW_OPENED' });
+    expect(result.structuredContent?.value).toMatchObject({ data: { frame_id: expect.any(Number), screenOrigin: { x: 0, y: 0 } } });
+    expect(result.content.some((item: { type?: string }) => item.type === 'image')).toBe(true);
+    expect(testState.placement).toHaveBeenCalledWith(expect.objectContaining({ pid: child.pid, x: 10 }),
+      expect.objectContaining({ id: 'DP-1', x: 0, y: 0, width: 200, height: 100 }), expect.any(AbortSignal));
+    expect(inventories).toBe(8);
+    if (mode === 'safe') expect(testState.opened).toHaveBeenCalledTimes(1);
+    else expect(testState.opened).not.toHaveBeenCalled();
+    expect(logInfo).toHaveBeenCalledWith(expect.stringMatching(/linux desktop action: tool=linux_open type=open window=[a-f0-9]{12} result=delivered reason=APP_WINDOW_OPENED/));
+  });
+  it('refuses to launch an app when the current session cannot place a window on an authorized X11 monitor', async () => {
+    const { open } = handlers();
+    testState.session = 'wayland';
+    const result = await open({ appId: 'org.gimp.GIMP' });
+    expect(result.structuredContent?.value).toMatchObject({ outcome: 'refused', reason: 'APP_WINDOW_PLACEMENT_REQUIRES_X11' });
+    expect(testState.spawn).not.toHaveBeenCalled();
+  });
+  it('requires live Screen permission before linux_open can capture and return the post-maximize frame', async () => {
+    const { open } = handlers();
+    testState.session = 'x11'; testState.screen = false;
+    const result = await open({ appId: 'org.gimp.GIMP' });
+    expect(result.structuredContent?.value).toMatchObject({ outcome: 'refused', reason: 'DESKTOP_SCREEN_PERMISSION_REQUIRED' });
+    expect(testState.spawn).not.toHaveBeenCalled();
+  });
+  it('never reports delivered or records Safe ownership when placement cannot be proven', async () => {
+    const { open } = handlers();
+    testState.session = 'x11';
+    const child = new EventEmitter() as EventEmitter & { unref: () => void; pid: number };
+    child.unref = vi.fn(); child.pid = 4242;
     testState.spawn.mockImplementation(() => { queueMicrotask(() => child.emit('spawn')); return child; });
     let inventories = 0;
     testState.backend.mockImplementation(async ({ kind }: { kind: string }) => {
@@ -830,14 +938,17 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
       inventories++;
       return good('list-windows', inventories === 1 ? [] : [{ ...window, pid: child.pid, app_name: 'gimp' }]);
     });
+    testState.placement.mockResolvedValue({ ok: true, reason: 'PLACED_AND_MAXIMIZED',
+      bounds: { pid: child.pid, x: 0, y: 0, width: 200, height: 100 },
+      outerBounds: { x: 200, y: 0, width: 200, height: 100 } });
     const result = await open({ appId: 'org.gimp.GIMP' });
-    expect(testState.spawn).toHaveBeenCalledWith('gimp', [],
-      { shell: false, detached: true, stdio: 'ignore' });
-    expect(result.structuredContent?.value).toMatchObject({ outcome: 'delivered', reason: 'APP_WINDOW_OPENED' });
-    expect(logInfo).toHaveBeenCalledWith(expect.stringMatching(/linux desktop action: tool=linux_open type=open window=[a-f0-9]{12} result=delivered reason=APP_WINDOW_OPENED/));
+    expect(result.structuredContent?.value).toMatchObject({ outcome: 'unknown', reason: 'APP_WINDOW_PLACEMENT_UNCONFIRMED' });
+    expect(testState.opened).not.toHaveBeenCalled();
+    expect(result.content.some((item: { type?: string }) => item.type === 'image')).toBe(false);
   });
   it('does not register a window as Safe-owned when the mode generation changes during app launch', async () => {
     const { open } = handlers();
+    testState.session = 'x11';
     const child = new EventEmitter() as EventEmitter & { unref: () => void; pid: number };
     child.unref = vi.fn(); child.pid = 4242;
     testState.spawn.mockImplementation(() => child);
@@ -851,6 +962,24 @@ describe.runIf(process.platform === 'linux')('native Linux connector authorizati
     expect(result.structuredContent?.value).toMatchObject({ outcome: 'unknown', reason: 'CONTROL_REVOKED_DURING_LAUNCH' });
     expect(testState.opened).not.toHaveBeenCalled();
     expect(testState.backend.mock.calls.filter(([arg]) => arg.kind === 'windows')).toHaveLength(1);
+  });
+  it('does not register a delayed window when control changes during window discovery', async () => {
+    const { open } = handlers();
+    testState.session = 'x11';
+    const child = new EventEmitter() as EventEmitter & { unref: () => void; pid: number };
+    child.unref = vi.fn(); child.pid = 4242;
+    testState.spawn.mockImplementation(() => { queueMicrotask(() => child.emit('spawn')); return child; });
+    let inventories = 0;
+    testState.backend.mockImplementation(async ({ kind }: { kind: string }) => {
+      if (kind !== 'windows') return good(kind, {});
+      inventories++;
+      if (inventories === 2) testState.generation = 6; // Revoked while awaiting discovery.
+      return good('list-windows', inventories < 3 ? [] : [{ ...window, pid: child.pid, app_name: 'gimp' }]);
+    });
+    const result = await open({ appId: 'org.gimp.GIMP' });
+    expect(result.structuredContent?.value).toMatchObject({ outcome: 'unknown', reason: 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY' });
+    expect(testState.opened).not.toHaveBeenCalled();
+    expect(inventories).toBe(2);
   });
 });
 

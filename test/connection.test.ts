@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => {
     readOnly: true,
     capabilities: caps,
     tunnel: { kind: 'cloudflared', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '', binaryPath: '' },
-    ui: { privacyScreenshots: false },
+    ui: { privacyScreenshots: false, autoConnect: false as boolean },
     sessions: { record: false },
     multiAgent: { enabled: false },
     mcp: { instructions: '', persistentUrls: false }
@@ -46,6 +46,12 @@ const mocks = vi.hoisted(() => {
     tunnelStop: vi.fn(async (): Promise<void> => undefined),
     secretGate: null as Promise<void> | null,
     secretReached: vi.fn(),
+    keyringPending: false,
+    secretRevision: 0,
+    secretsRestoredListeners: new Set<() => void>(),
+    slotSignature: 'stable-secondary-slots',
+    secondaryActive: false,
+    configuredSlots: new Set<number>([2]),
     secondaryStart: vi.fn(async (_slot: number) => undefined),
     secondaryStop: vi.fn(async (_slot: number) => undefined),
     secondaryRetire: vi.fn(),
@@ -59,9 +65,9 @@ vi.mock('../src/main/slot-runtime.js', () => ({
   startIsolatedSecondarySlot: (slot: number) => mocks.secondaryStart(slot),
   stopIsolatedSecondarySlot: (slot: number) => mocks.secondaryStop(slot),
   retireSecondarySlotRoute: (slot: number) => mocks.secondaryRetire(slot),
-  isolatedSecondarySlotActive: () => false,
-  secondarySlotConfigured: () => true,
-  secondarySlotRouteSignature: () => 'stable-secondary-slots',
+  isolatedSecondarySlotActive: () => mocks.secondaryActive,
+  secondarySlotConfigured: (slot: number) => mocks.configuredSlots.has(slot),
+  secondarySlotRouteSignature: () => mocks.slotSignature,
   getSecondarySlotConnectionState: (slot: number) => ({ slot, tunnels: { core: { state: 'connected' } } }),
   testSecondarySlot: (slot: number) => ({ slot, tunnels: { core: { state: 'connected' } } }),
   onSlotRuntimeChanged: () => () => undefined
@@ -104,6 +110,12 @@ vi.mock('../src/main/mcp/persistent-paths.js', () => ({
   forgetSurfaceTokens: vi.fn(async () => undefined)
 }));
 vi.mock('../src/main/secrets.js', () => ({
+  onStoredSecretsRestored: (listener: () => void) => {
+    mocks.secretsRestoredListeners.add(listener);
+    return () => mocks.secretsRestoredListeners.delete(listener);
+  },
+  storedSecretsKeyringPending: () => mocks.keyringPending,
+  secretsRevision: () => mocks.secretRevision,
   getSecret: vi.fn(async () => {
     mocks.secretReached();
     if (mocks.secretGate) await mocks.secretGate;
@@ -152,6 +164,13 @@ describe('connection surface state', () => {
     mocks.tunnelStop.mockClear();
     mocks.secretReached.mockClear();
     mocks.secretGate = null;
+    mocks.keyringPending = false;
+    mocks.secretRevision = 0;
+    mocks.secretsRestoredListeners.clear();
+    mocks.slotSignature = 'stable-secondary-slots';
+    mocks.secondaryActive = false;
+    mocks.configuredSlots = new Set([2]);
+    mocks.config.ui.autoConnect = false;
     mocks.secondaryStart.mockClear();
     mocks.secondaryStop.mockClear();
     mocks.secondaryRetire.mockClear();
@@ -202,6 +221,52 @@ describe('connection surface state', () => {
     expect(mocks.secondaryStart).toHaveBeenCalledExactlyOnceWith(2);
     await connection.disconnectSlot(2);
     expect(mocks.secondaryStop).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it('retries an explicitly requested slot after its keyring becomes available', async () => {
+    mocks.secondaryStart.mockImplementationOnce(async () => {
+      mocks.keyringPending = true;
+      throw new Error('slot key unavailable while keyring starts');
+    });
+    const connection = await import('../src/main/connection.js');
+    await expect(connection.connectSlot(2)).rejects.toThrow(/keyring starts/);
+    expect(mocks.secondaryStart).toHaveBeenCalledTimes(1);
+
+    mocks.keyringPending = false;
+    mocks.secretRevision += 1;
+    for (const listener of mocks.secretsRestoredListeners) listener();
+    await vi.waitFor(() => expect(mocks.secondaryStart).toHaveBeenCalledTimes(2));
+  });
+
+  it('retries an auto-connect slot after keyring restoration, but a later disconnect cancels that retry', async () => {
+    mocks.config.ui.autoConnect = true;
+    mocks.secondaryStart.mockImplementationOnce(async () => {
+      mocks.keyringPending = true;
+      throw new Error('slot key unavailable while keyring starts');
+    });
+    const connection = await import('../src/main/connection.js');
+    connection.refreshSecondarySlotSettings();
+    await vi.waitFor(() => expect(mocks.secondaryStart).toHaveBeenCalledTimes(1));
+
+    // A slot identity change makes the scheduled restore retry stale.
+    mocks.keyringPending = false;
+    mocks.secretRevision += 1;
+    for (const listener of mocks.secretsRestoredListeners) listener();
+    mocks.slotSignature = 'replacement-profile';
+    await connection.disconnectSlot(2);
+    await Promise.resolve();
+    expect(mocks.secondaryStart).toHaveBeenCalledTimes(1);
+    expect(mocks.secondaryStop).toHaveBeenCalledOnce();
+  });
+
+  it('restarts an active slot lifetime when its setup owner changes', async () => {
+    const connection = await import('../src/main/connection.js');
+    mocks.secondaryActive = true;
+    mocks.slotSignature = 'replacement-profile';
+    await connection.refreshSecondarySlotSettings(2);
+    expect(mocks.secondaryRetire).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.secondaryStop).toHaveBeenCalledExactlyOnceWith(2);
+    expect(mocks.secondaryStart).toHaveBeenCalledExactlyOnceWith(2);
   });
 
   it('connects and disconnects Slot 2 while Slot 1 startup is still awaiting a key', async () => {

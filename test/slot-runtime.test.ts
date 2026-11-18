@@ -8,13 +8,14 @@ const fixtures = vi.hoisted(() => ({
   vaultGeneration: 0,
   authEpoch: 1,
   blocked: false,
-  account: null as null | { slot: 2; setupProfileId: string; browserId: string; bindingId: string;
+  account: null as null | { slot: 2 | 3; setupProfileId: string; browserId: string; bindingId: string;
     bindingEpoch: number; identity: string; verifiedAt: number; expiresAt: number },
   plugin: null as null | { state: 'verified'; identity: string; bindingEpoch: number;
     verifiedAt: number; expiresAt: number },
   witness: null as null | { browserId: string; bindingId: string; bindingEpoch: number;
-    setupProfileId: string; endpoint: string; identity: string },
+    setupProfileId: string; endpoint: string; identity: string; verifiedAt: number; expiresAt: number },
   accountProbes: vi.fn(async (_slot: number) => undefined),
+  witnessListener: null as null | ((slot: 2 | 3) => void),
   listenersStarted: [] as Array<{ dedicatedSlot?: number; additionalSlots?: Array<{ slot: number }> }>,
   listenersStopped: 0,
   listenerStopGate: null as Promise<void> | null,
@@ -30,7 +31,16 @@ const fixtures = vi.hoisted(() => ({
   getSecret: vi.fn(async (_key: string) => 'slot-two-only-secret' as string | null)
 }));
 vi.mock('../src/main/config.js', () => ({
-  getConfig: () => fixtures.config, effectiveCapabilities: () => ({})
+  getConfig: () => fixtures.config, effectiveCapabilities: () => ({}),
+  // Dedicated Slot ports are persisted on first start; apply the update to the fixture config.
+  updateConfig: async (fn: (latest: any) => any) => { fixtures.config = fn(fixtures.config); }
+}));
+// The dedicated per-slot Browser Bridge socket has its own tests (bridge.test.ts); here it is a
+// stand-in so Slot 2/3 lifetimes are exercised without the shared bridge process.
+vi.mock('../src/main/bridge.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/main/bridge.js')>()),
+  startSecondarySlotBridge: async (_slot: 2 | 3, candidates: readonly number[]) => candidates[0] ?? 48760,
+  stopSecondarySlotBridge: async () => undefined
 }));
 vi.mock('../src/main/secrets.js', () => ({
   getSecret: (key: string) => fixtures.getSecret(key)
@@ -48,7 +58,11 @@ vi.mock('../src/main/slot-native-account.js', () => ({
   probeNativeSlotAccount: (slot: number) => fixtures.accountProbes(slot)
 }));
 vi.mock('../src/main/mcp/plugin-native-authority.js', () => ({
-  nativePluginWitnessForSlot: () => fixtures.witness
+  nativePluginWitnessForSlot: () => fixtures.witness,
+  onNativePluginWitnessChanged: (listener: (slot: 2 | 3) => void) => {
+    fixtures.witnessListener = listener;
+    return () => { if (fixtures.witnessListener === listener) fixtures.witnessListener = null; };
+  }
 }));
 vi.mock('../src/main/plugins/manager.js', () => ({
   pluginManager: {
@@ -65,11 +79,12 @@ vi.mock('../src/main/mcp/server.js', () => ({
     fixtures.listenersStarted.push(options);
     fixtures.listenerStartReached();
     if (fixtures.listenerStartGate) await fixtures.listenerStartGate;
+    const slot = options.dedicatedSlot ?? 2;
     return {
-      slotUrls: { 2: {
-        core: 'http://127.0.0.1:1234/mcp/slot-2/core/token-2',
-        desktop: 'http://127.0.0.1:1234/mcp/slot-2/desktop/token-2-desktop',
-        plugins: 'http://127.0.0.1:1234/mcp/slot-2/plugins/token-2-plugins'
+      slotUrls: { [slot]: {
+        core: `http://127.0.0.1:1234/mcp/slot-${slot}/core/token-${slot}`,
+        desktop: `http://127.0.0.1:1234/mcp/slot-${slot}/desktop/token-${slot}-desktop`,
+        plugins: `http://127.0.0.1:1234/mcp/slot-${slot}/plugins/token-${slot}-plugins`
       } },
       probeHeaders: { 'x-slot-probe': 'native' },
       stop: async () => {
@@ -108,6 +123,11 @@ const endpoint = { slotUrls: {
     desktop: 'http://127.0.0.1:1234/mcp/slot-2/desktop/token-2-desktop',
     plugins: 'http://127.0.0.1:1234/mcp/slot-2/plugins/token-2-plugins' }
 } } as unknown as McpEndpoint;
+const endpointFor = (slot: 2 | 3): McpEndpoint => ({ slotUrls: { [slot]: {
+  core: `http://127.0.0.1:1234/mcp/slot-${slot}/core/token-${slot}`,
+  desktop: `http://127.0.0.1:1234/mcp/slot-${slot}/desktop/token-${slot}-desktop`,
+  plugins: `http://127.0.0.1:1234/mcp/slot-${slot}/plugins/token-${slot}-plugins`
+} } } as unknown as McpEndpoint);
 
 beforeEach(() => {
   fixtures.config = {
@@ -169,12 +189,26 @@ it('starts Slot 2 on an independent listener even without a Slot 1 connection', 
   expect(fixtures.stops).toEqual(['slot 2 core', 'slot 2 desktop', 'slot 2 plugins']);
 });
 
+it('reuses the same slot-owned key for a new lifetime after disconnect and reconnect', async () => {
+  await startIsolatedSecondarySlot(2);
+  await stopIsolatedSecondarySlot(2);
+  await startIsolatedSecondarySlot(2);
+
+  expect(fixtures.getSecret).toHaveBeenNthCalledWith(1,
+    'slots/2/profiles/secondary/setup/openai-api-key');
+  expect(fixtures.getSecret).toHaveBeenNthCalledWith(2,
+    'slots/2/profiles/secondary/setup/openai-api-key');
+  expect(fixtures.starts.filter(row => row.label === 'slot 2 core').map(row => row.apiKey))
+    .toEqual(['slot-two-only-secret', 'slot-two-only-secret']);
+});
+
 it('testSlot is Ready only after independent native login AND successful scoped plugin evidence', async () => {
   await startIsolatedSecondarySlot(2);
   expect((await testSecondarySlot(2)).lastTest?.ok).toBe(false);
   const now = Date.now();
   fixtures.witness = { browserId: 'browser2', bindingId: 'binding2', bindingEpoch: 7,
-    setupProfileId: 'secondary', endpoint: 'endpoint2', identity: 'plugin-identity' };
+    setupProfileId: 'secondary', endpoint: 'endpoint2', identity: 'plugin-identity',
+    verifiedAt: now, expiresAt: now + 60_000 };
   fixtures.plugin = { state: 'verified', identity: 'plugin-identity', bindingEpoch: 7,
     verifiedAt: now, expiresAt: now + 60_000 };
   expect((await testSecondarySlot(2)).lastTest?.ok).toBe(false);
@@ -196,6 +230,39 @@ it('testSlot is Ready only after independent native login AND successful scoped 
   fixtures.witness.browserId = 'browser2';
   fixtures.account.expiresAt = now - 1;
   expect((await testSecondarySlot(2)).lastTest?.ok).toBe(false);
+});
+
+it('uses a fresh attributed Plugins ingress as plugin proof alongside the independent native account receipt', async () => {
+  await startIsolatedSecondarySlot(2);
+  const now = Date.now();
+  fixtures.witness = { browserId: 'browser2', bindingId: 'binding2', bindingEpoch: 7,
+    setupProfileId: 'secondary', endpoint: 'endpoint2', identity: 'attributed-plugin-ingress',
+    verifiedAt: now, expiresAt: now + 60_000 };
+  fixtures.account = { slot: 2, browserId: 'browser2', bindingId: 'binding2',
+    bindingEpoch: 7, setupProfileId: 'secondary', identity: 'native-signin-identity',
+    verifiedAt: now, expiresAt: now + 60_000 };
+  const ready = await testSecondarySlot(2);
+  expect(ready).toMatchObject({ plugin: { state: 'verified', identity: 'attributed-plugin-ingress' },
+    account: { state: 'verified' }, lastTest: { ok: true } });
+});
+
+it('runs the generation test automatically on the first current plugin ingress', async () => {
+  await startIsolatedSecondarySlot(2);
+  const now = Date.now();
+  fixtures.witness = { browserId: 'browser2', bindingId: 'binding2', bindingEpoch: 7,
+    setupProfileId: 'secondary', endpoint: 'endpoint2', identity: 'first-ingress',
+    verifiedAt: now, expiresAt: now + 60_000 };
+  fixtures.account = { slot: 2, browserId: 'browser2', bindingId: 'binding2',
+    bindingEpoch: 7, setupProfileId: 'secondary', identity: 'native-signin-identity',
+    verifiedAt: now, expiresAt: now + 60_000 };
+
+  fixtures.witnessListener?.(2);
+  fixtures.witnessListener?.(2);
+  await vi.waitFor(() => expect(getSecondarySlotConnectionState(2).lastTest).toMatchObject({
+    ok: true, bindingEpoch: 7, pluginIdentity: 'first-ingress'
+  }));
+
+  expect(fixtures.accountProbes).toHaveBeenCalledExactlyOnceWith(2);
 });
 
 it('cleans a Slot 2 listener after missing key so a later Slot 2 retry succeeds', async () => {
@@ -227,6 +294,31 @@ it('starts three isolated Slot 2 handles with its own vault ref, Setup IDs and e
   expect(routes[0]!.admit('core')).toBe(true);
   expect(fixtures.logInfo).toHaveBeenCalledWith('slot 2 core tunnel connected');
   expect(JSON.stringify(fixtures.logInfo.mock.calls)).not.toContain('slot-two-only-secret');
+});
+
+it('gives Slot 3 its own listener, three tunnel routes, and vault key without borrowing Slot 2 or Slot 1', async () => {
+  fixtures.config.ui.slots![3] = { ...fixtures.config.ui.slots![3], enabled: true,
+    setupProfileId: 'third-owner', pluginPolicyEpoch: 4 };
+  fixtures.config.setupProfiles!.push({ id: 'third-owner', name: 'Third owner',
+    tunnelId: tid('7'), desktopTunnelId: tid('8'), pluginsTunnelId: tid('9') });
+  const slot2Before = structuredClone(fixtures.config.ui.slots![2]);
+  const routes = secondarySlotRoutes(fixtures.config, 3);
+  expect(routes.map(route => route.slot)).toEqual([3]);
+  await startIsolatedSecondarySlot(3);
+  expect(fixtures.listenersStarted.at(-1)).toMatchObject({ dedicatedSlot: 3,
+    additionalSlots: [{ slot: 3 }] });
+  expect(fixtures.getSecret).toHaveBeenCalledWith('slots/3/profiles/third-owner/setup/openai-api-key');
+  expect(fixtures.starts.map(row => row.settings.tunnelId)).toEqual([tid('7'), tid('8'), tid('9')]);
+  expect(fixtures.starts.map(row => row.localUrl)).toEqual([
+    endpointFor(3).slotUrls![3]!.core, endpointFor(3).slotUrls![3]!.desktop, endpointFor(3).slotUrls![3]!.plugins
+  ]);
+  expect(fixtures.starts.every(row => row.label.startsWith('slot 3 '))).toBe(true);
+  expect(getSecondarySlotConnectionState(3)).toMatchObject({ slot: 3, setupProfileId: 'third-owner',
+    tunnels: { core: { state: 'connected' }, desktop: { state: 'connected' }, plugins: { state: 'connected' } } });
+  expect(fixtures.config.ui.slots![2]).toEqual(slot2Before);
+  expect(getSecondarySlotConnectionState(2).tunnels.core.state).toBe('off');
+  await stopIsolatedSecondarySlot(3);
+  expect(fixtures.stops).toEqual(['slot 3 core', 'slot 3 desktop', 'slot 3 plugins']);
 });
 
 it('waits for the old listener and all three tunnel handles to stop before a new-ID lifetime can start', async () => {

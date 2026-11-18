@@ -2,7 +2,7 @@
  * The app's one CoS browser, running while it is the selected ChatGPT browser. Load it through
  * selection.ts: this module installs app hooks as it loads, and the default path never loads it.
  */
-import { app, ipcMain, Notification } from 'electron';
+import { app, ipcMain, Notification, type WebContents } from 'electron';
 import { markspanelAccessBlocked } from '../markspanel-auth.js';
 import path from 'node:path';
 import { bridgeStatus, onBridgeChange, tabEvictable } from '../bridge.js';
@@ -13,7 +13,7 @@ import { liveConversations, onSessionChange } from '../session/recorder.js';
 import { pendingBrowserInputs } from '../session/input.js';
 import { approvalWaitingChats } from '../approval-wait.js';
 import { runningToolCalls } from '../mcp/call-context.js';
-import { CosBrowser } from './host.js';
+import { CosBrowser, HOME_URL } from './host.js';
 import { getConfiguredSlotBrowserConfig, getSlotRoutingConfig, owningSlot, slotRoutingReady } from '../slot-routing.js';
 import { observedEmbeddedSlotConnection } from '../bridge.js';
 
@@ -53,10 +53,17 @@ export function loadedAdditionalCosBrowser(slot: 2 | 3): CosBrowser | null {
   return extraBrowsers.get(slot) ?? null;
 }
 
+/** Only an already-opened extra slot may authorize its exact HTTPS login navigation chain. */
+export function allowsAdditionalSlotNavigation(contents: WebContents, url: string, redirect: boolean): boolean {
+  return [...extraBrowsers.values()].some(browser => browser.usesSlotPopupNavigationGuard(contents) ||
+    browser.allowsSlotLoginNavigation(contents, url, redirect));
+}
+
 /** Main-process operation reached only after a trusted native UI gesture and
  * CEO confirmation. It is never exposed as a direct renderer or model API. */
-export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean = () => true): Promise<void> {
-  if (!stillAllowed()) throw new Error('Application is shutting down');
+export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => boolean | Promise<boolean> = () => true,
+  initialUrl?: string): Promise<void> {
+  if (!(await stillAllowed())) throw new Error('Application is shutting down');
   if (!slotRoutingReady())
     throw new Error(mainText('Slot routing is unavailable; the isolated browser will remain closed.'));
   const configured = getConfiguredSlotBrowserConfig(slot);
@@ -85,11 +92,20 @@ export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => 
     });
     extraBrowsers.set(slot, browser);
   }
-  if (!stillAllowed()) throw new Error('Application is shutting down');
+  if (!(await stillAllowed())) throw new Error('Application is shutting down');
   browser.activateByOwner();
-  await browser.show(); // The native-CEO-confirmed action, never startup.
+  await browser.open(initialUrl ?? HOME_URL, { reveal: true, stillAllowed }); // Explicit native-confirmed action, never startup.
   paintCompanion();
   paintGenerating();
+}
+
+/** Opens a URL only in the already activated host for its owning slot. */
+export async function openAdditionalSlotUrl(slot: 2 | 3, url: string, reveal: boolean,
+  stillAllowed: () => boolean | Promise<boolean> = () => true): Promise<void> {
+  if (!(await stillAllowed())) throw new Error('Application is shutting down');
+  const browser = extraBrowsers.get(slot);
+  if (!browser?.running()) throw new Error(`Slot ${slot} browser is not running`);
+  await browser.open(url, { reveal, stillAllowed });
 }
 
 /**

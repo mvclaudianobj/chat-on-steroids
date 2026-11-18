@@ -54,7 +54,9 @@ vi.mock('electron', () => ({
   BaseWindow: class { constructor() { electron.windowsCreated++; } }, BrowserWindow: class {}, WebContentsView: class {},
   nativeImage: {}, shell: {}
 }));
-vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { chatBrowser: 'cos' } }) }));
+vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { chatBrowser: 'cos', slots: {
+  2: { bridgePort: 49760 }, 3: { bridgePort: 49761 }
+} } }) }));
 vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => '/synthetic/companion' }));
 vi.mock('../src/main/bridge-instance.js', () => ({ bridgeInstance: async () => '0123456789abcdef0123456789abcdef' }));
 vi.mock('../src/main/logger.js', () => ({ logInfo: vi.fn(), logWarn: vi.fn() }));
@@ -80,6 +82,8 @@ const assets = (slot: 1 | 2 | 3) => ({
   slot, preloadDir: '/synthetic/preload', rendererDir: '/synthetic/renderer',
   rendererUrl: () => null
 });
+const issuedBinding = (slot: 1 | 2 | 3) => ({ ok: true,
+  value: { proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: slot === 1 ? null : 49_758 + slot, slot } });
 beforeEach(() => {
   electron.sessions.clear(); electron.fromPartition.mockClear(); electron.windowsCreated = 0; resetEmbeddedSlotBindingsForTests();
   vi.mocked(logInfo).mockClear(); vi.mocked(logWarn).mockClear();
@@ -133,6 +137,103 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(popup.overrideBrowserWindowOptions.webPreferences.sandbox).toBe(true);
     expect(handler({ url: 'https://evil.example.test/login' })).toEqual({ action: 'deny' });
     expect(electron.fromPartition).not.toHaveBeenCalledWith(cosPartitionForSlot(1));
+  });
+  it.each([2, 3] as const)('allows only the HTTPS ChatGPT/OpenAI login chain through the shell guard for Slot %s', slot => {
+    const host = new CosBrowser(assets(slot)) as any;
+    const ses = electron.fromPartition(cosPartitionForSlot(slot))!;
+    host.ses = ses;
+    host.configured = ses;
+    const contents = { session: ses, getURL: vi.fn(() => 'https://chatgpt.com/auth/login') } as any;
+
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/auth/login', false)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/anything', false)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://auth.openai.com/u/login', false)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://auth.openai.com/anything', true)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://auth0.openai.com/authorize', false)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://auth0.openai.com/anything', true)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/anything', true)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/', true)).toBe(true);
+    contents.getURL.mockReturnValue('https://auth.openai.com/u/login');
+    expect(host.allowsSlotLoginNavigation(contents,
+      'https://chatgpt.com/api/auth/callback/openai?code=synthetic', false)).toBe(true);
+    contents.getURL.mockReturnValue('https://chatgpt.com/api/auth/callback/openai?code=synthetic');
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/', true)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'http://chatgpt.com/auth/login', false)).toBe(false);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com.evil.test/auth/login', false)).toBe(false);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://auth.openai.com:444/u/login', false)).toBe(false);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://evil.example.test/', true)).toBe(false);
+    expect(host.allowsSlotLoginNavigation({ ...contents, session: electron.fromPartition(cosPartitionForSlot(1)) },
+      'https://chatgpt.com/auth/login', false)).toBe(false);
+
+    contents.getURL.mockReturnValue('https://chatgpt.com/');
+    expect(host.allowsSlotLoginNavigation(contents,
+      'https://chatgpt.com/api/auth/callback/openai?code=synthetic', false)).toBe(true);
+    expect(host.allowsSlotLoginNavigation(contents, 'https://chatgpt.com/account', true)).toBe(true);
+  });
+  it('traces the Slot 2 Continue click and auth navigation without page data or cross-slot routing', () => {
+    const host = new CosBrowser(assets(2)) as any;
+    const ses = electron.fromPartition(cosPartitionForSlot(2))!;
+    host.ses = ses;
+    host.configured = ses;
+    const contents = new EventEmitter() as any;
+    contents.id = 77;
+    contents.session = ses;
+    contents.getURL = vi.fn(() => 'https://auth.openai.com/u/signup/identifier?email=private@example.test');
+    contents.executeJavaScript = vi.fn(async () => undefined);
+    contents.debugger = new EventEmitter();
+    contents.setWindowOpenHandler = vi.fn();
+    host.wire(contents);
+
+    const event = { preventDefault: vi.fn(), defaultPrevented: false };
+    contents.emit('will-navigate', event, 'https://auth.openai.com/u/signup/identifier?email=private@example.test');
+    const redirectEvent = { preventDefault: vi.fn(), defaultPrevented: false };
+    contents.emit('will-redirect', redirectEvent, 'https://chatgpt.com/anything?code=private-token');
+    contents.emit('did-start-navigation', { url: 'https://auth.openai.com/u/signup/identifier?email=private@example.test', isMainFrame: true, isSameDocument: false });
+    contents.emit('did-fail-load', {}, -105, 'subframe failure', 'https://auth.openai.com/frame?email=private@example.test', false);
+    contents.emit('did-fail-load', {}, -102, 'private@example.test must not be logged', 'https://auth.openai.com/u/signup/identifier?email=private@example.test', true);
+    contents.emit('dom-ready');
+    expect(contents.executeJavaScript).toHaveBeenCalledOnce();
+    const probe = String(contents.executeJavaScript.mock.calls[0]![0]);
+    expect(probe).toContain('event.isTrusted');
+    expect(probe).toContain("console.info('chatmarks-slot-auth:continue-click')");
+    expect(probe).not.toContain('input[type="password"]');
+    contents.emit('console-message', {}, 0, 'chatmarks-slot-auth:continue-click', 1);
+
+    const open = contents.setWindowOpenHandler.mock.calls[0]![0] as (details: { url: string }) => any;
+    expect(open({ url: 'https://auth0.openai.com/authorize?state=private' })).toMatchObject({
+      action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, sandbox: true } }
+    });
+    const popup = new EventEmitter() as any;
+    popup.webContents = new EventEmitter();
+    popup.webContents.id = 78;
+    popup.webContents.session = ses;
+    popup.webContents.setWindowOpenHandler = vi.fn();
+    contents.emit('did-create-window', popup);
+    expect(host.usesSlotPopupNavigationGuard(popup.webContents)).toBe(true);
+    expect(host.usesSlotPopupNavigationGuard({ session: ses } as any)).toBe(false);
+    const followup = popup.webContents.setWindowOpenHandler.mock.calls[0]![0] as (details: { url: string }) => any;
+    expect(followup({ url: 'https://auth.openai.com/u/login' })).toMatchObject({
+      action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, sandbox: true } }
+    });
+    const popupNavigation = vi.fn();
+    popup.webContents.emit('will-navigate', { preventDefault: popupNavigation }, 'https://auth.openai.com/u/login');
+    expect(popupNavigation).not.toHaveBeenCalled();
+
+    const logs = vi.mocked(logInfo).mock.calls.map(([message]) => String(message)).join('\n');
+    const warnings = vi.mocked(logWarn).mock.calls.map(([message]) => String(message)).join('\n');
+    expect(logs).toContain('slot 2 navigation wired webContents=77 partition=persist:cos-browser-slot-2 session=slot-session');
+    expect(logs).toContain('slot 2 will-navigate webContents=77 partition=persist:cos-browser-slot-2 host=auth.openai.com path=/u/signup/identifier prevented=false');
+    expect(logs).toContain('slot 2 will-redirect webContents=77 partition=persist:cos-browser-slot-2 host=chatgpt.com path=/anything prevented=false');
+    expect(logs).toContain('slot 2 did-start-navigation webContents=77 partition=persist:cos-browser-slot-2 host=auth.openai.com mainFrame=true');
+    expect(logs).toContain('slot 2 auth Continue clicked webContents=77 partition=persist:cos-browser-slot-2 host=auth.openai.com');
+    expect(logs).toContain('slot 2 setWindowOpenHandler webContents=77 partition=persist:cos-browser-slot-2 host=auth0.openai.com action=allow-slot-popup');
+    expect(logs).toContain('slot 2 popup-created opener=77 webContents=78 partition=persist:cos-browser-slot-2 session=slot-session');
+    expect(logs).toContain('slot 2 popup-will-navigate webContents=78 partition=persist:cos-browser-slot-2 host=auth.openai.com path=/u/login action=allow');
+    expect(warnings).toContain('slot 2 did-fail-load webContents=77 partition=persist:cos-browser-slot-2 host=auth.openai.com path=/u/signup/identifier code=-102 mainFrame=true');
+    expect(warnings).not.toContain('subframe failure');
+    expect(warnings).not.toContain('/frame');
+    expect(`${logs}\n${warnings}`).not.toContain('private@example.test');
+    expect(`${logs}\n${warnings}`).not.toContain('private-token');
   });
   it.each([2, 3] as const)('keeps an OAuth child popup in Slot %s and restricts its follow-up popups', slot => {
     const host = new CosBrowser(assets(slot)) as any;
@@ -233,10 +334,11 @@ describe('per-slot embedded Chromium hosts', () => {
       type: 'service-worker', filePath: expect.stringContaining('cos-browser-worker.js')
     }));
     for (const ses of [ses2, ses3]) {
-      expect(ses.webRequest.onBeforeRequest).toHaveBeenCalledWith({ urls: ['<all_urls>'] }, expect.any(Function));
-      expect(ses.webRequest.onBeforeRedirect).toHaveBeenCalledWith({ urls: ['<all_urls>'] }, expect.any(Function));
-      expect(ses.webRequest.onCompleted).toHaveBeenCalledWith({ urls: ['<all_urls>'] }, expect.any(Function));
-      expect(ses.webRequest.onErrorOccurred).toHaveBeenCalledWith({ urls: ['<all_urls>'] }, expect.any(Function));
+      expect(ses.webRequest.onBeforeRequest).not.toHaveBeenCalled();
+      expect(ses.webRequest.onBeforeRedirect).not.toHaveBeenCalled();
+      expect(ses.webRequest.onHeadersReceived).not.toHaveBeenCalled();
+      expect(ses.webRequest.onCompleted).not.toHaveBeenCalled();
+      expect(ses.webRequest.onErrorOccurred).not.toHaveBeenCalled();
       const requestPermission = ses.setPermissionRequestHandler.mock.calls[0]![0] as Function;
       const requestResult: boolean[] = [];
       requestPermission({ id: 44 }, 'storage-access', (allowed: boolean) => requestResult.push(allowed),
@@ -279,66 +381,15 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(electron.windowsCreated).toBe(0);
     expect(two.running()).toBe(false);
   });
-  it.each([2, 3] as const)('records redacted request, redirect, response and permission diagnostics in Slot %s', slot => {
+  it.each([2, 3] as const)('does not attach per-request webRequest listeners in Slot %s', slot => {
     const host = new CosBrowser(assets(slot)) as any;
     const ses = electron.fromPartition(cosPartitionForSlot(slot));
     host.configure(ses);
-
-    const requestUrl = 'https://user:password@auth.openai.com/private/path?code=secret-query#secret-fragment';
-    const frameUrl = 'https://accounts.google.com/frame/private?token=frame-secret';
-    const onBeforeRequest = ses.webRequest.onBeforeRequest.mock.calls[0]![1] as Function;
-    const continueRequest = vi.fn();
-    onBeforeRequest({
-      id: 41, url: requestUrl, method: 'POST', resourceType: 'subFrame',
-      frame: { url: frameUrl }, webContentsId: 88, uploadData: [{ bytes: Buffer.from('form-secret') }]
-    }, continueRequest);
-    expect(continueRequest).toHaveBeenCalledExactlyOnceWith({});
-
-    const onBeforeRedirect = ses.webRequest.onBeforeRedirect.mock.calls[0]![1] as Function;
-    onBeforeRedirect({
-      id: 41, url: requestUrl, redirectURL: 'https://challenges.cloudflare.com/challenge?ticket=redirect-secret#fragment',
-      method: 'GET', resourceType: 'subFrame', frame: { url: frameUrl }, webContentsId: 88, statusCode: 302
-    });
-
-    const onCompleted = ses.webRequest.onCompleted.mock.calls[0]![1] as Function;
-    onCompleted({
-      id: 41, url: requestUrl, method: 'GET', resourceType: 'subFrame', frame: { url: frameUrl },
-      webContentsId: 88, statusCode: 200, fromCache: false
-    });
-    const onErrorOccurred = ses.webRequest.onErrorOccurred.mock.calls[0]![1] as Function;
-    onErrorOccurred({
-      id: 42, url: 'https://auth.openai.com/api/private?token=error-secret', method: 'POST',
-      resourceType: 'xhr', frame: null, webContentsId: 88, error: 'net::ERR_BLOCKED_BY_CLIENT'
-    });
-
-    const requestPermission = ses.setPermissionRequestHandler.mock.calls[0]![0] as Function;
-    const requestResult: boolean[] = [];
-    requestPermission({ id: 88 }, 'storage-access', (allowed: boolean) => requestResult.push(allowed),
-      { requestingUrl: requestUrl, isMainFrame: false });
-    expect(requestResult).toEqual([false]);
-    const checkPermission = ses.setPermissionCheckHandler.mock.calls[0]![0] as Function;
-    expect(checkPermission({ id: 88 }, 'top-level-storage-access', 'https://user:password@auth.openai.com/path?secret=origin-secret',
-      { requestingUrl: requestUrl, isMainFrame: true })).toBe(false);
-
-    const info = vi.mocked(logInfo).mock.calls.map(([message]) => String(message)).join('\n');
-    const warnings = vi.mocked(logWarn).mock.calls.map(([message]) => String(message)).join('\n');
-    expect(info).toContain(`slot ${slot} request type=subFrame host=auth.openai.com`);
-    expect(info).toContain(`slot ${slot} redirect type=subFrame status=302 from=auth.openai.com to=challenges.cloudflare.com`);
-    expect(info).toContain(`slot ${slot} response type=subFrame status=200 host=auth.openai.com`);
-    expect(warnings).toContain(`slot ${slot} request error type=xhr host=auth.openai.com reason=net::ERR_BLOCKED_BY_CLIENT`);
-    expect(warnings).toContain(`slot ${slot} permission denied type=storage-access host=auth.openai.com reason=not-allowed`);
-    expect(warnings).toContain(`slot ${slot} permission check denied type=top-level-storage-access host=auth.openai.com reason=not-allowed`);
-    for (const secret of [
-      'password', '/private/path', 'secret-query', 'secret-fragment', 'frame-secret', 'form-secret',
-      'redirect-secret', 'error-secret', 'origin-secret'
-    ]) {
-      expect(info).not.toContain(secret);
-      expect(warnings).not.toContain(secret);
-    }
-
-    const workerStatus = ses.serviceWorkers.on.mock.calls.find(([event]) => event === 'running-status-changed')?.[1] as Function;
-    workerStatus({ versionId: 7, runningStatus: 'running' });
-    expect(logInfo).toHaveBeenCalledWith(`cos browser: slot ${slot} request type=service-worker status=running`);
+    expect(ses.webRequest.onBeforeRequest).not.toHaveBeenCalled();
+    expect(ses.webRequest.onBeforeRedirect).not.toHaveBeenCalled();
+    expect(ses.webRequest.onHeadersReceived).not.toHaveBeenCalled();
+    expect(ses.webRequest.onCompleted).not.toHaveBeenCalled();
+    expect(ses.webRequest.onErrorOccurred).not.toHaveBeenCalled();
   });
   it('binds the first Slot 2 worker when its running event precedes creation of the native IPC link', async () => {
     const two = new CosBrowser(assets(2));
@@ -356,11 +407,11 @@ describe('per-slot embedded Chromium hosts', () => {
     await two.start();
     const id = 'f'.repeat(32);
     expect(native).not.toBeNull();
-    const bound = await native!.bind(id) as { ok: boolean; value: string | null };
+    const bound = await native!.bind(id) as { ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } | null };
     expect(bound.ok).toBe(true);
-    expect(bound.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(bound.value).toMatchObject({ proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: 49_760, slot: 2 });
     expect(nativeEmbeddedSlotBinding(2, id)).toMatchObject({ slot: 2, browserId: id, bindingEpoch: 1 });
-    expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(bound.value);
+    expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(bound.value!.proof);
 
     const info = vi.mocked(logInfo).mock.calls.map(([message]) => String(message)).join('\n');
     const warnings = vi.mocked(logWarn).mock.calls.map(([message]) => String(message)).join('\n');
@@ -368,9 +419,52 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(info).toContain('app.slotBinding accepted mode=bind worker-version=77 incarnation=1 proof=issued');
     expect(warnings).not.toContain('app.slotBinding');
     expect(info).not.toContain(id);
-    expect(info).not.toContain(bound.value);
+    expect(info).not.toContain(bound.value!.proof);
     expect(warnings).not.toContain(id);
-    expect(warnings).not.toContain(bound.value);
+    expect(warnings).not.toContain(bound.value!.proof);
+    two.stop();
+  });
+  it('returns the same proof to concurrent binds from one Slot 2 worker incarnation', async () => {
+    const two = new CosBrowser(assets(2));
+    two.activateByOwner();
+    await two.start();
+    const id = 'c'.repeat(32);
+    const native = workerFor(2, 78);
+
+    const results = await Promise.all([native.bind(id), native.bind(id)]) as Array<{
+      ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } | null
+    }>;
+    const first = results[0]!;
+    const second = results[1]!;
+    expect(first).toMatchObject({ ok: true, value: { bridgePort: 49_760, slot: 2 } });
+    expect(second.value?.proof).toBe(first.value?.proof);
+    expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(first.value?.proof);
+
+    const successor = workerFor(2, 79);
+    const next = await successor.bind(id) as { ok: boolean; value: { proof: string } };
+    expect(next.value.proof).not.toBe(first.value?.proof);
+    expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(next.value.proof);
+    two.stop();
+  });
+
+  it('keeps a concurrent rebind and bind idempotent for one successor incarnation', async () => {
+    const two = new CosBrowser(assets(2));
+    two.activateByOwner();
+    await two.start();
+    const id = 'd'.repeat(32);
+    const firstWorker = workerFor(2, 80);
+    const first = await firstWorker.bind(id) as { value: { proof: string } };
+    const successor = workerFor(2, 81);
+
+    // The successor's first IPC rotates the native proof. A second bind from
+    // that exact worker can race the first response and must reuse its proof.
+    const rebound = await Promise.all([successor.bind(id), successor.bind(id)]) as Array<{
+      ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } | null
+    }>;
+    expect(rebound[0]).toMatchObject({ ok: true, value: { bridgePort: 49_760, slot: 2 } });
+    expect(rebound[1]?.value?.proof).toBe(rebound[0]?.value?.proof);
+    expect(rebound[0]?.value?.proof).not.toBe(first.value.proof);
+    expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(rebound[0]?.value?.proof);
     two.stop();
   });
 
@@ -383,14 +477,14 @@ describe('per-slot embedded Chromium hosts', () => {
     await three.start();
     const id2 = 'a'.repeat(32), id3 = 'b'.repeat(32);
     const native2 = workerFor(2, 11), native3 = workerFor(3, 12);
-    expect(await native2.bind(id2)).toEqual({ ok: true, value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await native2.bind(id2)).toEqual(issuedBinding(2));
     expect(embeddedBrowserBindingMatches(2, id2)).toBe(true);
     expect(embeddedBrowserBindingMatches(3, id2)).toBe(false);
     expect(await native3.bind(id2)).toEqual({ ok: true, value: null });
     const refusal = vi.mocked(logWarn).mock.calls.map(([message]) => String(message)).join('\n');
     expect(refusal).toContain('slot 3 app.slotBinding refused reason=browser-id-owned-by-another-slot mode=bind worker-version=12');
     expect(refusal).not.toContain(id2);
-    expect(await native3.bind(id3)).toEqual({ ok: true, value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await native3.bind(id3)).toEqual(issuedBinding(3));
     expect(await native2.bind(id3)).toEqual({ ok: true, value: null });
     two.stop();
     expect(embeddedBrowserBindingMatches(2, id2)).toBe(false);
@@ -404,13 +498,13 @@ describe('per-slot embedded Chromium hosts', () => {
     await one.start(); await two.start();
     const oldId = 'a'.repeat(32), newId = 'b'.repeat(32), foreign = 'c'.repeat(32);
     const oldWorker = workerFor(1, 41);
-    expect(await oldWorker.bind(oldId)).toEqual({ ok: true, value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await oldWorker.bind(oldId)).toEqual(issuedBinding(1));
     const before = nativeEmbeddedSlotBinding(1, oldId)!;
     expect(await (one as any).answer('app.slotBinding', [newId])).toEqual({ ok: true, value: false });
     // A different HTTP browserId or a second call from the old worker is not a rebind.
     expect(await oldWorker.bind(newId)).toEqual({ ok: true, value: null });
     const newWorker = workerFor(1, 42);
-    expect(await newWorker.bind(newId)).toEqual({ ok: true, value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await newWorker.bind(newId)).toEqual(issuedBinding(1));
     expect(nativeEmbeddedSlotBinding(1, oldId)).toBeNull();
     expect(nativeEmbeddedSlotBinding(1, newId)).toMatchObject({ bindingEpoch: before.bindingEpoch + 1 });
     expect(nativeEmbeddedSlotBinding(1, newId)!.bindingId).not.toBe(before.bindingId);
@@ -418,7 +512,7 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(await newWorker.bind(oldId)).toEqual({ ok: true, value: null });
     const otherWorker = workerFor(2, 50);
     expect(await otherWorker.bind(newId)).toEqual({ ok: true, value: null });
-    expect(await otherWorker.bind(foreign)).toEqual({ ok: true, value: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    expect(await otherWorker.bind(foreign)).toEqual(issuedBinding(2));
     one.stop(); two.stop();
   });
   it('rejects old tab mutations and events with two native generations sharing the same stored browserId', async () => {
@@ -427,8 +521,8 @@ describe('per-slot embedded Chromium hosts', () => {
     await one.start();
     const id = 'd'.repeat(32);
     const old = workerFor(1, 70);
-    const oldBinding = await old.bind(id) as { ok: boolean; value: string };
-    expect(oldBinding.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const oldBinding = await old.bind(id) as { ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } };
+    expect(oldBinding.value.proof).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(await old.call('tabs.create', [{ url: 'https://chatgpt.com/' }])).toEqual({ ok: true, value: 'tabs.create' });
     const before = nativeEmbeddedSlotBinding(1, id)!;
     const initialEvents = old.sent.mock.calls.length;
@@ -443,9 +537,9 @@ describe('per-slot embedded Chromium hosts', () => {
     const callsBefore = vi.mocked(callChromeApi).mock.calls.length;
     expect(await next.call('tabs.create', [{ url: 'https://chatgpt.com/' }])).toEqual({ ok: false, message: 'Stale embedded extension worker generation.' });
     expect(old.sent.mock.calls.length).toBe(initialEvents);
-    const newerBinding = await next.bind(id) as { ok: boolean; value: string };
-    expect(newerBinding.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(newerBinding.value).not.toBe(oldBinding.value);
+    const newerBinding = await next.bind(id) as { ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } };
+    expect(newerBinding.value).toMatchObject({ proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: null, slot: 1 });
+    expect(newerBinding.value.proof).not.toBe(oldBinding.value.proof);
     expect(nativeEmbeddedSlotBinding(1, id)!.bindingEpoch).toBe(before.bindingEpoch + 1);
     expect(next.sent).toHaveBeenCalledWith('cos-browser:event', 'tabs.onCreated', [{ id: 7 }]);
     expect(await old.call('tabs.remove', [7])).toEqual({ ok: false, message: 'Stale embedded extension worker generation.' });
@@ -459,7 +553,7 @@ describe('per-slot embedded Chromium hosts', () => {
     await one.start();
     const id = 'e'.repeat(32);
     const native = workerFor(1, 90);
-    const before = (await native.bind(id) as { value: string }).value;
+    const before = (await native.bind(id) as { value: { proof: string; bridgePort: number | null; slot: number } }).value.proof;
     expect(before).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const firstEpoch = nativeEmbeddedSlotBinding(1, id)!.bindingEpoch;
     const ses = electron.sessions.get(cosPartitionForSlot(1))!;
@@ -468,7 +562,7 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(await native.bind(id)).toEqual({ ok: true, value: false });
     expect(await native.call('tabs.remove', [1])).toEqual({ ok: false, message: 'Stale embedded extension worker generation.' });
     changed({ versionId: 90, runningStatus: 'running' });
-    const after = (await native.bind(id) as { value: string }).value;
+    const after = (await native.bind(id) as { value: { proof: string; bridgePort: number | null; slot: number } }).value.proof;
     expect(after).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(after).not.toBe(before);
     expect(nativeEmbeddedSlotBinding(1, id)!.bindingEpoch).toBe(firstEpoch + 1);

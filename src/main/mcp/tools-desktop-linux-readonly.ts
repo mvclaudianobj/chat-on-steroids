@@ -16,11 +16,13 @@ import { fail, type SurfaceRegistrar, type ToolResult } from './kernel.js';
 import { toolDeclaration } from './tool-declarations.js';
 import { logInfo } from '../logger.js';
 import { currentComputerControl, computerWindowAllowed, recordComputerWindowOpened, beginComputerAction, isComputerActionCurrent } from '../computer/control-session.js';
-import { linuxAct, linuxCapture, linuxSession, type LinuxAction } from '../computer/linux-native.js';
+import { linuxAct, linuxCaptureMonitor, linuxDimensions, linuxMonitors, linuxPlaceAndMaximizeWindow, type LinuxAction } from '../computer/linux-native.js';
+import { linuxSession } from '../computer/linux-availability.js';
+import { linuxMonitorTopologyFingerprint, rectWithinLinuxMonitors, resolveLinuxMonitorIds, type LinuxMonitorInfo } from '../../shared/linux-monitors.js';
 
 interface WindowRow { id: string; app_name: string; pid: number; process_instance: string; x?: number; y?: number; width?: number; height?: number }
-interface Observation { window: WindowRow; session: string; refs: Set<string>; observedAt: number }
-interface PhysicalFrame { frameId: number; window: WindowRow | null; x: number; y: number; width: number; height: number; generation: number; observedAt: number }
+interface Observation { window: WindowRow; session: string; refs: Set<string>; monitorIds: string[]; topologyFingerprint: string | null; observedAt: number }
+interface PhysicalFrame { frameId: number; window: WindowRow | null; x: number; y: number; width: number; height: number; monitorIds: string[]; topologyFingerprint: string; generation: number; observedAt: number }
 interface PhysicalCapture { frame: PhysicalFrame; image: Buffer; width: number; height: number; sourceWidth: number; sourceHeight: number; screenOrigin: { x: number; y: number } }
 const observations = new Map<string, Observation>();
 const physicalFrames = new Map<string, PhysicalFrame>();
@@ -35,6 +37,10 @@ const MAX_PHYSICAL_SEQUENCE_DURATION_MS = 45_000;
 const MAX_PHYSICAL_SEQUENCE_WAIT_MS = 2_000;
 const MAX_PHYSICAL_SEQUENCE_RESPONSE_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 const MAX_PHYSICAL_SEQUENCE_IMAGE_WIRE_BYTES = 7 * 1024 * 1024;
+const MAX_MONITOR_CANVAS_PIXELS = 40_000_000;
+const APP_WINDOW_DISCOVERY_MS = 10_000;
+const APP_WINDOW_DISCOVERY_INTERVAL_MS = 500;
+const APP_WINDOW_STABLE_SAMPLES = 2;
 // An error `code` comes from the native backend too; length limiting alone
 // cannot prevent it from carrying private application/window text. Forward
 // only exact stable codes whose meaning is known, never arbitrary strings.
@@ -162,6 +168,64 @@ async function inventory(signal?: AbortSignal): Promise<WindowRow[] | ToolResult
       : 'WINDOW_INVENTORY_UNAVAILABLE: window identity could not be verified.');
   }
 }
+interface MonitorPolicy { monitors: LinuxMonitorInfo[]; allowed: LinuxMonitorInfo[]; ids: string[]; topologyFingerprint: string }
+function sameMonitorIds(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every(id => right.includes(id));
+}
+async function monitorPolicy(control: Awaited<ReturnType<typeof currentComputerControl>>): Promise<MonitorPolicy> {
+  const monitors = await linuxMonitors();
+  const globalIds = resolveLinuxMonitorIds(monitors, getConfig().ui.linuxAllowedMonitors);
+  const chatIds = control?.monitorIds ?? globalIds;
+  const ids = globalIds.filter(id => chatIds.includes(id));
+  const allowed = monitors.filter(monitor => ids.includes(monitor.id));
+  if (!allowed.length) throw new Error('NO_AUTHORIZED_MONITORS');
+  return { monitors, allowed, ids, topologyFingerprint: linuxMonitorTopologyFingerprint(monitors) };
+}
+async function captureSelectedMonitors(policy: MonitorPolicy, target: WindowRow | null): Promise<{
+  png: Buffer; origin: { x: number; y: number }; width: number; height: number;
+  sourceWidth: number; sourceHeight: number; topologyFingerprint: string;
+}> {
+  const source = await linuxDimensions();
+  const targetBounds = target ? {
+    x: Math.floor(target.x!), y: Math.floor(target.y!),
+    width: Math.floor(target.width!), height: Math.floor(target.height!)
+  } : null;
+  if (targetBounds && (targetBounds.x < 0 || targetBounds.y < 0 || targetBounds.width < 1 || targetBounds.height < 1 ||
+      targetBounds.x + targetBounds.width > source.width || targetBounds.y + targetBounds.height > source.height ||
+      !rectWithinLinuxMonitors(targetBounds, policy.allowed))) throw new Error('WINDOW_OUTSIDE_AUTHORIZED_MONITORS');
+  if (policy.allowed.some(monitor => monitor.x < 0 || monitor.y < 0 ||
+      monitor.x + monitor.width > source.width || monitor.y + monitor.height > source.height))
+    throw new Error('LINUX_MONITOR_GEOMETRY_OUTSIDE_ROOT');
+  const left = targetBounds?.x ?? Math.min(...policy.allowed.map(monitor => monitor.x));
+  const top = targetBounds?.y ?? Math.min(...policy.allowed.map(monitor => monitor.y));
+  const right = targetBounds ? targetBounds.x + targetBounds.width : Math.max(...policy.allowed.map(monitor => monitor.x + monitor.width));
+  const bottom = targetBounds ? targetBounds.y + targetBounds.height : Math.max(...policy.allowed.map(monitor => monitor.y + monitor.height));
+  const width = right - left, height = bottom - top;
+  if (width < 1 || height < 1 || width > 16384 || height > 16384 || width * height > MAX_MONITOR_CANVAS_PIXELS)
+    throw new Error('LINUX_MONITOR_CANVAS_TOO_LARGE');
+  const layers: Array<{ input: Buffer; left: number; top: number }> = [];
+  for (const monitor of policy.allowed) {
+    const capture = await linuxCaptureMonitor(monitor.id);
+    if (capture.topologyFingerprint !== policy.topologyFingerprint) throw new Error('MONITOR_TOPOLOGY_CHANGED_DURING_CAPTURE');
+    const bytes = Buffer.from(capture.data, 'base64');
+    if (!targetBounds) {
+      layers.push({ input: bytes, left: monitor.x - left, top: monitor.y - top });
+      continue;
+    }
+    const cropLeft = Math.max(left, monitor.x), cropTop = Math.max(top, monitor.y);
+    const cropRight = Math.min(right, monitor.x + monitor.width), cropBottom = Math.min(bottom, monitor.y + monitor.height);
+    if (cropRight <= cropLeft || cropBottom <= cropTop) continue;
+    const input = await sharp(bytes).extract({ left: cropLeft - monitor.x, top: cropTop - monitor.y,
+      width: cropRight - cropLeft, height: cropBottom - cropTop }).png().toBuffer();
+    layers.push({ input, left: cropLeft - left, top: cropTop - top });
+  }
+  const png = await sharp({ create: { width, height, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } } })
+    .composite(layers).png({ compressionLevel: 9 }).toBuffer();
+  if (png.length > MAX_VIEW_IMAGE_BYTES || await validateImageBytes(png) !== 'image/png')
+    throw new Error('DESKTOP_IMAGE_INVALID');
+  return { png, origin: { x: left, y: top }, width, height,
+    sourceWidth: source.width, sourceHeight: source.height, topologyFingerprint: policy.topologyFingerprint };
+}
 function identityStillMatches(earlier: WindowRow, current: WindowRow[], mode: 'safe' | 'complete' = 'safe'): boolean {
   const matched = current.filter(w => w.id === earlier.id);
   return matched.length === 1 && (mode === 'complete' ? completeWindow(matched[0]!) : safeWindow(matched[0]!)) && matched[0]!.app_name === earlier.app_name &&
@@ -265,37 +329,36 @@ function physicalAskWords(actions: readonly LinuxPhysicalStep[]): 'click' | 'dou
   return words.size === 1 ? [...words][0]! as ReturnType<typeof physicalAskWords> : 'input';
 }
 
-async function capturePhysicalFrame(frame: PhysicalFrame, signal: AbortSignal): Promise<PhysicalCapture | ToolResult> {
+async function capturePhysicalFrame(frame: PhysicalFrame, sessionId: string, conversationId: string,
+  signal: AbortSignal): Promise<PhysicalCapture | ToolResult> {
   if (signal.aborted) return fail('CHAT_CONTROL_REVOKED: no post-action frame was captured.');
   const deniedBeforeCapture = refusal(false); if (deniedBeforeCapture) return deniedBeforeCapture;
   try {
-    const capture = await linuxCapture(16384);
+    const control = await currentComputerControl(sessionId, conversationId);
+    if (!control || control.generation !== frame.generation) return fail('CHAT_CONTROL_REVOKED: capture a new frame.');
+    const policy = await monitorPolicy(control);
+    if (policy.topologyFingerprint !== frame.topologyFingerprint || !sameMonitorIds(policy.ids, frame.monitorIds))
+      return fail('MONITOR_TOPOLOGY_OR_SELECTION_CHANGED: no post-action frame was captured.');
+    const capture = await captureSelectedMonitors(policy, frame.window);
     if (signal.aborted) return fail('CHAT_CONTROL_REVOKED: no post-action frame was published.');
     const deniedAfterCapture = refusal(false); if (deniedAfterCapture) return deniedAfterCapture;
-    let png = Buffer.from(capture.data, 'base64');
-    let origin = { x: 0, y: 0 };
-    let width = capture.width;
-    let height = capture.height;
-    if (frame.window) {
-      const bounds = frame.window;
-      const left = Math.floor(bounds.x ?? -1), top = Math.floor(bounds.y ?? -1);
-      width = Math.floor(bounds.width ?? 0); height = Math.floor(bounds.height ?? 0);
-      if (left < 0 || top < 0 || width < 1 || height < 1 || left + width > capture.nativeWidth || top + height > capture.nativeHeight)
-        return fail('WINDOW_BOUNDS_INVALID: the complete window no longer fits the X11 desktop; observe it again.');
-      png = await sharp(png).extract({ left, top, width, height }).png().toBuffer();
-      origin = { x: left, y: top };
-    }
-    if (signal.aborted) return fail('CHAT_CONTROL_REVOKED: no post-action frame was published.');
-    if (png.length > MAX_VIEW_IMAGE_BYTES || await validateImageBytes(png) !== 'image/png')
+    const latest = await currentComputerControl(sessionId, conversationId);
+    if (!latest || latest.generation !== frame.generation) return fail('CHAT_CONTROL_REVOKED: no post-action frame was published.');
+    const latestPolicy = await monitorPolicy(latest);
+    if (latestPolicy.topologyFingerprint !== frame.topologyFingerprint || !sameMonitorIds(latestPolicy.ids, frame.monitorIds) ||
+        capture.topologyFingerprint !== frame.topologyFingerprint)
+      return fail('MONITOR_TOPOLOGY_OR_SELECTION_CHANGED: no post-action frame was published.');
+    if (capture.png.length > MAX_VIEW_IMAGE_BYTES || await validateImageBytes(capture.png) !== 'image/png')
       return fail('DESKTOP_IMAGE_INVALID: post-action PNG did not pass image validation.');
-    const meta = await sharp(png).metadata();
+    const meta = await sharp(capture.png).metadata();
     if (signal.aborted) return fail('CHAT_CONTROL_REVOKED: no post-action frame was published.');
     const deniedBeforePublish = refusal(false); if (deniedBeforePublish) return deniedBeforePublish;
     const frameId = ++physicalFrameId;
-    const nextFrame: PhysicalFrame = { ...frame, frameId, x: origin.x, y: origin.y,
-      width: meta.width ?? width, height: meta.height ?? height, observedAt: Date.now() };
-    return { frame: nextFrame, image: png, width: meta.width ?? width, height: meta.height ?? height,
-      sourceWidth: capture.nativeWidth, sourceHeight: capture.nativeHeight, screenOrigin: origin };
+    const nextFrame: PhysicalFrame = { ...frame, frameId, x: capture.origin.x, y: capture.origin.y,
+      width: meta.width ?? capture.width, height: meta.height ?? capture.height,
+      monitorIds: [...policy.ids], topologyFingerprint: capture.topologyFingerprint, observedAt: Date.now() };
+    return { frame: nextFrame, image: capture.png, width: meta.width ?? capture.width, height: meta.height ?? capture.height,
+      sourceWidth: capture.sourceWidth, sourceHeight: capture.sourceHeight, screenOrigin: capture.origin };
   } catch {
     return fail('DESKTOP_CAPTURE_FAILED: the action may have run, but its result could not be observed. Do not retry it; call linux_observe.');
   }
@@ -316,6 +379,16 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
       return fail('LINUX_SCREENSHOT_DISPLAY_UNSUPPORTED: only display 0 is available.');
     await checkLinuxDesktopVersion();
     const again = refusal(false); if (again) return again;
+    if (input.what === 'displays' && linuxSession() === 'x11') {
+      let policy: MonitorPolicy;
+      try { policy = await monitorPolicy(control); }
+      catch { return fail('NO_AUTHORIZED_MONITORS: no connected X11 monitor is permitted for this chat.'); }
+      const revoked = refusal(false); if (revoked) return revoked;
+      return successful({ ok: true, command: 'xrandr', data: { items: policy.allowed.map(monitor => ({
+        id: monitor.id, name: monitor.name, width: monitor.width, height: monitor.height,
+        x: monitor.x, y: monitor.y, primary: monitor.primary
+      })), total: policy.allowed.length, truncated: false } });
+    }
     if (input.what === 'windows' || input.what === 'displays' || input.what === 'apps') {
       const value = await runLinuxDesktop({ kind: input.what });
       const revoked = refusal(false); if (revoked) return revoked;
@@ -323,11 +396,22 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
       const rows = input.what === 'apps' && value.data && typeof value.data === 'object'
         ? (value.data as { apps?: unknown }).apps : value.data;
       if (!Array.isArray(rows)) return fail('DESKTOP_BACKEND_INVALID: expected inventory array.');
-      const visibleRows = input.what === 'windows' && control && attributed?.sessionId && attributed.conversationId
-        ? rows.filter(row => {
+      let visibleRows = rows;
+      if (input.what === 'windows' && linuxSession() === 'x11') {
+        let policy: MonitorPolicy;
+        try { policy = await monitorPolicy(control); }
+        catch { return fail('NO_AUTHORIZED_MONITORS: no connected X11 monitor is permitted for this chat.'); }
+        visibleRows = windowRows(rows).filter(row => Number.isFinite(row.x) && Number.isFinite(row.y) &&
+          Number.isFinite(row.width) && Number.isFinite(row.height) &&
+          rectWithinLinuxMonitors({ x: row.x!, y: row.y!, width: row.width!, height: row.height! }, policy.allowed) &&
+          (!control || !attributed?.sessionId || !attributed.conversationId ||
+            modeWindowAllowed(row, control.mode, attributed.sessionId, attributed.conversationId)));
+      } else if (input.what === 'windows' && control && attributed?.sessionId && attributed.conversationId) {
+        visibleRows = rows.filter(row => {
           const parsed = windowRows([row])[0];
           return !!parsed && modeWindowAllowed(parsed, control.mode, attributed.sessionId!, attributed.conversationId!);
-        }) : rows;
+        });
+      }
       return successful({ ...value, data: { items: visibleRows.slice(0, 80), total: visibleRows.length, truncated: visibleRows.length > 80 } });
     }
     if (input.what === 'screenshot') {
@@ -346,40 +430,40 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
           return fail('WINDOW_BOUNDS_UNAVAILABLE: this agent-desktop build did not report exact window bounds.');
       }
       if (linuxSession() === 'x11') {
-        const capture = await linuxCapture(8192);
+        let policy: MonitorPolicy;
+        try { policy = await monitorPolicy(control); }
+        catch { return fail('NO_AUTHORIZED_MONITORS: no connected X11 monitor is permitted for this chat.'); }
+        let capture: Awaited<ReturnType<typeof captureSelectedMonitors>>;
+        try { capture = await captureSelectedMonitors(policy, target); }
+        catch (error) {
+          const code = error instanceof Error ? error.message : 'X11_MONITOR_CAPTURE_FAILED';
+          return fail(code === 'WINDOW_OUTSIDE_AUTHORIZED_MONITORS'
+            ? 'WINDOW_OUTSIDE_AUTHORIZED_MONITORS: the complete window is not inside this chat’s permitted monitors.'
+            : code === 'MONITOR_TOPOLOGY_CHANGED_DURING_CAPTURE'
+              ? 'MONITOR_TOPOLOGY_CHANGED: observe again after the monitor layout changes.'
+              : 'X11_MONITOR_CAPTURE_FAILED: no image from an unauthorized or unverified monitor was emitted.');
+        }
         const revoked = refusal(false); if (revoked) return revoked;
-        if (capture.width !== capture.nativeWidth || capture.height !== capture.nativeHeight)
-          return fail('X11_CAPTURE_SCALE_UNSUPPORTED: physical input requires a 1:1 native screenshot coordinate frame.');
         if (control && (!attributed || !await currentComputerControl(attributed.sessionId!, attributed.conversationId!) ||
             !isComputerActionCurrent(attributed.sessionId!, attributed.conversationId!, control.generation)))
           return fail('CHAT_CONTROL_REVOKED: observe again after re-enabling computer control.');
-        let png = Buffer.from(capture.data, 'base64');
-        let origin = { x: 0, y: 0 };
-        if (target) {
-          const left = Math.floor(target.x!), top = Math.floor(target.y!);
-          const width = Math.floor(target.width!), height = Math.floor(target.height!);
-          // Never silently clip a window to the root display: that would make
-          // screenshot coordinates and the claimed window viewport disagree.
-          if (left < 0 || top < 0 || width < 1 || height < 1 ||
-              left + width > capture.nativeWidth || top + height > capture.nativeHeight)
-            return fail('WINDOW_BOUNDS_INVALID: the complete window is not inside the captured X11 display.');
-          png = await sharp(png).extract({ left, top, width, height }).png().toBuffer();
-          origin = { x: left, y: top };
-        }
+        const png = capture.png;
         const metadata = await sharp(png).metadata();
-        const revokedAfterCrop = refusal(false); if (revokedAfterCrop) return revokedAfterCrop;
+        const revokedAfterCapture = refusal(false); if (revokedAfterCapture) return revokedAfterCapture;
         if (png.length > MAX_VIEW_IMAGE_BYTES || await validateImageBytes(png) !== 'image/png')
           return fail('DESKTOP_IMAGE_INVALID: bounded X11 screenshot could not be validated.');
         const frameId = ++physicalFrameId;
         if (control && attributed) {
           physicalFrames.delete(attributed.key);
-          physicalFrames.set(attributed.key, { frameId, window: target, x: origin.x, y: origin.y,
-            width: metadata.width ?? 0, height: metadata.height ?? 0, generation: control.generation, observedAt: Date.now() });
+          physicalFrames.set(attributed.key, { frameId, window: target, x: capture.origin.x, y: capture.origin.y,
+            width: metadata.width ?? 0, height: metadata.height ?? 0, monitorIds: [...policy.ids],
+            topologyFingerprint: capture.topologyFingerprint, generation: control.generation, observedAt: Date.now() });
           while (physicalFrames.size > MAX_OWNERS) physicalFrames.delete(physicalFrames.keys().next().value!);
         }
         const dimensions = { scope: target ? 'window' : 'display', window_id: target?.id ?? null, frame_id: frameId,
-          mimeType: 'image/png', width: metadata.width, height: metadata.height, sourceWidth: capture.nativeWidth,
-          sourceHeight: capture.nativeHeight, screenOrigin: origin };
+          mimeType: 'image/png', width: metadata.width, height: metadata.height, sourceWidth: capture.sourceWidth,
+          sourceHeight: capture.sourceHeight, screenOrigin: capture.origin, monitor_ids: policy.ids,
+          topology_fingerprint: capture.topologyFingerprint };
         return { content: [{ type: 'text', text: JSON.stringify(dimensions) },
           { type: 'image', mimeType: 'image/png', data: png.toString('base64') }], structuredContent: { value: dimensions } };
       }
@@ -430,6 +514,15 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
     if (matches.length !== 1 || (control && attributed?.sessionId && attributed.conversationId &&
         !modeWindowAllowed(matches[0]!, control.mode, attributed.sessionId, attributed.conversationId)))
       return fail('DESKTOP_TARGET_UNPROVEN: window is outside this chat control mode or is missing/ambiguous.');
+    let snapshotPolicy: MonitorPolicy | null = null;
+    if (linuxSession() === 'x11') {
+      try { snapshotPolicy = await monitorPolicy(control); }
+      catch { return fail('NO_AUTHORIZED_MONITORS: no connected X11 monitor is permitted for this chat.'); }
+      const target = matches[0]!;
+      if (![target.x, target.y, target.width, target.height].every(Number.isFinite) ||
+          !rectWithinLinuxMonitors({ x: target.x!, y: target.y!, width: target.width!, height: target.height! }, snapshotPolicy.allowed))
+        return fail('WINDOW_OUTSIDE_AUTHORIZED_MONITORS: the complete window is not inside this chat’s permitted monitors.');
+    }
     const owner = principal();
     // Unowned observations get a single-use private namespace; no shared anonymous
     // snapshot store and no route from these refs into linux_act.
@@ -450,13 +543,14 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
     }
     if (owner) {
       observations.delete(owner);
-      observations.set(owner, { window: matches[0]!, session, refs, observedAt: Date.now() });
+      observations.set(owner, { window: matches[0]!, session, refs, monitorIds: snapshotPolicy?.ids ?? [],
+        topologyFingerprint: snapshotPolicy?.topologyFingerprint ?? null, observedAt: Date.now() });
       while (observations.size > MAX_OWNERS) observations.delete(observations.keys().next().value!);
     }
     return successful(result);
   }));
   if (reg.exposedCaps.control) reg.register('linux_act', toolDeclaration('linux_act', () => ({
-    description: 'Performs Linux input through AT-SPI refs or X11/XTest coordinates. Physical input requires /controlar-maquina, a fresh single-use frame_id, exact Safe-mode window ownership, live Screen+Control permission and Read-only off. A physical action returns a receipt and a new screenshot/frame_id. A short sequence accepts up to 6 ordered actions, each with its own receipt and screenshot; it stops on refused/unknown outcome, capture failure, Stop, Esc×3 or permission revocation. Coordinates are pixels in the observed window image. Example: {type:"brush_stroke",path:[{x:180,y:240},{x:195,y:220},{x:220,y:215},{x:245,y:230}],duration_ms:650,sample_interval_ms:16}. Compare every returned image with the expected result before continuing; never retry unknown actions. Browser windows and Chat Marks are excluded from Safe mode. XTest has no pen pressure.',
+    description: 'Performs Linux input through AT-SPI refs or X11/XTest coordinates. Physical input requires /controlar-maquina, a fresh single-use frame_id, exact Safe-mode window ownership, live Screen+Control permission and Read-only off. X11 keypress/type also require a targeted authorized window frame; the native helper verifies that exact window is focused and fully inside permitted monitors before each key press. Display-only frames cannot send keys. A physical action returns a receipt and a new screenshot/frame_id. A short sequence accepts up to 6 ordered actions, each with its own receipt and screenshot; it stops on refused/unknown outcome, capture failure, Stop, Esc×3 or permission revocation. Coordinates are pixels in the observed window image. Example: {type:"brush_stroke",path:[{x:180,y:240},{x:195,y:220},{x:220,y:215},{x:245,y:230}],duration_ms:650,sample_interval_ms:16}. Compare every returned image with the expected result before continuing; never retry unknown actions. Browser windows and Chat Marks are excluded from Safe mode. XTest has no pen pressure.',
     inputSchema: actSchema,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
   }), 'linux'), async input => {
@@ -481,6 +575,11 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
       if (!frame || frame.frameId !== input.frame_id || Date.now() - frame.observedAt < 0 || Date.now() - frame.observedAt > MAX_REF_AGE_MS)
         return actionReceipt('refused', 'STALE_OR_MISSING_PHYSICAL_FRAME');
       if (frame.generation !== control.generation) return actionReceipt('refused', 'CONTROL_GENERATION_CHANGED');
+      let framePolicy: MonitorPolicy;
+      try { framePolicy = await monitorPolicy(control); }
+      catch { return actionReceipt('refused', 'NO_AUTHORIZED_MONITORS'); }
+      if (frame.topologyFingerprint !== framePolicy.topologyFingerprint || !sameMonitorIds(frame.monitorIds, framePolicy.ids))
+        return actionReceipt('refused', 'MONITOR_TOPOLOGY_OR_SELECTION_CHANGED');
       if (frame.window) {
         if (input.window_id !== frame.window.id || !computerWindowAllowed(attributed.sessionId ?? '', attributed.conversationId ?? '', windowKey(frame.window)))
           return actionReceipt('refused', 'SAFE_MODE_WINDOW_NOT_OWNED');
@@ -504,15 +603,27 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
               !isComputerActionCurrent(attributed.sessionId ?? '', attributed.conversationId ?? '', lease.state.generation)) return false;
           const latest = await currentComputerControl(attributed.sessionId ?? '', attributed.conversationId ?? '');
           if (!latest || latest.generation !== lease.state.generation || latest.mode !== control.mode) return false;
+          const latestPolicy = await monitorPolicy(latest).catch(() => null);
+          if (!latestPolicy || latestPolicy.topologyFingerprint !== frame.topologyFingerprint ||
+              !sameMonitorIds(latestPolicy.ids, frame.monitorIds)) return false;
           if (expectedWindow) {
             if (!computerWindowAllowed(attributed.sessionId ?? '', attributed.conversationId ?? '', windowKey(expectedWindow))) return false;
             const currentWindows = await inventory(lease.signal);
             if (!Array.isArray(currentWindows) || !identityStillMatches(expectedWindow, currentWindows, control.mode)) return false;
             const currentWindow = currentWindows.find(row => row.id === expectedWindow.id);
+            if (requiresFocusedTarget) {
+              const matchingNativeWindows = currentWindows.filter(row => row.app_name === expectedWindow.app_name &&
+                row.pid === expectedWindow.pid && row.process_instance === expectedWindow.process_instance &&
+                windowGeometryMatches(expectedWindow, row));
+              if (matchingNativeWindows.length !== 1 || matchingNativeWindows[0]!.id !== expectedWindow.id) return false;
+            }
             // The XTest coordinates were translated from the observed frame's
             // origin. A reused window ID/PID is not enough: a move/resize must
             // invalidate that coordinate frame before every native dispatch.
-            if (!currentWindow || !windowGeometryMatches(expectedWindow, currentWindow)) return false;
+            if (!currentWindow || !windowGeometryMatches(expectedWindow, currentWindow) ||
+                ![currentWindow.x, currentWindow.y, currentWindow.width, currentWindow.height].every(Number.isFinite) ||
+                !rectWithinLinuxMonitors({ x: currentWindow.x!, y: currentWindow.y!, width: currentWindow.width!,
+                  height: currentWindow.height! }, latestPolicy.allowed)) return false;
             const afterInventory = await currentComputerControl(attributed.sessionId ?? '', attributed.conversationId ?? '');
             if (!afterInventory || afterInventory.generation !== lease.state.generation || refusal(true) || refusal(false)) return false;
           } else if (latest.mode !== 'complete') return false;
@@ -524,6 +635,7 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
         let responseBytes = 0;
         let currentFrame = frame;
         let currentWindow = frame.window;
+        const requiresFocusedTarget = steps.some(step => step.action.type === 'keypress' || step.action.type === 'type');
         let inputDuration = 0;
         for (let index = 0; index < steps.length; index++) {
           const step = steps[index]!;
@@ -549,7 +661,10 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
             break;
           }
           attemptedInput = true;
-          const dispatched = await linuxAct([translated], { signal: lease.signal, authorize: () => authorize(currentWindow) });
+          const dispatched = await linuxAct([translated], { signal: lease.signal, authorize: () => authorize(currentWindow),
+            allowedMonitorIds: currentFrame.monitorIds, expectedTopologyFingerprint: currentFrame.topologyFingerprint,
+            expectedWindow: currentWindow ? { id: currentWindow.id, pid: currentWindow.pid,
+              x: currentWindow.x!, y: currentWindow.y!, width: currentWindow.width!, height: currentWindow.height! } : null });
           const receipt = dispatched.receipts[0];
           const outcome = receipt?.outcome ?? 'unknown';
           if (outcome !== 'delivered') {
@@ -564,7 +679,7 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
             for (let later = index + 1; later < steps.length; later++) receipts.push({ index: later, type: steps[later]!.action.type, outcome: 'refused', reason: 'PREVIOUS_ACTION_UNKNOWN' });
             break;
           }
-          const captured = await capturePhysicalFrame(currentFrame, lease.signal);
+          const captured = await capturePhysicalFrame(currentFrame, attributed.sessionId ?? '', attributed.conversationId ?? '', lease.signal);
           if (!('frame' in captured)) {
             physicalFrames.delete(owner);
             receipts.push({ index, type: step.action.type, outcome: 'unknown', reason: 'POST_ACTION_CAPTURE_FAILED' });
@@ -578,7 +693,8 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
           const stepMeta = { index, type: step.action.type, outcome: 'delivered' as const, frame_id: currentFrame.frameId,
             scope: currentFrame.window ? 'window' : 'display', window_id: currentFrame.window?.id ?? null,
             width: captured.width, height: captured.height, sourceWidth: captured.sourceWidth, sourceHeight: captured.sourceHeight,
-            screenOrigin: captured.screenOrigin, compareBeforeContinuing: true };
+            screenOrigin: captured.screenOrigin, monitor_ids: currentFrame.monitorIds,
+            topology_fingerprint: currentFrame.topologyFingerprint, compareBeforeContinuing: true };
           const stepText = JSON.stringify(stepMeta);
           const imageWireBytes = Math.ceil(captured.image.length * 4 / 3);
           const stepBytes = Buffer.byteLength(stepText, 'utf8') + imageWireBytes;
@@ -631,6 +747,16 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
       observations.delete(owner);
       return actionReceipt('refused', 'OBSERVATION_EXPIRED');
     }
+    if (linuxSession() === 'x11') {
+      const observedPolicy = await monitorPolicy(control).catch(() => null);
+      if (!observedPolicy || observed.topologyFingerprint !== observedPolicy.topologyFingerprint ||
+          !sameMonitorIds(observed.monitorIds, observedPolicy.ids) ||
+          !Number.isFinite(observed.window.x) || !Number.isFinite(observed.window.y) ||
+          !Number.isFinite(observed.window.width) || !Number.isFinite(observed.window.height) ||
+          !rectWithinLinuxMonitors({ x: observed.window.x!, y: observed.window.y!,
+            width: observed.window.width!, height: observed.window.height! }, observedPolicy.allowed))
+        return actionReceipt('refused', 'MONITOR_TOPOLOGY_OR_SELECTION_CHANGED');
+    }
     if (!computerWindowAllowed(attributed.sessionId ?? '', attributed.conversationId ?? '', windowKey(observed.window)))
       return actionReceipt('refused', 'SAFE_MODE_WINDOW_NOT_OWNED');
     const lease = beginComputerAction(attributed.sessionId ?? '', attributed.conversationId ?? '');
@@ -640,8 +766,13 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
       const sameRefControl = async (): Promise<boolean> => {
         if (lease.signal.aborted || principal() !== owner || refusal(true)) return false;
         const current = await currentComputerControl(attributed.sessionId ?? '', attributed.conversationId ?? '');
-        return !!current && current.generation === lease.state.generation && current.mode === control.mode &&
-          !lease.signal.aborted && principal() === owner && !refusal(true);
+        if (!current || current.generation !== lease.state.generation || current.mode !== control.mode) return false;
+        if (linuxSession() === 'x11') {
+          const latestPolicy = await monitorPolicy(current).catch(() => null);
+          if (!latestPolicy || latestPolicy.topologyFingerprint !== observed.topologyFingerprint ||
+              !sameMonitorIds(latestPolicy.ids, observed.monitorIds)) return false;
+        }
+        return !lease.signal.aborted && principal() === owner && !refusal(true);
       };
       try { await checkLinuxDesktopVersion(undefined, lease.signal); }
       catch { return actionReceipt('refused', lease.signal.aborted ? 'CHAT_CONTROL_REVOKED' : 'DESKTOP_BACKEND_UNAVAILABLE'); }
@@ -660,6 +791,17 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
           !identityStillMatches(observed.window, current, control.mode) || !observed.refs.has(input.ref) ||
           !modeWindowAllowed(observed.window, control.mode, attributed.sessionId ?? '', attributed.conversationId ?? ''))
         return actionReceipt('refused', 'DESKTOP_TARGET_UNPROVEN');
+      if (linuxSession() === 'x11') {
+        const latestPolicy = await monitorPolicy(control).catch(() => null);
+        const currentWindow = current.filter(row => row.id === observed.window.id);
+        if (!latestPolicy || latestPolicy.topologyFingerprint !== observed.topologyFingerprint ||
+            !sameMonitorIds(latestPolicy.ids, observed.monitorIds) || currentWindow.length !== 1 ||
+            !Number.isFinite(currentWindow[0]!.x) || !Number.isFinite(currentWindow[0]!.y) ||
+            !Number.isFinite(currentWindow[0]!.width) || !Number.isFinite(currentWindow[0]!.height) ||
+            !rectWithinLinuxMonitors({ x: currentWindow[0]!.x!, y: currentWindow[0]!.y!,
+              width: currentWindow[0]!.width!, height: currentWindow[0]!.height! }, latestPolicy.allowed))
+          return actionReceipt('refused', 'MONITOR_TOPOLOGY_OR_SELECTION_CHANGED');
+      }
       const revoked = refusal(true); if (revoked) return actionReceipt('refused', 'DESKTOP_PERMISSION_REVOKED', safeErrorText(revoked));
       if (!await sameRefControl()) return actionReceipt('refused', 'CHAT_CONTROL_REVOKED_BEFORE_INPUT');
       if (!computerWindowAllowed(attributed.sessionId ?? '', attributed.conversationId ?? '', windowKey(observed.window)))
@@ -687,13 +829,15 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
     }
   });
   if (options.includeOpen !== false && reg.exposedCaps.control) reg.register('linux_open', toolDeclaration('linux_open', () => ({
-    description: 'Opens an installed Linux desktop application by desktop-file app ID. Safe mode currently allowlists GIMP and registers its window only when the exact launched process is observed; Complete mode accepts any valid desktop app ID. The launch is scoped to the proven chat. An unknown delivery result does not establish whether the application opened. Requires Linux Desktop opt-in, live Control permission and Read-only off.',
+    description: 'Opens an installed Linux desktop application by desktop-file app ID. Safe mode allowlists GIMP and requires its exact launched process; Complete mode accepts any valid desktop app ID. On X11, the new window is moved and maximized inside an authorized monitor, reverified as stable, then a fresh window frame is returned. The launch is scoped to the proven chat. An unknown delivery result does not establish whether the application opened. Requires Linux Desktop opt-in, live Screen and Control permissions and Read-only off.',
     inputSchema: openSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
   }), 'linux'), async input => {
     let result: ToolResult | undefined;
     try {
       result = await reg.guarded('control', 'linux_open', async () => {
+    const screenDenied = refusal(false);
+    if (screenDenied) return actionReceipt('refused', 'DESKTOP_SCREEN_PERMISSION_REQUIRED', safeErrorText(screenDenied));
     const denied = refusal(true); if (denied) return actionReceipt('refused', 'DESKTOP_PERMISSION_REQUIRED', safeErrorText(denied));
     const attributed = provenPrincipal();
     if (!attributed?.sessionId || !attributed.conversationId) return actionReceipt('refused', 'DESKTOP_IDENTITY_REQUIRED');
@@ -706,19 +850,32 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
     await previousLaunch;
     const state = lease.state;
     const sameControl = async (): Promise<boolean> => {
-      if (lease.signal.aborted || principal() !== attributed.key || refusal(true)) return false;
+      if (lease.signal.aborted || principal() !== attributed.key || refusal(false) || refusal(true)) return false;
       const latest = await currentComputerControl(attributed.sessionId!, attributed.conversationId!);
-      return !!latest && latest.generation === state.generation && latest.mode === state.mode && !lease.signal.aborted && !refusal(true);
+      return !!latest && latest.generation === state.generation && latest.mode === state.mode &&
+        !lease.signal.aborted && !refusal(false) && !refusal(true);
     };
     if (!await sameControl()) return actionReceipt('refused', 'COMPUTER_CONTROL_REVOKED_BEFORE_LAUNCH');
+    if (linuxSession() !== 'x11') return actionReceipt('refused', 'APP_WINDOW_PLACEMENT_REQUIRES_X11');
+    let launchPolicy: MonitorPolicy;
+    try { launchPolicy = await monitorPolicy(state); }
+    catch { return actionReceipt('refused', 'NO_AUTHORIZED_MONITORS'); }
+    const targetMonitor = [...launchPolicy.allowed].sort((a, b) =>
+      b.width * b.height - a.width * a.height || a.x - b.x || a.y - b.y || a.id.localeCompare(b.id))[0]!;
       const before = await inventory(lease.signal);
     if (!Array.isArray(before)) return actionReceipt('refused', 'WINDOW_INVENTORY_UNAVAILABLE');
     if (!await sameControl()) return actionReceipt('refused', 'COMPUTER_CONTROL_REVOKED_BEFORE_LAUNCH');
-    const safeExecutable: Record<string, string> = { gimp: 'gimp', 'org.gimp.GIMP': 'gimp' };
-    const executable = state.mode === 'safe' ? safeExecutable[input.appId] : 'gtk-launch';
+    // GIMP normally forwards to the pre-existing process and exits; Safe mode
+    // can prove ownership only when this chat gets the process that owns its window.
+    const safeLaunchers: Record<string, { executable: string; args: string[] }> = {
+      gimp: { executable: 'gimp', args: ['--new-instance'] },
+      'org.gimp.GIMP': { executable: 'gimp', args: ['--new-instance'] }
+    };
+    const safeLauncher = state.mode === 'safe' ? safeLaunchers[input.appId] : undefined;
+    const executable = state.mode === 'safe' ? safeLauncher?.executable : 'gtk-launch';
     if (!executable) return actionReceipt('refused', 'SAFE_LAUNCHER_NOT_ALLOWLISTED');
     if (!await sameControl()) return actionReceipt('refused', 'COMPUTER_CONTROL_REVOKED_BEFORE_LAUNCH');
-    const child = spawn(executable, state.mode === 'safe' ? [] : [input.appId],
+    const child = spawn(executable, state.mode === 'safe' ? safeLauncher!.args : [input.appId],
       { shell: false, detached: true, stdio: 'ignore' });
     const spawned = await new Promise<'spawned' | 'refused' | 'unknown'>(resolve => {
       let settled = false;
@@ -738,22 +895,127 @@ export function registerLinuxDesktopTools(reg: SurfaceRegistrar, options: { incl
     if (spawned === 'unknown') return actionReceipt('unknown', 'APP_LAUNCH_SPAWN_STATUS_UNKNOWN');
     child.unref();
     if (!await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_LAUNCH');
-    await new Promise(resolve => setTimeout(resolve, 1200));
-    if (!await sameControl())
-      return actionReceipt('unknown', 'CONTROL_REVOKED_AFTER_LAUNCH');
-    const after = await inventory(lease.signal);
-    if (!Array.isArray(after)) return actionReceipt('unknown', 'APP_LAUNCH_WINDOW_UNKNOWN');
-    if (!await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY');
     const prior = new Set(before.map(windowKey));
     const token = input.appId.split('.').at(-1)!.replace(/[^a-z0-9]/gi, '').toLowerCase();
-    const added = after.filter(window => !prior.has(windowKey(window)) &&
-      (state.mode === 'complete' ? completeWindow(window) : safeWindow(window)) &&
-      (state.mode === 'complete' || (typeof child.pid === 'number' && window.pid === child.pid)) &&
-      window.app_name.replace(/[^a-z0-9]/gi, '').toLowerCase().includes(token));
-    if (added.length !== 1) return actionReceipt('unknown', added.length ? 'APP_LAUNCH_AMBIGUOUS_WINDOW' : 'APP_LAUNCH_WINDOW_NOT_OBSERVED');
-    if (state.mode === 'safe' && !recordComputerWindowOpened(attributed.sessionId, attributed.conversationId, windowKey(added[0]!)))
-      return actionReceipt('unknown', 'WINDOW_OWNERSHIP_NOT_RECORDED');
-    return actionReceipt('delivered', 'APP_WINDOW_OPENED', { app: input.appId, window: added[0]!.app_name });
+    const deadline = Date.now() + APP_WINDOW_DISCOVERY_MS;
+    const discovery = new AbortController();
+    const abortDiscovery = (): void => discovery.abort();
+    const discoveryTimer = setTimeout(abortDiscovery, APP_WINDOW_DISCOVERY_MS);
+    lease.signal.addEventListener('abort', abortDiscovery, { once: true });
+    let ambiguous = false;
+    let placementReason = 'APP_LAUNCH_WINDOW_NOT_OBSERVED';
+    let placedWindowKey: string | null = null;
+    let placedBounds: { x: number; y: number; width: number; height: number } | null = null;
+    let stableSamples = 0;
+    try {
+      while (Date.now() < deadline && !discovery.signal.aborted) {
+        if (!await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY');
+        const after = await inventory(discovery.signal);
+        if (lease.signal.aborted || !await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY');
+        if (!Array.isArray(after)) {
+          if (discovery.signal.aborted) break;
+          return actionReceipt('unknown', 'APP_LAUNCH_WINDOW_UNKNOWN');
+        }
+        const added = after.filter(window => !prior.has(windowKey(window)) &&
+          (state.mode === 'complete' ? completeWindow(window) : safeWindow(window)) &&
+          (state.mode === 'complete' || (typeof child.pid === 'number' && window.pid === child.pid)) &&
+          window.app_name.replace(/[^a-z0-9]/gi, '').toLowerCase().includes(token));
+        if (added.length > 1) {
+          ambiguous = true;
+          placementReason = 'APP_LAUNCH_AMBIGUOUS_WINDOW';
+        } else if (added.length === 1) {
+          const candidate = added[0]!;
+          if (![candidate.x, candidate.y, candidate.width, candidate.height].every(Number.isFinite)) {
+            placementReason = 'APP_WINDOW_BOUNDS_UNAVAILABLE';
+          } else {
+            const key = windowKey(candidate);
+            if (placedWindowKey !== key) {
+              placedWindowKey = key;
+              placedBounds = null;
+              stableSamples = 0;
+            }
+            const currentPolicy = await monitorPolicy(state).catch(() => null);
+            if (!currentPolicy || currentPolicy.topologyFingerprint !== launchPolicy.topologyFingerprint ||
+                !sameMonitorIds(currentPolicy.ids, launchPolicy.ids)) {
+              placementReason = 'MONITOR_TOPOLOGY_OR_SELECTION_CHANGED';
+            } else if (!placedBounds) {
+              try {
+                const placement = await linuxPlaceAndMaximizeWindow({ pid: candidate.pid, x: candidate.x!, y: candidate.y!,
+                  width: candidate.width!, height: candidate.height! }, targetMonitor, lease.signal);
+                placementReason = placement.reason;
+                if (placement.ok && placement.bounds && placement.outerBounds &&
+                    rectWithinLinuxMonitors(placement.outerBounds, [targetMonitor])) {
+                  placedBounds = { x: placement.bounds.x, y: placement.bounds.y,
+                    width: placement.bounds.width, height: placement.bounds.height };
+                  placementReason = 'APP_WINDOW_PLACEMENT_UNCONFIRMED';
+                } else return actionReceipt('unknown', placement.ok ? 'APP_WINDOW_PLACEMENT_UNCONFIRMED' : placement.reason);
+              } catch {
+                return actionReceipt('unknown', lease.signal.aborted ? 'COMPUTER_CONTROL_REVOKED_DURING_WINDOW_PLACEMENT' : 'APP_WINDOW_PLACEMENT_FAILED');
+              }
+            } else {
+              const matchesPlacedBounds = Math.abs(candidate.x! - placedBounds.x) <= 2 &&
+                Math.abs(candidate.y! - placedBounds.y) <= 2 && Math.abs(candidate.width! - placedBounds.width) <= 2 &&
+                Math.abs(candidate.height! - placedBounds.height) <= 2;
+              if (matchesPlacedBounds && rectWithinLinuxMonitors({ x: candidate.x!, y: candidate.y!,
+                width: candidate.width!, height: candidate.height! }, [targetMonitor])) {
+                stableSamples++;
+                if (stableSamples >= APP_WINDOW_STABLE_SAMPLES) {
+                  const finalPolicy = await monitorPolicy(state).catch(() => null);
+                  if (!finalPolicy || finalPolicy.topologyFingerprint !== launchPolicy.topologyFingerprint ||
+                      !sameMonitorIds(finalPolicy.ids, launchPolicy.ids))
+                    return actionReceipt('unknown', 'MONITOR_TOPOLOGY_OR_SELECTION_CHANGED');
+                  if (!await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY');
+                  let capture: Awaited<ReturnType<typeof captureSelectedMonitors>>;
+                  try { capture = await captureSelectedMonitors(finalPolicy, candidate); }
+                  catch { return actionReceipt('unknown', 'APP_WINDOW_FRAME_CAPTURE_FAILED'); }
+                  if (capture.png.length > MAX_VIEW_IMAGE_BYTES || await validateImageBytes(capture.png) !== 'image/png')
+                    return actionReceipt('unknown', 'APP_WINDOW_FRAME_INVALID');
+                  const latest = await inventory(discovery.signal);
+                  if (!Array.isArray(latest)) return actionReceipt('unknown', 'APP_WINDOW_FINAL_IDENTITY_UNAVAILABLE');
+                  const finalRows = latest.filter(row => windowKey(row) === key);
+                  if (finalRows.length !== 1 || ![finalRows[0]!.x, finalRows[0]!.y, finalRows[0]!.width, finalRows[0]!.height].every(Number.isFinite) ||
+                      Math.abs(finalRows[0]!.x! - candidate.x!) > 2 || Math.abs(finalRows[0]!.y! - candidate.y!) > 2 ||
+                      Math.abs(finalRows[0]!.width! - candidate.width!) > 2 || Math.abs(finalRows[0]!.height! - candidate.height!) > 2 ||
+                      !rectWithinLinuxMonitors({ x: finalRows[0]!.x!, y: finalRows[0]!.y!, width: finalRows[0]!.width!,
+                        height: finalRows[0]!.height! }, [targetMonitor]) || !await sameControl())
+                    return actionReceipt('unknown', 'APP_WINDOW_FINAL_IDENTITY_CHANGED');
+                  if (state.mode === 'safe' && !recordComputerWindowOpened(attributed.sessionId, attributed.conversationId, key))
+                    return actionReceipt('unknown', 'WINDOW_OWNERSHIP_NOT_RECORDED');
+                  const frameId = ++physicalFrameId;
+                  const metadata = await sharp(capture.png).metadata();
+                  const frame: PhysicalFrame = { frameId, window: finalRows[0]!, x: capture.origin.x, y: capture.origin.y,
+                    width: metadata.width ?? 0, height: metadata.height ?? 0, monitorIds: [...finalPolicy.ids],
+                    topologyFingerprint: capture.topologyFingerprint, generation: state.generation, observedAt: Date.now() };
+                  physicalFrames.delete(attributed.key);
+                  physicalFrames.set(attributed.key, frame);
+                  while (physicalFrames.size > MAX_OWNERS) physicalFrames.delete(physicalFrames.keys().next().value!);
+                  const receipt = { outcome: 'delivered', reason: 'APP_WINDOW_OPENED',
+                    data: { app: input.appId, window: candidate.app_name, frame_id: frameId, mimeType: 'image/png',
+                      width: metadata.width, height: metadata.height, sourceWidth: capture.sourceWidth,
+                      sourceHeight: capture.sourceHeight, screenOrigin: capture.origin, monitor_ids: finalPolicy.ids,
+                      topology_fingerprint: capture.topologyFingerprint } };
+                  return { content: [{ type: 'text', text: JSON.stringify(receipt) },
+                    { type: 'image', mimeType: 'image/png', data: capture.png.toString('base64') }], structuredContent: { value: receipt } };
+                }
+                placementReason = 'APP_WINDOW_PLACEMENT_STABILIZING';
+              } else {
+                placedBounds = null;
+                placedWindowKey = null;
+                stableSamples = 0;
+                placementReason = 'APP_WINDOW_PLACEMENT_UNCONFIRMED';
+              }
+            }
+          }
+        }
+        const remaining = deadline - Date.now();
+        if (remaining > 0) await new Promise(resolve => setTimeout(resolve, Math.min(APP_WINDOW_DISCOVERY_INTERVAL_MS, remaining)));
+      }
+      if (lease.signal.aborted || !await sameControl()) return actionReceipt('unknown', 'CONTROL_REVOKED_DURING_WINDOW_DISCOVERY');
+      return actionReceipt('unknown', ambiguous ? 'APP_LAUNCH_AMBIGUOUS_WINDOW' : placementReason);
+    } finally {
+      clearTimeout(discoveryTimer);
+      lease.signal.removeEventListener('abort', abortDiscovery);
+    }
     } finally { lease.finish(); releaseLaunch(); }
       });
       return result;

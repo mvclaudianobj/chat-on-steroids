@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { AGENT_DESKTOP } from './packaging-versions.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const lock = JSON.parse(await fs.readFile(path.join(root, 'package-lock.json'), 'utf8'));
@@ -10,7 +11,7 @@ const notices = [
   '',
   'CoS remains MIT licensed; see LICENSE. This inventory preserves the license and notice texts',
   'of the production npm components present when this build was prepared. Platform-specific',
-  'Electron/Chromium, native image libraries, ripgrep and tunnel-client notices also accompany',
+  'Electron/Chromium, native image libraries, ripgrep, tunnel-client and Linux agent-desktop notices accompany',
   'their respective packaged binaries. Optional packages for other targets are supplied by',
   'the packaging pipeline together with their notices.',
   '',
@@ -45,6 +46,13 @@ notices.push('='.repeat(80), 'Atkinson Hyperlegible Next — the Appearance font
   'Source: https://www.npmjs.com/package/@fontsource-variable/atkinson-hyperlegible-next/v/5.2.6',
   'CoS bundles its unmodified Latin and Latin Extended variable-weight WOFF2 files, upright and italic.', '');
 notices.push('--- Atkinson Hyperlegible Next LICENSE ---', await fs.readFile(path.join(root, 'docs/licenses/atkinson-hyperlegible-next/LICENSE'), 'utf8'), '');
+notices.push('='.repeat(80), `agent-desktop ${AGENT_DESKTOP.version} — Linux desktop accessibility CLI`,
+  'Source: https://github.com/vercel-labs/agent-desktop/tree/v1.0.2',
+  'Linux x86_64 archive SHA-256: ad661b7a3fd8f990a769243f4889a240ca0e2c8dab3ef5bddd6019086c71e0b4',
+  'Linux aarch64 archive SHA-256: 864cb782e0afc8bf0df19622016b24bdbd1a83fc7749f784ee82aa49a7f845eb',
+  'The package includes the upstream CLI and its linux clipboard-owner helper. The release archive is downloaded by hash.',
+  '', '--- agent-desktop Apache License 2.0 ---',
+  await fs.readFile(path.join(root, 'docs/licenses/agent-desktop/LICENSE-2.0.txt'), 'utf8'), '');
 let count = 0;
 for (const [relative, entry] of Object.entries(lock.packages).sort(([a], [b]) => a.localeCompare(b))) {
   if (!relative || entry.dev === true) continue;

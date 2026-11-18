@@ -81,6 +81,10 @@ it('adds factual desktop-control guidance to the exact prepared chat followup', 
   expect(text).toContain('controle do desktop está ativo no modo Seguro');
   expect(text).toContain('linux_observe');
   expect(text).toContain('linux_act');
+  expect(text).toContain('Você deve chamar diretamente as ferramentas do conector Chat Marks Desktop');
+  expect(text).toContain('comece com linux_observe');
+  expect(text).toContain('confira o receipt, o novo frame_id e a imagem retornada');
+  expect(text).toContain('Não peça ao CEO para executar essas ferramentas');
   expect(userPromptText(text)).toBe('Desenhe no GIMP');
   const combined = await prepareSkillFollowup('Continue', 'Continue', undefined, {
     additionalInstructions: '[CHAT REMOTE MODE] remote session context',

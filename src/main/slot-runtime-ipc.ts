@@ -13,7 +13,7 @@ import { currentNativeSlotSignInState } from './slot-native-account.js';
 const slotRequest = z.object({ slot: z.union([z.literal(1), z.literal(2), z.literal(3)]) }).strict();
 
 /** A transport-only test is not a successful native verification receipt. */
-function hasCurrentSlotProof(state: ReturnType<typeof getSlotConnectionState>, now = Date.now()): boolean {
+export function hasCurrentSlotProof(state: ReturnType<typeof getSlotConnectionState>, now = Date.now()): boolean {
   const generation = state.connectionGeneration;
   if (!Number.isSafeInteger(generation) || generation === null || generation < 1) return false;
   const verified = (kind: 'account' | 'plugin'): boolean => {
@@ -26,6 +26,11 @@ function hasCurrentSlotProof(state: ReturnType<typeof getSlotConnectionState>, n
       item.expiresAt > now && item.expiresAt > item.verifiedAt;
   };
   const test = state.lastTest;
+  const config = getConfig();
+  const desktopTunnelId = state.slot === 1
+    ? config.tunnel.desktopTunnelId
+    : config.setupProfiles?.find(profile => profile.id === config.ui.slots?.[state.slot]?.setupProfileId)?.desktopTunnelId;
+  const requiredTunnels = desktopTunnelId ? ['core', 'plugins', 'desktop'] : ['core', 'plugins'];
   return verified('account') && verified('plugin') && !!test?.ok &&
     test.connectionGeneration === generation &&
     test.bindingEpoch === state.account.bindingEpoch &&
@@ -33,7 +38,7 @@ function hasCurrentSlotProof(state: ReturnType<typeof getSlotConnectionState>, n
     Number.isFinite(test.at) && test.at <= now &&
     test.at >= Math.max(state.account.verifiedAt!, state.plugin.verifiedAt!) &&
     test.at < Math.min(state.account.expiresAt!, state.plugin.expiresAt!) &&
-    ['core', 'plugins', 'desktop'].every(id => state.tunnels[id as keyof typeof state.tunnels].state === 'connected');
+    requiredTunnels.every(id => state.tunnels[id as keyof typeof state.tunnels].state === 'connected');
 }
 
 export function registerSlotRuntimeIpc(getWindow: () => BrowserWindow | null, isQuitting: () => boolean = () => false): void {
@@ -45,13 +50,14 @@ export function registerSlotRuntimeIpc(getWindow: () => BrowserWindow | null, is
   const browserStatus = (slot: 2 | 3) => {
     const running = additionalSlotBrowserRunning(slot);
     const signIn = running ? currentNativeSlotSignInState(slot) : null;
+    const account = getSlotConnectionState(slot).account.state === 'verified' ? 'verified' as const : 'unverified' as const;
     return {
       state: running ? 'open' as const : 'closed' as const,
       visible: running && additionalSlotBrowserVisible(slot),
       signIn: signIn === true ? 'signed-in' as const : signIn === false ? 'signed-out' as const : 'unknown' as const,
       // Cookie presence is a session observation, never proof that this is the
       // account the person intended to use for this slot.
-      account: 'unverified' as const
+      account
     };
   };
   registerMarkspanelProtectedIpc('slots:browserStatus', async (event, payload) => {

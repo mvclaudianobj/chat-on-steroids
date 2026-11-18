@@ -178,6 +178,12 @@ function refuseSlotProof(context: CallContext, reason: SlotProofFailure, slot?: 
     const resolvedSlot = slot ?? context.slotIdentity?.slot ?? nativeSlot ?? inboundSlotRoute()?.slot ?? 'unknown';
     logWarn(`MCP_SLOT_PROOF_REQUIRED reason=${reason} surface=${proofRefusalSurfaces.get(context) ?? 'unknown'} slot=${resolvedSlot}`);
   }
+  if (reason === 'slot-mismatch') {
+    const nativeSlot = nativeSlotRequestProof(context.caller.requestId)?.slot;
+    const ingressSlot = inboundSlotRoute()?.slot;
+    if (nativeSlot !== undefined && ingressSlot !== undefined && nativeSlot !== ingressSlot)
+      return `${MCP_SLOT_PROOF_REQUIRED} This chat is bound to Slot ${nativeSlot}, but the request arrived through Slot ${ingressSlot}'s connector. Add or select the matching connector in that slot's ChatGPT account.`;
+  }
   return MCP_SLOT_PROOF_REQUIRED;
 }
 

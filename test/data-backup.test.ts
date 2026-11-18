@@ -45,6 +45,7 @@ async function seed() {
 describe('manifest and contents', () => {
   it('keeps user data, vault files and skills, and leaves out caches, logs and node_modules', async () => {
     await seed();
+    await write('cluster-identity.json', '{"version":1,"installationId":"0123456789abcdef0123456789abcdef","nickname":"local"}');
     expect(await collectFiles(userData)).toEqual(['company/company.json', 'config.json', 'marks-vault.json', 'secrets.bin', 'sessions/abc/meta.json', 'skills/s1/SKILL.md']);
   });
 
@@ -100,7 +101,7 @@ describe('manifest and contents', () => {
   });
 
   it('flags excluded paths', () => {
-    for (const rel of ['Cache/a', 'DawnCache/a', 'GrpcShaderCache/a', 'x/node_modules/y', 'brain/engine-mcp/s', 'debug.log', 'a/b.log.1']) expect(isExcluded(rel)).toBe(true);
+    for (const rel of ['Cache/a', 'DawnCache/a', 'GrpcShaderCache/a', 'x/node_modules/y', 'brain/engine-mcp/s', 'debug.log', 'a/b.log.1', 'cluster-identity.json']) expect(isExcluded(rel)).toBe(true);
     for (const rel of ['config.json', 'sessions/a/meta.json', 'brain/brain.sqlite', 'pets/p/pet.json']) expect(isExcluded(rel)).toBe(false);
   });
 });

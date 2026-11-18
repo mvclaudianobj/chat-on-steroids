@@ -18,11 +18,14 @@ const freshnessKeys = [
   'Outdated slot result ignored'
 ] as const;
 const activationKeys = ['Enable this slot and connect'] as const;
+const connectionKeys = ['Connected (account verified)'] as const;
 const browserKeys = [
   'Open Slot {0} browser', 'Browser status unavailable', 'Browser closed',
   'Browser open · ChatGPT session detected; account not verified',
+  'Browser open · ChatGPT session detected; account verified',
   'Browser open · ChatGPT not signed in', 'Browser open · ChatGPT sign-in not checked',
   'Browser running in background · ChatGPT session detected; account not verified',
+  'Browser running in background · ChatGPT session detected; account verified',
   'Browser running in background · ChatGPT not signed in',
   'Browser running in background · ChatGPT sign-in not checked',
   'Slot browser could not be opened.',
@@ -48,6 +51,10 @@ describe('per-slot wizard plugin terminology', () => {
       for (const key of activationKeys) {
         expect(translations[key], `${language}: missing activation action`).toBeTruthy();
         expect(translations[key], `${language}: activation action must be localized`).not.toBe(key);
+      }
+      for (const key of connectionKeys) {
+        expect(translations[key], `${language}: missing account status`).toBeTruthy();
+        expect(translations[key], `${language}: account status must be localized`).not.toBe(key);
       }
       for (const key of browserKeys) {
         expect(translations[key], `${language}: missing browser status/action`).toBeTruthy();

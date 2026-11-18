@@ -6,6 +6,8 @@
  * nothing here is decided by the API itself. Secret-bearing fields (MCP path tokens, public
  * URLs, tunnel ids, plugin sources and config values) are deliberately absent, not masked.
  */
+import type { CompanyPrincipal } from './company.js';
+
 export const CONTROL_API_PROTOCOL = 1;
 
 /** Listed in every health reply, so a caller learns what this build serves without guessing. */
@@ -26,7 +28,7 @@ export const CONTROL_API_ROUTES = [
   '/v1/session-import/sources',
   '/v1/session-import/sessions',
   '/v1/session-import/preview',
-  '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config'
+  '/v1/projects', '/v1/projects/{id}/groups', '/v1/notifications', '/v1/company/bindings', '/v1/company/config', '/v1/cluster/identity'
 ] as const;
 
 /**
@@ -370,6 +372,10 @@ export interface ControlApiEvents {
 export interface ControlApiInput {
   id: string;
   sessionId: string | null;
+  /** Exact account slot reserved for a new chat, when the caller selected one. */
+  slot?: 1 | 2 | 3;
+  /** Requested company seat/role for a new chat, retained for later native-confirmed binding. */
+  projectPrincipal?: CompanyPrincipal;
   deliveredSessionId: string | null;
   conversationId: string | null;
   state: string;

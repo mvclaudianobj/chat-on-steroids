@@ -28,10 +28,27 @@ function profileSnapshot(): string {
     config.setupProfiles, config.ui.slots]);
 }
 
+/** A secondary credential belongs to its slot/profile assignment, not the
+ * listener's runtime ports, which can be filled while a connect is in flight. */
+function secondaryVaultOwnerSnapshot(slot: 2 | 3, profileId: string): string {
+  const config = getConfig();
+  return JSON.stringify([
+    config.tunnel.profileId ?? 'default',
+    config.setupProfiles?.some(profile => profile.id === profileId) === true,
+    ([2, 3] as const).map(candidate => {
+      const choice = config.ui.slots?.[candidate];
+      return [candidate, choice?.setupProfileId ?? null, choice?.enabled === true,
+        choice?.vaultResetPending === true];
+    }),
+    slot
+  ]);
+}
+
 export function registerSlotVaultConsent(
   getWindow: () => BrowserWindow | null,
   state: () => Promise<unknown>,
-  afterProfileCommit: () => Promise<void>
+  afterProfileCommit: () => Promise<void>,
+  afterSecondaryCredentialCommit: (slot: 2 | 3) => Promise<void>
 ): void {
   // One native credential confirmation per slot at a time, independently of
   // DOM remounts or a second genuine click while the first dialog is open.
@@ -157,7 +174,7 @@ export function registerSlotVaultConsent(
         !config.setupProfiles?.some(profile => profile.id === profileId) ||
         ([1, 2, 3] as const).some(slot => slot !== request.slot && config.ui.slots?.[slot]?.setupProfileId === profileId))
       throw new Error('Slot Setup changed during confirmation');
-    const expected = profileSnapshot();
+    const expected = secondaryVaultOwnerSnapshot(request.slot, profileId);
     if (!(await isEncryptionAvailable())) throw new Error('Secure credential storage unavailable');
     const decision = await dialog.showMessageBox(window, {
       type: 'warning', title: mainText('Confirm'), message: mainText('Save'),
@@ -169,13 +186,15 @@ export function registerSlotVaultConsent(
     let fenced = false;
     const check = (): void => {
       owner(event);
-      if (markspanelAdmissionEpoch() !== epoch || profileSnapshot() !== expected)
+      if (markspanelAdmissionEpoch() !== epoch ||
+          secondaryVaultOwnerSnapshot(request.slot, profileId) !== expected)
         throw new Error('Slot Setup changed during confirmation');
       if (!fenced) { revokeSlotVaultGrants(request.slot); fenced = true; }
     };
     check();
     await setSecretWithFence(slotSetupApiKeyRef(request.slot, profileId), request.value, check);
     check();
+    await afterSecondaryCredentialCommit(request.slot);
     // Never send the plaintext back; only a main-verified presence bit.
     return { slot: request.slot, profileId, saved: request.value.length > 0 };
   });
@@ -199,7 +218,7 @@ export function registerSlotVaultConsent(
     if (!installed || !new Set([...installed.credentialKeys,...(installed.fields??[])
       .filter(field=>field.secret).map(field=>field.key)]).has(request.field))
       throw new Error('Plugin credential field unavailable');
-    const expected=profileSnapshot();
+    const expected=secondaryVaultOwnerSnapshot(request.slot,request.profileId);
     const expectedPlugin = JSON.stringify([installed.credentialKeys, installed.fields, installed.enabled]);
     if (!(await isEncryptionAvailable())) throw new Error('Secure credential storage unavailable');
     const decision=await dialog.showMessageBox(window,{
@@ -213,7 +232,8 @@ export function registerSlotVaultConsent(
     let fenced=false;
     const check=():void=>{
       owner(event);
-      if(markspanelAdmissionEpoch()!==epoch||profileSnapshot()!==expected ||
+      if(markspanelAdmissionEpoch()!==epoch||
+          secondaryVaultOwnerSnapshot(request.slot,request.profileId)!==expected ||
           !getConfig().ui.slots?.[request.slot]?.allowedPlugins?.includes(request.pluginId) ||
           !pluginManager.snapshot().plugins.some(plugin=>plugin.id===request.pluginId && plugin.enabled &&
             JSON.stringify([plugin.credentialKeys,plugin.fields,plugin.enabled])===expectedPlugin))
@@ -224,6 +244,7 @@ export function registerSlotVaultConsent(
     await setSecretWithFence(slotPluginSecretRef(request.slot,request.profileId,request.pluginId,request.field),
       request.value,check);
     check();
+    await afterSecondaryCredentialCommit(request.slot);
     return {slot:request.slot,profileId:request.profileId,pluginId:request.pluginId,field:request.field,
       saved:request.value.length>0};
   });

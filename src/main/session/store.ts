@@ -3697,6 +3697,39 @@ export async function findSessionByConversation(
 }
 
 /**
+ * Distinguishes a genuinely unrecorded current chat from an ambiguous owner or an
+ * incomplete durable catalog. Safety-sensitive worker wake admission may create a
+ * clean session only for the first case; treating either of the latter cases as
+ * absence could mint a competing owner and make a delayed close receipt unsafe.
+ */
+export async function currentSessionOwnersForConversation(conversationId: string): Promise<{
+  complete: boolean;
+  sessions: SessionSummary[];
+  historicalSessions: SessionSummary[];
+}> {
+  if (!conversationId) return { complete: true, sessions: [], historicalSessions: [] };
+  const catalog = await ensureAttachmentCatalog();
+  if (!catalog.complete) return { complete: false, sessions: [], historicalSessions: [] };
+  const ids = new Set(catalog.current.get(conversationId) ?? []);
+  const historicalIds = new Set(catalog.historical.get(conversationId) ?? []);
+  for (const [id, entry] of open) {
+    if (entry.summary.conversationId === conversationId) ids.add(id);
+    if (entry.summary.chatIds.includes(conversationId)) historicalIds.add(id);
+  }
+  let unreadable = false;
+  const [currentRows, historicalRows] = await Promise.all([Promise.all([...ids].map(async id => {
+    try { return await getSession(id); }
+    catch { unreadable = true; return null; }
+  })), Promise.all([...historicalIds].map(async id => {
+    try { return await getSession(id); }
+    catch { unreadable = true; return null; }
+  }))]);
+  const sessions = currentRows.filter((summary): summary is SessionSummary => summary?.conversationId === conversationId);
+  const historicalSessions = historicalRows.filter((summary): summary is SessionSummary => summary?.chatIds.includes(conversationId) === true);
+  return { complete: !unreadable, sessions, historicalSessions };
+}
+
+/**
  * Has this ChatGPT conversation already been replaced inside any durable session lineage?
  *
  * This is intentionally independent of current attachment. Opening an old source chat after

@@ -9,13 +9,16 @@ export function createDecisionModal(id: string, label: string): HTMLDialogElemen
 }
 
 /** Cancel/Escape dismisses the surface, not the pending authorization itself. */
-export function presentDecisionModal(dialog: HTMLDialogElement, pending: boolean): void {
+export function presentDecisionModal(dialog: HTMLDialogElement, pending: boolean, options: { blocking?: boolean } = {}): void {
   if (!pending) {
     if (dialog.open) dialog.close();
     return;
   }
+  const blocking = options.blocking !== false;
+  dialog.classList.toggle('is-passive', !blocking);
   if (!dialog.open) {
-    dialog.showModal();
-    dialog.querySelector<HTMLButtonElement>('button')?.focus();
+    if (blocking) dialog.showModal();
+    else dialog.show();
+    if (blocking) dialog.querySelector<HTMLButtonElement>('button')?.focus();
   }
 }

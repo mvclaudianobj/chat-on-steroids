@@ -1,0 +1,38 @@
+import type { Config } from '../shared/types.js';
+import type { SlotConfig } from '../shared/slots.js';
+import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
+
+export type SecondarySlot = 2 | 3;
+export type SlotPortKind = 'bridgePort' | 'mcpPort';
+
+const RANGES: Record<SlotPortKind, readonly [number, number]> = {
+  bridgePort: [48_760, 48_779],
+  mcpPort: [49_760, 49_779]
+};
+
+export function defaultSecondarySlotPorts(slot: SecondarySlot): Pick<SlotConfig, SlotPortKind> {
+  return { bridgePort: 48_760 + slot - 2, mcpPort: 49_760 + slot - 2 };
+}
+
+/** Preferred first, then a bounded slot-owned range; never scan to an OS-assigned port. */
+export function secondarySlotPortCandidates(config: Config, slot: SecondarySlot,
+  kind: SlotPortKind): number[] {
+  const own = config.ui.slots?.[slot];
+  const preferred = own?.[kind] ?? defaultSecondarySlotPorts(slot)[kind];
+  const occupied = new Set<number>(BROWSER_BRIDGE_AUTO_PORTS);
+  const configuredPrimary = config.ui.browserBridgePort;
+  if (typeof configuredPrimary === 'number') occupied.add(configuredPrimary);
+  for (const candidate of [2, 3] as const) {
+    const row = config.ui.slots?.[candidate];
+    if (!row) continue;
+    for (const field of ['bridgePort', 'mcpPort'] as const) {
+      if (typeof row[field] === 'number' && (candidate !== slot || field !== kind))
+        occupied.add(row[field]!);
+    }
+  }
+  const [first, last] = RANGES[kind];
+  return [preferred, ...Array.from({ length: last - first + 1 }, (_, index) => first + index)]
+    .filter((candidate, index, all): candidate is number => typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1024 &&
+      candidate <= 65_535 && !occupied.has(candidate) && all.indexOf(candidate) === index);
+}
+

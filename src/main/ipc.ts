@@ -30,7 +30,7 @@ import { projectApprovalGrants, rememberProjectApproval, rememberUntilRestartApp
   revokeGlobalUntilRestartApproval, revokeProjectApproval, noteGlobalUntilRestartApprovalUse } from './approval-project-grants.js';
 import { resolveProjectApprovalScope } from './approval-project-scope.js';
 import { approvalCardView, approvalCardsView, approvalAnswerTokenForCard, approvalInbox, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoClickCardAnswer, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited, markCeoApprovalAnswerAudited, holdApprovalAnswerForAudit, withdrawApprovalAnswer, grantCeoApprovalOverride, excludeExistingApprovalFromNewBlanket, rememberCeoApprovalRerenderConsent } from './approval-wait.js';
-import { requestApprovalReread } from './approval-reread.js';
+import { requestApprovalReread, requestApprovalResync } from './approval-reread.js';
 import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
 import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
 import { peekSessionApprovalIdentity } from './session/store.js';
@@ -39,9 +39,12 @@ import { approvalBlanketFor, approvalBlanketsFor, approvalBlanketDiagnosis, gran
 import { currentRunId } from './agents.js';
 import { queueWorkerArchives, workerArchiveFinishDelayMs, readyForWake } from './worker-archive.js';
 import { registerDictationIpc } from './dictation.js';
-import { enableComputerControl, currentComputerControl, stopComputerControl, stopAllComputerControl,
-  desktopConnectorUsedInChat, type ComputerControlMode } from './computer/control-session.js';
+import { enableComputerControl, currentComputerControl, stopComputerControl, stopAllComputerControl, desktopConnectorUsedInChat, issueComputerControlCommandTicket, consumeComputerControlCommandTicket, type ComputerControlMode } from './computer/control-session.js';
+import { linuxMonitors } from './computer/linux-native.js';
+import { linuxGnomePortalCompatible, linuxScreenCaptureAvailable, linuxSession } from './computer/linux-availability.js';
+import { resolveLinuxMonitorIds, type LinuxMonitorState } from '../shared/linux-monitors.js';
 import { registerRemoteHostsIpc } from './remote/hosts-ipc.js';
+import { registerClusterIpc } from './cluster-ipc.js';
 import { revokeRemoteChat } from './remote/approval.js';
 import { remoteModeInstructions, mentionedRemoteInstructions } from './remote/mode.js';
 import { syncRemoteProfileProject } from './remote/mirror.js';
@@ -59,7 +62,7 @@ import { initCompanyStore } from './company-store.js';
 import { initCompanyLocalGrants } from './company-local-grants.js';
 import { revokeVaultChat } from './marks-vault-approval.js';
 import { registerSlotVaultConsent } from './slot-vault-consent.js';
-import { registerSlotRuntimeIpc } from './slot-runtime-ipc.js';
+import { hasCurrentSlotProof, registerSlotRuntimeIpc } from './slot-runtime-ipc.js';
 import { CONNECTOR_SUFFIX_MAX, CONNECTOR_SUFFIX_PATTERN } from '../shared/connector-names.js';
 import { setStopNoticeTranslations } from './stuck-notice.js';
 import { dialogLabel, mainText, setMainTextTranslations } from './main-texts.js';
@@ -145,7 +148,7 @@ import {
 import { MAX_GOAL_SYSTEM_PROMPT_CHARS } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS } from '../shared/handoff.js';
 import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
-import { applySettings, connect, disconnect, disconnectSlot, getStatus, onStatusChange, rememberRunningSurfaceTokens } from './connection.js';
+import { applySettings, connect, disconnect, getSlotConnectionState, getStatus, onStatusChange, rememberRunningSurfaceTokens, refreshSecondarySlotSettings } from './connection.js';
 import { effectiveCapabilities, getConfig, updateConfig, MAX_MCP_INSTRUCTIONS_CHARS, browserBridgePortSchema, settingsRecovered } from './config.js';
 import { currentMarksSystemPrompt } from './marks-system-prompt.js';
 import { UI_LANGUAGES } from '../shared/ui-language.js';
@@ -159,10 +162,10 @@ import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from '.
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
 import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts } from './diagnostics-report.js';
-import { answerUserRequest, clearProjectNote, listSessions, readTurnTraces, sessionDirectoryMissing } from './session/store.js';
+import { answerUserRequest, clearProjectNote, findSessionByConversation, listSessions, readTurnTraces, sessionDirectoryMissing } from './session/store.js';
 import { moveSessionToSlot } from './session/store.js';
-import { CHAT_SLOTS, SLOTS_IPC, type ChatSlot, type SlotsSnapshot } from '../shared/slots.js';
-import { slotConnection } from './slot-routing.js';
+import { CHAT_SLOTS, SLOTS_IPC, SLOT_SETUP_STEPS, type ChatSlot, type SlotSetupStepStatus, type SlotsSnapshot } from '../shared/slots.js';
+import { getConfiguredSlotBrowserConfig, getSlotRoutingConfig, owningSlot, slotConnection } from './slot-routing.js';
 import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
 import { markStartup } from './startup-timing.js';
@@ -199,6 +202,7 @@ import {
   cancelWorkerCommands,
   chatUrl,
   revealChatInBrowser,
+  requestApprovalCardReveal,
   chatTabObserved,
   pendingCommands,
   onBridgeChange,
@@ -273,7 +277,8 @@ import {
   validateCommandAllowlistRule
 } from '../shared/command-allowlist.js';
 import { cosBrowserSignedIn, onCosBrowserSignInChange } from './cos-browser/sign-in.js';
-import { loadCosBrowser, loadedCosBrowser, syncCosBrowser } from './cos-browser/selection.js';
+import { additionalSlotBrowserRunning, loadCosBrowser, loadedCosBrowser, openAdditionalSlotUrl,
+  openConfirmedSlotBrowser, syncCosBrowser } from './cos-browser/selection.js';
 import { historyTelemetrySnapshot } from './history-telemetry.js';
 import { snapshotContinuations } from './session/continuation.js';
 import { onConnectorProofChange } from './connector-proof.js';
@@ -353,6 +358,7 @@ const settingsPatch = z.object({
     desktopAsk: z.enum(['off', 'active', 'always']).optional(),
     desktopUnattributed: z.boolean().optional(),
     linuxDesktopEnabled: z.boolean().optional(),
+    linuxAllowedMonitors: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)).max(16).optional(),
     developerMode: z.boolean().optional(),
     playfulStatus: z.boolean().optional(),
     playfulContinue: z.boolean().optional(),
@@ -886,23 +892,58 @@ function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeE
   });
 }
 
-/** Shows a recorded chat's ChatGPT page: its open tab when there is one, else a new one. */
-export async function openSessionChat(id: string): Promise<void> {
+/** Shows a recorded chat only in the browser host owned by its durable session slot. */
+export async function openSessionChat(id: string, owner?: BrowserWindow | null): Promise<void> {
   const summary = await getSession(id);
   const conversationId = summary?.conversationId;
   // Chat Marks: an API chat id is shaped like a ChatGPT id but has no ChatGPT page.
   if (!conversationId || !/^[0-9a-z-]{8,64}$/i.test(conversationId) || isApiConversationId(conversationId)) {
     throw new Error('This session has no valid ChatGPT conversation');
   }
-  // The selected browser owns this explicit action. In particular, a connected companion in
-  // Chrome/Edge must not override the user's choice to open the chat in the CoS browser.
-  if (getConfig().ui.chatBrowser === 'cos') {
-    await openInPreferredBrowser(chatUrl(conversationId), { reveal: true });
+  const slot = await owningSlot(id);
+  const browser = slot === null ? null : getSlotRoutingConfig(slot)?.browser ?? null;
+  if (slot === null || !browser) throw new Error(mainText('The session browser slot is unavailable.'));
+  const url = chatUrl(conversationId);
+  if (slot !== 1) {
+    if (browser !== 'cos') throw new Error(mainText('Slot {0} has no isolated browser host for this conversation.').replace('{0}', String(slot)));
+    const slotConfigSnapshot = JSON.stringify(getSlotRoutingConfig(slot));
+    const sameSessionOwner = async () => {
+      const current = await getSession(id);
+      return current?.conversationId === conversationId &&
+        (current.slotAuthorityEpoch ?? 'legacy') === (summary.slotAuthorityEpoch ?? 'legacy') &&
+        await owningSlot(id) === slot;
+    };
+    const stillAllowed = async () => (!owner || !owner.isDestroyed()) &&
+      JSON.stringify(getSlotRoutingConfig(slot)) === slotConfigSnapshot && await sameSessionOwner();
+    if (!additionalSlotBrowserRunning(slot)) {
+      const confirmation = {
+        type: 'question' as const,
+        title: mainText('Open isolated browser for slot {0}?').replace('{0}', String(slot)),
+        message: mainText('Open isolated browser for slot {0}?').replace('{0}', String(slot)),
+        detail: mainText('This browser has separate ChatGPT storage. Sign in yourself; Chat Marks does not need your password. Each open page may use about 650 MB of memory.'),
+        buttons: [mainText('Keep closed'), mainText('Open isolated browser')],
+        defaultId: 0, cancelId: 0, noLink: true
+      };
+      const decision = owner && !owner.isDestroyed()
+        ? await dialog.showMessageBox(owner, confirmation)
+        : await dialog.showMessageBox(confirmation);
+      if (decision.response !== 1) throw new Error(mainText('Slot {0} browser was not opened.').replace('{0}', String(slot)));
+      if (!(await stillAllowed()))
+        throw new Error(mainText('Slot {0} changed before its browser could open.').replace('{0}', String(slot)));
+      await openConfirmedSlotBrowser(slot, stillAllowed, url);
+      return;
+    }
+    if (!(await stillAllowed()))
+      throw new Error(mainText('Slot {0} changed before its chat could open.').replace('{0}', String(slot)));
+    await openAdditionalSlotUrl(slot, url, true, stillAllowed);
     return;
   }
-  // For an explicitly selected external browser, reveal its existing chat first; otherwise open
-  // the conversation in that same preferred browser (never the system default by accident).
-  if (!(await revealChatInBrowser(conversationId))) await openInPreferredBrowser(chatUrl(conversationId), { reveal: true });
+  // Slot 1 retains the user's browser-family choice; its extension may reveal an existing tab.
+  if (browser === 'cos') {
+    await openInPreferredBrowser(url, { browser, reveal: true });
+    return;
+  }
+  if (!(await revealChatInBrowser(conversationId, slot))) await openInPreferredBrowser(url, { browser, reveal: true });
 }
 
 // Shared by explicit deletion and archive expiration. One fence covers outbox,
@@ -1247,7 +1288,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         (request.action === 'edit' && expectedSlot.enabled === true && selected &&
           (request.tunnelId !== selected.tunnelId || request.desktopTunnelId !== selected.desktopTunnelId ||
            request.pluginsTunnelId !== selected.pluginsTunnelId)
-          ? mainText('Saving changed tunnel IDs will disable this slot until it is enabled again.') + '\n' : '') +
+          ? mainText('Saving changed tunnel IDs will reconnect this slot with the updated Setup profile.') + '\n' : '') +
         mainText('Slot 1 and its active Setup will not be changed. No API key is copied.'),
       buttons: [mainText('Cancel'), request.action === 'create'
         ? mainText('Create Setup profile') : request.action === 'adopt'
@@ -1259,7 +1300,6 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     try {
       requireMarkspanelAccess();
       let createdId: string | null = null;
-      const editedProfileId = request.action === 'edit' ? request.profileId : null;
       await updateConfig(latest => {
         requireMarkspanelAccess();
         if (ownerFrame(event) !== window ||
@@ -1300,39 +1340,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         if (([2, 3] as const).some(other => other !== request.slot &&
             latest.ui.slots?.[other]?.setupProfileId === request.profileId))
           throw new Error('Setup profile is assigned to another slot');
-        const tunnelsChanged = request.tunnelId !== profile.tunnelId ||
-          request.desktopTunnelId !== profile.desktopTunnelId || request.pluginsTunnelId !== profile.pluginsTunnelId;
-        const currentSlot = latest.ui.slots![request.slot];
-        // A live route must be retired in the same durable config transaction
-        // that changes its tunnel destinations. The profile identity is still
-        // checked above; the slot is re-enabled only by a separate explicit save.
-        if (tunnelsChanged && currentSlot.enabled === true &&
-            (currentSlot.pluginPolicyEpoch ?? 0) >= Number.MAX_SAFE_INTEGER)
-          throw new Error('Slot plugin permission epoch exhausted');
-        const slots = tunnelsChanged && currentSlot.enabled === true
-          ? { ...latest.ui.slots!, [request.slot]: { ...currentSlot, enabled: false,
-              pluginPolicyEpoch: (currentSlot.pluginPolicyEpoch ?? 0) + 1 } }
-          : latest.ui.slots!;
         return { ...latest, setupProfiles: latest.setupProfiles!.map(row => row.id === request.profileId
           ? { ...row, name: request.name ?? row.name,
             tunnelId: request.tunnelId, desktopTunnelId: request.desktopTunnelId,
             pluginsTunnelId: request.pluginsTunnelId } : row),
-          ui: { ...latest.ui, slots } };
-      }, async (next, previous) => {
-        if (!editedProfileId) return;
-        const slot = request.slot;
-        const beforeSlot = previous.ui.slots?.[slot];
-        const afterSlot = next.ui.slots?.[slot];
-        const beforeProfile = previous.setupProfiles?.find(row => row.id === editedProfileId);
-        const afterProfile = next.setupProfiles?.find(row => row.id === editedProfileId);
-        const routeChanged = beforeProfile?.tunnelId !== afterProfile?.tunnelId ||
-          beforeProfile?.desktopTunnelId !== afterProfile?.desktopTunnelId ||
-          beforeProfile?.pluginsTunnelId !== afterProfile?.pluginsTunnelId;
-        // updateConfig keeps its mutation queue occupied until this drain has
-        // completed, so a later enable/connect cannot overtake the old route.
-        if (routeChanged && beforeSlot?.enabled === true && afterSlot?.enabled !== true)
-          await disconnectSlot(slot);
-      }, undefined, () => slotCommitAdmission(event, window));
+          ui: latest.ui };
+      }, undefined, undefined, () => slotCommitAdmission(event, window));
+      if (request.action === 'edit' && expectedSlot.enabled === true)
+        await refreshSecondarySlotSettings(request.slot);
       push('state:changed', await buildState());
       return { ok: true, data: { profileId: createdId ?? (request.action !== 'create' ? request.profileId : '') } };
     } catch (error) { return { ok: false, error: slotFailure(error) }; }
@@ -1359,32 +1374,65 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (!profile) return { ok: false, error: mainText('Setup profile no longer exists') };
     const allowed = slotConfigs[slot].allowedPlugins ?? [];
     const enabledPlugins = new Set(pluginManager.snapshot().plugins.filter(row => row.enabled).map(row => row.id));
-    const slotTunnelIds = [profile.tunnelId, profile.desktopTunnelId, profile.pluginsTunnelId];
+    const slotTunnelIds = [profile.tunnelId, profile.pluginsTunnelId,
+      ...(profile.desktopTunnelId ? [profile.desktopTunnelId] : [])];
     const peers = CHAT_SLOTS.filter(other => other !== slot &&
       (other === 1 || slotConfigs[other]?.enabled === true)).flatMap(other => {
       if (other === 1) return [config.tunnel.tunnelId, config.tunnel.desktopTunnelId, config.tunnel.pluginsTunnelId];
       const peer = config.setupProfiles?.find(row => row.id === slotConfigs[other]?.setupProfileId);
       return peer ? [peer.tunnelId, peer.desktopTunnelId, peer.pluginsTunnelId] : [];
     }).filter(Boolean);
-    const tunnelConfigured = slotTunnelIds.every(id => TUNNEL_ID_PATTERN.test(id)) &&
+    const tunnelConfigured = [profile.tunnelId, profile.pluginsTunnelId].every(id => TUNNEL_ID_PATTERN.test(id)) &&
+      (!profile.desktopTunnelId || TUNNEL_ID_PATTERN.test(profile.desktopTunnelId)) &&
       new Set(slotTunnelIds).size === slotTunnelIds.length &&
       slotTunnelIds.every(id => !peers.includes(id));
+    const runtime = getSlotConnectionState(slot);
+    const browserConnected = slotConnection(slot).state === 'connected';
+    const pluginPolicyConfigured = allowed.length > 0 && allowed.every(id => enabledPlugins.has(id));
+    const storageAvailableBeforeRead = (await secureStorageStatus()).available && !storedSecretsUnreadable() &&
+      !storedSecretsKeyringPending() && !slotConfigs[slot].vaultResetPending;
+    const hasApiKey = storageAvailableBeforeRead
+      ? await hasSecret(slotSetupApiKeyRef(slot, profileId)) : false;
+    const storageAvailableAfterRead = (await secureStorageStatus()).available && !storedSecretsUnreadable() &&
+      !storedSecretsKeyringPending() && !slotConfigs[slot].vaultResetPending;
+    const keyState = storageAvailableBeforeRead && storageAvailableAfterRead
+      ? hasApiKey ? 'saved' as const : 'missing' as const
+      : 'unavailable' as const;
+    const tunnelsConnected = runtime.tunnels.core.state === 'connected' &&
+      runtime.tunnels.plugins.state === 'connected' &&
+      (!profile.desktopTunnelId || runtime.tunnels.desktop.state === 'connected');
+    const chatgptVerified = hasCurrentSlotProof(runtime);
+    const stageState: Record<Exclude<(typeof SLOT_SETUP_STEPS)[number], 'ready'>, SlotSetupStepStatus> = {
+      browser: { ok: browserConnected, missing: browserConnected ? null : mainText('Open and connect this slot browser.') },
+      folder: { ok: true, missing: null },
+      access: { ok: true, missing: null },
+      tunnel: { ok: tunnelConfigured, missing: tunnelConfigured ? null : mainText('Configure unique Core and Plugins tunnel IDs for this slot.') },
+      key: { ok: keyState === 'saved', missing: keyState === 'unavailable'
+        ? mainText('Secure credential storage is unavailable.') : mainText('Save the API key for this slot.') },
+      connect: { ok: tunnelsConnected && pluginPolicyConfigured, missing:
+        tunnelsConnected && pluginPolicyConfigured ? null : mainText('Connect this slot and allow an enabled plugin.') },
+      chatgpt: { ok: chatgptVerified, missing: chatgptVerified ? null :
+        mainText('Use a plugin in a chat on Slot {0} to finish verification.').replaceAll('{0}', String(slot)) }
+    };
+    const firstMissing = SLOT_SETUP_STEPS.filter(step => step !== 'ready')
+      .map(step => stageState[step as keyof typeof stageState]).find(step => !step.ok)?.missing ?? null;
+    const steps = { ...stageState, ready: { ok: firstMissing === null, missing: firstMissing } };
     // No credentials, tunnel IDs or decrypted secret refs leave main.
     return { ok: true, data: {
       slot, profileId,
-      browserConnected: slotConnection(slot).state === 'connected',
+      browserConnected,
       tunnelConfigured,
-      pluginPolicyConfigured: allowed.length > 0 && allowed.every(id => enabledPlugins.has(id)),
-      connectorVerified: false as const, accountVerified: false as const,
-      keyState: (await secureStorageStatus()).available && !storedSecretsUnreadable() &&
-          !storedSecretsKeyringPending() && !slotConfigs[slot].vaultResetPending
-        ? await hasSecret(slotSetupApiKeyRef(slot, profileId)) ? 'saved' as const : 'missing' as const
-        : 'unavailable' as const
+      pluginPolicyConfigured,
+      connectorVerified: runtime.plugin.state === 'verified',
+      accountVerified: runtime.account.state === 'verified',
+      keyState,
+      steps
     } };
   });
   // A one-shot choice belongs to the exact CEO window that confirmed it.
-  // Consume on admission, before any async image validation or outbox send.
-  let selectedNewChatSlot: { slot: ChatSlot; window: BrowserWindow } | null = null;
+  // Keep the CEO's slot authoritative through a refused send so a retry can
+  // never silently create the chat under Slot 1.
+  let selectedNewChatSlot: { slot: ChatSlot; window: BrowserWindow; claimedByInputId?: string } | null = null;
   let newChatSlotChoiceVersion = 0;
   registerMarkspanelProtectedIpc('slots:chooseNewChat', async (event, payload: unknown) => {
     const window = event ? ownerFrame(event) : null;
@@ -1400,7 +1448,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       const decision = await dialog.showMessageBox(window, {
         type: 'question', title: mainText('Choose new chat slot (CEO)'),
         message: mainText('Use a separate browser slot for the next new chat?'),
-        detail: `Slot ${slot}. ${mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.')}`,
+        detail: [`Slot ${slot}.`, mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.'),
+          getConfiguredSlotBrowserConfig(slot as 2 | 3)?.browser === 'cos'
+            ? mainText('Choosing this slot will also open its isolated browser when it is not running. Sign in there yourself before sending.')
+            : ''].filter(Boolean).join(' '),
         buttons: [mainText('Cancel'), mainText('Use selected slot')], defaultId: 0, cancelId: 0, noLink: true
       });
       if (decision.response !== 1 || ownerFrame(event) !== window ||
@@ -1409,7 +1460,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }
     if (choiceVersion !== newChatSlotChoiceVersion)
       return { ok: false, error: 'Slot choice superseded' };
-    if (slot !== 1) selectedNewChatSlot = { slot, window };
+    if (slot !== 1) {
+      if (getConfiguredSlotBrowserConfig(slot as 2 | 3)?.browser === 'cos') {
+        try {
+          await openConfirmedSlotBrowser(slot as 2 | 3, () =>
+            ownerFrame(event) === window && choiceVersion === newChatSlotChoiceVersion);
+        } catch (error) {
+          return { ok: false, error: error instanceof Error ? error.message : 'Selected slot browser could not be opened' };
+        }
+      }
+      if (ownerFrame(event) !== window || choiceVersion !== newChatSlotChoiceVersion)
+        return { ok: false, error: 'Slot choice superseded' };
+      selectedNewChatSlot = { slot, window };
+    }
     return { ok: true, data: { slot } };
   });
   // Settings writes only from the isolated preload's trusted Save click.
@@ -1501,25 +1564,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
     const from = source.slot ?? 1;
     if (from === target) return { ok: true, data: { moved: false, slot: from } };
-    if (source.conversationId) {
-      if (slotConnection(target).state !== 'connected')
-        return { ok: false, error: 'Destination browser slot is not connected or verified' };
-      const decision = await dialog.showMessageBox(window, {
-        type: 'warning', title: mainText('Move chat to browser slot (CEO)'),
-        message: mainText('Move this linked conversation to another browser slot?'),
-        detail: `Slot ${from} → ${target}. ${mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.')}`,
-        buttons: [mainText('Cancel'), mainText('Move linked chat')], defaultId: 0, cancelId: 0, noLink: true
-      });
-      if (decision.response !== 1 || ownerFrame(event) !== window) return { ok: false, error: 'Cancelled' };
-      requireMarkspanelAccess();
-    }
+    if (source.conversationId)
+      return { ok: false, error: 'A linked conversation stays with its original browser account. Moving it to another slot could open a different account, so the chat remains in its original slot.' };
     if (ownerFrame(event) !== window || (target !== 1 && getConfig().ui.slots?.[target]?.enabled !== true))
-      return { ok: false, error: 'Slot changed during confirmation' };
-    if (source.conversationId && slotConnection(target).state !== 'connected')
-      return { ok: false, error: 'Destination browser slot is not connected or verified' };
+      return { ok: false, error: 'Slot changed before the chat could move' };
     if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
-    // Neither an async outbox check nor a queued session operation may reuse
-    // the authority that existed before the CEO saw the native dialog.
+    // The UI and permission authority must still own the move after its async
+    // outbox check and while the session-store operation waits in its queue.
     requireMarkspanelAccess();
     await moveSessionToSlot(source.id, from, target, source.conversationId, requireMarkspanelAccess);
     push('session:changed');
@@ -1577,6 +1628,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     let conversationId:string|null=null;
     const reject=(error:string)=>{
       logWarn(`approval card: CEO approval click refused cardId=${cardId} conversation=${conversationId??'unknown'} session=${sessionId??'unattributed'} reason=${error}`);
+      // A stale inbox/timeline card may outlive its live wait. Use the trusted
+      // click only to request a fresh DOM inventory; it never carries Allow or Deny.
+      if (conversationId && (error === 'Card changed or expired' || error === 'Card unavailable'))
+        void requestApprovalResync(conversationId, null,
+          () => chatTabObserved(conversationId!), wakeApprovalConversation).catch(() => undefined);
       return {ok:false,error};
     };
     if(!owner||!parsed.success)return reject('Window not authorized');
@@ -1593,6 +1649,27 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         return reject('This approval scope needs an attributed chat');
       const targetConversationId=conversationId;
       const card=approvalCardsView(conversationId).find(item=>item.id===cardId);
+      // Inbox cards can outlive their wait lease. In that case the trusted click
+      // only schedules an exact-conversation inventory refresh; do not perform a
+      // synchronous reread that can wake or open a browser host on the click path.
+      if (!approvalCardWaiting(targetConversationId))
+        return reject('Card changed or expired');
+      if (!card) {
+        // Another approval is still live in this chat, but this exact inbox id
+        // is gone. Re-read only that id; never transfer the click to a new card.
+        const reread = await requestApprovalReread(targetConversationId, cardId,
+          () => chatTabObserved(targetConversationId), wakeApprovalConversation);
+        const message = reread.state === 'updated'
+          ? 'Approval refreshed. Review the current card and click again.'
+          : reread.state === 'no_tab'
+            ? 'The ChatGPT tab is not open. No permission was sent.'
+            : reread.state === 'timeout'
+              ? 'The ChatGPT tab did not respond. No permission was sent.'
+              : reread.state === 'incomplete'
+                ? 'The approval could not be read completely. No permission was sent.'
+                : 'The approval changed while being read. Review the current card; no permission was sent.';
+        return reject(message);
+      }
       const visibleSuspiciousReasons=card?suspiciousApprovalCardReasons(card):[];
       // Native request identity is a provider-owned per-approval call ID, not
       // our node UUID, a turn/request_id or the visible command text.
@@ -1602,7 +1679,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         return reject('Approval scope unavailable for this card');
       const suspiciousReasons=[...new Set([...visibleSuspiciousReasons,...(grantProof?.risks??[])])];
       const suspicious=!!card&&(card.suspicious===true||suspiciousReasons.length>0);
-      if(!card||(choice!=='deny'&&(!card.allow||card.allowEnabled===false||card.surfaceKind==='second-step'))||
+      if((choice!=='deny'&&(!card.allow||card.allowEnabled===false||card.surfaceKind==='second-step'))||
         !card.firstSeenAt)return reject('Card changed or expired');
       const snapshot=JSON.stringify([card.id,card.nativeRequestId,card.lines,card.raw,card.complete,card.allow,
         card.allowEnabled,card.recognized,card.surfaceKind,card.structuredTool,card.firstSeenAt]);
@@ -2080,6 +2157,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerBrainIpc(getWindow);
   registerSessionImportIpc(getWindow);
   registerRemoteHostsIpc(getWindow);
+  registerClusterIpc(getWindow);
   // A session row remains visible until its delete IPC resolves. Fence Trust while deletion is
   // in flight so a second click cannot recreate permission after the row's durable revoke.
   let watchedWindow: BrowserWindow | null = null;
@@ -2102,7 +2180,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // Legacy callable API is never evidence of a human action. Only the isolated
   // preload's isTrusted click handler reaches the private, native-confirmed gate.
   handle('setup:profile', async () => { throw new Error('Setup profile change needs a verified CEO click'); });
-  registerSlotVaultConsent(getWindow, buildState, applySettings);
+  registerSlotVaultConsent(getWindow, buildState, applySettings, slot => refreshSecondarySlotSettings(slot));
   handle('usage:get', () => usageOverview());
   handle('usage:providers', (payload) => readProviderUsage({ fresh: z.object({ fresh: z.boolean() }).parse(payload).fresh }));
   // The page sends only its divisor, so the file's tokens match the page; main reads the numbers.
@@ -2589,17 +2667,63 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { id, choice } = z.object({ id: z.string().min(1).max(64), choice: z.enum(['go', 'not-now']) }).parse(payload);
     return answerDesktopAsk(id, choice);
   });
+  const readLinuxMonitorState = async (): Promise<LinuxMonitorState> => {
+    const session = linuxSession();
+    let monitors: Awaited<ReturnType<typeof linuxMonitors>> = [];
+    if (session === 'x11') {
+      try { monitors = await linuxMonitors(); } catch { monitors = []; }
+    }
+    const config = getConfig();
+    return {
+      session,
+      captureAvailable: session === 'x11' && linuxScreenCaptureAvailable(),
+      gnomePortalCompatible: linuxGnomePortalCompatible(),
+      monitors,
+      allowedMonitorIds: resolveLinuxMonitorIds(monitors, config.ui.linuxAllowedMonitors)
+    };
+  };
+  handle('desktop:linuxMonitors', async (_payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    return readLinuxMonitorState();
+  });
+  handle('desktop:linuxMonitorsSet', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ monitorIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)).max(16) }).strict().parse(payload);
+    if (linuxSession() !== 'x11') throw new Error('X11 monitor selection is available only in an active X11 session.');
+    const ids = [...new Set(request.monitorIds)];
+    if (ids.length !== request.monitorIds.length) throw new Error('Duplicate monitor selection.');
+    const available = await linuxMonitors();
+    if (ids.some(id => !available.some(monitor => monitor.id === id)))
+      throw new Error(mainText('The selected monitor set changed; choose the monitors again.'));
+    const before = getConfig();
+    const beforeIds = resolveLinuxMonitorIds(available, before.ui.linuxAllowedMonitors);
+    if (JSON.stringify(beforeIds) !== JSON.stringify(ids)) {
+      await updateConfig(config => ({ ...config, ui: { ...config.ui, linuxAllowedMonitors: ids } }));
+      stopAllComputerControl('permission_revoked');
+      const target = getWindow();
+      if (target && !target.isDestroyed()) target.webContents.send('computerControl:changed', null);
+    }
+    return readLinuxMonitorState();
+  });
   handle('computerControl:get', async (payload, event) => {
     if (!ownerFrame(event)) throw new Error('Window not authorized');
     const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200) }).strict().parse(payload);
     return currentComputerControl(request.sessionId, request.conversationId);
   });
+  handle('computerControl:authorizeCommand', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200) }).strict().parse(payload);
+    return issueComputerControlCommandTicket(request.sessionId, request.conversationId);
+  });
   handle('computerControl:set', async (payload, event) => {
     const owner = ownerFrame(event);
     if (!owner) throw new Error('Window not authorized');
     const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200),
-      mode: z.enum(['safe', 'complete']) }).strict().parse(payload) as {
-        sessionId: string; conversationId: string; mode: ComputerControlMode };
+      mode: z.enum(['safe', 'complete']), monitorIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,64}$/)).min(1).max(16), commandTicket: z.string().uuid() }).strict().parse(payload) as {
+        sessionId: string; conversationId: string; mode: ComputerControlMode; monitorIds: string[]; commandTicket: string };
+    if (!consumeComputerControlCommandTicket(request.commandTicket, request.sessionId, request.conversationId))
+      throw new Error('The /controlar-maquina authorization is missing, expired or belongs to another chat.');
+    if (new Set(request.monitorIds).size !== request.monitorIds.length) throw new Error('Duplicate monitor selection.');
     const summary = await getSession(request.sessionId);
     if (!summary || summary.endedAt !== null || summary.conversationId !== request.conversationId)
       throw new Error('The selected chat changed or is no longer active.');
@@ -2616,7 +2740,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const latest = await getSession(request.sessionId);
     if (!latest || latest.endedAt !== null || latest.conversationId !== request.conversationId)
       throw new Error('The selected chat changed during confirmation.');
-    const state = await enableComputerControl(request.sessionId, request.conversationId, request.mode);
+    const state = await enableComputerControl(request.sessionId, request.conversationId, request.mode, request.monitorIds);
     push('computerControl:changed', state);
     const desktopConnectorInUse = await desktopConnectorUsedInChat(request.sessionId, request.conversationId);
     return { state, desktopConnectorInUse };
@@ -2626,7 +2750,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const request = z.object({ sessionId: z.string().min(1).max(128), conversationId: z.string().min(1).max(200) }).strict().parse(payload);
     const current = await currentComputerControl(request.sessionId, request.conversationId);
     if (!current) return false;
-    const stopped = stopComputerControl(request.sessionId, 'chat_stop');
+    const stopped = stopComputerControl(request.sessionId, 'chat_stop', request.conversationId);
     if (stopped) push('computerControl:changed', null);
     return stopped;
   });
@@ -3299,6 +3423,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       logInfo('linux screenshot consent: refused because the request was not from the main window');
       throw new Error('Screenshot permission can be requested only from the Chat Marks main window.');
     }
+    if (!linuxGnomePortalCompatible())
+      throw new Error(mainText('GNOME screenshot permission test is available only in a compatible GNOME Wayland session.'));
     if (linuxScreenshotConsentPending) {
       logInfo('linux screenshot consent: refused because another request is already running');
       throw new Error('A screenshot permission request is already running.');
@@ -3754,12 +3880,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const newChatSlot = selected?.slot ?? 1;
     if (input.sessionId === null && newChatSlot !== 1 &&
         getConfig().ui.slots?.[newChatSlot]?.enabled !== true) throw new Error('Selected slot is no longer enabled');
-    if (selected) selectedNewChatSlot = null;
-    if (input.sessionId === null && newChatSlot !== 1) authorizeOpeningSlotForNativeUi(input.id, newChatSlot);
-    await validateInputImages(input.images ?? []);
+    if (selected?.claimedByInputId && selected.claimedByInputId !== input.id)
+      throw new Error(`Slot ${selected.slot} is already opening a new chat; wait for that send to finish`);
+    if (selected) selected.claimedByInputId = input.id;
+    const openingInput = input.sessionId === null && newChatSlot !== 1
+      ? { ...input, slot: newChatSlot } : input;
     try {
-      const sent = await sendDesktopInput(input);
+      if (openingInput !== input) authorizeOpeningSlotForNativeUi(input.id, newChatSlot);
+      await validateInputImages(input.images ?? []);
+      const sent = await sendDesktopInput(openingInput);
+      if (selected && selectedNewChatSlot === selected) selectedNewChatSlot = null;
       return sent;
+    } catch (error) {
+      if (selected && selectedNewChatSlot === selected && selected.claimedByInputId === input.id)
+        selected.claimedByInputId = undefined;
+      throw error;
     } finally {
       revokeOpeningSlotForNativeUi(input.id);
     }
@@ -3831,7 +3966,25 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   handle('sessions:openChat', async (payload) => {
     const { id } = sessionIdArg.parse(payload);
-    await openSessionChat(id);
+    await openSessionChat(id, getWindow());
+    return true;
+  });
+  handle('sessions:openConversationChat', async payload => {
+    const { conversationId } = z.object({ conversationId: z.string().regex(/^[0-9a-z-]{8,64}$/i) }).strict().parse(payload);
+    const session = await findSessionByConversation(conversationId, { requireUnique: true });
+    if (!session) throw new Error(mainText('No unique ChatGPT session owns this conversation.'));
+    await openSessionChat(session.id, getWindow());
+    return true;
+  });
+
+  // Emergency manual reveal for the attributed unified inbox card. The main process resolves
+  // the owning conversation, slot and browser; renderer cannot select any of them.
+  handle('sessions:openApprovalInBrowser', async (payload) => {
+    const args = z.object({
+      sessionId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i),
+      cardId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i)
+    }).strict().parse(payload);
+    await requestApprovalCardReveal(args);
     return true;
   });
 
@@ -3953,7 +4106,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (conversationId && automaticallyClosedConversation(conversationId)) {
       try {
         await advanceSessionTabCloseEpoch(id);
-        await openSessionChat(id); // Explicit selection, never background recovery.
+        await openSessionChat(id, getWindow()); // Explicit selection, never background recovery.
         await setSessionTabAutoClosed(id, null);
         releaseAutomaticallyClosedConversation(conversationId);
       } catch { /* Keep the auto-close fence; explicit Open in browser remains available. */ }

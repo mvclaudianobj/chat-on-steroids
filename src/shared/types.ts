@@ -290,6 +290,8 @@ export interface UiPrefs {
   desktopUnattributed?: boolean;
   /** Separately authorize native Linux accessibility/screenshot access. Missing means off. */
   linuxDesktopEnabled?: boolean;
+  /** XRandR output names allowed to be observed/controlled; absent defaults to the primary output. */
+  linuxAllowedMonitors?: string[];
   /** Light or Dark stays as chosen; System follows the operating system (#1914). */
   theme: import('./appearance.js').ThemeChoice;
   appearance?: import('./appearance.js').AppearanceSettings;

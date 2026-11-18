@@ -40,5 +40,5 @@ describe('the shared tunnel ID warning under a tunnel field', () => {
     expect(note.hidden).toBe(true);
     expect(note.textContent).toBe('');
     dom.window.close();
-  }, 120_000); // jsdom + renderer import can exceed 30 s when the full suite saturates the CPU
+  });
 });

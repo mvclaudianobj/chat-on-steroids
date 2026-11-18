@@ -8,6 +8,7 @@ vi.mock('../src/main/notification-center.js', () => ({}));
 
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { defaultConfig, initConfigPath } = await import('../src/main/config.js');
+const { lastSlotIngressAt } = await import('../src/main/slot-ingress.js');
 const cfg = defaultConfig();
 const context = (profile: string) => () => ({
   roots: [], caps: cfg.capabilities, readOnly: true, setupProfileId: profile
@@ -70,12 +71,57 @@ it('serves isolated slot routes without changing the legacy Slot 1 paths', async
     expect((await metadata(endpoint.slotUrls![2]!.core)).status).toBe(503);
     allowed = true;
     expect((await metadata(endpoint.slotUrls![2]!.core)).status).toBe(200);
+    const previousIngress = lastSlotIngressAt(2, 'core');
+    const initialized = await fetch(endpoint.slotUrls![2]!.core, {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+        protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'slot-ingress-test', version: '1' }
+      } })
+    });
+    expect(initialized.status).toBe(200);
+    expect(lastSlotIngressAt(2, 'core')).not.toBe(previousIngress);
+    expect(lastSlotIngressAt(1, 'core')).toBeNull();
     const wrong = endpoint.slotUrls![2]!.core.replace('/core/', '/plugins/');
     expect((await metadata(wrong)).status).toBe(404);
     endpoint.drainSlot!(2);
     expect((await metadata(endpoint.slotUrls![2]!.core)).status).toBe(503);
     expect((await metadata(endpoint.urls.core)).status).toBe(200);
   } finally { await endpoint.stop(); }
+});
+
+it('reports a changed slot owner during reconnect, then serves initialize and tools/list on the new listener', async () => {
+  let reconnecting = false;
+  const old = await startMcpServer(context('profile-old'), {}, {
+    dedicatedSlot: 2,
+    additionalSlots: [{ slot: 2, getContext: context('profile-old'), admit: () => !reconnecting,
+      unavailableReason: () => reconnecting ? 'Slot configuration changed; reconnecting' : null }]
+  });
+  const oldUrl = old.slotUrls![2]!.core;
+  reconnecting = true;
+  const unavailable = await metadata(oldUrl);
+  expect(unavailable.status).toBe(503);
+  expect(await unavailable.json()).toMatchObject({ error: 'slot_config_reconnecting' });
+  await old.stop();
+
+  const next = await startMcpServer(context('profile-new'), {}, {
+    dedicatedSlot: 2,
+    additionalSlots: [{ slot: 2, getContext: context('profile-new'), admit: () => true }]
+  });
+  try {
+    const call = (id: number, method: string, params: Record<string, unknown> = {}) => fetch(next.slotUrls![2]!.core, {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params })
+    });
+    const initialized = await call(1, 'initialize', {
+      protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'owner-swap-test', version: '1' }
+    });
+    expect(initialized.status).toBe(200);
+    const listed = await call(2, 'tools/list');
+    expect(listed.status).toBe(200);
+    const listedBody = await listed.text();
+    expect(listedBody).toContain('"id":2');
+    expect(listedBody).toContain('"tools":[');
+  } finally { await next.stop(); }
 });
 
 it('fails closed on duplicate additional slot owners', async () => {

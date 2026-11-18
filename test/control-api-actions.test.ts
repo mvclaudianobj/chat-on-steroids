@@ -911,6 +911,38 @@ describe('sending', () => {
 });
 
 describe('starting a new chat', () => {
+  it('accepts projectPrincipal and admits a ready Slot 2 chat without falling back when another slot is offline', async () => {
+    const principalId = randomUUID();
+    const principal = await post('/v1/inputs', { id: principalId, projectPrincipal: 'marks-coo', text: 'Intended COO chat' });
+    expect(principal.status).toBe(202);
+    expect(principal.body.input).toMatchObject({ id: principalId, projectPrincipal: 'marks-coo' });
+    expect((await outbox()).find(entry => entry.id === principalId)).toMatchObject({ projectPrincipal: 'marks-coo' });
+
+    const slots = await import('../src/main/slot-routing.js');
+    slots.installSlotRoutingBackend({
+      getSlotConfig: slot => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+        profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 3 }),
+      slotOfSession: async () => null,
+      connection: slot => ({ slot, state: slot === 2 ? 'connected' : 'disconnected',
+        browserId: slot === 2 ? 'slot-two-browser' : null, seenAt: slot === 2 ? Date.now() : null })
+    });
+    try {
+      const id = randomUUID();
+      const started = await post('/v1/inputs', { id, slot: 2, text: 'Open directly in Slot 2' });
+      expect(started.status).toBe(202);
+      expect(started.body.input).toMatchObject({ id, slot: 2, sessionId: id });
+      expect((await outbox()).find(entry => entry.id === id)).toMatchObject({ openingSlot: 2 });
+
+      const offlineId = randomUUID();
+      const offline = await post('/v1/inputs', { id: offlineId, slot: 3, text: 'Must not use Slot 1' });
+      expect(offline.status).toBe(409);
+      expect(offline.body.error).toBe('slot_not_ready');
+      expect((await outbox()).some(entry => entry.id === offlineId)).toBe(false);
+    } finally {
+      slots.resetSlotRoutingForTests();
+    }
+  });
+
   it('starts one when no session is named, through the same send path, and names it by the message id', async () => {
     const { getSession } = await import('../src/main/session/store.js');
     const id = randomUUID();

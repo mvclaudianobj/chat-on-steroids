@@ -4,6 +4,20 @@ This document preserves the staged history while describing the current capabili
 Wayland portal screenshots, semantic AT-SPI observation and physical X11/XTest input
 under the per-chat control lease.
 
+## Packaged backend and activation preflight
+
+Linux AppImage and DEB builds stage the upstream `agent-desktop` 1.0.2 CLI plus its
+`agent-desktop-linux-clipboard-owner` helper. `fetch-agent-desktop.mjs` selects the x86_64 or
+aarch64 GNU/Linux release, verifies the published SHA-256 before extraction, and stages only
+those two executables plus a version marker. The full Apache-2.0 license and per-architecture
+hashes ship in `THIRD-PARTY-NOTICES.txt`. No system package is installed by the build.
+
+At runtime the main process looks first in the packaged `resources/agent-desktop` directory,
+then in the user's `~/.local/bin/agent-desktop`. `/controlar-maquina` verifies the executable's
+OS and exact version before arming the chat's control lease. A missing or unsupported backend
+leaves the lease off and shows a translated update/reinstall message before any desktop action.
+The CLI and clipboard helper must remain side by side.
+
 ## Part 2 — read-only screenshot user flow
 
 1. In Linux Settings, choose **Allow native Linux Desktop access**. The switch

@@ -17,6 +17,10 @@ function generate(...args: string[]) {
 beforeEach(async () => {
   root = await makeTempDir('notices-');
   await write('scripts/generate-third-party-notices.mjs', await fs.readFile(new URL('../scripts/generate-third-party-notices.mjs', import.meta.url), 'utf8'));
+  // The generator reads pinned native-package metadata at startup. Include the
+  // companion modules so the tests exercise inventory behavior, not resolution.
+  await write('scripts/packaging-versions.mjs', await fs.readFile(new URL('../scripts/packaging-versions.mjs', import.meta.url), 'utf8'));
+  await write('scripts/packaging-targets.mjs', await fs.readFile(new URL('../scripts/packaging-targets.mjs', import.meta.url), 'utf8'));
   await write('package-lock.json', JSON.stringify({ packages: { 'node_modules/fixture': { version: '1.0.0' } } }));
   await write('node_modules/fixture/package.json', JSON.stringify({ name: 'fixture', version: '1.0.0', license: 'MIT' }));
   await write('node_modules/fixture/LICENSE', 'Fixture copyright and permission\n');
@@ -26,6 +30,7 @@ beforeEach(async () => {
   await write('docs/licenses/codex/NOTICE', 'Codex notice fixture\n');
   await write('docs/licenses/phosphor/LICENSE', 'Phosphor license fixture\n');
   await write('docs/licenses/atkinson-hyperlegible-next/LICENSE', 'Atkinson Hyperlegible Next license fixture\n');
+  await write('docs/licenses/agent-desktop/LICENSE-2.0.txt', 'agent-desktop license fixture\n');
   await write('docs/licenses/mesh-llm-v0.77.0/NOTICE', 'Fixture Mesh attribution\n');
   await write('docs/licenses/mesh-llm-v0.77.0/LICENSE-AUDIT.md', 'Incomplete; distribution and execution remain blocked.\nNo verified SPDX SBOM subject for this exact upstream tar.gz.\n');
   await write('src/renderer/company-assets/LICENSE.md','Fixture Habblaud MIT license\n');

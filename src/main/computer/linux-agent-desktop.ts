@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { validLinuxDesktopRef } from './linux-desktop-ref.js';
+import { resolveLinuxDesktopBinary } from './linux-agent-desktop-path.js';
 
 /** The adapter is deliberately separate from authorization and MCP registration. */
 export type LinuxDesktopCommand =
@@ -64,7 +63,7 @@ export function linuxDesktopArgs(command: LinuxDesktopCommand): string[] {
  * One bounded process. A timeout or broken response after an action is an unknown outcome;
  * callers must not retry it automatically. Backend error envelopes are returned unchanged.
  */
-export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(homedir(), '.local', 'bin', 'agent-desktop'), signal?: AbortSignal): Promise<LinuxDesktopEnvelope> {
+export function runLinuxDesktop(command: LinuxDesktopCommand, binary = resolveLinuxDesktopBinary(), signal?: AbortSignal): Promise<LinuxDesktopEnvelope> {
   const args = linuxDesktopArgs(command);
   const timeout = command.kind === 'screenshot' ? SCREENSHOT_TIMEOUT_MS : NORMAL_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
@@ -87,7 +86,7 @@ export function runLinuxDesktop(command: LinuxDesktopCommand, binary = join(home
     });
     // Drain stderr but never log it: it may contain application data.
     child.stderr.resume();
-    child.once('error', () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', abort); reject(new LinuxDesktopError('Cannot start agent-desktop; check its installation')); });
+    child.once('error', () => { clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', abort); reject(new LinuxDesktopError('agent-desktop 1.0.2 is missing or could not start. Update or reinstall Chat Marks.')); });
     child.once('close', () => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer); signal?.removeEventListener('abort', abort);
       if (failure) return reject(new LinuxDesktopError(failure));

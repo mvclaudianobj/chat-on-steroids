@@ -38,11 +38,13 @@ import { initScheduled } from './scheduled.js';
 import './scheduled.css';
 import { initWhatsNew } from './whats-new.js';
 import { initUnfinishedResumeModal } from './resume-unfinished-modal.js';
+import type { LinuxMonitorState } from '../shared/linux-monitors.js';
 import { initTour } from './tour.js';
 import { playSoundCue } from './sound-cues.js';
 import { inQuietHours } from '../shared/phone-push.js';
 import { collectSettings, initSettingsSearch, searchSettings } from './settings-search.js';
 import { initSlots } from './slots.js';
+import { presentSetupReadyChecks, presentSetupWizardStep } from './setup-wizard-view.js';
 import { initProjectApprovalGrantsUi } from './approval-grants-ui.js';
 import { matchesWords } from './palette.js';
 import { installNotificationCenter } from './notification-center.js';
@@ -91,6 +93,7 @@ import { initSessionImportUi } from './session-import-ui.js';
 import { initCompanyUi } from './company-ui.js';
 import { mountBrainImport } from './brain-import-ui.js';
 import { initRemoteHostsUi } from './remote-hosts.js';
+import { initClusterUi } from './cluster-ui.js';
 import { paintMarksCompatibility } from './platform-compat-ui.js';
 import { initAboutCopy, paintAbout } from './about-ui.js';
 import { initApprovalInbox } from './approval-inbox.js';
@@ -134,6 +137,7 @@ const companyUi = initCompanyUi(api, sessionId => { showTab('chat'); void select
 // Chat Marks H2: old-history search and confirmed imports on the Brain page.
 const brainImportUi = mountBrainImport(api, { showTab: name => showTab(name), selectChat: selectChatSession });
 initRemoteHostsUi(api);
+initClusterUi(api);
 // Composer key hints name this computer's keys only: a Windows user never reads ⌘ first.
 ui($('followUpHint'), 'textContent', () => t('What a message you send while ChatGPT works does by default. {0} sends it the other way.', [primaryShiftShortcut(t('Enter'))]));
 ui($('enterSendsHint'), 'textContent', () => t('Which key sends what you type. With {0}, Enter starts a new line.', [primaryShortcut(t('Enter'))]));
@@ -415,7 +419,7 @@ refreshApprovalInbox = initApprovalInbox(api, entry => {
     showTab('chat');
     void selectChatSession(entry.sessionId).then(() => api.openSessionChat(entry.sessionId!));
   } else {
-    void run(api.openLink(`https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}`, { external: true }));
+    void run(api.openConversationChat(entry.conversationId));
   }
 }, (sessionId,cardId) => approvalCardPanel(sessionId,cardId));
 
@@ -718,6 +722,90 @@ function linuxDesktopRow(): HTMLElement {
   return row;
 }
 
+let linuxMonitorState: LinuxMonitorState | null = null;
+let linuxMonitorRefreshInFlight = false;
+let linuxMonitorRefreshGeneration = 0;
+function renderLinuxMonitorState(value: LinuxMonitorState): void {
+  linuxMonitorState = value;
+  const row = document.getElementById('linuxMonitorSelectionRow');
+  const status = document.getElementById('linuxMonitorStatus');
+  const list = document.getElementById('linuxMonitorList');
+  if (!row || !status || !list) return;
+  row.hidden = value.session !== 'x11';
+  const consentRow = document.querySelector<HTMLElement>('.linux-consent-row');
+  if (consentRow) consentRow.hidden = state?.platform?.family !== 'linux' || value.gnomePortalCompatible !== true;
+  const consentButton = document.getElementById('linuxScreenshotConsent') as HTMLButtonElement | null;
+  if (consentButton) {
+    const config = state?.config;
+    consentButton.disabled = linuxScreenshotConsentBusy || value.gnomePortalCompatible !== true ||
+      config?.ui.linuxDesktopEnabled !== true || config?.capabilities.screen !== true;
+  }
+  status.textContent = value.session === 'x11'
+    ? t(value.captureAvailable ? 'X11 screenshot capture is available.' : 'X11 screenshot capture is unavailable.')
+    : '';
+  list.replaceChildren();
+  if (value.session !== 'x11') return;
+  if (!value.monitors.length) {
+    list.append(el('em', 'linux-monitor-empty', () => t('No connected X11 monitors were found.')));
+    return;
+  }
+  for (const monitor of value.monitors) {
+    const label = el('label', 'tool linux-monitor-option');
+    const input = document.createElement('input');
+    input.type = 'checkbox'; input.dataset.monitorId = monitor.id;
+    input.checked = value.allowedMonitorIds.includes(monitor.id);
+    const body = el('span');
+    body.append(el('strong', '', () => monitor.name));
+    const position = `${monitor.x >= 0 ? '+' : ''}${monitor.x}${monitor.y >= 0 ? '+' : ''}${monitor.y}`;
+    body.append(el('em', '', () => `${monitor.width} × ${monitor.height} · ${position}${monitor.primary ? ` · ${t('Primary monitor')}` : ''}`));
+    label.append(input, body);
+    input.addEventListener('change', async () => {
+      const ids = [...list.querySelectorAll<HTMLInputElement>('input[data-monitor-id]:checked')]
+        .map(checkbox => checkbox.dataset.monitorId!).filter(Boolean);
+      for (const checkbox of list.querySelectorAll<HTMLInputElement>('input[data-monitor-id]')) checkbox.disabled = true;
+      const reply = await api.linuxMonitorsSet(ids);
+      if (reply.ok) renderLinuxMonitorState(reply.data);
+      else {
+        toast(t('Could not save monitor selection.'));
+        void refreshLinuxMonitorState();
+      }
+    });
+    list.append(label);
+  }
+}
+async function refreshLinuxMonitorState(): Promise<void> {
+  if (linuxMonitorRefreshInFlight) return;
+  linuxMonitorRefreshInFlight = true;
+  const generation = ++linuxMonitorRefreshGeneration;
+  try {
+    const reply = await api.linuxMonitorsGet();
+    if (generation !== linuxMonitorRefreshGeneration) return;
+    if (reply.ok && reply.data && typeof reply.data === 'object') renderLinuxMonitorState(reply.data);
+    else {
+      linuxMonitorState = null;
+      const status = document.getElementById('linuxMonitorStatus');
+      if (status) status.textContent = t('X11 monitor inventory is unavailable.');
+    }
+  } finally {
+    linuxMonitorRefreshInFlight = false;
+  }
+}
+function linuxMonitorSelectionRow(): HTMLElement {
+  const row = el('div', 'tool is-static linux-monitor-selection-row');
+  row.id = 'linuxMonitorSelectionRow'; row.hidden = true;
+  const body = el('span');
+  body.append(el('strong', '', () => t('Select monitors the agent can observe and control')),
+    el('em', '', () => t('Only selected X11 monitors are available to linux_observe and linux_act. The primary monitor is selected by default.')));
+  const status = el('em', 'linux-monitor-status'); status.id = 'linuxMonitorStatus';
+  status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+  const list = el('div', 'linux-monitor-list'); list.id = 'linuxMonitorList';
+  const refresh = document.createElement('button'); refresh.type = 'button'; refresh.className = 'secondary';
+  ui(refresh, 'textContent', () => t('Refresh monitor list'));
+  refresh.addEventListener('click', () => void refreshLinuxMonitorState());
+  body.append(status, list, refresh); row.append(body);
+  return row;
+}
+
 let linuxScreenshotConsentBusy = false;
 /** Only translate known, fixed main-process errors; never display arbitrary backend text. */
 function linuxScreenshotConsentErrorText(error: unknown): string {
@@ -735,12 +823,15 @@ function linuxScreenshotConsentErrorText(error: unknown): string {
       return t('Screenshot permission can be requested only from the Chat Marks main window.');
     case 'A screenshot permission request is already running.':
       return t('A screenshot permission request is already running.');
+    case 'GNOME screenshot permission test is available only in a compatible GNOME Wayland session.':
+      return t('GNOME screenshot permission test is available only in a compatible GNOME Wayland session.');
     default:
       return t('GNOME screenshot permission could not be confirmed.');
   }
 }
 function linuxScreenshotConsentRow(): HTMLElement {
   const row = el('div', 'tool is-static linux-consent-row');
+  row.hidden = true;
   const body = el('span');
   body.append(
     el('strong', '', () => t('Test GNOME screenshot permission')),
@@ -775,7 +866,8 @@ function linuxScreenshotConsentRow(): HTMLElement {
     } finally {
       linuxScreenshotConsentBusy = false;
       const config = state?.config;
-      button.disabled = !config || config.ui.linuxDesktopEnabled !== true || config.capabilities.screen !== true;
+      button.disabled = !config || linuxMonitorState?.gnomePortalCompatible !== true ||
+        config.ui.linuxDesktopEnabled !== true || config.capabilities.screen !== true;
       // A disabled button can drop keyboard focus. Restore it only when the
       // person originally focused this button and has not moved elsewhere.
       const active = document.activeElement;
@@ -815,7 +907,7 @@ function buildGroups(): void {
       label.append(input, body);
       tools.append(label);
       if (cap === 'control') tools.append(desktopAskRow(), desktopUnattributedRow());
-      if (cap === 'screen') tools.append(linuxDesktopRow(), linuxScreenshotConsentRow());
+      if (cap === 'screen') tools.append(linuxDesktopRow(), linuxMonitorSelectionRow(), linuxScreenshotConsentRow());
     }
     tools.append(toolNames([]));
     if (group.id === 'run') tools.append(buildCommandAllowlist());
@@ -2116,9 +2208,13 @@ function apply(next: AppState, passive = false): void {
   // The optional native approval row is available on Linux too; the gate
   // stays disabled by default and conservatively asks when idle proof is absent.
   ($('linuxDesktopEnabled').closest('.linux-desktop-row') as HTMLElement).hidden = next.platform?.family !== 'linux';
-  ($('linuxScreenshotConsent').closest('.linux-consent-row') as HTMLElement).hidden = next.platform?.family !== 'linux';
+  const isLinux = next.platform?.family === 'linux';
+  const monitorRow = $('linuxMonitorSelectionRow');
+  monitorRow.hidden = !isLinux || (linuxMonitorState !== null && linuxMonitorState.session !== 'x11');
+  ($('linuxScreenshotConsent').closest('.linux-consent-row') as HTMLElement).hidden = !isLinux || linuxMonitorState?.gnomePortalCompatible !== true;
   $<HTMLButtonElement>('linuxScreenshotConsent').disabled = linuxScreenshotConsentBusy ||
-    next.platform?.family !== 'linux' || config.ui.linuxDesktopEnabled !== true || config.capabilities.screen !== true;
+    !isLinux || linuxMonitorState?.gnomePortalCompatible !== true || config.ui.linuxDesktopEnabled !== true || config.capabilities.screen !== true;
+  if (isLinux && linuxMonitorState === null && !linuxMonitorRefreshInFlight) void refreshLinuxMonitorState();
   // Only the built-in browser has a window of the app's own to minimize.
   $('cosBrowserMinimizeRow').hidden = (config.ui.chatBrowser ?? 'chrome') !== 'cos';
   $<HTMLSelectElement>('planBackend').value = config.ui.planBackend ?? 'chatgpt';
@@ -2405,8 +2501,8 @@ function apply(next: AppState, passive = false): void {
   setupSteps = path;
   setupOpen = open;
   const allSet = current === null;
+  presentSetupWizardStep($('wizard'), document.querySelector<HTMLElement>('.setup-track > .setup-rail'), path, open);
   for (const name of path) {
-    step(name).classList.toggle('is-open', name === open);
     // Its place among the steps shown: only the open one is on screen, so no CSS counter can count it.
     const mark = step(name).querySelector<HTMLElement>('.step-mark');
     if (mark) mark.dataset.number = String(path.indexOf(name) + 1);
@@ -2418,8 +2514,6 @@ function apply(next: AppState, passive = false): void {
     item.hidden = !path.includes(name);
     item.classList.toggle('is-done', name === 'ready' ? allSet : done.has(name));
     item.classList.toggle('is-current', name === current);
-    if (name === open) button.setAttribute('aria-current', 'step');
-    else button.removeAttribute('aria-current');
   }
   for (const nav of document.querySelectorAll<HTMLElement>('#wizard .step-nav')) {
     const name = nav.closest<HTMLElement>('.step')!.dataset.step!;
@@ -2712,25 +2806,15 @@ function paintReady(shown: string[], done: Set<string>, cosBrowser: boolean, all
   $('readyStart').hidden = !allSet;
   step('ready').classList.toggle('is-all-set', allSet);
   const list = $('readyChecks');
-  paintWhenShown(list, () => list.replaceChildren(...shown.map(name => {
+  paintWhenShown(list, () => presentSetupReadyChecks(list, shown.map(name => {
     const check = READY_CHECKS[name]!;
     const passed = done.has(name);
     const narrowed = name === 'access' && limited;
-    const row = el('li', `ready-check${passed ? ' is-passed' : ''}${narrowed ? ' is-limited' : ''}`);
-    // Limited access is done but says what it leaves out.
-    const label = () => narrowed
+    const label = narrowed
       ? t(access === 'read' ? 'ChatGPT can only read files' : "ChatGPT can't edit files or run commands")
       : t(cosBrowser && check.cos ? check.cos : check.done);
-    if (passed) {
-      row.append(icon(narrowed ? 'i-warning' : 'i-check-circle'), el('span', '', label));
-    } else {
-      const go = el('button', 'ready-go');
-      go.setAttribute('type', 'button');
-      go.append(el('span', 'ready-pending', () => t('Step {0}', [shown.indexOf(name) + 1])), el('span', '', label), icon('i-arrow-right'));
-      go.addEventListener('click', () => openSetupStep(name));
-      row.append(go);
-    }
-    return row;
+    return { label, done: passed, limited: narrowed,
+      pendingLabel: t('Step {0}', [shown.indexOf(name) + 1]), onPending: () => openSetupStep(name) };
   })));
 }
 

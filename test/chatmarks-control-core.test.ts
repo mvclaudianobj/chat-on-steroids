@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ controlApi: state.config }) }));
 vi.mock('../src/main/projects.js', () => ({ listProjects: async () => [{ id: project, name: 'Empresa', ungrouped: false }] }));
+vi.mock('../src/main/company-store.js', () => ({ getCompany: async () => ({ company: { seats: ['marks1', 'marks2'], roles: ['marks-coo', 'marks-cto'] } }) }));
 vi.mock('../src/main/session/store.js', () => ({
   getSession: async (id: string) => id === callerSession
     ? { id, conversationId: 'chat-coo', projectId: state.projectId, endedAt: null }
@@ -25,6 +26,10 @@ vi.mock('../src/main/session/store.js', () => ({
       : null
 }));
 vi.mock('../src/main/session/recorder.js', () => ({ onSessionChange: () => () => undefined }));
+vi.mock('../src/main/slot-routing.js', () => ({
+  slotRoutingReady: () => true,
+  slotConnection: (slot: number) => ({ slot, state: 'connected', browserId: `browser-${slot}`, seenAt: Date.now() })
+}));
 vi.mock('../src/main/mcp/call-context.js', () => ({ currentCaller: () => state.caller }));
 vi.mock('../src/main/control-api.js', () => ({
   actionRateLimited: () => state.actionLimited,
@@ -89,16 +94,25 @@ beforeEach(() => {
 });
 
 describe('Core control tools for the Empresa project', () => {
-  it('publishes five schemas only after the explicit third switch and revokes them live', async () => {
+  it('publishes Company and chat control schemas only after the explicit third switch and revokes them live', async () => {
     expect([...handlers(false).keys()]).toEqual([]);
-    expect([...handlers(true).keys()]).toEqual(['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import']);
-    const tools = handlers(true);
+    state.config.coreTools = false;
+    expect([...handlers().keys()]).toEqual([]);
+    state.config.coreTools = true;
+    const tools = handlers();
+    expect([...tools.keys()]).toEqual(['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_ask', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'chatmarks_company_control']);
     state.config.coreTools = false;
     const refused = await run(tools, 'chatmarks_send', { sessionId: otherSession, text: 'Job' });
     expect(parse(refused)).toMatchObject({ status: 403, error: 'core_tools_disabled' });
+    const refusedCompany = await run(tools, 'chatmarks_company_control', { action: 'read' });
+    expect(parse(refusedCompany)).toMatchObject({ status: 403, error: 'core_tools_disabled' });
+    expect(state.readCalls).toEqual([]);
     expect(state.actionCalls).toEqual([]);
     state.config = { enabled: true, allowActions: false, coreTools: true };
     expect((await run(tools, 'chatmarks_status', { sessionId: otherSession })).isError).toBe(true);
+    const revokedCompany = await run(tools, 'chatmarks_company_control', { action: 'read' });
+    expect(parse(revokedCompany)).toMatchObject({ status: 403, error: 'core_tools_disabled' });
+    expect(state.readCalls).toEqual([]);
   });
 
   it('refuses an unproven caller and every cross-project target before any action or read', async () => {
@@ -133,6 +147,28 @@ describe('Core control tools for the Empresa project', () => {
     expect(parse(await run(tools, 'chatmarks_send', { sessionId: otherSession, text: 'Wait' }))).toMatchObject({ status: 409, error: 'would_interrupt' });
     state.actionLimited = true;
     expect(parse(await run(tools, 'chatmarks_send', { sessionId: otherSession, text: 'Wait' }))).toMatchObject({ status: 429 });
+  });
+
+  it('routes chatmarks_ask to the selected slot and rejects an unconfigured Empresa principal', async () => {
+    const tools = handlers(true);
+    const result = await run(tools, 'chatmarks_ask', { text: 'Open in slot two', slot: 2, projectPrincipal: 'marks-coo' });
+    expect(result.isError).not.toBe(true);
+    expect(state.actionCalls[0]!.body).toMatchObject({ projectId: project, slot: 2, projectPrincipal: 'marks-coo', text: 'Open in slot two' });
+    const refused = await run(tools, 'chatmarks_ask', { text: 'Unknown role', projectPrincipal: 'marks99' });
+    expect(refused.isError).toBe(true);
+    expect(state.actionCalls).toHaveLength(1);
+  });
+
+  it('routes Company reads and CEO-confirmed changes through the existing control owners', async () => {
+    const tools = handlers(true);
+    expect((await run(tools, 'chatmarks_company_control', { action: 'read' })).isError).not.toBe(true);
+    expect(state.readCalls[0]).toEqual({ route: '/v1/company/config', query: '' });
+    expect((await run(tools, 'chatmarks_company_control', { action: 'read_bindings' })).isError).not.toBe(true);
+    expect(state.readCalls[1]).toEqual({ route: '/v1/company/bindings', query: '' });
+
+    const changed = await run(tools, 'chatmarks_company_control', { action: 'configure_seats', name: 'Empresa', seatCount: 3 });
+    expect(changed.isError).not.toBe(true);
+    expect(state.actionCalls[0]).toEqual({ route: '/v1/company/config/seats', body: { name: 'Empresa', seatCount: 3 } });
   });
 
   it('refuses writes in Read-only mode and refuses targeting the calling chat', async () => {

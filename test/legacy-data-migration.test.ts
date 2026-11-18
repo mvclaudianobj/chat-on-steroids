@@ -15,6 +15,7 @@ import { packagedUserDataDir } from '../src/main/dev-profile.js';
 
 let parent: string;
 const legacy = () => path.join(parent, 'chat-on-steroids');
+const legacyProductName = () => path.join(parent, 'Chat On Steroids');
 const current = () => path.join(parent, 'chatmarks');
 const put = async (dir: string, rel: string, bytes: string | Buffer) => {
   const file = path.join(dir, rel);
@@ -83,6 +84,47 @@ describe('legacy profile migration', () => {
     expect(packagedUserDataDir(args, () => true)).toBe('/a/chatmarks');
     expect(packagedUserDataDir({ ...args, explicitSwitch: true }, () => true)).toBeNull();
     expect(packagedUserDataDir({ ...args, current: '/a/my-custom' }, () => true)).toBeNull();
+  });
+
+  it('imports the historical Windows product-name profile and resumes against that exact source', async () => {
+    const productProfile = path.join(parent, 'Chat On Steroids');
+    await put(productProfile, 'config.json', JSON.stringify({ oldProfile: productProfile }));
+    await put(productProfile, 'sessions/legacy/meta.json', 'legacy session');
+    let interrupted = false;
+    await expect(migrateLegacyData({ appData: parent, confirm: approve, testHook: async point => {
+      if (point === 'copied-file' && !interrupted) { interrupted = true; throw Error('simulated restart'); }
+    } })).rejects.toThrow('simulated restart');
+    expect(await run()).toBe('migrated');
+    expect(JSON.parse(await fs.readFile(path.join(current(), 'config.json'), 'utf8'))).toEqual({
+      oldProfile: current()
+    });
+    expect((await bytes(current(), 'sessions/legacy/meta.json')).toString()).toBe('legacy session');
+    expect(await completedLegacyProfileFor(current())).toBe(productProfile);
+  });
+
+  it('finds the previous packaged productName profile and rebases its stored paths', async () => {
+    const oldRoot = legacyProductName();
+    await put(oldRoot, 'config.json', JSON.stringify({ approvedRoots: [path.join(oldRoot, 'project')] }));
+    await put(oldRoot, 'sessions/s1/meta.json', 'legacy session');
+
+    expect(await run()).toBe('migrated');
+    expect(await bytes(current(), 'sessions/s1/meta.json')).toEqual(Buffer.from('legacy session'));
+    expect(JSON.parse(await fs.readFile(path.join(current(), 'config.json'), 'utf8')))
+      .toEqual({ approvedRoots: [path.join(current(), 'project')] });
+    expect((await bytes(oldRoot, 'sessions/s1/meta.json')).toString()).toBe('legacy session');
+    expect(JSON.parse(await fs.readFile(path.join(parent, '.chatmarks-profile-migration/state.json'), 'utf8')).sourceName)
+      .toBe('Chat On Steroids');
+    expect(await run()).toBe('already-migrated');
+  });
+
+  it('refuses ambiguous simultaneous legacy folder names without touching either profile', async () => {
+    await put(legacy(), 'config.json', 'slug profile');
+    await put(legacyProductName(), 'config.json', 'product profile');
+
+    await expect(run()).rejects.toThrow('Multiple recognized legacy profiles');
+    expect((await bytes(legacy(), 'config.json')).toString()).toBe('slug profile');
+    expect((await bytes(legacyProductName(), 'config.json')).toString()).toBe('product profile');
+    await expect(fs.stat(current())).rejects.toThrow();
   });
 
   it('copies all persisted groups, preserves vault bytes and original profile and protects an existing different vault', async () => {

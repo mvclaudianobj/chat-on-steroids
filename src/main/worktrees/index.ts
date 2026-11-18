@@ -1099,46 +1099,136 @@ export async function restoreManagedWorktrees(
   if (accepted.size === 0) return result;
   const roots = await rootsOf(approvedRoots);
   const candidates = new Map<string, Array<{ lease: WorkerWorktreeLease; markerPath: string }>>();
+  const checks: Array<{ approved: ResolvedRoot; markerPath: string }> = [];
+  const sourceContexts = new Map<string, { cwd: string; context: Promise<RepoContext> }>();
+  const sourceDirtiness = new Map<string, Promise<boolean>>();
   for (const approved of roots) {
     const markerPaths = await candidateMarkerPaths(approved.real, result.rejected, accepted);
-    for (const markerPath of markerPaths) {
+    for (const markerPath of markerPaths) checks.push({ approved, markerPath });
+  }
+  // Git worktree checks are read-only but spawn Git processes per lease. Share each source
+  // repository identity and bound concurrent lease checks so a large restored swarm does not
+  // hold the first window hostage or exhaust process resources.
+  const checked = new Array<{ lease: WorkerWorktreeLease; markerPath: string; key: string; sourceKey: string } | null>(checks.length);
+  const rejected = new Array<RestoreManagedWorktreesResult['rejected'][number] | null>(checks.length);
+  let nextCheck = 0;
+  const checkOne = async (index: number): Promise<void> => {
+    const { approved, markerPath } = checks[index]!;
+    try {
+      const marker = await readMarker(markerPath);
+      if (!marker) return;
+      const identity = checkedIdentity(marker.runId, marker.agentId);
+      assertMarkerSlot(marker, markerPath);
+      if (!sameApprovedRoot(approved, marker.approvedRoot)) {
+        throw new WorkerWorktreeError('WORKTREE_ROOT_CHANGED', 'the owning approved root has changed since allocation');
+      }
+      // The worker checkout stays under its owning root; the source repository and its metadata need
+      // any current approval, as at allocation (#1925).
+      if (![marker.worktreePath, marker.workspace.real].every(value => isContained(approved.real, path.resolve(value))) ||
+          ![marker.sourceRepoRoot, marker.commonDir].every(value => containedByAny(roots, path.resolve(value)))) {
+        throw new WorkerWorktreeError('WORKTREE_OUTSIDE_ROOT', 'restored worktree or repository metadata is outside current approved roots');
+      }
+      const sourceKey = path.resolve(marker.sourceRepoRoot);
+      let sourceEntry = sourceContexts.get(sourceKey);
+      if (!sourceEntry) {
+        sourceEntry = { cwd: marker.sourceRepoRoot, context: repositoryContext(marker.sourceRepoRoot, roots) };
+        sourceContexts.set(sourceKey, sourceEntry);
+      }
+      const source = await sourceEntry.context;
+      if (path.resolve(source.root) !== path.resolve(marker.sourceRepoRoot) ||
+          path.resolve(source.commonDir) !== path.resolve(marker.commonDir)) {
+        throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', 'restored worker marker names the wrong source repository');
+      }
+      const workspaceReal = await realDirectory(marker.workspace.real);
+      const worktreeReal = await realDirectory(marker.worktreePath);
+      if (!isContained(worktreeReal, workspaceReal)) throw new WorkerWorktreeError('WORKTREE_PROJECT_ESCAPE', 'restored worker workspace escaped its owned worktree');
+      if (marker.workspace.virtual !== virtualPath(approved.root, approved.real, workspaceReal)) {
+        throw new WorkerWorktreeError('WORKTREE_OWNER_INVALID', 'restored worker virtual workspace does not match its approved root');
+      }
+      let sourceDirty = false;
+      let dirty = sourceDirtiness.get(marker.sourceRepoRoot);
+      if (!dirty) {
+        dirty = statusOf(marker.sourceRepoRoot).then(status => status.dirty).catch(() => false);
+        sourceDirtiness.set(marker.sourceRepoRoot, dirty);
+      }
+      sourceDirty = await dirty;
+      const lease = leaseFromMarker(marker, sourceDirty);
+      lease.approvedRoot = { ...approved.root };
+      lease.workspace = { real: workspaceReal, virtual: virtualPath(approved.root, approved.real, workspaceReal) };
+      const beforeTree = await directoryIdentity(lease.worktreePath);
+      const beforeWorkspace = await directoryIdentity(lease.workspace.real);
+      if (beforeTree !== lease.treeIdentity || beforeWorkspace !== lease.workspaceIdentity) {
+        throw new WorkerWorktreeError('WORKTREE_PATH_CHANGED', 'owned Git worktree or project folder was replaced');
+      }
+      const gitIdentity = await runGit(worktreeReal,
+        ['rev-parse', '--symbolic-full-name', 'HEAD', '--git-common-dir'], 4096);
+      const identityText = text(gitIdentity).trimEnd();
+      const separator = identityText.indexOf('\n');
+      const branchRef = separator < 0 ? identityText : identityText.slice(0, separator);
+      const commonPath = separator < 0 ? '' : identityText.slice(separator + 1);
+      if (branchRef !== marker.branchRef) {
+        throw new WorkerWorktreeError('WORKTREE_BRANCH_CHANGED', 'owned worktree no longer has its allocated branch');
+      }
+      if (gitIdentity.code !== 0 || !commonPath) {
+        throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', gitIdentity.stderr || 'owned worktree repository identity is unavailable');
+      }
+      const commonReal = await fs.realpath(path.resolve(worktreeReal, commonPath));
+      if (path.resolve(commonReal) !== path.resolve(marker.commonDir)) {
+        throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', 'owned worktree repository identity changed');
+      }
+      if (await directoryIdentity(lease.worktreePath) !== beforeTree ||
+          await directoryIdentity(lease.workspace.real) !== beforeWorkspace) {
+        throw new WorkerWorktreeError('WORKTREE_PATH_CHANGED', 'owned Git worktree or project folder changed during validation');
+      }
+      checked[index] = { lease, markerPath, key: keyOf(identity.runId, identity.agentId), sourceKey };
+    } catch (error) {
+      rejected[index] = { markerPath, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const workerCount = Math.min(8, checks.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const index = nextCheck++;
+      if (index >= checks.length) return;
+      await checkOne(index);
+    }
+  }));
+  // A shared source context avoids launching identical Git probes for every worker
+  // in the same repository. Recheck each source once after the worker checks so a
+  // replaced source repo cannot inherit the earlier cached identity.
+  const sourceFailures = new Map<string, string>();
+  const contexts = [...sourceContexts.entries()];
+  let nextSource = 0;
+  await Promise.all(Array.from({ length: Math.min(4, contexts.length) }, async () => {
+    for (;;) {
+      const index = nextSource++;
+      if (index >= contexts.length) return;
+      const [key, entry] = contexts[index]!;
       try {
-        const marker = await readMarker(markerPath);
-        if (!marker) continue;
-        const identity = checkedIdentity(marker.runId, marker.agentId);
-        assertMarkerSlot(marker, markerPath);
-        if (!sameApprovedRoot(approved, marker.approvedRoot)) {
-          throw new WorkerWorktreeError('WORKTREE_ROOT_CHANGED', 'the owning approved root has changed since allocation');
-        }
-        // The worker checkout stays under its owning root; the source repository and its metadata need
-        // any current approval, as at allocation (#1925).
-        if (![marker.worktreePath, marker.workspace.real].every(value => isContained(approved.real, path.resolve(value))) ||
-            ![marker.sourceRepoRoot, marker.commonDir].every(value => containedByAny(roots, path.resolve(value)))) {
-          throw new WorkerWorktreeError('WORKTREE_OUTSIDE_ROOT', 'restored worktree or repository metadata is outside current approved roots');
-        }
-        const source = await repositoryContext(marker.sourceRepoRoot, roots);
-        if (path.resolve(source.root) !== path.resolve(marker.sourceRepoRoot) ||
-            path.resolve(source.commonDir) !== path.resolve(marker.commonDir)) {
+        const initial = await entry.context;
+        const current = await repositoryContext(entry.cwd, roots);
+        if (path.resolve(current.root) !== path.resolve(initial.root) ||
+            path.resolve(current.gitDir) !== path.resolve(initial.gitDir) ||
+            path.resolve(current.commonDir) !== path.resolve(initial.commonDir)) {
           throw new WorkerWorktreeError('WORKTREE_REPOSITORY_CHANGED', 'restored worker marker names the wrong source repository');
         }
-        const workspaceReal = await realDirectory(marker.workspace.real);
-        const worktreeReal = await realDirectory(marker.worktreePath);
-        if (!isContained(worktreeReal, workspaceReal)) throw new WorkerWorktreeError('WORKTREE_PROJECT_ESCAPE', 'restored worker workspace escaped its owned worktree');
-        if (marker.workspace.virtual !== virtualPath(approved.root, approved.real, workspaceReal)) {
-          throw new WorkerWorktreeError('WORKTREE_OWNER_INVALID', 'restored worker virtual workspace does not match its approved root');
-        }
-        let sourceDirty = false;
-        try { sourceDirty = (await statusOf(marker.sourceRepoRoot)).dirty; } catch { /* diagnostic only */ }
-        const lease = leaseFromMarker(marker, sourceDirty);
-        lease.approvedRoot = { ...approved.root };
-        lease.workspace = { real: workspaceReal, virtual: virtualPath(approved.root, approved.real, workspaceReal) };
-        await assertOwnedWorktree(lease);
-        const key = keyOf(identity.runId, identity.agentId);
-        candidates.set(key, [...(candidates.get(key) ?? []), { lease, markerPath }]);
       } catch (error) {
-        result.rejected.push({ markerPath, error: error instanceof Error ? error.message : String(error) });
+        sourceFailures.set(key, error instanceof Error ? error.message : String(error));
       }
     }
+  }));
+  for (let index = 0; index < checked.length; index++) {
+    const row = checked[index];
+    const sourceError = row && sourceFailures.get(row.sourceKey);
+    if (!row || !sourceError) continue;
+    checked[index] = null;
+    rejected[index] ??= { markerPath: row.markerPath, error: sourceError };
+  }
+  for (let index = 0; index < checks.length; index++) {
+    const row = checked[index];
+    if (row) candidates.set(row.key, [...(candidates.get(row.key) ?? []), { lease: row.lease, markerPath: row.markerPath }]);
+    const refusal = rejected[index];
+    if (refusal) result.rejected.push(refusal);
   }
   for (const [key, rows] of candidates) {
     if (rows.length !== 1) {

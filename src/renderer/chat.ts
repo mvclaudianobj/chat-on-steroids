@@ -8,6 +8,7 @@ import { markdownVisibleText } from '../shared/markdown-text.js';
 import { providerEntitiesAsMarkdown } from '../shared/content-reference.js';
 import { initChatSearch, type PaletteSetting, type ChatSearch } from './chat-search.js';
 import { type PaletteAction } from './palette.js';
+import type { LinuxMonitorInfo, LinuxMonitorState } from '../shared/linux-monitors.js';
 import { shortcutGroups } from './shortcuts-dialog.js';
 import { initChatFind } from './chat-find.js';
 import { initQuoteSelection, type QuoteSelection } from './quote-selection.js';
@@ -25,6 +26,7 @@ import { HISTORY_WAIT_PROGRESS_PREFIX } from '../shared/history-wait.js';
 import { askFields } from './ask-dialog.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { typedAppCommand } from '../shared/app-command.js';
+import { LINUX_DESKTOP_BACKEND_UNAVAILABLE, LINUX_DESKTOP_BACKEND_UNAVAILABLE_MESSAGE } from '../shared/computer-control.js';
 import { openBrainRecall, rememberBrainSelection, rememberChatContext, rememberLatestAnswer } from './brain-ui.js';
 import { imageStorageButton } from './image-storage.js';
 import { applyChatModels, applyComposerSessionModel, initChatModels, confirmedComposerModel, composerSendModel, ensureComposerModel, chatModelName } from './chat-models.js';
@@ -1817,7 +1819,7 @@ function runComposerCommand(name: string, argument = ''): void {
   runSlashCommand(name);
 }
 
-let computerControlView: { sessionId: string; conversationId: string; mode: 'safe' | 'complete' } | null = null;
+let computerControlView: { sessionId: string; conversationId: string; mode: 'safe' | 'complete'; monitorIds: string[] } | null = null;
 let computerControlLookupKey = '';
 function paintComputerControlBadge(): void {
   const badge = document.getElementById('computerControlBadge');
@@ -1846,11 +1848,35 @@ async function computerControlCommand(argument = ''): Promise<void> {
     } else toast(t('Could not stop desktop control.'));
     return;
   }
-  const reply = await api.computerControlSet(sessionId, conversationId, mode);
+  // Mint the short-lived one-use lease only after the explicit slash command
+  // has chosen activation rather than Stop. It is bound to this exact chat.
+  const authorization = await api.computerControlAuthorizeCommand(sessionId, conversationId);
   if (selection !== selectionGeneration || selectedId !== sessionId) return;
-  if (!reply.ok) { toast(reply.error); return; }
+  if (!authorization.ok || !authorization.data) { toast(authorization.ok ? 'Não foi possível autorizar o controle neste chat.' : authorization.error); return; }
+  const monitorReply = await api.linuxMonitorsGet();
+  if (selection !== selectionGeneration || selectedId !== sessionId) return;
+  if (!monitorReply.ok) { toast(monitorReply.error); return; }
+  const monitorState: LinuxMonitorState = monitorReply.data;
+  if (monitorState.session !== 'x11' || !monitorState.monitors.length) {
+    toast(t('X11 monitor inventory is unavailable.'));
+    return;
+  }
+  if (!monitorState.allowedMonitorIds.length) {
+    toast(t('No monitor is currently allowed in Settings. Choose monitors there first.'));
+    return;
+  }
+  const primary = monitorState.monitors.find(monitor => monitor.primary)?.id;
+  const defaults = primary && monitorState.allowedMonitorIds.includes(primary) ? [primary] : [];
+  const monitorIds = await chooseComputerMonitors(monitorState.monitors, monitorState.allowedMonitorIds, defaults);
+  if (!monitorIds || selection !== selectionGeneration || selectedId !== sessionId) return;
+  const reply = await api.computerControlSet(sessionId, conversationId, mode, monitorIds, authorization.data);
+  if (selection !== selectionGeneration || selectedId !== sessionId) return;
+  if (!reply.ok) {
+    toast(reply.error === LINUX_DESKTOP_BACKEND_UNAVAILABLE ? t(LINUX_DESKTOP_BACKEND_UNAVAILABLE_MESSAGE) : reply.error);
+    return;
+  }
   if (!reply.data?.state) { toast(t('Complete desktop control was not enabled.')); return; }
-  computerControlView = { sessionId, conversationId, mode };
+  computerControlView = { sessionId, conversationId, mode, monitorIds: [...reply.data.state.monitorIds] };
   computerControlLookupKey = `${sessionId}:${conversationId}`;
   paintComputerControlBadge();
   if (!reply.data.desktopConnectorInUse) {
@@ -1858,6 +1884,56 @@ async function computerControlCommand(argument = ''): Promise<void> {
   } else {
     toast(mode === 'safe' ? t('Safe desktop control enabled for this chat.') : t('Complete desktop control enabled for this chat.'));
   }
+}
+
+function chooseComputerMonitors(monitors: LinuxMonitorInfo[], globallyAllowed: string[], defaults: string[]): Promise<string[] | null> {
+  document.getElementById('computerMonitorDialog')?.remove();
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.id = 'computerMonitorDialog';
+    dialog.className = 'whats-new-dialog';
+    const head = document.createElement('header'); head.className = 'whats-new-head';
+    const title = document.createElement('h2'); title.id = 'computerMonitorTitle';
+    ui(title, 'textContent', () => t('Select monitors for this chat'));
+    const lead = document.createElement('p'); lead.className = 'whats-new-lead'; lead.id = 'computerMonitorLead';
+    ui(lead, 'textContent', () => t('Choose only among monitors enabled in Settings → Permissions → Desktop. This selection applies only to this chat.'));
+    dialog.setAttribute('aria-labelledby', title.id); dialog.setAttribute('aria-describedby', lead.id);
+    head.append(title, lead);
+    const list = document.createElement('div'); list.className = 'whats-new-list desktop-monitor-options';
+    const allowed = new Set(globallyAllowed);
+    const checks = new Map<string, HTMLInputElement>();
+    let confirm: HTMLButtonElement;
+    for (const monitor of monitors) {
+      const label = document.createElement('label'); label.className = 'desktop-monitor-option';
+      const checkbox = document.createElement('input'); checkbox.type = 'checkbox';
+      checkbox.checked = allowed.has(monitor.id) && defaults.includes(monitor.id);
+      checkbox.disabled = !allowed.has(monitor.id);
+      checkbox.addEventListener('change', () => { confirm.disabled = [...checks.values()].every(input => !input.checked); });
+      checks.set(monitor.id, checkbox);
+      const body = document.createElement('span');
+      const name = document.createElement('strong'); name.textContent = monitor.name;
+      const detail = document.createElement('em');
+      const position = `${monitor.x >= 0 ? '+' : ''}${monitor.x}${monitor.y >= 0 ? '+' : ''}${monitor.y}`;
+      detail.textContent = `${monitor.width} × ${monitor.height} · ${position}${monitor.primary ? ` · ${t('Primary monitor')}` : ''}${allowed.has(monitor.id) ? '' : ` · ${t('Not allowed by global settings')}`}`;
+      body.append(name, detail); label.append(checkbox, body); list.append(label);
+    }
+    const actions = document.createElement('footer'); actions.className = 'whats-new-actions';
+    const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'whats-new-link';
+    ui(cancel, 'textContent', () => t('Cancel'));
+    cancel.addEventListener('click', () => dialog.close());
+    confirm = document.createElement('button'); confirm.type = 'button'; confirm.className = 'whats-new-done';
+    ui(confirm, 'textContent', () => t('Enable for this chat'));
+    confirm.disabled = [...checks.values()].every(input => !input.checked);
+    let approved = false;
+    confirm.addEventListener('click', () => { approved = true; dialog.close(); });
+    actions.append(cancel, confirm); dialog.append(head, list, actions);
+    dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', () => {
+      const selected = approved ? [...checks.entries()].filter(([, input]) => input.checked).map(([id]) => id) : null;
+      dialog.remove(); resolve(selected?.length ? selected : null);
+    });
+    document.body.append(dialog); dialog.showModal(); cancel.focus();
+  });
 }
 
 /**
@@ -5651,6 +5727,16 @@ function approvalRereadMessage(result: ApprovalRereadResult): string {
   return t('Still unable to read the complete request: {0}. Last attempt: {1}.', [reason, time]);
 }
 function approvalNativeFailureMessage(error?: string | null): string {
+  if (error === 'Approval refreshed. Review the current card and click again.')
+    return t('A fresh approval card was read. Review it and click again; nothing was authorized.');
+  if (error === 'The ChatGPT tab is not open. No permission was sent.')
+    return t('The ChatGPT tab is not open. No permission was sent.');
+  if (error === 'The ChatGPT tab did not respond. No permission was sent.')
+    return t('The ChatGPT tab did not respond. No permission was sent.');
+  if (error === 'The approval could not be read completely. No permission was sent.')
+    return t('The approval could not be read completely. No permission was sent.');
+  if (error === 'The approval changed while being read. Review the current card; no permission was sent.')
+    return t('The approval changed while being read. Review the current card; no permission was sent.');
   if (error === 'Card changed or expired')
     return t('The approval request changed during confirmation. No permission was sent. Review the new card and confirm again.');
   if (error === 'Approval confirmation expired')
@@ -5778,9 +5864,11 @@ function approvalCardItemPanel(sessionId: string, initial: ApprovalCardView,
           el(index === next.suspiciousLine ? 'mark' : index === 1 ? 'strong' : 'span', '', text)));
       wordsIdentity = nextWordsIdentity;
     }
+    const decisionAlreadySent=next.answer!==null && (next.answer.outcome===null ||
+      ['clicked','waiting-second-step','needs-ceo','allowed','dismissed','already_pressed']
+        .includes(next.answer.outcome));
     const pending = submittedCardIds.has(next.id) || pendingNativeIds.has(next.id) ||
-      next.humanConsentFiled===true ||
-      next.awaitingConfirmation === true || (next.answer !== null && next.answer.outcome === null);
+      next.humanConsentFiled===true || next.awaitingConfirmation === true || decisionAlreadySent;
     const sessionActionable = next.actionable !== false;
     const suspicious=next.suspicious===true;
     const requiresCeo=next.recognized===false||next.complete!==true||next.route==='held'||suspicious||
@@ -5963,7 +6051,7 @@ function paintUnattributedApprovalCards(host: HTMLElement): void {
             const globalGrant=el('button','btn btn-solid approval-option approval-option-caution',()=>t('Approve all requests until app restart')) as HTMLButtonElement;
             const openOrigin=el('button','btn btn-solid approval-option',()=>t('Open in ChatGPT')) as HTMLButtonElement;
             openOrigin.type='button';
-            openOrigin.addEventListener('click',()=>void run(api.openLink('https://chatgpt.com/c/'+conversationId,{external:true})));
+            openOrigin.addEventListener('click',()=>void run(api.openConversationChat(conversationId)));
             const retryRead=el('button','btn btn-solid approval-option',()=>t('Try reading again')) as HTMLButtonElement;
             retryRead.type='button';
             denial.type = confirm.type = chatGrant.type = projectGrant.type = timedGrant.type =

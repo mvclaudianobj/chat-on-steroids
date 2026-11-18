@@ -12,7 +12,7 @@ const fixture = vi.hoisted(() => {
     openBrowser: vi.fn(async () => { fixture.browserRunning = true; fixture.browserVisible = true; }),
     connect: vi.fn(async () => undefined), disconnect: vi.fn(async () => undefined),
     test: vi.fn(() => ({ slot: 2, tunnels: { core: { state: 'connected' } } })),
-    state: vi.fn((slot: number) => ({ slot, tunnels: { core: { state: 'connected' } } })),
+    state: vi.fn((slot: number) => ({ slot, account: { state: 'unverified' }, tunnels: { core: { state: 'connected' } } })),
     confirmation: vi.fn(async () => ({ response: 1 }))
   };
 });
@@ -113,6 +113,20 @@ it('accepts a test only with live generation-bound account and plugin proofs', a
   expect(await invoke(SLOTS_IPC.test, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
 });
 
+it('accepts current Slot 2 proofs when the optional Desktop tunnel is not configured', async () => {
+  const now = Date.now();
+  const proof = { state: 'verified', identity: 'opaque-native', bindingEpoch: 15,
+    verifiedAt: now - 1000, expiresAt: now + 10000 };
+  fixture.test.mockImplementationOnce(() => ({
+    slot: 2, setupProfileId: 'secondary', connectionGeneration: 27, revision: 22,
+    tunnels: { core: { state: 'connected' }, plugins: { state: 'connected' }, desktop: { state: 'off' } },
+    account: proof, plugin: { ...proof, identity: 'opaque-plugin' },
+    lastTest: { at: now, ok: true, bindingEpoch: 15, connectionGeneration: 27,
+      accountIdentity: 'opaque-native', pluginIdentity: 'opaque-plugin', detail: 'native proof' }
+  }) as never);
+  expect(await invoke(SLOTS_IPC.test, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
+});
+
 it('rejects stale connection generation and mismatched native identity despite green flags', async () => {
   const now = Date.now();
   const proof = { state: 'verified', identity: 'opaque-account', bindingEpoch: 9,
@@ -131,7 +145,7 @@ it('rejects stale connection generation and mismatched native identity despite g
 });
 
 it('returns failure when a connection cannot start, without inventing verification', async () => {
-  fixture.state.mockReturnValueOnce({ slot: 2, tunnels: { core: { state: 'error' } } });
+  fixture.state.mockReturnValueOnce({ slot: 2, account: { state: 'unverified' }, tunnels: { core: { state: 'error' } } });
   expect(await invoke(SLOTS_IPC.connect, { slot: 2 })).toEqual({
     ok: false, error: 'Core tunnel could not connect for this slot'
   });
@@ -142,8 +156,9 @@ it('reports browser lifecycle and cookie-only sign-in separately from tunnel sta
     state: 'closed', visible: false, signIn: 'unknown', account: 'unverified'
   } });
   fixture.browserRunning = true; fixture.browserVisible = false; fixture.signIn = true;
+  fixture.state.mockReturnValueOnce({ slot: 2, account: { state: 'verified' }, tunnels: {} } as never);
   expect(await invoke('slots:browserStatus', { slot: 2 })).toEqual({ ok: true, data: {
-    state: 'open', visible: false, signIn: 'signed-in', account: 'unverified'
+    state: 'open', visible: false, signIn: 'signed-in', account: 'verified'
   } });
   fixture.confirmation.mockResolvedValueOnce({ response: 0 });
   expect(await invoke('slots:browserOpen', { slot: 2 })).toMatchObject({ ok: false, error: 'Cancelled' });
