@@ -7,7 +7,7 @@ import { withAutomationRequest } from './control-automation-idempotency.js';
 import { RequestError } from './control-request-error.js';
 import { logInfo } from './logger.js';
 import { listSchedules, runScheduleNow, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
-import { enqueueInput } from './session/input.js';
+import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { getSession } from './session/store.js';
 
 const ROUTE = /^\/v1\/sessions\/([0-9a-z-]{8,64})\/automation(?:\/(pause|run))?$/;
@@ -91,7 +91,9 @@ export async function serveAutomationAction(route: string, body: unknown, allowe
         session: async id => {
           const row = await getSession(id);
           return row ? { id: row.id, conversationId: row.conversationId ?? null, activeTurnId: row.activeTurnId ?? null } : null;
-        }, enqueue: request => enqueueInput(request), log: logInfo
+        }, enqueue: (request, options) => enqueueInput(request, undefined, options),
+        inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
+          sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })), log: logInfo
       });
       if (!queued) throw new RequestError(409, 'automation_not_active');
     }

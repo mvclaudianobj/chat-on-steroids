@@ -40,6 +40,8 @@ export function durableRevision(name: string): number {
 interface PendingWrite {
   generation: number;
   value: unknown;
+  /** Invoked once when this exact generation reaches disk, including after durable retry. */
+  onPersisted?: () => void;
   /** A caller-owned authority fence checked immediately before the atomic rename. */
   beforeCommit?: () => boolean | Promise<boolean>;
   /** Use a same-turn rename for generation capabilities that can be revoked in-process. */
@@ -218,6 +220,10 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
     pending.delete(name);
     retryAttempts.delete(name);
   }
+  // A failed immediate write can complete later through the existing retry/flush.
+  // Keep its notification on the generation, not on the original awaiting caller.
+  try { slot.onPersisted?.(); }
+  catch (error) { logWarn(`could not notify ${name} persistence completion`); }
 }
 
 /** Queues a write. Repeated calls before the timer fires collapse into one. */
@@ -243,14 +249,14 @@ export function writeDurableSnapshotSoon(name: string, snapshot: () => unknown, 
  * snapshot is correct for ordinary progress, but cannot close a crash window between two
  * files when recovery needs to know which side of the boundary the process reached.
  */
-export async function writeDurableNow(name: string, value: unknown): Promise<void> {
+export async function writeDurableNow(name: string, value: unknown, options: { onPersisted?: () => void } = {}): Promise<void> {
   if (!root) return;
   const timer = timers.get(name);
   if (timer) {
     clearTimeout(timer);
     timers.delete(name);
   }
-  const slot = nextWrite(value);
+  const slot = { ...nextWrite(value), ...options };
   pending.set(name, slot);
   try {
     // Flush this exact generation even if a newer debounced value arrives while it waits in

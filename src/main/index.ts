@@ -80,7 +80,7 @@ import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js'
 import { flushSessions, getSession, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
 import { startProjectTaskPoolRuntime, stopProjectTaskPoolRuntime } from './project-task-pool-loop.js';
-import { enqueueInput, listInputs } from './session/input.js';
+import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
 import { createOutboundTurnWatcher } from './notification-events.js';
 import { getWhatsAppWebStatus, getWhatsAppWebDeliveryStatus, resumeWhatsAppWeb, sendWhatsAppWeb, setWhatsAppWebInbound, stopWhatsAppWeb } from './notification-whatsapp-web.js';
@@ -1141,7 +1141,8 @@ void app.whenReady().then(async () => {
     // A lookup that fails is not a deleted chat: the runner keeps the schedule and asks again.
     session: async id => { const summary = await getSession(id); return summary ? { id: summary.id, conversationId: summary.conversationId ?? null, activeTurnId: summary.activeTurnId ?? null, archived: !!summary.archivedAt } : null; },
     enqueue: input => markspanelAccessBlocked() ? Promise.reject(new Error('MarksPanel access is suspended')) : trackAuthTask(enqueueInput(input)),
-    pending: async () => new Set((await listInputs()).filter(row => ['queued', 'browser', 'tool'].includes(row.state)).map(row => row.id)),
+    inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
+      sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })),
     log: logInfo
   };
   const checkSchedules = () => {

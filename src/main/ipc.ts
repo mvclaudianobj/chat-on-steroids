@@ -2988,16 +2988,24 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
     return (await listSchedules()).find(row => row.sessionId === sessionId) ?? null;
   });
-  handle('schedules:list', async () => listScheduleItems(Date.now(), async id => { const row = await getSession(id); return row ? { id: row.id, title: row.title } : null; }));
+  handle('schedules:list', async () => listScheduleItems(Date.now(), {
+    session: async id => { const row = await getSessionOrNullIfMissing(id); return row ? { id: row.id, title: row.title } : null; },
+    inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
+      sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })),
+    log: logInfo
+  }));
   handle('schedules:runNow', async payload => {
     const { sessionId } = z.object({ sessionId: scheduleSession }).strict().parse(payload);
-    return runScheduleNow(sessionId, Date.now(), { session: async id => { const row = await getSession(id); return row ? { id: row.id, conversationId: row.conversationId ?? null, activeTurnId: row.activeTurnId ?? null } : null; }, enqueue: input => enqueueInput(input), log: logInfo });
+    return runScheduleNow(sessionId, Date.now(), { session: async id => { const row = await getSessionOrNullIfMissing(id); return row ? { id: row.id, conversationId: row.conversationId ?? null, activeTurnId: row.activeTurnId ?? null } : null; }, enqueue: (input, options) => enqueueInput(input, undefined, options),
+      inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled, sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })), log: logInfo });
   });
   handle('schedules:save', async payload => {
     const request = z.object({ sessionId: scheduleSession, text: z.string().max(200_000), repeat: z.unknown(), until: z.number().int().nonnegative().nullable(),
       catchUp: z.boolean().optional() }).strict().parse(payload);
     const repeat = scheduleRepeatSchema.parse(request.repeat);
-    if (!(await getSession(request.sessionId))) throw new Error('This chat no longer exists.');
+    const session = await getSessionOrNullIfMissing(request.sessionId);
+    if (!session) throw new Error('This chat no longer exists.');
+    if (!session.conversationId) throw new Error('This chat is not connected to a ChatGPT conversation yet.');
     const saved = await saveSchedule({ sessionId: request.sessionId, text: request.text, repeat, until: request.until, catchUp: request.catchUp === true });
     logInfo(`scheduled run: schedule saved (${repeat.kind}) for ${request.sessionId}`);
     push('session:changed');

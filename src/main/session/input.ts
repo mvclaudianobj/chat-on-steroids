@@ -100,6 +100,10 @@ export const inputArgs = z.object({
 });
 export type InputArgs = z.infer<typeof inputArgs>;
 const entrySchema = inputArgs.extend({
+  /** Cumulative eligible browser-pickup time for a scheduled row; held time is excluded. */
+  scheduledPickupMs: z.number().int().min(0).max(60_000).optional(),
+  /** Start of the current continuously eligible scheduled browser-pickup window. */
+  scheduledPickupSince: z.number().int().nonnegative().optional(),
   /** Main-owned, explicitly selected account slot, durable before first Send. */
   openingSlot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
   /** A fresh-turn continue sent as an ordinary message after the app stopped the turn (`ui.rotateStopFallback`). */
@@ -466,9 +470,9 @@ export function hasEligibleToolInput(sessionId: string, finishBoundary = false):
   return serial(async () => {
     const current = ordered(await load());
     if (current.some(row => row.sessionId === sessionId && row.state === 'browser')) return false;
-    const head = current.find(row => row.sessionId === sessionId && queuedFollowup(row) && ['queued', 'tool'].includes(row.state));
+    const head = current.find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) && ['queued', 'tool'].includes(row.state));
     for (const row of current) {
-      if (row.sessionId !== sessionId || row.dueAt > Date.now()) continue;
+      if (row.sessionId !== sessionId || row.scheduled || row.dueAt > Date.now()) continue;
       if (row.attachments?.length && row.attachmentDelivery !== 'tool' && row.delivery !== 'tool') continue;
       if (row.mode === 'after-turn' || (row.mode === 'finish' && !finishBoundary)) continue;
       if (row.mode === 'finish' && row !== head) continue;
@@ -514,6 +518,11 @@ const ordered = (rows: InputEntry[]): InputEntry[] => [...rows].sort((a, b) =>
   (a.queueOrder ?? a.dueAt) - (b.queueOrder ?? b.dueAt) || a.createdAt - b.createdAt);
 const companionOf = (rows: InputEntry[], row: InputEntry): InputEntry | undefined => rows.find(root => root.companionInputId === row.id);
 const sameDelivery = (root: InputEntry, row: InputEntry): boolean => row.id === root.id || row.id === root.companionInputId;
+/** User-authored outbox work is ahead of a scheduled row; generated decisions and schedules are excluded. */
+function hasPendingUserInput(rows: InputEntry[], sessionId: string, now = Date.now()): boolean {
+  return rows.some(row => row.sessionId === sessionId && !row.scheduled && row.purpose !== 'decision' &&
+    (row.state === 'browser' || row.state === 'tool' || (row.state === 'queued' && row.dueAt <= now)));
+}
 function controlQueueText(parts: Array<{ id: string; text: string }>): string {
   return parts.map((part, index) => `Queued instruction ${index + 1}:\n${part.text}`).join('\n\n');
 }
@@ -633,7 +642,8 @@ async function load(): Promise<InputEntry[]> {
     return row;
   });
   if (scheduledRoutingChanged) {
-    await writeDurableNow(STATE, routed, { onPersisted: () => deliveryHooks?.changed() });
+    await writeDurableNow(STATE, routed);
+    deliveryHooks?.changed();
     logInfo(`input: ${scheduledRepaired} scheduled message(s) moved to browser-only custody on load (legacy routing repaired)`);
   }
   entries = routed;
@@ -725,15 +735,6 @@ async function retireRemovedSessionReceipts(current: InputEntry[], pendingOnly =
   await commit(next);
   return next;
 }
-/** When a page last held this message, counted only while the message still goes to that page's chat. */
-async function heldUntil(row: InputEntry): Promise<number> {
-  const hold = row.pageHold;
-  if (!hold) return 0;
-  if (hold.conversationId === undefined) return hold.at;
-  const goesTo = await target(row).catch(() => undefined);
-  return goesTo !== undefined && (goesTo ?? null) === hold.conversationId ? hold.at : 0;
-}
-
 /** Mirror every main-process gate before counting a scheduled browser pickup second. */
 async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
   if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
@@ -807,22 +808,16 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       if (eligible && eligibleMs >= 60_000) return { ...row, state: 'failed', pickupFailedAt: now,
         scheduledPickupMs: undefined, scheduledPickupSince: undefined,
         error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
-      if (!eligible) return since === undefined ? row : { ...row, scheduledPickupSince: undefined };
-      if (since === undefined) return row;
+      if (!eligible) {
+        if (since === undefined) return row;
+        const { scheduledPickupSince: _since, ...rest } = row;
+        return rest;
+      }
+      if (since === undefined) return { ...row, scheduledPickupSince: now };
       if (interval >= 5_000) return { ...row, scheduledPickupMs: eligibleMs, scheduledPickupSince: now };
     }
-    // Only an ordinary browser attempt has an unclaimed startup deadline. Tool
-    // intent survives a later terminal observation/restart; legacy bound-chat
-    // rows are ambiguous and cannot safely be reclassified from today's activity.
-    // A message the app itself holds ("Message queued. Finish Setup to send: …", or after a failed
-    // browser start) was never offered to a browser. It stays queued with its reason and Retry;
-    // failing it here lost it and blamed the browser instead.
-    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.controlQueued && !row.opening && !row.finishOwner && !row.silenceBoundary &&
-        (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
-        !row.error?.startsWith('Message queued. ') &&
-        // Time the person's send check held it is not the browser's: its minute starts when the hold ends (#1794).
-        Date.now() - Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
-      return { ...row, state: 'failed', pickupFailedAt: Date.now(), error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
+    // An unclaimed ordinary input remains queued under its original id. Elapsed time
+    // cannot prove the browser missed it; scheduled rows retain their eligible-time limit above.
     // Preparation can expire before Send. Once authorized, this exact claim owns
     // the uncertain outcome until receipt or explicit cancellation, regardless of
     // how long ChatGPT takes to assign its durable conversation identity.
@@ -1062,7 +1057,8 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
     } else if (positioned.length) entry = { ...entry, queueOrder: Math.max(...positioned.map(row => row.queueOrder!)) + 1 };
   }
   // Admission is per durable session. Native composer custody stays with each claim.
-  if (!stackDirect && entry.purpose !== 'decision' && !queuedFollowup(entry) && current.some(row => row.sessionId === entry.sessionId && row.purpose !== 'decision' &&
+  if (!stackDirect && !entry.scheduled && entry.purpose !== 'decision' && !queuedFollowup(entry) && current.some(row => row.sessionId === entry.sessionId && row.purpose !== 'decision' &&
+      !(row.scheduled && row.state === 'queued') &&
       !(!entry.finishOwner && row.finishOwner && row.state === 'tool') &&
       (!queuedFollowup(row) || row.state === 'browser') && ['queued', 'browser', 'tool'].includes(row.state))) {
     throw new Error('One message is already awaiting delivery. Cancel it before sending another.');
@@ -2212,7 +2208,7 @@ export async function pendingQueuedPickups(): Promise<Array<{ inputId: string; c
   const rows = await serial(load);
   const policy = policyOnce();
   const result: Array<{ inputId: string; conversationId: string; sessionId: string; sourceTurnId: string; acceptedAt: number; listenUntil: number; pro: boolean; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> = [];
-  const pending = ordered(rows).filter(row => row.sessionId && row.purpose !== 'decision' && ['queued', 'browser', 'tool'].includes(row.state));
+  const pending = ordered(rows).filter(row => row.sessionId && !row.scheduled && row.purpose !== 'decision' && ['queued', 'browser', 'tool'].includes(row.state));
   for (const sessionId of new Set(pending.map(row => row.sessionId))) {
     const candidates = pending.filter(row => row.sessionId === sessionId);
     const row = candidates.find(row => manualInput(row) && row.silenceBoundary) ?? candidates[0]!;
@@ -2428,7 +2424,7 @@ export function fileSilenceInput(sessionId: string, conversationId: string, turn
     if (current.some(row => row.sessionId === sessionId &&
       (consumedTurn(row, turnId) || (row.silenceBoundary?.turnId === turnId && row.state === 'browser')))) return true;
     if (current.some(row => row.sessionId === sessionId && (row.state === 'browser' || row.state === 'tool'))) return false;
-    const candidates = ordered(current).filter(row => row.sessionId === sessionId && row.state === 'queued');
+    const candidates = ordered(current).filter(row => row.sessionId === sessionId && !row.scheduled && row.state === 'queued');
     const row = candidates.find(row => manualInput(row) && row.offeredAt === undefined && row.dueAt <= Date.now()) ?? candidates.find(queuedFollowup);
     if (!row || !queuedAfterTurn(row, session)) return false;
     if (row.recovery) return true; // Its frozen source and conditional busy deadline belong to the outbox.
@@ -2585,6 +2581,7 @@ export function pendingBrowserInputs(): Promise<Array<{ id: string; conversation
     const offeredHomes = new Set<string>();
     for (const entry of ordered(current)) {
       if (companionOf(current, entry)) continue;
+      if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) continue;
       if (!preparable(entry) || entry.dueAt > Date.now() || heldBySendCheck(entry)) continue;
       if (queuedFollowup(entry) && !(entry.state === 'browser' && entry.completedTurnId) && !(await completedStageBoundary(entry, current))) continue;
       if (!(await browserInputAllowed(entry))) continue;
@@ -2755,8 +2752,11 @@ export function holdInputForSendCheck(id: string, attempt: number, reason: strin
     const current = await load();
     const row = current.find(entry => entry.id === id);
     if (!row || row.state !== 'queued' || !automaticSendKind(row)) return false;
-    await commit(current.map(entry => entry === row
-      ? { ...entry, sendCheck: { attempt, nextAt: Date.now() + SEND_CHECK_RETRY_MS, reason, answered } } : entry));
+    await commit(current.map(entry => {
+      if (entry !== row) return entry;
+      const { scheduledPickupSince: _since, ...rest } = entry;
+      return { ...rest, sendCheck: { attempt, nextAt: Date.now() + SEND_CHECK_RETRY_MS, reason, answered } };
+    }));
     return true;
   });
 }
@@ -3038,6 +3038,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (entry.recovery && entry.state === 'browser' && entry.owner !== owner) return null;
     if (entry.recovery?.reloadOwner === owner) return null;
     if (companionOf(current, entry)) return null;
+    if (entry.scheduled && entry.sessionId && hasPendingUserInput(current, entry.sessionId)) return null;
     if (await continuedInvalidReason(entry)) return null;
     const completedTurnId = entry.state === 'browser' ? entry.completedTurnId : queuedFollowup(entry)
       ? await completedStageBoundary(entry, current) : manualInput(entry) ? await eligibleStageEnd(entry) : undefined;
@@ -3055,7 +3056,7 @@ export function claimBrowserInput(id: string, owner: string, conversationId: str
     if (entry.sessionId) {
       if (current.some((row) => !sameDelivery(entry, row) && row.sessionId === entry.sessionId && ['browser', 'tool'].includes(row.state))) return null;
       // A row the send check holds waits apart: it never holds back a later message (#1794).
-      const first = ordered(current).find((row) => row.sessionId === entry.sessionId && row.state === 'queued' && queuedFollowup(row) === queuedFollowup(entry) &&
+      const first = ordered(current).find((row) => row.sessionId === entry.sessionId && row.state === 'queued' && !!row.scheduled === !!entry.scheduled && queuedFollowup(row) === queuedFollowup(entry) &&
         row.dueAt <= Date.now() && !heldBySendCheck(row));
       // Follow-ups were already elected by completedStageBoundary with live
       // transport eligibility. Direct messages retain their separate FIFO.
@@ -3298,7 +3299,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const current = await load();
     // A claimed browser send owns this session until its send outcome is known.
     if (current.some((entry) => entry.sessionId === sessionId && entry.state === 'browser')) return batch;
-    const head = ordered(current).find(row => row.sessionId === sessionId && queuedFollowup(row) &&
+    const head = ordered(current).find(row => row.sessionId === sessionId && !row.scheduled && queuedFollowup(row) &&
       ['queued', 'tool'].includes(row.state) && !terminal(toolInputReceipt(row, sessionId, conversationId, startedAt)));
     const delivered: string[] = [];
     let inputTaken = false;
@@ -3308,7 +3309,7 @@ export function offerToolInput(sessionId: string | null | undefined, conversatio
     const observedActivity = deliveryHooks?.activity?.(session);
     const activeToolTurn = session.activeTurnId ?? (observedActivity?.exact ? observedActivity.turnId : undefined);
     const prepareEntry = async (entry: InputEntry): Promise<InputEntry> => {
-      if (entry.sessionId !== sessionId || entry.dueAt > Date.now()) return entry;
+      if (entry.sessionId !== sessionId || entry.scheduled || entry.dueAt > Date.now()) return entry;
       if (entry.attachments?.length && entry.attachmentDelivery !== 'tool' && entry.delivery !== 'tool') return entry;
       if (entry.delivery === 'tool' && entry.toolTurnId !== activeToolTurn) return entry;
       // A message for the running turn goes through the composer only: in a tool result the model
@@ -3501,16 +3502,17 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
       logInfo(`input ${entry.id}: ignored the page's withdrawn-Send report: this app never authorized that Send`);
       return false;
     }
-    if (entry.sendAuthorizedAt !== undefined && (error === SEND_NOT_TAKEN || error === SEND_WITHDRAWN)) {
-      const retry = ((entry.controlQueued && !entry.recovery) || ((entry.notTakenRetries ?? 0) === 0 && manualInput(entry))) && !entry.opening &&
+      if (entry.sendAuthorizedAt !== undefined && (error === SEND_NOT_TAKEN || error === SEND_WITHDRAWN)) {
+      const retry = ((entry.controlQueued && !entry.recovery) || ((entry.notTakenRetries ?? 0) === 0 && (manualInput(entry) || entry.scheduled))) && !entry.opening &&
         entry.purpose !== 'decision' && !entry.lifetime;
       logWarn(`input ${entry.id}: ${error === SEND_WITHDRAWN ? 'the page withdrew the authorized Send before clicking it'
         : 'ChatGPT did not take the clicked Send'}; ${retry ? 'queued once more' : 'reported as not sent'}`);
       await commit(current.map(row => sameDelivery(entry, row) ? retry
         ? { ...row, state: 'queued', owner: null, offeredAt: undefined, sendAuthorizedAt: undefined, requiresAuthorization: undefined,
-          deliveryText: undefined, error: undefined, notTakenRetries: (row.notTakenRetries ?? 0) + 1,
+          completedTurnId: undefined, deliveryText: undefined, error: undefined, notTakenRetries: (row.notTakenRetries ?? 0) + 1,
           ...(entry.controlQueued ? { dueAt: Date.now() + 20_000 } : {}) }
-        : { ...row, state: 'failed', error: NOT_TAKEN_FAILED } : row));
+        : { ...row, state: 'failed', owner: null, offeredAt: undefined, sendAuthorizedAt: undefined,
+          requiresAuthorization: undefined, error: NOT_TAKEN_FAILED } : row));
       if (!retry) {
         decisionWaiters.get(id)?.reject(new Error('goal_browser_send_failed: ' + NOT_TAKEN_FAILED));
         decisionWaiters.delete(id);

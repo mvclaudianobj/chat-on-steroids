@@ -275,6 +275,43 @@ describe('durable state commit boundary', () => {
     }
   });
 
+  it('notifies only the persisted newer generation when an overlapping older write fails', async () => {
+    await tempStore();
+    const notifications: string[] = [];
+    const firstNotified = vi.fn(() => { notifications.push('first'); });
+    const secondNotified = vi.fn(() => { notifications.push('second'); });
+    let renameEntered!: () => void;
+    let releaseRename!: () => void;
+    const entered = new Promise<void>(resolve => { renameEntered = resolve; });
+    const held = new Promise<void>(resolve => { releaseRename = resolve; });
+    const realRename = fs.rename.bind(fs);
+    const failure = Object.assign(new Error('injected first-generation failure'), { code: 'EBUSY' });
+    let attempts = 0;
+    vi.spyOn(fs, 'rename').mockImplementation(async (...args) => {
+      if (String(args[1]).endsWith('probe.json') && ++attempts === 1) {
+        renameEntered();
+        await held;
+        throw failure;
+      }
+      return realRename(...args);
+    });
+
+    const first = writeDurableNow('probe', { generation: 1 }, { onPersisted: firstNotified });
+    await entered;
+    const second = writeDurableNow('probe', { generation: 2 }, { onPersisted: secondNotified });
+    expect(notifications).toEqual([]);
+    releaseRename();
+
+    await expect(first).rejects.toMatchObject({ code: 'EBUSY' });
+    await second;
+    expect(notifications).toEqual(['second']);
+    expect(firstNotified).not.toHaveBeenCalled();
+    expect(secondNotified).toHaveBeenCalledTimes(1);
+    await flushDurable();
+    expect(notifications).toEqual(['second']);
+    await expect(readDurable('probe')).resolves.toEqual({ generation: 2 });
+  });
+
   it('flushes pending state even when its debounce timer is no longer the authority', async () => {
     await tempStore();
     writeDurableSoon('probe', { generation: 3 });

@@ -18,7 +18,7 @@ export function wakeApprovalConversation(conversationId: string): void {
 }
 /** Signals open ChatGPT tabs to pull `/activity` now without carrying state payloads. */
 export function wakeActivityWork(conversationId?: string): void {
-  const topic = conversationId && /^[0-9a-z-]{8,64}$/i.test(conversationId) ? `activity:${conversationId}` : 'activity';
+  const topic: WakeTopic = conversationId && /^[0-9a-z-]{8,64}$/i.test(conversationId) ? `activity:${conversationId}` : 'activity';
   for (const wake of subscribers) wake(topic);
 }
 

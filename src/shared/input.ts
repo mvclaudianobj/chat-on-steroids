@@ -14,12 +14,12 @@ export type InputAutomation = 'off' | 'goal' | 'loop';
 
 type InputIntent = {
   mode: string; requestedMode?: string; sessionId: string | null; opening?: boolean;
-  finishOwner?: unknown; purpose?: string; attachmentDelivery?: string;
+  finishOwner?: unknown; purpose?: string; attachmentDelivery?: string; scheduled?: unknown;
 };
 /** A native upload may wait for a browser boundary while retaining immediate intent.
  * Admission and presentation must classify that same durable row identically. */
 export function manualInput(row: InputIntent): boolean {
-  return (row.requestedMode ?? row.mode) === 'auto' && !row.finishOwner && row.purpose !== 'decision' && row.purpose !== 'rotation' &&
+  return (row.requestedMode ?? row.mode) === 'auto' && !row.finishOwner && !row.scheduled && row.purpose !== 'decision' && row.purpose !== 'rotation' &&
     row.attachmentDelivery !== 'tool';
 }
 export function queuedFollowup(row: InputIntent): boolean {

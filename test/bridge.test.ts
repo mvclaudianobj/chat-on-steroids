@@ -17853,9 +17853,9 @@ describe('the goal loop over the bridge', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  // 2026-11-03 (Mac): the person's Continue reached the chat's page, which held it while ChatGPT still
-  // answered; a minute later the app failed it as "the browser did not pick up this message".
-  it('keeps a queued message the chat\'s page holds until ChatGPT\'s answer ends, and fails it only once no page holds it', async () => {
+  // An expired page hold does not prove an unclaimed message was never offered.
+  // Retain the same durable input ID beyond 60 seconds, awaiting pickup or a real receipt.
+  it('keeps a queued message on its original ID after the chat page stops reporting a hold', async () => {
     vi.useFakeTimers();
     const input = await import('../src/main/session/input.js');
     const { resetInputForTests, enqueueInput, listInputs } = input;
@@ -17880,7 +17880,10 @@ describe('the goal loop over the bridge', () => {
         expect(await row()).toMatchObject({ state: 'queued', pageHold: { reason: 'still-answering' } });
       }
       await vi.advanceTimersByTimeAsync(60_001);
-      expect(await row()).toMatchObject({ state: 'failed', error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+      expect(await row()).toMatchObject({ id, text: 'Continue', state: 'queued' });
+      expect((await row())?.pickupFailedAt).toBeUndefined();
+      expect((await row())?.sendAuthorizedAt).toBeUndefined();
+      expect((await listInputs()).filter(entry => entry.id === id)).toHaveLength(1);
     } finally { resetInputForTests(); vi.useRealTimers(); }
   });
 

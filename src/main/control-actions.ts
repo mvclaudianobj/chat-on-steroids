@@ -8,8 +8,6 @@ import { getChatModels } from './chat-models.js';
 import { stopSessionTurn } from './bridge.js';
 import type { SessionControlsView } from './bridge.js';
 import { getConfig } from './config.js';
-import { goalArmedFor } from './goal.js';
-import { listSchedules } from './scheduled-runs.js';
 import { projectInput, projectLive, RequestError } from './control-reads.js';
 import { logInfo } from './logger.js';
 import { deliveryProof, listInputs, sessionInputPolicy } from './session/input.js';
@@ -268,10 +266,9 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     const busy = !!session.activeTurnId || !!policy.directTurn || policy.canInject;
     const pending = (await listInputs()).filter(row => row.sessionId === session.id &&
       ['queued', 'browser', 'tool'].includes(row.state));
-    const automation = goalArmedFor(session.conversationId) ||
-      (await listSchedules()).some(row => row.sessionId === session.id && !row.paused && (row.until === null || row.until > Date.now())) ||
-      pending.some(row => !!row.scheduled);
-    queued = body.interrupt !== true && (body.delivery === 'queue' || (busy && automation && body.delivery !== 'immediate'));
+    queued = body.interrupt !== true && (body.delivery === 'queue' || (busy && body.delivery !== 'immediate'));
+    // Instructions arriving while a chat works belong after that turn, even when Goal/Loop is off.
+    // This preserves every accepted request and lets the outbox concatenate control messages.
     // An idle chat with no outstanding delivery is a safe boundary. With a claimed
     // send, the next request must remain queued until its own safe boundary.
     if (!busy && pending.length === 0 && queued) queued = false;

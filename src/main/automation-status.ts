@@ -6,6 +6,7 @@ import { findSessionByConversation } from './session/store.js';
 import { isApiConversationId } from '../shared/api-chat.js';
 import { sessionActiveTurnFor, sessionControlsFor } from './bridge.js';
 import { listScheduleItems } from './scheduled-runs.js';
+import { deliveryProof, listInputs } from './session/input.js';
 import { getSession } from './session/store.js';
 
 export interface AutomationStatusIndex {
@@ -22,9 +23,11 @@ export async function automationStatusIndex(sessionIds?: ReadonlySet<string>): P
 
   // The ChatGPT scheduler is a separate owner; include its already durable
   // records rather than assuming an armed Goal switch represents a schedule.
-  const scheduled = await listScheduleItems(Date.now(), async id => {
-    const session = await getSession(id);
-    return session ? { id, title: session.title } : null;
+  const scheduled = await listScheduleItems(Date.now(), {
+    session: async id => { const session = await getSession(id); return session ? { id, title: session.title } : null; },
+    inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt, scheduled: row.scheduled,
+      sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })),
+    log: () => undefined
   });
   for (const row of scheduled) {
     if (sessionIds && !sessionIds.has(row.sessionId)) continue;

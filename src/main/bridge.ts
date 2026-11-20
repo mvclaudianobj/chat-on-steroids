@@ -14319,6 +14319,22 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       watch.nextAt = now + schedule.every;
       continue;
     }
+      // An automatic ticket whose brief is written keeps opening its new chat, once an hour after the
+      // quick tries: while it is open it owns the chat's recovery, so stopping here stopped the chat (#1882).
+      if (phase === 'opening' && entry.automatic && watch.attempts >= schedule.attempts) {
+        // The new chat's send was dispatched and nothing came back from it in all the pickups, and a dispatched send is
+        // never replayed: a Goal or Loop chat goes on from its saved summary in a new chat instead of standing idle
+        // until the ticket expires (#2184), once per ticket. A chat that reported its message exists and is not replaced.
+        if (entry.destinationSend.state === 'dispatched-unresolved' && !watch.continuedFromSaved &&
+            await continueStuckFromSavedSummary(entry, watch, 'opened its new chat but it never reported back')) continue;
+        if (!watch.told) {
+          watch.told = true;
+          logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} could not open its new chat after ${schedule.attempts} pickups — trying once an hour`);
+        }
+        watch.attempts = schedule.attempts - 1;
+        watch.nextAt = now + AUTOMATIC_OPENING_SLOW_MS - schedule.every;
+        continue;
+      }
     if (phase !== 'opening' && watch.attempts >= schedule.attempts) {
       if (phase === 'writing' && !watch.told) {
         // The sent request stays protected and gets no fourth reload, but the person reading
@@ -14358,22 +14374,6 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
         }
         watch.attempts = schedule.attempts - 1;
         watch.nextAt = now + AUTOMATIC_WRITING_SLOW_MS - schedule.every;
-        continue;
-      }
-      // An automatic ticket whose brief is written keeps opening its new chat, once an hour after the
-      // quick tries: while it is open it owns the chat's recovery, so stopping here stopped the chat (#1882).
-      if (phase === 'opening' && entry.automatic) {
-        // The new chat's send was dispatched and nothing came back from it in all the pickups, and a dispatched send is
-        // never replayed: a Goal or Loop chat goes on from its saved summary in a new chat instead of standing idle
-        // until the ticket expires (#2184), once per ticket. A chat that reported its message exists and is not replaced.
-        if (entry.destinationSend.state === 'dispatched-unresolved' && !watch.continuedFromSaved &&
-            await continueStuckFromSavedSummary(entry, watch, 'opened its new chat but it never reported back')) continue;
-        if (!watch.told) {
-          watch.told = true;
-          logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} could not open its new chat after ${schedule.attempts} pickups — trying once an hour`);
-        }
-        watch.attempts = schedule.attempts - 1;
-        watch.nextAt = now + AUTOMATIC_OPENING_SLOW_MS - schedule.every;
         continue;
       }
       if (phase !== 'asking') continue;

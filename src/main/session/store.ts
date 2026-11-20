@@ -3966,6 +3966,14 @@ export async function getSession(id: string): Promise<SessionSummary | null> {
   return summary ? { ...summary } : null;
 }
 
+/** Missing metadata is not proof of deletion when the exact session directory still exists. */
+export async function getSessionOrNullIfMissing(id: string): Promise<SessionSummary | null> {
+  const summary = await getSession(id);
+  if (summary) return summary;
+  if (await sessionDirectoryMissing(id)) return null;
+  throw new Error('The session exists but its metadata could not be read.');
+}
+
 /** No I/O or await: an approval token's final commit must see the current live owner. */
 export function peekSessionApprovalIdentity(id: string): { conversationId: string | null; turnId: string | null; projectId: string | null;
   slot: import('../../shared/slots.js').ChatSlot; slotAuthorityEpoch: string; ended: boolean } | null {

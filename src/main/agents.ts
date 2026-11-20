@@ -4377,6 +4377,16 @@ export function stageQueuedWorkerRevivals(ids: readonly string[], runId?: string
         !unpublishedMessages.has(message)
     );
     if (!hasUnseen || freeWorkerSlots(run.runId) <= 0 || globalFreeWorkerSlots() <= 0) continue;
+    // A queued wake is a new working chat just like a prime-requested wake.
+    // Use the same admission owner and reservation; merely having an idle
+    // worker slot must not bypass "Chats working at once".
+    const chatsAtOnce = workerSlotsRefusal(run.primeConversationId ?? null, [
+      workerSlotKey(run.runId, agent.info.id)
+    ]);
+    if (chatsAtOnce) {
+      logInfo(`agents: deferred queued wake for ${agent.info.id}: ${chatsAtOnce}`);
+      continue;
+    }
     const sleptAt = agent.info.sleptAt;
     const assignment = beginRevival(agent);
     reserved.push({ agent, sleptAt, assignment });

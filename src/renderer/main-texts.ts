@@ -245,7 +245,6 @@ export function mainTexts(): Record<MainText, string> {
     'Export as HTML': t('Export as HTML'),
     'Export usage as CSV': t('Export usage as CSV'),
     'Replace this CSV file?': t('Replace this CSV file?'),
-    'Cancel': t('Cancel'),
     'Replace file': t('Replace file'),
     'Save here and replace any existing file?': t('Save here and replace any existing file?'),
     'Save': t('Save'),

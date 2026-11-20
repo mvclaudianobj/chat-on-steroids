@@ -210,6 +210,7 @@ function syncListenButton(button: HTMLButtonElement): void {
 let visible = false;
 
 let sessions: SessionSummary[] = [];
+let selectedCatalogFallback: SessionSummary | null = null;
 let archivedSessions: SessionSummary[] = [];
 let archivedTotal = -1;
 let archiveCursor: { updatedAt: number; id: string } | null = null;
@@ -2447,7 +2448,6 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     fallbackToKeep = list.sessions.find(row => row.id === fallbackId) ?? fallbackToKeep;
     if (fallbackToKeep) selectedCatalogFallback = fallbackToKeep;
   }
-  const fallbackWasDropped = fallbackId !== null && !present.has(fallbackId) && fallbackToKeep === null;
   // Once older pages have been requested, a hot refresh only replaces/updates the newest page.
   // Throwing the older rows away here would make scrolling history vanish every 400 ms while a
   // live chat is recording. Before pagination begins, replacing the first page is cheaper and
@@ -11579,6 +11579,7 @@ function selectSession(id: string): void {
   // An edit belongs to its chat: leaving it gives the composer back the draft it held before.
   if (editingQuestion) endEditing(true);
   const ownerChanged = id !== selectedId;
+  if (selectedCatalogFallback?.id !== id) selectedCatalogFallback = null;
   rememberDraft();
   selectionGeneration++; chatFind?.selectionChanged(); replaceComposerDraft();
   inputQueueGeneration++;

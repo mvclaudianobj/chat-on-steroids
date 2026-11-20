@@ -5512,6 +5512,73 @@ describe('simultaneous independent prime families', () => {
     }
   });
 
+  it('defers a queued worker revival while another chat occupies the last Chats working at once slot', async () => {
+    const slots = await import('../src/main/chats-at-once.js');
+    const before = slots.workingChatsSourceForTests();
+    slots.resetChatsAtOnceForTests();
+    await setEnabled(true, 2);
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const queued = sendMessage(prime, 'worker-1', 'next task after this turn');
+    finishAgent(worker.caller, 'current task complete');
+    const working = new Set([PRIME_CHAT, 'independent-chat']);
+    slots.setWorkingChatsSource(() => working);
+    getConfig().multiAgent.chatsAtOnce = 1;
+    try {
+      const blocked = stageQueuedWorkerRevivals(['worker-1']);
+      expect(blocked.waking).toEqual([]);
+      expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({
+        state: 'sleeping', pending: 1
+      });
+      expect(pendingWorkerRevivals()).toEqual([]);
+      working.delete('independent-chat');
+      const available = stageQueuedWorkerRevivals(['worker-1']);
+      expect(available.waking).toEqual(['worker-1']);
+      available.commit();
+      expect(pendingWorkerRevivals()[0]?.messageIds).toEqual([queued.id]);
+    } finally {
+      getConfig().multiAgent.chatsAtOnce = 0;
+      slots.resetChatsAtOnceForTests();
+      slots.setWorkingChatsSource(before);
+      await setEnabled(true);
+    }
+  });
+
+  it('reserves Chats working at once capacity per queued revival in one multi-worker batch', async () => {
+    const slots = await import('../src/main/chats-at-once.js');
+    const before = slots.workingChatsSourceForTests();
+    slots.resetChatsAtOnceForTests();
+    await setEnabled(true, 3);
+    startSwarm(2);
+    const first = startWorker('worker-1');
+    const second = startWorker('worker-2');
+    sendMessage(prime, 'worker-1', 'first worker next task');
+    sendMessage(prime, 'worker-2', 'second worker next task');
+    finishAgent(first.caller, 'first current task done');
+    finishAgent(second.caller, 'second current task done');
+    const working = new Set([PRIME_CHAT, 'independent-chat']);
+    slots.setWorkingChatsSource(() => working);
+    getConfig().multiAgent.chatsAtOnce = 2;
+    try {
+      const admitted = stageQueuedWorkerRevivals(['worker-1', 'worker-2']);
+      expect(admitted.waking).toEqual(['worker-1']);
+      admitted.commit();
+      expect(swarmState().agents.find(agent => agent.id === 'worker-2')).toMatchObject({
+        state: 'sleeping', pending: 1
+      });
+      working.delete('independent-chat');
+      const later = stageQueuedWorkerRevivals(['worker-2']);
+      expect(later.waking).toEqual(['worker-2']);
+      later.commit();
+      expect(pendingWorkerRevivals().map(row => row.id)).toEqual(['worker-1', 'worker-2']);
+    } finally {
+      getConfig().multiAgent.chatsAtOnce = 0;
+      slots.resetChatsAtOnceForTests();
+      slots.setWorkingChatsSource(before);
+      await setEnabled(true);
+    }
+  });
+
   it('counts an unpublished staged spawn as a global admission reservation', async () => {
     await setEnabled(true, 2, false, 1);
     try {

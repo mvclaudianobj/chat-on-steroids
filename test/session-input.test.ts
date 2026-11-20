@@ -25,9 +25,11 @@ const offerToolInput = async (...args: Parameters<typeof offerToolInputBatch>) =
 vi.mock('../src/main/session/recorder.js', () => ({ noteChatOrigin: vi.fn(async () => undefined) }));
 
 const openings = vi.hoisted(() => new Map<string, { id: string; conversationId: string | null; origin: { kind: string } }>());
-const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[] }));
+const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, sendCheckEnabled: false, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[] }));
 vi.mock('../src/main/session/store.js', () => ({
   sessionsRoot: () => path.join(directory, 'sessions'),
+  onSessionSlotAuthorityChanged: () => () => {},
+  setSessionTabAutoClosed: vi.fn(async () => undefined),
   listUsageSessions: vi.fn(async () => []),
   sessionDirectoryMissing: vi.fn(async () => false),
   deleteSession: vi.fn(async (id: string) => { openings.delete(id); }),
@@ -45,7 +47,8 @@ vi.mock('../src/main/session/store.js', () => ({
   findSessionByConversation: vi.fn(async (id: string) => [...openings.values()].find(row => row.conversationId === id) ?? (binding.recorded && id === binding.conversationId ? { id: 'session-one', conversationId: id } : null))
 }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({
-  ui: { finishTool: binding.finishEnabled, finishAction: 'goal', finishLeadMinutes: binding.leadMinutes },
+  ui: { finishTool: binding.finishEnabled, finishAction: 'goal', finishLeadMinutes: binding.leadMinutes,
+    sendCheckUrl: binding.sendCheckEnabled ? 'https://check.example.test' : '' },
   goal: { enabled: binding.goalEnabled, mode: 'goal', impulseMinutes: binding.impulseMinutes },
   multiAgent: { strictChatAllowlist: false }
 }) }));
@@ -83,6 +86,7 @@ beforeEach(async () => {
   binding.lastToolCallAt = null;
   binding.finishEnabled = true; binding.goalEnabled = false; binding.finishReleased = false; binding.model = 'gpt-6-astra'; binding.leadMinutes = 5; binding.impulseMinutes = 0;
   binding.recoveryAllowed = true;
+  binding.sendCheckEnabled = false;
   binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: 0 };
   now = 1000;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -158,27 +162,30 @@ describe('durable user input ownership', () => {
   });
 
   it.each([
-    ['held for Setup', 'Message queued. Finish Setup to send: Enter a tunnel ID that looks like tunnel_ followed by 32 hex characters.', 'queued'],
-    ['held after a failed browser start', 'Message queued. Browser startup failed: Chrome refused startup', 'queued'],
-    ['simply never picked up', null, 'failed']
-  ] as const)('applies the 60-second browser pickup deadline only to a message the app is not holding (%s)', async (_case, held, state) => {
-    // Seen on Windows without Setup: the follow-up said "Message queued. Finish Setup to send" and
-    // a minute later failed as "the browser did not pick up this message", losing the queue entry
-    // and naming the wrong cause.
+    ['held for Setup', 'Message queued. Finish Setup to send: Enter a tunnel ID that looks like tunnel_ followed by 32 hex characters.'],
+    ['held after a failed browser start', 'Message queued. Browser startup failed: Chrome refused startup'],
+    ['never picked up', null]
+  ] as const)('preserves the same never-claimed browser input across restart (%s)', async (_case, held) => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
     expect(row.transportIntent).toBe('browser');
     if (held) await noteInputStartupError(row.id, held);
-    now += 60_001;
+    now += 180_001;
     resetInputForTests();
     const after = (await listInputs()).find(entry => entry.id === row.id);
-    expect(after?.state).toBe(state);
-    if (held) expect(after?.error).toBe(held);
-    else expect(after?.error).toContain('did not pick up this message');
+    expect(after).toMatchObject({ id: row.id, state: 'queued', owner: null });
+    expect(after?.error).toBe(held ?? undefined);
+    expect(after?.pickupFailedAt).toBeUndefined();
+    if (!held) {
+      expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+      expect(await claimBrowserInput(row.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+      expect(await authorizeBrowserInput(row.id, 'native-page', binding.conversationId)).toBe(true);
+      expect((await listInputs()).find(entry => entry.id === row.id)?.sendAuthorizedAt).toBeDefined();
+    }
   });
-  // 2026-11-03 (Mac): the person's Continue reached the page, which held it back because ChatGPT was
-  // still answering; a minute later it failed as "the browser did not pick up this message".
-  it('keeps a message a page holds back while ChatGPT is still answering, and says so, instead of failing it', async () => {
+  // A page's hold is advisory, not proof that the browser failed to claim the input.
+  // When it stops reporting holds, the same durable ID remains queued for a later pickup.
+  it('keeps the same unclaimed input queued after its page stops reporting a hold', async () => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
     // Five minutes of a page reporting the hold every 45 seconds: far past the one-minute deadline.
@@ -189,12 +196,15 @@ describe('durable user input ownership', () => {
       expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued',
         pageHold: { reason: 'still-answering', at: now } });
     }
-    // Once no page has held it for a minute, the browser really did not take it.
+    // Even after the last hold grows stale, no claim or Send receipt proves failure.
     now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-    // A finished row is never marked held again.
-    expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBeNull();
+    const retained = (await listInputs()).find(entry => entry.id === row.id);
+    expect(retained).toMatchObject({ id: row.id, text: row.text, state: 'queued' });
+    expect(retained?.pickupFailedAt).toBeUndefined();
+    expect(retained?.sendAuthorizedAt).toBeUndefined();
+    // The page can renew the hold for the original ID; no replacement was created.
+    expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBe('new');
+    expect((await listInputs()).filter(entry => entry.id === row.id)).toHaveLength(1);
   });
   it('tells the window again only every 45 seconds, and takes a hold only from the message\'s own chat (CodeRabbit on #2054)', async () => {
     binding.finishEnabled = false;
@@ -235,13 +245,13 @@ describe('durable user input ownership', () => {
       binding.conversationId = 'conversation-moved';
       // 61 s after it was queued, 11 s after A's hold: A's hold no longer keeps it.
       vi.setSystemTime(Date.now() + 11_000);
-      expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('failed');
+      expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
     } finally { vi.useRealTimers(); }
   });
   it.each([
     ['turn-held', 'new', 'queued'], ['tool-running', 'new', 'queued'],
-    // A page with no usable message box, or one that moved on, will not send it by waiting: the minute still applies.
-    ['no-composer', null, 'failed'], ['page-moved', null, 'failed']
+    // A page with no usable composer or one that moved on cannot prove failure without a claim.
+    ['no-composer', null, 'queued'], ['page-moved', null, 'queued']
   ] as const)('keeps it only for a page waiting on its own turn (%s)', async (reason, kept, state) => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
@@ -251,26 +261,15 @@ describe('durable user input ownership', () => {
     now += 30_000;
     expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe(state);
   });
-  it('requeues one proven pre-Send browser pickup timeout on the same row, then stops retrying', async () => {
+  it('does not create a failed tombstone or retry a never-claimed row after multiple minutes', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
     const row = await enqueueInput(input());
-    expect(row.transportIntent).toBe('browser');
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', pickupFailedAt: now,
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-    now += 120_000;
-    const retried = await retryUnclaimedInput(row.id);
-    expect(retried).toMatchObject({ id: row.id, state: 'queued', pickupRetryCount: 1 });
-    expect(retried).not.toHaveProperty('sendAuthorizedAt');
-    expect(retried).not.toHaveProperty('deliveredAt');
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ id: row.id, state: 'failed', pickupRetryCount: 1 });
-    now += 120_000;
+    now += 15 * 60_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', id: row.id });
     expect(await retryUnclaimedInput(row.id)).toBeNull();
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
   });
-  // #1878: a message no browser picked up became "Not sent" without a log line, so the report showed
-  // only the automatic requeue and nothing about the browser at that moment.
-  it('logs a pickup timeout once, with what the browser side looked like', async () => {
+  it('does not log a misleading pickup failure for an unclaimed queued browser input', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
     configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
       pickupContext: () => 'wake channel connected; ChatGPT tabs 14 open, 3 discarded, 2 loading' });
@@ -280,26 +279,22 @@ describe('durable user input ownership', () => {
       now += 60_001;
       await listInputs(); await listInputs();
       const lines = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes(row.id));
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toMatch(new RegExp(`^input ${row.id}: not sent, no browser picked it up within 60 s \\(wake channel connected; ChatGPT tabs 14 open, 3 discarded, 2 loading; [0-9.]+ GB of [0-9.]+ GB memory free\\)$`));
+      expect(lines).toEqual([]);
+      expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ id: row.id, state: 'queued' });
     } finally {
       warn.mockRestore();
     }
   });
-  it('does not retry a pickup timeout after the user dismissed its browser chat', async () => {
+  it('keeps an unclaimed input after dismissal without replaying it through legacy retry', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
     const row = await enqueueInput(input());
-    now += 60_001;
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
-
-    // retryUnclaimedBrowserInputs only opens the chat after retryUnclaimedInput returns a row.
-    // A manual browser dismissal must therefore leave this same row failed and produce no wake.
     openings.set(sessionId, Object.assign({ id: sessionId, conversationId: binding.conversationId,
       origin: { kind: binding.origin } }, { browserRecoveryDismissedAt: now }));
-    now += 120_000;
+    now += 180_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
     expect(await retryUnclaimedInput(row.id)).toBeNull();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed' });
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
     expect((await listInputs()).find(entry => entry.id === row.id)).not.toHaveProperty('pickupRetryCount');
   });
   // 2.1.47 round: a message sent as the person closed the chat's tab expired unclaimed. The page
@@ -319,6 +314,26 @@ describe('durable user input ownership', () => {
     openings.set(sessionId, Object.assign({ id: sessionId, conversationId: binding.conversationId, origin: { kind: binding.origin } }, { browserRecoveryDismissedAt: now + 1_500 }));
     now += 2_000;
     expect((await pendingBrowserInputs()).some(row => row.id === run.id)).toBe(false);
+  });
+  it('expires only a fully eligible scheduled pickup at 60 seconds, retaining ordinary input under its original ID', async () => {
+    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
+    const ordinary = await enqueueInput(input());
+    const scheduled = await enqueueInput(input({
+      sessionId: 'session-two', scheduled: { scheduleId: randomUUID(), dueAt: now, late: false }
+    }));
+    const offered = await pendingBrowserInputs();
+    expect(offered.some(row => row.id === ordinary.id)).toBe(true);
+    expect(offered.some(row => row.id === scheduled.id)).toBe(true);
+
+    now += 60_001;
+    const rows = await listInputs();
+    expect(rows.find(row => row.id === scheduled.id)).toMatchObject({
+      id: scheduled.id, state: 'failed', pickupFailedAt: now,
+      error: 'Not sent: the browser did not pick up this message within 60 seconds.'
+    });
+    expect(rows.find(row => row.id === ordinary.id)).toMatchObject({ id: ordinary.id, state: 'queued' });
+    expect(rows.filter(row => row.id === ordinary.id)).toHaveLength(1);
+    expect(rows.filter(row => row.id === scheduled.id)).toHaveLength(1);
   });
   it('starts the scheduled pickup timeout only after its after-turn boundary becomes eligible', async () => {
     binding.activeTurnId = 'scheduled-busy-turn';
@@ -340,6 +355,7 @@ describe('durable user input ownership', () => {
       error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
   });
   it('does not count send-check holds or app downtime in the scheduled pickup timeout and keeps clock writes quiet', async () => {
+    binding.sendCheckEnabled = true;
     const row = await enqueueInput(input({ scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } }));
     changed.mockClear();
     expect(await holdInputForSendCheck(row.id, 1, 'not yet', true)).toBe(true);
@@ -363,7 +379,7 @@ describe('durable user input ownership', () => {
     now += 60 * 60_000;
     const afterRestart = (await listInputs()).find(entry => entry.id === row.id)!;
     expect(afterRestart).toMatchObject({ state: 'queued', scheduledPickupMs: 45_000 });
-    expect(afterRestart.scheduledPickupSince).toBeUndefined();
+    expect(afterRestart.scheduledPickupSince).toBe(now);
     expect(changed).not.toHaveBeenCalled();
 
     expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
@@ -383,7 +399,7 @@ describe('durable user input ownership', () => {
     now += 1_000;
     expect(await authorizeBrowserInput(typed.id, 'reopened-page', binding.conversationId)).toBe(true);
   });
-  it('does not requeue a never-claimed input after Automatic Continue is turned off', async () => {
+  it('keeps a never-claimed input queued on its original ID after Automatic Continue is turned off', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
     const row = await enqueueInput(input());
     now += 60_001;
@@ -392,8 +408,11 @@ describe('durable user input ownership', () => {
     binding.recoveryAllowed = false;
     expect(await retryUnclaimedInput(row.id)).toBeNull();
     const retained = (await listInputs()).find(entry => entry.id === row.id);
-    expect(retained?.state).toBe('failed');
+    expect(retained).toMatchObject({ id: row.id, text: row.text, state: 'queued' });
+    expect(retained?.pickupFailedAt).toBeUndefined();
+    expect(retained?.sendAuthorizedAt).toBeUndefined();
     expect(retained?.pickupRetryCount).toBeUndefined();
+    expect((await listInputs()).filter(entry => entry.id === row.id)).toHaveLength(1);
   });
   it('never auto-retries an authorized or legacy unmarked pickup failure', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
@@ -418,7 +437,7 @@ describe('durable user input ownership', () => {
     now += 120_000;
     expect(await retryUnclaimedInput(legacy.id)).toBeNull();
   });
-  it('gives a released hold its full 60 seconds for the browser to pick it up', async () => {
+  it('keeps a message queued after Setup releases its hold, even past the old pickup deadline', async () => {
     binding.finishEnabled = false;
     const row = await enqueueInput(input());
     await noteInputStartupError(row.id, 'Message queued. Finish Setup to send: Add a folder before connecting.');
@@ -429,7 +448,7 @@ describe('durable user input ownership', () => {
     expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
     now += 2_000;
     resetInputForTests();
-    expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('failed');
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ id: row.id, state: 'queued' });
   });
   it('marks the person\'s own request for a picture to go out without the Core mention, and nothing else', async () => {
     binding.finishEnabled = false;
@@ -828,7 +847,7 @@ describe('durable user input ownership', () => {
   });
   // #1402: turns past ~35 minutes break; a native send into the running turn ends it as interrupted
   // and continues in a fresh one, a command in flight keeping its result (measured 2026-10-09).
-  it('does not count time held by the send check against the 60-second browser pickup deadline (CodeRabbit)', async () => {
+  it('retains the same rotation input past its send-check hold without mistaking time for a failed pickup', async () => {
     binding.model = 'gpt-5.6-sol'; binding.activeTurnId = 'plain-turn';
     binding.end = { kind: 'turn_start', outcome: '', turnId: 'plain-turn', time: 900 };
     const row = await fileRotationInput(sessionId, 'plain-turn');
@@ -840,12 +859,11 @@ describe('durable user input ownership', () => {
     expect(await holdInputForSendCheck(row!.id, 2, 'not now', true)).toBe(true);
     now += 25_000;
     expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'queued' });
-    // Released at 110 s: the browser gets its full minute from there, and no more.
+    // Released at 110 s: the browser can still collect this exact ID later.
     now += 5_000 + 59_000;
     expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'queued' });
     now += 2_000;
-    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'failed',
-      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+    expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ id: row!.id, state: 'queued' });
   });
 
   it('files one rotation into the running turn as an automatic message, only when nothing else waits', async () => {

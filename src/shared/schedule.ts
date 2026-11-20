@@ -39,6 +39,12 @@ export interface ScheduledRunListItem {
   createdAt: number;
   lastDueAt: number | null;
   catchUp?: boolean;
+  /** Most recent skipped recurrence, until a later run is accepted. */
+  missedDueAt?: number;
+  /** Same occurrence retained while its outbox write is retryable. */
+  retryDueAt?: number;
+  /** The same outbox row controls whether another run may be offered. */
+  deliveryBlock?: 'pending' | 'unconfirmed';
   /** Next future run from the time the list was read; null while paused or after the end. */
   nextRunAt: number | null;
 }
@@ -107,9 +113,21 @@ export function dueRun(schedule: Schedule, now: number): { dueAt: number; late: 
   // An ended schedule sends nothing, not even a run it missed before its end: a late message for a
   // schedule the person let run out would only surprise them.
   if (schedule.until !== null && now > schedule.until + SCHEDULE_ON_TIME_MS) return null;
+  // Fixed minute/hour intervals have no calendar boundary to scan. A one-minute
+  // schedule can span over 100,000 occurrences while the app is closed; walking
+  // those occurrences would return a stale tick at the loop's safety limit.
+  if (schedule.repeat.kind === 'minutes' || schedule.repeat.kind === 'hours') {
+    const interval = schedule.repeat.every * (schedule.repeat.kind === 'minutes' ? 60_000 : HOUR_MS);
+    const lastAllowed = Math.min(now, schedule.until ?? now);
+    const count = Math.floor((lastAllowed - schedule.createdAt) / interval);
+    if (count < 1) return null;
+    const dueAt = schedule.createdAt + count * interval;
+    if (dueAt <= (schedule.lastDueAt ?? schedule.createdAt)) return null;
+    return { dueAt, late: now - dueAt > SCHEDULE_ON_TIME_MS };
+  }
   let from = schedule.lastDueAt ?? schedule.createdAt;
   let latest: number | null = null;
-  // A year of hourly runs is under 9,000 steps; the bound only guards against a broken clock.
+  // Calendar schedules have at most one occurrence a day; this bound guards against a broken clock.
   for (let step = 0; step < 100_000; step++) {
     const next = nextRunAfter(schedule, from);
     if (next === null || next > now) break;
