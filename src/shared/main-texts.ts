@@ -257,6 +257,7 @@ export const MAIN_TEXTS = [
   'Export as HTML',
   'Export usage as CSV',
   'Replace this CSV file?',
+  'Cancel',
   'Replace file',
   'Save here and replace any existing file?',
   'Save',

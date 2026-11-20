@@ -9,34 +9,44 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [2.1.53.42] — Three account slots, audited approvals, and Linux desktop control
+## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
-Three isolated ChatGPT account slots reconnect independently. Approval cards now share one audited flow, and Linux adds per-chat X11 desktop control. Compact & Resume, idle browser cleanup, and credential recovery are safer.
+A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.
 
 ### 👉 After updating
 
-- Nothing to do. Reload the matching browser extension if the app asks.
-- Linux desktop control needs the external `agent-desktop` 1.0.2 in `~/.local/bin`; it is not bundled yet.
+- Nothing to do. The browser extension updates itself.
 
 ### ✨ New
 
-- **Three isolated account slots.** Slots 2 and 3 use separate browser profiles, credentials, and reconnect flows; they remain off until enabled.
-- **Linux desktop control.** `/controlar-maquina` enables chat-scoped mouse and keyboard actions on X11, with a fresh screenshot after each action and an emergency stop. This behavior is verified on Linux only; it does not establish Windows or macOS parity.
+- **Review shows what this chat edited.** The Review panel lists the files this chat changed, newest first, and opens each recorded diff. A deleted file says so, a renamed file's old name shows as missing, and a chat with no recorded edits shows nothing extra.
+- **Settings in five pages for Agents.** The long Agents page is now Goal & Loop, Models, Workers, Tools & access and Browser, each short enough to read.
+- **A GitHub skill can be bigger.** Importing a Skill from GitHub takes up to 256 files and a nested Skill folder, downloads from pinned, checked copies, and an update refuses when you edited any of its files.
 
 ### 💪 Better
 
-- **One approval flow.** Full provider cards appear in the app. A native confirmation can approve matching actions until restart; decisions are scoped and audited, and suspicious cards keep their stronger confirmation.
-- **Safer Compact & Resume.** Rescues retain their exact source, brief and send checkpoints; recovery recognizes only proven app-owned Project drafts and does not erase user text.
-- **Cleaner background browsing.** Idle app-owned tabs close while active/recent tabs and pins are protected; HTTP/code caches may be cleared without removing site storage.
-- **Credential recovery.** Delayed and unavailable keyrings no longer trigger broad credential loss or repeated prompts.
+- **Goal and Loop chats do not stand idle.** When Compact & Resume asked for its summary and none came back, or opened its new chat and never heard from it, the chat now goes on in a new chat from its last saved summary. The same happens when ChatGPT stops saving a very long chat and the page keeps showing an older one.
+- **Compact & Resume in a Project is steadier.** The app now recognises its own restored draft, also when the connector was renamed in ChatGPT, empties the handoff request ChatGPT put back, and says what kept the message box when it still cannot open the Project.
+- **Chats update sooner.** A new message or tool call appears in the open chat in a fraction of a second, and the browser tab is told at once when the app has something for it.
+- **A message you steer into a running answer is marked**, and the time worked before it keeps its meaning ("Worked for 45s · steered").
+- **A long answer keeps its place.** A steered answer that is still streaming stays below your message, a discarded half-written note disappears once ChatGPT drops it, and your sent message no longer shows twice for a moment.
+- **A worker that finished with a tool call alone can be woken again**, and a turn that ends with a generated image or a remounted page closes by itself.
+- **The model picker is steadier.** The app confirms the choice after the picker closes and no longer clicks a second time when the first Enter already changed it.
+- **Remote tools reconnect.** A remote MCP plugin whose server started late or dropped comes back by itself, with a growing wait, and a failed call is never sent again.
+- **Attachments stay while a draft needs them**, and an image whose preview ChatGPT renamed with a time stamp is still sent.
+- **The app's own "continue" after a long turn** is no longer shown as something you sent.
+- **A message sent after a turn** is no longer held for minutes when ChatGPT already finished.
+- **Clearer messages.** The `agents` tool says its workers are separate ChatGPT chats, and a chat that reaches its own 192 MiB storage limit says so instead of blaming the global storage.
 
 ### 🛠 Fixed
 
-- Slot setup, browser ownership and reconnect operations stay bound to the selected account and its own extension.
-- Approval redraws and retries retain the exact card and decision scope.
-- Linux physical actions are checked against a fresh frame before each action and return explicit outcomes.
+- **Image previews for a very long chat** say the chat reached its own limit, and the storage warning in the log appears once per chat.
 
-## [2.1.53.1] — Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH
+### Thank you
+
+To **@Neinndall** for the steered-answer ordering, the retracted half-written notes, the doubled message bubble, the settled-turn closes for remounted pages and generated images, the attachment fixes, the per-chat storage wording and the faster chat updates; **@atsu6** for the worker wake after a tool-only finish, the attachments that stay while a draft needs them, and Review showing what a chat edited; **@Kdevaulo** for the model and effort picker fixes and the quota-warning fix, and for the careful signed-in diagnostics on #2085; **@Akilaydin** for the report and the fix that brings remote plugins back by themselves; and **@lavalava45** for bigger GitHub Skills. And to **@0xConsole**, **@rockomania-dot**, **@WQuendry**, **@ColinKiiim**, **@artcraftfan1**, **@oysOYSoys**, **@kjm0202**, **@ahmedali5696**, **@dashielllubsen**, **@toannv216-oss**, **@fengnaiouo** and **@ralphchristianeclipse** for their reports and diagnostics, which found the stalled Compact & Resume cases fixed here and the ones still being worked on; and to **@Haz4rdovisk** for the product reviews.
+
+## [2.1.53] — Compact & Resume in Projects, Goal chats that recover, and safer saves over SSH
 Compact & Resume now works in Projects where the app started chats, a Goal chat no longer stalls after a failed Continue, and saving a file over SSH can no longer lose the original. A message sent while ChatGPT answers goes out on pages in any language.
 
 ### 👉 After updating
@@ -66,21 +76,6 @@ Compact & Resume now works in Projects where the app started chats, a Goal chat 
 - **The Files preview** no longer draws a vector file that is only named like a picture.
 - **A refused Goal reply save** restores only its own row, and an older accepted reply cannot replace a newer one.
 
-## [2.1.52.2] — Project resume and stalled-rescue fixes
-
-- Compact & Resume now recognizes an exact, app-owned first-message draft restored by the ChatGPT Project home. It clears that residue up to three times before resuming; text edited or added by the person remains untouched and the attempt still fails safely.
-- A CEO-only click with native confirmation can safely close a stalled new-chat rescue that has no proof of sending and was preventing further compaction.
-- CEO-only **Archive migrated source**: select eligible migrated source chats in a batch and confirm natively to archive each source with its finished or idle workers. Pending messages from the old chat receive an explicit safe decision; active workers block archiving. Nothing is deleted, and the normal 30-day archive retention applies.
-- **Arquivar origem migrada (CEO):** selecione chats migrados em lote; clique e confirmação nativa arquivam origens e workers ociosos ou finalizados, com decisão segura sobre mensagens pendentes. Workers ativos bloqueiam; nada é apagado e vale a retenção de 30 dias.
-
-## [2.1.52.1] — Project recovery, human approvals and local-model diagnostics
-
-- Compact & Resume keeps the source Project ticket and briefing when you click or type during the handoff; it waits for a quiet tab and retries up to three times before rescuing into a new chat, only through the source browser. Seat transfer requires the CEO's click.
-- Suspect CLI requests and held ChatGPT-web approval cards require native confirmation; worker approval cards stay visually stable.
-- History escalation and diagnostics expose stalled recovery. If the extension's local diary fills while the app is offline, final answers and user messages take priority; intermediate content is compacted with an explicit gap notice.
-- **CEO actions and rescue notices:** "Resolve old ticket (CEO)" handles Compact & Resume tickets without proof of sending; approval cards in rescue chats without a seat trigger a notification.
-- MarksLLM applies UTF-8 byte-aware context limits to local-model requests.
-
 ## [2.1.52] — A list of your scheduled messages, and search through whole long chats
 You can now see every scheduled message of your chats in one list, and chat search finds words anywhere in very long chats. Compact & Resume in a Project survives a page reload, and Skills are no longer chosen when you say not to use them.
 
@@ -93,13 +88,6 @@ You can now see every scheduled message of your chats in one list, and chat sear
 
 - **Scheduled.** A new page in the sidebar lists the scheduled messages of all your chats, with when each runs next, how often, and its text. From there you can pause or resume a schedule, run it now, delete it, or open its chat.
 - **Search covers the whole history of long chats.** It used to stop after the first million characters of a chat; now every message is searched, however long the chat is, and big chats are read in small pieces so the app stays light.
-- **Approve all.** When several tool requests wait for you, one button approves them together after a native confirmation that shows how many there are, how many are flagged suspicious and how many are cut off. Only your click does it: the COO, agents and the API cannot, and a card ChatGPT itself locked stays yours to open.
-- **Always allow an exact request.** From a request card you can keep an exact tool, command and folder rule that never asks again. It is listed and revocable in Company settings and never covers publishing, secrets, `sudo` or other folders.
-- **Link a chat to a seat or role.** The chat menu has "Link chat to seat & role…" for any chat that is not archived, with a native confirmation before a link is replaced.
-- **Task pool check.** A project can ask its COO for a status every 5 or 10 minutes; the app shows the last and next check and why it is waiting. The check also asks the COO to assign idle seats and chase pending reviews, and you can add your own text in `state/project-task-pool-extra.txt`.
-- **Import large session databases.** A MarksCode/OpenCode database of any size is read in place instead of copied, sources that were rejected say why, and the list shows size and session count.
-- **MarksLLM setup.** A local model through Ollama, off by default, that downloads one named model only after you confirm its origin, licence, size and free space.
-
 
 ### 💪 Better
 
@@ -108,67 +96,12 @@ You can now see every scheduled message of your chats in one list, and chat sear
 - **Skills are not chosen when you say not to use them**, and a Skill's name is recognised in Japanese when a particle follows it, as in `code-reviewを使って`.
 - **Copied tables keep their own rows** when an answer has several tables with the same column headings.
 - **Clearer logs.** A failed schedule action and every decision about a scheduled message (moved, released, timed out) now say which and why, and a Stop that no page took no longer reads as a contradiction.
-- **Compact & Resume recovers by itself.** In a Project the replacement chat now opens in its own page in the built-in browser, so the brief reaches it. If that page cannot enter the Project, the app creates one new chat from the saved brief and archives the old chat once it has been idle for three minutes. A proof that the new chat answered survives later messages in it.
-- **Backup copes with a busy profile.** Every live file is saved as its own coherent copy, rotating files that vanish during the copy no longer fail the run, and unreadable pieces are never archived half written.
-- **The task pool check cannot get stuck.** A check whose answer never arrives is released after 30 minutes and the next one is scheduled; a chat with its browser tab closed can still be the COO.
-- **Safer worker requests.** Requests that look destructive, remote-executing, secret-reading, publishing or uploading are held for you and can never be approved by the COO, an agent or the remote API.
-- **Control API.** It can name and rename chats, report the selected browser, set model and effort, manage projects and automations, and read notifications, always with a native confirmation for company changes.
-
 
 ### 🛠 Fixed
 
 - A very long chat title or message on the Scheduled page wraps inside its card instead of pushing the page sideways.
-- The "Link chat to seat & role" option no longer disappears for chats whose browser tab is closed.
-- Session import no longer ignores a database over 8 GiB.
-- Dialogs of the approval and MarksLLM flows are translated in all twelve languages.
 
-## [2.1.51.10] — Reliable Compact & Resume, backup and safer credentials
-
-- Compact & Resume elects the browser extension that holds the source conversation, tries only twice, and recreates the chat once from its saved briefing without opening another profile.
-- Backup and restore with a consistent SQLite snapshot, preserved unreadable credential files and verified path remapping.
-- Profile migration accepts internal relative links and rewrites absolute paths; credential recovery and the Claude Code Router now require a native confirmation checked in the main process.
-- Session import reads only sources you authorize, confines every folder and database it opens, and snapshots databases safely.
-- Earlier automatic compaction, permission notices for CLI chats, Company settings in tabs, local MCP defaults, default-browser diagnostics and a fixed workers rule in every Company prompt.
-
-## [2.1.51.9] — Data migration, editable role prompts and Goal status
-
-- Move the legacy profile into the ChatMarks directory after native consent, keeping existing secrets and resuming an interrupted archive rename.
-- Edit the prompt of each of the seven company roles from Company settings.
-- Show whether each chat's Goal is really running instead of trusting a stale active turn.
-- Show installed versions and support details in About.
-- Add a vault test: a lost or foreign OS key slot leaves the vault untouched and master-password recovery reopens it.
-- Clarify the migration prompt and remove legacy sign-in copy.
-
-## [2.1.51.8] — Protect schedules, queued messages and complete history search
-
-- Keep damaged scheduled-run and outbox state from being treated as empty.
-- Restore full conversation search and global scheduled-message management.
-- Preserve unreadable credentials before saving a newly verified MarksPanel login.
-
-## [2.1.51.7] — Keep settings and memories across the ChatMarks rename
-
-This local test candidate reuses the existing Chat On Steroids user profile when it is present, preserving Company coordinator assignments, Brain memories, sessions, credentials and installed CLI modules. It respects explicit profile paths and leaves both existing profile directories untouched.
-
-### Fixed
-
-- **Profile continuity:** packaged ChatMarks upgrades no longer strand user data under the old product name. Claude Code resolves from its existing module installation again, and missing tmux sessions can start from that installation.
-
-This is a local test build. Install it to verify the restored profile and Claude Code login; it is not a public production release.
-
-## [2.1.51.6] — Jarvis speech, session tools, Mixed Mode and chat responsiveness
-
-This local test candidate carries the integrated 2.1.51.29 code and restores the missing chat actions reported after 2.1.51.5.
-
-### Restored and improved
-
-- **Jarvis speech:** listen to an answer from its timeline action, pause/resume playback, and keep the configured local Piper voice available in chat as well as preview.
-- **Session import:** discover supported local session sources, preview the briefing, and import into a selected chat. The chat menu includes the restored continuation and compaction actions.
-- **Mixed Mode:** restores the user-configured handoff flow and its explicit activation/dispatch checks for evaluation.
-- **Chat responsiveness:** avoid unnecessary timeline layout scans while below the row cap and coalesce bursts of full state updates to the window.
-
-This is a local test build. Mixed Mode and the combined 2.1.51.29 integration have not received a production release review.
-
-## [2.1.51.29] — Steps for you, a limit on busy chats, and Telegram
+## [2.1.51] — Steps for you, a limit on busy chats, and Telegram
 ChatGPT can now hand you a step it cannot do itself, you can limit how many chats work at once, and you can get your chat notifications in Telegram. Chats that get stuck after a Stop or a reload now end up where you expect, and the browser extension and ChatGPT's page share the app's look.
 
 ### 👉 After updating
@@ -198,6 +131,7 @@ ChatGPT can now hand you a step it cannot do itself, you can limit how many chat
 - **Tool calls find their chat.** Calls are matched to their chat through the proven ChatGPT session, so later calls in a long chat no longer end up unattributed.
 - **New chat tabs are followed** in your browser once the chat exists.
 - **Clear logs.** Who sent each Stop and each Goal or Loop switch is now in the log.
+- **The bundled OpenAI tunnel client** is updated to v0.0.20.
 
 ### 🛠 Fixed
 
@@ -206,6 +140,7 @@ ChatGPT can now hand you a step it cannot do itself, you can limit how many chat
 - Small layout fixes: the plugin offer in narrow windows, the folder choice in Related folders on one line, and the time of an answered step.
 - Text fixes in several languages in the extension popup.
 - Fewer false "chat closed" messages when a tab outlives its worker.
+- A damaged entry in a chat's saved bookmarks no longer hides the valid ones.
 - An answer that kept growing after a Stop that ChatGPT had not obeyed is no longer cut off after its first sentence in the app.
 - Tabs that an agent opens through the browser stay in the Chrome window it is already working in, instead of following the window you last clicked.
 - A chat no longer stays "working" for hours when ChatGPT's request keeps calling tools after the page reported its answer finished and then goes quiet: the app ends that turn again after 11 minutes.
@@ -2030,7 +1965,7 @@ Windows/macOS/Linux build matrix can be published under a fresh tag instead of t
 This is the post-2.0 hardening pass. It is unusually broad because it combines the reusable-worker
 rewrite, a live transcript/Goal investigation, session-store recovery work, the first Computer Use
 overhaul tranche, and an adversarial restart/race audit. The detailed engineering log is in
-`docs/bughunt-2026-08-25.md`.
+`docs/archive/bughunt-2026-08-25.md`.
 
 ### Added
 - **Workers are reusable ChatGPT conversations.** A worker that finishes normally now sleeps,
@@ -2250,7 +2185,7 @@ against the removed internals, or against the old pass-through behaviour, will n
   wrapper, and two dead MCP formatting exports.
 
 ### Fixed
-Full write-up, defect by defect, in `docs/bughunt-follow-up-2026-08-24.md`. Credible leads that
+Full write-up, defect by defect, in `docs/archive/bughunt-follow-up-2026-08-24.md`. Credible leads that
 were reviewed but not reproducible enough to fix are tracked privately rather than published, as
 `SECURITY.md` and the documentation rule in `AGENTS.md` require.
 
@@ -2355,8 +2290,8 @@ were reviewed but not reproducible enough to fix are tracked privately rather th
   worth spending a token on is asking it to think before it starts.
 
 ### Fixed
-Full write-up, with what each defect actually did, in `docs/bug-audit-2026-08-23.md` and
-`docs/bug-audit-2026-08-24.md` — the second pass audited the merged tree for ordering at the
+Full write-up, with what each defect actually did, in `docs/archive/bug-audit-2026-08-23.md` and
+`docs/archive/bug-audit-2026-08-24.md` — the second pass audited the merged tree for ordering at the
 crash, reload and navigation boundaries, where several of these were correct a second later and
 wrong at the moment a caller decides whether its operation happened.
 
@@ -3109,13 +3044,3 @@ Pre-public beta milestone.
 
 [1.9.5]: https://github.com/totec448-spec/chat-on-steroids/releases/tag/v1.9.5
 [1.9.4]: https://github.com/totec448-spec/chat-on-steroids/releases/tag/v1.9.4
-
-## 2.1.51.8
-
-- Protect scheduled-run and message outbox state from silent replacement after a damaged read.
-- Restore search across complete recorded conversations using bounded streaming reads.
-
-## 2.1.51.8
-
-- Protect scheduled-run and message outbox state from silent replacement after a damaged read.
-- Restore search across complete recorded conversations using bounded streaming reads.

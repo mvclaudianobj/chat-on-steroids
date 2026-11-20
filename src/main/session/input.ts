@@ -4,6 +4,7 @@ import { REASONING_EFFORTS, workSequence } from '../../shared/session.js';
  * Tool delivery repeats under a stable message id until a later request proves receipt.
  */
 import { z } from 'zod';
+import { noteAutomaticReply } from './automatic-replies.js';
 import { authoredTextOf, browserInputModel, manualInput, queuedFollowup, MAX_INPUT_IMAGES, type InputImage } from '../../shared/input.js';
 import type { SessionSummary } from '../../shared/session.js';
 import { isApiConversationId } from '../../shared/api-chat.js';
@@ -596,15 +597,46 @@ async function load(): Promise<InputEntry[]> {
   // was revoked. A crash before the in-process rollback cannot establish that
   // it was valid; recover its exact offered input instead of consuming it.
   let revokedAcks = false;
-  entries = parsed.data.map(row => {
+  const restored = parsed.data.map(row => {
     if (row.ackAuthorityEpoch === undefined || row.ackAuthorityEpoch === currentAckAuthorityEpoch()) return row;
     revokedAcks = true;
-    if (row.state !== 'sent' || !row.messageId?.startsWith('input:')) {
+    if (row.state !== 'sent' || !row.messageId?.startsWith('input:'))
       return { ...row, ackAuthorityEpoch: undefined };
-    }
     return { ...row, state: 'tool' as const, messageId: undefined, deliveredAt: undefined,
       historyRecorded: false, ackAuthorityEpoch: undefined };
   });
+  let scheduledRoutingChanged = false, scheduledRepaired = 0;
+  const routed = restored.map((original): InputEntry => {
+    let row = original;
+    if (row.scheduled && row.scheduledPickupSince !== undefined) row = { ...row, scheduledPickupSince: undefined };
+    if (!row.scheduled) return row;
+    const activeTurnRoute = !!row.directTurn || row.transportIntent === 'tool' || row.delivery === 'tool' ||
+      row.attachmentDelivery === 'tool' || row.toolTurnId !== undefined;
+    const legacyAfterTurn = row.mode === 'finish' || row.requestedMode === 'after-turn';
+    if (row.state === 'queued' && row.owner === null && row.offeredAt === undefined && row.sendAuthorizedAt === undefined &&
+        (activeTurnRoute || legacyAfterTurn || (row.mode === 'after-turn' && row.requestedMode !== undefined))) {
+      const turnId = row.directTurn?.id ?? row.toolTurnId ?? row.queuedTurn?.turnId;
+      const conversationId = row.queuedTurn?.conversationId ?? row.conversationId;
+      const { directTurn: _direct, toolTurnId: _toolTurn, delivery: _delivery, attachmentDelivery: _attachmentDelivery,
+        requestedMode: _requestedMode, transportIntent: _transportIntent, ...rest } = row;
+      const repaired: InputEntry = {
+        ...rest,
+        mode: legacyAfterTurn ? (turnId && conversationId ? 'after-turn' : 'auto')
+          : activeTurnRoute && turnId && conversationId ? 'after-turn' : row.mode,
+        ...(activeTurnRoute && turnId && conversationId ? { queuedTurn: { conversationId, turnId } } : {}),
+        transportIntent: 'browser'
+      };
+      if (activeTurnRoute && !(turnId && conversationId)) repaired.mode = 'auto';
+      scheduledRoutingChanged = true; scheduledRepaired++;
+      return repaired;
+    }
+    return row;
+  });
+  if (scheduledRoutingChanged) {
+    await writeDurableNow(STATE, routed, { onPersisted: () => deliveryHooks?.changed() });
+    logInfo(`input: ${scheduledRepaired} scheduled message(s) moved to browser-only custody on load (legacy routing repaired)`);
+  }
+  entries = routed;
   const legacyOpeningRepair = await migrateLegacyOpeningOwners(entries);
   // One failed/deleted project must not prevent unrelated accepted work loading.
   let openingRepair = legacyOpeningRepair || revokedAcks;
@@ -702,9 +734,35 @@ async function heldUntil(row: InputEntry): Promise<number> {
   return goesTo !== undefined && (goesTo ?? null) === hold.conversationId ? hold.at : 0;
 }
 
+/** Mirror every main-process gate before counting a scheduled browser pickup second. */
+async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
+  if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
+  try {
+    if (row.sessionId && hasPendingUserInput(current, row.sessionId)) return false;
+    if (queuedFollowup(row) && !await completedStageBoundary(row, current)) return false;
+    if (!await browserInputAllowed(row)) return false;
+    const conversationId = await target(row);
+    if (conversationId && !readyForWake(conversationId)) return false;
+    const project = !conversationId && row.projectId && row.purpose !== 'decision' && !row.lifetime && !row.branch
+      ? (await getProject(row.projectId))?.chatgpt : undefined;
+    if (project && project.state !== 'linked') return false;
+    if (slotGated(row) && automaticSendRefusal(`input:${row.id}`, conversationId)) return false;
+    return true;
+  } catch { return false; }
+}
+
 async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
-  const next = await Promise.all(current.map(async (row): Promise<InputEntry> => {
+  // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
+  // same queue order as pendingBrowserInputs before calculating their eligible time.
+  const releasedScheduledClaims: string[] = [];
+  const scheduledEligibility = new Map<string, boolean>();
+  for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
+    scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
+  const next = await Promise.all(current.map(async (storedRow): Promise<InputEntry> => {
+    let row = storedRow;
     if (companionOf(current, row)) return row;
+    if (row.scheduled && row.state !== 'queued' && row.scheduledPickupSince !== undefined)
+      row = { ...row, scheduledPickupSince: undefined };
     if (row.recovery && row.state === 'browser' && row.sendAuthorizedAt !== undefined &&
         row.sessionId && row.conversationId && row.silenceBoundary?.conversationId === row.conversationId &&
         !row.companionInputId) {
@@ -740,13 +798,26 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
         error: 'Not injected: the selected turn ended before an eligible tool call.' };
     }
     if (row.state === 'tool') return settleToolInputFromFinal(row);
+    if (row.state === 'queued' && row.scheduled) {
+      const now = Date.now();
+      const eligible = scheduledEligibility.get(row.id) === true;
+      const since = row.scheduledPickupSince;
+      const interval = since === undefined ? 0 : Math.max(0, now - since);
+      const eligibleMs = (row.scheduledPickupMs ?? 0) + (eligible ? interval : 0);
+      if (eligible && eligibleMs >= 60_000) return { ...row, state: 'failed', pickupFailedAt: now,
+        scheduledPickupMs: undefined, scheduledPickupSince: undefined,
+        error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
+      if (!eligible) return since === undefined ? row : { ...row, scheduledPickupSince: undefined };
+      if (since === undefined) return row;
+      if (interval >= 5_000) return { ...row, scheduledPickupMs: eligibleMs, scheduledPickupSince: now };
+    }
     // Only an ordinary browser attempt has an unclaimed startup deadline. Tool
     // intent survives a later terminal observation/restart; legacy bound-chat
     // rows are ambiguous and cannot safely be reclassified from today's activity.
     // A message the app itself holds ("Message queued. Finish Setup to send: …", or after a failed
     // browser start) was never offered to a browser. It stays queued with its reason and Retry;
     // failing it here lost it and blamed the browser instead.
-    if (row.state === 'queued' && row.mode === 'auto' && !row.controlQueued && !row.opening && !row.finishOwner && !row.silenceBoundary &&
+    if (row.state === 'queued' && row.mode === 'auto' && !row.scheduled && !row.controlQueued && !row.opening && !row.finishOwner && !row.silenceBoundary &&
         (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
         !row.error?.startsWith('Message queued. ') &&
         // Time the person's send check held it is not the browser's: its minute starts when the hold ends (#1794).
@@ -766,6 +837,25 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       // A never-authorized Continue still owes delivery. Retain its ticket and
       // pickup budget, but never replay a possibly consumed Stop after losing a page.
       if (row.recovery) return releaseRecoveryClaim(row);
+      if (row.scheduled) {
+        // A browser claim that never obtained Send permission is provably
+        // unsent. Preserve the same id, but discard any legacy tool/finish route
+        // that made the original browser claim unclaimable on Astra.
+        const activeTurnRoute = !!row.directTurn || row.transportIntent === 'tool' || row.delivery === 'tool' ||
+          row.attachmentDelivery === 'tool' || row.toolTurnId !== undefined;
+        const legacyAfterTurn = row.mode === 'finish' || row.mode === 'after-turn' || row.requestedMode === 'after-turn';
+        const turnId = row.completedTurnId ?? row.directTurn?.id ?? row.toolTurnId ?? row.queuedTurn?.turnId;
+        const boundaryConversation = row.queuedTurn?.conversationId ?? row.conversationId;
+        const { directTurn: _direct, toolTurnId: _toolTurn, delivery: _delivery, attachmentDelivery: _attachmentDelivery,
+          requestedMode: _requestedMode, transportIntent: _transportIntent, ...rest } = row;
+        const afterTurn = legacyAfterTurn || activeTurnRoute;
+        releasedScheduledClaims.push(row.id);
+        return { ...rest, mode: afterTurn ? (turnId && boundaryConversation ? 'after-turn' : 'auto') : row.mode,
+          ...(afterTurn && turnId && boundaryConversation ? { queuedTurn: { conversationId: boundaryConversation, turnId } } : {}),
+          transportIntent: 'browser', state: 'queued', owner: null, offeredAt: undefined,
+          requiresAuthorization: undefined, completedTurnId: undefined,
+          deliveryText: undefined, error: undefined, scheduledPickupMs: undefined, scheduledPickupSince: undefined };
+      }
       // A message the user sent into the running answer that the page could not take (its answer
       // broke and was reloaded, 2026-10-14) was never sent: keep it for after that turn rather than
       // cancelling what the person typed.
@@ -798,7 +888,15 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
     if (root && root.state !== next[i]!.state) next[i] = { ...next[i]!, state: root.state, error: root.error };
   }
   if (next.some((row, index) => row !== current[index])) {
-    await commit(next);
+    const notify = next.some((row, index) => {
+      const previous = current[index]!;
+      const { scheduledPickupMs: _nextMs, scheduledPickupSince: _nextSince, ...nextVisible } = row;
+      const { scheduledPickupMs: _previousMs, scheduledPickupSince: _previousSince, ...previousVisible } = previous;
+      return JSON.stringify(nextVisible) !== JSON.stringify(previousVisible);
+    });
+    await commit(next, { notify });
+    // After the write: a failed save leaves the claim where it was, and the log must not say it was released.
+    for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
     for (const [index, row] of next.entries()) if (row.pickupFailedAt !== undefined && current[index]?.pickupFailedAt === undefined) {
       const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
       let context = '';
@@ -869,18 +967,19 @@ export function requeueNeverOfferedResumeOpening(id: string): Promise<InputEntry
     return next;
   });
 }
-async function commit(next: InputEntry[], commitAllowed?: () => boolean | Promise<boolean>, synchronousFence = false): Promise<boolean> {
+type InputCommitOptions = { notify?: boolean };
+async function commit(next: InputEntry[], authorization?: (() => boolean | Promise<boolean>) | InputCommitOptions,
+  synchronousFence = false): Promise<boolean> {
   // A temporary planner keeps only ownership metadata across restart, never its task or answer.
   const durableRows = (rows: InputEntry[]) => rows.map(row => row.lifetime === 'temporary-planner'
     ? { ...row, text: '[Temporary planner]', deliveryText: undefined, response: undefined } : row);
+  const options = typeof authorization === 'object' && authorization !== null ? authorization : {};
   let committed = true;
   try {
-    if (commitAllowed) committed = await writeDurableNowIf(STATE, durableRows(next), commitAllowed, synchronousFence);
+    if (typeof authorization === 'function') committed = await writeDurableNowIf(STATE, durableRows(next), authorization, synchronousFence);
     else await writeDurableNow(STATE, durableRows(next));
   }
   catch (error) {
-    // durable.ts retries failed generations. Never let a rejected send claim or
-    // enqueue become live later behind the caller's back.
     writeDurableSoon(STATE, durableRows(entries ?? []));
     throw error;
   }
@@ -888,7 +987,9 @@ async function commit(next: InputEntry[], commitAllowed?: () => boolean | Promis
   entries = next;
   wakeBrowserWork();
   for (const listener of inputListeners) { try { listener(); } catch { /* observer only */ } }
-  try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
+  if (options.notify !== false) {
+    try { deliveryHooks?.changed(); } catch { /* a detached renderer does not undo a durable commit */ }
+  }
   return true;
 }
 /** Reserve the attempt durably before crossing into Goal's control ledger. The failed
@@ -1121,6 +1222,9 @@ export function fileRotationInput(sessionId: string, turnId: string): Promise<In
       queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
       conversationId: session.conversationId };
     await commit(append(current, entry));
+    // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
+    // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
+    noteAutomaticReply(session.conversationId, entry.text);
     return { ...entry };
   });
 }
@@ -1141,6 +1245,9 @@ export function fileRotationContinueAfterStop(sessionId: string, turnId: string)
       queuedTurn: { conversationId: session.conversationId, turnId }, state: 'queued', owner: null, createdAt: now,
       conversationId: session.conversationId };
     await commit(append(current, entry));
+    // The page types it itself and ChatGPT sends it back as a sent message: noted, so the recorder marks that one
+    // message automatic and the timeline does not show the app's own rotation prompt as a person's steer.
+    noteAutomaticReply(session.conversationId, entry.text);
     return { ...entry };
   });
 }
@@ -1214,10 +1321,18 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
   });
 }
 
-export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner']): Promise<InputEntry> {
+export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
-    assertSessionNotRemoving(input.sessionId ?? input.id, 'enqueue input');
+    const localId = input.sessionId ?? input.id;
+    assertSessionNotRemoving(localId, 'enqueue input');
+    const scheduled = input.scheduled !== undefined;
+    if (scheduled) {
+      if (finishOwner) throw new Error('Scheduled messages cannot be attached to a finish turn');
+      input.mode = 'auto';
+      delete input.delivery;
+      delete input.attachmentDelivery;
+    }
     const authorizedSlot = trustedOpenings.get(input.id);
     trustedOpenings.delete(input.id);
     if (authorizedSlot && (input.sessionId !== null || input.branch || input.edit || input.temporaryChat ||
@@ -1226,6 +1341,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     if (input.stages !== undefined && JSON.stringify([input.text, ...input.stages]).length > 12000)
       throw new Error('Keep the complete plan below 12,000 characters');
     const current = await load();
+    assertSessionNotRemoving(localId, 'enqueue input');
     const prior = current.find((entry) => entry.id === input.id || entry.controlQueueParts?.some(part => part.id === input.id));
     if (prior) {
       if (prior.controlQueueParts) {
@@ -1281,6 +1397,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     const queuedTurn = requestedSession?.conversationId && sourceTurn
       ? { conversationId: requestedSession.conversationId, turnId: sourceTurn } : undefined;
     let policy = input.sessionId ? await sessionInputPolicy(input.sessionId) : null;
+    if (scheduled) input.mode = requestedSession?.activeTurnId ? 'after-turn' : 'auto';
     const previousOpening = [...current].reverse().find(row => row.opening && row.sessionId === input.sessionId);
     // An explicit reviewed resend may replace a proven pre-send failure in the same
     // local chat. An ambiguous native Send still owns its receipt; never replay it.
@@ -1313,7 +1430,7 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       // Native files belong to the next browser message, never a tool-result injection.
       if (finishOwner) throw new Error('Automatic finish messages cannot attach files');
       if (input.mode === 'finish' || (input.mode === 'auto' && (policy?.canInject || policy?.directTurn))) input.mode = 'after-turn';
-    } else if (input.mode === 'after-turn' && policy?.queueAtFinish && !input.controlQueued) input.mode = 'finish';
+    } else if (!scheduled && input.mode === 'after-turn' && policy?.queueAtFinish && !input.controlQueued) input.mode = 'finish';
     if (input.mode === 'finish' || input.stages?.length) {
       const session = input.sessionId ? await getSession(input.sessionId) : null;
       if ((input.mode === 'finish' && !session?.conversationId) || session?.origin?.kind === 'worker') throw new Error('Queue staged tasks in a normal chat');
@@ -1345,6 +1462,21 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     }
     if (retryOpening) { entry.opening = true; entry.requestedSessionId = input.sessionId; }
     entry.conversationId = await target(entry);
+    if (scheduled && input.sessionId) {
+      policy = await sessionInputPolicy(input.sessionId);
+      const latest = await getSession(input.sessionId);
+      const latestTurnId = latest?.activeTurnId ?? null;
+      entry.mode = latestTurnId ? 'after-turn' : 'auto';
+      delete entry.requestedMode;
+      if (latestTurnId && latest?.conversationId)
+        entry.queuedTurn = { conversationId: latest.conversationId, turnId: latestTurnId };
+      else delete entry.queuedTurn;
+      delete entry.directTurn;
+      delete entry.toolTurnId;
+      delete entry.delivery;
+      delete entry.attachmentDelivery;
+      entry.transportIntent = 'browser';
+    }
     if (!input.sessionId) {
       entry.opening = true;
       entry.sessionId = input.id;
@@ -1373,12 +1505,12 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       ((row.finishOwner && row.state === 'queued') || (row.recovery && !terminal(row) && row.sendAuthorizedAt === undefined) ||
         (row.purpose === 'rotation' && !terminal(row) && row.sendAuthorizedAt === undefined))
       ? { ...row, state: 'cancelled' as const, error: 'Replaced by your new instruction before delivery.' } : row) : current;
-    let next = append(prioritized, entry, input.mode === 'auto' && !finishOwner && policy?.canInject === true);
+    let next = append(prioritized, entry, !scheduled && input.mode === 'auto' && !finishOwner && policy?.canInject === true);
     // A finish plan belongs to an existing session now. Publish every editable
     // checkpoint atomically; no composer text or first-send receipt owns its life.
     if (entry.mode === 'finish') next = materializeStages(next, entry);
     assertSessionNotRemoving(input.sessionId ?? input.id, 'enqueue input');
-    await commit(next);
+    await commit(next, options);
     try { await materializeOpening(entry); }
     catch (error) {
       const failed = { ...entry, error: ('Local chat setup failed: ' + (error as Error).message).slice(0, 200) };
@@ -1400,6 +1532,20 @@ function materializeStages(current: InputEntry[], entry: InputEntry): InputEntry
   });
   return next;
 }
+const attachmentIdsByOutbox = new WeakMap<InputEntry[], Set<string>>();
+/** Read the published queue without taking its lock: admission can itself be
+ * waiting for the staging lock that calls this at the point of pruning. */
+export function outboxRetainsAttachment(id: string): boolean {
+  const current = entries;
+  if (!current) return true; // An unloaded queue cannot establish that a file is unreferenced.
+  let ids = attachmentIdsByOutbox.get(current);
+  if (!ids) {
+    ids = new Set(current.filter(row => !terminal(row)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
+    attachmentIdsByOutbox.set(current, ids);
+  }
+  return ids.has(id);
+}
+
 export function listInputs(): Promise<InputEntry[]> {
   return serial(async () => {
     const current = await retireRemovedSessionReceipts(await load(), true);
@@ -1851,12 +1997,30 @@ export function authorizeBrowserInput(id: string, owner: string, conversationId:
     const current = await load();
     const row = current.find(row => row.id === id && row.owner === owner && row.state === 'browser' && row.conversationId === conversationId);
     if (!row || row.sendAuthorizedAt !== undefined || companionOf(current, row)) return false;
-    // An offered automatic send must also respect a pause that arrived before Send.
+    // An offered automatic send must respect both user work and a pause that arrived before Send.
     if (slotGated(row) && automaticPauseRefusal()) return false;
-    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) return false;
-    // An offered automatic send must also respect a pause that arrived before Send.
+    if (row.scheduled && row.sessionId && hasPendingUserInput(current, row.sessionId)) {
+      await commit(current.map(entry => sameDelivery(row, entry)
+        ? { ...entry, state: 'queued', owner: null, offeredAt: undefined,
+          requiresAuthorization: undefined, completedTurnId: undefined,
+          deliveryText: undefined, error: undefined, scheduledPickupSince: undefined }
+        : entry));
+      logInfo(`input ${row.id}: scheduled claim released before Send: authored work arrived first`);
+      return false;
+    }
+    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) {
+      if (row.scheduled) {
+        await commit(current.map(entry => sameDelivery(row, entry)
+          ? { ...entry, state: 'queued', owner: null, offeredAt: undefined,
+            requiresAuthorization: undefined, completedTurnId: undefined,
+            deliveryText: undefined, error: undefined, scheduledPickupSince: undefined }
+          : entry));
+        logInfo(`input ${row.id}: scheduled claim released before Send: the chat moved on or the browser may no longer take it`);
+      }
+      return false;
+    }
+    // Recheck the pause after asynchronous eligibility work and immediately before Send.
     if (slotGated(row) && automaticPauseRefusal()) return false;
-    if (!(await browserInputAllowed(row)) || await target(row) !== conversationId) return false;
     if (await continuedInvalidReason(row)) return false;
     if (row.companionInputId) {
       const companion = current.find(other => other.id === row.companionInputId && other.state === 'browser' && other.owner === owner && other.sessionId === row.sessionId);

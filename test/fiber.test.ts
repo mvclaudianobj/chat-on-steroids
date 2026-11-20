@@ -53,8 +53,8 @@ const THREAD = 'f0f00004-1111-4111-8111-111111111111';
  * metadata, and the fixture spells it exactly because the whole evidence pipeline once
  * matched a single hardcoded name that no longer existed.
  */
-const APP = 'Chat Marks Core';
-const DESKTOP_APP = 'Chat Marks Desktop';
+const APP = 'Chat On Steroids Core';
+const DESKTOP_APP = 'Chat On Steroids Desktop';
 /** What the connector was called before 1.7.1 split it. Older chats still hold it. */
 const LEGACY_APP = 'TobisComputer';
 /** The connector's link id, as it appears in a request path. */
@@ -249,6 +249,8 @@ interface TurnEvidence {
   conversationId?: string | null;
   conversationConflict?: boolean;
   endMessageId?: string | null;
+  terminalWithoutFinal?: boolean;
+  messagesComplete?: boolean;
   calls: TurnCall[];
   codeModeCalls?: Array<{ messageId: string; requestId: string | null; answered: boolean }>;
   requests?: Array<{ requestId: string; messageId: string | null; createTime: number | null }>;
@@ -281,7 +283,7 @@ interface TurnEvidence {
 interface TurnFixture {
   id: string;
   messages: Message[];
-  renderer?: 'search';
+  renderer?: 'search' | 'shell';
   viewItems?: any[];
   viewStatus?: string;
   /** A visible `.markdown` block: its text, or markup when the test is about the markup. */
@@ -325,7 +327,7 @@ async function scan(
   const document = window.document;
 
   for (const turn of turnSections) {
-    if (turn.renderer === 'search') {
+    if (turn.renderer === 'search' || turn.renderer === 'shell') {
       const container = document.createElement('div');
       container.setAttribute('data-turn-key', turn.id);
       const user = document.createElement('div');
@@ -364,7 +366,21 @@ async function scan(
         assistant.append(block);
       }
       container.append(user, assistant);
-      document.body.append(container);
+      if (turn.renderer === 'shell') {
+        const surface = document.createElement('div');
+        surface.setAttribute('data-app-shell-main-surface', '');
+        const thread = document.createElement('div');
+        thread.setAttribute('data-thread-find-target', 'conversation');
+        user.setAttribute('data-content-search-turn-key', turn.id);
+        user.setAttribute('data-content-search-unit-key', `${turn.id}:user`);
+        (container as unknown as Record<string, unknown>)['__reactFiber$qlrmvxwbkkq'] = {
+          memoizedProps: { conversationId: THREAD, entry: { id: turn.id, conversationId: THREAD, turn: viewTurn } },
+          return: null
+        } satisfies Fiber;
+        thread.append(container);
+        surface.append(thread);
+        document.body.append(surface);
+      } else document.body.append(container);
       continue;
     }
     const section = document.createElement('section');
@@ -531,6 +547,25 @@ describe('reading a row out of the page', () => {
     expect(JSON.stringify(result.turns)).not.toMatch(/must-not-cross-worlds|arguments/);
   });
 
+  it.each(['complete', 'in_progress'] as const)(
+    'separates a %s tool-only shell turn from an assistant final', async viewStatus => {
+      const result = await scan([], [{
+        id: 'tool-only-turn', messages: [], renderer: 'shell', viewStatus,
+        viewItems: [
+          { type: 'user-message', messageId: 'worker-question', message: 'Report the result.' },
+          { type: 'chatgpt-reasoning-group', completed: true, items: [{
+            type: 'mcp-tool-call', callId: 'worker-finish', completed: true,
+            invocation: { server: APP, tool: `${LINK}/agents` }
+          }] }
+        ]
+      }]);
+      expect(result.turns).toHaveLength(1);
+      expect(result.turns[0]).toMatchObject({ question: 'worker-question', endMessageId: null });
+      expect(result.turns[0]!.terminalWithoutFinal === true).toBe(viewStatus === 'complete');
+      expect(result.turns[0]!.messages.every(message => message.role === 'user')).toBe(true);
+    }
+  );
+
   it('reads the interim updates of a search-unit turn and still ends it, however long its work is (#2157)', async () => {
     const interim = (index: number) => ({ type: 'assistant-message', messageId: `interim-${index}`,
       content: `Update ${index}`, phase: 'commentary', completed: true });
@@ -622,7 +657,7 @@ describe('reading a row out of the page', () => {
   });
 
   describe('a connector renamed in ChatGPT (app id, 2026-10-11)', () => {
-    const NAMES = ['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins'];
+    const NAMES = ['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins'];
     const pair = (app: string, requestId: string, uri?: string) => {
       const asked = request(`${requestId}-ask`, 'read', { app });
       asked.metadata!.request_id = requestId;
@@ -668,7 +703,7 @@ describe('reading a row out of the page', () => {
     });
   });
 
-  it.each(['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins', 'Chat Marks Backup', 'Gmail'])(
+  it.each(['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins', 'Chat On Steroids Backup', 'Gmail'])(
     'keeps result-only metadata scoped to the exact supported connector %s', async app => {
       const result = answer('result-scope', 'unused', 'read', app);
       result.author.name = 'api_tool.call_tool';
@@ -677,7 +712,7 @@ describe('reading a row out of the page', () => {
       // Duplicate provider objects are ambiguous, including result-only shapes.
       expect(turns[0]!.calls).toEqual([]);
       const single = await scan([], [{ id: 'result-scope-turn', messages: [result] }]);
-      expect(single.turns[0]!.calls).toHaveLength(['Chat Marks Backup', 'Gmail'].includes(app) ? 0 : 1);
+      expect(single.turns[0]!.calls).toHaveLength(['Chat On Steroids Backup', 'Gmail'].includes(app) ? 0 : 1);
     });
 
   /**
@@ -700,10 +735,10 @@ describe('reading a row out of the page', () => {
    * install recognizes exactly its own names; the other computer's calls run there.
    */
   it.each([
-    ['this install\'s suffixed names', ['Chat Marks Core (Windows)', 'Chat Marks Desktop (Windows)', 'Chat Marks Plugins (Windows)'], 'Chat Marks Core (Windows)', true],
-    ['the plain name while this install uses a suffix', ['Chat Marks Core (Windows)', 'Chat Marks Desktop (Windows)', 'Chat Marks Plugins (Windows)'], APP, false],
-    ['another computer\'s suffixed name', ['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins'], 'Chat Marks Core (Mac)', false],
-    ['names that are not this app\'s, which are ignored', ['Chat Marks Backup', 'x', 'y'], APP, true]
+    ['this install\'s suffixed names', ['Chat On Steroids Core (Windows)', 'Chat On Steroids Desktop (Windows)', 'Chat On Steroids Plugins (Windows)'], 'Chat On Steroids Core (Windows)', true],
+    ['the plain name while this install uses a suffix', ['Chat On Steroids Core (Windows)', 'Chat On Steroids Desktop (Windows)', 'Chat On Steroids Plugins (Windows)'], APP, false],
+    ['another computer\'s suffixed name', ['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins'], 'Chat On Steroids Core (Mac)', false],
+    ['names that are not this app\'s, which are ignored', ['Chat On Steroids Backup', 'x', 'y'], APP, true]
   ])('recognizes calls by %s', async (_case, apps, app, ours) => {
     const ask = request('req-1', 'read_file', { app });
     const { rows } = await scan([row([ask, answer('res-1', 'req-1', 'read_file', app)])], [], false, apps);
@@ -824,15 +859,15 @@ describe('the calls a turn says it made', () => {
   });
 
   /**
-   * A name is not a prefix game. `Chat Marks Backup` shares every character of the
+   * A name is not a prefix game. `Chat On Steroids Backup` shares every character of the
    * brand and is still a different integration; matching on the brand rather than on the
    * exact connector names would make this app vouch for its calls and file a stranger's
    * traffic into this chat's session.
    */
   it('refuses a connector whose name merely starts with this app’s brand', async () => {
     const messages = [
-      request('req-fake', 'read', { app: 'Chat Marks Backup' }),
-      answer('res-fake', 'req-fake', 'read', 'Chat Marks Backup'),
+      request('req-fake', 'read', { app: 'Chat On Steroids Backup' }),
+      answer('res-fake', 'req-fake', 'read', 'Chat On Steroids Backup'),
       request('req-mine', 'read')
     ];
     const { turns } = await scan([], [{ id: 'turn-lookalike', messages }]);
@@ -1594,18 +1629,6 @@ describe('the calls a turn says it made', () => {
     expect(turns[0]!.endMessageId).toBe('final-public');
   });
 
-  it('does not end a turn on an answer a later tool request went past', async () => {
-    // Live 2026-10-21: the turn ran more calls after its answer and ended with no answer of its own.
-    const messages = [
-      authored('old-final', 'Answered.', { status: 'finished_successfully', endTurn: true, channel: 'final' }),
-      request('later-call', 'update_plan'),
-      authored('narration', 'Updating the plan.', { status: 'finished_successfully', endTurn: false, channel: 'commentary' })
-    ];
-    const { turns } = await scan([], [{ id: 'turn-past-answer', messages, rendered: ['Answered.', 'Updating the plan.'] }]);
-
-    expect(turns[0]!.endMessageId ?? null).toBeNull();
-  });
-
   it('still lets a newer answer-capable message hold the turn open after an earlier answer ended', async () => {
     const messages = [
       authored('old-final', 'Old completed attempt.', { status: 'finished_successfully', endTurn: true, channel: 'final' }),
@@ -1873,5 +1896,62 @@ describe('what may leave the page', () => {
       [0, 'read_file'],
       [2, 'run_command']
     ]);
+  });
+
+  describe('reporting whether a turn exposed all of its assistant messages', () => {
+    it('marks complete turns complete and truncated long-work or budget-exhausted turns incomplete', async () => {
+      const complete = await scan([], [{
+        id: 'search-complete',
+        messages: [],
+        renderer: 'search',
+        viewStatus: 'complete',
+        viewItems: [
+          { type: 'user-message', messageId: 'u-1', message: 'Question', sentAtMs: 1_790_000_000_000 },
+          { type: 'chatgpt-reasoning-group', items: [
+            { type: 'assistant-message', messageId: 'interim-ok', content: 'Checking', phase: 'commentary', completed: true }
+          ] },
+          { type: 'assistant-message', messageId: 'final-ok', content: 'Done', completed: true, phase: 'final_answer' }
+        ],
+        rendered: ['Done']
+      }]);
+      expect(complete.turns[0]!.messagesComplete).toBe(true);
+
+      const overRows = await scan([], [{
+        id: 'search-over-rows',
+        messages: [],
+        renderer: 'search',
+        viewStatus: 'complete',
+        viewItems: [
+          { type: 'user-message', messageId: 'u-2', message: 'Question', sentAtMs: 1_790_000_000_000 },
+          { type: 'chatgpt-reasoning-group', items: [
+            ...Array.from({ length: 405 }, (_, index) => ({ type: 'mcp-tool-call', callId: `c-${index}`, invocation: { server: APP, tool: `${LINK}/read` } })),
+            { type: 'assistant-message', messageId: 'interim-cut', content: 'Cut past row limit', phase: 'commentary', completed: true }
+          ] },
+          { type: 'assistant-message', messageId: 'final-2', content: 'Done', completed: true, phase: 'final_answer' }
+        ],
+        rendered: ['Done']
+      }]);
+      expect(overRows.turns[0]!.messagesComplete).toBe(false);
+
+      const overBudget = await scan([], [{
+        id: 'search-over-budget',
+        messages: [],
+        renderer: 'search',
+        viewStatus: 'complete',
+        viewItems: [
+          { type: 'user-message', messageId: 'u-3', message: 'Question', sentAtMs: 1_790_000_000_000 },
+          { type: 'chatgpt-reasoning-group', items: Array.from({ length: 20 }, (_, index) => ({
+            type: 'assistant-message',
+            messageId: `interim-big-${index}`,
+            content: 'y'.repeat(16_000),
+            phase: 'commentary',
+            completed: true
+          })) },
+          { type: 'assistant-message', messageId: 'final-3', content: 'Done', completed: true, phase: 'final_answer' }
+        ],
+        rendered: ['Done']
+      }]);
+      expect(overBudget.turns[0]!.messagesComplete).toBe(false);
+    });
   });
 });

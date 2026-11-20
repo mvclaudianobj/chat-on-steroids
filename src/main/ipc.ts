@@ -98,7 +98,7 @@ import { paintWindowTheme } from './theme.js';
 import { usageOverview } from './session/usage.js';
 import { exportUsageCsv } from './session/usage-export.js';
 import { readProviderUsage } from './provider-usage.js';
-import { inputArgs, enqueueInput, listInputs, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, authorizeOpeningSlotForNativeUi, revokeOpeningSlotForNativeUi, type InputEntry } from './session/input.js';
+import { inputArgs, deliveryProof, enqueueInput, listInputs, outboxRetainsAttachment, editQueuedInput, sendQueuedInputNow, reorderQueuedInputs, setInputAutomation, configureInputDelivery, pausedBrowserHelpers, cancelFinishInputs, cancelSessionInputs, retryStoppedQueuedPickup, forgetOwnSent, authorizeOpeningSlotForNativeUi, revokeOpeningSlotForNativeUi, type InputEntry } from './session/input.js';
 import { draftOpeningMessage, onGoalChange, nativeGoalFailure } from './goal.js';
 import { cancelTaskRequest, runTaskRequest } from './task-request.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -162,11 +162,11 @@ import { onBackgroundExecChange, runningExecProcesses, stopExecProcess } from '.
 import { keychainNoticeReady } from './keychain-notice.js';
 import { runDiagnostics } from './diagnostics.js';
 import { collectReportFacts, readRecentLog, renderDiagnosticsReport, saveDiagnosticsReport, systemFacts, memoryFacts } from './diagnostics-report.js';
-import { answerUserRequest, clearProjectNote, findSessionByConversation, listSessions, readTurnTraces, sessionDirectoryMissing } from './session/store.js';
+import { answerUserRequest, clearProjectNote, findSessionByConversation, getSessionOrNullIfMissing, listSessions, readTurnTraces, sessionDirectoryMissing } from './session/store.js';
 import { moveSessionToSlot } from './session/store.js';
 import { CHAT_SLOTS, SLOTS_IPC, SLOT_SETUP_STEPS, type ChatSlot, type SlotSetupStepStatus, type SlotsSnapshot } from '../shared/slots.js';
 import { getConfiguredSlotBrowserConfig, getSlotRoutingConfig, owningSlot, slotConnection } from './slot-routing.js';
-import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
+import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, safeFailureReason, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
 import { markStartup } from './startup-timing.js';
 import { managedWorktreeCleanupOffers, acknowledgeManagedWorktreeCleanupOffer } from './agents.js';
@@ -211,7 +211,8 @@ import {
   sweepStaleSwarm,
   unpair,
   followChatInBackground,
-  browserPickupContext
+  browserPickupContext,
+  notifyBrowserActivity
 } from './bridge.js';
 import { automaticClosedTabCounts } from './bridge.js';
 import { forgetHistoryGovernorConversation } from './bridge.js';
@@ -239,6 +240,7 @@ import {
 } from './session/store.js';
 import { archiveSessionLocally } from './session/local-archive.js';
 import { archiveAllOwnedWorkers } from './worker-cleanup.js';
+import { readChatEdits, reviewChatEditPath } from './session/chat-edits.js';
 import { netTurnChanges, netTurnFileDiff, turnFileEdits, type EditAt } from './session/turn-changes.js';
 import { forgetSession, notifyChanged, onSessionChange } from './session/recorder.js';
 import { startSeatTitleSync } from './seat-title-sync.js';
@@ -875,7 +877,7 @@ function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeE
       // the message or a path (CodeRabbit on #2063). Refusals the person can fix (listed messages, bad input) are not failures.
       if (channel.startsWith('schedules:') && !(err instanceof z.ZodError)) {
         if (err instanceof Error && SCHEDULE_STORAGE_ERRORS.has(err.message)) logWarn(`${channel} failed (${err.message})`);
-        else if (!(err instanceof Error && SCHEDULE_SAFE_ERRORS.has(err.message))) logWarn(`${channel} failed (unclassified)`);
+        else if (!(err instanceof Error && SCHEDULE_SAFE_ERRORS.has(err.message))) logWarn(`${channel} failed (${safeFailureReason(err)})`);
       }
       const message = channel.startsWith('schedules:')
         ? scheduleIpcError(err)
@@ -2160,6 +2162,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   registerClusterIpc(getWindow);
   // A session row remains visible until its delete IPC resolves. Fence Trust while deletion is
   // in flight so a second click cannot recreate permission after the row's durable revoke.
+  // The renderer owns the live draft references; the outbox owns admitted input.
+  // Look up the latest draft references at prune time, including after a native picker or SFTP wait.
+  const draftAttachments = new WeakMap<IpcMainInvokeEvent['sender'], Set<string>>();
+  handle('sessions:retainDraftAttachments', async (payload, event) => {
+    const { ids } = z.object({ ids: z.array(z.string().uuid()).max(20_000) }).strict().parse(payload);
+    draftAttachments.set(event.sender, new Set(ids));
+  });
+  const attachmentRetention = async (event: IpcMainInvokeEvent) => {
+    await listInputs(); // Load durable input before entering the staging lock.
+    return { has: (id: string) => outboxRetainsAttachment(id) || draftAttachments.get(event?.sender)?.has(id) === true };
+  };
+  const stageFiles = async (sources: AttachmentSource[], event: IpcMainInvokeEvent) =>
+    stageInputAttachments(sources, await attachmentRetention(event));
   let watchedWindow: BrowserWindow | null = null;
   const projectFileWatches = new ProjectFileWatchSet(event => {
     const target = getWindow();
@@ -3223,13 +3238,25 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       return response === 1;
     });
   });
+  handle('sessions:chatEdits', async payload => {
+    const { id, projectId } = turnRequest('sessions:chatEdits', sessionIdArg.extend({ projectId: projectFileId }).strict(), payload);
+    return readChatEdits(id, projectId);
+  });
   handle('sessions:toolEditReview', async payload => {
-    const { sessionId, callId, changeIndex } = z.object({
-      sessionId: z.string().min(8).max(64).regex(/^[0-9a-z-]+$/i),
+    const { sessionId, callId, changeIndex, projectId } = z.object({
+      sessionId: sessionIdArg.shape.id,
       callId: z.string().uuid(),
-      changeIndex: z.number().int().min(0).max(63)
+      changeIndex: z.number().int().min(0).max(63),
+      projectId: projectFileId.optional()
     }).strict().parse(payload);
-    return readToolEditReview(sessionId, callId, changeIndex);
+    if (!projectId) return readToolEditReview(sessionId, callId, changeIndex);
+    let path: string | null = null;
+    const value = await readToolEditReview(sessionId, callId, changeIndex, async (event, index) => {
+      path = await reviewChatEditPath(sessionId, projectId, event, index);
+      return path !== null;
+    });
+    if (!value || path === null) { logInfo('chat edits: recorded diff unavailable or outside current scope'); return null; }
+    return { ...value, path };
   });
   handle('projectFiles:preview', async payload => {
     const { projectId, path } = z.object({ projectId: projectFileId, path: projectRelativePath.min(1) }).strict().parse(payload);
@@ -3264,16 +3291,15 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     shell.showItemInFolder(target.real);
     return true;
   });
-  handle('projectFiles:attach', async payload => {
+  handle('projectFiles:attach', async (payload, event) => {
     const { projectId, path } = z.object({ projectId: projectFileId, path: projectRelativePath.min(1) }).strict().parse(payload);
     // A file in a project on a server (#1469) is copied over SFTP first.
     const snapshot = await serverFileSnapshot(projectId, path);
     if (snapshot) {
-      const retained = new Set((await listInputs()).filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
-      try { return await stageInputAttachment(snapshot.file, retained); } finally { await snapshot.cleanup(); }
+      try { return (await stageFiles([snapshot.file], event))[0]!; } finally { await snapshot.cleanup(); }
     }
     const target = await projectFileTarget(projectId, path, { allowRoot: false, fileOnly: true });
-    const retained = new Set((await listInputs()).filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
+    const retained = await attachmentRetention(event);
     const checked = await projectFileTarget(projectId, path, { allowRoot: false, fileOnly: true });
     if (checked.real !== target.real) throw new Error('The project file changed location');
     return stageInputAttachment(checked.real, retained);
@@ -3708,26 +3734,22 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return page.summary ? { ...page, summary: (await withChatEngines([page.summary]))[0]! } : page;
   });
 
-  const stageFiles = async (sources: AttachmentSource[]) => {
-    const retained = new Set((await listInputs()).filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).flatMap(row => row.attachments?.map(file => file.id) ?? []));
-    return stageInputAttachments(sources, retained);
-  };
-  handle('sessions:files', async () => {
+  handle('sessions:files', async (_payload, event) => {
     const chosen = await dialog.showOpenDialog({ ...dialogLabel('Attach files'), properties: ['openFile', 'multiSelections'] });
     if (chosen.canceled) return [];
     if (chosen.filePaths.length > 20) throw new Error('Attach up to 20 files per message');
-    return stageFiles(chosen.filePaths);
+    return stageFiles(chosen.filePaths, event);
   });
-  handle('sessions:dropFiles', async payload => {
+  handle('sessions:dropFiles', async (payload, event) => {
     const { files } = z.object({ files: z.array(z.union([
       z.string().min(1).max(32768),
       z.object({ name: z.string().min(1).max(255), bytes: z.instanceof(Uint8Array).refine(bytes => bytes.byteLength > 0 && bytes.byteLength <= 12 * 1024 * 1024) }).strict()
     ])).min(1).max(20) }).strict().parse(payload);
-    return stageFiles(files);
+    return stageFiles(files, event);
   });
-  handle('sessions:attachText', async payload => {
+  handle('sessions:attachText', async (payload, event) => {
     const { text } = z.object({ text: z.string().min(1).max(4 * 1024 * 1024) }).parse(payload);
-    return (await stageFiles([{ text }]))[0]!;
+    return (await stageFiles([{ text }], event))[0]!;
   });
   handle('sessions:stopTurn', async payload => {
     const { id, expectedTurnId, expectedConversationId } = sessionIdArg.extend({ expectedTurnId: z.string().min(1).max(256),
@@ -4018,6 +4040,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const actionable = session.endedAt === null;
     return approvalCardsView(session.conversationId).map(({raw, ...card})=>({ ...card, actionable }));
   });
+  handle('sessions:answerApproval', async (payload) => {
+    const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
+      .strict().parse(payload);
+    const conversationId = (await getSession(id))?.conversationId;
+    if (!conversationId) return { ok: false as const, error: 'no_card' as const };
+    const answer = requestApprovalAnswer(conversationId, cardId, choice);
+    if (answer.ok) {
+      logInfo(`approval card: the user chose ${choice} in the app for ${conversationId}`);
+      notifyBrowserActivity(conversationId);
+      return { ok: true as const };
+    }
+    return answer;
+  });
   handle('sessions:approvalInbox', async (payload) => {
     if (payload !== undefined) throw new Error('invalid_payload');
     return Promise.all(approvalInbox().map(async ({conversationId,sessionId,card})=>{
@@ -4158,6 +4193,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     );
     // A blocked worker chat frees its swarm slot now, not on the next 30-second pass: the
     // user pressing Block on a worker is usually about to start something in its place.
+    notifyBrowserActivity(conversationId);
     if (blocked) await sweepStaleSwarm().catch(() => undefined);
     refreshPetOverlayActivities();
     return blockedChatIds();

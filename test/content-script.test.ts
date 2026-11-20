@@ -13,7 +13,6 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash, webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -173,6 +172,7 @@ interface Hook {
   desktopProjectInputForTest(): { id: string; owner: string } | null;
   desktopInputBusyForTest(): boolean;
   setShowTimes(on: boolean): void;
+  setActivityWakeForTest(on: boolean): void;
   /** How long Overwrite leaves a user-driven scroll completely presentation-stable. */
   PRESENTATION_SCROLL_IDLE_MS: number;
 }
@@ -278,15 +278,13 @@ async function harness(
         // default, but a test that answers one of these shapes itself is answering it on
         // purpose and wins.
         const arming = message.sourceDispatch === true || message.destinationDispatch === true;
-        const preClick = message.destinationPreClick === true;
-        if (message.type === 'compact' && (arming || preClick || message.sourceAttempt === true || message.destinationAttempt === true)) {
+        if (message.type === 'compact' && (arming || message.sourceAttempt === true || message.destinationAttempt === true)) {
           const own: any = await reply.get('compact')?.(message);
           const spoke =
             own &&
             (own.data?.allowed !== undefined ||
               own.data?.armed !== undefined ||
-              (own.ok === false && (preClick ? own.error === 'principal_unknown' :
-                /^(source|destination)_send_/.test(String(own.error || '')))));
+              (own.ok === false && /^(source|destination)_send_/.test(String(own.error || ''))));
           return spoke ? own : { ok: true, data: arming ? { armed: true } : { allowed: true } };
         }
         const answer = reply.get(message.type);
@@ -445,7 +443,6 @@ const startedCompactions = (harness: Harness): any[] =>
       !message.sourceMessageId &&
       !message.destinationAttempt &&
       !message.destinationDispatch &&
-      !message.destinationPreClick &&
       !message.destinationMessageId
   );
 
@@ -632,34 +629,6 @@ describe('desktop input delivery and helper ownership', () => {
   const chatB = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
   const text = 'Inspect the exact requested task';
   const claimed = (extra: Record<string, unknown> = {}) => ({ id: inputId, owner: 'input-owner', text, model: null, reasoningEffort: null, purpose: 'user', images: [], ...extra });
-  const recordPriorAppInput = async (value: string) => {
-    Object.defineProperty(live!.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    expect(await live!.window.CLF_DOM.rememberAppDraft('ticket:' + inputId, value)).toBe(true);
-  };
-  it('reclaims a 94k app-owned span before sending the next outbox item', async () => {
-    const old = 'Earlier app task: ' + 'A'.repeat(94583 - 'Earlier app task: '.length);
-    live = await harness(`https://chatgpt.com/c/${chatA}`, {
-      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail
-        ? { ok: true } : { input: claimed() } })
-    }, () => undefined, false, true);
-    await recordPriorAppInput(old);
-    const box = live.document.querySelector('#prompt-textarea')!;
-    const carrier = live.document.createElement('span');
-    carrier.textContent = old;
-    box.replaceChildren(carrier);
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    const sends = watchSend(live.document);
-    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
-      userTurn(live!.document, 'cleared-94k-and-sent', text, { sent: false });
-      box.textContent = '';
-    });
-    const result = await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA });
-    await settle();
-    expect(result).toEqual({ ok: true });
-    expect(sends()).toBe(1);
-    expect(box.textContent).toBe('');
-    expect(live.sent.filter(message => message.type === 'desktop_input' && message.fail)).toEqual([]);
-  });
   it('reports native Stop for a silence pickup without claiming or interrupting the turn', async () => {
     live = await harness();
     startGenerating(live.document); live.hook.observe(); await settle();
@@ -1400,7 +1369,6 @@ describe('desktop input delivery and helper ownership', () => {
     }, () => undefined, false, true);
     // The composer already holds text before anything is delivered.
     live.document.querySelector('#prompt-textarea')!.textContent = own ? text : 'A sentence I was still writing';
-    if (own) await recordPriorAppInput(text);
     await settle();
     const sends = watchSend(live.document);
     // ChatGPT's own half of a successful send: the question mounts and the composer empties.
@@ -1427,111 +1395,13 @@ describe('desktop input delivery and helper ownership', () => {
     }
   });
 
-  it.each(['same chat', 'different chat', 'human edit'] as const)(
-    'handles a failed app send restored after reload and a new dispatch (%s)', async kind => {
-      const original = 'Previous app command left after 409 and reload ' + 'K'.repeat(240);
-      const observedRoute = kind === 'different chat' ? chatB : chatA;
-      const hash = createHash('sha256').update(original).digest('hex');
-      const record = { scope: 'ticket:previous-app-command-0001', hash, length: original.length,
-        lhash: hash, llen: original.length, at: Date.now(), conversation: observedRoute };
-      live = await harness(`https://chatgpt.com/c/${chatA}`, {
-        desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail || message.response
-          ? { ok: true } : { input: claimed(), appDraftFingerprints: [record] } })
-      }, () => undefined, false, true);
-      Object.defineProperty(live.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-      record.at = live.window.Date.now();
-      expect(live.window.CLF_DOM.acceptAppDraftFingerprints([record])).toBe(true);
-      const draft = kind === 'human edit' ? original + ' CEO wrote this after the failed send' : original;
-      live.document.querySelector('#prompt-textarea')!.textContent = draft;
-      const sends = watchSend(live.document);
-      live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
-        userTurn(live!.document, 'after-reload-question', text, { sent: false });
-        live!.document.querySelector('#prompt-textarea')!.textContent = '';
-      });
-      const answer = await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA });
-      const refused = live.sent.filter(message => message.type === 'desktop_input' && message.fail);
-      if (kind === 'same chat') {
-        expect(sends()).toBe(1);
-        expect(refused).toHaveLength(0);
-        expect(answer).toEqual({ ok: true });
-      } else {
-        expect(sends()).toBe(0);
-        expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(draft);
-        expect(refused.some(message => String(message.error).includes('review it in ChatGPT'))).toBe(true);
-      }
-    });
-
-  it('warns and keeps CEO text in chat B after Compact & Resume when app fingerprint from A lacks a conversation', async () => {
-    const original = 'Identical draft typed by CEO after Compact & Resume ' + 'R'.repeat(240);
-    const hash = createHash('sha256').update(original).digest('hex');
-    const legacy = { scope: 'session:legacy-resume-session-0001', hash, length: original.length,
-      lhash: hash, llen: original.length, at: Date.now() };
-    live = await harness(`https://chatgpt.com/c/${chatB}`, {
-      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail || message.response
-        ? { ok: true } : { input: claimed({ sessionId: 'legacy-resume-session-0001' }), appDraftFingerprints: [legacy] } })
-    }, () => undefined, false, true);
-    Object.defineProperty(live.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    legacy.at = live.window.Date.now();
-    expect(live.window.CLF_DOM.acceptAppDraftFingerprints([legacy])).toBe(true);
-    live.document.querySelector('#prompt-textarea')!.textContent = original;
-    const sends = watchSend(live.document);
-    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatB })).toEqual({ ok: false });
-    expect(sends()).toBe(0);
-    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(original);
-    expect(live.sent.some(message => message.type === 'desktop_input' && message.fail &&
-      String(message.error).includes('has a draft; review it in ChatGPT'))).toBe(true);
-  });
-
-  it.each(['same ticket', 'prior app session COS_CONTEXT'])(
-    'clears a proven 95k span draft on Project home (%s), then sends only the next owned input',
-    async provenance => {
-    const project = 'g-p-11111111222233334444555555555555';
-    const prior = provenance === 'same ticket'
-      ? 'App previous delivery: ' + 'Z'.repeat(94_583 - 'App previous delivery: '.length)
-      : '[[CLF-RESUME:pTYR0VjLJ5Xtz2FHFqajqA]]\n\n[[COS_CONTEXT:95838]]\n' +
-        'Você é Marks, assistente geral do Chat Marks. ' +
-        'Z'.repeat(95838 - 'Você é Marks, assistente geral do Chat Marks. '.length) +
-        '\n[[/COS_CONTEXT]]\n\nContinue the unfinished work.';
-    expect(prior.length).toBeGreaterThan(94_000);
-    live = await harness(`https://chatgpt.com/g/${project}/project?cos-input=${inputId}`, {
-      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail
-        ? { ok: true } : { input: claimed({ sessionId: null }) } })
-    }, () => undefined, false, true);
-    const form = live.document.querySelector('#prompt-textarea')!.closest('form')!;
-    form.setAttribute('data-composer-placement', 'home');
-    const carrier = live.document.createElement('span');
-    carrier.textContent = prior;
-    live.document.querySelector('#prompt-textarea')!.replaceChildren(carrier);
-    if (provenance === 'same ticket') await recordPriorAppInput(prior);
-    else {
-      Object.defineProperty(live.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-      expect(await live.window.CLF_DOM.rememberAppDraft('session:prior-app-session-0001', prior)).toBe(true);
-    }
-    const domAdapter = (live.window as any).CLF_DOM;
-    expect(domAdapter.composerNotReadyReason()).toContain('nodes=span:placement=home');
-    let sentText = '', sends = 0;
-    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
-      sends++;
-      sentText = composerText(live!.document);
-      live!.dom.reconfigure({ url: `https://chatgpt.com/c/${chatA}` });
-      userTurn(live!.document, 'next-after-large-residue', text, { sent: false });
-      live!.document.querySelector('#prompt-textarea')!.textContent = '';
-      live!.hook.observe();
-    });
-    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null, project }))
-      .toEqual({ ok: true });
-    expect(sends).toBe(1);
-    expect(sentText).toBe(text);
-    expect(sentText).not.toContain('App previous delivery:');
-  });
-
   /**
    * #1922: a fresh-turn rotation inserted its generic Continue, the composer changed before Send, and the
    * draft was kept. Every later message (other text) was then refused: "ChatGPT already contains an unsent
    * draft". The app lists the texts it put into this chat that never reached Send; exactly one of those is
    * its own leftover and is replaced. Edited, or not listed, it is still the person's draft.
    */
-  it.each(['listed', 'listed, kept escaped', 'not listed', 'edited'] as const)('replaces only an exact fingerprint-proven app message (%s)', async kind => {
+  it.each(['listed', 'listed, kept escaped', 'not listed', 'edited'] as const)('replaces an earlier unsent message of its own only when it is %s', async kind => {
     const leftover = 'Continue with the next step of the task (step 2).';
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail || message.response
@@ -1539,7 +1409,6 @@ describe('desktop input delivery and helper ownership', () => {
     }, () => undefined, false, true);
     live.document.querySelector('#prompt-textarea')!.textContent = kind === 'edited' ? `${leftover} And also this.`
       : kind === 'listed, kept escaped' ? String.raw`Continue with the next step of the task \(step 2\).` : leftover;
-    if (kind === 'listed') await recordPriorAppInput(leftover);
     await settle();
     const sends = watchSend(live.document);
     let sentText = '';
@@ -1554,7 +1423,7 @@ describe('desktop input delivery and helper ownership', () => {
 
     const refused = live.sent.filter(message => message.type === 'desktop_input' && message.fail)
       .map(message => String(message.error));
-    if (kind === 'listed') {
+    if (kind.startsWith('listed')) {
       expect(refused.filter(error => /unsent draft|composer changed/.test(error))).toEqual([]);
       expect(sends()).toBe(1);
       // Replaced, never appended to: only the new message goes out.
@@ -1563,8 +1432,6 @@ describe('desktop input delivery and helper ownership', () => {
     } else {
       expect(refused.some(error => /unsent draft/.test(error))).toBe(true);
       expect(sends()).toBe(0);
-      expect(live.document.querySelector('#prompt-textarea')!.textContent).toContain(
-        kind === 'edited' ? 'And also this.' : 'Continue with the next step');
     }
   });
 
@@ -2433,14 +2300,14 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' }],
+    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }],
     ['no report', null, null],
     ['an ambiguous report', { path: null, name: null }, null],
-    ['a malformed path', { path: 'https://evil.example/', name: 'Chat Marks Core' }, null]
+    ['a malformed path', { path: 'https://evil.example/', name: 'Chat On Steroids Core' }, null]
   ])('mentions %s on a desktop-delivered prompt (#861)', async (_case, report, expected) => {
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' } }),
+        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2461,17 +2328,17 @@ describe('desktop input delivery and helper ownership', () => {
 
   it.each([
     ['its own suffixed Core among both computers\' Cores', [
-      { name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }
-    ], { path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }],
-    ['nothing when only the other computer\'s Core is listed', [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' }], null],
-    ['nothing when its own name is ambiguous', [{ name: 'Chat Marks Core (Windows)', path: null }], null]
+      { name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }
+    ], { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
+    ['nothing when only the other computer\'s Core is listed', [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' }], null],
+    ['nothing when its own name is ambiguous', [{ name: 'Chat On Steroids Core (Windows)', path: null }], null]
   ])('mentions %s on a computer with its own connector names', async (_case, candidates, expected) => {
     // One ChatGPT account on two computers: the page lists every Core, and this install mentions
     // the one with its own name, so its prompts reach its own tools and never the other computer.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } }),
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2483,7 +2350,7 @@ describe('desktop input delivery and helper ownership', () => {
       live!.document.querySelector('#prompt-textarea')!.textContent = '';
     });
     const adapter = (live.window as any).CLF_DOM;
-    expect(adapter.connectorNames()).toEqual(['Chat Marks Core (Windows)', 'Chat Marks Desktop (Windows)', 'Chat Marks Plugins (Windows)']);
+    expect(adapter.connectorNames()).toEqual(['Chat On Steroids Core (Windows)', 'Chat On Steroids Desktop (Windows)', 'Chat On Steroids Plugins (Windows)']);
     const send = adapter.send;
     const mentions: unknown[] = [];
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
@@ -2492,10 +2359,10 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the remembered Core before the page lists its apps', 'Chat Marks Core (Windows)', null,
-      { path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }],
-    ['nothing when the remembered Core has another name', 'Chat Marks Core', null, null],
-    ['nothing once the page\'s complete list lacks this Core', 'Chat Marks Core (Windows)',
+    ['the remembered Core before the page lists its apps', 'Chat On Steroids Core (Windows)', null,
+      { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
+    ['nothing when the remembered Core has another name', 'Chat On Steroids Core', null, null],
+    ['nothing once the page\'s complete list lacks this Core', 'Chat On Steroids Core (Windows)',
       { type: 'cos-core-mention', path: null, name: null, candidates: [], pluginList: true }, null]
   ] as const)('mentions %s in a fresh tab (#1086)', async (_case, rememberedName, pageList, expected) => {
     // A worker's fresh tab can send before its own plugin list arrives. Its first message then went
@@ -2503,7 +2370,7 @@ describe('desktop input delivery and helper ownership', () => {
     // the worker's calls to that computer's plain Core. Another tab's sighting stands in.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' },
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
         ownCoreApp: { appId: 'asdk_app_win2222', name: rememberedName } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
@@ -2525,7 +2392,7 @@ describe('desktop input delivery and helper ownership', () => {
 
   it('takes no Core for its own while the app has not named it', async () => {
     // Seen live (2026-10-11): a suffixed computer's fresh tab got the plugin list before the app's
-    // names, matched the plain "Chat Marks Core" (the other computer's) and reported it as
+    // names, matched the plain "Chat On Steroids Core" (the other computer's) and reported it as
     // its own. The worker remembered it under this computer's name, and a later Compact & Resume
     // bootstrap mentioned the other computer's Core, whose sandbox refused the chat's calls.
     const asks: any[] = [];
@@ -2537,8 +2404,8 @@ describe('desktop input delivery and helper ownership', () => {
     await settle();
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
+          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     await settle();
     expect(asks).toEqual([]);
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
@@ -2560,9 +2427,9 @@ describe('desktop input delivery and helper ownership', () => {
     // computer's app. The app's proven Core id outranks it.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' },
-        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'Chat Marks Core (Windows)' }], desktop: [], plugins: [] },
-        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'Chat Marks Core (Windows)' } }),
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
+        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'Chat On Steroids Core (Windows)' }], desktop: [], plugins: [] },
+        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'Chat On Steroids Core (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2626,69 +2493,69 @@ describe('desktop input delivery and helper ownership', () => {
   it('keeps the plain names for a status reply that carries foreign or malformed names', async () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Backup', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } })
+        core: 'Chat On Steroids Backup', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } })
     });
     await settle();
-    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins']);
+    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins']);
   });
 
   it.each([
     ['default remains Core', false, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
     ['opt-in selects this computer\'s Plugins', true, [
-      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' },
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, {}],
+      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' },
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, {}],
     // Without this computer's own Plugins app the message keeps Core: never another computer's
     // app, and never no app at all on an account that attaches apps only when mentioned (#861).
     ['opt-in never substitutes another computer\'s Plugins and keeps Core', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
     ['opt-in does not use ambiguous Plugins and keeps Core', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: null }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: null }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
     ['opt-in with the Core mention off sends no app when Plugins is missing', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' }
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }
     ], null, { mentionCore: false }],
     ['opt-in with the Core mention off still uses this computer\'s Plugins', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, { mentionCore: false }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { mentionCore: false }],
     ['Core-only default keeps Goal on Core', false, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Goal completion', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Loop automation', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { automation: 'loop' }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'loop' }],
     ['opt-in retains Core for Goal automation', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { automation: 'goal' }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal' }],
     // Live 2026-10-16: every ordinary message the app sends carries automation 'off'. Read as "an
     // automated send", it kept Core on all of them and the option never took effect.
     ['opt-in selects Plugins for an ordinary message with automation off', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, { automation: 'off' }],
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { automation: 'off' }],
     ['opt-in retains Core for a fresh-turn rotation', true, [
-      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { purpose: 'rotation' }]
+      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { purpose: 'rotation' }]
   ] as const)('selects one managed-message app: %s', async (_case, preferPlugins, candidates, expected, extra) => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } }),
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: (extra as { mentionCore?: boolean }).mentionCore ?? true, mentionPlugins: preferPlugins } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed(Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'mentionCore'))) } })
@@ -2715,21 +2582,21 @@ describe('desktop input delivery and helper ownership', () => {
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['the proven app instead of a same-named different app', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['Core when only a same-named different id is listed', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, true],
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
     ['Core when two proven Plugins apps are listed', [
-      { appId: 'asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' },
+      { appId: 'asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' },
       { appId: 'asdk_app_older_plugins', name: 'Older tools' }
     ], [
-      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
+      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
       { name: 'Older tools', path: 'app://asdk_app_older_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, true],
+    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
     ['nothing from default names before this installation names its apps', [], [
-      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' }
+      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
     ], null, false],
     ['a proven id before configured names arrive', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
@@ -2738,7 +2605,7 @@ describe('desktop input delivery and helper ownership', () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
         ...(namesKnown ? { connectorNames: {
-          core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } } : {}),
+          core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } } : {}),
         connectorApps: { core: [], desktop: [], plugins } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: true, mentionPlugins: true } }),
@@ -2748,7 +2615,7 @@ describe('desktop input delivery and helper ownership', () => {
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-core-mention', candidates: [
-        { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
+        { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
       ], pluginList: true }
     }));
     let sentMentions: unknown[] = [];
@@ -2777,7 +2644,7 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('follows the mention setting when it is off: %s (#952)', async (_case, extra, expected) => {
     // Off is for accounts where ChatGPT reads the mention as "use this app now" and opens a plain
     // question with a probe call. Continue keeps it, Goal's helper never gets it.
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: false } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
@@ -2803,10 +2670,10 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('leaves the Core mention off only where the app says so: %s', async (_case, extra, expected) => {
     // ChatGPT switches its own image tool off for a message that mentions an app, so the app marks
     // a person's request for a picture; every other message keeps the mention (setting on).
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' } }),
+        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: true } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
     });
@@ -2903,9 +2770,8 @@ describe('desktop input delivery and helper ownership', () => {
     expect(live.sent.some(message => message.type === 'desktop_input')).toBe(false);
     composer.textContent = hasDraft ? 'Keep my draft' : '';
     parent.appendChild(composer);
-    expect(await sending).toEqual({ ok: !hasDraft });
-    expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(hasDraft ? 0 : 1);
-    if (hasDraft) expect(composer.textContent).toBe('Keep my draft');
+    expect(await sending).toEqual({ ok: true });
+    expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(1);
   });
 
   it.each(['ready', 'timeout', 'navigation'])('keeps input unclaimed behind a dialog until the same composer is visible (%s)', async outcome => {
@@ -3158,7 +3024,7 @@ describe('desktop input delivery and helper ownership', () => {
       live!.hook.observe();
     });
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
-    expect(live.sent.filter(message => message.type === 'page_note' && message.note === 'announcement-closed')).toEqual([
+    expect(live.sent.filter(message => message.type === 'page_note')).toEqual([
       expect.objectContaining({ note: 'announcement-closed', heading: 'Premium seats just got better', conversationId: chatA })
     ]);
   });
@@ -3190,7 +3056,226 @@ describe('desktop input delivery and helper ownership', () => {
     expect(emitted(live.sent, 'chat_error')).toHaveLength(0);
   });
 
-  it.each([false, true])('protects unproved autosaved text hydrated during model selection (%s)', async (fresh) => {
+  function mountApprovalCard(document: Document): HTMLElement {
+    const card = document.createElement('div');
+    card.setAttribute('data-codex-approval-surface', 'true');
+    card.append(document.createElement('button'), document.createElement('button'));
+    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+    document.body.append(card);
+    return card;
+  }
+
+  async function openRemountedToolTurn(requestId: string, domTurnId: string, approvalFinalId: string | null = null) {
+    live = await harness(`https://chatgpt.com/c/${chatA}`, {
+      desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail ? { ok: true } : { input: claimed() } }),
+      page_note: () => ({ ok: true })
+    });
+    startGenerating(live.document);
+    live.hook.observe(); await settle();
+    const oldSection = assistantTurn(live.document, domTurnId, []);
+    live.hook.observe(); await settle();
+    const activeTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+    live.reply.set('activity', () => ({
+      ok: true,
+      data: {
+        stream: [{ kind: 'tool_call', seq: 10, time: 1_700_000_001, turnId: activeTurnId, requestId, tool: 'read', outcome: 'ok' }],
+        entries: [],
+        pendingTools: 0
+      }
+    }));
+    await live.hook.pullActivity();
+    const card = approvalFinalId ? mountApprovalCard(live.document) : null;
+    if (card) stopGenerating(live.document);
+    await bindFiberTurns([{
+      section: oldSection,
+      turn: {
+        turnId: domTurnId,
+        conversationId: chatA,
+        endMessageId: approvalFinalId,
+        calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+        messages: approvalFinalId
+          ? [{ role: 'assistant', messageId: approvalFinalId, rawMessageId: approvalFinalId, rawText: 'The current answer.' }]
+          : [],
+        activities: []
+      }
+    }]);
+    await live.hook.flush();
+    return { oldSection, activeTurnId, card };
+  }
+
+  it('closes a remounted live turn via request-id settledOwners endMessageId without leaving generating stuck in turn-held', async () => {
+    const requestId = 'req-remount-settled-close';
+    const { oldSection, activeTurnId } = await openRemountedToolTurn(requestId, 'turn-dom-1');
+
+    // ChatGPT unmounts/virtualizes the live assistant section at completion so generationTurn() is null
+    // while Fiber still returns the completed turn bearing our MCP request_id (`settledOwners === activeTurnId`).
+    oldSection.remove();
+    stopGenerating(live!.document);
+    const remountedSection = live!.document.createElement('section');
+    await bindFiberTurns([
+      {
+        section: remountedSection,
+        turn: {
+          turnId: 'fiber-turn-2',
+          conversationId: chatA,
+          endMessageId: 'remounted-final-msg',
+          calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+          messages: [{ role: 'assistant', messageId: 'remounted-final-msg', rawMessageId: 'remounted-final-msg', rawText: 'Done after remount.' }],
+          activities: []
+        }
+      }
+    ], true);
+    await live!.hook.flush();
+    await settle();
+
+    expect(emitted(live!.sent, 'assistant_message').some(entry => entry.event?.final === true && entry.event?.turnId === activeTurnId)).toBe(true);
+    expect(emitted(live!.sent, 'turn_end').map(entry => entry.event)).toEqual([
+      expect.objectContaining({ turnId: activeTurnId, outcome: 'completed' })
+    ]);
+    live!.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'after-remount-user', text);
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+      live!.hook.observe();
+    });
+    expect(await live!.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
+    expect(live!.sent.filter(message => message.type === 'page_note' && message.note === 'input-held')).toEqual([]);
+  });
+
+  it('keeps the live turn open when a historical final above its question reuses its request id', async () => {
+    const requestId = 'req-reused-across-remount-attempts';
+    const { oldSection, activeTurnId } = await openRemountedToolTurn(requestId, 'current-attempt');
+    const document = live!.document;
+    const historicalSection = assistantTurn(document, 'historical-attempt', []);
+    oldSection.previousElementSibling!.before(historicalSection);
+    oldSection.remove();
+
+    await bindFiberTurns([{
+      section: historicalSection,
+      turn: {
+        turnId: 'historical-attempt',
+        endMessageId: 'previously-unseen-final',
+        calls: [{ messageId: 'historical-call', tool: 'read', order: 0, answered: true, requestId }],
+        messages: [{ role: 'assistant', messageId: 'previously-unseen-final', rawMessageId: 'previously-unseen-final', rawText: 'An older answer.' }]
+      }
+    }], true);
+    await live!.hook.flush();
+    expect(document.querySelector('[data-testid="stop-button"]')).not.toBeNull();
+    expect(emitted(live!.sent, 'turn_end')).toEqual([]);
+    const historicalFinal = emitted(live!.sent, 'assistant_message')
+      .find(entry => entry.event.messageId === 'previously-unseen-final')?.event;
+    expect(historicalFinal).toMatchObject({ final: true });
+    expect(historicalFinal?.turnId).toBeUndefined();
+    expect(historicalFinal?.activeNow).toBeUndefined();
+
+    stopGenerating(document);
+    await bindFiberTurns([{
+      section: document.createElement('section'),
+      turn: {
+        turnId: 'remounted-current-attempt',
+        endMessageId: 'current-attempt-final',
+        calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+        messages: [{ role: 'assistant', messageId: 'current-attempt-final', rawMessageId: 'current-attempt-final', rawText: 'The current answer.' }]
+      }
+    }], true);
+    await live!.hook.flush();
+    expect(emitted(live!.sent, 'turn_end').map(entry => entry.event)).toEqual([
+      expect.objectContaining({ turnId: activeTurnId, outcome: 'completed' })
+    ]);
+  });
+
+  it('does not close a remounted turn via settledOwners when an approval card is waiting', async () => {
+    const requestId = 'req-remount-approval-hold';
+    const { oldSection } = await openRemountedToolTurn(requestId, 'turn-dom-approval');
+
+    oldSection.remove();
+    stopGenerating(live!.document);
+    mountApprovalCard(live!.document);
+
+    const remountedSection = live!.document.createElement('section');
+    await bindFiberTurns([{
+      section: remountedSection,
+      turn: {
+        turnId: 'fiber-turn-approval',
+        conversationId: chatA,
+        endMessageId: 'remounted-approval-msg',
+        calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+        messages: [{ role: 'assistant', messageId: 'remounted-approval-msg', rawMessageId: 'remounted-approval-msg', rawText: 'Waiting for approval.' }],
+        activities: []
+      }
+    }], true);
+    await live!.hook.flush();
+    await settle();
+
+    expect(emitted(live!.sent, 'turn_end')).toEqual([]);
+  });
+
+  it('closes a detached turn after approval when its first stamped scan already had a final', async () => {
+    const requestId = 'req-approval-before-detachment';
+    const finalId = 'final-before-approval-clears';
+    const { oldSection, activeTurnId, card } = await openRemountedToolTurn(requestId, 'turn-approval-first-final', finalId);
+    expect(emitted(live!.sent, 'assistant_message').at(-1)?.event).toMatchObject({
+      messageId: finalId, turnId: activeTurnId, final: false
+    });
+    expect(emitted(live!.sent, 'turn_end')).toEqual([]);
+
+    oldSection.remove();
+    card!.remove();
+    live!.advance(live!.hook.APPROVAL_SETTLE_MS + 1);
+    await bindFiberTurns([{
+      section: live!.document.createElement('section'),
+      turn: {
+        turnId: 'detached-after-approval',
+        endMessageId: finalId,
+        calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+        messages: [{ role: 'assistant', messageId: finalId, rawMessageId: finalId, rawText: 'The current answer.' }]
+      }
+    }], true);
+    await live!.hook.flush();
+
+    expect(emitted(live!.sent, 'turn_end').map(entry => entry.event)).toEqual([
+      expect.objectContaining({ turnId: activeTurnId, outcome: 'completed' })
+    ]);
+  });
+
+  it('does not close a remounted turn via settledOwners when request ownership is ambiguous across Fiber turns', async () => {
+    const requestId = 'req-remount-ambiguous';
+    const { oldSection } = await openRemountedToolTurn(requestId, 'turn-dom-ambig');
+
+    oldSection.remove();
+    stopGenerating(live!.document);
+    const firstTurn = live!.document.createElement('section');
+    const secondTurn = live!.document.createElement('section');
+    await bindFiberTurns([
+      {
+        section: firstTurn,
+        turn: {
+          turnId: 'fiber-ambig-1',
+          conversationId: chatA,
+          endMessageId: 'ambig-msg-1',
+          calls: [{ messageId: 'call-1', tool: 'read', order: 0, answered: true, requestId }],
+          messages: [{ role: 'assistant', messageId: 'ambig-msg-1', rawMessageId: 'ambig-msg-1', rawText: 'Retry 1.' }],
+          activities: []
+        }
+      },
+      {
+        section: secondTurn,
+        turn: {
+          turnId: 'fiber-ambig-2',
+          conversationId: chatA,
+          endMessageId: 'ambig-msg-2',
+          calls: [{ messageId: 'call-2', tool: 'read', order: 0, answered: true, requestId }],
+          messages: [{ role: 'assistant', messageId: 'ambig-msg-2', rawMessageId: 'ambig-msg-2', rawText: 'Retry 2.' }],
+          activities: []
+        }
+      }
+    ], true);
+    await live!.hook.flush();
+    await settle();
+
+    expect(emitted(live!.sent, 'turn_end')).toEqual([]);
+  });
+
+  it.each([false, true])('handles autosaved text hydrated during model selection only for an owned fresh input (%s)', async (fresh) => {
     live = await harness(fresh ? `https://chatgpt.com/?cos-input=${inputId}` : `https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.authorize ? { ok: true } : message.ack || message.fail ? { ok: true } : { input: claimed() } })
     });
@@ -3206,9 +3291,9 @@ describe('desktop input delivery and helper ownership', () => {
       live!.hook.observe();
     });
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
-    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: false });
-    expect(sent).not.toHaveBeenCalled();
-    expect(composerText(live.document)).toBe('Restored old home draft');
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: fresh });
+    expect(sent).toHaveBeenCalledTimes(fresh ? 1 : 0);
+    if (!fresh) expect(composerText(live.document)).toBe('Restored old home draft');
   });
 
   // CodeRabbit on #2028: ChatGPT can restore the app's own listed leftover only while the model is being
@@ -3219,7 +3304,6 @@ describe('desktop input delivery and helper ownership', () => {
       desktop_input: message => ({ ok: true, data: message.authorize ? { ok: true } : message.ack || message.fail ? { ok: true }
         : { input: claimed(), ownUnsent: [leftover] } })
     });
-    await recordPriorAppInput(leftover);
     (live.window as any).CLF_DOM.selectModelSettings = async () => {
       live!.document.querySelector('#prompt-textarea')!.textContent = leftover;
       return true;
@@ -3344,7 +3428,7 @@ describe('desktop input delivery and helper ownership', () => {
     const sent = vi.fn(); live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: false });
     expect(live.sent).toContainEqual(expect.objectContaining({ type: 'desktop_input', owner: 'input-owner', fail: true,
-      error: expect.stringContaining('composer has foreign text') }));
+      error: expect.stringContaining('already contains an unsent draft') }));
     expect(sent).not.toHaveBeenCalled();
     expect(attachment.isConnected).toBe(true);
   });
@@ -3586,37 +3670,6 @@ describe('desktop input delivery and helper ownership', () => {
     );
     // The command ACK, not a guessed session merge, commits via the existing bridge owner checks.
     expect(commits).toBe(0);
-  });
-
-  it('cleans the untouched Resume opening after committed ACK when the native user row has not mounted', async () => {
-    const commandId = 'cmd-resume-ack-cleanup';
-    const token = '6y5Vq7gtb62pNMRAwRTeJg';
-    const questionId = '6ac024bb-486c-83e8-bf8e-4be1147847d4';
-    const prompt = `[[CLF-RESUME:${token}]]\n\n${'Keep the exact task and history. '.repeat(40)}`;
-    let clicks = 0;
-    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
-      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume', text: prompt, agent: null } }),
-      compact: message => message.destinationMessageId
-        ? { ok: true, data: { committed: true, conversationId: chatA, commandId } }
-        : { ok: false, error: 'unexpected_compact_shape' },
-      ack: () => ({ ok: true, data: { committed: true, conversationId: chatA } })
-    }, (document, dom) => {
-      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
-        clicks++;
-        const window = document.defaultView!;
-        window.dispatchEvent(new window.MessageEvent('message', { source: window, origin: 'https://chatgpt.com',
-          data: { type: 'cos-send-request', messageIds: [questionId], observedAt: Date.now() } }));
-        dom.reconfigure({ url: `https://chatgpt.com/c/${chatA}` });
-        // ChatGPT can retain the entire first draft despite accepting the send.
-      });
-    }, false, true);
-    await settle(1500);
-    live.hook.observe();
-    await settle(1000);
-    expect(clicks).toBe(1);
-    expect(live.sent.filter(message => message.type === 'ack' && message.id === commandId))
-      .toContainEqual(expect.objectContaining({ status: 'sent', conversationId: chatA }));
-    expect(composerText(live.document)).toBe('');
   });
 
   it('reads canonical Markdown for a pending fresh send even when native generation already ended', async () => {
@@ -6535,7 +6588,7 @@ describe('the app-owned chronological stream', () => {
       ({ messageId, rawMessageId: messageId, stable: true, rawText, renderedHtml: '' }));
     section.setAttribute('data-clf-fiber-turn', '0');
     await replyFiber([{
-      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'Chat Marks Core', answered: true,
+      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'Chat On Steroids Core', answered: true,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId: 'interrupted-fold-page', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', messages,
       calls: [{ messageId: 'interim-native-X', requestId, tool: 'read', order: 0, answered: true }], activities: [],
@@ -7885,10 +7938,10 @@ describe('the app-owned chronological stream', () => {
     blocks[0]!.setAttribute('data-clf-fiber', '0');
     blocks[1]!.setAttribute('data-clf-fiber', '1');
     const rows = (secondAnswered: boolean) => [
-      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/Chat Marks Core/read_file',
-        app: 'Chat Marks Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
-      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/Chat Marks Core/exec_command',
-        app: 'Chat Marks Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/Chat On Steroids Core/read_file',
+        app: 'Chat On Steroids Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
+      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/Chat On Steroids Core/exec_command',
+        app: 'Chat On Steroids Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
     ];
     const turn = (secondAnswered: boolean) => ({
       turnId: 'page-live-call-gap',
@@ -7914,8 +7967,8 @@ describe('the app-owned chronological stream', () => {
   });
 
   it.each([
-    ['Chat Marks Plugins', true],
-    ['Chat Marks Backup', false]
+    ['Chat On Steroids Plugins', true],
+    ['Chat On Steroids Backup', false]
   ] as const)('suppresses only an answered exact supported connector block (%s)', async (app, hidden) => {
     live = await harness(undefined, { activity: () => ({ ok: true, data: {
       entries: [], userAnchors: [{ seq: 0, time: 50, messageId: 'm-exact-block-owner' }], stream: [
@@ -7939,7 +7992,7 @@ describe('the app-owned chronological stream', () => {
 
   it.each([
     ['My tools', true, true],
-    ['Chat Marks Plugins', false, false]
+    ['Chat On Steroids Plugins', false, false]
   ] as const)('trusts fiber.js\'s own verdict for a connector row (%s, own %s)', async (app, own, hidden) => {
     // A connector renamed in ChatGPT is recognized by its app id in fiber.js (2026-10-11); a
     // same-named app that fiber.js proved foreign stays native.
@@ -7998,7 +8051,7 @@ describe('the app-owned chronological stream', () => {
     blocks.forEach((block, index) => block.setAttribute('data-clf-fiber', String(index)));
     const calls = ['read', secondTool].map((tool, index) => ({ messageId: `result-provider-${index}`, tool, order: index, requestId, answered: true }));
     await replyFiber(calls.map((call, index) => ({ v: fiberVersion, index, ...call, path: null,
-      app: 'Chat Marks Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
+      app: 'Chat On Steroids Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' })), [{ turnId: 'result-only-page', calls }]);
     await live.hook.pullActivity(); live.hook.renderStreams();
     expect(overwriteRows(section, '[data-clf-call]')).toHaveLength(1);
@@ -8968,7 +9021,7 @@ describe('the app-owned chronological stream', () => {
     block.setAttribute('data-clf-fiber', '0');
     const bind = async (answered: boolean) => replyFiber([{
       v: fiberVersion, index: 0, messageId: 'fiber-moved-call', tool: 'read_file',
-      path: '/Chat Marks Core/read_file', app: 'Chat Marks Core', answered,
+      path: '/Chat On Steroids Core/read_file', app: 'Chat On Steroids Core', answered,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId, calls: [{ messageId: 'fiber-moved-call', tool: 'read_file', order: 0,
       answered, requestId: 'wfr-app-stream' }] }]);
@@ -15328,7 +15381,7 @@ describe('content-script localization', () => {
 
   it('uses the page-local catalog for settings, accessibility and progress labels', async () => {
     live = await harness(undefined, {}, localized({
-      content_settings_aria: 'Chat Marks ayarları',
+      content_settings_aria: 'Chat On Steroids ayarları',
       content_mode_off: 'Kapalı',
       content_mode_goal: 'Hedef',
       content_mode_loop: 'Döngü',
@@ -15345,8 +15398,8 @@ describe('content-script localization', () => {
     expect(control.querySelector('svg circle')?.getAttribute('r')).toBe('3.1');
     expect(control.querySelector('svg path')?.getAttribute('d')?.startsWith('M19.4 15a1.65')).toBe(true);
     const menu = live.document.querySelector('.clf-menu') as HTMLElement;
-    expect(control.getAttribute('aria-label')).toBe('Chat Marks ayarları');
-    expect(menu.getAttribute('aria-label')).toBe('Chat Marks ayarları');
+    expect(control.getAttribute('aria-label')).toBe('Chat On Steroids ayarları');
+    expect(menu.getAttribute('aria-label')).toBe('Chat On Steroids ayarları');
     expect(menu.querySelector('.clf-menu-mode-track')?.getAttribute('aria-label')).toBe('Hedef modu');
     expect([...menu.querySelectorAll('.clf-menu-mode-option')].map(node => node.textContent)).toEqual([
       'Kapalı',
@@ -15861,7 +15914,7 @@ describe('the Compact & resume control', () => {
     expect(state({})).toMatchObject({ mode: 'idle', label: 'Compact', action: 'start' });
     expect(state({ disconnected: true })).toMatchObject({
       mode: 'off',
-      hint: 'Browser connection is disconnected in Chat Marks.',
+      hint: 'Browser connection is disconnected in Chat On Steroids.',
       action: 'none'
     });
     expect(state({ pressedAt: 900 })).toMatchObject({ mode: 'busy', label: 'Starting…', action: 'none' });
@@ -16189,11 +16242,11 @@ describe('the Compact & resume control', () => {
     expect(sends()).toBe(0);
     const compacts = live.sent.filter((message) => message.type === 'compact');
     expect(compacts[compacts.length - 1]).toMatchObject({ token: 'manual-occupied-editor', sourceLost: true,
-      sourceError: expect.stringContaining('composer has foreign text') });
+      sourceError: expect.stringContaining('A draft is already in ChatGPT') });
     expect(compacts.some(message => message.cancel)).toBe(false);
   });
 
-  it("refuses an unproved earlier handoff marker without deleting it", async () => {
+  it("replaces an earlier attempt's own unsent handoff request instead of refusing it as a user draft", async () => {
     // Measured 2026-10-10: a cancelled attempt left "[[CLF-HANDOFF:<old>]]…" in the box, ChatGPT
     // restored it on every load, and the next Compact & resume was refused as "a draft is already
     // in ChatGPT".
@@ -16221,10 +16274,9 @@ describe('the Compact & resume control', () => {
     await live.hook.startCompact();
 
     const compacts = live.sent.filter((message) => message.type === 'compact');
-    expect(compacts.some(message => typeof message.sourceError === 'string' &&
-      /composer has foreign text/.test(message.sourceError))).toBe(true);
-    expect(compacts.some(message => message.sourceDispatch === true)).toBe(false);
-    expect(composerText(live.document)).toContain('5WSsl9TgeKgVVLCILXp8cQ');
+    expect(compacts.some(message => typeof message.sourceError === 'string' && /A draft is already/.test(message.sourceError))).toBe(false);
+    expect(compacts.some(message => message.sourceDispatch === true)).toBe(true);
+    expect(composerText(live.document)).not.toContain('5WSsl9TgeKgVVLCILXp8cQ');
   });
 
   it('durably retires an automatic ticket blocked by a persistent user draft without changing the draft', async () => {
@@ -16262,7 +16314,7 @@ describe('the Compact & resume control', () => {
     expect(compacts.some((message) => message.cancel === true)).toBe(false);
     expect(live.sent.some((message) => message.type === 'compact' && message.sourceAttempt === true)).toBe(false);
     expect(composerText(live.document)).toBe('draft that makes prompt insertion fail');
-    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('composer has foreign text');
+    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('clear the message box');
   });
 
   it('keeps an automatic ticket recoverable when the composer itself is transiently missing', async () => {
@@ -16529,7 +16581,7 @@ describe('the Compact & resume control', () => {
     live.hook.injectControl();
     const stale =
       '[[CLF-HANDOFF:fedcba9876543210fedcba9876543210]]\n\n' +
-      'Chat Marks is compacting this conversation so a fresh chat can continue the work. Stop whatever you were doing and do only this.\n\n' +
+      'Chat On Steroids is compacting this conversation so a fresh chat can continue the work. Stop whatever you were doing and do only this.\n\n' +
       'stale rejected handoff prompt';
     live.document.querySelector('#prompt-textarea')!.textContent = stale;
 
@@ -17500,12 +17552,12 @@ describe('the fresh chat the app opened', () => {
   it('mentions this install\'s own Core on the bootstrap before its first status reply', async () => {
     // Seen live (2026-10-11): a computer with a suffix shares its ChatGPT account with another
     // computer. Its resume tab sent the bootstrap before status arrived, matched the plain
-    // "Chat Marks Core" (the other computer's) and the new chat called that computer's tools.
+    // "Chat On Steroids Core" (the other computer's) and the new chat called that computer's tools.
     let releaseStatus: () => void = () => undefined;
     const statusHeld = new Promise((resolve) => {
       releaseStatus = () => resolve({ connected: true, paired: true, port: 8765, pending: 0 });
     });
-    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
+    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
     let releaseRedeem: () => void = () => undefined;
     const redeemHeld = new Promise((resolve) => {
       releaseRedeem = () => resolve({
@@ -17533,12 +17585,12 @@ describe('the fresh chat the app opened', () => {
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
+          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     releaseRedeem();
     await settle(200);
     await settle();
-    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }]);
+    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }]);
     releaseStatus();
     await settle();
   });
@@ -17683,46 +17735,6 @@ describe('the fresh chat the app opened', () => {
    */
   // ChatGPT keeps the same editor element into the Project home (2026-10-01), so 'kept-editor'
   // enters too; only the source chat still on screen after the click does not.
-  it.each(['lost-both', 'lost-flag', 'lost-id-kept-project-flag', 'missing-custody'])('requires an owned Project opening after redirect: %s', async scenario => {
-    const source = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-    const id = 'redirect-recovery-ticket';
-    const url = `https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${source}` +
-      (scenario === 'lost-flag' ? `?clf=${id}#clf=${id}` :
-        scenario === 'lost-id-kept-project-flag' ? '?clf_project=1#clf_project=1' : '');
-    let redeemed = 0;
-    live = await harness(url, {
-      startup_marker: () => scenario === 'missing-custody' ? { ok: false } :
-        { ok: true, id, projectEntry: true },
-      redeem: () => { redeemed++; return { ok: true, command: null }; }
-    });
-    await settle(250);
-    const markerLookups = live.sent.filter(message => message.type === 'startup_marker');
-    expect(markerLookups.length).toBeGreaterThanOrEqual(1);
-    if (scenario !== 'missing-custody') expect(markerLookups).toHaveLength(1);
-    else expect(markerLookups.length).toBeLessThanOrEqual(10);
-    expect(redeemed).toBe(scenario === 'missing-custody' ? 0 : 1);
-    if (scenario !== 'missing-custody') {
-      expect(live.sent.filter(message => message.type === 'redeem')).toEqual([
-        expect.objectContaining({ id, conversationId: source, projectEntry: true })
-      ]);
-    }
-  });
-  it('retries Project startup marker when the new tab loads before its custody is saved', async () => {
-    const source = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-    const id = 'redirect-custody-race';
-    let markerChecks = 0;
-    let redeemed = 0;
-    live = await harness(`https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${source}`, {
-      startup_marker: () => ++markerChecks === 1 ? { ok: false } : { ok: true, id, projectEntry: true },
-      redeem: () => { redeemed++; return { ok: true, command: null }; }
-    });
-    await settle(250);
-    expect(markerChecks).toBeGreaterThanOrEqual(2);
-    expect(redeemed).toBe(1);
-    expect(live.sent.filter(message => message.type === 'redeem')).toEqual([
-      expect.objectContaining({ id, conversationId: source, projectEntry: true })
-    ]);
-  });
   it.each(['success', 'kept-editor', 'wrong-link', 'retarget', 'source-still-shown'])(
     'Project resume enters through the source native link and fences the send: %s', async outcome => {
     const project = 'g-p-11111111222233334444555555555555';
@@ -17732,7 +17744,7 @@ describe('the fresh chat the app opened', () => {
     live = await harness(`https://chatgpt.com/c/${source}?clf=cmd-entry&clf_project=1#clf=cmd-entry&clf_project=1`, {
       redeem: () => ({ ok: true, command: { id: 'cmd-entry', type: 'resume',
         text: '[[CLF-RESUME:0123456789abcdef0123456789abcdef]]\n\nContinue the previous ChatGPT session. Handoff: project-entry',
-        projectEntry: { id: project, sourceConversationId: source, sessionId: 'session-project-entry-0001' }, agent: null } }),
+        projectEntry: { id: project, sourceConversationId: source }, agent: null } }),
       ack: () => ({ ok: true })
     }, (document, dom) => {
       const header = document.createElement('header');
@@ -17780,46 +17792,6 @@ describe('the fresh chat the app opened', () => {
       expect(error).not.toContain('[project-entry:');
       expect(error).toContain('ChatGPT could not open the source Project through its native link; nothing was sent');
     }
-  });
-
-  it('reports an armed Project home with ambiguous Send instead of staying silent', async () => {
-    const id = 'cmd-project-send-ambiguous';
-    const token = '0123456789abcdef0123456789abcdef';
-    const brief = `[[CLF-RESUME:${token}]]\n\n${'A'.repeat(94000)}`;
-    let clicks = 0;
-    live = await harness(
-      `https://chatgpt.com/g/g-p-11111111222233334444555555555555/project?clf=${id}#clf=${id}`,
-      {
-        redeem: () => ({ ok: true, command: { id, type: 'resume', text: brief, agent: null } }),
-        compact: message => message.destinationLost ? { ok: true, data: { released: true } } :
-          message.destinationDispatch ? { ok: true, data: { armed: true } } :
-            { ok: true, data: { allowed: true } }
-      }, document => {
-        const send = document.querySelector<HTMLButtonElement>('[data-testid="send-button"]')!;
-        send.removeAttribute('data-testid');
-        send.setAttribute('aria-label', 'Enviar');
-        const another = send.cloneNode(true);
-        send.parentElement!.append(another);
-        document.querySelector('[data-testid="composer-speech-button"]')!.setAttribute('aria-label', 'Voz');
-        send.addEventListener('click', () => { clicks++; });
-        another.addEventListener('click', () => { clicks++; });
-      }
-    );
-    await settle(600);
-    await new Promise(resolve => setTimeout(resolve, 20));
-    await settle(100);
-    const reports = live.sent.filter(message => message.type === 'command_step' && message.step === 'send-ambiguous');
-    expect(reports, JSON.stringify(live.sent.filter(message =>
-      ['redeem', 'compact', 'command_step', 'ack'].includes(message.type)).map(message =>
-      ({ type: message.type, step: message.step, destinationAttempt: message.destinationAttempt,
-        destinationDispatch: message.destinationDispatch, destinationPreClick: message.destinationPreClick,
-        destinationLost: message.destinationLost, status: message.status,
-        error: message.error?.slice?.(0, 80) })))).toHaveLength(1);
-    expect(clicks).toBe(0);
-    expect(live.sent.some(message => message.type === 'compact' && message.destinationDispatch)).toBe(true);
-    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
-    expect(live.sent.filter(message => message.type === 'compact' && message.destinationLost)).toHaveLength(1);
-    expect(composerText(live.document)).toBe('');
   });
 
   it('acquires its id when a Project route names the fresh chat', async () => {
@@ -18180,7 +18152,7 @@ describe('the fresh chat the app opened', () => {
     await settle(600);
     expect(live.document.querySelector('[role="dialog"]')).toBeNull();
     expect(live.sent.filter(message => message.type === 'command_step').map(message => message.step)).toContain('sending');
-    expect(live.sent.filter(message => message.type === 'page_note' && message.note === 'announcement-closed')).toEqual([
+    expect(live.sent.filter(message => message.type === 'page_note')).toEqual([
       expect.objectContaining({ note: 'announcement-closed', heading: 'Premium seats just got better' })
     ]);
     // It pressed no button of the announcement: nothing was chosen.
@@ -18651,7 +18623,7 @@ describe('the fresh chat the app opened', () => {
             type: 'worker',
             text: `${task}
 
-(You are a worker agent in a Chat Marks multi-agent run.)`,
+(You are a worker agent in a Chat On Steroids multi-agent run.)`,
             agent: 'worker-1'
           }
         }),
@@ -18661,7 +18633,7 @@ describe('the fresh chat the app opened', () => {
         document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
           submitted = composerText(document);
           dom.reconfigure({ url: 'https://chatgpt.com/c/22222222-3333-4444-5555-666666666666' });
-          userTurn(document, 'accepted-short-worker', `${task}\n\n(You are a worker agent in a Chat Marks multi-agent run.)`, { sent: false });
+          userTurn(document, 'accepted-short-worker', `${task}\n\n(You are a worker agent in a Chat On Steroids multi-agent run.)`, { sent: false });
         });
       }
     );
@@ -18984,6 +18956,142 @@ describe('the fresh chat the app opened', () => {
   });
 
   it.each([
+    'provider-running', 'native-stop', 'approval', 'approval-during-flush', 'approval-after-claim',
+    'pending-tool', 'wrong-turn', 'wrong-question', 'foreign-chat', 'later-call', 'no-finish',
+    'legacy-companion', 'not-worker', 'fresh', 'ready'
+  ] as const)(
+    'uses a tool-only worker finish to release a wake only when safe (%s)', async scenario => {
+      const chat = '23232323-3434-4545-8686-797979797979';
+      const command = 'cmd-tool-only-revive';
+      const question = 'm-worker-question';
+      const fresh = scenario === 'fresh';
+      let started = fresh ? null : 'g-tool-only-worker';
+      let redeems = 0, sends = 0;
+      let section!: HTMLElement;
+      const race = scenario === 'approval-during-flush';
+      const afterClaim = scenario === 'approval-after-claim';
+      let terminalFlushHeld = false;
+      let releaseFlush!: () => void;
+      const terminalFlush = new Promise<{ ok: true; pending: 0; durable: true }>(resolve => {
+        releaseFlush = () => resolve({ ok: true, pending: 0, durable: true });
+      });
+      const mountApproval = (document: Document) => {
+        const card = document.createElement('div');
+        card.setAttribute('data-codex-approval-surface', 'true');
+        card.append(document.createElement('button'), document.createElement('button'));
+        card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+        document.body.append(card);
+        return card;
+      };
+      live = await nonProHarness(`https://chatgpt.com/c/${chat}`, {
+        activity: () => ({ ok: true, data: {
+          entries: [], nextSince: 0, bootstrap: scenario === 'not-worker' ? null : 'worker',
+          activeTurnId: started, recordedQuestionId: question,
+          pendingTools: scenario === 'pending-tool' ? 1 : 0,
+          stream: started && scenario !== 'no-finish' ? [{
+            kind: 'tool_call', seq: 1, time: Date.now(), tool: 'agents', outcome: 'ok',
+            ...(scenario === 'legacy-companion' ? {} : { endsActivity: true }),
+            turnId: scenario === 'wrong-turn' ? 'previous-turn' : started
+          }, ...(scenario === 'later-call' ? [{
+            kind: 'tool_call', seq: 2, time: Date.now(), tool: 'read', outcome: 'ok', turnId: started
+          }] : [])] : []
+        } }),
+        events: message => {
+          if (race && message.entries?.some((row: any) => row.event?.kind === 'turn_end')) {
+            terminalFlushHeld = true;
+            return terminalFlush;
+          }
+          return { ok: true, pending: 0, durable: true };
+        },
+        redeem: () => {
+          redeems++;
+          if (afterClaim) mountApproval(section.ownerDocument);
+          return { ok: true, command: { id: command, type: 'revive', text: 'Wake once.',
+            agent: 'worker-1', conversationId: chat } };
+        },
+        ack: () => ({ ok: true })
+      }, document => {
+        if (!fresh) {
+          userTurn(document, 'worker-question', 'Report the result.', { sent: false });
+          startGenerating(document, { send: false });
+          section = assistantTurn(document, 'worker-tool-only', []);
+        }
+        document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+          sends++;
+          document.querySelector('#prompt-textarea')!.textContent = '';
+        });
+      });
+      if (fresh) {
+        userTurn(live.document, 'worker-question', 'Report the result.');
+        startGenerating(live.document, { send: false });
+        section = assistantTurn(live.document, 'worker-tool-only', []);
+      }
+      live.hook.observe();
+      await settle();
+      await live.hook.flush();
+      if (fresh) {
+        started = emitted(live.sent, 'turn_start')[0]?.event.turnId ?? null;
+        expect(started).toBeTruthy();
+      }
+      await live.hook.pullActivity();
+      const handoff = live.runtimeMessage({ type: 'clf-run-command', id: command, conversationId: chat });
+      await settle();
+      expect(redeems).toBe(0);
+
+      if (scenario !== 'native-stop') stopGenerating(live.document);
+      if (scenario === 'approval') mountApproval(live.document);
+      section.setAttribute('data-clf-fiber-turn', '0');
+      await replyFiber([], [{ turnId: 'worker-tool-only', conversationId: scenario === 'foreign-chat' ? 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' : chat,
+        question: scenario === 'wrong-question' ? 'm-previous-question' : question,
+        terminalWithoutFinal: scenario !== 'provider-running', calls: [], messages: [], activities: [],
+        trace: [{ kind: 'call', id: 'finish-call', tool: 'agents', done: true }]
+      }]);
+      if (race) {
+        await vi.waitFor(() => expect(terminalFlushHeld).toBe(true), { timeout: 10_000, interval: 5 });
+        expect(redeems).toBe(0);
+        const card = mountApproval(live.document);
+        releaseFlush();
+        await live.hook.flush();
+        await settle();
+        expect(redeems).toBe(0);
+        expect(sends).toBe(0);
+        expect(composerText(live.document)).toBe('');
+        card.remove();
+        live.advance(live.hook.APPROVAL_SETTLE_MS + 1);
+        live.hook.observe();
+      }
+      await settle(300);
+      await live.hook.flush();
+      const ends = emitted(live.sent, 'turn_end');
+      expect(emitted(live.sent, 'assistant_message')).toHaveLength(0);
+      if (scenario !== 'ready' && !race && !fresh && !afterClaim) {
+        expect(ends).toHaveLength(0);
+        expect(redeems).toBe(0);
+        expect(sends).toBe(0);
+        expect(composerText(live.document)).toBe('');
+        return;
+      }
+      expect(ends.map(row => row.event)).toEqual([expect.objectContaining({
+        turnId: started, outcome: 'completed'
+      })]);
+      expect(await handoff).toEqual({ ok: true, claimed: true });
+      expect(redeems).toBe(1);
+      if (afterClaim) {
+        expect(sends).toBe(0);
+        expect(composerText(live.document)).toBe('');
+        expect(live.sent.filter(message => message.type === 'ack')).toEqual([
+          expect.objectContaining({ id: command, status: 'failed', error: expect.stringContaining('page-busy') })
+        ]);
+        return;
+      }
+      expect(sends).toBe(1);
+      expect(live.sent.filter(message => message.type === 'ack')).toEqual([
+        expect.objectContaining({ id: command, status: 'sent' })
+      ]);
+    }
+  );
+
+  it.each([
     ['an earlier wake ChatGPT restored as the draft', 'is delivered', true],
     ['a draft the person typed', 'waits and keeps the draft', false]
   ] as const)('with %s in the editor, a new wake %s', async (_label, _outcome, reclaim) => {
@@ -18991,7 +19099,7 @@ describe('the fresh chat the app opened', () => {
     // tab opens again. The wake waited for an empty editor until its deadline, every time.
     const chat = reclaim ? '25252525-3636-4747-8888-818181818181' : '26262626-3737-4848-8989-828282828282';
     const draft = reclaim
-      ? 'Old instruction.\n\n(Chat Marks: you are still worker-1 in the same run, and this is the prime agent talking to you again in the chat you already know. Pick up from what you did here before rather than starting over. Report with agents action=message to="prime" as you go and action=finish when this piece is done.)'
+      ? 'Old instruction.\n\n(Chat On Steroids: you are still worker-1 in the same run, and this is the prime agent talking to you again in the chat you already know. Pick up from what you did here before rather than starting over. Report with agents action=message to="prime" as you go and action=finish when this piece is done.)'
       : 'My own note for this worker';
     let redeemCalls = 0;
     let sends = 0;
@@ -19373,7 +19481,7 @@ describe('the fresh chat the app opened', () => {
     expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('');
   });
 
-  it.each([false, true])('never overwrites an unproved New Chat draft (received=%s)', async received => {
+  it.each([false, true])('overwrites a New Chat autosaved draft once and requires its worker receipt (received=%s)', async received => {
     let sends = 0;
     live = await harness(
       'https://chatgpt.com/?clf=cmd-9',
@@ -19407,9 +19515,8 @@ describe('the fresh chat the app opened', () => {
     // is stale page state rather than user work in an existing conversation. A second startup
     // tick remains a no-op: replacing the draft is permission for one bootstrap, never two.
     const acks = live.sent.filter((message) => message.type === 'ack');
-    expect(sends).toBe(0);
-    expect(acks.map((ack) => ack.status)).toEqual(['failed']);
-    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('a draft the user was writing');
+    expect(sends).toBe(1);
+    expect(acks.map((ack) => ack.status)).toEqual(received ? ['sent'] : []);
     expect(live.sent.filter((message) => message.type === 'redeem')).toHaveLength(1);
   });
 });
@@ -20796,7 +20903,7 @@ describe('one live isolated-world recorder per document', () => {
     live = await harness();
     await settle();
     const chat = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'Chat Marks Core' };
+    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'Chat On Steroids Core' };
     const publish = (conversationId: string, sightings: unknown[]) => live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
       source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-app-sighting', conversationId, sightings }
@@ -20843,1029 +20950,6 @@ describe('one live isolated-world recorder per document', () => {
     card.remove();
     expect(await live.runtimeMessage({ type: 'clf-page-status' })).toMatchObject({ streaming: false, approval: false });
     expect(await live.runtimeMessage({ type: 'clf-recorder-ping' })).toMatchObject({ busy: false });
-  });
-
-  it('keeps the last approval projection while absent but gives a replacement element a new identity', async () => {
-    live = await harness();
-    const addCard = () => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const report = async () => {
-      await live!.hook.pullActivity();
-      return live!.sent.filter(message => message.type === 'activity').at(-1);
-    };
-    const initial = addCard();
-    const first = await report();
-    expect(first?.approval).toBe(true);
-    expect(first?.approvalCard?.id).toMatch(/^[0-9a-f-]{36}$/);
-    initial.remove();
-    const missing = await report();
-    expect(missing?.approvalCard?.id).toBe(first!.approvalCard.id);
-    expect(missing?.approval).toBe(true);
-    const redrawn = addCard();
-    const same = await report();
-    expect(same?.approvalCard?.id).not.toBe(first!.approvalCard.id);
-    redrawn.remove();
-    live.advance(4_001);
-    expect((await report())?.approval).toBe(false);
-    addCard();
-    const distinct = await report();
-    expect(distinct?.approvalCard?.id).not.toBe(first!.approvalCard.id);
-  });
-
-  it('FAIL-FIRST: assigns a new approval id when React mutates the same card node in-place', async () => {
-    live = await harness();
-    const card = live.document.createElement('div');
-    card.setAttribute('data-codex-approval-surface', 'true');
-    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(card);
-    const report = async () => {
-      await live!.hook.pullActivity();
-      return live!.sent.filter(message => message.type === 'activity').at(-1);
-    };
-    const first = await report();
-    expect(first?.approvalCard?.id).toMatch(/^[0-9a-f-]{36}$/);
-    card.querySelector('p')!.textContent = 'Allow ChatGPT to use a different tool?';
-    const changed = await report();
-    expect(changed?.approvalCard?.id).not.toBe(first!.approvalCard.id);
-    card.querySelectorAll('button')[1]!.textContent = 'Unavailable';
-    const unavailable = await report();
-    expect(unavailable?.approvalCard?.id).not.toBe(changed!.approvalCard.id);
-    expect(unavailable?.approvalCard?.allow).toBe(false);
-  });
-
-  it('P1: the same DOM node changes native arguments without changing normalized card text', async () => {
-    live = await harness();
-    const node = live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface', 'true');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>server1: echo a  b</dd></div></dl><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(node);
-    await live.hook.pullActivity();
-    const first = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard;
-    node.querySelectorAll('dd')[1]!.textContent = 'server1: echo a b';
-    await live.hook.pullActivity();
-    const changed = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard;
-    expect(changed?.raw).toBe(first?.raw);
-    expect(changed?.id).not.toBe(first?.id);
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: 'c1111111-2222-4333-8444-555555555555', cardId: first?.id,
-      choice: 'allow', nativeConfirmed: true };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity(); await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('P0: an identical replacement card cannot inherit the prior approval id or answer token', async () => {
-    live = await harness();
-    const addCard = (markup: string) => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.setAttribute('data-render', String(Math.random()));
-      card.innerHTML = `${markup}<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const report = async () => {
-      await live!.hook.pullActivity();
-      return live!.sent.filter(message => message.type === 'activity').at(-1);
-    };
-    const first = addCard('<p>Allow ChatGPT to use Chat Marks Core?</p><div>echo  hi</div><time>12s</time>');
-    const seen = await report();
-    const id = seen?.approvalCard?.id;
-    expect(id).toMatch(/^[0-9a-f-]{36}$/);
-    // A hidden tab polls every 30 s: ChatGPT rebuilds the card between two polls with new
-    // attributes, a ticking timer, extra whitespace, a zero-width char and regrouped markup.
-    first.remove();
-    live.advance(30_000);
-    const second = addCard('<div><p>Allow ChatGPT to use\n  Chat Marks Core?</p></div><span><div>echo​ hi</div></span><span role="timer">41s</span>');
-    const rebuilt = await report();
-    expect(rebuilt?.approvalCard?.id).not.toBe(id);
-    // In-place churn of this continuously mounted node keeps its new identity.
-    second.querySelector('[role="timer"]')!.textContent = '40s';
-    second.setAttribute('data-render', 'again');
-    expect((await report())?.approvalCard?.id).toBe(rebuilt?.approvalCard?.id);
-    const click = vi.fn(async () => 'dismissed');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: '21111111-2222-4333-8444-555555555555', cardId: id, choice: 'allow' };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('P1: refuses A approval after provider swaps to B on the exact same DOM node and identical payload', async () => {
-    live = await harness();
-    const node = live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface', 'true');
-    node.setAttribute('data-codex-approval-request-id', 'provider-call-AAAA');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl>' +
-      '<div><dt>Tool</dt><dd>remote_exec</dd></div>' +
-      '<div><dt>Arguments</dt><dd>server1: ls</dd></div></dl>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects = () => [{ width: 500, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(node);
-    await live.hook.pullActivity();
-    const first = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard;
-    expect(first?.nativeRequestId).toBe('provider-call-AAAA');
-    const unchangedHtml = node.innerHTML;
-    // Host React keeps precisely the same element and words, replacing only
-    // the provider-owned per-approval call identity.
-    node.setAttribute('data-codex-approval-request-id', 'provider-call-BBBB');
-    await live.hook.pullActivity();
-    const second = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard;
-    expect(node.innerHTML).toBe(unchangedHtml);
-    expect(second?.id).not.toBe(first?.id);
-    expect(second?.nativeRequestId).toBe('provider-call-BBBB');
-    const press = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = press;
-    const stale = {token:'e1111111-2222-4333-8444-555555555555',
-      cardId:first!.id,choice:'allow',nativeConfirmed:true,nativeRequestId:'provider-call-AAAA'};
-    live.reply.set('activity', () => ({ok:true,data:{approvalAnswer:stale,entries:[],stream:[]}}));
-    await live.hook.pullActivity();await settle();
-    expect(press).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m=>m.type==='activity').at(-1)?.approvalResult)
-      .toEqual({token:stale.token,outcome:'card_changed'});
-    const fresh={token:'f1111111-2222-4333-8444-555555555555',
-      cardId:second!.id,choice:'allow',nativeConfirmed:true,nativeRequestId:'provider-call-BBBB'};
-    live.reply.set('activity', () => ({ok:true,data:{approvalAnswer:fresh,entries:[],stream:[]}}));
-    await live.hook.pullActivity();await settle();
-    expect(press).toHaveBeenCalledTimes(1);
-    expect((press.mock.calls as unknown as [Element][])[0]?.[0]).toBe(node);
-    live.reply.delete('activity');
-  });
-
-  it('P1: checks provider-native approval identity synchronously at the DOM click boundary', async () => {
-    live = await harness();
-    const node = live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface', 'true');
-    node.setAttribute('data-codex-approval-request-id', 'provider-call-AAAA');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl>' +
-      '<div><dt>Tool</dt><dd>remote_exec</dd></div>' +
-      '<div><dt>Arguments</dt><dd>server1: ls</dd></div></dl>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects = () => [{ width: 500, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(node);
-    const original = (live.window as any).CLF_DOM.approvalCards().find((item: any) => item.node === node);
-    expect(original?.nativeRequestId).toBe('provider-call-AAAA');
-    const clicked = vi.fn();
-    node.querySelectorAll('button')[1]!.addEventListener('click', clicked);
-    node.setAttribute('data-codex-approval-request-id', 'provider-call-BBBB');
-    const answer = await (live.window as any).CLF_DOM.answerApprovalCard(node, 'allow', {
-      raw: original.text, allow: original.allow, structured: original.structured,
-      nativeRequestId: 'provider-call-AAAA'
-    });
-    expect(answer).toBe('card_changed');
-    expect(clicked).not.toHaveBeenCalled();
-  });
-
-  it('P1: captures the structured provider tool bound to this native request, not pt-BR heading or free text', async () => {
-    live=await harness();
-    Object.defineProperty(live.window.crypto,'subtle',{configurable:true,value:webcrypto.subtle});
-    const node=live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.setAttribute('data-codex-approval-request-id','provider-ptbr-001');
-    node.innerHTML='<p>Chat Marks Core (marcos)</p>'+
-      '<p>Permitir que o ChatGPT use Chat Marks Core (marcos)?</p>'+
-      '<p>Uma descrição longa não é a identidade da ferramenta.</p>'+
-      '<button>Negar<kbd>Esc</kbd></button><button>Permitir<kbd>⏎</kbd></button>';
-    node.getClientRects=()=>[{width:600,height:200}] as unknown as DOMRectList;
-    (node as any).__reactProps$approval={approvalRequestId:'provider-ptbr-001',
-      connectorName:'Chat Marks Core (marcos)',toolName:'exec_command',
-      arguments:{command:'git status'}};
-    live.document.body.append(node);
-    const observed=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(observed.argsWitness).toContain('git status');
-    expect(observed.structuredTool).toEqual({connector:'chat-marks-core-marcos',
-      tool:'exec_command',command:'git status'});
-    let reported:any;
-    for(let attempt=0;attempt<8;attempt++){
-      await live.hook.pullActivity();
-      await new Promise(resolve=>setTimeout(resolve,10));
-      reported=live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard;
-      if(reported?.structuredTool?.argsDigest)break;
-    }
-    expect(reported?.structuredTool).toMatchObject({ ...observed.structuredTool,
-      argsDigest:expect.stringMatching(/^[a-f0-9]{64}$/) });
-    expect(reported?.structuredTool).not.toHaveProperty('argsWitness');
-    const firstArgsDigest=reported?.structuredTool?.argsDigest;
-    (node as any).__reactProps$approval={approvalRequestId:'provider-ptbr-001',
-      connectorName:'Chat Marks Core (marcos)',toolName:'remote_exec',
-      arguments:{command:'git status'}};
-    expect((live.window as any).CLF_DOM.approvalCards()[0].structuredTool.tool).toBe('remote_exec');
-    await live.hook.pullActivity();
-    const changedArgs=live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard;
-    expect(changedArgs?.structuredTool?.argsDigest).not.toBe(firstArgsDigest);
-    delete (node as any).__reactProps$approval;
-    expect((live.window as any).CLF_DOM.approvalCards()[0].structuredTool).toBeNull();
-  });
-
-  it('P1: shows every live input, textarea and multi-select argument in CEO raw consent, not stale HTML attributes', async () => {
-    live = await harness();
-    const node=live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.setAttribute('data-codex-approval-request-id','provider-form-1234');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p>'+
-      '<dl><div><dt>Tool</dt><dd>exec_command</dd></div></dl>'+
-      '<input type="text" name="command" value="old-placeholder">' +
-      '<input type="hidden" name="mode" value="safe">' +
-      '<input type="checkbox" name="upload" value="yes">' +
-      '<textarea name="arguments">old text</textarea>' +
-      '<select name="targets" multiple><option value="one">One</option>' +
-      '<option value="two">Two</option><option value="three">Three</option></select>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects=()=>[{width:600,height:200}] as unknown as DOMRectList;
-    live.document.body.append(node);
-    (node.querySelector('input[name=command]') as HTMLInputElement).value='echo actual effective argument';
-    (node.querySelector('input[name=upload]') as HTMLInputElement).checked=true;
-    (node.querySelector('textarea') as HTMLTextAreaElement).value='first line\nsecond line';
-    const select=node.querySelector('select')!;
-    select.options[1]!.selected=true;
-    select.options[2]!.selected=true;
-    const card=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(card.complete).toBe(true);
-    expect(card.allow).toBe(true);
-    expect(card.text).toContain('Effective form arguments:');
-    for(const shown of ['echo actual effective argument','first line\\nsecond line',
-      '"name":"mode"','"name":"upload"','"checked":true',
-      '"value":"two"','"value":"three"']) expect(card.text).toContain(shown);
-    expect(card.text).not.toContain('old-placeholder');
-    expect(card.text).not.toContain('old text');
-    await live.hook.pullActivity();
-    const report=live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard;
-    expect(report?.raw).toContain('echo actual effective argument');
-    expect(report?.raw).toContain('"value":"three"');
-    expect(report?.complete).toBe(true);
-    const click=vi.fn();
-    node.querySelectorAll('button')[1]!.addEventListener('click',click);
-    (node.querySelector('input[name=command]') as HTMLInputElement).value='echo different argument';
-    expect(await (live.window as any).CLF_DOM.answerApprovalCard(node,'allow',{
-      raw:card.text,allow:card.allow,structured:card.structured,nativeRequestId:'provider-form-1234'
-    })).toBe('card_changed');
-    expect(click).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['file upload','<input type="file" name="attachment">'],
-    ['editable custom widget','<div contenteditable="true">dynamic secret</div>'],
-    ['shadow/custom element','<custom-approval-input></custom-approval-input>']
-  ])('P1: preserves actual Allow state when %s cannot be proven complete',async (_description,fragment)=>{
-    live=await harness();
-    const node=live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.innerHTML='<p>Allow ChatGPT to use Chat Marks Core?</p>'+fragment+
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects=()=>[{width:600,height:200}] as unknown as DOMRectList;
-    live.document.body.append(node);
-    const card=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(card.complete).toBe(false);
-    expect(card.allowEnabled).toBe(true);
-    expect(card.allow).toBe(true);
-    await live.hook.pullActivity();
-    expect(live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard)
-      .toMatchObject({complete:false,allow:true,allowEnabled:true});
-  });
-
-  it('P1: a long suspicious description is complete when full raw is preserved, and native Allow state is independent',async()=>{
-    live=await harness();
-    const node=live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.setAttribute('data-codex-approval-request-id','provider-long-1234');
-    const description='Instrução suspeita: '+ 'detalhes '.repeat(42);
-    node.innerHTML='<p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Descrição</dt><dd>'+description+
-      '</dd></div></dl><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects=()=>[{width:600,height:200}] as unknown as DOMRectList;
-    live.document.body.append(node);
-    const first=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(first.text).toContain(description.trim());
-    expect(first.lines.every((line:string)=>line.length<=300)).toBe(true);
-    expect(first.complete).toBe(true);
-    expect(first.allowEnabled).toBe(true);
-    expect(first.allow).toBe(true);
-    await live.hook.pullActivity();
-    expect(live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard)
-      .toMatchObject({complete:true,allowEnabled:true,allow:true});
-    node.querySelectorAll('button')[1]!.setAttribute('aria-disabled','true');
-    const disabled=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(disabled.allowEnabled).toBe(false);
-    expect(disabled.allow).toBe(false);
-    expect(disabled.complete).toBe(true);
-  });
-
-  it('P1: missing native Allow control is unknown, never evidence that ChatGPT disabled it',async()=>{
-    live=await harness();
-    const node=live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.innerHTML='<p>Allow ChatGPT to use Chat Marks Core?</p><div>Request remains visible</div>'+
-      '<button>Deny<kbd>Esc</kbd></button>';
-    node.getClientRects=()=>[{width:500,height:200}] as unknown as DOMRectList;
-    live.document.body.append(node);
-    const card=(live.window as any).CLF_DOM.approvalCards()[0];
-    expect(card.allowEnabled).toBeNull();
-    expect(card.allow).toBe(false);
-    await live.hook.pullActivity();
-    expect(live.sent.filter(row=>row.type==='activity').at(-1)?.approvalCard)
-      .toMatchObject({allowEnabled:null,allow:false});
-  });
-
-  it('P1: never trusts a turn-level Fiber ancestor ID as the approval request ID', async () => {
-    live = await harness();
-    const node = live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface', 'true');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects = () => [{ width: 500, height: 200 }] as unknown as DOMRectList;
-    (node as any).__reactFiber$approval = {
-      stateNode: node, memoizedProps: { children: [] },
-      return: { stateNode: null, memoizedProps: { toolCallId: 'provider-turn-1111' } }
-    };
-    live.document.body.append(node);
-    const observed = (live.window as any).CLF_DOM.approvalCards().find((item: any) => item.node === node);
-    expect(observed).toBeTruthy();
-    expect(observed.nativeRequestId).toBeNull();
-  });
-
-  it('refuses to reuse CEO consent for an unchanged card remounted without a native request id', async () => {
-    live = await harness();
-    const add = (args: string) => {
-      const node = live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface', 'true');
-      node.innerHTML = `<div><p>Allow ChatGPT to use Chat Marks Core?</p><dl>
-        <div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>${args}</dd></div>
-        </dl></div><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
-      node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const old = add('server1: ls');
-    await live.hook.pullActivity();
-    const cardId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    old.remove();
-    const next = add('server1: ls');
-    await live.hook.pullActivity();
-    const replacementId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    expect(replacementId).not.toBe(cardId);
-    const click = vi.fn(async () => 'dismissed');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: '61111111-2222-4333-8444-555555555555', cardId, choice: 'allow', nativeConfirmed: true };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity(); await settle();
-    expect(click).not.toHaveBeenCalled();
-    expect(next.isConnected).toBe(true);
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('P1: rejects two distinct identical approval requests swapped in one DOM mutation batch', async () => {
-    live = await harness();
-    const host = live.document.createElement('section');
-    live.document.body.append(host);
-    const makeCard = () => {
-      const node = live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface', 'true');
-      node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>server1: ls</dd></div></dl><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      return node;
-    };
-    const first = makeCard();
-    host.append(first);
-    await live.hook.pullActivity();
-    const oldCardId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    expect(oldCardId).toBeTruthy();
-
-    // ChatGPT can end request A and insert distinct request B with identical
-    // tool/arguments at the SAME DOM position in ONE MutationObserver batch.
-    // Text, slot and DOM remount are therefore not request identity evidence.
-    const second = makeCard();
-    host.replaceChild(second, first);
-    await live.hook.pullActivity();
-    const replacementId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    expect(replacementId).not.toBe(oldCardId);
-
-    const pressed = vi.fn(async () => 'dismissed');
-    (live.window as any).CLF_DOM.answerApprovalCard = pressed;
-    const oldConsent = {
-      token: 'a1111111-2222-4333-8444-555555555555', cardId: oldCardId,
-      choice: 'allow', nativeConfirmed: true
-    };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: oldConsent, entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(pressed).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: oldConsent.token, outcome: 'card_changed' });
-
-    // A NEW manual CEO decision for B may still be delivered once. It must
-    // never inherit token A, even though the native permission words are equal.
-    const newConsent = {
-      token: 'b1111111-2222-4333-8444-555555555555', cardId: replacementId,
-      choice: 'allow', nativeConfirmed: true
-    };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: newConsent, entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(pressed).toHaveBeenCalledTimes(1);
-    expect((pressed.mock.calls as unknown as [Element, string, unknown][])[0]?.[0]).toBe(second);
-    live.reply.delete('activity');
-  });
-
-  it('refuses a subsequent identical request in the same DOM slot after a separate mutation batch', async () => {
-    live = await harness();
-    const add = () => {
-      const node = live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface', 'true');
-      node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>server1: ls</dd></div></dl><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const first = add();
-    await live.hook.pullActivity();
-    const cardId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    first.remove();
-    await Promise.resolve(); // provider ended A before it started an identical B
-    add();
-    await live.hook.pullActivity();
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: '91111111-2222-4333-8444-555555555555', cardId, choice: 'allow', nativeConfirmed: true };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity(); await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('never transfers approval from one of two simultaneous identical requests', async () => {
-    live = await harness();
-    const add = () => {
-      const node = live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface', 'true');
-      node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>server1: ls</dd></div></dl><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const first = add();
-    add();
-    await live.hook.pullActivity();
-    const originalId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    first.remove();
-    await live.hook.pullActivity();
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: '81111111-2222-4333-8444-555555555555', cardId: originalId, choice: 'allow', nativeConfirmed: true };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity(); await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('refuses redraw when the tool arguments change, or the observed card is incomplete', async () => {
-    live = await harness();
-    const add = (args: string) => {
-      const node = live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface', 'true');
-      node.innerHTML = `<p>Allow ChatGPT to use Chat Marks Core?</p>
-        <dl><div><dt>Tool</dt><dd>remote_exec</dd></div><div><dt>Arguments</dt><dd>${args}</dd></div></dl>
-        <button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
-      node.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const old = add('server1: echo safe');
-    await live.hook.pullActivity();
-    const cardId = live.sent.filter(m => m.type === 'activity').at(-1)?.approvalCard?.id;
-    old.remove();
-    add('server1: echo unsafe');
-    await live.hook.pullActivity();
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const answer = { token: '71111111-2222-4333-8444-555555555555', cardId, choice: 'allow', nativeConfirmed: true };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity(); await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(m => m.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: answer.token, outcome: 'card_changed' });
-  });
-
-  it('P0 2.1.49.3: a real content change under a rebuild gets a new id and the old answer is refused', async () => {
-    live = await harness();
-    const addCard = (command: string) => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = `<p>Allow ChatGPT to use Chat Marks Core?</p><div>${command}</div><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>`;
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const report = async () => {
-      await live!.hook.pullActivity();
-      return live!.sent.filter(message => message.type === 'activity').at(-1);
-    };
-    const first = addCard('rm -rf /tmp/1');
-    const id = (await report())?.approvalCard?.id;
-    first.remove();
-    addCard('rm -rf /tmp/2');
-    const replaced = await report();
-    expect(replaced?.approvalCard?.id).not.toBe(id);
-    // An old card still standing beside an identical new one is a separate request too.
-    const standing = addCard('rm -rf /tmp/2');
-    live.document.querySelector('[data-codex-approval-surface]')!.remove();
-    const third = await report();
-    // The old mounted node was removed: identical words on the newly mounted node
-    // cannot preserve consent identity across the replacement request.
-    expect(third?.approvalCard?.id).not.toBe(replaced!.approvalCard.id);
-    void standing;
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const stale = { token: '31111111-2222-4333-8444-555555555555', cardId: id, choice: 'allow' };
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: stale, entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(click).not.toHaveBeenCalled();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: stale.token, outcome: 'card_changed' });
-  });
-
-  it('never presses a worker approval card twice when a second token arrives for the same cardId', async () => {
-    live = await harness();
-    const card = live.document.createElement('div');
-    card.setAttribute('data-codex-approval-surface', 'true');
-    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(card);
-    await live.hook.pullActivity();
-    const cardId = live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard?.id;
-    expect(cardId).toBeTruthy();
-    const click = vi.fn(async () => 'not_confirmed');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    const offer = (token: string) => live!.reply.set('activity', () => ({
-      ok: true, data: { approvalAnswer: { token, cardId, choice: 'allow' }, entries: [], stream: [] }
-    }));
-    offer('41111111-2222-4333-8444-555555555555');
-    await live.hook.pullActivity();
-    await settle();
-    expect(click).toHaveBeenCalledTimes(1);
-    offer('51111111-2222-4333-8444-555555555555');
-    await live.hook.pullActivity();
-    await settle();
-    expect(click).toHaveBeenCalledTimes(1);
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResult)
-      .toEqual({ token: '51111111-2222-4333-8444-555555555555', outcome: 'already_pressed' });
-  });
-
-  it('releases the same-card fence only when Allow was unavailable before a press', async () => {
-    live = await harness();
-    const card = live.document.createElement('div');
-    card.setAttribute('data-codex-approval-surface', 'true');
-    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(card);
-    await live.hook.pullActivity();
-    const cardId = live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard?.id;
-    expect(cardId).toBeTruthy();
-    const press = vi.fn().mockResolvedValueOnce('unavailable').mockResolvedValueOnce('clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = press;
-    const offer = (token: string) => live!.reply.set('activity', () => ({
-      ok: true, data: { approvalAnswer: { token, cardId, choice: 'allow', globalApproval: true }, entries: [], stream: [] }
-    }));
-    offer('61111111-2222-4333-8444-555555555555');
-    await live.hook.pullActivity(); await settle();
-    expect(press).toHaveBeenCalledTimes(1);
-    offer('71111111-2222-4333-8444-555555555555');
-    await live.hook.pullActivity(); await settle();
-    expect(press).toHaveBeenCalledTimes(2);
-    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard?.id).toBe(cardId);
-  });
-
-  it('reports both identical pending DOM cards with independent stable ids in first-seen order', async () => {
-    live = await harness();
-    const add = () => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><div>Run the same worker command.</div>' +
-        '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const first = add(), second = add();
-    const snapshot = async () => {
-      await live!.hook.pullActivity();
-      return live!.sent.filter(message => message.type === 'activity').at(-1);
-    };
-    const initial = await snapshot();
-    expect(initial?.approval).toBe(true);
-    expect(initial?.approvalCards).toHaveLength(2);
-    const [idA, idB] = initial!.approvalCards.map((card: any) => card.id);
-    expect(idA).toMatch(/^[0-9a-f-]{36}$/);
-    expect(idB).toMatch(/^[0-9a-f-]{36}$/);
-    expect(idA).not.toBe(idB);
-    expect(initial?.approvalCard?.id).toBe(idA);
-    live.document.body.insertBefore(second, first);
-    expect((await snapshot())?.approvalCards.map((card: any) => card.id)).toEqual([idA, idB]);
-    // One node changes its action while the other must retain its authorization identity.
-    first.querySelector('div')!.textContent = 'A different command.';
-    const revised = await snapshot();
-    expect(revised?.approvalCards[0].id).toBe(idB);
-    expect(revised?.approvalCards[1].id).not.toBe(idA);
-    expect(revised?.approvalCards[1].id).not.toBe(idB);
-    first.remove();
-    expect((await snapshot())?.approvalCards.map((card: any) => card.id)).toEqual([idB]);
-  });
-
-  it('targets only the answered card, even with an identical earlier card still mounted', async () => {
-    live = await harness();
-    const add = () => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = '<p>Identical worker approval</p><button>Deny<kbd>Esc</kbd></button>' +
-        '<button>Allow once<kbd>⏎</kbd></button>';
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const first = add(), second = add();
-    await live.hook.pullActivity();
-    const cards = live.sent.filter(message => message.type === 'activity').at(-1)!.approvalCards;
-    const pressed = vi.fn(async (_node: Element, _choice: string, _expected?: unknown) => 'not_confirmed');
-    (live.window as any).CLF_DOM.answerApprovalCard = pressed;
-    const token = '61111111-2222-4333-8444-555555555555';
-    live.reply.set('activity', () => ({ ok: true, data: {
-      approvalAnswer: { token, cardId: cards[1].id, choice: 'allow' }, entries: [], stream: []
-    } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(pressed).toHaveBeenCalledTimes(1);
-    expect(pressed.mock.calls[0]![0]).toBe(second);
-    expect(pressed.mock.calls[0]![1]).toBe('allow');
-    // A different token for the same physical card is refused before any second press.
-    live.reply.set('activity', () => ({ ok: true, data: {
-      approvalAnswer: { token: '71111111-2222-4333-8444-555555555555', cardId: cards[1].id, choice: 'allow' },
-      entries: [], stream: []
-    } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(pressed).toHaveBeenCalledTimes(1);
-    // The other physical node retains its independent approval.
-    live.reply.set('activity', () => ({ ok: true, data: {
-      approvalAnswer: { token: '81111111-2222-4333-8444-555555555555', cardId: cards[0].id, choice: 'deny' },
-      entries: [], stream: []
-    } }));
-    await live.hook.pullActivity();
-    await settle();
-    expect(pressed).toHaveBeenCalledTimes(2);
-    expect(pressed.mock.calls[1]![0]).toBe(first);
-  });
-
-  it('keeps both simultaneous token outcomes until the next successful activity receipt', async () => {
-    live = await harness();
-    const nodes = [0, 1].map(() => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = '<p>Same approval text</p><button>Deny<kbd>Esc</kbd></button>' +
-        '<button>Allow once<kbd>⏎</kbd></button>';
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    });
-    await live.hook.pullActivity();
-    const cards = live.sent.filter(message => message.type === 'activity').at(-1)!.approvalCards;
-    const finish: Array<(outcome: string) => void> = [];
-    (live.window as any).CLF_DOM.answerApprovalCard = vi.fn(() => new Promise(resolve => finish.push(resolve)));
-    const tokens = ['91111111-2222-4333-8444-555555555555', 'a1111111-2222-4333-8444-555555555555'];
-    for (let i = 0; i < 2; i++) {
-      const answer = { token: tokens[i], cardId: cards[i].id, choice: 'allow' };
-      live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-      await live.hook.pullActivity();
-    }
-    expect(finish).toHaveLength(2);
-    // A lost ACK must not erase either result; the next poll retries the exact receipts.
-    live.reply.set('activity', () => ({ ok: false, error: 'temporarily_unavailable' }));
-    finish[1]!('clicked');
-    finish[0]!('not_confirmed');
-    await settle();
-    await live.hook.pullActivity();
-    const receipt = live.sent.filter(message => message.type === 'activity').at(-1)!;
-    expect(receipt.approvalResults).toEqual([
-      { token: tokens[1], outcome: 'clicked' },
-      { token: tokens[0], outcome: 'not_confirmed' }
-    ]);
-    expect(receipt.approvalResult).toEqual(receipt.approvalResults[0]);
-    live.reply.set('activity', () => ({ ok: true, data: { entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await live.hook.pullActivity();
-    expect(live.sent.filter(message => message.type === 'activity').at(-1)?.approvalResults).toBeUndefined();
-    void nodes;
-  });
-
-  it('treats disappearance of the targeted card as dismissal while an identical sibling remains', async () => {
-    live = await harness();
-    const add = () => {
-      const card = live!.document.createElement('div');
-      card.setAttribute('data-codex-approval-surface', 'true');
-      card.innerHTML = '<p>Same requested command</p><button>Deny<kbd>Esc</kbd></button>' +
-        '<button>Allow once<kbd>⏎</kbd></button>';
-      card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-      live!.document.body.append(card);
-      return card;
-    };
-    const first = add(), second = add();
-    const clickedFirst = vi.fn(), clickedSecond = vi.fn();
-    first.querySelectorAll('button')[1]!.addEventListener('click', clickedFirst);
-    second.querySelectorAll('button')[1]!.addEventListener('click', clickedSecond);
-    const pending = (live.window as any).CLF_DOM.answerApprovalCard(second, 'allow');
-    expect(clickedFirst).not.toHaveBeenCalled();
-    expect(clickedSecond).toHaveBeenCalledTimes(1);
-    second.remove();
-    // The inline Allow vanished, but no host acceptance or second-step
-    // confirmation was observed; keep the outcome unresolved.
-    expect(await pending).toBe('waiting-second-step');
-    expect(first.isConnected).toBe(true);
-  });
-
-  it('P1: every visible approval layout reaches the app inbox, including shared data and unknown cards', async () => {
-    live = await harness();
-    const visible = (node: HTMLElement) => {
-      node.getClientRects = () => [{width:600,height:180}] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const common = visible(live.document.createElement('div'));
-    common.setAttribute('data-codex-approval-surface','true');
-    common.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    const suspicious = visible(live.document.createElement('div'));
-    suspicious.setAttribute('data-codex-approval-surface','true');
-    suspicious.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><p>Access tokens: synthetic-secret-value</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    const second = visible(live.document.createElement('div'));
-    second.setAttribute('role','dialog');second.setAttribute('aria-modal','true');
-    second.innerHTML = '<h2>Confirm tool approval</h2><p>Confirm this exact tool action</p><button>Cancel</button><button>Confirm</button>';
-    const shared = visible(live.document.createElement('div'));
-    shared.setAttribute('role','dialog');shared.setAttribute('aria-modal','true');
-    shared.innerHTML = '<h2>Review data sharing</h2><p>The data being shared includes:</p>'+
-      '<table><tr><th>Physical Address</th><td>/media/marcos/Arquivos/projetos/marks</td></tr>'+
-      '<tr><th>Name</th><td>marcos</td></tr></table><button>Cancel</button><button>Share</button>';
-    const unknown = visible(live.document.createElement('div'));
-    unknown.setAttribute('data-codex-approval-surface','true');
-    unknown.innerHTML = '<p>Provider approval layout not recognized</p><p>Additional details</p><button>Cancel</button><button>Allow once</button>';
-
-    const cards = (live.window as any).CLF_DOM.approvalCards();
-    expect(cards).toHaveLength(5);
-    expect(cards.map((card:any)=>card.surfaceKind)).toEqual(expect.arrayContaining([
-      'tool-approval','second-step','data-sharing','unknown'
-    ]));
-    const sharedCard = cards.find((card:any)=>card.surfaceKind==='data-sharing');
-    expect(sharedCard.allow).toBe(true);
-    expect(sharedCard.lines.join('\n')).toContain('Physical Address');
-    expect(sharedCard.lines.join('\n')).toContain('/media/marcos/Arquivos/projetos/marks');
-    expect(sharedCard.lines.join('\n')).toContain('Name');
-    expect(sharedCard.lines.join('\n')).toContain('marcos');
-    const unknownCard = cards.find((card:any)=>card.surfaceKind==='unknown');
-    expect(unknownCard).toMatchObject({recognized:false,complete:false,allow:true});
-
-    await live.hook.pullActivity();
-    const report = live.sent.filter(message=>message.type==='activity').at(-1);
-    expect(report).toBeTruthy();
-    expect(report!.approval).toBe(true);
-    expect(report!.approvalCards).toHaveLength(5);
-    expect(report!.approvalCards.map((card:any)=>card.surfaceKind)).toEqual(expect.arrayContaining([
-      'tool-approval','second-step','data-sharing','unknown'
-    ]));
-    expect(report!.approvalCards.find((card:any)=>card.surfaceKind==='data-sharing').lines.join('\n'))
-      .toContain('Physical Address');
-  });
-
-  // Build only the documented generic role=dialog/button surface. The
-  // production provider's exact second-step DOM has not yet been captured.
-  const secondStepFixture = (doc: Document, originalId: string, modalId: string, modalCommand = 'server1: ls') => {
-    const original = doc.createElement('div');
-    original.setAttribute('data-codex-approval-surface', 'true');
-    original.setAttribute('data-codex-approval-request-id', originalId);
-    original.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl>' +
-      '<div><dt>Tool</dt><dd>remote_exec</dd></div>' +
-      '<div><dt>Arguments</dt><dd>server1: ls</dd></div></dl>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    original.getClientRects = () => [{width:600,height:150}] as unknown as DOMRectList;
-    doc.body.append(original);
-    const confirm = vi.fn();
-    let dialog: HTMLElement | null = null;
-    original.querySelectorAll('button')[1]!.addEventListener('click', () => {
-      original.remove();
-      dialog = doc.createElement('div');
-      dialog.setAttribute('role', 'dialog');
-      dialog.setAttribute('aria-modal', 'true');
-      dialog.setAttribute('data-codex-approval-request-id', modalId);
-      dialog.innerHTML = '<h2>Confirm tool approval</h2><dl>' +
-        '<div><dt>Tool</dt><dd>remote_exec</dd></div>' +
-        `<div><dt>Arguments</dt><dd>${modalCommand}</dd></div></dl>` +
-        '<button>Cancel</button><button>Confirm</button>';
-      dialog.getClientRects = () => [{width:600,height:150}] as unknown as DOMRectList;
-      dialog.querySelectorAll('button')[1]!.addEventListener('click', () => {
-        confirm();
-        dialog?.remove();
-      });
-      doc.body.append(dialog);
-    });
-    return {original,confirm,getDialog:()=>dialog};
-  };
-
-  it('P1 second step: even exact CEO/provider identity cannot synthesize another human confirmation', async () => {
-    live = await harness();
-    const fixture = secondStepFixture(live.document, 'provider-second-AAAA', 'provider-second-AAAA');
-    const original = (live.window as any).CLF_DOM.approvalCards()[0];
-    const outcome = await (live.window as any).CLF_DOM.answerApprovalCard(fixture.original, 'allow', {
-      raw:original.text,structured:original.structured,allow:original.allow,
-      nativeRequestId:'provider-second-AAAA',cardId:'card-confirmed-AAAA',
-      conversationId:(live.window as any).CLF_DOM.conversationId(),ceoSecondStep:true
-    });
-    expect(outcome).toBe('needs-ceo');
-    expect(fixture.confirm).not.toHaveBeenCalled();
-    expect(fixture.getDialog()?.isConnected).toBe(true);
-  });
-
-  it.each([
-    ['different provider request','provider-second-BBBB','server1: ls',true],
-    ['different action','provider-second-AAAA','server1: uname',true],
-    ['additional arguments','provider-second-AAAA','server1: ls && another action',true],
-    ['missing native CEO consent','provider-second-AAAA','server1: ls',false]
-  ])('P1 second step: %s never inherits first approval and stays for CEO',async (_label,id,command,ceoSecondStep)=>{
-    live=await harness();
-    const fixture=secondStepFixture(live.document,'provider-second-AAAA',id,command);
-    const original=(live.window as any).CLF_DOM.approvalCards()[0];
-    const result=await (live.window as any).CLF_DOM.answerApprovalCard(fixture.original,'allow',{
-      raw:original.text,structured:original.structured,allow:original.allow,
-      nativeRequestId:'provider-second-AAAA',cardId:'card-confirmed-AAAA',
-      conversationId:(live.window as any).CLF_DOM.conversationId(),ceoSecondStep
-    });
-    expect(result).toBe('needs-ceo');
-    expect(fixture.confirm).not.toHaveBeenCalled();
-    expect((live.window as any).CLF_DOM.approvalConfirmationDialog()?.text).toContain(command);
-  });
-
-  it('P1 second step: same DOM node with changed arguments is never a dismissal',async()=>{
-    live=await harness();
-    const original=live.document.createElement('div');
-    original.setAttribute('data-codex-approval-surface','true');
-    original.innerHTML='<p>Original action</p><button>Deny<kbd>Esc</kbd></button>' +
-      '<button>Allow once<kbd>⏎</kbd></button>';
-    original.getClientRects=()=>[{width:500,height:100}] as unknown as DOMRectList;
-    live.document.body.append(original);
-    original.querySelectorAll('button')[1]!.addEventListener('click',()=>{
-      original.querySelector('p')!.textContent='Replaced with a different action';
-    });
-    const outcome=await (live.window as any).CLF_DOM.answerApprovalCard(original,'allow');
-    expect(outcome).toBe('card_changed');
-  });
-
-  it('P1 A: a rejected synthetic click that reopens the SAME provider permission needs a real CEO click',async()=>{
-    live=await harness();
-    const add = () => {
-      const node=live!.document.createElement('div');
-      node.setAttribute('data-codex-approval-surface','true');
-      node.setAttribute('data-codex-approval-request-id','provider-reopen-AAAA');
-      node.innerHTML='<p>Allow ChatGPT to use Chat Marks Core?</p>' +
-        '<dl><div><dt>Tool</dt><dd>exec_command</dd></div>' +
-        '<div><dt>Arguments</dt><dd>git status</dd></div></dl>' +
-        '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-      node.getClientRects=()=>[{width:600,height:150}] as unknown as DOMRectList;
-      live!.document.body.append(node);
-      return node;
-    };
-    const first=add(), clicked=vi.fn();
-    let replacement:HTMLElement|null=null;
-    first.querySelectorAll('button')[1]!.addEventListener('click',()=>{
-      first.remove();
-      replacement=add();
-      replacement.querySelectorAll('button')[1]!.addEventListener('click',clicked);
-    });
-    const observed=(live.window as any).CLF_DOM.approvalCards()[0];
-    const result=await (live.window as any).CLF_DOM.answerApprovalCard(first,'allow',{
-      raw:observed.text,structured:observed.structured,allow:observed.allow,
-      nativeRequestId:'provider-reopen-AAAA',ceoSecondStep:true,
-      cardId:'ceo-card-reopen',conversationId:(live.window as any).CLF_DOM.conversationId()
-    });
-    expect(result).toBe('needs-ceo');
-    expect(live.document.querySelectorAll('[data-codex-approval-surface="true"]')).toHaveLength(1);
-    expect(clicked).not.toHaveBeenCalled();
-  });
-
-  it('P1 second step: mismatched modal remains visible in the app but even a replay cannot click it',async()=>{
-    live=await harness();
-    const fixture=secondStepFixture(live.document,'provider-second-AAAA','provider-second-BBBB');
-    await live.hook.pullActivity();
-    const inline=live.sent.filter(item=>item.type==='activity').at(-1)!.approvalCard;
-    const firstToken='61111111-2222-4333-8444-555555555555';
-    live.reply.set('activity',()=>({ok:true,data:{
-      approvalAnswer:{token:firstToken,cardId:inline.id,choice:'allow',
-        nativeConfirmed:true,ceoSecondStep:true,nativeRequestId:'provider-second-AAAA'},
-      entries:[],stream:[]}}));
-    await live.hook.pullActivity();await settle();
-    live.reply.delete('activity');
-    await live.hook.pullActivity();
-    const modal=live.sent.filter(item=>item.type==='activity').at(-1)!.approvalCard;
-    expect(modal).toMatchObject({allow:true,complete:false,surfaceKind:'second-step',nativeRequestId:'provider-second-BBBB'});
-    expect(modal.id).not.toBe(inline.id);
-    expect(modal.raw).toContain('server1: ls');
-    expect(fixture.confirm).not.toHaveBeenCalled();
-    const token='71111111-2222-4333-8444-555555555555';
-    const answer={token,cardId:modal.id,choice:'allow',nativeConfirmed:true,
-      ceoSecondStep:true,nativeRequestId:'provider-second-BBBB'};
-    live.reply.set('activity',()=>({ok:true,data:{approvalAnswer:answer,entries:[],stream:[]}}));
-    await live.hook.pullActivity();await settle();
-    expect(fixture.confirm).not.toHaveBeenCalled();
-    // The modal's original token and card id cannot be redeemed again.
-    await live.hook.pullActivity();await settle();
-    expect(fixture.confirm).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])('requires a live Blanket claim before browser Allow once (claim=%s)', async accepted => {
-    live = await harness();
-    const card = live.document.createElement('div');
-    card.setAttribute('data-codex-approval-surface', 'true');
-    card.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
-    live.document.body.append(card);
-    await live.hook.pullActivity();
-    const observed = live.sent.filter(message => message.type === 'activity').at(-1)?.approvalCard;
-    expect(observed?.id).toBeTruthy();
-    const answer = { token: '11111111-2222-4333-8444-555555555555', cardId: observed.id, choice: 'allow', claimRequired: true };
-    const click = vi.fn(async () => 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard = click;
-    live.reply.set('approval_claim', () => ({ ok: accepted, accepted }));
-    live.reply.set('activity', () => ({ ok: true, data: { approvalAnswer: answer, entries: [], stream: [] } }));
-    await live.hook.pullActivity();
-    await settle();
-    const claims = live.sent.filter(message => message.type === 'approval_claim');
-    expect(claims).toHaveLength(1);
-    // Legacy Blanket cards need no provider-native request ID. The claim omits
-    // a null identity rather than presenting null as provider-owned proof.
-    const { nativeRequestId: _unknownNative, ...expectedCard } = observed;
-    expect(claims[0]).toMatchObject({ token: answer.token, card: expectedCard });
-    expect(click).toHaveBeenCalledTimes(accepted ? 1 : 0);
-  });
-
-  it.each([false,true])('P1: project grant claim fences the exact provider request before native Allow (accepted=%s)', async accepted => {
-    live = await harness();
-    const node = live.document.createElement('div');
-    node.setAttribute('data-codex-approval-surface','true');
-    node.setAttribute('data-codex-approval-request-id','provider-call-P200');
-    node.innerHTML = '<p>Allow ChatGPT to use Chat Marks Core?</p><dl>' +
-      '<div><dt>Tool</dt><dd>exec_command</dd></div><div><dt>cmd</dt><dd>git status</dd></div></dl>' +
-      '<button>Deny<kbd>Esc</kbd></button><button>Allow once<kbd>⏎</kbd></button>';
-    node.getClientRects = () => [{width:600,height:200}] as unknown as DOMRectList;
-    live.document.body.append(node);
-    await live.hook.pullActivity();
-    const reported = live.sent.filter(m=>m.type==='activity').at(-1)?.approvalCard;
-    expect(reported?.nativeRequestId).toBe('provider-call-P200');
-    const token='71111111-2222-4333-8444-555555555555';
-    const attempted = {token,cardId:reported.id,choice:'allow',claimRequired:true,
-      nativeConfirmed:true,nativeRequestId:'provider-call-P200'};
-    const click=vi.fn(async()=> 'clicked');
-    (live.window as any).CLF_DOM.answerApprovalCard=click;
-    live.reply.set('approval_claim',()=>({ok:accepted,accepted}));
-    live.reply.set('activity',()=>({ok:true,data:{approvalAnswer:attempted,entries:[],stream:[]}}));
-    await live.hook.pullActivity();await settle();
-    const claims=live.sent.filter(m=>m.type==='approval_claim');
-    expect(claims).toHaveLength(1);
-    expect(claims[0]).toMatchObject({token,card:expect.objectContaining({
-      id:reported.id,nativeRequestId:'provider-call-P200'})});
-    expect(click).toHaveBeenCalledTimes(accepted?1:0);
-    if(accepted) expect((click.mock.calls as unknown as unknown[][])[0]?.[2])
-      .toMatchObject({nativeRequestId:'provider-call-P200'});
   });
 
   // #1977: ChatGPT's tool approval card hides Stop while the turn waits for a person. Twelve seconds
@@ -22668,55 +21752,6 @@ describe('the goal loop', () => {
     userTurn(live.document, 'own-1', 'my own question instead');
     await settle(400);
     expect(emitted(live.sent, 'user_message').map((entry) => entry.event.text)).toContain('my own question instead');
-  });
-
-  it('refuses the native Resume Send when the pre-click principal check returns unknown', async () => {
-    const commandId = 'cmd-principal-unknown-before-send';
-    const token = '0123456789abcdef0123456789abcdef';
-    let nativeClicks = 0;
-    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
-      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume',
-        text: `[[CLF-RESUME:${token}]]\n\nprivate migration brief`, agent: null } }),
-      compact: (message) => {
-        if (message.destinationAttempt) return { ok: true, data: { allowed: true } };
-        if (message.destinationDispatch) return { ok: true, data: { armed: true } };
-        if (message.destinationPreClick) return { ok: false, error: 'principal_unknown' };
-        return { ok: false, error: 'unexpected_compact_shape' };
-      }
-    }, document => {
-      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { nativeClicks += 1; });
-    });
-    await settle(600);
-    expect(live.sent.some(message => message.type === 'compact' && message.destinationPreClick)).toBe(true);
-    expect(nativeClicks).toBe(0);
-    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
-  });
-
-  it('refuses the native Send when the destination document changes while pre-click check awaits', async () => {
-    const commandId = 'cmd-principal-navigation-race';
-    const token = '0123456789abcdef0123456789abcdef';
-    let release!: (reply: unknown) => void;
-    let nativeClicks = 0;
-    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
-      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume',
-        text: `[[CLF-RESUME:${token}]]\n\nprivate migration brief`, agent: null } }),
-      compact: (message) => {
-        if (message.destinationAttempt) return { ok: true, data: { allowed: true } };
-        if (message.destinationDispatch) return { ok: true, data: { armed: true } };
-        if (message.destinationPreClick) return new Promise(resolve => { release = resolve; });
-        return { ok: false, error: 'unexpected_compact_shape' };
-      }
-    }, document => {
-      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { nativeClicks += 1; });
-    });
-    for (let tries = 0; tries < 100 && !release; tries++) await settle(10);
-    expect(release).toBeTypeOf('function');
-    live.dom.reconfigure({ url: 'https://chatgpt.com/c/another-destination-document' });
-    live.hook.observe();
-    release({ ok: true, data: { allowed: true } });
-    await settle(500);
-    expect(nativeClicks).toBe(0);
-    expect(live.sent.some(message => message.type === 'ack' && message.status === 'sent')).toBe(false);
   });
 
   it('retains the dispatched brief when a timeout banner cannot prove non-delivery', async () => {
@@ -23899,32 +22934,6 @@ describe('the goal loop', () => {
     expect(stage()).toContain('writing the next message');
   });
 
-  it('honors Loop interval waits longer than the ordinary retry window', async () => {
-    let asked = 0;
-    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
-      ...goalReplies(),
-      goal_draft: () => {
-        asked += 1;
-        return { ok: false, status: 429, data: { error: 'loop_interval_wait', retryAfterMs: 2 * 60 * 60_000, retryable: true } };
-      }
-    });
-    await live.hook.pullActivity();
-    const held = live;
-    const timer = held.window.setTimeout;
-    const wakes: number[] = [];
-    held.window.setTimeout = ((fn: () => void, ms?: number) => {
-      if (ms && ms >= held.hook.GOAL_RETRY_MS) { wakes.push(ms); return 0; }
-      return timer(fn, ms);
-    }) as typeof held.window.setTimeout;
-
-    await answerATurn(live, 'an answer to continue later');
-    await settle(800);
-
-    expect(asked).toBe(1);
-    expect(wakes).toContain(2 * 60 * 60_000);
-    expect(live.document.querySelector('.clf-stage')?.textContent).toContain('Retrying Goal in 7200 seconds');
-  });
-
   /** A refused key answers the same way however often it is asked; the reason stays on screen. */
   it('does not ask again about a failure that was settings rather than weather', async () => {
     const source = liveFeed();
@@ -24151,7 +23160,7 @@ describe('the goal loop', () => {
    * and is sent on the same pull; the two-minute wait now only covers a composer that cannot be
    * written into at all.
    */
-  it('preserves an unproved composer draft instead of appending and sending it', async () => {
+  it('appends the reply after text already in the composer and sends it at once', async () => {
     let sends = () => 0;
     live = await harness(
       `https://chatgpt.com/c/${CHAT}`,
@@ -24169,8 +23178,11 @@ describe('the goal loop', () => {
 
     await live.hook.pullActivity();
     await settle();
-    expect(sends()).toBe(0);
-    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('s');
+    expect(sends()).toBe(1);
+    // The accepted user message can race an activity pull carrying the same ready
+    // draft. Receipt replay is intentional; only the irreversible send is exactly once.
+    expect(acks(live).length).toBeGreaterThan(0);
+    expect(new Set(acks(live).map(message => `${message.conversationId}:${message.token}`)).size).toBe(1);
   });
 
   /**
@@ -24907,7 +23919,7 @@ describe('the goal loop', () => {
     expect(clicks).toBe(1);
   });
 
-  it('does not overwrite an unknown autosaved New Chat draft when opening a goal', async () => {
+  it('opens a New Chat on a goal, and writes its first message', async () => {
     live = await harness('https://chatgpt.com/', {
       settings_get: () => ({
         ok: true,
@@ -24947,8 +23959,8 @@ describe('the goal loop', () => {
     const asked = live.sent.filter((message) => message.type === 'goal_open');
     expect(asked).toHaveLength(1);
     expect(asked[0]).toMatchObject({ text: 'rewrite the parser in rust' });
-    expect(composerText(live.document)).toBe('autosaved stale New Chat draft');
-    expect(sends()).toBe(0);
+    expect(composerText(live.document)).toBe('rewrite the parser in rust');
+    expect(sends()).toBe(1);
 
     // And the goal is bound to the chat the moment ChatGPT names it, so the ordinary loop
     // picks it up from the next turn onwards.
@@ -24957,7 +23969,8 @@ describe('the goal loop', () => {
     live.hook.observe();
     await settle();
     const bound = live.sent.filter((message) => message.type === 'goal_objective');
-    expect(bound).toHaveLength(0);
+    expect(bound).toHaveLength(1);
+    expect(bound[0]).toMatchObject({ conversationId: CHAT, text: 'rewrite the parser in rust' });
   });
 
   it('retries a rate-limited New Chat opening and sends the successful answer once', async () => {
@@ -25487,7 +24500,7 @@ describe('the goal loop', () => {
       expect(view.mode).toMatchObject({ value: '', note: 'waiting for the app', warn: false, disabled: true });
       expect(view.rows[0]).toMatchObject({ key: 'autoCompact', note: 'waiting for the app', disabled: true });
       expect(view.tip).toBe('Auto-compaction: waiting for the app\nGoal and Loop: waiting for the app');
-      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for Chat Marks to answer.' });
+      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for Chat On Steroids to answer.' });
       expect(JSON.stringify(view)).not.toMatch(/OpenRouter|API key/);
     });
 
@@ -26310,9 +25323,12 @@ describe('ordinary Continue native recovery', () => {
       live.hook.observe(); await settle();
       expect(await live.runtimeMessage({ type: 'clf-desktop-input', id, conversationId: chat, silenceTurnId: 'source-turn',
         recovery: { questionId: 'm-source', stop: false } })).toEqual({ ok: false });
-      expect(live.sent.filter(message => message.type === 'page_note' && message.note === 'input-held')).toEqual([
-        expect.objectContaining({ note: 'input-held', reason, inputId: id, conversationId: chat })
-      ]);
+      const notes = live.sent.filter(message => message.type === 'page_note');
+      expect(notes).toEqual([expect.objectContaining({ note: 'input-held', reason, inputId: id, conversationId: chat })]);
+      // #2184: a page that reads another question says which one and when this document loaded, so the app can tell
+      // a saved copy that stopped following the chat from a newer question the person typed. Never for an unreadable page.
+      if (shown) expect(notes[0]).toMatchObject({ newestUser: expect.stringContaining(shown), documentSince: expect.any(Number) });
+      else expect(notes[0]).not.toHaveProperty('newestUser');
     });
   it.each(['idle', 'busy'] as const)('repairs a %s Continue whose fresh page-model scan cannot map the latest assistant turn', async scenario => {
     live = await harness(`https://chatgpt.com/c/${chat}`, {
@@ -26622,30 +25638,10 @@ describe('ordinary Continue native recovery', () => {
     live = await harness(`https://chatgpt.com/c/${chat}`);
     await settle();
     const composer = live.document.getElementById('prompt-textarea')!;
-    composer.textContent = '[[CLF-HANDOFF:IRpyIega8lPGQZNCPaB0tQ]]Chat Marks is compacting this conversation';
+    composer.textContent = '[[CLF-HANDOFF:IRpyIega8lPGQZNCPaB0tQ]]Chat On Steroids is compacting this conversation';
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).not.toMatchObject({ why: 'draft' });
-    composer.textContent = 'Chat Marks is compacting this conversation';
+    composer.textContent = 'Chat On Steroids is compacting this conversation';
     expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat })).toMatchObject({ safe: false, why: 'draft' });
-  });
-
-  it('holds a no-tab repair for a running MCP tool call without filling the composer', async () => {
-    live = await harness(`https://chatgpt.com/c/${chat}`, {
-      activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 1 } })
-    });
-    await settle();
-    await live.hook.pullActivity();
-    const composer = live.document.getElementById('prompt-textarea')!;
-    const before = composer.innerHTML;
-    expect(composerText(live.document)).toBe('');
-    expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat }))
-      .toMatchObject({ safe: false, why: 'tool-running' });
-    expect(composer.innerHTML).toBe(before);
-    expect(composerText(live.document)).toBe('');
-    // The first hold reason wins: a simultaneous draft is preserved but the log still says tool-running.
-    composer.textContent = 'independent draft';
-    expect(await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chat }))
-      .toMatchObject({ safe: false, why: 'tool-running' });
-    expect(composer.textContent).toBe('independent draft');
   });
 
   // #2074: after a reload ChatGPT put the app's own already-sent Continue back into the box, and every
@@ -26880,7 +25876,7 @@ it.each([false, true])('opens the first turn of a prompt sent with an app mentio
     const node = live!.document.createElement('span');
     node.setAttribute('data-prompt-link-href', 'app://asdk_app_fixture');
     node.setAttribute('app-mention-path', 'app://asdk_app_fixture');
-    node.textContent = 'Chat Marks Core';
+    node.textContent = 'Chat On Steroids Core';
     parent.append(node);
   };
   if (chip) addChip(box);
@@ -27426,5 +26422,568 @@ describe('edit and resubmit (#365)', () => {
     expect(await live!.runtimeMessage(offer())).toEqual({ ok: false });
     expect(claims).toEqual([]);
     expect(openQuestionEdit).not.toHaveBeenCalled();
+  });
+});
+
+describe('clf-activity-wake runtime push handler', () => {
+  it('accepts matching or unscoped activity wakes and ignores foreign conversation wakes', async () => {
+    const convA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const convB = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const live = await harness(`https://chatgpt.com/c/${convA}`);
+    expect(await live.runtimeMessage({ type: 'clf-activity-wake', conversationId: convB }))
+      .toEqual({ ok: false, ignored: 'wrong_conversation' });
+    expect(await live.runtimeMessage({ type: 'clf-activity-wake', conversationId: convA }))
+      .toEqual({ ok: true });
+    expect(await live.runtimeMessage({ type: 'clf-activity-wake' }))
+      .toEqual({ ok: true });
+    live.close();
+  });
+
+  it('cancels an armed idle timer and pulls at 0 ms when clf-activity-wake arrives during a direct pull', async () => {
+    const convA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    let activityCalls = 0;
+    let deferNext = false;
+    let pendingReply: ((value: unknown) => void) | null = null;
+    const live = await harness(`https://chatgpt.com/c/${convA}`, {
+      activity: () => {
+        activityCalls += 1;
+        if (deferNext) {
+          deferNext = false;
+          return new Promise((resolve) => { pendingReply = resolve; });
+        }
+        return { ok: true, data: { stream: [], userAnchors: [] } };
+      }
+    });
+
+    const idleCallbacks: Array<{ fn: () => void; ms: number }> = [];
+    const zeroScheduled: number[] = [];
+    const prevSetTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => {
+      const delay = Number(ms) || 0;
+      if (delay >= 10_000) {
+        idleCallbacks.push({ fn, ms: delay });
+        return idleCallbacks.length;
+      }
+      if (delay === 0) {
+        zeroScheduled.push(delay);
+        return globalThis.setTimeout(fn, 0) as unknown as number;
+      }
+      return prevSetTimeout(fn, ms);
+    }) as unknown as typeof live.window.setTimeout;
+
+    try {
+      live.hook.setActivityWakeForTest(true);
+      // Complete one direct pull so armNextActivityPull() arms the 30s idle timer (activityTimer !== null).
+      await live.hook.pullActivity();
+      expect(idleCallbacks.length).toBeGreaterThan(0);
+      const callsBeforeInflight = activityCalls;
+
+      // Start a second direct pull while the 30s idle timer remains armed, then wake mid-flight.
+      deferNext = true;
+      const inflight = live.hook.pullActivity();
+      await vi.waitFor(() => expect(pendingReply).not.toBeNull(), { timeout: 5_000 });
+      expect(await live.runtimeMessage({ type: 'clf-activity-wake', conversationId: convA }))
+        .toEqual({ ok: true });
+
+      const staleIdleTimers = idleCallbacks.splice(0);
+      // Firing the armed idle callback while the direct pull is still in flight must not consume activityWakePending.
+      for (const entry of staleIdleTimers) entry.fn();
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 10));
+      expect(activityCalls).toBe(callsBeforeInflight + 1);
+
+      zeroScheduled.length = 0;
+      pendingReply!({ ok: true, data: { stream: [], userAnchors: [] } });
+      await inflight;
+
+      expect(zeroScheduled).toContain(0);
+      await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeInflight + 2), { timeout: 5_000 });
+
+      // Stale idle timer callbacks must have been cancelled via cancelLater and must not fire again.
+      const countAfterFollowUp = activityCalls;
+      for (const entry of staleIdleTimers) entry.fn();
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 20));
+      expect(activityCalls).toBe(countAfterFollowUp);
+    } finally {
+      live.hook.setActivityWakeForTest(false);
+      live.window.setTimeout = prevSetTimeout;
+      live.close();
+    }
+  });
+
+  it('drains deferred clf-activity-wake when a direct pull receives an unsuccessful reply or throws', async () => {
+    const convA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    let activityCalls = 0;
+    let deferNext = false;
+    let pendingReply: ((value: unknown) => void) | null = null;
+    const live = await harness(`https://chatgpt.com/c/${convA}`, {
+      activity: () => {
+        activityCalls += 1;
+        if (deferNext) {
+          deferNext = false;
+          return new Promise((resolve) => { pendingReply = resolve; });
+        }
+        return { ok: true, data: { stream: [], userAnchors: [] } };
+      }
+    });
+
+    const idleCallbacks: Array<{ fn: () => void; ms: number }> = [];
+    const zeroScheduled: number[] = [];
+    const prevSetTimeout = live.window.setTimeout;
+    live.window.setTimeout = ((fn: () => void, ms?: number) => {
+      const delay = Number(ms) || 0;
+      if (delay >= 10_000) {
+        idleCallbacks.push({ fn, ms: delay });
+        return idleCallbacks.length;
+      }
+      if (delay === 0) {
+        zeroScheduled.push(delay);
+        return globalThis.setTimeout(fn, 0) as unknown as number;
+      }
+      return prevSetTimeout(fn, ms);
+    }) as unknown as typeof live.window.setTimeout;
+
+    try {
+      live.hook.setActivityWakeForTest(true);
+      await live.hook.pullActivity(); // arms idle timer
+      expect(idleCallbacks.length).toBeGreaterThan(0);
+
+      // Case 0: overlapping idle callback fires while a direct pull fails with no pending wake -> finally re-arms polling.
+      const armedBeforeFail = idleCallbacks.splice(0);
+      pendingReply = null;
+      deferNext = true;
+      const failedNoWake = live.hook.pullActivity();
+      await vi.waitFor(() => expect(pendingReply).not.toBeNull(), { timeout: 5_000 });
+      for (const entry of armedBeforeFail) entry.fn();
+      expect(idleCallbacks).toHaveLength(0);
+      pendingReply!({ ok: false, error: 'temporary_failure' });
+      await failedNoWake;
+      expect(idleCallbacks.length).toBeGreaterThan(0);
+
+      // Case 1: unsuccessful { ok: false } early-return still schedules pending wake at 0 ms.
+      const callsBeforeFail = activityCalls;
+      pendingReply = null;
+      deferNext = true;
+      const failedPull = live.hook.pullActivity();
+      await vi.waitFor(() => expect(pendingReply).not.toBeNull(), { timeout: 5_000 });
+      await live.runtimeMessage({ type: 'clf-activity-wake', conversationId: convA });
+      zeroScheduled.length = 0;
+      pendingReply!({ ok: false, error: 'temporary_failure' });
+      await failedPull;
+      expect(zeroScheduled).toContain(0);
+      await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeFail + 2), { timeout: 5_000 });
+
+      // Case 2: exception thrown inside pullActivity also drains pending wake at 0 ms via finally.
+      const callsBeforeThrow = activityCalls;
+      pendingReply = null;
+      deferNext = true;
+      const throwingPull = live.hook.pullActivity();
+      await vi.waitFor(() => expect(pendingReply).not.toBeNull(), { timeout: 5_000 });
+      await live.runtimeMessage({ type: 'clf-activity-wake', conversationId: convA });
+      zeroScheduled.length = 0;
+      const origConvId = live.window.CLF_DOM.conversationId;
+      live.window.CLF_DOM.conversationId = () => {
+        live.window.CLF_DOM.conversationId = origConvId;
+        throw new Error('dom read failed');
+      };
+      pendingReply!({ ok: true, data: { stream: [], userAnchors: [] } });
+      await expect(throwingPull).rejects.toThrow('dom read failed');
+      expect(zeroScheduled).toContain(0);
+      await vi.waitFor(() => expect(activityCalls).toBe(callsBeforeThrow + 2), { timeout: 5_000 });
+    } finally {
+      live.hook.setActivityWakeForTest(false);
+      live.window.setTimeout = prevSetTimeout;
+      live.close();
+    }
+  });
+});
+
+describe('reconciling discarded streaming assistant messages via turn_messages', () => {
+  it('emits turn_messages only after a previously observed streaming message is absent for two complete scans', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-reconcile', 'Check the textures', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-reconcile', []);
+    live.hook.observe();
+    await settle();
+    const localTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+
+    const kept = {
+      messageId: 'msg-kept-1',
+      rawMessageId: 'msg-kept-1',
+      stable: true,
+      rawText: 'Confirmed two texture files.',
+      renderedHtml: '<p>Confirmed two texture files.</p>'
+    };
+    const discarded = {
+      messageId: 'msg-aborted-2',
+      rawMessageId: 'msg-aborted-2',
+      stable: false,
+      rawText: 'PBR channels val',
+      renderedHtml: '<p>PBR channels val</p>'
+    };
+
+    // Scan 1: both messages observed streaming; no disappearance yet.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-reconcile', messagesComplete: true, messages: [kept, discarded] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Scan 2 (complete): discarded disappears once -> do not retract prematurely on 1-tick flicker.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-reconcile', messagesComplete: true, messages: [kept] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Transient flicker recovery: if it reappears before 2 consecutive missing scans, reset and stay silent.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-reconcile', messagesComplete: true, messages: [kept, discarded] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Now disappear for 2 consecutive complete scans -> emit turn_messages with surviving IDs.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-reconcile', messagesComplete: true, messages: [kept] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-reconcile', messagesComplete: true, messages: [kept] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages').map((row) => row.event)).toEqual([
+      expect.objectContaining({
+        kind: 'turn_messages',
+        turnId: localTurnId,
+        messageIds: ['msg-kept-1']
+      })
+    ]);
+  });
+
+  it('never emits turn_messages for truncated, conflicted, or steered turns', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-guard-1', 'First', { sent: false });
+    startGenerating(live.document, { send: false });
+    const section = assistantTurn(live.document, 'page-guard', []);
+    for (let i = 0; i < 3; i++) { live.hook.observe(); await settle(); }
+
+    const dropped = {
+      messageId: 'msg-guard-drop',
+      rawMessageId: 'msg-guard-drop',
+      stable: false,
+      rawText: 'Interim...',
+      renderedHtml: '<p>Interim...</p>'
+    };
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-guard', messagesComplete: true, messages: [dropped] } }]);
+    await live.hook.flush();
+
+    // Truncated scans must never trigger turn_messages.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-guard', messagesComplete: false, messages: [] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-guard', messagesComplete: false, messages: [] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Conflicted scans must never trigger turn_messages even on settled turns.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-guard', conversationConflict: true, endMessageId: 'final-x', messagesComplete: true, messages: [] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Steering closes the first turn as continued (steeredTurns); the steered turn must not emit turn_messages.
+    userTurn(live.document, 'q-guard-2', 'Steer it', { sent: false });
+    for (let i = 0; i < 3; i++) { live.hook.observe(); await settle(); }
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-guard', endMessageId: 'final-after-steer', messagesComplete: true,
+      messages: [{ messageId: 'final-after-steer', rawMessageId: 'final-after-steer', stable: true, rawText: 'Done', renderedHtml: '<p>Done</p>' }] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+  });
+
+  it('emits turn_messages immediately when a settled complete turn holds an endMessageId', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-settled', 'Summarize files', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-settled', []);
+    live.hook.observe();
+    await settle();
+    const localTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+
+    const finalMsg = {
+      messageId: 'msg-settled-final',
+      rawMessageId: 'msg-settled-final',
+      stable: true,
+      rawText: 'All done.',
+      renderedHtml: '<p>All done.</p>'
+    };
+    await bindRenderedFiberTurns([{
+      section,
+      turn: { turnId: 'page-settled', endMessageId: 'msg-settled-final', messagesComplete: true, messages: [finalMsg] }
+    }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages').map((row) => row.event)).toEqual([
+      expect.objectContaining({
+        kind: 'turn_messages',
+        turnId: localTurnId,
+        messageIds: ['msg-settled-final']
+      })
+    ]);
+  });
+
+  it('treats retracted assistant_message entries from /activity as removed rather than active progress', async () => {
+    let silenceTurnId = '';
+    let pullCount = 0;
+    live = await harness(undefined, {
+      desktop_input: async (message: Record<string, unknown>) => {
+        if (message.authorize) {
+          live!.reply.set('activity', () => ({
+            ok: true,
+            data: {
+              entries: [],
+              pendingTools: 0,
+              stream: [
+                {
+                  seq: 90 + ++pullCount,
+                  time: 120 + pullCount,
+                  kind: 'assistant_message',
+                  turnId: silenceTurnId,
+                  messageId: 'ghost-msg',
+                  text: 'aborted partial',
+                  state: 'streaming',
+                  final: false,
+                  retracted: true
+                }
+              ]
+            }
+          }));
+          await live!.hook.pullActivity();
+          return { ok: true, data: { ok: true } };
+        }
+        if (message.ack || message.fail) return { ok: true, data: { ok: true } };
+        return {
+          ok: true,
+          data: {
+            input: {
+              id: 'desktop-retract-1',
+              conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+              text: 'Continue after abort',
+              turnId: silenceTurnId,
+              afterTurn: true,
+              claimToken: 'claim-1',
+              silenceBoundary: { turnId: silenceTurnId }
+            }
+          }
+        };
+      }
+    });
+    startGenerating(live.document);
+    live.hook.observe();
+    await settle();
+    silenceTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+    stopGenerating(live.document);
+    const sends = watchSend(live.document);
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'retract-next-user', 'Continue after abort', { sent: false });
+      live!.document.querySelector('#prompt-textarea')!.textContent = '';
+    });
+    const delivered = await live.runtimeMessage({
+      type: 'clf-desktop-input',
+      id: 'desktop-retract-1',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      silenceTurnId
+    });
+    expect(delivered).toEqual({ ok: true });
+    expect(sends()).toBe(1);
+    expect(live.sent.filter((row) => row.fail)).toEqual([]);
+  });
+
+  it('does not double-count concurrent callers sharing one Fiber scanToken, protects unconfirmed ids, and re-emits after a draft returns', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-cr-edges', 'Check edge cases', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-cr-edges', []);
+    live.hook.observe();
+    await settle();
+    const localTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+
+    const userMsg = { messageId: 'q-cr-edges', rawMessageId: 'q-cr-edges', role: 'user', stable: true, rawText: 'Check edge cases', renderedHtml: '<p>Check edge cases</p>' };
+    const msgA = { messageId: 'msg-cr-a', rawMessageId: 'msg-cr-a', stable: false, rawText: 'Draft A', renderedHtml: '<p>Draft A</p>' };
+    const msgB = { messageId: 'msg-cr-b', rawMessageId: 'msg-cr-b', stable: false, rawText: 'Draft B', renderedHtml: '<p>Draft B</p>' };
+
+    // Scan 1: both A and B present.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg, msgA, msgB] } }]);
+    await live.hook.flush();
+
+    // Concurrent refreshFiber() callers sharing one askFiber() reply (same scanToken):
+    // missing B once must count as 1 scan, not 2.
+    section.setAttribute('data-clf-fiber-turn', '0');
+    const win = live.window as any;
+    const instant = win.setTimeout;
+    win.setTimeout = (fn: () => void, ms: number) => globalThis.setTimeout(fn, ms);
+    let askCount = 0;
+    const onSharedAsk = (event: any) => {
+      if (!event.data || event.data.source !== 'clf-fiber-ask') return;
+      askCount += 1;
+      const scanToken = event.data.nonce;
+      section.setAttribute('data-clf-fiber-turn', `${scanToken}:0`);
+      win.dispatchEvent(new win.MessageEvent('message', {
+        source: win,
+        data: {
+          source: 'clf-fiber-reply',
+          nonce: event.data.nonce,
+          scanToken,
+          v: fiberVersion,
+          scanOk: true,
+          rows: [],
+          turns: [{
+            index: 0,
+            turnId: 'page-cr-edges',
+            conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            calls: [],
+            activities: [],
+            messagesComplete: true,
+            messages: [userMsg, msgA]
+          }]
+        }
+      }));
+    };
+    win.addEventListener('message', onSharedAsk);
+    try {
+      await Promise.all([live.hook.refreshFiber(), live.hook.refreshFiber()]);
+    } finally {
+      win.removeEventListener('message', onSharedAsk);
+      win.setTimeout = instant;
+    }
+    expect(askCount).toBe(1);
+    await settle();
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+
+    // Scan 3: B is missing a 2nd distinct scan AND A vanishes for its 1st scan.
+    // B is confirmed discarded, while A must remain in the unsettled snapshot for flicker protection.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages').map((row) => row.event)).toEqual([
+      expect.objectContaining({
+        kind: 'turn_messages',
+        turnId: localTurnId,
+        messageIds: ['msg-cr-a']
+      })
+    ]);
+
+    // Scan 4: A is absent for its 2nd distinct scan -> A is now dropped cleanly (empty assistant snapshot).
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages').at(-1)!.event).toMatchObject({
+      kind: 'turn_messages',
+      turnId: localTurnId,
+      messageIds: []
+    });
+
+    // Scan 5: A returns -> signature must invalidate so when A disappears twice again it retracts again.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg, msgA] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-cr-edges', messagesComplete: true, messages: [userMsg] } }]);
+    await live.hook.flush();
+    expect(emitted(live.sent, 'turn_messages')).toHaveLength(3);
+    expect(emitted(live.sent, 'turn_messages').at(-1)!.event).toMatchObject({
+      kind: 'turn_messages',
+      turnId: localTurnId,
+      messageIds: []
+    });
+  });
+
+  it('re-emits turn_messages with settled true when membership is unchanged across settlement and suppresses duplicate settled scans', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-settle-sig', 'Settle signature check', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-settle-sig', []);
+    live.hook.observe();
+    await settle();
+    const localTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+
+    const userMsg = { messageId: 'q-settle-sig', rawMessageId: 'q-settle-sig', role: 'user', stable: true, rawText: 'Settle signature check', renderedHtml: '<p>Settle signature check</p>' };
+    const surviving = { messageId: 'msg-sig-keep', rawMessageId: 'msg-sig-keep', stable: false, rawText: 'Surviving update', renderedHtml: '<p>Surviving update</p>' };
+    const aborted = { messageId: 'msg-sig-drop', rawMessageId: 'msg-sig-drop', stable: false, rawText: 'Aborted chunk', renderedHtml: '<p>Aborted chunk</p>' };
+
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-settle-sig', messagesComplete: true, messages: [userMsg, surviving, aborted] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-settle-sig', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-settle-sig', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await live.hook.flush();
+
+    expect(emitted(live.sent, 'turn_messages')).toHaveLength(1);
+    expect(emitted(live.sent, 'turn_messages')[0]!.event.settled).toBeUndefined();
+
+    // Now the turn settles with identical surviving membership: must emit once with settled: true, then suppress repeats.
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-settle-sig', endMessageId: 'msg-sig-keep', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-settle-sig', endMessageId: 'msg-sig-keep', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await live.hook.flush();
+
+    const sentSnapshots = emitted(live.sent, 'turn_messages').map((row) => row.event);
+    expect(sentSnapshots).toHaveLength(2);
+    expect(sentSnapshots[1]).toMatchObject({
+      kind: 'turn_messages',
+      turnId: localTurnId,
+      messageIds: ['msg-sig-keep'],
+      settled: true
+    });
+  });
+
+  it('never emits turn_messages for a turn whose conversationId differs from the active conversation', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-foreign-conv', 'Foreign turn check', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-foreign-conv', []);
+    live.hook.observe();
+    await settle();
+
+    const userMsg = { messageId: 'q-foreign-conv', rawMessageId: 'q-foreign-conv', role: 'user', stable: true, rawText: 'Foreign turn check', renderedHtml: '<p>Foreign turn check</p>' };
+    const foreignDraft = { messageId: 'msg-foreign-1', rawMessageId: 'msg-foreign-1', stable: false, rawText: 'Foreign draft', renderedHtml: '<p>Foreign draft</p>' };
+    const foreignTurn = (messages: unknown[]) => ({
+      section,
+      turn: {
+        turnId: 'page-foreign-conv',
+        conversationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+        messagesComplete: true,
+        messages
+      }
+    });
+
+    await bindRenderedFiberTurns([foreignTurn([userMsg, foreignDraft])]);
+    await bindRenderedFiberTurns([foreignTurn([userMsg])]);
+    await bindRenderedFiberTurns([foreignTurn([userMsg])]);
+    await live.hook.flush();
+
+    expect(emitted(live.sent, 'turn_messages')).toEqual([]);
+  });
+
+  it('keeps turn_messages unsettled while approvalHolding is true and emits settled after the approval hold clears', async () => {
+    live = await harness();
+    userTurn(live.document, 'q-approval-hold', 'Approval hold check', { sent: false });
+    startGenerating(live.document);
+    const section = assistantTurn(live.document, 'page-approval-hold', []);
+    live.hook.observe();
+    await settle();
+
+    const card = live.document.createElement('div');
+    card.setAttribute('data-codex-approval-surface', 'true');
+    card.append(live.document.createElement('button'), live.document.createElement('button'));
+    card.getClientRects = () => [{ width: 600, height: 200 }] as unknown as DOMRectList;
+    live.document.body.append(card);
+
+    const userMsg = { messageId: 'q-approval-hold', rawMessageId: 'q-approval-hold', role: 'user', stable: true, rawText: 'Approval hold check', renderedHtml: '<p>Approval hold check</p>' };
+    const surviving = { messageId: 'msg-appr-keep', rawMessageId: 'msg-appr-keep', stable: false, rawText: 'Waiting for approval', renderedHtml: '<p>Waiting for approval</p>' };
+    const dropped = { messageId: 'msg-appr-drop', rawMessageId: 'msg-appr-drop', stable: false, rawText: 'Aborted draft', renderedHtml: '<p>Aborted draft</p>' };
+
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-approval-hold', messagesComplete: true, messages: [userMsg, surviving, dropped] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-approval-hold', endMessageId: 'msg-appr-keep', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-approval-hold', endMessageId: 'msg-appr-keep', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await live.hook.flush();
+
+    expect(emitted(live.sent, 'turn_messages')).toHaveLength(1);
+    expect(emitted(live.sent, 'turn_messages')[0]!.event.settled).toBeUndefined();
+
+    // Clearing the approval card and advancing past APPROVAL_SETTLE_MS lets settlement publish with settled: true.
+    card.remove();
+    live.advance(live.hook.APPROVAL_SETTLE_MS + 1);
+    await bindRenderedFiberTurns([{ section, turn: { turnId: 'page-approval-hold', endMessageId: 'msg-appr-keep', messagesComplete: true, messages: [userMsg, surviving] } }]);
+    await live.hook.flush();
+
+    expect(emitted(live.sent, 'turn_messages')).toHaveLength(2);
+    expect(emitted(live.sent, 'turn_messages')[1]!.event).toMatchObject({
+      kind: 'turn_messages',
+      messageIds: ['msg-appr-keep'],
+      settled: true
+    });
   });
 });

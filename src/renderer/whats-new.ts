@@ -14,6 +14,15 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.1': {
+    lead: () => t("Goal chats that don't stand idle, a tidier Settings, faster chat updates, and the files a chat edited."),
+    highlights: [
+      { icon: 'i-agents', title: () => t("Goal chats don't stand idle"), text: () => t("A Goal or Loop chat whose Compact & Resume got stuck goes on from its saved summary.") },
+      { icon: 'i-gear', title: () => t("A tidier Settings"), text: () => t("Agents settings are split into five short pages instead of one very long one.") },
+      { icon: 'i-retry', title: () => t("Chats update faster"), text: () => t("A new message or tool call shows up in the open chat much sooner.") },
+      { icon: 'i-git-diff', title: () => t("What a chat edited"), text: () => t("Review lists the files this chat changed and opens each recorded diff.") }
+    ]
+  },
   '2.1.52.2': {
     lead: () => t("Project resume can recover without deleting your own text."),
     highlights: [
@@ -38,6 +47,15 @@ const RELEASES: Readonly<Record<string, Release>> = {
       { icon: 'i-check-circle', title: () => t("Review approvals in one place"), text: () => t("See full approval cards. Approve all until restart only after native confirmation; every decision stays audited and scoped.") },
       { icon: 'i-monitor', title: () => t("Control the Linux desktop"), text: () => t("On X11, /controlar-maquina enables per-chat mouse and keyboard actions with fresh screenshots and an emergency stop. Verified on Linux only.") },
       { icon: 'i-retry', title: () => t("Keep chats and resumes safe"), text: () => t("Compact & Resume preserves the brief and requires send proof. Idle tabs and caches are cleaned without clearing site storage.") }
+    ]
+  },
+  '2.1.52': {
+    lead: () => t("A list of your scheduled messages, and search through whole long chats."),
+    highlights: [
+      { icon: 'i-clock', title: () => t("Scheduled"), text: () => t("One list of every scheduled message, where you can pause, run or delete each.") },
+      { icon: 'i-search', title: () => t("Search whole chats"), text: () => t("Search now reads the whole history of very long chats.") },
+      { icon: 'i-retry', title: () => t("Compact & Resume holds up"), text: () => t("A page reload in a Project no longer makes it fail every time.") },
+      { icon: 'i-skill', title: () => t("Skills only when wanted"), text: () => t("A Skill is not chosen when you say not to use it.") }
     ]
   },
   '2.1.51': {

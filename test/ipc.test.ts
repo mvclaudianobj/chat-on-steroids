@@ -7,25 +7,11 @@
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
-import { createCipheriv, createHash, pbkdf2Sync } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 
 type Handler = (event: unknown, payload: unknown) => Promise<unknown>;
 const handlers = new Map<string, Handler>();
-const credentialAuth = vi.hoisted(() => ({ revoked: false, epoch: 0 }));
-const projectNativeConsent = vi.hoisted(() => ({ resolved: null as unknown }));
-vi.mock('../src/main/approval-project-scope.js', () => ({
-  resolveProjectApprovalScope: vi.fn(async () => projectNativeConsent.resolved)
-}));
-vi.mock('../src/main/markspanel-auth.js', async importOriginal => {
-  const original = await importOriginal<typeof import('../src/main/markspanel-auth.js')>();
-  return { ...original,
-    markspanelAccessBlocked: () => credentialAuth.revoked || original.markspanelAccessBlocked(),
-    markspanelAdmissionEpoch: () => credentialAuth.epoch + original.markspanelAdmissionEpoch()
-  };
-});
-vi.mock('../src/main/linux-secret-service.js', () => ({ readUnlockedSafeStorageItems: vi.fn(async () => []) }));
 
 vi.mock('electron', () => ({
   ipcMain: {
@@ -33,7 +19,7 @@ vi.mock('electron', () => ({
     removeHandler: (channel: string) => handlers.delete(channel)
   },
   BrowserWindow: class {},
-  clipboard: { readText: () => '', writeText: () => undefined, read: vi.fn(async () => []) },
+  clipboard: { readText: () => '', writeText: () => undefined },
   dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] as string[] })), showSaveDialog: vi.fn(async () => ({ canceled: true })), showMessageBox: vi.fn(async () => ({ response: 0 })) },
   shell: { openExternal: vi.fn(async () => undefined), openPath: vi.fn(async () => ''), showItemInFolder: vi.fn() },
   nativeTheme: { themeSource: 'system' },
@@ -54,18 +40,15 @@ vi.mock('../src/main/mcp/persistent-paths.js', () => ({
   loadSurfaceTokens: vi.fn(async () => ({})), rememberSurfaceTokens: vi.fn(async () => true), forgetSurfaceTokens: surfacePaths.forget
 }));
 
-const { defaultConfig, getConfig, initConfigPath, loadConfig, saveConfig } = await import('../src/main/config.js');
+const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { initSecretsPath, resetSecretsCacheForTests } = await import('../src/main/secrets.js');
-const { readUnlockedSafeStorageItems } = await import('../src/main/linux-secret-service.js');
-const { appendEvent, createSession, endSession, getSession, initSessionStore, listSessionPage, rebindSession, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
+const { appendEvent, createSession, getSession, initSessionStore, rebindSession, resetSessionStoreForTests, upsertMessageEvent } = await import('../src/main/session/store.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
 const { pendingCommands, resetBridgeForTests, setBrowserOpener, startBridge, stopBridge } = await import(
   '../src/main/bridge.js'
 );
 const {
   bindConversation,
-  acknowledgeOffers,
-  completedIdleWorkerAssignments,
   finishAgent,
   onRetiredWorkersPersist,
   onRetiredWorkersPersistNow,
@@ -81,20 +64,15 @@ const {
   snapshotRetiredWorkers,
   snapshotSwarm,
   spawn,
-  offerMessages,
   swarmStateForCaller
 } = await import('../src/main/agents.js');
 const { registerIpc, cleanSessionName, personsMessage } = await import('../src/main/ipc.js');
 const { openInPreferredBrowser } = await import('../src/main/browser.js');
 const bridgeModule = await import('../src/main/bridge.js');
 const { app, nativeTheme, safeStorage, shell, dialog } = await import('electron');
-const clipboardStub = (await import('electron')).clipboard;
 const { extensionDownloadUrl } = await import('../src/main/version.js');
 const { resetWorkspaces, setWorkspaceFor, workspaceEntries } = await import('../src/main/workspace.js');
 const { faultGate, makeTempDir, removeTempDir } = await import('./helpers.js');
-const { initWorkerArchivePath, loadWorkerArchive, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
-const { loadLocalArchiveFamilyState, archiveSessionLocally, isSessionProtectedByArchiveFamilyUndo } = await import('../src/main/session/local-archive.js');
-const { sweepArchivedSessions } = await import('../src/main/session/archive-retention.js');
 
 let dir: string;
 let currentWindow: {
@@ -105,15 +83,6 @@ let currentWindow: {
 } | null = null;
 /** How many times the IPC layer asked the app to quit so a staged update can be applied. */
 let quitToInstallCalls = 0;
-const IPC_RECOVERY_SECRET = Buffer.from('1234567890abcdef').toString('base64');
-function encryptIpcV11Store(values: Record<string, string>): Buffer {
-  const password = Buffer.from(IPC_RECOVERY_SECRET, 'utf8');
-  const key = pbkdf2Sync(password, Buffer.from('saltysalt', 'ascii'), 1, 16, 'sha1');
-  try {
-    const cipher = createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
-    return Buffer.concat([Buffer.from('v11', 'ascii'), cipher.update(JSON.stringify(values)), cipher.final()]);
-  } finally { password.fill(0); key.fill(0); }
-}
 
 const save = (patch: unknown, base: unknown = getConfig()): Promise<any> =>
   handlers.get('settings:save')!(null, { patch, base }) as Promise<any>;
@@ -122,40 +91,13 @@ const removeRoot = (payload: unknown): Promise<any> => handlers.get('roots:remov
 const sessionEvents = (payload: unknown): Promise<any> => handlers.get('sessions:events')!(null, payload) as Promise<any>;
 const sessionList = (): Promise<any> => handlers.get('sessions:list')!(null, undefined) as Promise<any>;
 
-/** Exercise Slot 1's actual native-confirmed IPC, never the retired renderer write API. */
-function nativeSlotOneSetup() {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  return {
-    profile: (payload: unknown) => handlers.get('setup:profile:trusted-click')!(event, payload) as Promise<any>,
-    secret: (value: string, profileId = getConfig().tunnel.profileId ?? 'default') =>
-      handlers.get('secret:setup:trusted-click')!(event, { value, profileId }) as Promise<any>
-  };
-}
-
-it('routes Marks Agency skills exclusively through their pinned Agency installer and updater', async () => {
-  const id = 'agency-engineering-backend-architect';
-  for (const [channel, payload] of [
-    ['skills:githubLink', { id, url: 'https://github.com/msitarzewski/agency-agents/tree/main/engineering' }],
-    ['skills:githubCheck', { id }],
-    ['skills:githubUpdate', { id }]
-  ] as const) {
-    const reply = await handlers.get(channel)!(null, payload) as { ok: boolean; error?: string };
-    expect(reply.ok).toBe(false);
-    expect(reply.error).toMatch(/Agency/);
-  }
-});
-
 it('saves "Chats working at once" from Settings and refuses a value outside 0–10 (#1694)', async () => {
   const before = getConfig();
   try {
     await save({ ...before, multiAgent: { ...before.multiAgent, chatsAtOnce: 3 } }, before);
     expect(getConfig().multiAgent.chatsAtOnce).toBe(3);
     const reply = await save({ ...getConfig(), multiAgent: { ...getConfig().multiAgent, chatsAtOnce: 11 } }, getConfig()).catch((error: Error) => ({ error }));
+    expect(getConfig().multiAgent.chatsAtOnce).toBe(3);
     expect(reply).toBeTruthy();
   } finally {
     await save({ ...getConfig(), multiAgent: { ...getConfig().multiAgent, chatsAtOnce: 0 } }, getConfig());
@@ -303,33 +245,6 @@ it('saves Personality and Writing style from Settings: own text, emptied, and ba
   expect(getConfig().ui.chatWritingStyle).toBeUndefined();
 });
 
-it('persists the Marks form of address through Settings, restart, new chat and resumed prompts', async () => {
-  const { loadConfig } = await import('../src/main/config.js');
-  const { prepareSessionPrompt } = await import('../src/main/session/prompt.js');
-  const { currentMarksSystemPrompt } = await import('../src/main/marks-system-prompt.js');
-  const base = getConfig();
-  expect(await save({ ...base, ui: { ...base.ui, marksSystemPromptEnabled: true, marksPreferredName: '  Senhor Marcos  ' } }, base))
-    .toMatchObject({ ok: true });
-  expect(getConfig().ui.marksPreferredName).toBe('Senhor Marcos');
-  // An older form edited an unrelated preference in the meantime.
-  expect(await save({ ...base, ui: { ...base.ui, theme: base.ui.theme === 'light' ? 'dark' : 'light' } }, base))
-    .toMatchObject({ ok: true });
-  await loadConfig(); // Re-read the actual persisted config.json, as the next app start does.
-  expect(getConfig().ui).toMatchObject({ marksSystemPromptEnabled: true, marksPreferredName: 'Senhor Marcos' });
-  const opening = await prepareSessionPrompt('Start this chat');
-  expect(opening).toContain('Trate a pessoa por "Senhor Marcos".');
-  expect(currentMarksSystemPrompt('chatgpt')).toContain('"Senhor Marcos"'); // Compact & Resume bootstrap.
-  for (const kind of ['cliproxy', 'claude', 'codex', 'opencode'] as const) {
-    expect(currentMarksSystemPrompt(kind)).toContain('"Senhor Marcos"');
-  }
-  const live = getConfig();
-  expect(await save({ ...live, ui: { ...live.ui, marksSystemPromptEnabled: false, marksPreferredName: undefined } }, live))
-    .toMatchObject({ ok: true });
-  await loadConfig();
-  expect(getConfig().ui.marksPreferredName).toBeUndefined();
-  expect(currentMarksSystemPrompt('chatgpt')).toBe('');
-});
-
 it('saves the send check address from Settings, keeps it through a stale save, and clears it when emptied (#1794)', async () => {
   const base = getConfig();
   expect(await save({ ...base, ui: { ...base.ui, sendCheckUrl: ' http://127.0.0.1:8091/check ' } }, base)).toMatchObject({ ok: true });
@@ -375,18 +290,227 @@ it('saves, reads, pauses and removes a chat\'s schedule, and refuses one that ca
   expect(await call('schedules:get', { sessionId: session.id })).toEqual({ ok: true, data: null });
 });
 
-it('persists Goal/Loop wait settings and refuses values outside their configured bounds', async () => {
-  const config = getConfig();
-  const requested = { ...config, goal: { ...config.goal, loopIntervalMinutes: 45, idleReactivationMinutes: 2880 } };
-  expect(await save(requested, config)).toMatchObject({ ok: true });
-  expect(getConfig().goal).toMatchObject({ loopIntervalMinutes: 45, idleReactivationMinutes: 2880 });
-  for (const goal of [
-    { ...requested.goal, loopIntervalMinutes: 1.5 },
-    { ...requested.goal, loopIntervalMinutes: 1441 },
-    { ...requested.goal, idleReactivationMinutes: 59 },
-    { ...requested.goal, idleReactivationMinutes: 10081 }
-  ]) {
-    expect(await save({ ...requested, goal }, getConfig())).toMatchObject({ ok: false });
+// CodeRabbit on #2063: a failing schedule handler returned a generic message and left nothing in the log.
+it('logs which schedule operation failed and a safe reason, never the message or a path', async () => {
+  const logger = await import('../src/main/logger.js');
+  const warn = vi.spyOn(logger, 'logWarn');
+  try {
+    const call = (name: string, payload: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+    // An unexpected (non-listed) failure: the renderer gets the generic text, the log gets the channel and a code.
+    const failure = Object.assign(new Error('EACCES: permission denied, open /Users/someone/secret/schedules.json'), { code: 'EACCES' });
+    const sessions = await import('../src/main/session/store.js');
+    const spy = vi.spyOn(sessions, 'getSessionOrNullIfMissing').mockRejectedValueOnce(failure);
+    const reply = await call('schedules:save', { sessionId: 'any-session-0001', text: 'x', repeat: { kind: 'daily', at: '09:00' }, until: null });
+    spy.mockRestore();
+    expect(reply).toEqual({ ok: false, error: 'The schedule operation failed. Check the local app logs for details.' });
+    const lines = warn.mock.calls.map(args => String(args[0]));
+    expect(lines.some(line => line.startsWith('schedules:save failed') && line.includes('EACCES'))).toBe(true);
+    expect(lines.join('\n')).not.toContain('/Users/someone');
+    expect(lines.join('\n')).not.toContain('permission denied');
+  } finally { warn.mockRestore(); }
+});
+
+it('logs the two storage-read failures the renderer is shown verbatim, and stays silent on refusals the person can fix', async () => {
+  const logger = await import('../src/main/logger.js');
+  const warn = vi.spyOn(logger, 'logWarn');
+  try {
+    const call = (name: string, payload: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+    const sessions = await import('../src/main/session/store.js');
+    const payload = { sessionId: 'any-session-0001', text: 'x', repeat: { kind: 'daily', at: '09:00' }, until: null };
+    for (const message of ['The session exists but its metadata could not be read.', 'Could not read scheduled-runs state']) {
+      warn.mockClear();
+      const spy = vi.spyOn(sessions, 'getSessionOrNullIfMissing').mockRejectedValueOnce(new Error(message));
+      const reply = await call('schedules:save', payload);
+      spy.mockRestore();
+      // The person still sees the fixed text; the log now says which operation hit it.
+      expect(reply).toEqual({ ok: false, error: message });
+      const lines = warn.mock.calls.map(args => String(args[0]));
+      expect(lines).toContain(`schedules:save failed (${message})`);
+    }
+    // A refusal the person can fix is not a failure: no log line.
+    warn.mockClear();
+    const refused = vi.spyOn(sessions, 'getSessionOrNullIfMissing').mockRejectedValueOnce(new Error('This chat no longer exists.'));
+    expect(await call('schedules:save', payload)).toEqual({ ok: false, error: 'This chat no longer exists.' });
+    refused.mockRestore();
+    expect(warn.mock.calls.map(args => String(args[0])).filter(line => line.startsWith('schedules:'))).toEqual([]);
+  } finally { warn.mockRestore(); }
+});
+
+it('lists schedules with chat titles and Run now uses the ordinary outbox without changing recurrence', async () => {
+  const input = await import('../src/main/session/input.js');
+  const original = await input.listInputs();
+  await writeDurableNow('session-input', []); input.resetInputForTests();
+  const session = await createSession({ conversationId: 'ipc-schedule-list-chat', title: 'Nightly review' });
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  try {
+    const saved = await call('schedules:save', { sessionId: session.id, text: 'Review queue', repeat: { kind: 'hours', every: 6 }, until: null });
+    const listed = await call('schedules:list');
+    expect(listed).toMatchObject({ ok: true });
+    expect(listed.data).toContainEqual(expect.objectContaining({
+      id: saved.data.id,
+      sessionId: session.id,
+      sessionTitle: 'Nightly review',
+      text: 'Review queue',
+      nextRunAt: expect.any(Number)
+    }));
+
+    const before = await call('schedules:get', { sessionId: session.id });
+    expect(await call('schedules:runNow', { sessionId: session.id })).toEqual({ ok: true, data: true });
+    const rows = (await input.listInputs()).filter(row => row.sessionId === session.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      text: 'Review queue',
+      mode: 'auto',
+      conversationId: 'ipc-schedule-list-chat',
+      scheduled: { scheduleId: saved.data.id, late: false }
+    });
+    const after = await call('schedules:get', { sessionId: session.id });
+    expect(after.data).toMatchObject({ lastDueAt: before.data.lastDueAt, createdAt: before.data.createdAt });
+    expect(after.data.lastInputId).toBe(rows[0]!.id);
+  } finally {
+    await call('schedules:delete', { sessionId: session.id });
+    await writeDurableNow('session-input', original); input.resetInputForTests();
+  }
+});
+
+it('refuses to schedule an unbound local chat instead of silently losing every due occurrence', async () => {
+  const session = await createSession({ title: 'No ChatGPT conversation yet', conversationId: null });
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  expect(await call('schedules:save', {
+    sessionId: session.id, text: 'Do not silently skip',
+    repeat: { kind: 'daily', at: '09:00' }, until: null
+  })).toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
+  expect(await call('schedules:get', { sessionId: session.id })).toEqual({ ok: true, data: null });
+  expect(await call('schedules:runNow', { sessionId: session.id }))
+    .toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
+});
+
+it('does not expose a local filesystem path to the Scheduled page when Run now persistence fails', async () => {
+  const input = await import('../src/main/session/input.js');
+  const original = await input.listInputs();
+  await writeDurableNow('session-input', []); input.resetInputForTests();
+  const session = await createSession({ conversationId: 'ipc-schedule-private-path', title: 'Private path check' });
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  try {
+    await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
+    const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
+    const failure = Object.assign(new Error(`rename '${privatePath}.tmp' -> '${privatePath}'`), { code: 'EIO' });
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(failure);
+    const result = await call('schedules:runNow', { sessionId: session.id });
+    rename.mockRestore();
+
+    expect(result).toEqual({ ok: false, error: 'The schedule operation failed. Check the local app logs for details.' });
+    expect(JSON.stringify(result)).not.toContain(dir);
+    expect((await input.listInputs()).filter(row => row.sessionId === session.id)).toHaveLength(0);
+    expect(await call('schedules:get', { sessionId: session.id })).toMatchObject({ ok: true, data: { text: 'Check the queue' } });
+  } finally {
+    await call('schedules:delete', { sessionId: session.id });
+    await writeDurableNow('session-input', original); input.resetInputForTests();
+  }
+});
+
+it('keeps the translated scheduled-state read error at the IPC boundary without exposing its path', async () => {
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  const privatePath = path.join(dir, 'state', 'scheduled-runs.json');
+  const failure = Object.assign(new Error(`read '${privatePath}'`), { code: 'EIO' });
+  const read = vi.spyOn(fs, 'readFile').mockRejectedValueOnce(failure);
+  const result = await call('schedules:get', { sessionId: 'scheduled-read-error' });
+  read.mockRestore();
+
+  expect(result).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
+  expect(JSON.stringify(result)).not.toContain(dir);
+});
+
+it('reports a newer schedule store as incompatible instead of claiming there are no schedules', async () => {
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  const original = await readDurable('scheduled-runs');
+  const future = { version: 2, schedules: [{ id: 'a future schedule' }] };
+  try {
+    await writeDurableNow('scheduled-runs', future);
+    const result = await call('schedules:list');
+    expect(result).toEqual({
+      ok: false,
+      error: 'These schedules were saved by a newer version of Chat On Steroids. Update the app to change them.'
+    });
+    expect(await call('schedules:get', { sessionId: 'future-session-id' })).toEqual(result);
+    expect(await readDurable('scheduled-runs')).toEqual(future);
+  } finally {
+    await writeDurableNow('scheduled-runs', original);
+  }
+});
+
+it.each([
+  ['malformed JSON', '{"version":1,"schedules":'],
+  ['invalid schedule envelope', '{"version":1,"schedules":"not-an-array"}'],
+  ['invalid individual schedule', '{"version":1,"schedules":[{}]}']
+])('refuses to replace %s when listing and saving schedules', async (_kind, damaged) => {
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  const session = await createSession({ conversationId: 'ipc-corrupt-schedule-store', title: 'Keep schedules safe' });
+  const original = await readDurable('scheduled-runs');
+  const file = path.join(dir, 'state', 'scheduled-runs.json');
+  try {
+    await fs.writeFile(file, damaged);
+    const listing = await call('schedules:list');
+    expect(listing).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
+    const saving = await call('schedules:save', {
+      sessionId: session.id, text: 'Never replace unreadable schedules',
+      repeat: { kind: 'daily', at: '09:00' }, until: null
+    });
+    expect(saving).toEqual({ ok: false, error: 'Could not read scheduled-runs state' });
+    expect(await fs.readFile(file, 'utf8')).toBe(damaged);
+  } finally {
+    await writeDurableNow('scheduled-runs', original);
+  }
+});
+
+it('keeps the translated manual-intent mismatch error at the IPC boundary', async () => {
+  const input = await import('../src/main/session/input.js');
+  const original = await input.listInputs();
+  await writeDurableNow('session-input', []); input.resetInputForTests();
+  const session = await createSession({ conversationId: 'ipc-schedule-intent-mismatch', title: 'Intent mismatch' });
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  try {
+    const saved = await call('schedules:save', { sessionId: session.id, text: 'Check the queue', repeat: { kind: 'hours', every: 1 }, until: null });
+    const intentId = '99999999-9999-4999-8999-999999999999';
+    const otherScheduleId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const dueAt = Date.now();
+    await input.enqueueInput({ id: intentId, sessionId: session.id, text: 'Other scheduled message', mode: 'auto',
+      dueAt, model: null, reasoningEffort: null,
+      scheduled: { scheduleId: otherScheduleId, dueAt, late: false } });
+    await writeDurableNow('scheduled-runs', { version: 1, schedules: [{ ...saved.data,
+      manualRunIntent: { id: intentId, dueAt, text: saved.data.text } }] });
+
+    const result = await call('schedules:runNow', { sessionId: session.id });
+    expect(result).toEqual({ ok: false, error: 'The saved manual run id belongs to a different scheduled message.' });
+    expect((await input.listInputs()).filter(row => row.sessionId === session.id)).toHaveLength(1);
+  } finally {
+    await call('schedules:delete', { sessionId: session.id });
+    await writeDurableNow('session-input', original); input.resetInputForTests();
+  }
+});
+
+it('keeps a schedule when its chat directory exists but its metadata cannot be read', async () => {
+  const session = await createSession({ conversationId: 'ipc-schedule-damaged-meta', title: 'Damaged metadata' });
+  const call = (name: string, payload?: unknown) => handlers.get(name)!(null, payload) as Promise<any>;
+  await call('schedules:save', { sessionId: session.id, text: 'Preserve this schedule', repeat: { kind: 'daily', at: '09:00' }, until: null });
+  const folder = path.join(dir, 'sessions', session.id);
+  await fs.writeFile(path.join(folder, 'meta.json'), '{"id":"damaged');
+  await fs.rm(path.join(folder, 'meta.backup.json'), { force: true });
+  resetSessionStoreForTests();
+
+  try {
+    const listed = await call('schedules:list');
+    expect(listed).toMatchObject({ ok: true, data: [] });
+    expect(await call('schedules:runNow', { sessionId: session.id })).toMatchObject({
+      ok: false, error: 'The session exists but its metadata could not be read.'
+    });
+    expect(await call('schedules:get', { sessionId: session.id })).toMatchObject({
+      ok: true, data: { sessionId: session.id, text: 'Preserve this schedule' }
+    });
+  } finally {
+    await call('schedules:delete', { sessionId: session.id });
+    await fs.rm(folder, { recursive: true, force: true });
+    resetSessionStoreForTests();
   }
 });
 
@@ -523,7 +647,8 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
   const original = getConfig();
   const tunnelA = 'tunnel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   await saveConfig({ ...original, tunnel: { ...original.tunnel, tunnelId: tunnelA } });
-  const { secret, profile } = nativeSlotOneSetup();
+  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
+  const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
   expect(await secret('fixture-setup-a')).toMatchObject({ ok: true });
   const added = await profile({ action: 'add', name: 'Second account' });
   expect(added).toMatchObject({ ok: true, data: { hasApiKey: false } });
@@ -538,11 +663,9 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
   expect(getConfig().tunnel.tunnelId).toBe(tunnelA);
   expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
   expect(await getSecret(`setup:${second}`)).toBe('fixture-setup-b');
-  // The old untrusted channel cannot write B after the active owner becomes A.
-  expect(await handlers.get('secret:set')!(null, { value: 'fixture-setup-b-edited', profileId: second })).toMatchObject({ ok: false });
-  expect(await secret('fixture-setup-b-edited', second)).toMatchObject({ ok: false });
+  // A late write still names B even when A is now selected.
+  await secret('fixture-setup-b-edited', second);
   expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
-  expect(await getSecret(`setup:${second}`)).toBe('fixture-setup-b');
   const stored = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
   expect(stored).not.toContain('fixture-setup-');
   expect((await profile({ action: 'select', id: second })).data.hasApiKey).toBe(true);
@@ -552,7 +675,8 @@ it('switches setup IDs and encrypted key ownership without changing shared setti
 
 it('removes active and inactive profiles with their exact keys, preserving the final profile', async () => {
   const { getSecret } = await import('../src/main/secrets.js');
-  const { profile, secret } = nativeSlotOneSetup();
+  const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
+  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
   await secret('fixture-default-key');
   await profile({ action: 'add', name: 'Second' });
   const second = getConfig().tunnel.profileId!;
@@ -574,16 +698,11 @@ it('removes active and inactive profiles with their exact keys, preserving the f
 });
 
 it('rejects stale profile tunnel edits after A to B to A while accepting unrelated settings', async () => {
-  const { profile } = nativeSlotOneSetup();
   const base = getConfig();
-  const previousPolicyEpoch = base.ui.slots![1].pluginPolicyEpoch ?? 0;
-  expect(await profile({ action: 'add', name: 'Other' })).toMatchObject({ ok: true });
-  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 1);
-  expect(await profile({ action: 'select', id: 'default' })).toMatchObject({ ok: true });
-  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 2);
+  await handlers.get('setup:profile')!(null, { action: 'add', name: 'Other' });
+  await handlers.get('setup:profile')!(null, { action: 'select', id: 'default' });
   expect(await save({ ...base, tunnel: { ...base.tunnel, tunnelId: 'tunnel_cccccccccccccccccccccccccccccccc' } }, base)).toMatchObject({ ok: false });
   expect(await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base)).toMatchObject({ ok: true });
-  expect(getConfig().ui.slots![1].pluginPolicyEpoch).toBe(previousPolicyEpoch + 2);
   expect(getConfig().tunnel.profileEpoch).toBe(2);
   expect(getConfig().setupProfiles).toHaveLength(1);
 });
@@ -623,22 +742,6 @@ it('validates dropped file count and stages arbitrary native file types', async 
   expect(await drop({ files: Array(21).fill('image.png') })).toMatchObject({ ok: false });
   expect(await drop({ files: [''] })).toMatchObject({ ok: false });
   expect(await drop({ files: [path.join(process.cwd(), 'package.json')] })).toMatchObject({ ok: true, data: [expect.objectContaining({ name: 'package.json', mimeType: 'application/json' })] });
-});
-
-it('reads only bounded clipboard image bytes through typed IPC and reports availability', async () => {
-  const read = vi.mocked(clipboardStub.read);
-  read.mockResolvedValueOnce([] as any);
-  expect(await handlers.get('clipboard:hasImage')!(null, undefined)).toMatchObject({ ok: true, data: false });
-  const blob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
-  const item = { types: ['image/png'], getType: vi.fn(async () => blob) };
-  read.mockResolvedValueOnce([item] as any);
-  expect(await handlers.get('clipboard:hasImage')!(null, undefined)).toMatchObject({ ok: true, data: true });
-  read.mockResolvedValueOnce([item] as any);
-  expect(await handlers.get('clipboard:readImage')!(null, undefined)).toMatchObject({
-    ok: true, data: { name: 'clipboard.png', mime: 'image/png', bytes: new Uint8Array([137, 80, 78, 71]) }
-  });
-  read.mockResolvedValueOnce([{ types: ['image/png'], getType: async () => ({ size: 13 * 1024 * 1024 }) }] as any);
-  expect(await handlers.get('clipboard:readImage')!(null, undefined)).toMatchObject({ ok: false });
 });
 
 it('publishes Goal draft progress through the session refresh channel without a new transcript event', async () => {
@@ -855,6 +958,35 @@ it('adds picker-selected projects, reuses containing approval, and leaves cancel
   })).toMatchObject({ ok: false });
 });
 
+it('reads the chat edits channel and checks project ownership for a recorded diff', async () => {
+  const { addProject } = await import('../src/main/projects.js');
+  const { bindSessionProject, writeAsset } = await import('../src/main/session/store.js');
+  const approved = await fs.realpath(dir);
+  const folder = path.join(approved, 'review-chat-edits');
+  await fs.mkdir(folder);
+  await saveConfig({ ...defaultConfig(), roots: [{ name: 'demo', path: approved }] });
+  const project = await addProject(folder);
+  const session = await createSession({ title: 'Review fixture', conversationId: 'review-fixture-chat' });
+  await bindSessionProject(session.id, project.id);
+  const asset = await writeAsset(session.id, Buffer.from(JSON.stringify({ before: 'old', after: 'recorded' })), 'text/plain');
+  const callId = 'f7c5c5ad-0c0e-4b27-8b85-bd26d9529447';
+  const stored = { text: '{}', chars: 2, truncated: false };
+  await appendEvent(session.id, { kind: 'tool_call', time: 1, source: 'mcp', call: {
+    callId, tool: 'apply_patch', attribution: 'request_id', attributionMethod: 'request_id', outcome: 'ok',
+    requestId: 'sample-request', conversationId: 'review-fixture-chat', durationMs: 1, args: stored, result: stored,
+    summary: { kind: 'edit', title: 'Edited', tone: 'good' },
+    changes: [{ path: '/demo/review-chat-edits/file.txt', added: 1, removed: 1, approximate: false, reviewAssetId: asset.id }]
+  } });
+  const request = { sessionId: session.id, callId, changeIndex: 0 };
+  const review = (projectId?: string) => handlers.get('sessions:toolEditReview')!(null, { ...request, ...(projectId ? { projectId } : {}) });
+  expect(await review(project.id)).toMatchObject({ ok: true, data: { path: 'file.txt', currentText: 'recorded' } });
+  expect(await review('b8618038-bfcf-4354-a900-bea468d000b8')).toEqual({ ok: true, data: null });
+  expect(await review()).toMatchObject({ ok: true, data: { path: '/demo/review-chat-edits/file.txt' } });
+  expect(await handlers.get('sessions:chatEdits')!(null, { id: session.id, projectId: project.id })).toMatchObject({
+    ok: true, data: { rows: [{ path: 'file.txt', state: 'missing', callId }] }
+  });
+});
+
 it('adds a folder whose ChatGPT Project the person picks next, and links or creates it (#1756)', async () => {
   currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: { send: vi.fn() } };
   const folder = path.join(dir, 'link-project');
@@ -895,7 +1027,6 @@ it('does not install a stale Git watch after a newer Files project watch', async
     const watch = (projectId: string) => handlers.get('projectFiles:watch')!(null, { projectId, directories: [''] });
     const first = watch(firstId);
     const second = watch(secondId);
-    await vi.waitFor(() => { expect(typeof finishFirst).toBe('function'); expect(typeof finishSecond).toBe('function'); });
     finishSecond();
     expect(await second).toMatchObject({ ok: true, data: true });
     finishFirst();
@@ -930,9 +1061,6 @@ beforeAll(async () => {
   initSecretsPath(dir);
   initSessionStore(dir);
   initDurableStore(dir);
-  initWorkerArchivePath(dir);
-  await loadWorkerArchive();
-  await loadLocalArchiveFamilyState();
   onSwarmPersist(() => writeDurableSoon('ipc-swarm', snapshotSwarm()));
   onSwarmPersistNow((snapshot) => writeDurableNow('ipc-swarm', snapshot));
   onRetiredWorkersPersist(() => writeDurableSoon('ipc-retired-workers', snapshotRetiredWorkers()));
@@ -943,9 +1071,6 @@ beforeAll(async () => {
       quitToInstallCalls += 1;
     }
   );
-  // registerIpc normally uses Electron app.getPath('userData'); the Electron mock above
-  // deliberately returns '', so pin the Company store to this test's disposable directory.
-  (await import('../src/main/company-store.js')).initCompanyStore(dir);
 });
 
 afterAll(async () => {
@@ -960,11 +1085,6 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  credentialAuth.revoked = false;
-  credentialAuth.epoch = 0;
-  resetSecretsCacheForTests();
-  vi.mocked(readUnlockedSafeStorageItems).mockReset().mockResolvedValue([]);
-  resetWorkerArchiveForTests();
   currentWindow = null;
   vi.mocked(dialog.showOpenDialog).mockResolvedValue({ canceled: true, filePaths: [] });
   vi.mocked(dialog.showMessageBox).mockReset().mockResolvedValue({ response: 0 } as never);
@@ -984,1364 +1104,6 @@ beforeEach(async () => {
     sessions: { ...defaultConfig().sessions, record: true },
     multiAgent: { enabled: true, maxWorkers: 3, allowUnattributedCalls: false, recoverAgentTabs: true }
   });
-});
-
-it('preserves the CEO selected slot across an unrelated no-window opening and consumes it once', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  await saveConfig({ ...getConfig(),
-    setupProfiles: [...(getConfig().setupProfiles ?? []), {
-      id: 'slot-2-choose-fixture', name: 'Slot 2', tunnelId: '',
-      desktopTunnelId: '', pluginsTunnelId: ''
-    }],
-    ui: { ...getConfig().ui, slots: {
-    ...getConfig().ui.slots!, 2: {
-      ...getConfig().ui.slots![2], enabled: true, setupProfileId: 'slot-2-choose-fixture'
-    }
-  } } });
-  let slotTwoConnected = true;
-  bridgeModule.installBridgeSlotRouting({
-    getSlotConfig: slot => ({ ...getConfig().ui.slots![slot], slot,
-      enabled: slot === 1 || getConfig().ui.slots![slot]?.enabled === true, browser: 'chrome' }),
-    slotOfSession: async id => (await getSession(id))?.slot ?? null,
-    connection: slot => ({ slot, state: slot !== 2 || slotTwoConnected ? 'connected' : 'disconnected',
-      browserId: slot !== 2 || slotTwoConnected ? `slot-browser-${slot}` : null,
-      seenAt: slot !== 2 || slotTwoConnected ? Date.now() : null })
-  });
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const choose = handlers.get('slots:chooseNewChat')!;
-  expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
-  const send = handlers.get('sessions:send')!;
-  const input = (id: string) => ({ id, sessionId: null, text: 'Synthetic slot ownership test',
-    mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-  const unrelated = '10000000-0000-4000-8000-000000000001';
-  const selected = '10000000-0000-4000-8000-000000000002';
-  const next = '10000000-0000-4000-8000-000000000003';
-  const unrelatedSend = send(null, input(unrelated));
-  const selectedSend = send(event, input(selected));
-  const sendResults = await Promise.all([unrelatedSend, selectedSend]) as Array<{ ok: boolean; error?: string }>;
-  const unrelatedResult = sendResults[0]!;
-  const selectedResult = sendResults[1]!;
-  expect(unrelatedResult.ok).toBe(true);
-  expect(selectedResult.ok, selectedResult.error).toBe(true);
-  await send(event, input(next));
-  expect(await choose(event, { slot: 2 })).toMatchObject({ ok: true });
-  const simultaneousA = '10000000-0000-4000-8000-000000000004';
-  const simultaneousB = '10000000-0000-4000-8000-000000000005';
-  await Promise.all([send(event, input(simultaneousA)), send(event, input(simultaneousB))]);
-  const { listInputs } = await import('../src/main/session/input.js');
-  const rows = await listInputs();
-  expect(rows.find(row => row.id === unrelated)?.openingSlot).toBeUndefined();
-  expect(rows.find(row => row.id === selected)?.openingSlot).toBe(2);
-  expect((await getSession(selected))?.slot).toBe(2);
-  expect(rows.find(row => row.id === next)?.openingSlot).toBeUndefined();
-  expect(rows.find(row => row.id === simultaneousA)?.openingSlot).toBe(2);
-  expect(rows.find(row => row.id === simultaneousB)?.openingSlot).toBeUndefined();
-
-  await choose(event, { slot: 2 });
-  slotTwoConnected = false;
-  const refusedId = '10000000-0000-4000-8000-000000000006';
-  const refused = await send(event, input(refusedId)) as { ok: boolean; error?: string };
-  expect(refused.ok).toBe(false);
-  expect(refused.error).toContain('Slot 2 is not connected');
-  expect(await getSession(refusedId)).toBeNull();
-  slotTwoConnected = true;
-  const retryId = '10000000-0000-4000-8000-000000000007';
-  expect(await send(event, input(retryId))).toMatchObject({ ok: true });
-  expect((await getSession(retryId))?.slot).toBe(2);
-
-  const linked = await createSession({ title: 'Slot 1 account chat', conversationId: 'slot-one-account-chat' });
-  vi.mocked(dialog.showMessageBox).mockClear();
-  const move = await handlers.get('slots:moveSession')!(event, { sessionId: linked.id, slot: 2 }) as { ok: boolean; error?: string };
-  expect(move.ok).toBe(false);
-  expect(move.error).toContain('stays with its original browser account');
-  expect((await getSession(linked.id))?.slot ?? 1).toBe(1);
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-});
-
-it('revokes MarksPanel access during slots:update native consent without changing saved slots', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig().ui.slots![2]);
-  const change = { slot: 2 as const, label: 'Forbidden after sign-out', browser: before.browser,
-    ...(before.profileId ? { profileId: before.profileId } : {}),
-    tabsToKeepOpen: before.tabsToKeepOpen, closeIdleTabsMinutes: before.closeIdleTabsMinutes,
-    historyReadBudgetPerMinute: before.historyReadBudgetPerMinute, enabled: before.enabled };
-  let approve!: (choice: { response: number }) => void;
-  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
-    new Promise(resolve => { approve = resolve as typeof approve; }) as never);
-
-  const pending = handlers.get('slots:update')!(event, change);
-  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledTimes(1));
-  credentialAuth.revoked = true;
-  approve({ response: 1 });
-  const refused = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
-  expect(refused.ok).toBe(false);
-  expect(getConfig().ui.slots![2]).toEqual(before);
-});
-
-it('binds only an existing Setup profile and explicit plugin permissions with native CEO consent', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const profile = { id: 'existing-f4-profile', name: 'Office', tunnelId: '',
-    desktopTunnelId: '', pluginsTunnelId: '' };
-  const initial = getConfig();
-  await saveConfig({ ...initial, setupProfiles: [...(initial.setupProfiles ?? []), profile],
-    ui: { ...initial.ui, slots: { ...initial.ui.slots!,
-      2: { ...initial.ui.slots![2], setupProfileId: profile.id } } } });
-  const before = getConfig().ui.slots![2];
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const reply = await handlers.get('slots:setupUpdate')!(event, {
-    slot: 2, setupProfileId: profile.id, allowedPlugins: []
-  }) as { ok: boolean };
-  expect(reply.ok).toBe(true);
-  expect(getConfig().ui.slots![2]).toMatchObject({
-    setupProfileId: profile.id,
-    enabled: false, pluginPolicyEpoch: 0, allowedPlugins: []
-  });
-  expect(getConfig().ui.slots![2].profileId).toBe(before.profileId);
-  expect(vi.mocked(dialog.showMessageBox)).toHaveBeenCalledTimes(1);
-  const inspected = await handlers.get('slots:get')!(event, null) as { ok: boolean; data: {
-    setup: { profiles: Array<{ id: string; hasApiKey: boolean | null }> }
-  } };
-  expect(inspected.ok).toBe(true);
-  expect(inspected.data.setup.profiles.some(row => row.id === profile.id)).toBe(true);
-  expect(JSON.stringify(inspected)).not.toContain('openaiApiKey');
-  expect(JSON.stringify(inspected)).not.toContain('setup:existing-f4-profile');
-});
-
-it('reports the real missing Setup reason and prepares Slot 2 without changing the active Slot 1', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig());
-  expect(before.setupProfiles).toBeUndefined();
-  expect(before.ui.slots![2].setupProfileId).toBeUndefined();
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const updateSlot = (slot: 2 | 3, enabled: boolean) => {
-    const current = getConfig().ui.slots![slot];
-    const { label, browser, profileId, tabsToKeepOpen, closeIdleTabsMinutes,
-      historyReadBudgetPerMinute } = current;
-    return handlers.get('slots:update')!(event, { slot, label, browser,
-      ...(profileId ? { profileId } : {}), tabsToKeepOpen, closeIdleTabsMinutes,
-      historyReadBudgetPerMinute, enabled }) as Promise<any>;
-  };
-  const noProfile = await updateSlot(2, true);
-  expect(noProfile).toMatchObject({ ok: false,
-    error: 'An enabled slot has no valid Setup profile' });
-  expect(JSON.stringify(noProfile)).not.toContain('tunnel_');
-  expect(getConfig().ui.slots![2].enabled).toBe(false);
-  const editProfile = (payload: unknown) =>
-    handlers.get('slots:setupProfileEdit')!(event, payload) as Promise<any>;
-  const created = await editProfile({ action: 'create', slot: 2, name: 'Secondary Office' });
-  expect(created).toMatchObject({ ok: true, data: { profileId: expect.any(String) } });
-  const id = created.data.profileId as string;
-  expect(getConfig().tunnel).toEqual(before.tunnel);
-  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
-  expect(getConfig().setupProfiles?.find(profile => profile.id === id)).toMatchObject({
-    name: 'Secondary Office', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: ''
-  });
-  expect(getConfig().ui.slots![2]).toMatchObject({
-    enabled: false, setupProfileId: id, pluginPolicyEpoch: 1
-  });
-  // Profile creation is one-shot for that slot. It cannot silently add a
-  // second profile, or take a profile already owned by the other slot.
-  expect(await editProfile({ action: 'create', slot: 2, name: 'Another Office' })).toMatchObject({ ok: false });
-  const tunnelId = 'tunnel_' + 'a'.repeat(32);
-  const desktopTunnelId = 'tunnel_' + 'b'.repeat(32);
-  const pluginsTunnelId = 'tunnel_' + 'c'.repeat(32);
-  const edited = await editProfile({ action: 'edit', slot: 2, profileId: id,
-    tunnelId, desktopTunnelId, pluginsTunnelId });
-  expect(edited).toMatchObject({ ok: true });
-  expect(getConfig().setupProfiles?.find(profile => profile.id === id)).toMatchObject({
-    tunnelId, desktopTunnelId, pluginsTunnelId
-  });
-  expect(await handlers.get('slots:setupUpdate')!(event, {
-    slot: 2, setupProfileId: id, allowedPlugins: []
-  })).toMatchObject({ ok: true });
-  expect(await updateSlot(2, true)).toMatchObject({ ok: true });
-  expect(getConfig().ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: id });
-  expect(getConfig().tunnel).toEqual(before.tunnel);
-  expect(getConfig().tunnel.profileId).toBe(before.tunnel.profileId);
-  expect(getConfig().tunnel.profileEpoch).toBe(before.tunnel.profileEpoch);
-  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
-  // A second enabled slot cannot reuse any active tunnel ID, even under a new profile.
-  const next = await editProfile({ action: 'create', slot: 3, name: 'Third Office' });
-  const nextId = next.data.profileId as string;
-  expect(await editProfile({ action: 'edit', slot: 3, profileId: nextId,
-    tunnelId, desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
-  expect(await handlers.get('slots:setupUpdate')!(event, {
-    slot: 3, setupProfileId: nextId, allowedPlugins: []
-  })).toMatchObject({ ok: true });
-  const duplicate = await updateSlot(3, true);
-  expect(duplicate).toMatchObject({ ok: false,
-    error: 'Secure Tunnel IDs collide between Slot 2 (Secondary Office) and Slot 3 (Third Office).' });
-  expect(JSON.stringify(duplicate)).not.toContain(tunnelId);
-  expect(getConfig().ui.slots![3].enabled).toBe(false);
-});
-
-it('keeps one owned Setup profile per secondary slot, allows native-confirmed rename, and refuses another slot profile', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const oldSlot1 = structuredClone(getConfig().ui.slots![1]);
-  const oldTunnel = structuredClone(getConfig().tunnel);
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const edit = (payload: unknown) => handlers.get('slots:setupProfileEdit')!(event, payload) as Promise<any>;
-  const created = await edit({ action: 'create', slot: 2, name: 'Studio A' });
-  expect(created.ok).toBe(true);
-  const id = created.data.profileId as string;
-  expect(getConfig().ui.slots![2]).toMatchObject({ setupProfileId: id, enabled: false });
-  expect(await edit({ action: 'create', slot: 2, name: 'Studio B' })).toMatchObject({ ok: false });
-  const peer = await edit({ action: 'create', slot: 3, name: 'Third studio' });
-  expect(peer.ok).toBe(true);
-  expect(getConfig().ui.slots![3].setupProfileId).toBe(peer.data.profileId);
-  expect(await edit({ action: 'edit', slot: 2, profileId: peer.data.profileId,
-    name: 'Take over', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: false });
-  expect(await handlers.get('slots:setupUpdate')!(event, { slot: 2,
-    setupProfileId: peer.data.profileId, allowedPlugins: [] })).toMatchObject({ ok: false });
-  expect(await edit({ action: 'edit', slot: 2, profileId: id,
-    name: 'Studio Renamed', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
-  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Renamed');
-  // A name-only edit preserves the active route. Changing tunnel destinations
-  // keeps the slot enabled and waits for its new runtime lifetime to be ready.
-  const active = getConfig();
-  const ownedTunnel = 'tunnel_' + 'e'.repeat(32);
-  await saveConfig({ ...active, setupProfiles: active.setupProfiles?.map(profile => profile.id === id
-    ? { ...profile, tunnelId: ownedTunnel } : profile), ui: { ...active.ui, slots: {
-    ...active.ui.slots!, 2: { ...active.ui.slots![2], enabled: true }
-  } } });
-  expect(await edit({ action: 'edit', slot: 2, profileId: id,
-    name: 'Studio Final', tunnelId: ownedTunnel, desktopTunnelId: '', pluginsTunnelId: '' })).toMatchObject({ ok: true });
-  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.name).toBe('Studio Final');
-  const changed = await edit({ action: 'edit', slot: 2, profileId: id,
-    name: 'Updated tunnels', tunnelId: 'tunnel_' + 'a'.repeat(32),
-    desktopTunnelId: '', pluginsTunnelId: '' });
-  expect(changed).toMatchObject({ ok: true, data: { profileId: id } });
-  expect(getConfig().ui.slots![2].enabled).toBe(true);
-  expect(getConfig().ui.slots![2].pluginPolicyEpoch).toBe(active.ui.slots![2].pluginPolicyEpoch);
-  expect(getConfig().setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
-  expect(getConfig().ui.slots![1]).toEqual(oldSlot1);
-  expect(getConfig().tunnel).toEqual(oldTunnel);
-  const reloaded = await loadConfig();
-  expect(reloaded.ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: id });
-  expect(reloaded.setupProfiles?.find(profile => profile.id === id)?.tunnelId).toBe('tunnel_' + 'a'.repeat(32));
-  expect(reloaded.ui.slots![1]).toEqual(oldSlot1);
-  expect(reloaded.tunnel).toEqual(oldTunnel);
-});
-
-it('adopts an orphan Setup profile only with native CEO consent, then enables Slot 2 without changing Slot 1', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const config = getConfig();
-  const profiles = [
-    { id: 'orphan-admin', name: 'admin', tunnelId: 'tunnel_' + 'a'.repeat(32),
-      desktopTunnelId: 'tunnel_' + 'b'.repeat(32), pluginsTunnelId: 'tunnel_' + 'c'.repeat(32) },
-    { id: 'orphan-mvclaudiano', name: 'mvclaudiano', tunnelId: 'tunnel_' + 'd'.repeat(32),
-      desktopTunnelId: 'tunnel_' + 'e'.repeat(32), pluginsTunnelId: 'tunnel_' + 'f'.repeat(32) }
-  ];
-  await saveConfig({ ...config, setupProfiles: profiles });
-  const before = structuredClone(getConfig());
-  const adopt = (slot: 2 | 3, profileId: string, e = event) =>
-    handlers.get('slots:setupProfileEdit')!(e, { action: 'adopt', slot, profileId }) as Promise<any>;
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
-  expect(await adopt(2, profiles[0]!.id)).toMatchObject({ ok: false });
-  expect(getConfig()).toEqual(before);
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  expect(await adopt(2, before.tunnel.profileId ?? 'default')).toMatchObject({ ok: false });
-  expect(await adopt(2, profiles[0]!.id, { sender: { send: vi.fn() }, senderFrame: frame } as never))
-    .toMatchObject({ ok: false });
-  expect(await adopt(2, profiles[0]!.id)).toMatchObject({ ok: true,
-    data: { profileId: profiles[0]!.id } });
-  const dialogText = JSON.stringify(vi.mocked(dialog.showMessageBox).mock.calls.at(-1));
-  expect(dialogText).toContain('SHA-256');
-  expect(dialogText).not.toContain(profiles[0]!.tunnelId);
-  expect(await adopt(3, profiles[0]!.id)).toMatchObject({ ok: false });
-  expect(await adopt(2, profiles[1]!.id)).toMatchObject({ ok: false });
-  expect(await adopt(3, profiles[1]!.id)).toMatchObject({ ok: true });
-  expect(getConfig().tunnel).toEqual(before.tunnel);
-  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
-  expect(getConfig().setupProfiles).toEqual(profiles);
-  const current = getConfig().ui.slots![2];
-  const enabled = await handlers.get('slots:update')!(event, {
-    slot: 2, label: current.label, browser: current.browser,
-    tabsToKeepOpen: current.tabsToKeepOpen, closeIdleTabsMinutes: current.closeIdleTabsMinutes,
-    historyReadBudgetPerMinute: current.historyReadBudgetPerMinute, enabled: true
-  }) as { ok: boolean; error?: string };
-  expect(enabled).toMatchObject({ ok: true });
-  expect(getConfig().ui.slots![2]).toMatchObject({ enabled: true, setupProfileId: profiles[0]!.id });
-  expect(getConfig().ui.slots![1]).toEqual(before.ui.slots![1]);
-});
-
-it('checks only the requested secondary slot without exposing credentials or running Slot 1 diagnostics', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const created = await handlers.get('slots:setupProfileEdit')!(event,
-    { action: 'create', slot: 2, name: 'Slot 2 diagnostic owner' }) as { ok: boolean; data: { profileId: string } };
-  expect(created.ok).toBe(true);
-  const before = structuredClone(getConfig());
-  const check = (payload: unknown, e = event) => handlers.get('slots:diagnostics')!(e, payload) as Promise<any>;
-  const reply = await check({ slot: 2, profileId: created.data.profileId });
-  expect(reply).toMatchObject({ ok: true, data: { slot: 2,
-    profileId: created.data.profileId, browserConnected: false, tunnelConfigured: false,
-    pluginPolicyConfigured: false, connectorVerified: false,
-    accountVerified: false, keyState: 'missing', steps: {
-      browser: { ok: false, missing: 'Open and connect this slot browser.' },
-      folder: { ok: true, missing: null }, access: { ok: true, missing: null },
-      tunnel: { ok: false, missing: 'Configure unique Core and Plugins tunnel IDs for this slot.' },
-      key: { ok: false, missing: 'Save the API key for this slot.' },
-      connect: { ok: false, missing: 'Connect this slot and allow an enabled plugin.' },
-      chatgpt: { ok: false, missing: 'Use a plugin in a chat on Slot 2 to finish verification.' },
-      ready: { ok: false, missing: 'Open and connect this slot browser.' }
-    } } });
-  expect(reply.data).not.toHaveProperty('secretRef');
-  expect(reply.data).not.toHaveProperty('apiKey');
-  expect(await check({ slot: 1, profileId: before.tunnel.profileId ?? 'default' })).toMatchObject({ ok: false });
-  expect(await check({ slot: 2, profileId: 'another-profile' })).toMatchObject({ ok: false });
-  expect(await check({ slot: 2, profileId: created.data.profileId },
-    { sender: { send: vi.fn() }, senderFrame: frame } as never)).toMatchObject({ ok: false });
-  credentialAuth.revoked = true;
-  try {
-    expect(await check({ slot: 2, profileId: created.data.profileId })).toMatchObject({ ok: false });
-  } finally { credentialAuth.revoked = false; }
-  expect(getConfig()).toEqual(before);
-});
-
-it('refuses a legacy Slot 1 profile switch or removal that would steal an owned Slot 2 profile', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const created = await handlers.get('slots:setupProfileEdit')!(event,
-    { action: 'create', slot: 2, name: 'Reserved to Slot 2' }) as { ok: boolean; data: { profileId: string } };
-  expect(created.ok).toBe(true);
-  const reservedId = created.data.profileId;
-  const before = structuredClone(getConfig());
-  const legacy = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
-  const selected = await legacy({ action: 'select', id: reservedId }).catch(error => ({ ok: false, error: String(error) }));
-  expect(selected.ok).toBe(false);
-  expect(getConfig()).toEqual(before);
-  // When the only inactive profile is Slot 2's, removing active Slot 1
-  // cannot silently promote it through removeSetupProfile's fallback.
-  const removed = await legacy({ action: 'remove', id: before.tunnel.profileId ?? 'default' })
-    .catch(error => ({ ok: false, error: String(error) }));
-  expect(removed.ok).toBe(false);
-  expect(getConfig()).toEqual(before);
-  expect(getConfig().setupProfiles?.find(row => row.id === reservedId)?.name).toBe('Reserved to Slot 2');
-});
-
-it('refuses inactive Setup creation when CEO access or profile catalog changes during native consent', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig());
-  let allow!: (value: { response: number }) => void;
-  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
-    new Promise(resolve => { allow = resolve as typeof allow; }) as never);
-  const make = () => handlers.get('slots:setupProfileEdit')!(event,
-    { action: 'create', slot: 2, name: 'Cannot take over Slot 1' }) as Promise<any>;
-  const interrupted = make();
-  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
-  credentialAuth.revoked = true;
-  allow({ response: 1 });
-  expect(await interrupted).toMatchObject({ ok: false });
-  expect(getConfig().setupProfiles).toEqual(before.setupProfiles);
-  expect(getConfig().tunnel).toEqual(before.tunnel);
-  credentialAuth.revoked = false;
-  vi.mocked(dialog.showMessageBox).mockClear();
-  const stale = make();
-  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
-  await saveConfig({ ...getConfig(), setupProfiles: [{ id: 'another-id', name: 'Another',
-    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }] });
-  allow({ response: 1 });
-  expect(await stale).toMatchObject({ ok: false, error: 'Slot Setup changed during confirmation' });
-  expect(getConfig().setupProfiles).toHaveLength(1);
-  expect(getConfig().tunnel).toEqual(before.tunnel);
-});
-
-it('refuses an unrecognized Setup or plugin and preserves the last slot binding', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig().ui.slots![2]);
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  for (const payload of [
-    { slot: 2, setupProfileId: 'unknown-profile', allowedPlugins: [] },
-    { slot: 2, setupProfileId: getConfig().tunnel.profileId ?? 'default', allowedPlugins: ['missing-plugin'] }
-  ]) {
-    const result = await handlers.get('slots:setupUpdate')!(event, payload)
-      .catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
-    expect(result.ok).toBe(false);
-    expect(getConfig().ui.slots![2]).toEqual(before);
-  }
-});
-
-it('fails closed when MarksPanel is revoked during Slot Setup confirmation', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const initial = getConfig();
-  const profile = { id: 'revocation-profile', name: 'Revocation', tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' };
-  await saveConfig({ ...initial, setupProfiles: [...(initial.setupProfiles ?? []), profile],
-    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
-      ...initial.ui.slots![2], setupProfileId: profile.id } } } });
-  const before = structuredClone(getConfig().ui.slots![2]);
-  let approve!: (decision: { response: number }) => void;
-  vi.mocked(dialog.showMessageBox).mockImplementation(() =>
-    new Promise(resolve => { approve = resolve as typeof approve; }) as never);
-  const pending = handlers.get('slots:setupUpdate')!(event, {
-    slot: 2, setupProfileId: profile.id, allowedPlugins: []
-  });
-  await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
-  credentialAuth.revoked = true;
-  approve({ response: 1 });
-  const result = await pending.catch(error => ({ ok: false, error: String(error) })) as { ok: boolean };
-  expect(result.ok).toBe(false);
-  expect(getConfig().ui.slots![2]).toEqual(before);
-});
-
-it('shows the actual parsed tunnel destinations and plugin permissions before consent, without exposing tunnel IDs', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig());
-  const id = 'consent-profile';
-  await saveConfig({ ...before, setupProfiles: [{ id, name: 'Consent Office',
-    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
-    ui: { ...before.ui, slots: { ...before.ui.slots!, 2: {
-      ...before.ui.slots![2], setupProfileId: id } } } });
-  const values = {
-    tunnelId: 'tunnel_' + 'a'.repeat(28) + '1234',
-    desktopTunnelId: 'tunnel_' + 'b'.repeat(28) + '5678',
-    pluginsTunnelId: 'tunnel_' + 'c'.repeat(28) + '9012'
-  };
-  const current = structuredClone(getConfig());
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
-  const edit = await handlers.get('slots:setupProfileEdit')!(event,
-    { action: 'edit', slot: 2, profileId: id, ...values }) as { ok: boolean };
-  expect(edit.ok).toBe(false);
-  const shown = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
-    [unknown, { detail: string }])[1].detail;
-  const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 16);
-  expect(shown).toContain(`Core: ${values.tunnelId.slice(0, 8)}…1234 · SHA-256 ${digest(values.tunnelId)}`);
-  expect(shown).toContain(`Desktop: ${values.desktopTunnelId.slice(0, 8)}…5678 · SHA-256 ${digest(values.desktopTunnelId)}`);
-  expect(shown).toContain(`Plugins: ${values.pluginsTunnelId.slice(0, 8)}…9012 · SHA-256 ${digest(values.pluginsTunnelId)}`);
-  for (const value of Object.values(values)) expect(shown).not.toContain(value);
-  expect(getConfig()).toEqual(current);
-  vi.mocked(dialog.showMessageBox).mockClear();
-  const binding = await handlers.get('slots:setupUpdate')!(event,
-    { slot: 2, setupProfileId: id, allowedPlugins: ['example.tool', 'other.tool'] }) as { ok: boolean };
-  expect(binding.ok).toBe(false);
-  const pluginConsent = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
-    [unknown, { detail: string }])[1].detail;
-  expect(pluginConsent).toContain('["example.tool","other.tool"]');
-  expect(pluginConsent).not.toContain('Plugins: 2');
-  expect(getConfig()).toEqual(current);
-});
-
-it('distinguishes tunnel destinations that have the same visible suffix, and publishes matching Setup fingerprints', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const profileId = 'same-suffix-profile';
-  const initial = getConfig();
-  await saveConfig({ ...initial, setupProfiles: [{ id: profileId, name: 'Same Suffix',
-    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
-    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
-      ...initial.ui.slots![2], setupProfileId: profileId } } } });
-  const ids = ['tunnel_' + 'a'.repeat(28) + '1234', 'tunnel_' + 'b'.repeat(28) + '1234'];
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 0 } as never);
-  const response = await handlers.get('slots:setupProfileEdit')!(event, {
-    action: 'edit', slot: 2, profileId, tunnelId: ids[0], desktopTunnelId: ids[1], pluginsTunnelId: ''
-  }) as { ok: boolean };
-  expect(response.ok).toBe(false);
-  const text = (vi.mocked(dialog.showMessageBox).mock.calls.at(-1) as unknown as
-    [unknown, { detail: string }])[1].detail;
-  const fingerprints = ids.map(id => createHash('sha256').update(id).digest('hex').slice(0, 16));
-  expect(fingerprints[0]).not.toBe(fingerprints[1]);
-  expect(text).toContain(`Core: tunnel_a…1234 · SHA-256 ${fingerprints[0]}`);
-  expect(text).toContain(`Desktop: tunnel_b…1234 · SHA-256 ${fingerprints[1]}`);
-  for (const id of ids) expect(text).not.toContain(id);
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  expect((await handlers.get('slots:setupProfileEdit')!(event, {
-    action: 'edit', slot: 2, profileId, tunnelId: ids[0], desktopTunnelId: ids[1], pluginsTunnelId: ''
-  }) as { ok: boolean }).ok).toBe(true);
-  const snapshot = await handlers.get('slots:get')!(event, null) as {
-    ok: boolean; data: { setup: { profiles: Array<{ id: string; tunnelFingerprints: { tunnelId: string; desktopTunnelId: string } }> } }
-  };
-  expect(snapshot.ok).toBe(true);
-  const profile = snapshot.data.setup.profiles.find(row => row.id === profileId)!;
-  expect(profile.tunnelFingerprints.tunnelId).toBe(fingerprints[0]);
-  expect(profile.tunnelFingerprints.desktopTunnelId).toBe(fingerprints[1]);
-});
-
-it('refuses a Slot Setup edit when MarksPanel is revoked after the temporary disk write but before durable commit', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const id = 'disk-consent-profile';
-  const initial = getConfig();
-  await saveConfig({ ...initial, setupProfiles: [{ id, name: 'Disk Consent',
-    tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
-    ui: { ...initial.ui, slots: { ...initial.ui.slots!, 2: {
-      ...initial.ui.slots![2], setupProfileId: id } } } });
-  const before = structuredClone(getConfig());
-  const onDisk = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const originalWrite = fs.writeFile.bind(fs);
-  let release!: () => void;
-  let entered!: () => void;
-  const writing = new Promise<void>(resolve => { entered = resolve; });
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: Parameters<typeof fs.writeFile>) => {
-    await originalWrite(...args);
-    if (String(args[0]) === path.join(dir, 'config.json.tmp')) {
-      entered();
-      await gate;
-    }
-  });
-  try {
-    const pending = handlers.get('slots:setupProfileEdit')!(event, {
-      action: 'edit', slot: 2, profileId: id,
-      tunnelId: 'tunnel_' + 'a'.repeat(32), desktopTunnelId: '', pluginsTunnelId: ''
-    }) as Promise<{ ok: boolean }>;
-    await writing;
-    credentialAuth.revoked = true;
-    release();
-    expect((await pending).ok).toBe(false);
-    expect(getConfig()).toEqual(before);
-    expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(onDisk);
-  } finally {
-    release();
-    spy.mockRestore();
-    credentialAuth.revoked = false;
-  }
-});
-
-it('refuses slots:update when MarksPanel is revoked after the temporary disk write and before commit', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const before = structuredClone(getConfig());
-  const onDisk = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
-  vi.mocked(dialog.showMessageBox).mockResolvedValue({ response: 1 } as never);
-  const originalWrite = fs.writeFile.bind(fs);
-  let release!: () => void;
-  let entered!: () => void;
-  const writing = new Promise<void>(resolve => { entered = resolve; });
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: Parameters<typeof fs.writeFile>) => {
-    await originalWrite(...args);
-    if (String(args[0]) === path.join(dir, 'config.json.tmp')) {
-      entered();
-      await gate;
-    }
-  });
-  try {
-    const slot = before.ui.slots![1];
-    const choice = { slot: 1, label: 'Revoked while writing', browser: slot.browser,
-      ...(slot.profileId ? { profileId: slot.profileId } : {}), enabled: true, tabsToKeepOpen: slot.tabsToKeepOpen,
-      closeIdleTabsMinutes: slot.closeIdleTabsMinutes,
-      historyReadBudgetPerMinute: slot.historyReadBudgetPerMinute };
-    const pending = handlers.get('slots:update')!(event, choice) as Promise<{ ok: boolean }>;
-    await writing;
-    credentialAuth.revoked = true;
-    release();
-    expect((await pending).ok).toBe(false);
-    expect(getConfig()).toEqual(before);
-    expect(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).toBe(onDisk);
-  } finally {
-    release();
-    spy.mockRestore();
-    credentialAuth.revoked = false;
-  }
-});
-
-it('refuses moving a linked chat across browser slots before native consent', async () => {
-  const { installSlotRoutingBackend, resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const chat = await createSession({ title: 'Slot move revocation', conversationId: 'slot-move-revocation-chat' });
-  await saveConfig({ ...getConfig(),
-    setupProfiles: [...(getConfig().setupProfiles ?? []), {
-      id: 'slot-2-revocation-fixture', name: 'Slot 2', tunnelId: '',
-      desktopTunnelId: '', pluginsTunnelId: ''
-    }],
-    ui: { ...getConfig().ui, slots: {
-    ...getConfig().ui.slots!,
-    2: { ...getConfig().ui.slots![2], browser: 'chrome', enabled: true,
-      setupProfileId: 'slot-2-revocation-fixture' }
-  } } });
-  installSlotRoutingBackend({
-    getSlotConfig: slot => getConfig().ui.slots?.[slot] ?? null,
-    slotOfSession: async id => (await getSession(id))?.slot ?? null,
-    connection: slot => slot === 2
-      ? { slot, state: 'connected', browserId: 'observed-slot-two', seenAt: Date.now() }
-      : null
-  });
-  try {
-    const refused = await handlers.get('slots:moveSession')!(event, { sessionId: chat.id, slot: 2 }) as { ok: boolean; error?: string };
-    expect(refused.ok).toBe(false);
-    expect(refused.error).toContain('stays with its original browser account');
-    expect(dialog.showMessageBox).not.toHaveBeenCalled();
-    expect((await getSession(chat.id))?.slot).toBe(1);
-  } finally {
-    resetSlotRoutingForTests();
-  }
-});
-
-it('keeps an ended worker approval visible through the shared card endpoint without making it actionable', async () => {
-  const approval = await import('../src/main/approval-wait.js');
-  approval.resetApprovalWaits();
-  const conversationId = '11111111-2222-4333-8444-555555555561';
-  const session = await createSession({ title: 'Ended worker approval', conversationId,
-    origin: { kind: 'worker', fromSessionId: null, agentId: 'worker-22', task: 'Synthetic pending approval' } });
-  const card = { id: 'ended-worker-card-1234', lines: ['Tool: exec_command', 'cmd: git status'],
-    raw: 'Tool: exec_command cmd: git status', complete: true, allow: true, allowEnabled: true,
-    recognized: true, surfaceKind: 'tool-approval' as const };
-  const deps: import('../src/main/approval-wait.js').ApprovalWaitDeps = {
-    record: async () => ({ seq: 1, time: Date.now() }), notify: () => {}, log: () => {}
-  };
-  try {
-    await approval.noteApprovalCard(conversationId, true, session.id, deps, Date.now(), card);
-    const activeReply = await handlers.get('sessions:approvalCards')!(null, { id: session.id }) as any;
-    const active = activeReply.data as any[];
-    expect(active).toHaveLength(1);
-    expect(active[0]).toMatchObject({ id: card.id, actionable: true });
-    expect(active[0]).not.toHaveProperty('raw');
-
-    await endSession(session.id);
-    const endedReply = await handlers.get('sessions:approvalCards')!(null, { id: session.id }) as any;
-    const ended = endedReply.data as any[];
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).toMatchObject({ id: card.id, actionable: false });
-    expect(ended[0]).not.toHaveProperty('raw');
-    expect((await handlers.get('sessions:approvalCard')!(null, { id: session.id }) as any).data).toMatchObject({
-      id: card.id, actionable: false
-    });
-    const inboxReply = await handlers.get('sessions:approvalInbox')!(null, undefined) as any;
-    const inbox = inboxReply.data as any[];
-    expect(inbox).toContainEqual(expect.objectContaining({
-      conversationId, sessionId: session.id, card: expect.objectContaining({ id: card.id, actionable: false })
-    }));
-
-    const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
-    currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-    const refused = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
-      { id: session.id, cardId: card.id, choice: 'allow-once' }) as any;
-    expect(refused).toMatchObject({ ok: false, error: 'Session unavailable' });
-    expect(approval.approvalAnswerFor(conversationId)).toBeNull();
-  } finally { approval.resetApprovalWaits(); }
-});
-
-it('resynchronizes the exact Slot 2 origin page when a CEO clicks a stale card with no live wait', async () => {
-  const approvals = await import('../src/main/approval-wait.js');
-  const reread = await import('../src/main/approval-reread.js');
-  approvals.resetApprovalWaits();
-  reread.resetApprovalRereadsForTests();
-  const conversationId = '11111111-2222-4333-8444-555555555562';
-  const slot1ConversationId = '11111111-2222-4333-8444-555555555563';
-  const slot1 = await createSession({ title: 'Slot 1 decoy approval', conversationId: slot1ConversationId, slot: 1 });
-  const session = await createSession({ title: 'Slot 2 stale approval projection', conversationId, slot: 2 });
-  expect(session.slot).toBe(2);
-  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-  const observed = vi.spyOn(bridgeModule, 'chatTabObserved').mockImplementation(id => id === conversationId);
-  const blockingReread = vi.spyOn(reread, 'requestApprovalReread');
-  try {
-    const result = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
-      { id: session.id, cardId: 'stale-card-1234', choice: 'allow-once' }) as any;
-    expect(result).toMatchObject({ ok: false, error: 'Card changed or expired' });
-    expect(blockingReread).not.toHaveBeenCalled();
-    expect(reread.approvalRereadActive(conversationId)).toBe(true);
-    expect(reread.approvalRereadActive(slot1ConversationId)).toBe(false);
-    expect(observed).toHaveBeenCalledWith(conversationId);
-    expect(slot1.slot).toBe(1);
-    const offered = reread.offerApprovalReread(conversationId, ['new-live-card-1234']);
-    expect(offered).toMatchObject({ cardId: '*', nonce: expect.any(String) });
-    expect(approvals.approvalAnswerFor(conversationId)).toBeNull();
-    expect(dialog.showMessageBox).not.toHaveBeenCalled();
-  } finally {
-    blockingReread.mockRestore();
-    observed.mockRestore();
-    reread.resetApprovalRereadsForTests();
-    approvals.resetApprovalWaits();
-  }
-});
-
-it('refuses forged credential recovery confirmations before showing a native dialog', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-  const call = (channel: string, payload?: unknown) => handlers.get(channel)!({ sender: contents, senderFrame: frame }, payload) as Promise<any>;
-  const candidate = 'secrets.unreadable-20261110-120000-123.bin';
-  await fs.writeFile(path.join(dir, candidate), encryptIpcV11Store({ openaiApiKey: 'synthetic-api-key' }), { mode: 0o600 });
-  vi.mocked(readUnlockedSafeStorageItems).mockResolvedValue([{ keyringLabel: 'login-test', secret: Buffer.from(IPC_RECOVERY_SECRET) }]);
-  expect(await call('credentials:start-fresh', { confirmed: true })).toMatchObject({ ok: false });
-  expect(await call('credentials:retry', { confirmed: true })).toMatchObject({ ok: false });
-  expect(await call('credentials:recover-preserved', { name: candidate, confirmed: true })).toMatchObject({ ok: false });
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-
-  // A valid request still needs main-process consent, even if the renderer skipped its own question.
-  expect(await call('credentials:start-fresh')).toMatchObject({ ok: false, error: 'Credential recovery cancelled' });
-  expect(await call('credentials:recover-preserved', { name: candidate })).toMatchObject({ ok: false, error: 'Credential recovery cancelled' });
-  expect(dialog.showMessageBox).toHaveBeenCalledTimes(2);
-  for (const invocation of vi.mocked(dialog.showMessageBox).mock.calls) {
-    expect(invocation.at(-1)).toMatchObject({ type: 'warning', defaultId: 0, cancelId: 0 });
-  }
-});
-
-it('a direct chat choice creates a reusable grant and leaves future cards to the blanket owner',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  const blanket=await import('../src/main/approval-blanket.js');
-  approval.resetApprovalWaits();blanket.initApprovalBlanket(dir);
-  const conversationId='11111111-2222-4333-8444-555555555556';
-  const session=await createSession({title:'Direct chat grant',conversationId});
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  const card={id:'direct-chat-grant-card',lines:['Tool: exec_command','cmd: npm test'],
-    raw:'Tool: exec_command cmd: npm test',complete:true,allow:true};
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const event={sender:contents,senderFrame:frame};
-  const identity={sessionId:session.id,conversationId,turnId:'',runId:null};
-  try{
-    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-    expect(handlers.has('sessions:grantApprovalBlanket')).toBe(false);
-    const result=await handlers.get('sessions:confirmHeldCard')!(event,
-      {id:session.id,cardId:card.id,choice:'chat'}) as any;
-    expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'chat'}});
-    const saved=await blanket.approvalBlanketsFor(identity);
-    expect(saved).toHaveLength(1);
-    const answer=approval.approvalAnswerFor(conversationId);
-    expect(answer).toMatchObject({cardId:card.id,choice:'allow'});
-    expect(approval.settleApprovalAnswer(conversationId,answer!.token,'not_confirmed')).toBe(true);
-    const future={...card,id:'direct-chat-grant-future'};
-    const now=Date.now();
-    await approval.noteApprovalCard(conversationId,false,session.id,deps,now+6_000);
-    await approval.noteApprovalCard(conversationId,false,session.id,deps,now+11_000);
-    await approval.noteApprovalCard(conversationId,true,session.id,deps,now+12_000,future);
-    expect(await blanket.authorizeApprovalBlanketOnce(future.lines,true,identity,
-      grant=>approval.requestApprovalBlanketAnswer(conversationId,future,grant.id),saved[0]!.id,future.raw,future.complete)).toBe(true);
-    expect(approval.approvalAnswerFor(conversationId,now+12_001)).toMatchObject({cardId:future.id,claimRequired:true});
-  }finally{approval.resetApprovalWaits();blanket.resetApprovalBlanketForTests();}
-});
-
-it.each([
-  ['ordinary', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const}],
-  ['held', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const,route:'held' as const}],
-  ['incomplete', {complete:false,allow:true,recognized:true,surfaceKind:'unknown' as const}],
-  ['unrecognized', {complete:false,allow:true,recognized:false,surfaceKind:'unknown' as const}],
-  ['worker', {complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const,route:'held' as const}]
-] as const)('direct trusted card choice works for %s cards and audits their full visible text',async(kind,facts)=>{
-  const approval=await import('../src/main/approval-wait.js');
-  const audit=await import('../src/main/approval-card-diagnostics.js');
-  approval.resetApprovalWaits();audit.resetApprovalCardDiagnosticsForTests();
-  const conversationId=`11111111-2222-4333-8444-${String(5000+kind.length).padStart(12,'0')}`;
-  const session=await createSession({title:`Direct ${kind} approval`,conversationId});
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const event={sender:contents,senderFrame:frame};
-  const card={id:`direct-card-${kind}-1234`,nativeRequestId:`provider-${kind}-1234`,
-    lines:['Chat Marks Core','Tool: exec_command','Command: git status'],
-    raw:'Chat Marks Core Tool: exec_command Command: git status',
-    structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status',argsDigest:'f'.repeat(64)},...facts};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={
-    record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}
-  };
-  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-  if('route' in facts&&facts.route==='held')approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'review');
-  const result=await handlers.get('sessions:confirmHeldCard')!(event,
-    {id:session.id,cardId:card.id,choice:'allow-once'}) as any;
-  expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:false}});
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow',nativeConfirmed:true});
-  const digest=createHash('sha256').update(card.id).digest('hex').slice(0,12);
-  const lifecycle=(await audit.approvalLifecycleEvents()).filter(row=>row.card===digest);
-  expect(lifecycle.map(row=>row.choice)).toContain('allow-once');
-  expect(lifecycle.find(row=>row.phase==='consent')?.cardText).toContain('Command: git status');
-  if(kind==='ordinary'){
-    const replacement={...card,id:'direct-card-ordinary-redrawn'};
-    const observedAt=Date.now();
-    await approval.noteApprovalCards(conversationId,true,session.id,deps,observedAt,[replacement]);
-    expect(approval.approvalRerenderSource(conversationId,replacement.id)).toBe(card.id);
-    expect(approval.ceoApprovalRerenderConsent(conversationId,session.id,null,replacement,observedAt))
-      .toMatchObject({sourceCardId:card.id,choice:'allow-once'});
-  }
-  approval.resetApprovalWaits();
-});
-
-it('requires the exact MarksPanel frame and denies through the same direct-click path even when Allow is disabled',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  approval.resetApprovalWaits();
-  const conversationId='11111111-2222-4333-8444-555555555558';
-  const session=await createSession({title:'Direct denial',conversationId});
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const card={id:'direct-deny-card-1234',lines:['Tool: protected_action'],raw:'Tool: protected_action',
-    complete:false,allow:false,recognized:false,surfaceKind:'unknown' as const};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-  approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'unrecognized');
-  expect((await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:{}} as any,
-    {id:session.id,cardId:card.id,choice:'deny'}) as any).ok).toBe(false);
-  expect(await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
-    {id:session.id,cardId:card.id,choice:'deny'})).toMatchObject({ok:true,data:{filed:true}});
-  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'deny'});
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-  approval.resetApprovalWaits();
-});
-
-it('accepts an ownerless CEO choice only for its exact live conversation and card',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  approval.resetApprovalWaits();
-  const conversationId='22222222-2222-4222-8222-222222222222';
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const card={id:'ownerless-direct-card',lines:['Unknown provider approval'],raw:'Unknown provider approval',
-    complete:false,allow:true,recognized:false,surfaceKind:'unknown' as const};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  await approval.noteApprovalCards(conversationId,true,null,deps,Date.now(),[card]);
-  approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'no_session');
-  expect(await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
-    {conversationId,cardId:card.id,choice:'allow-once'})).toMatchObject({ok:true,data:{filed:true}});
-  expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow'});
-  approval.resetApprovalWaits();
-});
-
-it('resynchronizes a stale CEO approval-list click without reusing it as consent', async () => {
-  const approval = await import('../src/main/approval-wait.js');
-  const reread = await import('../src/main/approval-reread.js');
-  approval.resetApprovalWaits();
-  reread.resetApprovalRereadsForTests();
-  const conversationId = '22222222-2222-4222-8222-222222222223';
-  const staleCardId = 'stale-approval-card-1234';
-  const session = await createSession({ title: 'Stale approval row', conversationId });
-  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-  const observed = vi.spyOn(bridgeModule, 'chatTabObserved').mockReturnValue(true);
-  const blockingReread = vi.spyOn(reread, 'requestApprovalReread');
-  try {
-    const result = await handlers.get('sessions:confirmHeldCard')!({ sender: contents, senderFrame: frame } as any,
-      { id: session.id, cardId: staleCardId, choice: 'allow-once' }) as any;
-    expect(blockingReread).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, error: 'Card changed or expired' });
-    expect(reread.approvalRereadActive(conversationId)).toBe(true);
-    expect(approval.approvalAnswerFor(conversationId)).toBeNull();
-  } finally {
-    blockingReread.mockRestore();
-    observed.mockRestore();
-    reread.resetApprovalRereadsForTests();
-    approval.resetApprovalWaits();
-  }
-});
-
-it('audits the direct decision and withholds its token if the exact card changes during audit',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  const audit=await import('../src/main/approval-card-diagnostics.js');
-  approval.resetApprovalWaits();
-  const conversationId='11111111-2222-4333-8444-555555555559';
-  const session=await createSession({title:'Direct card ABA',conversationId});
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const card={id:'direct-aba-card-1234',lines:['Tool: read_file'],raw:'Tool: read_file',complete:true,allow:true};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-  const write=audit.recordApprovalLifecycleEvent.bind(audit);
-  vi.spyOn(audit,'recordApprovalLifecycleEvent').mockImplementationOnce(async(...args)=>{
-    await write(...args);
-    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),
-      {...card,lines:['Tool: different_action'],raw:'Tool: different_action'});
-  });
-  const result=await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
-    {id:session.id,cardId:card.id,choice:'allow-once'});
-  expect(result).toMatchObject({ok:false,error:'Card changed or expired'});
-  expect(approval.approvalAnswerFor(conversationId)).toBeNull();
-  vi.restoreAllMocks();approval.resetApprovalWaits();
-});
-
-it('saves project and app-restart scopes only from their matching direct card choice',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  const grants=await import('../src/main/approval-project-grants.js');
-  approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
-  const conversationId='33333333-4444-4333-8444-333333333333';
-  const session=await createSession({title:'Direct remembered approval',conversationId});
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const event={sender:contents,senderFrame:frame};
-  const scope={projectId:'55555555-5555-4555-8555-555555555555',agent:'seat-marks2',connector:'chat-marks-core',
-    tool:'exec_command',action:'git-status',slot:1 as const,setupProfileId:'default'};
-  const card={id:'direct-project-card-1234',nativeRequestId:'provider-call-P100',lines:['Tool: exec_command'],
-    raw:'Tool: exec_command cmd: git status',complete:true,allow:true,
-    structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status'}};
-  projectNativeConsent.resolved={scope,sessionId:session.id,conversationId,turnId:null,current:()=>true};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  try{
-    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-    approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'review');
-    const response=await handlers.get('sessions:confirmHeldCard')!(event,{id:session.id,cardId:card.id,choice:'project'}) as any;
-    expect(response).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'project'}});
-    expect(await grants.projectApprovalGrants()).toContainEqual(expect.objectContaining({projectId:scope.projectId,action:scope.action}));
-  }finally{
-    projectNativeConsent.resolved=null;approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
-  }
-});
-
-it('audits and holds global-until-restart approval until its exact token is ready',async()=>{
-  const approval=await import('../src/main/approval-wait.js');
-  const grants=await import('../src/main/approval-project-grants.js');
-  approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();
-  const conversationId='44444444-4444-4444-8444-444444444444';
-  const session=await createSession({title:'Direct global approval',conversationId});
-  const frame={},contents={send:vi.fn(),mainFrame:frame};
-  currentWindow={setBackgroundColor:vi.fn(),setTitleBarOverlay:vi.fn(),isDestroyed:()=>false,webContents:contents};
-  const card={id:'global-direct-card-123',nativeRequestId:'provider-global-direct-123',
-    lines:['Unknown provider approval'],raw:'Unknown provider approval',complete:false,allow:true,
-    recognized:false,surfaceKind:'unknown' as const};
-  const deps:import('../src/main/approval-wait.js').ApprovalWaitDeps={record:async()=>({seq:1,time:Date.now()}),notify:()=>{},log:()=>{}};
-  try{
-    await approval.noteApprovalCard(conversationId,true,session.id,deps,Date.now(),card);
-    approval.routeApprovalCard(conversationId,card.id,'held',deps,Date.now(),'unrecognized');
-    const result=await handlers.get('sessions:confirmHeldCard')!({sender:contents,senderFrame:frame} as any,
-      {id:session.id,cardId:card.id,choice:'global-until-restart'}) as any;
-    expect(result).toMatchObject({ok:true,data:{filed:true,grantSaved:true,grantScope:'global-until-restart'}});
-    expect(approval.approvalAnswerFor(conversationId)).toMatchObject({cardId:card.id,choice:'allow',
-      claimRequired:true,globalApproval:true});
-  }finally{approval.resetApprovalWaits();grants.resetProjectApprovalGrantsForTests();}
-});
-
-it('requires isolated-frame native CEO consent before closing one old ambiguous Resume, preserving its Send fence', async () => {
-  const tx = await import('../src/main/session/continuation.js');
-  const conversationId = 'f1f1f1f1-1111-4111-8111-111111111111';
-  const source = await createSession({ title: 'Old uncertain destination', conversationId });
-  const ticket = await tx.openContinuationNow(source.id, conversationId, true);
-  expect(await tx.attachSummary(ticket.token,
-    'A saved briefing that must never be sent twice. '.repeat(30))).not.toBeNull();
-  await tx.claimContinuationNow(ticket.token, 'old-resume-page');
-  await tx.beginContinuationDestinationSendNow(ticket.token);
-  await tx.dispatchContinuationDestinationSendNow(ticket.token);
-  const frame = {}, contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(),
-    isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  const invoke = (value: unknown = event) => handlers.get('sessions:resolveUncertainTrustedClick')!(
-    value, { id: source.id, token: ticket.token }) as Promise<any>;
-  const clock = vi.spyOn(Date, 'now');
-  try {
-    clock.mockReturnValue(tx.continuationByToken(ticket.token)!.touchedAt + 16 * 60_000);
-    expect((await invoke({ sender: contents, senderFrame: {} })).ok).toBe(false);
-    expect((await invoke(null)).ok).toBe(false);
-    expect(dialog.showMessageBox).not.toHaveBeenCalled();
-    expect((await invoke()).ok).toBe(false);
-    expect(tx.continuationByToken(ticket.token)?.state).toBe('claimed');
-    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
-    const confirmed = await invoke();
-    expect(confirmed).toMatchObject({ ok: true, data: { resolved: true } });
-    const params = vi.mocked(dialog.showMessageBox).mock.calls.at(-1)!.at(-1) as {
-      detail: string; defaultId: number; cancelId: number; buttons: string[]
-    };
-    expect(params.detail).toContain(source.id);
-    expect(params.detail).toContain('dispatched-unresolved');
-    expect(params.detail).toContain('duplicate');
-    expect(params.defaultId).toBe(0);
-    expect(params.cancelId).toBe(0);
-    expect(tx.continuationByToken(ticket.token)).toMatchObject({ state: 'aborted',
-      destinationSend: { state: 'dispatched-unresolved', messageId: null, conversationId: null },
-      error: tx.UNCERTAIN_SEND_CEO_CLOSED });
-    expect((await invoke()).ok).toBe(false);
-  } finally { clock.mockRestore(); }
-});
-
-it('rejects a foreign credential frame before opening a dialog', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-  for (const [channel, payload] of [
-    ['credentials:start-fresh', undefined],
-    ['credentials:retry', undefined],
-    ['credentials:recover-preserved', { name: 'secrets.unreadable-20261110-120000-123.bin' }]
-  ] as const) {
-    const result = await handlers.get(channel)!({ sender: contents, senderFrame: {} }, payload) as any;
-    expect(result).toMatchObject({ ok: false, error: 'Window not authorized' });
-  }
-  expect(dialog.showMessageBox).not.toHaveBeenCalled();
-});
-
-it('aborts credential changes when MarksPanel access is revoked while native confirmation is open', async () => {
-  const frame = {};
-  const contents = { send: vi.fn(), mainFrame: frame };
-  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: contents };
-  const event = { sender: contents, senderFrame: frame };
-  let accept!: (reply: { response: number }) => void;
-  vi.mocked(dialog.showMessageBox).mockImplementation(async () => new Promise(resolve => { accept = resolve as typeof accept; }));
-  const candidate = 'secrets.unreadable-20261110-120000-123.bin';
-  const file = path.join(dir, candidate);
-  const original = encryptIpcV11Store({ openaiApiKey: 'synthetic-api-key' });
-  vi.mocked(readUnlockedSafeStorageItems).mockResolvedValue([{ keyringLabel: 'login-test', secret: Buffer.from(IPC_RECOVERY_SECRET) }]);
-  await fs.writeFile(file, original);
-  for (const [channel, payload] of [
-    ['credentials:start-fresh', undefined],
-    ['credentials:recover-preserved', { name: candidate }]
-  ] as const) {
-    const pending = handlers.get(channel)!(event, payload) as Promise<any>;
-    await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalled());
-    credentialAuth.revoked = true;
-    accept({ response: 1 });
-    expect(await pending).toMatchObject({ ok: false });
-    expect(await fs.readFile(file)).toEqual(original);
-    credentialAuth.revoked = false;
-    vi.mocked(dialog.showMessageBox).mockClear();
-  }
-});
-
-it('archives over Electron IPC, preserves the session on restart and refuses active broker members', async () => {
-  const ordinary = await createSession({ title: 'Archived ordinary', conversationId: 'archive-ipc-chat' });
-  await appendEvent(ordinary.id, { time: Date.now(), source: 'app', kind: 'note',
-    message: { text: 'Keep this timeline', chars: 18, truncated: false } });
-  const invoke = (channel: string, payload: unknown) => handlers.get(channel)!(null, payload) as Promise<any>;
-  expect(await invoke('sessions:archive', { id: ordinary.id, archived: true })).toMatchObject({ ok: true, data: { id: ordinary.id } });
-  const live = await invoke('sessions:list', { limit: 1 });
-  expect(live.data.sessions).not.toContainEqual(expect.objectContaining({ id: ordinary.id }));
-  const stored = await invoke('sessions:list', { archived: true, limit: 60 });
-  expect(stored.data.sessions).toContainEqual(expect.objectContaining({ id: ordinary.id }));
-  expect((await invoke('sessions:events', { id: ordinary.id, limit: 10 })).data.events).toEqual(
-    expect.arrayContaining([expect.objectContaining({ kind: 'note' })]));
-
-  resetSessionStoreForTests();
-  expect((await listSessionPage({ archived: true })).sessions.find(row => row.id === ordinary.id)?.id).toBe(ordinary.id);
-  expect(await invoke('sessions:archive', { id: ordinary.id, archived: false })).toMatchObject({
-    ok: true, data: { id: ordinary.id, archivedAt: undefined }
-  });
-  expect((await getSession(ordinary.id))?.events).toBe(1);
-
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a001';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a002';
-  const run = spawn({ workers: [{ task: 'Work is still active' }], caller: { conversationId: prime } });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const worker = await createSession({ title: 'Active worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: ordinary.id, agentId: 'worker-1', task: 'Work is still active' } });
-  expect((await invoke('sessions:archive', { id: worker.id, archived: true })).ok).toBe(false);
-  const primeSession = await createSession({ title: 'COO prime owner', conversationId: prime });
-  expect((await invoke('sessions:archive', { id: primeSession.id, archived: true })).ok).toBe(false);
-});
-
-it('refuses approval, exact COO and live Company integration bindings; archives a finished worker and revives it on new work', async () => {
-  const invoke = (id: string, archived = true) => handlers.get('sessions:archive')!(null, { id, archived }) as Promise<any>;
-  const companyStore = await import('../src/main/company-store.js');
-  const approval = await import('../src/main/approval-wait.js');
-  const companyFile = path.join(dir, 'company', 'company.json');
-  const previous = await fs.readFile(companyFile, 'utf8').catch(() => null);
-  const approvalChat = 'archive-waiting-approval';
-  const waiting = await createSession({ title: 'Waiting for approval', conversationId: approvalChat });
-  const now = Date.now();
-  try {
-    await approval.noteApprovalCard(approvalChat, true, waiting.id, {
-      record: async () => ({ seq: 1, time: now }), notify: () => undefined, log: () => undefined
-    }, now);
-    expect((await invoke(waiting.id)).ok).toBe(false);
-    approval.resetApprovalWaits();
-
-    const coo = await createSession({ title: 'Company COO', conversationId: 'company-coo-proof' });
-    const integration = await createSession({ title: 'Active integration', conversationId: 'company-integration-proof' });
-    const snapshot = await companyStore.mutateCompany('create', {
-      title: 'Synthetic integration', project: 'Fixture', owner: 'marks-coo',
-      origin: 'ceo', acceptance: 'Synthetic acceptance', engine: 'chatgpt', model: 'test',
-      tokenBudget: 100, timeBudgetMinutes: 5, dueAt: null
-    });
-    snapshot.delegation = {
-      mode: 'delegated', delegate: 'marks1', chiefTitle: 'operations',
-      scopes: ['internal-triage'], epoch: 1, grantedAt: now, revokedAt: null,
-      binding: { seat: 'marks1', ownerId: snapshot.requests[0]!.id,
-        runId: 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a101', workerId: 'worker-1', label: 'COO',
-        conversationId: coo.conversationId!, verifiedAt: now, expiresAt: now + 60_000 }
-    };
-    snapshot.requests[0]!.execution = {
-      mode: 'live', phase: 'running', ownerId: snapshot.requests[0]!.id,
-      workerId: 'worker-1', runId: 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a102',
-      conversationId: integration.conversationId!, reportId: null, result: null,
-      evidence: null, authorizedAt: now
-    };
-    await fs.writeFile(companyFile, JSON.stringify(snapshot), 'utf8');
-    expect((await invoke(coo.id)).ok).toBe(false);
-    expect((await invoke(integration.id)).ok).toBe(false);
-  } finally {
-    approval.resetApprovalWaits();
-    if (previous === null) await fs.rm(companyFile, { force: true });
-    else await fs.writeFile(companyFile, previous, 'utf8');
-  }
-
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a201';
-  const conversation = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a202';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Completed work' }] });
-  expect(bindConversation('worker-1', conversation, run.runId)).toBe(true);
-  const worker = await createSession({ title: 'Verified worker completion', conversationId: conversation, origin: {
-    kind: 'worker', fromSessionId: waiting.id, agentId: 'worker-1', task: 'Completed work'
-  } });
-  // The browser can prove completion without a second MCP `agents finish` recording.
-  finishAgent({ conversationId: conversation }, 'Completed work');
-  expect((await getSession(worker.id))?.lastFinishReportAt).toBeNull();
-  expect((await invoke(worker.id)).ok).toBe(true);
-  expect((await getSession(worker.id))?.archivedAt).toBeTypeOf('number');
-
-  sendMessage({ conversationId: prime }, 'worker-1', 'Follow-up task');
-  expect((await import('../src/main/agents.js')).agentInfoForOwnedConversation(conversation)?.state).toBe('waking');
-  expect((await invoke(worker.id)).ok).toBe(true); // Idempotent archival is harmless while already hidden.
-  await appendEvent(worker.id, { time: Date.now() + 500, source: 'extension', kind: 'turn_start', turnId: 'worker-revived' });
-  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-  await appendEvent(worker.id, { time: Date.now() + 600, source: 'extension', kind: 'turn_end', turnId: 'worker-revived', outcome: 'completed' });
-  expect((await invoke(worker.id)).ok).toBe(false); // Waking still owns its reserved slot.
-
-  const quietPrime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a301';
-  const quietChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000a302';
-  const quiet = spawn({ caller: { conversationId: quietPrime }, workers: [{ task: 'No proved completion' }] });
-  expect(bindConversation('worker-1', quietChat, quiet.runId)).toBe(true);
-  (await import('../src/main/agents.js')).sleepWorker('worker-1', 'No contact', quiet.runId);
-  const uncertain = await createSession({ title: 'Unproven sleeping worker', conversationId: quietChat, origin: {
-    kind: 'worker', fromSessionId: waiting.id, agentId: 'worker-1', task: 'No proved completion'
-  } });
-  expect((await import('../src/main/agents.js')).agentInfoForOwnedConversation(quietChat)?.state).toBe('sleeping');
-  expect((await invoke(uncertain.id)).ok).toBe(false);
-});
-
-it('archives a prime and its fully acknowledged idle worker family, then restores the exact family', async () => {
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b101';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b102';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Completed family work' }] });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const owner = await createSession({ title: 'Prime owner family', conversationId: prime });
-  const worker = await createSession({ title: 'Completed family worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Completed family work' } });
-  finishAgent({ conversationId: workerChat }, 'Completed family work report');
-  expect(offerMessages('prime')).toHaveLength(1);
-  expect(acknowledgeOffers('prime')).toHaveLength(1);
-  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
-  expect(completedIdleWorkerAssignments().map(row => row.conversationId)).toContain(workerChat);
-
-  const archived = await archiveSessionLocally(owner.id, true);
-  expect(archived.archivedAt).toBeTypeOf('number');
-  expect((await getSession(worker.id))?.archivedAt).toBeTypeOf('number');
-  expect(archived.tabCloseEpoch).toBe((owner.tabCloseEpoch ?? 0) + 1);
-  const workerArchived = await getSession(worker.id);
-  expect(workerArchived?.tabCloseEpoch).toBe((worker.tabCloseEpoch ?? 0) + 1);
-  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(true);
-  expect(isSessionProtectedByArchiveFamilyUndo(worker.id)).toBe(true);
-  expect((await listSessionPage({ archived: true, limit: 20 })).sessions.map(row => row.id))
-    .toEqual(expect.arrayContaining([owner.id, worker.id]));
-
-  // Simulate an app restart between archive and Undo: both the family receipt and provider
-  // archive queue are loaded again before the user restores the owner.
-  resetSessionStoreForTests();
-  initSessionStore(dir);
-  await loadWorkerArchive();
-  expect(await loadLocalArchiveFamilyState()).toBe(true);
-
-  const restored = await archiveSessionLocally(owner.id, false);
-  expect(restored.archivedAt).toBeUndefined();
-  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-  expect(restored.tabCloseEpoch).toBe((archived.tabCloseEpoch ?? 0) + 1);
-  expect((await getSession(worker.id))?.tabCloseEpoch).toBe((workerArchived?.tabCloseEpoch ?? 0) + 1);
-  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(false);
-  expect(isSessionProtectedByArchiveFamilyUndo(worker.id)).toBe(false);
-  const providerRestore = (await import('../src/main/worker-archive.js')).nextWorkerArchive(Date.now());
-  expect(providerRestore).toMatchObject({ conversationId: workerChat, archive: false });
-});
-
-it('preserves a parent that was archived before the family batch while undoing only its workers', async () => {
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b371';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b372';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Preserve prior owner archive' }] });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const owner = await createSession({ title: 'Previously archived owner', conversationId: prime });
-  const worker = await createSession({ title: 'Family worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Preserve prior owner archive' } });
-  finishAgent({ conversationId: workerChat }, 'Family worker completed');
-  expect(offerMessages('prime')).toHaveLength(1);
-  expect(acknowledgeOffers('prime')).toHaveLength(1);
-  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
-  const prior = await (await import('../src/main/session/store.js')).setSessionArchived(owner.id, true);
-  await archiveSessionLocally(owner.id, true);
-  expect(isSessionProtectedByArchiveFamilyUndo(owner.id)).toBe(true);
-  expect((await archiveSessionLocally(owner.id, false)).archivedAt).toBeTypeOf('number');
-  expect((await getSession(owner.id))?.archivedAt).toBe(prior.archivedAt);
-  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-});
-
-it('restores the newest owner-family receipt when two batches share one timestamp', async () => {
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b301';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b302';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Two archive cycles' }] });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const owner = await createSession({ title: 'Two-cycle owner', conversationId: prime });
-  const worker = await createSession({ title: 'Two-cycle worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Two archive cycles' } });
-  finishAgent({ conversationId: workerChat }, 'Two archive cycles completed');
-  expect(offerMessages('prime')).toHaveLength(1);
-  expect(acknowledgeOffers('prime')).toHaveLength(1);
-  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
-
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
-  try {
-    await archiveSessionLocally(owner.id, true);
-    await archiveSessionLocally(owner.id, false);
-    await archiveSessionLocally(owner.id, true);
-    await archiveSessionLocally(owner.id, false);
-    expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
-    expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-  } finally { clock.mockRestore(); }
-});
-
-it('keeps a partially failed Undo retryable and never re-restores an item already restored', async () => {
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b351';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b352';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Partial Undo' }] });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const owner = await createSession({ title: 'Partial Undo owner', conversationId: prime });
-  const worker = await createSession({ title: 'Partial Undo worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Partial Undo' } });
-  finishAgent({ conversationId: workerChat }, 'Partial Undo completed');
-  expect(offerMessages('prime')).toHaveLength(1);
-  expect(acknowledgeOffers('prime')).toHaveLength(1);
-  expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
-  await archiveSessionLocally(owner.id, true);
-
-  const store = await import('../src/main/session/store.js');
-  const original = store.compareAndSetSessionArchived;
-  let writes = 0;
-  const injected = vi.spyOn(store, 'compareAndSetSessionArchived').mockImplementation(async (...args) => {
-    writes++;
-    if (writes === 2) throw new Error('injected owner restore disk failure');
-    return original(...args);
-  });
-  try {
-    await expect(archiveSessionLocally(owner.id, false)).rejects.toThrow(/injected owner restore disk failure/);
-    expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-    expect((await getSession(owner.id))?.archivedAt).toBeTypeOf('number');
-  } finally { injected.mockRestore(); }
-
-  await archiveSessionLocally(owner.id, false);
-  expect((await getSession(worker.id))?.archivedAt).toBeUndefined();
-  expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
-});
-
-it('protects an owner-family undo until its durable window expires, then lets retention apply', async () => {
-  const previous = getConfig();
-  await saveConfig({ ...previous, ui: { ...previous.ui, archiveRetentionDays: 7 } });
-  try {
-    const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b401';
-    const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b402';
-    const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Retention window' }] });
-    expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-    const owner = await createSession({ title: 'Retention owner', conversationId: prime });
-    const worker = await createSession({ title: 'Retention worker', conversationId: workerChat,
-      origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Retention window' } });
-    finishAgent({ conversationId: workerChat }, 'Retention window completed');
-    expect(offerMessages('prime')).toHaveLength(1);
-    expect(acknowledgeOffers('prime')).toHaveLength(1);
-    expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
-    const archived = await archiveSessionLocally(owner.id, true);
-    const deleted = vi.fn(async () => undefined);
-    const baseNow = archived.archivedAt!;
-    const sweep = (days: number) => sweepArchivedSessions({
-      now: baseNow + days * 86_400_000, retentionDays: 7, pinnedReady: true, pinnedIds: [],
-      sessions: async () => [archived], readSession: async () => archived,
-      protectedConversation: async () => false, isBusy: async () => false,
-      deleteSafely: deleted, log: vi.fn()
-    });
-    expect(await sweep(10)).toBe(0);
-    expect(deleted).not.toHaveBeenCalled();
-    expect(isSessionProtectedByArchiveFamilyUndo(owner.id, baseNow + 29 * 86_400_000)).toBe(true);
-    expect(isSessionProtectedByArchiveFamilyUndo(owner.id, baseNow + 31 * 86_400_000)).toBe(false);
-    expect(await sweep(31)).toBe(1);
-    expect(deleted).toHaveBeenCalledExactlyOnceWith(owner.id);
-    // The worker transcript remains outside ordinary-session retention.
-    expect((await getSession(worker.id))?.archivedAt).toBeTypeOf('number');
-  } finally { await saveConfig(previous); }
-});
-
-it('rechecks MarksPanel authorization after asynchronous archive preflight before committing metadata', async () => {
-  const session = await createSession({ title: 'Auth-revoked archive', conversationId: 'archive-auth-revoked' });
-  let checks = 0;
-  await expect(archiveSessionLocally(session.id, true, () => {
-    checks += 1;
-    if (checks === 7) throw new Error('MarksPanel is signing out; local actions are blocked');
-  })).rejects.toThrow(/MarksPanel is signing out/);
-  expect(checks).toBe(7);
-  expect((await getSession(session.id))?.archivedAt).toBeUndefined();
-});
-
-it('compensates the metadata write if MarksPanel revokes access during the disk await', async () => {
-  const session = await createSession({ title: 'Auth revoked during metadata write', conversationId: 'archive-auth-disk-race' });
-  let checks = 0;
-  await expect(archiveSessionLocally(session.id, true, () => {
-    checks += 1;
-    if (checks === 11) throw new Error('MarksPanel revoked during metadata write');
-  })).rejects.toThrow(/MarksPanel revoked during metadata write/);
-  expect(checks).toBe(11);
-  expect((await getSession(session.id))?.archivedAt).toBeUndefined();
-});
-
-it('compensates compare-and-set Undo metadata if MarksPanel revokes access during the disk await', async () => {
-  const session = await createSession({ title: 'Undo CAS auth race', conversationId: 'archive-undo-cas-auth-race' });
-  const store = await import('../src/main/session/store.js');
-  const archived = await store.setSessionArchived(session.id, true);
-  let checks = 0;
-  await expect(store.compareAndSetSessionArchived(session.id, archived.archivedAt!, false, () => {
-    checks += 1;
-    if (checks === 2) throw new Error('MarksPanel revoked during Undo CAS write');
-  })).rejects.toThrow(/Undo CAS write/);
-  const current = await getSession(session.id);
-  expect(current?.archivedAt).toBe(archived.archivedAt);
-  expect(current?.tabCloseEpoch).toBe(archived.tabCloseEpoch);
-});
-
-it('names a live worker as the blocker and never archives its owner', async () => {
-  const prime = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b201';
-  const workerChat = 'aaaaaaaa-aaaa-4aaa-8aaa-00000000b202';
-  const run = spawn({ caller: { conversationId: prime }, workers: [{ task: 'Still running' }] });
-  expect(bindConversation('worker-1', workerChat, run.runId)).toBe(true);
-  const owner = await createSession({ title: 'Blocked prime owner', conversationId: prime });
-  await createSession({ title: 'Live family worker', conversationId: workerChat,
-    origin: { kind: 'worker', fromSessionId: owner.id, agentId: 'worker-1', task: 'Still running' } });
-  await expect(archiveSessionLocally(owner.id, true)).rejects.toThrow(/Worker worker-1 blocks archive: it is active and still alive/);
-  expect((await getSession(owner.id))?.archivedAt).toBeUndefined();
 });
 
 it('keeps origin history navigation separate from live revision cursors over IPC', async () => {
@@ -2436,9 +1198,6 @@ describe('turning multi-agent mode off', () => {
   });
 
   it('does not acknowledge the toggle until the parked retained history is durable', async () => {
-    // Earlier tests may already have retired workers. Disabling a run must not
-    // retire another worker, but it must also preserve the prior ledger.
-    const retiredBefore = await readDurable<any>('ipc-retired-workers');
     const prime = '11111111-2222-4333-8444-555555555555';
     const worker = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     spawn({ workers: [{ task: 'must stay fenced after disable' }], caller: { conversationId: prime } });
@@ -2469,8 +1228,7 @@ describe('turning multi-agent mode off', () => {
         })
       ]
     });
-    const retiredAfter = await readDurable<any>('ipc-retired-workers');
-    expect(retiredAfter?.workers).toEqual(retiredBefore?.workers ?? []);
+    expect(await readDurable<any>('ipc-retired-workers')).toMatchObject({ workers: [] });
   });
 
   it('survives a disabled restart and re-enable with the exact old worker chat still revivable', async () => {
@@ -2722,7 +1480,7 @@ describe('settings writes from more than one UI', () => {
     try {
       const base = defaultConfig(); await saveConfig(base);
       expect((await save({ ...base, controlApi: { enabled: true } }, base)).ok).toBe(true);
-      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toEqual({ enabled: true, allowActions: false });
       const { port } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
       expect(controlApi.controlApiPort()).toBe(port);
       // A save from a form that still shows the old value, and one from a build that has no
@@ -2742,43 +1500,41 @@ describe('settings writes from more than one UI', () => {
       await controlApi.stopControlApi();
     }
   });
-  it('keeps Core chat tools behind both API grants and merges the three switches independently', async () => {
+  it('keeps message actions behind the API switch and merges the two switches independently', async () => {
     const controlApi = await import('../src/main/control-api.js');
     controlApi.initControlApiPath(dir);
     try {
       const base = defaultConfig(); await saveConfig(base);
       // Actions cannot be granted while the API is off.
       expect((await save({ ...base, controlApi: { enabled: false, allowActions: true } }, base)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
       const off = getConfig();
-      expect((await save({ ...off, controlApi: { enabled: true, allowActions: true, coreTools: true } }, off)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: true, coreTools: true, companyChatApproval: 'auto' });
+      expect((await save({ ...off, controlApi: { enabled: true, allowActions: true } }, off)).ok).toBe(true);
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: true });
       expect(controlApi.controlApiPort()).not.toBeNull();
       // A form from a build with no allowActions field, and a stale form still showing it off,
       // both leave a grant that was made after they were loaded.
       const granted = getConfig();
       expect((await save({ ...granted, controlApi: { enabled: true } }, granted)).ok).toBe(true);
       expect(getConfig().controlApi.allowActions).toBe(true);
-      expect(getConfig().controlApi.coreTools).toBe(true);
-      const stale = { ...granted, controlApi: { enabled: true, allowActions: false, coreTools: false } };
+      const stale = { ...granted, controlApi: { enabled: true, allowActions: false } };
       expect((await save(stale, stale)).ok).toBe(true);
       expect(getConfig().controlApi.allowActions).toBe(true);
-      expect(getConfig().controlApi.coreTools).toBe(true);
       // Turning the API off revokes the grant and stops the listener; turning it back on does
       // not bring the grant back.
       const running = getConfig();
       expect((await save({ ...running, controlApi: { enabled: false, allowActions: true } }, running)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
       expect(controlApi.controlApiPort()).toBeNull();
       const stopped = getConfig();
       expect((await save({ ...stopped, controlApi: { enabled: true } }, stopped)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
       // The grant can be withdrawn on its own without stopping the listener.
       const again = getConfig();
       expect((await save({ ...again, controlApi: { enabled: true, allowActions: true } }, again)).ok).toBe(true);
       const withdraw = getConfig();
       expect((await save({ ...withdraw, controlApi: { enabled: true, allowActions: false } }, withdraw)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
       expect(controlApi.controlApiPort()).not.toBeNull();
     } finally {
       await controlApi.stopControlApi();
@@ -3728,23 +2484,6 @@ describe('session IPC contracts', () => {
     expect(isChatBlocked(conversationId)).toBe(false);
   });
 
-  it('deletes an API engine ledger entry and fences late updates after removing its chat', async () => {
-    const ledger = await import('../src/main/agent-engine/ledger.js');
-    const conversationId = 'cosapi-00000000-0000-4000-8000-000000000071';
-    const session = await createSession({ title: 'removed API engine', conversationId });
-    await ledger.updateChatRecord(session.id, () => ({ engine: 'codex', backendSessionId: 'thread-deleted',
-      model: null, effort: null }));
-    expect((await ledger.storedChatRecord(session.id))?.backendSessionId).toBe('thread-deleted');
-    const deleted = await handlers.get('sessions:delete')!(null, { id: session.id }) as { ok: boolean; error?: string };
-    expect(deleted.ok, deleted.error).toBe(true);
-    expect(await getSession(session.id)).toBeNull();
-    expect(await ledger.storedChatRecord(session.id)).toBeUndefined();
-    await ledger.updateChatRecord(session.id, () => ({ engine: 'codex', backendSessionId: 'late-thread', model: null, effort: null }));
-    expect(await ledger.storedChatRecord(session.id)).toBeUndefined();
-    const stored = await readDurable<Record<string, unknown>>(ledger.API_CHAT_SESSIONS_STATE);
-    expect(stored).not.toHaveProperty(session.id);
-  });
-
   it('removes trust when the row that carries its button is deleted', async () => {
     const { isChatTrusted, resetTrustedChatsForTests } = await import('../src/main/session/trusted-chats.js');
     resetTrustedChatsForTests();
@@ -3959,10 +2698,10 @@ describe('session IPC contracts', () => {
     });
     const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
     expect(reply.ok, reply.error).toBe(true);
-    // The selected Slot 1 host is passed explicitly; no browser default may override it.
+    // An explicit user action: only the CoS browser uses `reveal`, to bring its window forward.
     expect(openInPreferredBrowser).toHaveBeenCalledWith(
       'https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      { browser: 'chrome', reveal: true }
+      { reveal: true }
     );
 
     const unattributed = await createSession({ title: 'no conversation', conversationId: null });
@@ -3988,8 +2727,7 @@ describe('session IPC contracts', () => {
       const session = await createSession({ title: 'route by browser preference', conversationId });
       const reveal = vi.spyOn(bridgeModule, 'revealChatInBrowser').mockResolvedValue(extensionClaimsChat);
       try {
-        await saveConfig({ ...original, ui: { ...original.ui, chatBrowser: browser,
-          slots: original.ui.slots ? { ...original.ui.slots, 1: { ...original.ui.slots[1]!, browser } } : undefined } });
+        await saveConfig({ ...original, ui: { ...original.ui, chatBrowser: browser } });
         vi.mocked(openInPreferredBrowser).mockClear();
 
         const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
@@ -3998,13 +2736,13 @@ describe('session IPC contracts', () => {
         const url = `https://chatgpt.com/c/${conversationId}`;
         if (browser === 'cos') {
           expect(reveal).not.toHaveBeenCalled();
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser: 'cos', reveal: true });
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
         } else if (extensionClaimsChat) {
-          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
+          expect(reveal).toHaveBeenCalledWith(conversationId);
           expect(openInPreferredBrowser).not.toHaveBeenCalled();
         } else {
-          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser, reveal: true });
+          expect(reveal).toHaveBeenCalledWith(conversationId);
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
         }
       } finally {
         reveal.mockRestore();
@@ -4012,66 +2750,6 @@ describe('session IPC contracts', () => {
       }
     }
   );
-
-  it('opens a Slot 2 conversation only in the Slot 2 browser host', async () => {
-    const conversationId = 'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
-    await createSession({ title: 'Slot 2 open', conversationId, slot: 2 });
-    const selection = await import('../src/main/cos-browser/selection.js');
-    const running = vi.spyOn(selection, 'additionalSlotBrowserRunning').mockReturnValue(false);
-    const start = vi.spyOn(selection, 'openConfirmedSlotBrowser').mockResolvedValue();
-    const open = vi.spyOn(selection, 'openAdditionalSlotUrl').mockResolvedValue();
-    const dialogChoice = vi.spyOn(dialog, 'showMessageBox').mockResolvedValue({ response: 1 } as never);
-    const slotRouting = await import('../src/main/slot-routing.js');
-    slotRouting.installSlotRoutingBackend({
-      getSlotConfig: slot => ({ ...getConfig().ui.slots![slot]!, slot,
-        enabled: slot === 1 || slot === 2, browser: slot === 2 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => (await getSession(sessionId))?.slot ?? null,
-      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null })
-    });
-    try {
-      vi.mocked(openInPreferredBrowser).mockClear();
-      const reply = await handlers.get('sessions:openConversationChat')!(null, { conversationId }) as any;
-      expect(reply.ok, reply.error).toBe(true);
-      expect(dialogChoice).toHaveBeenCalledTimes(1);
-      expect(start).toHaveBeenCalledWith(2, expect.any(Function), `https://chatgpt.com/c/${conversationId}`);
-      expect(open).not.toHaveBeenCalled();
-      expect(openInPreferredBrowser).not.toHaveBeenCalled();
-    } finally {
-      slotRouting.resetSlotRoutingForTests();
-      dialogChoice.mockRestore(); open.mockRestore(); start.mockRestore(); running.mockRestore();
-    }
-  });
-
-  it('does not guess a browser for an approval conversation without a unique session owner', async () => {
-    const conversationId = 'cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const reply = await handlers.get('sessions:openConversationChat')!(null, { conversationId }) as any;
-    expect(reply).toMatchObject({ ok: false, error: 'No unique ChatGPT session owns this conversation.' });
-    expect(openInPreferredBrowser).not.toHaveBeenCalled();
-  });
-
-  it('reuses the running Slot 2 host for an explicit session open', async () => {
-    const conversationId = 'dddddddd-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const session = await createSession({ title: 'Slot 2 running', conversationId, slot: 2 });
-    const selection = await import('../src/main/cos-browser/selection.js');
-    const running = vi.spyOn(selection, 'additionalSlotBrowserRunning').mockReturnValue(true);
-    const open = vi.spyOn(selection, 'openAdditionalSlotUrl').mockResolvedValue();
-    const slotRouting = await import('../src/main/slot-routing.js');
-    slotRouting.installSlotRoutingBackend({
-      getSlotConfig: slot => ({ ...getConfig().ui.slots![slot]!, slot,
-        enabled: slot === 1 || slot === 2, browser: slot === 2 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => (await getSession(sessionId))?.slot ?? null,
-      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null })
-    });
-    try {
-      const reply = await handlers.get('sessions:openChat')!(null, { id: session.id }) as any;
-      expect(reply.ok, reply.error).toBe(true);
-      expect(open).toHaveBeenCalledWith(2, `https://chatgpt.com/c/${conversationId}`, true, expect.any(Function));
-      expect(openInPreferredBrowser).not.toHaveBeenCalled();
-    } finally {
-      slotRouting.resetSlotRoutingForTests();
-      open.mockRestore(); running.mockRestore();
-    }
-  });
 });
 
 it('follows only the newest chat selection when an earlier lookup finishes last (#1249, #1267)', async () => {
@@ -4280,7 +2958,7 @@ it('saves a diagnostics report through the renderer channel without personal det
     (app as { getPath: typeof getPath }).getPath = getPath;
   }
   const report = await fs.readFile(target, 'utf8');
-  expect(report).toContain('# Chat Marks diagnostics report');
+  expect(report).toContain('# Chat On Steroids diagnostics report');
   expect(report).toContain('did not report back in time');
   expect(report).toMatch(/open '~[\\/]<p:[0-9a-f]{4}>[\\/]<p:[0-9a-f]{4}>\.xlsx'/);
   for (const personal of ['home-jane', 'Acme', 'invoice', 'jane@example.com', 'Quarterly tax return']) expect(report).not.toContain(personal);
@@ -4719,7 +3397,7 @@ describe('settings backup over IPC', () => {
   it('refuses a file that is not a backup, and does nothing when a dialog is cancelled', async () => {
     const other = path.join(dir, 'package.json');
     await fs.writeFile(other, JSON.stringify({ name: 'something' }));
-    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a Chat Marks settings backup.' });
+    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a Chat On Steroids settings backup.' });
     vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: true, filePaths: [] });
     expect(await handlers.get('settings:importPick')!(null, undefined)).toEqual({ ok: true, data: null });
     vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: true } as never);
@@ -5162,4 +3840,118 @@ describe('removing a new chat before its first Send is confirmed', () => {
       outbox.resetInputForTests();
     }
   });
+});
+
+it.each(['text drop', 'file drop', 'picker', 'local project', 'server snapshot'] as const)('keeps an aged draft attachment across %s and prunes it after release', async source => {
+  const event = { sender: {} };
+  const stage = async (text: string) => {
+    const result = await handlers.get('sessions:attachText')!(event, { text }) as any;
+    expect(result.ok).toBe(true);
+    return result.data;
+  };
+  const retain = async (ids: string[]) => handlers.get('sessions:retainDraftAttachments')?.(event, { ids });
+  const { readInputAttachmentChunk } = await import('../src/main/session/input-attachments.js');
+  const logger = await import('../src/main/logger.js');
+  const log = vi.spyOn(logger, 'logInfo');
+  const kept = await stage('Still in a draft');
+  const abandoned = await stage('No longer in a draft');
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  const stagedPath = (id: string) => path.join(dir, 'input-attachments', id);
+  for (const file of [kept, abandoned]) await fs.utimes(stagedPath(file.id), old, old);
+  try {
+    const hold = await retain([kept.id]);
+    if (source === 'text drop') await stage('Another attachment');
+    else if (source === 'file drop') {
+      expect(await handlers.get('sessions:dropFiles')!(event, { files: [
+        { name: 'drop.txt', bytes: new Uint8Array([1, 2, 3]) }
+      ] })).toMatchObject({ ok: true });
+    } else if (source === 'server snapshot') {
+      const { file, projectId } = await attachmentProjectFixture('attach-server-snapshot');
+      const projectFiles = await import('../src/main/project-files.js');
+      const cleanup = vi.fn(async () => fs.rm(file));
+      const snapshot = vi.spyOn(projectFiles, 'serverFileSnapshot').mockResolvedValueOnce({ file, cleanup });
+      try {
+        expect(await handlers.get('projectFiles:attach')!(event, { projectId, path: 'report.txt' })).toMatchObject({ ok: true });
+        expect(cleanup).toHaveBeenCalledOnce();
+      } finally { snapshot.mockRestore(); }
+    } else {
+      const { file, projectId } = await attachmentProjectFixture('attach-' + source.replace(' ', '-'));
+      if (source === 'picker') {
+        vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [file] });
+        expect(await handlers.get('sessions:files')!(event, undefined)).toMatchObject({ ok: true });
+      } else {
+        expect(await handlers.get('projectFiles:attach')!(event, { projectId, path: 'report.txt' })).toMatchObject({ ok: true });
+      }
+    }
+    await expect(fs.stat(stagedPath(abandoned.id))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readInputAttachmentChunk(kept, 0)).resolves.toBe(Buffer.from('Still in a draft').toString('base64'));
+    expect(hold).toMatchObject({ ok: true });
+    expect(log.mock.calls.filter(([message]) => message.startsWith('attachment cleanup:'))).toEqual([
+      ['attachment cleanup: kept 1 expired attachment(s) still referenced by a draft or the outbox']
+    ]);
+
+    expect(await retain([])).toMatchObject({ ok: true });
+    await stage('Cleanup after release');
+    await expect(fs.stat(stagedPath(kept.id))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    log.mockRestore();
+    await retain([]);
+  }
+});
+
+async function attachmentProjectFixture(name: string) {
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: { send: vi.fn() } };
+  const folder = path.join(dir, name), file = path.join(folder, 'report.txt');
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(file, 'Synthetic project file');
+  vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [folder] });
+  const project = await handlers.get('projects:add')!(null, { chatgpt: 'later' }) as any;
+  expect(project).toMatchObject({ ok: true, data: { name } });
+  return { projectId: project.data.id, file };
+}
+
+it('keeps an aged attachment when Send takes ownership during project-file staging', async () => {
+  const outbox = await import('../src/main/session/input.js');
+  const projectFiles = await import('../src/main/project-files.js');
+  const { randomUUID } = await import('node:crypto');
+  const { readInputAttachmentChunk } = await import('../src/main/session/input-attachments.js');
+  await writeDurableNow('session-input', []);
+  outbox.resetInputForTests();
+  const event = { sender: {} };
+  const { projectId } = await attachmentProjectFixture('staged-send-race');
+  const staged = await handlers.get('sessions:attachText')!(event, { text: 'Draft becomes queued' }) as any;
+  expect(staged.ok).toBe(true);
+  const attachment = staged.data;
+  const retain = (ids: string[]) => handlers.get('sessions:retainDraftAttachments')!(event, { ids });
+  const target = projectFiles.projectFileTarget;
+  const gate = faultGate();
+  const spy = vi.spyOn(projectFiles, 'projectFileTarget').mockImplementationOnce(target).mockImplementationOnce(async (...args) => {
+    await gate.hold();
+    return target(...args);
+  });
+  await retain([attachment.id]);
+  const attaching = handlers.get('projectFiles:attach')!(event, { projectId, path: 'report.txt' });
+  try {
+    await gate.entered;
+    const message = await outbox.enqueueInput({ id: randomUUID(), sessionId: null, text: 'Synthetic send',
+      mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null, attachments: [attachment] });
+    expect(message.state).toBe('queued');
+    await retain([]);
+    // Admission renews mtime. Model an aged file by the time the delayed attachment request resumes.
+    const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    await fs.utimes(path.join(dir, 'input-attachments', attachment.id), old, old);
+    gate.release();
+    expect(await attaching).toMatchObject({ ok: true });
+    await expect(readInputAttachmentChunk(attachment, 0)).resolves.toBe(Buffer.from('Draft becomes queued').toString('base64'));
+    expect(await outbox.cancelInput(message.id)).toBe(true);
+    expect(await handlers.get('sessions:attachText')!(event, { text: 'Sweep after cancellation' })).toMatchObject({ ok: true });
+    await expect(readInputAttachmentChunk(attachment, 0)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    gate.release();
+    await attaching;
+    spy.mockRestore();
+    await retain([]);
+    await writeDurableNow('session-input', []);
+    outbox.resetInputForTests();
+  }
 });

@@ -3,7 +3,7 @@ import type http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { logInfo } from './logger.js';
 
-type WakeTopic = 'wake' | 'browser-control' | `approval:${string}`;
+type WakeTopic = 'wake' | 'browser-control' | `approval:${string}` | 'activity' | `activity:${string}`;
 const subscribers = new Set<(topic: WakeTopic) => void>();
 /** The CoS browser's own copy of the extension, or the one in the person's browser. */
 export type WakeHost = 'cos' | 'browser';
@@ -15,6 +15,11 @@ export function wakeBrowserWork(topic: WakeTopic = 'wake'): void {
  * Wake is only a hint; the exact-card decision still comes from authenticated /activity. */
 export function wakeApprovalConversation(conversationId: string): void {
   if (/^[0-9a-f-]{8,64}$/i.test(conversationId)) wakeBrowserWork(`approval:${conversationId}`);
+}
+/** Signals open ChatGPT tabs to pull `/activity` now without carrying state payloads. */
+export function wakeActivityWork(conversationId?: string): void {
+  const topic = conversationId && /^[0-9a-z-]{8,64}$/i.test(conversationId) ? `activity:${conversationId}` : 'activity';
+  for (const wake of subscribers) wake(topic);
 }
 
 /** `changed` hears an authenticated channel open or close: whether the browser is there at all. */

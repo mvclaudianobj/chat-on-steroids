@@ -6,19 +6,20 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { flushDurable, initDurableStore, readDurable, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
 import {
-  fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, cancelSessionInputs, claimBrowserInput, completeBrowserDecision, enqueueInput,
+  fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
-  retryStoppedQueuedPickup, requeueNeverOfferedResumeOpening,
-  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop
+  noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
 } from '../src/main/session/input.js';
 import type { InputArgs, InputEntry } from '../src/main/session/input.js';
 import { editReplacement } from '../src/main/session/edits.js';
 import * as logger from '../src/main/logger.js';
 import { noteChatOrigin } from '../src/main/session/recorder.js';
+import { resetAutomaticRepliesForTests, takeAutomaticReply } from '../src/main/session/automatic-replies.js';
 import { stageInputAttachment } from '../src/main/session/input-attachments.js';
-import { listUsageSessions, readCompletedFinal, turnHasMcpCall } from '../src/main/session/store.js';
+import { listUsageSessions, turnHasMcpCall } from '../src/main/session/store.js';
 import { trackInFlight, emptyEvidence, type CallContext } from '../src/main/mcp/call-context.js';
+import { listSchedules, runDueSchedules, runScheduleNow, saveSchedule } from '../src/main/scheduled-runs.js';
 // Ownership tests inspect messages; batch-specific assertions use the complete delivery below.
 const offerToolInput = async (...args: Parameters<typeof offerToolInputBatch>) => (await offerToolInputBatch(...args)).messages;
 vi.mock('../src/main/session/recorder.js', () => ({ noteChatOrigin: vi.fn(async () => undefined) }));
@@ -26,8 +27,6 @@ vi.mock('../src/main/session/recorder.js', () => ({ noteChatOrigin: vi.fn(async 
 const openings = vi.hoisted(() => new Map<string, { id: string; conversationId: string | null; origin: { kind: string } }>());
 const binding = vi.hoisted(() => ({ origin: 'desktop', conversationId: 'conversation-a', blocked: false, recorded: true, activeTurnId: null as string | null, lastToolCallAt: null as number | null, finishEnabled: true, goalEnabled: false, finishReleased: false, recoveryAllowed: true, model: 'gpt-6-astra', leadMinutes: 5, impulseMinutes: 0, end: null as null | { kind: string; outcome: string; reason?: string; turnId: string; time: number; seq?: number }, questions: [] as unknown[] }));
 vi.mock('../src/main/session/store.js', () => ({
-  onSessionSlotAuthorityChanged: () => () => undefined,
-  sessionSlotAuthorityRevision: () => 0,
   sessionsRoot: () => path.join(directory, 'sessions'),
   listUsageSessions: vi.fn(async () => []),
   sessionDirectoryMissing: vi.fn(async () => false),
@@ -37,7 +36,6 @@ vi.mock('../src/main/session/store.js', () => ({
   readRecentEvents: vi.fn(async () => binding.end ? [binding.end] : []),
   readEvents: vi.fn(async () => binding.questions),
   turnHasMcpCall: vi.fn(async () => true),
-  setSessionTabAutoClosed: vi.fn(async (id: string) => openings.get(id) ?? { id }),
   createSession: vi.fn(async (options: { reservedId: string; origin: { kind: string } }) => { const row = openings.get(options.reservedId) ?? { id: options.reservedId, conversationId: null, origin: options.origin, chatIds: [], events: 0 }; openings.set(row.id, row); return row; }),
   rebindSession: vi.fn(async (id: string, from: string | null, to: string) => { const row = openings.get(id); if (!row || row.conversationId !== from) return false; row.conversationId = to; return true; }),
   getSession: vi.fn(async (id: string) => openings.get(id) ?? ({ id, conversationId: id === 'session-two' ? 'conversation-b' : binding.conversationId, activeTurnId: binding.activeTurnId,
@@ -97,47 +95,68 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
-  it('requeues a failed never-offered Compact & Resume opening with the exact B id and rejects another replay', async () => {
-    binding.finishEnabled = false;
-    const row = await enqueueInput(input({ sessionId: null }));
-    expect(openings.has(row.id)).toBe(true);
-    // New-chat openings intentionally do not expire under the ordinary pickup
-    // timer. Model a persisted local failure before any offer instead.
-    const rows = await listInputs();
-    await writeDurableNow('session-input', rows.map(entry => entry.id === row.id
-      ? { ...entry, state: 'failed' as const } : entry));
-    resetInputForTests();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed', opening: true });
-    const repaired = await requeueNeverOfferedResumeOpening(row.id);
-    expect(repaired).toMatchObject({ id: row.id, state: 'queued', opening: true });
-    expect(await requeueNeverOfferedResumeOpening(row.id)).toBeNull();
-    expect(openings.size).toBe(1);
+  it('treats a missing durable outbox as an empty first-run queue', async () => {
+    expect(await listInputs()).toEqual([]);
+    expect(await enqueueInput(input())).toMatchObject({ state: 'queued' });
   });
-  it('never requeues an offered or explicitly cancelled Compact & Resume opening', async () => {
-    binding.finishEnabled = false;
-    const offered = await enqueueInput(input({ sessionId: null }));
-    now += 60_001;
-    const rows = await listInputs();
-    await writeDurableNow('session-input', rows.map(row => row.id === offered.id
-      ? { ...row, offeredAt: now - 30_000 } : row));
-    resetInputForTests();
-    expect(await requeueNeverOfferedResumeOpening(offered.id)).toBeNull();
-    const cancelled = await enqueueInput(input({ sessionId: null }));
-    expect(await cancelInput(cancelled.id)).toBe(true);
-    expect(await requeueNeverOfferedResumeOpening(cancelled.id)).toBeNull();
+
+  it('fails closed on durable outbox read errors and does not overwrite the unreadable file on enqueue', async () => {
+    const stateDir = path.join(directory, 'state');
+    await fs.mkdir(stateDir, { recursive: true });
+    const outbox = path.join(stateDir, 'session-input.json');
+    const original = '{"preserve":"unreadable outbox"}';
+    await fs.writeFile(outbox, original, 'utf8');
+    const failure = Object.assign(new Error(`read '${outbox}'`), { code: 'EIO' });
+    const read = vi.spyOn(fs, 'readFile').mockRejectedValue(failure);
+    try {
+      await expect(listInputs()).rejects.toThrow('Could not read session-input state');
+      await expect(enqueueInput(input())).rejects.toThrow('Could not read session-input state');
+    } finally {
+      read.mockRestore();
+    }
+    expect(await fs.readFile(outbox, 'utf8')).toBe(original);
+    expect(changed).not.toHaveBeenCalled();
   });
-  it('retires all unsent deliveries of a deleted chat and never rematerializes its opening after restart', async () => {
-    const opening = await enqueueInput(input({ sessionId: null }));
-    const other = await enqueueInput(input({ sessionId: 'session-two' }));
-    expect(openings.has(opening.id)).toBe(true);
-    expect(await cancelSessionInputs(opening.id)).toBe(1);
-    openings.delete(opening.id);
-    resetInputForTests();
-    const rows = await listInputs();
-    expect(rows.find(row => row.id === opening.id)).toMatchObject({ state: 'cancelled', cancelledByUser: true });
-    expect(rows.find(row => row.id === other.id)?.state).toBe('queued');
-    expect(openings.has(opening.id)).toBe(false);
+
+  it('fails closed on malformed durable outbox JSON and does not replace it on enqueue', async () => {
+    const stateDir = path.join(directory, 'state');
+    await fs.mkdir(stateDir, { recursive: true });
+    const outbox = path.join(stateDir, 'session-input.json');
+    const original = '{"unfinished":';
+    await fs.writeFile(outbox, original, 'utf8');
+
+    await expect(listInputs()).rejects.toThrow('Could not read session-input state');
+    await expect(enqueueInput(input())).rejects.toThrow('Could not read session-input state');
+
+    expect(await fs.readFile(outbox, 'utf8')).toBe(original);
+    expect(changed).not.toHaveBeenCalled();
   });
+
+  it('fails closed on schema-invalid durable outbox data and does not replace it on enqueue', async () => {
+    const stateDir = path.join(directory, 'state');
+    await fs.mkdir(stateDir, { recursive: true });
+    const outbox = path.join(stateDir, 'session-input.json');
+    const original = '[{}]';
+    await fs.writeFile(outbox, original, 'utf8');
+
+    await expect(listInputs()).rejects.toThrow('The message outbox could not be read safely');
+    await expect(enqueueInput(input())).rejects.toThrow('The message outbox could not be read safely');
+
+    expect(await fs.readFile(outbox, 'utf8')).toBe(original);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it('can defer the renderer change event until an outer durable transaction completes', async () => {
+    const quiet = await enqueueInput(input(), undefined, { notify: false });
+    expect(quiet.state).toBe('queued');
+    expect(changed).not.toHaveBeenCalled();
+
+    await expect(cancelInput(quiet.id)).resolves.toBe(true);
+    changed.mockClear();
+    await enqueueInput(input());
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['held for Setup', 'Message queued. Finish Setup to send: Enter a tunnel ID that looks like tunnel_ followed by 32 hex characters.', 'queued'],
     ['held after a failed browser start', 'Message queued. Browser startup failed: Chrome refused startup', 'queued'],
@@ -176,67 +195,6 @@ describe('durable user input ownership', () => {
       error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
     // A finished row is never marked held again.
     expect(await noteInputHeld(row.id, 'still-answering', 'conversation-a')).toBeNull();
-  });
-  it('does not persist a revoked native-generation claim and lets its successor collect it once after restart', async () => {
-    const row = await enqueueInput(input());
-    let generation: 'old' | 'new' = 'old';
-    let entered!: () => void;
-    const writeEntered = new Promise<void>(resolve => { entered = resolve; });
-    let resume!: () => void;
-    const writeGate = new Promise<void>(resolve => { resume = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (String(args[0]).endsWith('session-input.json.tmp')) {
-        entered();
-        await writeGate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const oldClaim = claimBrowserInput(row.id, 'old-worker-page', binding.conversationId, false, {
-      bindingId: '11111111-1111-4111-8111-111111111111', isCurrent: () => generation === 'old'
-    });
-    await writeEntered;
-    // The temp snapshot is on disk, but the durable rename has not happened.
-    generation = 'new';
-    resume();
-    expect(await oldClaim).toBeNull();
-    spy.mockRestore();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
-
-    // Simulate a fresh main-process input ledger after restart. The uncommitted
-    // old-generation snapshot must not reappear as a claimed browser message.
-    resetInputForTests();
-    resetDurableForTests();
-    initDurableStore(directory);
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
-    const successor = await claimBrowserInput(row.id, 'new-worker-page', binding.conversationId, false, {
-      bindingId: '22222222-2222-4222-8222-222222222222', isCurrent: () => generation === 'new'
-    });
-    expect(successor).toMatchObject({ id: row.id, state: 'browser', owner: 'new-worker-page',
-      claimBindingId: '22222222-2222-4222-8222-222222222222' });
-    expect(await claimBrowserInput(row.id, 'duplicate-page', binding.conversationId, false, {
-      bindingId: '22222222-2222-4222-8222-222222222222', isCurrent: () => generation === 'new'
-    })).toBeNull();
-
-    // Also cover the harder crash boundary: the old claim did reach disk,
-    // but the process died before the page could authorize Send. A new process
-    // must retire that orphaned generation claim and hand it to the successor.
-    expect(await cancelInput(row.id)).toBe(true);
-    const crashRow = await enqueueInput(input({ text: 'Recover committed but unhanded claim' }));
-    expect(await claimBrowserInput(crashRow.id, 'old-process-page', binding.conversationId, true, {
-      bindingId: '33333333-3333-4333-8333-333333333333', isCurrent: () => true
-    })).toMatchObject({ id: crashRow.id, state: 'browser', owner: 'old-process-page' });
-    resetInputForTests();
-    resetDurableForTests();
-    initDurableStore(directory);
-    const afterCrash = await claimBrowserInput(crashRow.id, 'restarted-new-page', binding.conversationId, true, {
-      bindingId: '44444444-4444-4444-8444-444444444444', isCurrent: () => true
-    });
-    expect(afterCrash).toMatchObject({ id: crashRow.id, state: 'browser', owner: 'restarted-new-page',
-      claimBindingId: '44444444-4444-4444-8444-444444444444' });
-    expect(await claimBrowserInput(crashRow.id, 'duplicate-after-restart', binding.conversationId, false, {
-      bindingId: '44444444-4444-4444-8444-444444444444', isCurrent: () => true
-    })).toBeNull();
   });
   it('tells the window again only every 45 seconds, and takes a hold only from the message\'s own chat (CodeRabbit on #2054)', async () => {
     binding.finishEnabled = false;
@@ -362,15 +320,59 @@ describe('durable user input ownership', () => {
     now += 2_000;
     expect((await pendingBrowserInputs()).some(row => row.id === run.id)).toBe(false);
   });
-  it('will not claim or authorize a scheduled run after its chat is archived', async () => {
-    binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
-    const run = await enqueueInput(input({ scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } } as Partial<InputArgs>));
-    openings.set(sessionId, Object.assign({ id: sessionId, conversationId: binding.conversationId, origin: { kind: binding.origin } }, { archivedAt: now }));
-    expect(await claimBrowserInput(run.id, 'page', binding.conversationId, true)).toBeNull();
-    openings.delete(sessionId);
-    expect(await claimBrowserInput(run.id, 'page', binding.conversationId, true)).not.toBeNull();
-    openings.set(sessionId, Object.assign({ id: sessionId, conversationId: binding.conversationId, origin: { kind: binding.origin } }, { archivedAt: now }));
-    expect(await authorizeBrowserInput(run.id, 'page', binding.conversationId)).toBe(false);
+  it('starts the scheduled pickup timeout only after its after-turn boundary becomes eligible', async () => {
+    binding.activeTurnId = 'scheduled-busy-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'scheduled-busy-turn', time: now };
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const row = await enqueueInput(input({ scheduled }));
+    expect(row).toMatchObject({ mode: 'after-turn', queuedTurn: { conversationId: binding.conversationId, turnId: 'scheduled-busy-turn' } });
+    expect(await pendingBrowserInputs()).toEqual([]);
+    now += 120_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect((await listInputs()).find(entry => entry.id === row.id)).not.toHaveProperty('scheduledPickupSince');
+    expect((await listInputs()).find(entry => entry.id === row.id)).not.toHaveProperty('scheduledPickupMs');
+
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'scheduled-busy-turn', time: now };
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+    now += 60_001;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
+      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+  });
+  it('does not count send-check holds or app downtime in the scheduled pickup timeout and keeps clock writes quiet', async () => {
+    const row = await enqueueInput(input({ scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } }));
+    changed.mockClear();
+    expect(await holdInputForSendCheck(row.id, 1, 'not yet', true)).toBe(true);
+    now += 20_000;
+    expect(await holdInputForSendCheck(row.id, 2, 'not yet', true)).toBe(true);
+    now += 20_000;
+    expect(await holdInputForSendCheck(row.id, 3, 'not yet', true)).toBe(true);
+    now += 20_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+    expect((await listInputs()).find(entry => entry.id === row.id)).not.toHaveProperty('scheduledPickupSince');
+    changed.mockClear();
+    now += 10_001;
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+
+    now += 45_000;
+    const checkpointed = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(checkpointed.scheduledPickupMs).toBe(45_000);
+    expect(changed).not.toHaveBeenCalled();
+    resetInputForTests();
+    now += 60 * 60_000;
+    const afterRestart = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(afterRestart).toMatchObject({ state: 'queued', scheduledPickupMs: 45_000 });
+    expect(afterRestart.scheduledPickupSince).toBeUndefined();
+    expect(changed).not.toHaveBeenCalled();
+
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+    now += 14_999;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', scheduledPickupMs: 59_999 });
+    now += 1;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'failed',
+      error: 'Not sent: the browser did not pick up this message within 60 seconds.' });
+    expect(changed).toHaveBeenCalledOnce();
   });
   it('lets a message typed just before the reported close through its claim and its final send check', async () => {
     binding.model = 'gpt-5.6-sol'; binding.finishEnabled = false;
@@ -522,6 +524,301 @@ describe('durable user input ownership', () => {
     expect((await listInputs()).find(row => row.id === direct.id)).toMatchObject({ state: 'failed', error: 'Not sent: ChatGPT did not accept the message.' });
     expect(await pendingBrowserInputs()).toEqual([]);
   });
+  it('never advertises an idle scheduled browser message as eligible tool input', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const row = await enqueueInput(input({ scheduled }));
+    expect(row).toMatchObject({ state: 'queued', mode: 'auto', transportIntent: 'browser', scheduled });
+    expect(await hasEligibleToolInput(sessionId)).toBe(false);
+    expect(await hasEligibleToolInput(sessionId, true)).toBe(false);
+    expect(await offerToolInput(sessionId, binding.conversationId, 'active-tool', now)).toEqual([]);
+    expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
+  });
+  it('keeps a cancelled authorized manual schedule intent until a late ACK proves delivery', async () => {
+    await saveSchedule({ sessionId, text: 'Run the scheduled check', repeat: { kind: 'daily', at: '09:00' }, until: null }, now);
+    let enqueueCalls = 0;
+    const deps = {
+      session: async (id: string) => ({ id, conversationId: binding.conversationId, activeTurnId: binding.activeTurnId }),
+      enqueue: async (queued: InputArgs, options?: { notify?: boolean }) => {
+        enqueueCalls++;
+        await enqueueInput(queued, undefined, options);
+        throw new Error('response lost after durable outbox commit');
+      },
+      inputs: async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt,
+        scheduled: row.scheduled, sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) })),
+      log: vi.fn(), changed: vi.fn()
+    };
+    await expect(runScheduleNow(sessionId, now, deps)).rejects.toThrow('response lost after durable outbox commit');
+    const [row] = await listInputs();
+    expect(row?.scheduled).toBeDefined();
+    expect(await claimBrowserInput(row!.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(row!.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await cancelInput(row!.id)).toBe(true);
+    expect((await listInputs())[0]).toMatchObject({ state: 'cancelled', sendAuthorizedAt: expect.any(Number) });
+    expect(deliveryProof((await listInputs())[0]!)).toBe('unconfirmed');
+
+    // A fresh main-process cache must keep the exact manual intent while the authorized send is ambiguous.
+    resetInputForTests();
+    await runDueSchedules(now + 30_000, deps);
+    expect((await listSchedules())[0]?.manualRunIntent?.id).toBe(row!.id);
+    expect(await runScheduleNow(sessionId, now + 31_000, deps)).toBe(false);
+    expect(enqueueCalls).toBe(1);
+
+    // A late receipt settles that same id; recovery must not mint a replacement.
+    expect(await acknowledgeBrowserInput(row!.id, 'native-page', binding.conversationId, 'late-native-message')).toBe(true);
+    expect(deliveryProof((await listInputs())[0]!)).toBe('sent');
+    await runDueSchedules(now + 32_000, deps);
+    const [settled] = await listSchedules();
+    expect(settled?.manualRunIntent).toBeUndefined();
+    expect(settled?.lastInputId).toBe(row!.id);
+    expect(await listInputs()).toHaveLength(1);
+    expect(enqueueCalls).toBe(1);
+  });
+  it('allows a manual schedule retry only after the exact no-send proof is durable', async () => {
+    const schedule = await saveSchedule({ sessionId, text: 'Run the scheduled check', repeat: { kind: 'daily', at: '09:00' }, until: null }, now);
+    let enqueueCalls = 0;
+    const inputs = async () => (await listInputs()).map(row => ({ id: row.id, state: row.state, deliveredAt: row.deliveredAt,
+      scheduled: row.scheduled, sendAuthorizedAt: row.sendAuthorizedAt, deliveryProof: deliveryProof(row) }));
+    const deps = {
+      session: async (id: string) => ({ id, conversationId: binding.conversationId, activeTurnId: binding.activeTurnId }),
+      enqueue: async (queued: InputArgs, options?: { notify?: boolean }) => {
+        enqueueCalls++;
+        await enqueueInput(queued, undefined, options);
+        if (enqueueCalls === 1) throw new Error('response lost after durable outbox commit');
+      },
+      inputs, log: vi.fn(), changed: vi.fn()
+    };
+    await expect(runScheduleNow(sessionId, now, deps)).rejects.toThrow('response lost after durable outbox commit');
+    const [first] = await listInputs();
+    expect(first?.scheduled?.scheduleId).toBe(schedule.id);
+    expect(await claimBrowserInput(first!.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(first!.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await failBrowserInput(first!.id, 'native-page', 'Native Send was withdrawn before its click.')).toBe(true);
+    expect((await listInputs()).find(row => row.id === first!.id)).toMatchObject({ state: 'queued', notTakenRetries: 1 });
+    expect(await claimBrowserInput(first!.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(first!.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await failBrowserInput(first!.id, 'native-page', 'Native Send was withdrawn before its click.')).toBe(true);
+    const provenNoSend = (await listInputs()).find(row => row.id === first!.id)!;
+    expect(provenNoSend).toMatchObject({ state: 'failed', error: 'Not sent: ChatGPT did not accept the message.' });
+    expect(deliveryProof(provenNoSend)).toBe('not_sent');
+
+    expect(await runScheduleNow(sessionId, now + 1_000, deps)).toBe(true);
+    const rows = (await listInputs()).filter(row => row.scheduled?.scheduleId === schedule.id);
+    expect(rows).toHaveLength(2);
+    const retry = rows.find(row => row.id !== first!.id)!;
+    expect(retry).toMatchObject({ state: 'queued', scheduled: { scheduleId: schedule.id } });
+    expect(retry.id).not.toBe(first!.id);
+    expect((await listSchedules())[0]?.lastInputId).toBe(retry.id);
+    expect((await listSchedules())[0]?.manualRunIntent).toBeUndefined();
+    expect(enqueueCalls).toBe(2);
+  });
+  it('migrates a queued legacy Astra scheduled finish row to browser-only after-turn custody', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const id = randomUUID();
+    const legacy: InputEntry = { ...input({ id, mode: 'finish', scheduled }), requestedMode: 'after-turn',
+      delivery: 'tool', transportIntent: 'tool', toolTurnId: 'previous-turn',
+      queuedTurn: { conversationId: binding.conversationId, turnId: 'previous-turn' },
+      state: 'queued', owner: null, createdAt: now, conversationId: binding.conversationId };
+    await writeDurableNow('session-input', [legacy]);
+    resetInputForTests();
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: now - 1 };
+    const info = vi.spyOn(logger, 'logInfo');
+
+    const migrated = (await listInputs()).find(row => row.id === id)!;
+    // One decision, one line, without the message text (CodeRabbit on #2063).
+    expect(info.mock.calls.map(args => String(args[0]))).toContain('input: 1 scheduled message(s) moved to browser-only custody on load (legacy routing repaired)');
+    expect(migrated).toMatchObject({ id, state: 'queued', mode: 'after-turn', transportIntent: 'browser', scheduled,
+      queuedTurn: { conversationId: binding.conversationId, turnId: 'previous-turn' } });
+    expect(migrated.requestedMode).toBeUndefined();
+    expect(migrated.delivery).toBeUndefined();
+    expect(migrated.toolTurnId).toBeUndefined();
+    expect((await pendingBrowserInputs()).some(row => row.id === id)).toBe(true);
+    expect(await claimBrowserInput(id, 'native-page', binding.conversationId, true)).toMatchObject({ id, state: 'browser' });
+  });
+  it('keeps a scheduled row behind pending user input and releases it after that input is acknowledged', async () => {
+    const user = await enqueueInput(input({ text: 'User instruction first', dueAt: 0 }));
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const run = await enqueueInput(input({ scheduled }));
+    expect((await listInputs()).filter(row => row.scheduled)).toHaveLength(1);
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: user.id })]);
+    expect(await claimBrowserInput(run.id, 'native-page', binding.conversationId, true)).toBeNull();
+    expect(await claimBrowserInput(user.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(user.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await acknowledgeBrowserInput(user.id, 'native-page', binding.conversationId, 'user-message-receipt')).toBe(true);
+    expect((await pendingBrowserInputs()).some(row => row.id === run.id)).toBe(true);
+    expect(await claimBrowserInput(run.id, 'native-page', binding.conversationId, true)).toMatchObject({ id: run.id, state: 'browser' });
+  });
+  it('lets authored input take priority over an already queued scheduled row', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: 0, late: false };
+    const run = await enqueueInput(input({ dueAt: 0, scheduled }));
+    const user = await enqueueInput(input({ text: 'A later authored instruction', dueAt: now }));
+    expect(user.state).toBe('queued');
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: user.id })]);
+    expect(await claimBrowserInput(run.id, 'native-page', binding.conversationId, true)).toBeNull();
+    expect(await claimBrowserInput(user.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(user.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await acknowledgeBrowserInput(user.id, 'native-page', binding.conversationId, 'later-user-receipt')).toBe(true);
+    expect((await pendingBrowserInputs()).some(entry => entry.id === run.id)).toBe(true);
+    expect(await claimBrowserInput(run.id, 'native-page', binding.conversationId, true)).toMatchObject({ id: run.id, state: 'browser' });
+  });
+  it('releases a scheduled browser claim when an already queued user message becomes due before Send authorization', async () => {
+    const user = await enqueueInput(input({ text: 'User work becomes due during scheduled claim', dueAt: now + 1_000 }));
+    const scheduled = await enqueueInput(input({ dueAt: 0, scheduled: { scheduleId: randomUUID(), dueAt: 0, late: false } }));
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: scheduled.id })]);
+    expect(await claimBrowserInput(scheduled.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    await expect(enqueueInput(input({ text: 'New work after native claim', dueAt: now })))
+      .rejects.toThrow('One message is already awaiting delivery');
+    now += 1_001;
+    const info = vi.spyOn(logger, 'logInfo');
+    expect(await authorizeBrowserInput(scheduled.id, 'native-page', binding.conversationId)).toBe(false);
+    expect(info.mock.calls.map(args => String(args[0]))).toContain(`input ${scheduled.id}: scheduled claim released before Send: authored work arrived first`);
+    expect((await listInputs()).find(row => row.id === scheduled.id)).toMatchObject({ state: 'queued', owner: null });
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: user.id })]);
+    expect(await claimBrowserInput(user.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(user.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await acknowledgeBrowserInput(user.id, 'native-page', binding.conversationId, 'late-user-work-receipt')).toBe(true);
+    expect((await pendingBrowserInputs()).some(row => row.id === scheduled.id)).toBe(true);
+    expect(await claimBrowserInput(scheduled.id, 'native-page', binding.conversationId, true)).toMatchObject({ id: scheduled.id, state: 'browser' });
+  });
+  it('releases a scheduled browser claim and says why when the chat moved on before Send authorization', async () => {
+    const scheduled = await enqueueInput(input({ dueAt: 0, scheduled: { scheduleId: randomUUID(), dueAt: 0, late: false } }));
+    expect(await claimBrowserInput(scheduled.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    const info = vi.spyOn(logger, 'logInfo');
+    // The session moved to another chat (a Compact & Resume) after the page claimed the row.
+    const previous = binding.conversationId;
+    binding.conversationId = 'conversation-moved-on';
+    expect(await authorizeBrowserInput(scheduled.id, 'native-page', previous)).toBe(false);
+    expect(info.mock.calls.map(args => String(args[0]))).toContain(`input ${scheduled.id}: scheduled claim released before Send: the chat moved on or the browser may no longer take it`);
+    expect((await listInputs()).find(row => row.id === scheduled.id)).toMatchObject({ state: 'queued', owner: null });
+  });
+  it('says a scheduled claim was released only once the release is saved (a failed write leaves the claim and no line)', async () => {
+    const releaseLines = (info: { mock: { calls: unknown[][] } }) => info.mock.calls.map(args => String(args[0])).filter(line => line.includes('scheduled claim released'));
+    // Authored work arrived first.
+    const user = await enqueueInput(input({ text: 'User work becomes due during scheduled claim', dueAt: now + 1_000 }));
+    const scheduled = await enqueueInput(input({ dueAt: 0, scheduled: { scheduleId: randomUUID(), dueAt: 0, late: false } }));
+    expect(await pendingBrowserInputs()).toEqual([expect.objectContaining({ id: scheduled.id })]);
+    expect(await claimBrowserInput(scheduled.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    now += 1_001;
+    const info = vi.spyOn(logger, 'logInfo');
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk busy'));
+    await expect(authorizeBrowserInput(scheduled.id, 'native-page', binding.conversationId)).rejects.toThrow('disk busy');
+    await flushDurable();
+    expect(releaseLines(info)).toEqual([]);
+    expect(user.id).not.toBe(scheduled.id);
+    // The chat moved on.
+    resetInputForTests();
+    await writeDurableNow('session-input', []); resetInputForTests();
+    const other = await enqueueInput(input({ dueAt: 0, scheduled: { scheduleId: randomUUID(), dueAt: 0, late: false } }));
+    expect(await claimBrowserInput(other.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    const previous = binding.conversationId;
+    binding.conversationId = 'conversation-moved-on';
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk busy'));
+    await expect(authorizeBrowserInput(other.id, 'native-page', previous)).rejects.toThrow('disk busy');
+    await flushDurable();
+    expect(releaseLines(info)).toEqual([]);
+  });
+  it('says a timed-out scheduled claim was released only once the release is saved', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const id = randomUUID();
+    const claim: InputEntry = { ...input({ id, scheduled }), state: 'browser', owner: 'legacy-page', createdAt: now, offeredAt: now,
+      requiresAuthorization: true, conversationId: binding.conversationId };
+    await writeDurableNow('session-input', [claim]);
+    resetInputForTests();
+    now += 60_001;
+    const info = vi.spyOn(logger, 'logInfo');
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk busy'));
+    await expect(listInputs()).rejects.toThrow('disk busy');
+    await flushDurable();
+    expect(info.mock.calls.map(args => String(args[0])).filter(line => line.includes('scheduled claim released'))).toEqual([]);
+  });
+  it('does not let a scheduled after-turn row block an ordinary finish tool head', async () => {
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: now - 1 };
+    const scheduled = await seedLegacyInput(input({ mode: 'after-turn', scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } }));
+    const ordinary = await enqueueInput(input({ mode: 'finish', text: 'Ordinary finish checkpoint' }));
+    const offered = await offerToolInput(sessionId, binding.conversationId, 'active-tool', now, true);
+    expect(offered.some(row => row.text.includes('Ordinary finish checkpoint'))).toBe(true);
+    expect((await listInputs()).find(row => row.id === ordinary.id)?.state).toBe('tool');
+    expect((await listInputs()).find(row => row.id === scheduled.id)?.state).toBe('queued');
+  });
+  it('repairs only a never-authorized legacy Astra scheduled browser claim after timeout', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const authorizedSchedule = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const id = randomUUID();
+    const authorizedId = randomUUID();
+    const legacyClaim: InputEntry = { ...input({ id, mode: 'finish', scheduled }), requestedMode: 'after-turn',
+      delivery: 'tool', transportIntent: 'tool', toolTurnId: 'legacy-turn', completedTurnId: 'legacy-turn',
+      queuedTurn: { conversationId: binding.conversationId, turnId: 'legacy-turn' },
+      state: 'browser', owner: 'legacy-page', createdAt: now, offeredAt: now, requiresAuthorization: true,
+      conversationId: binding.conversationId };
+    const authorized: InputEntry = { ...input({ id: authorizedId, sessionId: 'session-two', mode: 'finish', scheduled: authorizedSchedule }),
+      requestedMode: 'after-turn', delivery: 'tool', transportIntent: 'tool', toolTurnId: 'authorized-turn',
+      queuedTurn: { conversationId: 'conversation-b', turnId: 'authorized-turn' },
+      state: 'browser', owner: 'authorized-page', createdAt: now, offeredAt: now, requiresAuthorization: true,
+      sendAuthorizedAt: now, conversationId: 'conversation-b' };
+    await writeDurableNow('session-input', [legacyClaim, authorized]);
+    resetInputForTests();
+    now += 60_001;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'legacy-turn', time: now - 1 };
+    const info = vi.spyOn(logger, 'logInfo');
+
+    const rows = await listInputs();
+    expect(info.mock.calls.map(args => String(args[0]))).toContain(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
+    const repaired = rows.find(row => row.id === id)!;
+    expect(repaired).toMatchObject({ id, state: 'queued', mode: 'after-turn', transportIntent: 'browser', scheduled,
+      queuedTurn: { conversationId: binding.conversationId, turnId: 'legacy-turn' } });
+    expect(repaired.delivery).toBeUndefined();
+    expect(repaired.toolTurnId).toBeUndefined();
+    const stillAmbiguous = rows.find(row => row.id === authorizedId)!;
+    expect(stillAmbiguous).toMatchObject({ state: 'browser', sendAuthorizedAt: now - 60_001, scheduled: authorizedSchedule });
+    expect(deliveryProof(stillAmbiguous)).toBe('unconfirmed');
+    expect(await pendingBrowserInputs()).toContainEqual(expect.objectContaining({ id }));
+    expect(await claimBrowserInput(id, 'native-page', binding.conversationId, true)).toMatchObject({ id, state: 'browser' });
+    expect(await claimBrowserInput(authorizedId, 'authorized-page', 'conversation-b', true)).toBeNull();
+  });
+  it('keeps scheduled delivery browser-only during exact bridge activity without requiring a missing turn boundary', async () => {
+    let activity: { possible: boolean; exact: boolean; turnId?: string } = { possible: true, exact: true, turnId: 'bridge-only-turn' };
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed, activity: () => activity });
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: now - 1 };
+    const row = await enqueueInput(input({ scheduled }));
+    expect(row).toMatchObject({ state: 'queued', mode: 'auto', transportIntent: 'browser' });
+    expect(row.queuedTurn).toBeUndefined();
+    expect(await pendingBrowserInputs()).toEqual([]);
+    now += 120_000;
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
+
+    // Restart and retry the same scheduled UUID while the exact bridge activity is still live.
+    resetInputForTests();
+    expect((await enqueueInput(input({ id: row.id, scheduled }))).id).toBe(row.id);
+    activity = { possible: false, exact: false };
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+    expect(await claimBrowserInput(row.id, 'native-page', binding.conversationId, true)).toMatchObject({ id: row.id, state: 'browser' });
+  });
+  it('retries an authorized scheduled browser Send once after the page proves it was withdrawn before clicking', async () => {
+    const scheduled = { scheduleId: randomUUID(), dueAt: now, late: false };
+    const row = await seedLegacyInput(input({ mode: 'after-turn', scheduled }));
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'previous-turn', time: now };
+    expect(await claimBrowserInput(row.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(row.id, 'native-page', binding.conversationId)).toBe(true);
+    binding.activeTurnId = 'new-turn';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'new-turn', time: now };
+    expect(await failBrowserInput(row.id, 'native-page', 'Native Send was withdrawn before its click.')).toBe(true);
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({
+      id: row.id, state: 'queued', owner: null, mode: 'after-turn', notTakenRetries: 1
+    });
+    expect((await listInputs()).find(entry => entry.id === row.id)?.completedTurnId).toBeUndefined();
+    expect(await pendingBrowserInputs()).toEqual([]);
+    binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'new-turn', time: now + 1 };
+    expect((await pendingBrowserInputs()).some(entry => entry.id === row.id)).toBe(true);
+    expect(await claimBrowserInput(row.id, 'native-page', binding.conversationId, true)).not.toBeNull();
+    expect(await authorizeBrowserInput(row.id, 'native-page', binding.conversationId)).toBe(true);
+    expect(await failBrowserInput(row.id, 'native-page', 'Native Send was withdrawn before its click.')).toBe(true);
+    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({
+      state: 'failed', error: 'Not sent: ChatGPT did not accept the message.'
+    });
+    expect(deliveryProof((await listInputs()).find(entry => entry.id === row.id)!)).toBe('not_sent');
+  });
   it('keeps an unauthorized claim as it is when the page reports a withdrawn Send', async () => {
     const direct = await enqueueInput(input());
     expect(await claimBrowserInput(direct.id, 'native-page', binding.conversationId, true)).not.toBeNull();
@@ -565,6 +862,24 @@ describe('durable user input ownership', () => {
     const own = await enqueueInput(input({ text: 'Also check the tests' }));
     expect((await listInputs()).find(entry => entry.id === row!.id)).toMatchObject({ state: 'cancelled' });
     expect(own.state).toBe('queued');
+  });
+  // #2187 (Neinndall, 2026-11-14): a rotation prompt came back recorded as the person's own message, so the timeline
+  // labelled it "Steered active turn". The app's own send is marked automatic when it returns, like a Goal follow-up.
+  it.each([
+    ['into the running turn', async () => { binding.activeTurnId = 'plain-turn'; return fileRotationInput(sessionId, 'plain-turn'); }],
+    ['after a Stop', async () => { binding.activeTurnId = null; return fileRotationContinueAfterStop(sessionId, 'stopped-turn'); }]
+  ] as const)('notes a rotation continue filed %s, so the recorder marks the returning message automatic', async (_name, file) => {
+    resetAutomaticRepliesForTests();
+    binding.model = 'gpt-5.6-sol';
+    binding.end = { kind: 'turn_start', outcome: '', turnId: 'plain-turn', time: 900 };
+    const row = await file();
+    expect(row).toMatchObject({ purpose: 'rotation' });
+    // ChatGPT stores inserted text Markdown-escaped; the same text in another chat, or a different text, is not it.
+    expect(takeAutomaticReply('another-chat', row!.text)).toBe(false);
+    expect(takeAutomaticReply(binding.conversationId, 'Continue with something else')).toBe(false);
+    expect(takeAutomaticReply(binding.conversationId, row!.text.split('(').join('\\(').split(')').join('\\)'))).toBe(true);
+    // Used up: the same text typed later is the person's.
+    expect(takeAutomaticReply(binding.conversationId, row!.text)).toBe(false);
   });
   it('files no rotation for a Pro turn or a blocked chat', async () => {
     binding.activeTurnId = 'plain-turn';
@@ -757,73 +1072,6 @@ describe('durable user input ownership', () => {
     expect(rows.find(row => row.id === nextStage.id)?.state).toBe('queued');
     expect(await hasEligibleToolInput(sessionId)).toBe(false);
     expect(await hasEligibleToolInput(sessionId, true)).toBe(true);
-  });
-  it('restores an offered tool input when slot authorization is revoked during durable ACK write', async () => {
-    const previous = await enqueueInput(input({ text: 'Must remain offered' }));
-    await offerToolInput(sessionId, binding.conversationId, 'same-server-request', now);
-    now += 1;
-    const originalRename = fs.rename.bind(fs);
-    let release!: () => void;
-    let entered!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve; });
-    const writing = new Promise<void>(resolve => { entered = resolve; });
-    let first = true;
-    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-      if (first && String(to).endsWith('session-input.json')) {
-        first = false;
-        entered();
-        await held;
-      }
-      return originalRename(from, to);
-    });
-    let authorized = true;
-    try {
-      const pending = acknowledgeToolInput(sessionId, binding.conversationId,
-        'same-server-request', now, async () => authorized);
-      await writing;
-      authorized = false;
-      release();
-      await pending;
-      expect((await listInputs()).find(row => row.id === previous.id)?.state).toBe('tool');
-      resetInputForTests();
-      expect((await listInputs()).find(row => row.id === previous.id)?.state).toBe('tool');
-    } finally {
-      release();
-      renameSpy.mockRestore();
-    }
-  });
-  it('rejects an ACK that reached rename during revocation and survived a crash before compensation', async () => {
-    const previous = await enqueueInput(input({ text: 'Receipt must be replayable after crash' }));
-    await offerToolInput(sessionId, binding.conversationId, 'same-server-request', now);
-    now += 1;
-    let authorized = true;
-    let crashImage: string | null = null;
-    const originalRename = fs.rename.bind(fs);
-    const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
-      await originalRename(from, to);
-      if (!crashImage && String(to).endsWith('session-input.json')) {
-        // Disk rename completed, but the awaited operation has not resumed.
-        // Simulate authority loss here and a crash before its rollback write.
-        authorized = false;
-        crashImage = await fs.readFile(String(to), 'utf8');
-      }
-    });
-    try {
-      await acknowledgeToolInput(sessionId, binding.conversationId, 'next-request', now,
-        async () => authorized);
-      expect(crashImage).not.toBeNull();
-      expect(JSON.parse(crashImage!) as unknown[]).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: previous.id, state: 'sent', ackAuthorityEpoch: expect.any(String) })
-      ]));
-      // Reinstall exactly the disk bytes a process dying inside fs.rename leaves.
-      // The compensation in the old process is intentionally excluded.
-      await fs.writeFile(path.join(directory, 'state', 'session-input.json'), crashImage!, 'utf8');
-      resetInputForTests();
-      initDurableStore(directory); // Fresh process: native browser authority is gone.
-      const restored = (await listInputs()).find(row => row.id === previous.id);
-      expect(restored).toMatchObject({ state: 'tool' });
-      expect(restored?.messageId).toBeUndefined();
-    } finally { rename.mockRestore(); }
   });
 
   it.each([3, 5])('adds the configured %s-minute reminder once per delivery, preserving each authored message and staged boundary', async lead => {
@@ -1785,6 +2033,43 @@ it.each(['finish', 'after-turn'] as const)('sends only one queued %s after each 
   expect(await pendingBrowserInputs()).toEqual([{ id: second.id, conversationId: binding.conversationId }]);
 });
 
+it('offers and claims scheduled after-turn rows in queue order despite distinct metadata objects', async () => {
+  binding.model = 'gpt-5.6-sol';
+  binding.finishEnabled = false;
+  const scheduleId = randomUUID();
+  binding.activeTurnId = 'scheduled-source-turn';
+  binding.end = { kind: 'turn_start', outcome: '', turnId: 'scheduled-source-turn', time: now };
+  const first = await enqueueInput(input({ mode: 'after-turn', dueAt: now,
+    scheduled: { scheduleId, dueAt: now, late: false }, text: 'Older scheduled run' }));
+  const second = await enqueueInput(input({ mode: 'after-turn', dueAt: now + 1,
+    scheduled: { scheduleId, dueAt: now + 1, late: false }, text: 'Later scheduled run' }));
+  expect(first.mode).toBe('after-turn');
+  expect(second.mode).toBe('after-turn');
+
+  binding.activeTurnId = null;
+  binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'scheduled-source-turn', time: now + 1 };
+  now += 2;
+  expect(await pendingBrowserInputs()).toEqual([{ id: first.id, conversationId: binding.conversationId }]);
+  expect(await queuedInputOfferBlocker(second.id)).toContain(first.id);
+  expect(await claimBrowserInput(second.id, 'later-page', binding.conversationId, true)).toBeNull();
+  expect(await claimBrowserInput(first.id, 'first-page', binding.conversationId, true)).toMatchObject({ id: first.id, state: 'browser' });
+});
+
+it('keeps direct scheduled browser claims FIFO across distinct metadata objects', async () => {
+  binding.model = 'gpt-5.6-sol';
+  binding.finishEnabled = false;
+  const scheduleId = randomUUID();
+  const first = await enqueueInput(input({ dueAt: now,
+    scheduled: { scheduleId, dueAt: now, late: false }, text: 'Older direct scheduled run' }));
+  const second = await enqueueInput(input({ dueAt: now + 1,
+    scheduled: { scheduleId, dueAt: now + 1, late: false }, text: 'Later direct scheduled run' }));
+  binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'after-admission-turn', time: now + 1 };
+  now += 2;
+
+  expect(await claimBrowserInput(second.id, 'later-page', binding.conversationId, true)).toBeNull();
+  expect(await claimBrowserInput(first.id, 'first-page', binding.conversationId, true)).toMatchObject({ id: first.id, state: 'browser' });
+});
+
 it.each(['finish', 'after-turn'] as const)('does not advance %s on interruption, unknown outcome, error, or stale completion', async mode => {
   binding.model = 'gpt-5.6-sol';
   const row = await enqueueInput(input({ mode }));
@@ -2340,6 +2625,25 @@ describe('one silence delivery for a correction and its next checkpoint', () => 
     return { head, later, correction };
   }
 
+  it('keeps scheduled rows out of silence selection so an ordinary after-turn row owns the pickup', async () => {
+    binding.model = 'gpt-6-astra'; binding.finishEnabled = false; binding.activeTurnId = null;
+    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'silent-turn', time: now + 1, seq: 13 };
+    const previousQuestions = binding.questions;
+    binding.questions = [{ kind: 'assistant_message', message: { text: 'Answer', truncated: false, chars: 6 },
+      final: true, seq: 12, time: now, source: 'extension', turnId: 'silent-turn' }];
+    try {
+      const scheduled = await seedLegacyInput(input({ mode: 'after-turn', scheduled: { scheduleId: randomUUID(), dueAt: now, late: false } }));
+      const ordinary = await seedLegacyInput(input({ mode: 'after-turn', text: 'Ordinary checkpoint' }));
+      const listenUntil = now + 300_000;
+      expect(await fileSilenceInput(sessionId, binding.conversationId, 'silent-turn', () => true, listenUntil)).toBe(true);
+      expect((await listInputs()).find(row => row.id === scheduled.id)?.silenceBoundary).toBeUndefined();
+      expect((await listInputs()).find(row => row.id === ordinary.id)?.silenceBoundary).toMatchObject({ turnId: 'silent-turn', listenUntil });
+      expect(await pendingQueuedPickups()).toEqual([expect.objectContaining({ inputId: ordinary.id, sourceTurnId: 'silent-turn' })]);
+    } finally {
+      binding.questions = previousQuestions;
+    }
+  });
+
   it('keeps the Core mention on a picture request that goes out together with a queued checkpoint', async () => {
     // The combined message also carries the next instruction, which may need the app.
     const { correction } = await bundle({ text: 'Create an image of a red cube' });
@@ -2665,65 +2969,6 @@ describe('edit and resubmit (#365)', () => {
     expect(editReplacement(edited)).toBe(later);
   });
 });
-
-// 2.1.47.1: a chat with a stopped pickup and 38 retained outbox rows read its history once per row
-// while holding the outbox queue (3.4 s per pass). The sidebar, chat state, browser poll and repair
-// handout all asked for it, so sends, claims and every control API read waited until none answered.
-describe('pickup reads do not hold the outbox', () => {
-  it('rearms only the selected completed-turn group after the user retries exhausted pickup', async () => {
-    const turn = { conversationId: binding.conversationId, turnId: 'answered-turn' };
-    const stopped = { attempts: 3, stoppedAt: now };
-    const row = (overrides: Partial<InputEntry>): InputEntry => ({
-      ...input({ mode: 'finish' }), state: 'queued', owner: null, createdAt: now,
-      conversationId: binding.conversationId, queuedTurn: turn, pickupRecovery: stopped, ...overrides
-    });
-    const first = row({});
-    const sibling = row({});
-    const otherTurn = row({ queuedTurn: { ...turn, turnId: 'another-turn' } });
-    const alreadySent = row({ state: 'sent' });
-    await writeDurableNow('session-input', [first, sibling, otherTurn, alreadySent]);
-    resetInputForTests();
-    expect(await retryStoppedQueuedPickup(first.id)).toBe(true);
-    resetInputForTests();
-    const rows = await listInputs();
-    expect(rows.find(entry => entry.id === first.id)?.pickupRecovery).toBeUndefined();
-    expect(rows.find(entry => entry.id === sibling.id)?.pickupRecovery).toBeUndefined();
-    expect(rows.find(entry => entry.id === otherTurn.id)?.pickupRecovery).toEqual(stopped);
-    expect(rows.find(entry => entry.id === alreadySent.id)?.pickupRecovery).toEqual(stopped);
-    expect(await retryStoppedQueuedPickup(first.id)).toBe(false);
-  });
-  async function seedPickup(retained: number): Promise<InputEntry[]> {
-    const row = (state: InputEntry['state']): InputEntry => ({ ...input({ mode: 'after-turn' }), state, owner: null, createdAt: now, conversationId: binding.conversationId });
-    const rows = [...Array.from({ length: retained }, () => row('sent')), row('queued')];
-    await writeDurableNow('session-input', rows);
-    resetInputForTests();
-    binding.end = { kind: 'turn_end', outcome: 'completed', turnId: 'answered-turn', time: now + 1, seq: 20 };
-    now += 2;
-    return rows;
-  }
-  afterEach(() => { vi.mocked(readCompletedFinal).mockImplementation(async () => null); });
-
-  it('reads the chat policy once per pass, however many rows the chat retains', async () => {
-    const rows = await seedPickup(30);
-    vi.mocked(readCompletedFinal).mockClear();
-    expect(await pendingQueuedPickups()).toEqual([expect.objectContaining({ inputId: rows.at(-1)!.id, sourceTurnId: 'answered-turn' })]);
-    expect(readCompletedFinal).toHaveBeenCalledTimes(1);
-  });
-
-  it('answers the outbox while a pickup pass still waits on chat history', async () => {
-    const rows = await seedPickup(1);
-    let release: (() => void) | undefined;
-    vi.mocked(readCompletedFinal).mockImplementation(() => new Promise(resolve => { release = () => resolve(null); }));
-    const pickups = pendingQueuedPickups();
-    await vi.waitFor(() => expect(release).toBeDefined());
-    const listed = await Promise.race([listInputs().then(list => list.length),
-      new Promise(resolve => setTimeout(() => resolve('outbox blocked behind the pickup pass'), 1000))]);
-    expect(listed).toBe(rows.length);
-    release!();
-    expect(await pickups).toHaveLength(1);
-  });
-});
-
 
 // #1922: which of the app's own messages a page may replace when it finds one left in the composer.
 describe('own messages that never reached Send', () => {

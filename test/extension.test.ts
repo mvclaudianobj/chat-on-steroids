@@ -35,9 +35,9 @@ describe('extension release metadata', () => {
     const manifest = JSON.parse(
       await fs.readFile(path.join(process.cwd(), 'extension', 'manifest.json'), 'utf8')
     ) as { version: string };
-    expect(pkg.version.replace('+', '.')).toBe(APP_VERSION);
-    expect(lock.version).toBe(pkg.version);
-    expect(lock.packages?.['']?.version).toBe(pkg.version);
+    expect(pkg.version).toBe(APP_VERSION);
+    expect(lock.version).toBe(APP_VERSION);
+    expect(lock.packages?.['']?.version).toBe(APP_VERSION);
     expect(manifest.version).toBe(APP_VERSION);
     expect(BRIDGE_PROTOCOL).toBe(15);
     expect(backgroundSource).toContain('const BRIDGE_PROTOCOL = 15;');
@@ -137,153 +137,6 @@ describe('extension release metadata', () => {
     expect(backgroundSource).toContain('async overwriteNow()');
     expect(backgroundSource).toContain("chrome.tabs.sendMessage(id, { type: 'clf-overwrite-now' })");
   });
-});
-
-it('coalesces startup and recovery slot bindings through the same native request', () => {
-  const requestStart = backgroundSource.indexOf('function requestNativeSlotBinding()');
-  const requestEnd = backgroundSource.indexOf('\n}', requestStart);
-  const request = backgroundSource.slice(requestStart, requestEnd);
-  const startupStart = backgroundSource.indexOf('async function loadOnce');
-  const startupEnd = backgroundSource.indexOf('\n}\n', startupStart);
-  const startup = backgroundSource.slice(startupStart, startupEnd);
-  const refreshStart = backgroundSource.indexOf('async function refreshNativeSlotBinding()');
-  const refreshEnd = backgroundSource.indexOf('\n}', refreshStart);
-  const refresh = backgroundSource.slice(refreshStart, refreshEnd);
-
-  expect(request).toContain('nativeSlotBindingFlight ??=');
-  expect(request).toContain("call('app.slotBinding', [browserId])");
-  expect(startup).toContain('requestNativeSlotBinding()');
-  expect(refresh).toContain('requestNativeSlotBinding()');
-  expect(backgroundSource.match(/call\('app\.slotBinding'/g)).toHaveLength(1);
-});
-
-describe('simultaneous approval card transport', () => {
-  const encode = (message: Record<string, unknown>) => {
-    const start = backgroundSource.indexOf('function approvalQuery(message) {');
-    const end = backgroundSource.indexOf('\nconst HANDLERS = {', start);
-    expect(start).toBeGreaterThan(0);
-    expect(end).toBeGreaterThan(start);
-    const query = vm.runInNewContext(`(${backgroundSource.slice(start, end).trim()})`) as
-      (payload: Record<string, unknown>) => string;
-    const wire = query(message);
-    return { wire, params: new URLSearchParams(wire.slice(1)) };
-  };
-  const card = (id: string, raw = 'same command') =>
-    ({ id, lines: ['Chat Marks Core', 'Tool: exec_command', `Command: ${raw}`],
-      raw, complete: true, allow: true, recognized:true, surfaceKind:'tool-approval' });
-
-  it('relays a reread nonce with the exact card report without authorizing an approval decision', () => {
-    const exact = card('11111111-2222-4333-8444-555555555555');
-    const nonce = '22222222-2222-4222-8222-222222222222';
-    const { params } = encode({ approvalCards: [exact], approvalRereadAck: nonce });
-    expect(params.get('approvalRereadAck')).toBe(nonce);
-    expect(JSON.parse(params.get('approvalCards')!)).toEqual([exact]);
-    expect(params.get('approvalResults')).toBeNull();
-    expect(params.get('approvalResult')).toBeNull();
-    const invalid = encode({ approvalCards: [exact], approvalRereadAck: 'forged;approved=1' });
-    expect(invalid.params.get('approvalRereadAck')).toBeNull();
-  });
-
-  it('preserves both identically worded cards and both token results on the legacy GET activity route', () => {
-    const first = card('11111111-2222-4333-8444-555555555555');
-    const second = card('21111111-2222-4333-8444-555555555555');
-    const results = [
-      { token: '31111111-2222-4333-8444-555555555555', outcome: 'clicked' },
-      { token: '41111111-2222-4333-8444-555555555555', outcome: 'not_confirmed' }
-    ];
-    const { params } = encode({ approvalCard: first, approvalCards: [first, second],
-      approvalResult: results[0], approvalResults: results });
-    expect(JSON.parse(params.get('approvalCard')!)).toEqual(first);
-    expect(JSON.parse(params.get('approvalCards')!)).toEqual([first, second]);
-    expect(JSON.parse(params.get('approvalResult')!)).toEqual(results[0]);
-    expect(JSON.parse(params.get('approvalResults')!)).toEqual(results);
-    expect(params.get('approvalCardsTruncated')).toBeNull();
-  });
-
-  it('P1: transports the actual enabled Allow state independently from incomplete content',()=>{
-    const incomplete={...card('71111111-2222-4333-8444-555555555555'),complete:false,
-      allow:true,allowEnabled:true};
-    const disabled={...card('81111111-2222-4333-8444-555555555555'),complete:false,
-      allow:false,allowEnabled:false};
-    const {params}=encode({approvalCard:incomplete,approvalCards:[incomplete,disabled]});
-    expect(JSON.parse(params.get('approvalCards')!)).toMatchObject([
-      {id:incomplete.id,complete:false,allow:true,allowEnabled:true},
-      {id:disabled.id,complete:false,allow:false,allowEnabled:false}
-    ]);
-    expect(JSON.parse(params.get('approvalCard')!)).toMatchObject({allow:true,allowEnabled:true});
-  });
-
-  it('preserves the shared-data section and recognition state across the browser transport',()=>{
-    const shared={...card('91111111-2222-4333-8444-555555555555'),
-      lines:['The data being shared includes:','Physical Address: /media/marcos/Arquivos/projetos/marks','Name: marcos'],
-      raw:'The data being shared includes: Physical Address: /media/marcos/Arquivos/projetos/marks Name: marcos',
-      complete:false,surfaceKind:'data-sharing'};
-    const unknown={...card('a1111111-2222-4333-8444-555555555555'),
-      lines:['Unfamiliar provider approval','Allow once'],complete:false,recognized:false,surfaceKind:'unknown'};
-    const {params}=encode({approvalCards:[shared,unknown]});
-    expect(JSON.parse(params.get('approvalCards')!)).toMatchObject([
-      {id:shared.id,lines:shared.lines,surfaceKind:'data-sharing',recognized:true,complete:false},
-      {id:unknown.id,surfaceKind:'unknown',recognized:false,complete:false}
-    ]);
-  });
-
-  it('fails closed but preserves each cardId when Unicode card text exceeds GET request limits', () => {
-    const long = '审批'.repeat(2_000);
-    const cards = Array.from({ length: 12 }, (_, i) =>
-      card(`${String(i + 1).padStart(8, '0')}-2222-4333-8444-555555555555`, long));
-    const { wire, params } = encode({ approvalCard: cards[0], approvalCards: cards });
-    expect(wire.length).toBeLessThan(13_150);
-    expect(params.get('approvalCardsTruncated')).toBe('1');
-    const reported = JSON.parse(params.get('approvalCards')!) as typeof cards;
-    expect(reported.map(row => row.id)).toEqual(cards.map(row => row.id));
-    const withheld = reported.filter(row => row.lines.length === 0);
-    expect(withheld.length).toBeGreaterThan(0);
-    expect(withheld.every(row => row.raw === '' && !row.complete && !row.allow)).toBe(true);
-  });
-
-  it('signals when more than the bounded maximum of pending ids exists', () => {
-    const cards = Array.from({ length: 33 }, (_, i) =>
-      card(`${String(i + 1).padStart(8, '0')}-2222-4333-8444-555555555555`));
-    const { params } = encode({ approvalCard: cards[0], approvalCards: cards });
-    expect(params.get('approvalCardsOverflow')).toBe('1');
-    expect(params.get('approvalCardsTruncated')).toBe('1');
-    const reported = JSON.parse(params.get('approvalCards')!) as typeof cards;
-    expect(reported.map(row => row.id)).toEqual(cards.slice(0, 32).map(row => row.id));
-  });
-});
-
-describe('Project resume marker recovery after provider redirect', () => {
-  it.each(['valid', 'wrong-document', 'wrong-tab', 'wrong-conversation', 'expired', 'ordinary-tab'] as const)(
-    'only the extension-owned opening supplies the inert ticket to the exact Project source (%s)', async scenario => {
-      const originalConversation = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
-      const otherConversation = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
-      const id = 'created-resume-ticket';
-      const original = `https://chatgpt.com/c/${originalConversation}?clf=${id}&clf_project=1#clf=${id}&clf_project=1`;
-      const redirected = `https://chatgpt.com/g/g-p-11111111222233334444555555555555/c/${
-        scenario === 'wrong-conversation' ? otherConversation : originalConversation}`;
-      const start = backgroundSource.indexOf('  async startup_marker(');
-      const end = backgroundSource.indexOf('  // Only the tab this worker opened', start);
-      expect(start).toBeGreaterThan(0);
-      expect(end).toBeGreaterThan(start);
-      const method = backgroundSource.slice(start, end).trim().replace(/,\s*$/, '');
-      const receipt = { commandId: id, at: scenario === 'expired' ? Date.now() - 91_000 : Date.now(),
-        url: original, documentId: 'opened-document' };
-      const callback = vm.runInNewContext(`({${method}}).startup_marker`, {
-        ownsDocument: (source: { documentId?: string }) =>
-          scenario !== 'wrong-document' && source?.documentId === 'opened-document',
-        discardProtectedTabs: scenario === 'ordinary-tab' ? {} : { '81': receipt },
-        commandMarkerId: (value: unknown) => typeof value === 'string' && value.length <= 128 ? value : null,
-        conversationFromUrl: (value: string) => /\/c\/([0-9a-f-]{36})/.exec(new URL(value).pathname)?.[1] ?? null,
-        chrome: { tabs: { get: async () => ({ id: 81, url: redirected }) } },
-        URL, Date, Number
-      }) as (message: unknown, sender: { frameId: number; url: string },
-        source: { tab: number; documentId: string }) => Promise<{ ok: boolean; id?: string; projectEntry?: boolean }>;
-      const result = await callback({}, { frameId: 0, url: redirected }, {
-        tab: scenario === 'wrong-tab' ? 82 : 81, documentId: 'opened-document' });
-      expect(result.ok).toBe(scenario === 'valid');
-      if (scenario === 'valid') expect(result).toMatchObject({ id, projectEntry: true });
-    }
-  );
 });
 
 // ---------------------------------------------------------------------- DOM
@@ -616,7 +469,7 @@ interface WorkerHarness {
   updateTab(tabId: number, changeInfo: { url?: string; status?: string }, tab: Record<string, unknown>): void;
   send(message: Record<string, unknown>, tabId?: number, documentId?: string, senderUrl?: string): Promise<any>;
   /** Fires Chrome's real tab-close lifecycle event. */
-  closeTab(tabId: number, removedInfo?: { appInitiated?: boolean }): Promise<void>;
+  closeTab(tabId: number): Promise<void>;
   /** Fires only Chrome's navigation-start signal, without inventing a replacement document. */
   startTabNavigation(tabId: number, url?: string): Promise<void>;
   /** Completes navigation with no URL, as Chrome does outside granted hosts. */
@@ -678,11 +531,11 @@ function loadWorker(options: {
   debuggerApi?: Record<string, unknown>;
   /** Chrome's tab-group API with these groups; omitted, the browser has none. */
   tabGroups?: Array<{ id: number; windowId: number; title?: string; collapsed?: boolean }>;
-  /** The CoS browser's worker preload (`__cosBrowserWorker`); omitted, a person's own browser. */
-  cosWorker?: { call(name: string, args: unknown[]): Promise<unknown>; subscribe?(fn: unknown): void };
+  clock?: { Date?: DateConstructor; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout };
+  WebSocket?: unknown;
 }): WorkerHarness {
   let listener: ((message: any, sender: any, sendResponse: (value: any) => void) => boolean) | null = null;
-  const tabRemovedListeners: Array<(tabId: number, removedInfo?: { appInitiated?: boolean }) => void> = [];
+  const tabRemovedListeners: Array<(tabId: number) => void> = [];
   const tabCreatedListeners: Array<(tab: { id?: number; url?: string; pendingUrl?: string }) => void> = [];
   const tabUpdatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }, tab?: Record<string, unknown>) => void> = [];
   const installedListeners: Array<(details: { reason: string }) => void> = [];
@@ -794,7 +647,7 @@ function loadWorker(options: {
         }
       },
       onRemoved: {
-        addListener(fn: (tabId: number, removedInfo?: { appInitiated?: boolean }) => void) {
+        addListener(fn: (tabId: number) => void) {
           tabRemovedListeners.push(fn);
         }
       },
@@ -813,16 +666,17 @@ function loadWorker(options: {
   vm.runInNewContext(activeTabsSource + backgroundSource.replace(/^import .*$/gm, ''), {
     // The browser-control module is imported in the real worker; with a debugger it is asked for one.
     ...(options.debuggerApi ? { createBrowserControl: () => ({ pump: async () => undefined, event: async () => undefined }) } : {}),
+    ...(options.WebSocket ? { WebSocket: options.WebSocket } : {}),
+    ...(options.clock?.Date ? { Date: options.clock.Date } : {}),
     chrome,
     fetch,
     AbortController,
-    setTimeout,
-    clearTimeout,
+    setTimeout: options.clock?.setTimeout ?? setTimeout,
+    clearTimeout: options.clock?.clearTimeout ?? clearTimeout,
     URL,
     TextEncoder,
     crypto: globalThis.crypto,
-    console,
-    ...(options.cosWorker ? { __cosBrowserWorker: options.cosWorker } : {})
+    console
   }, { filename: 'background.js' });
   if (!listener) throw new Error('background.js did not register a message listener');
 
@@ -868,9 +722,9 @@ function loadWorker(options: {
       for (const fn of tabCreatedListeners) fn(tab);
       for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     },
-    async closeTab(tabId: number, removedInfo: { appInitiated?: boolean } = {}) {
+    async closeTab(tabId: number) {
       knownTabs.delete(tabId);
-      for (const fn of tabRemovedListeners) fn(tabId, removedInfo);
+      for (const fn of tabRemovedListeners) fn(tabId);
       await new Promise((resolve) => setTimeout(resolve, 0));
       await new Promise((resolve) => setTimeout(resolve, 0));
     },
@@ -1486,8 +1340,8 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   it('hands a redeeming page this install\'s Core identity with its command', async () => {
     // A tab the app opened runs its command before its first status reply, so the command
     // carries what the page needs to mention this install's own Core rather than another's.
-    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
-    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'Chat Marks Core (Windows)' };
+    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
+    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names, ownCoreApp });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
@@ -1503,7 +1357,7 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   });
 
   it('remembers the Core app a page lists under this install\'s name, and forgets it when it goes missing', async () => {
-    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
+    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
@@ -1513,7 +1367,7 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
     await worker.registerTab(1);
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toBeNull();
     expect((await worker.send({ type: 'core_plugin', appId: 'asdk_app_win2222' }, 1)).ok).toBe(true);
-    const remembered = { appId: 'asdk_app_win2222', name: 'Chat Marks Core (Windows)' };
+    const remembered = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toEqual(remembered);
     expect((await local.get(['ownCoreApp'])).ownCoreApp).toEqual(remembered);
     // The page's complete plugin list without this install's Core takes the sighting back.
@@ -2285,10 +2139,7 @@ describe('active agent tab discard protection', () => {
           managedConversations: [CHAT, OLD_WORKER, COMPACTED],
           retiredConversations: [COMPACTED],
           tabsToKeepOpen: 1,
-          closableConversations: [OLD_WORKER, COMPACTED],
-          closureReasons: { [OLD_WORKER]: 'worker-finished', [COMPACTED]: 'idle' },
-          tabCloseEpochs: { [OLD_WORKER]: 0, [COMPACTED]: 0 },
-          tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1
+          closableConversations: [OLD_WORKER, COMPACTED]
         });
       }
       return response(404, {});
@@ -2309,7 +2160,7 @@ describe('active agent tab discard protection', () => {
     });
 
     await worker.fireAlarm();
-    expect(worker.tabsRemove.mock.calls.map((call) => call[0]).sort()).toEqual([92, 94]);
+    expect(worker.tabsRemove.mock.calls.map((call) => call[0]).sort()).toEqual([92, 93, 94]);
     // The live prime chat is still protected, never closed.
     expect(worker.tabsUpdate).toHaveBeenCalledWith(91, { autoDiscardable: false });
   });
@@ -2489,7 +2340,7 @@ describe('active agent tab discard protection', () => {
 
   describe('keep-awake in the app tab group (#128)', () => {
     type GroupTab = { id: number; windowId: number; groupId: number; url: string; status: string; active: boolean; frozen: boolean };
-    const GROUP = { id: 50, windowId: 7, title: 'Chat Marks', collapsed: true };
+    const GROUP = { id: 50, windowId: 7, title: 'Chat On Steroids', collapsed: true };
     const groupWorker = (tabs: GroupTab[], placement: () => string = () => 'group', groups = [GROUP]) => loadWorker({
       local: new FakeStorageArea({ ...paired, backgroundPlacement: 'group' }),
       session: new FakeStorageArea({ chatBackgroundGroup: 50 }),
@@ -2801,6 +2652,40 @@ describe('active agent tab discard protection', () => {
     expect(delivered).toHaveLength(2);
   });
 
+  // #2184: only the question-changed hold names the question the page read and when its document loaded; anything
+  // else on the note, a malformed id, or the same fields on another reason never reach the app.
+  it('forwards the question a page read and its document start only on the question-changed hold', async () => {
+    const notes: Array<Record<string, unknown>> = [];
+    const worker = loadWorker({
+      local: new FakeStorageArea(paired),
+      session: new FakeStorageArea(),
+      fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/page-note') { notes.push(JSON.parse(String(init?.body || '{}'))); return response(200, { ok: true }); }
+        return response(200, { ok: true, repairs: [] });
+      })
+    });
+    await worker.createTab({ id: 42, url: 'https://chatgpt.com/c/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' });
+    await worker.registerTab(42);
+    const inputId = '11111111-2222-4333-8444-555555555555', conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const send = (extra: Record<string, unknown>) => worker.send({ type: 'page_note', note: 'input-held', inputId, conversationId, text: 'never forwarded', ...extra }, 42);
+    await send({ reason: 'recovery-question-changed', newestUser: 'm-older', documentSince: 1_700_000_000_123.9 });
+    await send({ reason: 'still-answering', newestUser: 'm-older', documentSince: 1_700_000_000_123 });
+    await send({ reason: 'recovery-question-changed', newestUser: 'm-\u0007bad', documentSince: 1_700_000_000_123 });
+    await send({ reason: 'recovery-question-changed', newestUser: 'm-'.padEnd(300, 'x'), documentSince: 1_700_000_000_123 });
+    await send({ reason: 'recovery-question-changed', newestUser: 'm-older', documentSince: -1 });
+    // The notes go out detached from send(): a loaded release runner needs more than waitFor's one-second default.
+    await vi.waitFor(() => expect(notes).toHaveLength(5), { timeout: 10_000 });
+    expect(notes).toEqual([
+      { note: 'input-held', reason: 'recovery-question-changed', inputId, conversationId, newestUser: 'm-older', documentSince: 1_700_000_000_123 },
+      { note: 'input-held', reason: 'still-answering', inputId, conversationId },
+      { note: 'input-held', reason: 'recovery-question-changed', inputId, conversationId },
+      { note: 'input-held', reason: 'recovery-question-changed', inputId, conversationId },
+      { note: 'input-held', reason: 'recovery-question-changed', inputId, conversationId }
+    ]);
+  });
+
   it('relays a page bootstrap step to the app by name and id only (#882)', async () => {
     const steps: unknown[] = [];
     const worker = loadWorker({
@@ -2824,72 +2709,6 @@ describe('active agent tab discard protection', () => {
     await vi.waitFor(() => expect(steps.at(-1)).toEqual({ id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection }));
     await worker.send({ type: 'command_step', id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic', modelSelection: { pageText: 'x'.repeat(8193) } }, 41);
     await vi.waitFor(() => expect(steps.at(-1)).toEqual({ id: 'cmd-steps', client: 'doc-1', step: 'model-diagnostic' }));
-  });
-
-  it('forwards only validated size-and-hash counts for Project composer diagnostics', async () => {
-    const posted: Record<string, unknown>[] = [];
-    const worker = loadWorker({
-      local: new FakeStorageArea(paired),
-      session: new FakeStorageArea(),
-      fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
-        const url = new URL(input);
-        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        if (url.pathname === '/page-note') {
-          posted.push(JSON.parse(String(init?.body || '{}')));
-          return response(200, { ok: true });
-        }
-        return response(200, { ok: true, repairs: [] });
-      })
-    });
-    await worker.createTab({ id: 42, url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    await worker.registerTab(42);
-    const evidence = {
-      contextDeclaredChars: 1533, contextChars: 1533, briefChars: 94000,
-      totalChars: 95568, frameChars: 35, matchingOwners: 1,
-      appDraftHashes: 2, resumeHashes: 1, totalHashes: 3,
-      contextVerified: true, marker: 'cos-context', classification: 'app-owned-prior-scope',
-      ownerScope: 'session:previous-session-0001'
-    };
-    expect(await worker.send({ type: 'page_note', note: 'project-draft-evidence',
-      stage: 'blocked', commandId: 'command-1234', evidence,
-      privateText: 'DO NOT LOG THIS' }, 42)).toEqual({ ok: true });
-    await vi.waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]).toEqual({ note: 'project-draft-evidence', stage: 'blocked',
-      commandId: 'command-1234', evidence });
-    expect(JSON.stringify(posted)).not.toContain('DO NOT LOG THIS');
-    expect(await worker.send({ type: 'page_note', note: 'project-draft-evidence',
-      stage: 'blocked', commandId: 'command-1234',
-      evidence: { ...evidence, ownerScope: 'my confidential instructions' } }, 42)).toEqual({ ok: false });
-    expect(posted).toHaveLength(1);
-  });
-
-  it('forwards bounded Send DOM snapshots while stripping extra private text', async () => {
-    const posted: Record<string, unknown>[] = [];
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
-      fetch: vi.fn(async (input: string, init?: Record<string, unknown>) => {
-        const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        if (route === '/page-note') posted.push(JSON.parse(String(init?.body || '{}')));
-        return response(200, { ok: true, repairs: [] });
-      })
-    });
-    await worker.createTab({ id: 43, url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    await worker.registerTab(43);
-    const evidence = { stage: 'click-after', result: 'returned', project: true,
-      clickAt: 1794600000000, clickControl: { label: 'Enviar', testid: 'send-button', type: 'button', inForm: true },
-      hidden: false, visibility: 'visible', editorFocused: true, editorConnected: true,
-      editorLength: 96000, expectedLength: 96000, sendCandidates: 1, sendEnabled: true,
-      formPresent: true, formSubmits: 0,
-      candidates: [{ label: 'Enviar', testid: 'send-button', type: 'button', disabled: false,
-        ariaDisabled: false, inForm: true, enabled: true }], alerts: [''] };
-    expect(await worker.send({ type: 'page_note', note: 'send-dom-diagnostic',
-      commandId: 'send-command-1234', evidence: { ...evidence, privatePrompt: 'PRIVATE PROMPT' } }, 43)).toEqual({ ok: true });
-    await vi.waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]).toEqual({ note: 'send-dom-diagnostic', commandId: 'send-command-1234', evidence });
-    expect(JSON.stringify(posted)).not.toContain('PRIVATE PROMPT');
-    expect(await worker.send({ type: 'page_note', note: 'send-dom-diagnostic',
-      commandId: 'send-command-1234', evidence: { ...evidence, candidates: [{ ...evidence.candidates[0], label: 'x'.repeat(1000) }] } }, 43)).toEqual({ ok: false });
-    expect(posted).toHaveLength(1);
   });
 
   it('coalesces model diagnostics without delaying a resume permit or command ACK', async () => {
@@ -3014,25 +2833,6 @@ describe('active agent tab discard protection', () => {
     await worker.fireAlarm();
     expect(worker.tabsUpdate).not.toHaveBeenCalledWith(99, { autoDiscardable: true });
     expect(session.data.discardProtectedTabs).toEqual({ '99': true });
-  });
-  it('reports a host page-cap close as automatic, while an ordinary user close stays manual', async () => {
-    const conversationId = 'ffffffff-1111-4222-8333-444444444445';
-    const closes: Array<{ conversationId: string; manual: boolean }> = [];
-    const worker = loadWorker({
-      local: new FakeStorageArea(paired), session: new FakeStorageArea(),
-      fetch: async (input: string, init: Record<string, unknown> = {}) => {
-        const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        if (route === '/closed') { closes.push(JSON.parse(String(init.body))); return response(200, { ok: true }); }
-        return response(200, { ok: true, repairs: [] });
-      }
-    });
-    await worker.send({ type: 'bind', conversationId }, 99);
-    await worker.closeTab(99, { appInitiated: true });
-    await vi.waitFor(() => expect(closes).toEqual([{ conversationId, manual: false }]));
-    await worker.send({ type: 'bind', conversationId }, 100);
-    await worker.closeTab(100);
-    await vi.waitFor(() => expect(closes.at(-1)).toEqual({ conversationId, manual: true }));
   });
 });
 
@@ -3250,10 +3050,7 @@ describe('app-owned retained tab pool', () => {
         ok: true, repairs: [], tabsToKeepOpen: options.keep ?? 2, retiredConversations: options.retired ? [id(2), id(5)] : [],
         workerConversations: [1, 2, 3, 5].filter(n => n !== options.ordinary).map(id), sleepingWorkerConversations: [2, 3, 5].map(id),
         conversationActivityAt: Object.fromEntries([1, 2, 3, 5].map(n => [id(n), (options.reverseActivity ? 10 - n : n) * 1000])),
-        managedConversations: [1, 2, 3, 5].map(id), nonDiscardableConversations: [id(1), ...(options.protectDuplicate ? [id(3)] : [])], closableConversations: options.idle ? [2, 3, 5].map(id) : [],
-        closureReasons: Object.fromEntries((options.idle || options.retired ? [2, 3, 5] : []).map(n => [id(n), 'worker-finished'])),
-        tabCloseEpochs: Object.fromEntries([1, 2, 3, 5].map(n => [id(n), 0])),
-        tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1
+        managedConversations: [1, 2, 3, 5].map(id), nonDiscardableConversations: [id(1), ...(options.protectDuplicate ? [id(3)] : [])], closableConversations: options.idle ? [2, 3, 5].map(id) : []
       }),
       tabsQuery: async () => tabs,
       windowsGet: async () => ({ focused: true }),
@@ -3271,7 +3068,7 @@ describe('app-owned retained tab pool', () => {
   });
   it('preserves a user-pinned duplicate while still retiring an unpinned terminal worker', async () => {
     const worker = await budget({ pinned: 4, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([2]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([2, 5]);
   });
   it('retires explicitly terminal workers while preserving drafts and live work', async () => {
     const worker = await budget({ keep: 20, retired: true, safe: n => n !== 5 });
@@ -3297,11 +3094,11 @@ describe('app-owned retained tab pool', () => {
   });
   it('never removes copies of a protected active conversation', async () => {
     const worker = await budget({ protectDuplicate: true, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0]).sort()).toEqual([2]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0]).sort()).toEqual([2, 5]);
   });
   it('orders terminal retirement by work time without evicting other waiting chats', async () => {
     const worker = await budget({ reverseActivity: true, recent: 5, retired: true });
-    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([4, 2]);
+    expect(worker.tabsRemove.mock.calls.map(call => call[0])).toEqual([4, 5, 2]);
   });
   it('retains drafts/unreadable pages and refuses a navigated candidate', async () => {
     const worker = await budget({ safe: n => n !== 3 && n !== 4, changed: 5, retired: true });
@@ -3836,13 +3633,11 @@ describe('worker settings authority', () => {
     const commandId = 'cmd-successor', client = 'run-successor-document';
     await worker.send({ type: 'compact', token, commandId, client, destinationAttempt: true }, 46);
     await worker.send({ type: 'compact', token, commandId, client, destinationDispatch: true }, 46);
-    await worker.send({ type: 'compact', token, commandId, client, destinationPreClick: true }, 46);
     await worker.send({ type: 'compact', token, commandId, client, destinationLost: true }, 46);
 
     expect(posted).toEqual([
       expect.objectContaining({ token, commandId, client, destinationAttempt: true }),
       expect.objectContaining({ token, commandId, client, destinationDispatch: true }),
-      expect.objectContaining({ token, commandId, client, destinationPreClick: true }),
       expect.objectContaining({ token, commandId, client, destinationLost: true })
     ]);
   });
@@ -3944,48 +3739,9 @@ describe('extension command delivery', () => {
     // The page identifies itself, because a command belongs to one page: a second tab on
     // the same marker is a different claimant and the app refuses it.
     expect(bodies).toEqual([
-      { id: 'cmd-1', client: 'page-1', nativeDeliveryAck: true },
-      { id: 'cmd-gone', client: 'page-1', nativeDeliveryAck: true }
+      { id: 'cmd-1', client: 'page-1' },
+      { id: 'cmd-gone', client: 'page-1' }
     ]);
-  });
-
-  it('never forwards a pending native command to the page when acceptance loses its binding', async () => {
-    const seen: string[] = [];
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
-      fetch: async input => {
-        const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        seen.push(route);
-        if (route === '/commands/redeem') return response(200, {
-          command: { id: 'wake-1', text: 'secret bootstrap' }, nativeDeliveryPending: true
-        });
-        if (route === '/commands/accept') return response(409, { error: 'slot_browser_unverified' });
-        return response(404, {});
-      }
-    });
-    const result = await worker.send({ type: 'redeem', id: 'wake-1', client: 'page-A' });
-    expect(seen.filter(route => route.startsWith('/commands/'))).toEqual(['/commands/redeem', '/commands/accept']);
-    expect(result).toMatchObject({ ok: true, command: null, gone: true });
-    expect(JSON.stringify(result)).not.toContain('secret bootstrap');
-  });
-
-  it('releases native bootstrap text only after the current worker has durably accepted it', async () => {
-    const seen: string[] = [];
-    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
-      fetch: async input => {
-        const route = new URL(input).pathname;
-        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        seen.push(route);
-        if (route === '/commands/redeem') return response(200, {
-          command: { id: 'wake-2', text: 'accepted bootstrap' }, nativeDeliveryPending: true
-        });
-        if (route === '/commands/accept') return response(200, { ok: true });
-        return response(404, {});
-      }
-    });
-    const result = await worker.send({ type: 'redeem', id: 'wake-2', client: 'page-A' });
-    expect(seen.filter(route => route.startsWith('/commands/'))).toEqual(['/commands/redeem', '/commands/accept']);
-    expect(result).toMatchObject({ ok: true, command: { id: 'wake-2', text: 'accepted bootstrap' } });
   });
 
   it('never redeems a command this browser already delivered', async () => {
@@ -4287,34 +4043,6 @@ describe('extension command delivery', () => {
     expect(result.ok).toBe(true);
     expect(tokens).toEqual(['Bearer stale-token', 'Bearer second-token']);
     expect(local.data.token).toBe('second-token');
-  });
-
-  it.each(['external Chromium', 'native Chromium'] as const)('keeps its paired token through %s worker reload', async kind => {
-    const local = new FakeStorageArea({ port: 8765, token: 'fixture-credential', appInstance: 'f'.repeat(32) });
-    const session = new FakeStorageArea();
-    const headers: Array<{ host: unknown; auth: unknown }> = [];
-    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
-      const route = new URL(input).pathname;
-      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true, instance: 'f'.repeat(32) });
-      if (route === '/status') {
-        const sent = (init.headers ?? {}) as Record<string, string>;
-        headers.push({ host: sent['x-extension-host'], auth: sent.authorization });
-        return response(200, { nonDiscardableConversations: [], inputOpeningIds: [], commandIds: [] });
-      }
-      return response(404, {});
-    });
-    const options = { local, session, fetch, ...(kind === 'native Chromium' ? {
-      cosWorker: { call: async () => 'f'.repeat(32) }
-    } : {}) };
-    const before = loadWorker(options);
-    await before.send({ type: 'status' });
-    await before.installed('update');
-    const after = loadWorker(options);
-    await after.send({ type: 'status' });
-    expect(local.data.token).toBe('fixture-credential');
-    expect(local.data.disconnected).not.toBe(true);
-    expect(fetch.mock.calls.some(([input]) => new URL(String(input)).pathname === '/pair')).toBe(false);
-    expect(headers.every(header => header.auth === 'Bearer fixture-credential')).toBe(true);
   });
 });
 
@@ -6121,88 +5849,8 @@ describe('extension observation journal', () => {
 
     await worker.send({ type: 'events', entries });
     const gaps = journalOf(session).filter((entry) => entry.gap === true && entry.event.kind === 'chat_error');
-    expect(gaps.some((entry) => entry.conversationId === chatA &&
-      /Foram perdidas \d+ observações.*incluindo 0 respostas finais.*histórico pode estar incompleto/.test(entry.event.text))).toBe(true);
-    expect(gaps.some((entry) => entry.conversationId === chatB &&
-      /Foram perdidas \d+ observações.*incluindo 0 respostas finais.*histórico pode estar incompleto/.test(entry.event.text))).toBe(true);
-  });
-
-  it('compacts streaming revisions by exact route/message ID and preserves final on MV3 restart', async () => {
-    const local = new FakeStorageArea(), session = new FakeStorageArea();
-    const worker = loadWorker({ local, session });
-    const chatA = 'aaaaaaaa-bbbb-4ccc-8ddd-111111111111';
-    const chatB = 'aaaaaaaa-bbbb-4ccc-8ddd-222222222222';
-    const entries = [
-      ...Array.from({ length: 4500 }, (_, i) => ({
-        conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
-          time: Date.now(), text: `progress ${i}`, state: 'streaming' }
-      })),
-      { conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
-        time: Date.now(), text: 'FIM 🧠', state: 'final', final: true } },
-      { conversationId: chatA, event: { kind: 'assistant_message', messageId: 'same-native-id',
-        time: Date.now(), text: 'late partial', state: 'streaming' } },
-      { conversationId: chatA, event: { kind: 'user_message', messageId: 'human-id',
-        time: Date.now(), text: 'user instruction' } },
-      { conversationId: chatB, event: { kind: 'assistant_message', messageId: 'same-native-id',
-        time: Date.now(), text: 'independent', state: 'final', final: true } }
-    ];
-    await worker.send({ type: 'events', entries });
-    const journal = journalOf(session);
-    expect(journal).toHaveLength(3);
-    expect(journal.filter(row => row.conversationId === chatA && row.event.messageId === 'same-native-id'))
-      .toMatchObject([{ event: { text: 'FIM 🧠', final: true } }]);
-    expect(journal.some(row => row.conversationId === chatA && row.event.messageId === 'human-id')).toBe(true);
-    expect(journal.some(row => row.conversationId === chatB && row.event.messageId === 'same-native-id')).toBe(true);
-    const rebooted = loadWorker({ local, session });
-    expect(rebooted).toBeDefined();
-    await rebooted.send({ type: 'events', entries: [] });
-    expect(journalOf(session)).toEqual(journal);
-    expect(Buffer.byteLength(JSON.stringify(journal), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
-  });
-
-  it('retains final answers over progress under UTF-8 saturation, and states any unavoidable loss', async () => {
-    const local = new FakeStorageArea(), session = new FakeStorageArea();
-    const worker = loadWorker({ local, session });
-    const chat = 'ffffffff-1111-4111-8111-111111111111';
-    const final = { conversationId: chat, event: { kind: 'assistant_message',
-      messageId: 'valuable-final', state: 'final', final: true, time: Date.now(),
-      text: '🧠 Resposta definitiva' } };
-    const user = { conversationId: chat, event: { kind: 'user_message',
-      messageId: 'valuable-user', time: Date.now(), text: 'Pergunta do CEO' } };
-    const progress = Array.from({ length: 1500 }, (_, i) => ({ conversationId: chat,
-      event: { kind: 'progress', text: `${i}` + '🧠'.repeat(900), time: Date.now() } }));
-    await worker.send({ type: 'events', entries: [final, user, ...progress] });
-    let stored = journalOf(session);
-    expect(stored.some(row => row.event.messageId === 'valuable-final' && row.event.final === true)).toBe(true);
-    expect(stored.some(row => row.event.messageId === 'valuable-user')).toBe(true);
-    expect(stored.some(row => row.gap === true)).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(stored), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
-    const rebooted = loadWorker({ local, session });
-    expect(rebooted).toBeDefined();
-    await rebooted.send({ type: 'events', entries: [] });
-    stored = journalOf(session);
-    expect(stored.some(row => row.event.messageId === 'valuable-final' && row.event.final === true)).toBe(true);
-    expect(stored.some(row => row.gap === true)).toBe(true);
-  });
-
-  it('counts final answers explicitly in a pt-BR gap if only finals remain under a hard quota', async () => {
-    const local = new FakeStorageArea(), session = new FakeStorageArea();
-    const worker = loadWorker({ local, session });
-    const chat = 'ffffffff-1111-4111-8111-222222222222';
-    const entries = Array.from({ length: 4250 }, (_, i) => ({
-      conversationId: chat,
-      event: { kind: 'assistant_message', state: 'final', final: true,
-        messageId: `native-answer-${i}`, time: Date.now(), text: `resposta ${i}` }
-    }));
-    await worker.send({ type: 'events', entries });
-    const stored = journalOf(session);
-    const gap = stored.find(row => row.gap && row.conversationId === chat &&
-      row.event.kind === 'chat_error');
-    expect(gap).toBeDefined();
-    expect(gap.event.text).toMatch(/Foram perdidas \d+ observações.*incluindo [1-9]\d* respostas finais/);
-    expect(gap.event.text).toContain('O histórico pode estar incompleto');
-    expect(stored.length).toBeLessThanOrEqual(4000);
-    expect(Buffer.byteLength(JSON.stringify(stored), 'utf8')).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(gaps.some((entry) => entry.conversationId === chatA && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
+    expect(gaps.some((entry) => entry.conversationId === chatB && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
   });
 
   it('stays inside the journal byte budget under large observations', async () => {
@@ -6589,120 +6237,6 @@ describe('extension connection', () => {
   });
 });
 
-describe('causal automatic tab-close receipt outbox', () => {
-  const conversationId = 'abababab-cdcd-4efe-8a8a-343434343434';
-  function harness(local: FakeStorageArea, call: ReturnType<typeof vi.fn>) {
-    const code = backgroundSource.slice(backgroundSource.indexOf('function automaticCloseId()'),
-      backgroundSource.indexOf('async function pruneManagedTabs('));
-    const setup = [
-      "let automaticCloseOutbox = []; let automaticCloseFlight = null; let automaticCloseMutationQueue = Promise.resolve(); let failStorageWrite = false;",
-      "async function load() { automaticCloseOutbox = Array.isArray(storage.data.automaticCloseOutbox) ? structuredClone(storage.data.automaticCloseOutbox) : []; } const token = 'paired';",
-      "const CHATGPT_TAB_URLS = ['https://chatgpt.com/*'];",
-      "const storage = { data: storageData }; const tabs = [];",
-      "const chrome = { storage: { local: { set: async values => { if (failStorageWrite) { failStorageWrite = false; throw Error('quota'); } Object.assign(storage.data, structuredClone(values)); } } },",
-      "tabs: { get: async id => { if (tabs.some(tab => tab.id === id)) return tabs.find(tab => tab.id === id); throw Error('gone'); }, query: async () => tabs } };",
-      "const cleanConversationId = value => value;",
-      "const conversationFromUrl = url => /\\/c\\/([^/?#]+)/.exec(url || '')?.[1] || null;",
-      "const conversationForTab = tab => conversationFromUrl(tab?.url) || conversationFromUrl(tab?.pendingUrl);",
-      "const call = (...args) => send(...args); const scheduleRetry = () => {};"
-    ].join('\n');
-    const api = vm.runInNewContext(setup + '\n' + code + `
-      ({stageAutomaticTabClose, finishAutomaticTabClose, drainAutomaticTabCloses,
-        setTabs(value) { tabs.splice(0, tabs.length, ...value); },
-        setRows(value) { automaticCloseOutbox = value; }, failNextStorageWrite() { failStorageWrite = true; },
-        rows() { return automaticCloseOutbox; }})
-    `, { crypto: { randomUUID: () => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }, structuredClone, storageData: local.data, send: call });
-    return api;
-  }
-  it('keeps an exact removal receipt across failed POST and MV3 restart, then ACKs once', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const post = vi.fn().mockResolvedValueOnce(response(503, {})).mockResolvedValueOnce(response(200, { ok: true }));
-    const first = harness(local, post);
-    const entry = await first.stageAutomaticTabClose(conversationId, 'idle', 4,
-      { tab: 71, documentId: 'doc-a', navigationEpoch: 9 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    expect(entry).toMatchObject({ conversationId, epoch: 4, tabId: 71, removed: false });
-    await first.finishAutomaticTabClose(entry, true);
-    expect(local.data.automaticCloseOutbox).toHaveLength(1);
-    await first.drainAutomaticTabCloses();
-    expect(post).toHaveBeenCalledTimes(1);
-    expect(local.data.automaticCloseOutbox).toHaveLength(1);
-    const restarted = harness(local, post);
-    restarted.setTabs([]);
-    await restarted.drainAutomaticTabCloses();
-    expect(post).toHaveBeenCalledTimes(2);
-    expect(local.data.automaticCloseOutbox).toEqual([]);
-  });
-  it('refuses to evict unacknowledged receipts and drops one when a new copy is visible', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
-    const worker = harness(local, post);
-    const entry = await worker.stageAutomaticTabClose(conversationId, 'archived', 2,
-      { tab: 72, documentId: 'doc-old', navigationEpoch: 3 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    await worker.finishAutomaticTabClose(entry, true);
-    worker.setRows([entry]);
-    worker.setTabs([{ id: 73, url: `https://chatgpt.com/c/${conversationId}` }]);
-    await worker.drainAutomaticTabCloses();
-    expect(post).not.toHaveBeenCalled();
-    expect(local.data.automaticCloseOutbox).toEqual([]);
-  });
-  it('fails closed when pre-remove custody cannot be persisted', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const worker = harness(local, vi.fn());
-    worker.failNextStorageWrite();
-    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 1,
-      { tab: 71, documentId: 'doc-a', navigationEpoch: 0 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    expect(entry).toBeNull();
-    expect(local.data.automaticCloseOutbox).toBeUndefined();
-    expect(worker.rows()).toEqual([]);
-  });
-  it('does not ACK a close while a second tab has reopened the same conversation', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
-    const worker = harness(local, post);
-    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 1,
-      { tab: 71, documentId: 'doc-a', navigationEpoch: 0 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    await worker.finishAutomaticTabClose(entry, true);
-    worker.setTabs([{ id: 72, url: `https://chatgpt.com/c/${conversationId}` }]);
-    await worker.drainAutomaticTabCloses();
-    expect(post).not.toHaveBeenCalled();
-    expect(local.data.automaticCloseOutbox).toEqual([]);
-  });
-  it('does not promote prepared-only custody after a manual tab close during MV3 downtime', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
-    const beforeCrash = harness(local, post);
-    const entry = await beforeCrash.stageAutomaticTabClose(conversationId, 'idle', 2,
-      { tab: 71, documentId: 'doc-a', navigationEpoch: 1 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    expect(entry).toMatchObject({ removed: false });
-    // No remove() happened. A person closes the tab while the service worker is down.
-    const restarted = harness(local, post);
-    restarted.setTabs([]);
-    await restarted.drainAutomaticTabCloses();
-    expect(post).not.toHaveBeenCalled();
-    expect(local.data.automaticCloseOutbox).toEqual([expect.objectContaining({ removed: false })]);
-  });
-  it('never ACKs a rejected removal after cleanup storage failure and later manual close', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const post = vi.fn().mockResolvedValue(response(200, { ok: true }));
-    const worker = harness(local, post);
-    const entry = await worker.stageAutomaticTabClose(conversationId, 'idle', 3,
-      { tab: 71, documentId: 'doc-a', navigationEpoch: 1 },
-      { tabObservationGeneration: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', tabObservationSequence: 1 });
-    worker.failNextStorageWrite();
-    await worker.finishAutomaticTabClose(entry, false);
-    const restarted = harness(local, post);
-    restarted.setTabs([]);
-    await restarted.drainAutomaticTabCloses();
-    expect(post).not.toHaveBeenCalled();
-    expect(local.data.automaticCloseOutbox).toEqual([expect.objectContaining({ removed: false })]);
-  });
-});
-
 /**
  * A CSS `animation` naming keyframes nobody wrote is not an error. The declaration parses,
  * the name resolves to nothing, and the element simply appears — which is how the settings
@@ -6824,8 +6358,6 @@ it.each(['matching', 'wrong-document', 'unsafe-draft', 'newer-navigation', 'pinn
   });
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
-    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': scenario === 'wrong-document' ? 'replacement' : 'doc' },
@@ -6846,8 +6378,6 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   let probed = false;
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
-    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': 'doc' },
@@ -6865,54 +6395,19 @@ it.each(['idle', 'selected', 'selected-before-proof', 'selected-during-proof', '
   expect(remove).toHaveBeenCalledTimes(scenario === 'idle' ? 1 : 0);
 });
 
-it.each(['active', 'pinned', 'draft', 'navigation', 'aba', 'rejected-removal', 'safe', 'worker-loop-breaker', 'worker-loop-pinned-breaker', 'recent-read-never'])(
-  'requires a safe exact document before provider-archived tab removal: %s', async scenario => {
-    const id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const tab = { id: 71, url: `https://chatgpt.com/c/${id}`, active: scenario === 'active' || scenario === 'worker-loop-breaker',
-      pinned: scenario === 'pinned' || scenario === 'worker-loop-pinned-breaker',
-      lastAccessed: scenario === 'recent-read-never' ? Date.now() - 1_000 : Date.now() - 3_600_000 };
-    let epoch = 0;
-    const remove = vi.fn(async () => { if (scenario === 'rejected-removal') throw Error('Chrome refused'); });
-    const stage = vi.fn(async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }));
-    const finish = vi.fn(async () => undefined);
-    const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('),
-      backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
-    const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-      stageAutomaticTabClose: stage,
-      finishAutomaticTabClose: finish, drainAutomaticTabCloses: async () => undefined,
-      Date, serializeTab: (_id: number, fn: () => Promise<unknown>) => fn(), tabRemovals: {},
-      persistLive: async () => undefined, cleanConversationId: (x: string) => x,
-      conversationForTab: () => id, conversationFromUrl: (url: string) => url.split('/c/')[1],
-      tabDocuments: { '71': 'doc' }, tabEpochs: { '71': 0 },
-      ownsDocument: () => epoch === 0, journalCountForConversation: () => 0,
-      tabReply: async () => { if (scenario === 'navigation') epoch++; if (scenario === 'aba') epoch += 2; return { safe: scenario !== 'draft', conversationId: id, navigationEpoch: 0 }; },
-      chrome: { tabs: { get: async () => tab, remove } }
-    });
-    await prune([tab], { managedConversations: [id], retiredConversations: scenario === 'recent-read-never' ? [] : [id],
-      idleCloseAfterMs: scenario === 'recent-read-never' ? 0 : 1_800_000,
-      closureReasons: { [id]: scenario === 'worker-loop-breaker' || scenario === 'worker-loop-pinned-breaker' ? 'worker-loop-breaker'
-        : scenario === 'recent-read-never' ? 'idle' : 'archived' }, tabCloseEpochs: { [id]: 0 } }, new Set(), new Set([id]));
-    const closes = scenario === 'safe' || scenario === 'rejected-removal';
-    expect(remove).toHaveBeenCalledTimes(closes ? 1 : 0);
-    expect(stage).toHaveBeenCalledTimes(closes ? 1 : 0);
-    expect(finish).toHaveBeenCalledTimes(closes ? 1 : 0);
-    if (scenario === 'safe') expect(finish).toHaveBeenCalledWith(expect.objectContaining({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }), true);
-    if (scenario === 'rejected-removal') expect(finish).toHaveBeenCalledWith(expect.objectContaining({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }), false);
-  });
-
 it.each([
   { name: 'just read then switched away', age: 0, close: false },
-  { name: 'one millisecond before grace expires', age: 1_799_999, close: false },
-  { name: 'exact grace boundary', age: 1_800_000, close: true },
-  { name: 'old access', age: 3_600_000, close: true },
+  { name: 'one millisecond before grace expires', age: 299_999, close: false },
+  { name: 'exact grace boundary', age: 300_000, close: true },
+  { name: 'old access', age: 600_000, close: true },
   { name: 'absent timestamp', timestamp: undefined, close: true },
   { name: 'invalid timestamp', timestamp: NaN, close: true },
   { name: 'infinite timestamp', timestamp: Infinity, close: true },
   { name: 'zero timestamp', timestamp: 0, close: true },
   { name: 'negative timestamp', timestamp: -1, close: true },
   { name: 'future timestamp', age: -1, close: true },
-  { name: 'read and left before proof', age: 3_600_000, freshAt: 1, close: false },
-  { name: 'read and left during proof', age: 3_600_000, freshAt: 2, close: false },
+  { name: 'read and left before proof', age: 600_000, freshAt: 1, close: false },
+  { name: 'read and left during proof', age: 600_000, freshAt: 2, close: false },
   { name: 'explicit retired cleanup', age: 0, retired: true, close: true },
   { name: 'surplus copy cleanup', age: 10, duplicate: true, close: true }
 ])('honors tab-local reading intent without changing separate retirement authority: $name', async scenario => {
@@ -6928,8 +6423,6 @@ it.each([
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('),
     backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
-    stageAutomaticTabClose: async () => ({ removalId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }),
-    finishAutomaticTabClose: async () => undefined, drainAutomaticTabCloses: async () => undefined,
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
     Date: { now: () => now },
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
@@ -6937,7 +6430,7 @@ it.each([
     tabEpochs: { '71': 0 }, ownsDocument: (source: { tab: number }) => source.tab === 71,
     journalCountForConversation: () => 0, tabReply: proof, chrome: { tabs: { get, remove } }
   });
-  const policy = { managedConversations: [conversationId], idleCloseAfterMs: 1_800_000,
+  const policy = { managedConversations: [conversationId], idleCloseAfterMs: 300_000,
     retiredConversations: scenario.retired ? [conversationId] : [],
     conversationActivityAt: { [conversationId]: now - 3_600_000 } };
   const tabs = scenario.duplicate ? [tab, { ...tab, id: 72, lastAccessed: now }] : [tab];
@@ -7064,7 +6557,7 @@ it('replaces the usage observer of an open tab only once it is not streaming', a
 
 describe('this install\'s connector names', () => {
   const windows = {
-    core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)'
+    core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)'
   };
   const paired = { port: 8765, token: 'paired-token' };
   it('keeps the app\'s proven connector apps across a worker restart, drops malformed ones and hands them to pages', async () => {
@@ -7116,16 +6609,16 @@ describe('this install\'s connector names', () => {
     expect((await restarted.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
 
     for (const foreign of [
-      { ...windows, core: 'Chat Marks Backup' },
-      { ...windows, core: 'Chat Marks Desktop (Windows)' },
-      { ...windows, plugins: 'Chat Marks Plugins (Win/VM)' },
-      'Chat Marks Core'
+      { ...windows, core: 'Chat On Steroids Backup' },
+      { ...windows, core: 'Chat On Steroids Desktop (Windows)' },
+      { ...windows, plugins: 'Chat On Steroids Plugins (Win/VM)' },
+      'Chat On Steroids Core'
     ]) {
       names = foreign;
       await worker.fireAlarm();
       expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
     }
-    names = { core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' };
+    names = { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' };
     await worker.fireAlarm();
     expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(names);
   });
@@ -7133,29 +6626,21 @@ describe('this install\'s connector names', () => {
 
 describe('archiving retired worker chats (#1460)', () => {
   const chat = 'aaaaaaaa-1111-4222-8333-444444444444';
-  function archiveWorker(outcome: unknown, job: Record<string, unknown> = { conversationId: chat }, options: {
-    local?: FakeStorageArea; results?: unknown[]; resultStatuses?: number[]
-  } = {}) {
-    const results = options.results ?? [];
-    const local = options.local ?? new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const resultStatuses = [...(options.resultStatuses ?? [])];
-    let nextCalls = 0;
+  function archiveWorker(outcome: unknown, job: Record<string, unknown> = { conversationId: chat }) {
+    const results: unknown[] = [];
     let next: Record<string, unknown> | null = job;
     const worker = loadWorker({
-      local, session: new FakeStorageArea(),
+      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }), session: new FakeStorageArea(),
       fetch: async (input, init = {}) => {
         const route = new URL(input).pathname;
         if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
-        if (route === '/worker-archive/next') { nextCalls += 1; const body = next ?? { conversationId: null }; next = null; return response(200, body); }
-        if (route === '/worker-archive/result') {
-          results.push(JSON.parse(String(init.body)));
-          return response(resultStatuses.shift() ?? 200, { ok: true });
-        }
+        if (route === '/worker-archive/next') { const body = next ?? { conversationId: null }; next = null; return response(200, body); }
+        if (route === '/worker-archive/result') { results.push(JSON.parse(String(init.body))); return response(200, { ok: true }); }
         return response(200, {});
       },
       tabsSendMessage: async (_tabId, message) => message.type === 'clf-archive-chat' ? outcome : { ok: true }
     });
-    return { worker, results, local, nextCalls: () => nextCalls };
+    return { worker, results };
   }
 
   it('archives the next chat from a registered ChatGPT page and reports what it said', async () => {
@@ -7203,98 +6688,6 @@ describe('archiving retired worker chats (#1460)', () => {
     await worker.fireAlarm();
     expect(results).toEqual([{ conversationId: chat, outcome: 'failed' }]);
   });
-
-  it('preserves the exact sourced receipt for archive, deferred, failed and unarchive results', async () => {
-    const archiveReceipt = {
-      conversationId: chat, archive: true, generation: 7, sourceKey: 'family:seven:archive',
-      leaseId: '11111111-1111-4111-8111-111111111111'
-    };
-    const archived = archiveWorker({ outcome: 'archived' }, archiveReceipt);
-    await archived.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await archived.worker.registerTab(1);
-    await archived.worker.fireAlarm();
-    expect(archived.results).toEqual([{ ...archiveReceipt, outcome: 'archived' }]);
-
-    const deferred = archiveWorker({ outcome: 'archived' }, archiveReceipt);
-    await deferred.worker.fireAlarm();
-    expect(deferred.results).toEqual([{ ...archiveReceipt, outcome: 'deferred' }]);
-
-    const failed = archiveWorker({ outcome: 'deleted' }, archiveReceipt);
-    await failed.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await failed.worker.registerTab(1);
-    await failed.worker.fireAlarm();
-    expect(failed.results).toEqual([{ ...archiveReceipt, outcome: 'failed' }]);
-
-    const restoreReceipt = { ...archiveReceipt, archive: false, generation: 8,
-      sourceKey: 'family:seven:restore', leaseId: '22222222-2222-4222-8222-222222222222' };
-    const restored = archiveWorker({ outcome: 'unarchived' }, restoreReceipt);
-    await restored.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await restored.worker.registerTab(1);
-    await restored.worker.fireAlarm();
-    expect(restored.worker.tabsSendMessage).toHaveBeenCalledWith(1,
-      { type: 'clf-archive-chat', conversationId: chat, archive: false }, expect.objectContaining({ documentId: expect.any(String) }));
-    expect(restored.results).toEqual([{ ...restoreReceipt, outcome: 'unarchived' }]);
-  });
-
-  it('replays a persisted dispatching receipt after an extension restart without fetching a new job', async () => {
-    const receipt = {
-      conversationId: chat, archive: true, generation: 11, sourceKey: 'family:restart:archive',
-      leaseId: '33333333-3333-4333-8333-333333333333'
-    };
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token',
-      workerArchivePending: { receipt, stage: 'dispatching' } });
-    const { worker, results, nextCalls } = archiveWorker({ outcome: 'archived' }, { conversationId: null }, { local });
-    await worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await worker.registerTab(1);
-    await worker.fireAlarm();
-    expect(nextCalls()).toBe(0);
-    expect(worker.tabsSendMessage).toHaveBeenCalledWith(1,
-      { type: 'clf-archive-chat', conversationId: chat, archive: true }, expect.objectContaining({ documentId: expect.any(String) }));
-    expect(results).toEqual([{ ...receipt, outcome: 'archived' }]);
-    expect(local.data.workerArchivePending).toBeUndefined();
-  });
-
-  it('does not dispatch a sourced PATCH until its receipt is durable in local storage', async () => {
-    const receipt = {
-      conversationId: chat, archive: true, generation: 13, sourceKey: 'family:durable:archive',
-      leaseId: '55555555-5555-4555-8555-555555555555'
-    };
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token', browserId: 'a'.repeat(32) });
-    const { worker, results } = archiveWorker({ outcome: 'archived' }, receipt, { local });
-    await worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await worker.registerTab(1);
-    worker.tabsSendMessage.mockClear();
-    local.failNextSets = 1;
-    await worker.fireAlarm();
-    expect(worker.tabsSendMessage.mock.calls.some(([, message]) => message?.type === 'clf-archive-chat')).toBe(false);
-    expect(results).toEqual([]);
-    expect(local.data.workerArchivePending).toBeUndefined();
-  });
-
-  it('retries a persisted result after restart without repeating the provider PATCH', async () => {
-    const receipt = {
-      conversationId: chat, archive: false, generation: 12, sourceKey: 'family:restart:restore',
-      leaseId: '44444444-4444-4444-8444-444444444444'
-    };
-    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
-    const results: unknown[] = [];
-    const first = archiveWorker({ outcome: 'unarchived' }, receipt, { local, results, resultStatuses: [503] });
-    await first.worker.createTab({ id: 1, url: 'https://chatgpt.com/' });
-    await first.worker.registerTab(1);
-    await first.worker.fireAlarm();
-    expect(results).toEqual([{ ...receipt, outcome: 'unarchived' }]);
-    expect(local.data.workerArchivePending).toEqual({ receipt, stage: 'settling', outcome: 'unarchived' });
-
-    const restarted = archiveWorker({ outcome: 'unarchived' }, { conversationId: null }, { local, results });
-    await restarted.worker.fireAlarm();
-    expect(restarted.nextCalls()).toBe(0);
-    expect(restarted.worker.tabsSendMessage).not.toHaveBeenCalled();
-    expect(results).toEqual([
-      { ...receipt, outcome: 'unarchived' },
-      { ...receipt, outcome: 'unarchived' }
-    ]);
-    expect(local.data.workerArchivePending).toBeUndefined();
-  });
 });
 
 describe('a ChatGPT page that moves to a new address', () => {
@@ -7333,210 +6726,247 @@ describe('a ChatGPT page that moves to a new address', () => {
   });
 });
 
-describe('discovery finds the app instance this browser paired with', () => {
-  // Measured: `npm run dev` started first and took 8765, the installed app took 8766, and the
-  // installed app's extensions attached to the dev app because it answered first.
-  const DEV = 'd'.repeat(32);
-  const PROD = 'a'.repeat(32);
-  type App = { instance?: string; disconnected?: boolean };
-  function apps(byPort: Record<number, App>) {
-    const authorized: Array<{ port: number; route: string; auth: string }> = [];
-    const pairs: number[] = [];
-    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
-      const url = new URL(input);
-      const port = Number(url.port);
-      const app = byPort[port];
-      if (!app) throw new TypeError('Failed to fetch');
-      const auth = ((init.headers ?? {}) as Record<string, string>).authorization;
-      if (auth) authorized.push({ port, route: url.pathname, auth });
-      if (url.pathname === '/hello') {
-        return response(200, { app: 'chat-on-steroids', paired: true, disconnected: app.disconnected === true,
-          ...(app.instance ? { instance: app.instance } : {}) });
-      }
-      if (url.pathname === '/pair') {
-        pairs.push(port);
-        return response(200, { token: `token-${port}`, ...(app.instance ? { instance: app.instance } : {}) });
-      }
-      if (auth && auth !== `Bearer token-${port}` && auth !== 'Bearer legacy-token') return response(401, { error: 'unauthorised' });
-      return response(200, { ok: true });
-    });
-    return { fetch, authorized, pairs };
-  }
-
-  it('skips another instance and connects to its own on a later port, never latching that one\'s Disconnect', async () => {
-    const { fetch, authorized, pairs } = apps({ 8765: { instance: DEV, disconnected: true }, 8766: { instance: PROD } });
-    const local = new FakeStorageArea({ token: 'token-8766', appInstance: PROD });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    const status = await worker.sendPopup({ type: 'status' });
-    expect(status).toMatchObject({ connected: true, port: 8766, paired: true, disconnected: false });
-    expect(pairs).toEqual([]);
-    expect(authorized.every(row => row.port === 8766)).toBe(true);
-    expect((await local.get(['port', 'appInstance', 'token']))).toEqual({ port: 8766, appInstance: PROD, token: 'token-8766' });
-  });
-
-  it('pairs an unpaired browser with the first app found, and keeps to that instance', async () => {
-    const { fetch, pairs } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const local = new FakeStorageArea();
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8765, paired: true });
-    expect(pairs[0]).toBe(8765);
-    expect((await local.get(['appInstance'])).appInstance).toBe(DEV);
-  });
-
-  it('accepts an app too old to report an instance while it wants no particular instance', async () => {
-    const { fetch, pairs } = apps({ 8765: {} });
-    const local = new FakeStorageArea({ token: 'legacy-token' });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8765, paired: true });
-    expect(pairs).toEqual([]);
-  });
-
-  it('waits for its own instance instead of an app too old to report one, until an explicit Connect', async () => {
-    const { fetch, pairs, authorized } = apps({ 8765: {} });
-    const local = new FakeStorageArea({ token: 'token-8766', appInstance: PROD });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: false, port: null, paired: true });
-    expect(authorized.some(row => row.auth === 'Bearer token-8766')).toBe(false);
-    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
-    expect(pairs).toEqual([8765]);
-  });
-
-  it('keeps a CoS browser copy off an older installed app that reports no instance (measured 2026-10-21)', async () => {
-    // The installed 2.1.43.1 on 8765 reports no instance; `npm run dev` beside it is on 8766.
-    const { fetch, pairs, authorized } = apps({ 8765: {}, 8766: { instance: DEV } });
-    const cosWorker = { call: vi.fn(async (name: string) => name === 'app.slotBinding' ? 'p'.repeat(43) : DEV), subscribe: () => undefined };
-    const local = new FakeStorageArea({ port: 8765, token: 'token-8765' });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766, paired: true });
-    expect(pairs.every(port => port === 8766)).toBe(true);
-    expect(authorized.some(row => row.port === 8765)).toBe(false);
-    expect((await local.get(['appInstance', 'port']))).toEqual({ appInstance: DEV, port: 8766 });
-  });
-
-  it('adopts the instance of the app a token from before instances already talks to', async () => {
-    const { fetch } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const local = new FakeStorageArea({ port: 8766, token: 'token-8766' });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766 });
-    expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
-  });
-
-  it('reports not connected while its instance is closed, and moves only on an explicit Connect', async () => {
-    const { fetch, pairs } = apps({ 8765: { instance: DEV } });
-    const local = new FakeStorageArea({ port: 8766, token: 'token-8766', appInstance: PROD });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: false, port: null, paired: true });
-    expect(pairs).toEqual([]);
-    expect((await local.get(['appInstance', 'token']))).toEqual({ appInstance: PROD, token: 'token-8766' });
-    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
-    expect(pairs).toEqual([8765]);
-    expect((await local.get(['appInstance', 'token', 'port']))).toEqual({ appInstance: DEV, token: 'token-8765', port: 8765 });
-  });
-
-  it('an explicit Connect keeps the paired instance when it still answers', async () => {
-    const { fetch, pairs } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const local = new FakeStorageArea({ token: 'token-8766', appInstance: PROD });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
-    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
-    expect(pairs.at(-1)).toBe(8766);
-    expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
-  });
-
-  it('keeps the CoS browser\'s copy with the app that runs it, dropping a token another instance minted', async () => {
-    const { fetch, pairs, authorized } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const cosWorker = { call: vi.fn(async (name: string) => {
-      if (name === 'app.bridgeInstance') return PROD;
-      if (name === 'app.slotBinding') return 'p'.repeat(43);
-      throw new Error(`${name} is not available in the CoS browser.`);
-    }), subscribe: () => undefined };
-    // Mis-paired by an earlier build: it held the dev app's port and token.
-    const local = new FakeStorageArea({ port: 8765, token: 'token-8765', appInstance: DEV });
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766, paired: true });
-    expect(cosWorker.call).toHaveBeenCalledWith('app.bridgeInstance', []);
-    expect(pairs.every(port => port === 8766)).toBe(true);
-    expect(authorized.some(row => row.auth === 'Bearer token-8765')).toBe(false);
-    expect((await local.get(['appInstance', 'token', 'port']))).toEqual({ appInstance: PROD, token: 'token-8766', port: 8766 });
-    // Not even an explicit Connect moves it to another app.
-    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
-    expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
-  });
-
-  it('pairs a fresh CoS browser copy with its own app although another answers first', async () => {
-    const { fetch, pairs } = apps({ 8765: { instance: DEV }, 8766: { instance: PROD } });
-    const cosWorker = { call: vi.fn(async (name: string) => name === 'app.slotBinding' ? 'p'.repeat(43) : PROD), subscribe: () => undefined };
-    const local = new FakeStorageArea();
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 8766, paired: true });
-    expect(pairs).toEqual([8766]);
-    expect((await local.get(['appInstance'])).appInstance).toBe(PROD);
-  });
-
-  it('retries the first native Slot binding before any loopback discovery or pairing', async () => {
-    const proof = 'p'.repeat(43);
-    const cosWorker = { call: vi.fn()
-      .mockRejectedValueOnce(new Error('No handler registered for cos-browser:api'))
-      .mockResolvedValueOnce(proof)
-      .mockResolvedValue(PROD), subscribe: () => undefined };
-    const requests: Array<{ url: string; headers: Record<string, string> }> = [];
-    const fetch = vi.fn(async (input: string, init: Record<string, any> = {}) => {
-      requests.push({ url: input, headers: init.headers ?? {} });
-      const url = new URL(input);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', instance: PROD, paired: false });
-      if (url.pathname === '/pair') return response(200, { token: 'slot-2-token', instance: PROD });
-      return response(404, {});
-    });
-    const local = new FakeStorageArea();
-    const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, cosWorker });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, paired: true, port: 8765 });
-    expect(cosWorker.call.mock.calls.slice(0, 2)).toEqual([
-      ['app.slotBinding', [expect.stringMatching(/^[a-f0-9]{32}$/)]],
-      ['app.slotBinding', [expect.stringMatching(/^[a-f0-9]{32}$/)]]
-    ]);
-    expect(requests.length).toBeGreaterThan(0);
-    expect(requests.every(row => row.headers['x-extension-slot-proof'] === proof)).toBe(true);
-    expect(requests.every(row => row.headers['x-extension-host'] === 'cos')).toBe(true);
-  });
-
-  it('uses only the native Slot 2 Browser Bridge port, ignoring a persisted global port', async () => {
-    const proof = 'p'.repeat(43);
-    const cosWorker = { call: vi.fn(async (name: string) => {
-      if (name === 'app.slotBinding') return { proof, bridgePort: 48_760, slot: 2 };
-      if (name === 'app.bridgeInstance') return PROD;
-      throw new Error(`unexpected ${name}`);
-    }), subscribe: () => undefined };
-    const ports: number[] = [];
-    const fetch = vi.fn(async (input: string) => {
-      const url = new URL(input);
-      ports.push(Number(url.port));
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', instance: PROD, paired: true });
-      if (url.pathname === '/status') return response(200, { ok: true });
-      return response(404, {});
-    });
-    const worker = loadWorker({
-      local: new FakeStorageArea({ port: 8765, token: 'slot-2-token', appInstance: PROD }),
-      session: new FakeStorageArea(), fetch, cosWorker
-    });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ connected: true, port: 48_760 });
-    expect(ports.length).toBeGreaterThan(0);
-    expect(new Set(ports)).toEqual(new Set([48_760]));
-  });
-
-  it('does not discover or pair when the native Slot binding never succeeds', async () => {
-    const cosWorker = { call: vi.fn(async () => null), subscribe: () => undefined };
-    const fetch = vi.fn(async () => response(200, { app: 'chat-on-steroids', instance: PROD, paired: false }));
-    const worker = loadWorker({ local: new FakeStorageArea(), session: new FakeStorageArea(), fetch, cosWorker });
-    expect(await worker.sendPopup({ type: 'status' })).toMatchObject({ ok: false, error: expect.stringContaining('Native slot binding failed') });
-    expect(fetch).not.toHaveBeenCalled();
-    expect(cosWorker.call).toHaveBeenCalledTimes(5);
-  });
-});
-
-
 // CodeRabbit on #2027: every lease change the worker waits for goes through the bounded, non-failing
 // `renderingLeases`, so another tab's stuck lease can neither hold nor fail an unrelated caller.
 it('waits for rendering leases only through renderingLeases', () => {
   const source = readFileSync('extension/background.js', 'utf8');
   const raw = source.split('\n').filter(line => /await\s+activeTabs/.test(line) && !line.includes('renderingLeases'));
   expect(raw).toEqual([]);
+});
+
+describe('activity push wakes over /wake', () => {
+  const convA = '11111111-1111-4111-8111-111111111111';
+  const convB = '22222222-2222-4222-8222-222222222222';
+
+  it('forwards targeted activity wakes only to matching bound tabs and global wakes to all known tabs', async () => {
+    const sockets: any[] = [];
+    class FakeWebSocket {
+      url: string;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      sent: unknown[] = [];
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+      send(data: unknown) { this.sent.push(data); }
+      close() { this.readyState = 3; this.onclose?.(); }
+    }
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+      session: new FakeStorageArea(),
+      WebSocket: FakeWebSocket,
+      fetch: async (input) => {
+        const pathName = new URL(input).pathname;
+        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/status') return response(200, { inputs: [], commands: [] });
+        if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
+        return response(200, { ok: true });
+      }
+    });
+    await worker.registerTab(10, 'doc-10', `https://chatgpt.com/c/${convA}`);
+    await worker.send({ type: 'bind', conversationId: convA }, 10, 'doc-10');
+    await worker.registerTab(20, 'doc-20', `https://chatgpt.com/c/${convB}`);
+    await worker.send({ type: 'bind', conversationId: convB }, 20, 'doc-20');
+    await worker.startup();
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0), { timeout: 5_000 });
+    const socket = sockets.at(-1)!;
+    expect(socket.sent).toContain('paired-token');
+
+    worker.tabsSendMessage.mockClear();
+    socket.onmessage?.({ data: `activity:${convA}` });
+    await vi.waitFor(() => expect(worker.tabsSendMessage).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(10, { type: 'clf-activity-wake', conversationId: convA });
+    expect(worker.tabsSendMessage).not.toHaveBeenCalledWith(20, expect.anything());
+
+    worker.tabsSendMessage.mockClear();
+    socket.onmessage?.({ data: 'activity' });
+    await vi.waitFor(() => expect(worker.tabsSendMessage).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(10, { type: 'clf-activity-wake' });
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(20, { type: 'clf-activity-wake' });
+
+    // Malformed non-empty activity:<id> payloads must not wake any tab.
+    worker.tabsSendMessage.mockClear();
+    socket.onmessage?.({ data: 'activity:not valid!' });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(worker.tabsSendMessage).not.toHaveBeenCalled();
+  });
+
+  it('unions unregistered queried tabs with bound tabs and paces sustained cross-tab wakes', async () => {
+    const sockets: any[] = [];
+    class FakeWebSocket {
+      url: string;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+      send() {}
+      close() { this.readyState = 3; this.onclose?.(); }
+    }
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+      session: new FakeStorageArea(),
+      WebSocket: FakeWebSocket,
+      tabsQuery: async () => [
+        { id: 10, url: `https://chatgpt.com/c/${convA}` },
+        { id: 30, url: `https://chatgpt.com/c/${convA}` },
+        { id: 20, url: `https://chatgpt.com/c/${convB}` }
+      ],
+      fetch: async (input) => {
+        const pathName = new URL(input).pathname;
+        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/status') return response(200, { inputs: [], commands: [] });
+        if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
+        return response(200, { ok: true });
+      }
+    });
+    await worker.registerTab(10, 'doc-10', `https://chatgpt.com/c/${convA}`);
+    await worker.send({ type: 'bind', conversationId: convA }, 10, 'doc-10');
+    await worker.startup();
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0), { timeout: 5_000 });
+    const socket = sockets.at(-1)!;
+
+    // Tab 10 is registered while tab 30 is only discovered via tabs.query: both receive the wake once.
+    worker.tabsSendMessage.mockClear();
+    socket.onmessage?.({ data: `activity:${convA}` });
+    await vi.waitFor(() => expect(worker.tabsSendMessage).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(10, { type: 'clf-activity-wake', conversationId: convA });
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(30, { type: 'clf-activity-wake', conversationId: convA });
+
+    // A burst of 20 cross-tab wakes coalesces and stays bounded within the shared token bucket budget.
+    worker.tabsSendMessage.mockClear();
+    for (let i = 0; i < 10; i += 1) {
+      socket.onmessage?.({ data: `activity:${convA}` });
+      socket.onmessage?.({ data: `activity:${convB}` });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    expect(worker.tabsSendMessage.mock.calls.length).toBeLessThanOrEqual(8);
+    await vi.waitFor(() => {
+      const sentTabIds = worker.tabsSendMessage.mock.calls.map((call) => call[0]);
+      expect(sentTabIds).toContain(10);
+      expect(sentTabIds).toContain(30);
+      expect(sentTabIds).toContain(20);
+    }, { timeout: 5_000 });
+    socket.close();
+  });
+
+  it('merges queued wakes with differing conversation targets for the same tab into an unfiltered wake', async () => {
+    const sockets: any[] = [];
+    class FakeWebSocket {
+      url: string;
+      readyState = 0;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+      send() {}
+      close() { this.readyState = 3; this.onclose?.(); }
+    }
+    let navigated = false;
+    let fakeNow = 1_000_000;
+    let nextTimerId = 1;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    const FakeDate = class extends Date {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) super(fakeNow);
+        else super(...(args as [number]));
+      }
+      static override now() { return fakeNow; }
+    } as unknown as DateConstructor;
+    const fakeSetTimeout = ((fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { due: fakeNow + Math.max(0, ms), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const fakeClearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+      timers.delete(id as unknown as number);
+    }) as typeof clearTimeout;
+    const advanceClock = async (ms: number) => {
+      fakeNow += ms;
+      for (const [id, entry] of [...timers.entries()].sort((a, b) => a[1].due - b[1].due)) {
+        if (entry.due <= fakeNow && timers.delete(id)) entry.fn();
+      }
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    };
+    const worker = loadWorker({
+      local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+      session: new FakeStorageArea(),
+      WebSocket: FakeWebSocket,
+      clock: { Date: FakeDate, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout },
+      tabsQuery: async () => [{ id: 10, url: `https://chatgpt.com/c/${navigated ? convB : convA}` }],
+      fetch: async (input) => {
+        const pathName = new URL(input).pathname;
+        if (pathName === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (pathName === '/status') return response(200, { inputs: [], commands: [] });
+        if (pathName === '/bind') return response(200, { ok: true, sessionId: 'sess-1' });
+        return response(200, { ok: true });
+      }
+    });
+    await worker.registerTab(10, 'doc-10', `https://chatgpt.com/c/${convA}`);
+    await worker.send({ type: 'bind', conversationId: convA }, 10, 'doc-10');
+    await worker.startup();
+    await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(0), { timeout: 5_000 });
+    const socket = sockets.at(-1)!;
+
+    // Drain initial token bucket with the VM clock pinned below refill so subsequent wakes queue.
+    for (let i = 0; i < 6; i += 1) socket.onmessage?.({ data: `activity:${convA}` });
+    await advanceClock(10);
+    worker.tabsSendMessage.mockClear();
+
+    // Tab navigated to convB while still bound to convA; queueing convB then convA must merge to unfiltered.
+    navigated = true;
+    socket.onmessage?.({ data: `activity:${convB}` });
+    socket.onmessage?.({ data: `activity:${convA}` });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    expect(worker.tabsSendMessage).not.toHaveBeenCalled();
+
+    await advanceClock(250);
+    expect(worker.tabsSendMessage).toHaveBeenCalledTimes(1);
+    expect(worker.tabsSendMessage).toHaveBeenCalledWith(10, { type: 'clf-activity-wake' });
+
+    // Peer socket close clears queued wakes and discards in-flight tab discovery from the closed epoch.
+    for (let i = 0; i < 6; i += 1) socket.onmessage?.({ data: `activity:${convA}` });
+    await advanceClock(10);
+    worker.tabsSendMessage.mockClear();
+
+    let resolveDelayedQuery: ((tabs: Array<{ id: number; url: string }>) => void) | null = null;
+    worker.tabsQuery.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveDelayedQuery = resolve; })
+    );
+    socket.onmessage?.({ data: `activity:${convB}` });
+    await vi.waitFor(() => expect(resolveDelayedQuery).not.toBeNull(), { timeout: 5_000 });
+
+    // Also queue a wake before the peer closes the socket: onclose must cancel the drain timer and clear the queue.
+    socket.onmessage?.({ data: `activity:${convA}` });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    socket.close();
+
+    resolveDelayedQuery!([{ id: 99, url: `https://chatgpt.com/c/${convB}` }]);
+    await advanceClock(400);
+    expect(worker.tabsSendMessage).not.toHaveBeenCalled();
+  });
 });

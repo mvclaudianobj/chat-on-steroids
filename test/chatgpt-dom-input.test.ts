@@ -1,37 +1,19 @@
 import { readFileSync } from 'node:fs';
-import { createHash, webcrypto } from 'node:crypto';
-import { appDraftFingerprints, lineFoldDraftText, noteHandoutTyped, normalizeDraftText, rememberHandout, resetAppDraftFingerprintsForTests } from '../src/main/app-draft-fingerprints.js';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const source = readFileSync(new URL('../extension/chatgpt-dom.js', import.meta.url), 'utf8');
 interface DomApi {
   insertPrompt(text: string, mode?: boolean | 'append', failure?: (reason: string) => void): boolean;
-  enterProject(entry: { id: string; sourceConversationId: string; sessionId?: string }, current?: () => boolean,
+  enterProject(entry: { id: string; sourceConversationId: string }, current?: () => boolean,
     failure?: (reason: string) => void): Promise<boolean>;
+  setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
   composerText(box?: Element | null): string;
-  composerSubmitReady(): boolean;
-  composerNotReadyReason(): string;
-  rememberTypedBrief(text: string, sessionId?: string): Promise<void>;
-  rememberAppDraft(scope: string, text: string): Promise<boolean>;
-  acceptAppDraftFingerprints(rows: unknown): boolean;
-  clearOwnInsertion(lease: unknown, current?: () => boolean): Promise<boolean>;
-  leaseOwnInsertion(text: string): unknown;
-  prepareAppComposer(scope: string): Promise<{ ok: boolean; cleared?: number; reason?: string }>;
-  clearResumeResidue(sessionId?: string): Promise<boolean>;
-  projectDraftEvidence(scope: string, candidate?: string | null): Promise<{
-    contextDeclaredChars: number; contextChars: number; briefChars: number;
-    totalChars: number; frameChars: number; contextVerified: boolean;
-    marker: string; classification: string; ownerScope: string;
-    matchingOwners: number; appDraftHashes: number; resumeHashes: number; totalHashes: number;
-  }>;
-  clearResumeResidue(sessionId?: string): Promise<boolean>;
   composerActions(): { host: HTMLElement; before: HTMLElement | null } | null;
   generating(): boolean;
   sendButton(): HTMLButtonElement | null;
   temporaryChatReady(): boolean;
-  temporaryChatSurface(): boolean;
   confirmTemporaryChatIntroduction(): void;
   errors(): Array<{ text: string; recoverable: boolean; blocking?: boolean }>;
   captureComposerDraft(text: string, current?: () => boolean): { current(): boolean; clear(): Promise<boolean>; withdraw(): boolean; dispose(): void; attachments(nodes: Element[]): void };
@@ -65,652 +47,6 @@ beforeEach(() => {
   button = document.querySelector('[data-testid="send-button"]')!;
 });
 afterEach(() => { dom.window.close(); vi.useRealTimers(); });
-
-describe('safe pre-Send reclaim of app-owned composer residue', () => {
-  const scope = 'session:marks3-test-session-0001';
-  const other = 'session:marks3-other-session-0002';
-  beforeEach(() => {
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    document.execCommand = (command, _ui, value) => {
-      const range = document.getSelection()?.getRangeAt(0);
-      if (!range) return false;
-      if (command === 'delete') { range.deleteContents(); return true; }
-      if (command === 'insertHTML') {
-        range.deleteContents();
-        const template = document.createElement('template');
-        template.innerHTML = value || '';
-        range.insertNode(template.content);
-        return true;
-      }
-      return false;
-    };
-  });
-  const projectOpening = (brief: string, contextSize = 95919) => {
-    const head = [
-      'Você é Marks, assistente geral do Chat Marks. Responda em português do Brasil, de forma cordial, direta e transparente.',
-      'Trate a pessoa por "Senhor Marcos".',
-      'Leia o contexto e as instruções da conversa antes de agir. Em trabalhos com várias etapas, apresente diagnóstico e plano curtos. Execute o que foi autorizado, confira o resultado e relate falhas reais. Peça confirmação antes de ações arriscadas ou irreversíveis.',
-      'Ações neste computador são locais por padrão; acesso a outro computador exige um perfil remoto explícito e aprovação. Não solicite nem exponha senhas ou valores de segredos.',
-      '# Local tools',
-      'Selected project directory: /marks/ecosystem/systems/chat-on-steroids',
-      '# AGENTS.md instructions for /marks/ecosystem/systems/chat-on-steroids'
-    ].join('\n');
-    const context = head + '\n' + 'A'.repeat(contextSize - head.length - 1);
-    return `[[COS_CONTEXT:${contextSize}]]\n${context}\n[[/COS_CONTEXT]]\n\n${brief}`;
-  };
-  it('cleans another app session\'s saved 166-character opening, never the edited draft', async () => {
-    const old = projectOpening('B'.repeat(166), 95825);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    box.textContent = old;
-    expect(await api.rememberAppDraft(scope, old)).toBe(true);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = old + ' User changed it';
-    expect(await api.clearResumeResidue('different-session-0001')).toBe(false);
-    expect(box.textContent).toContain('User changed it');
-    box.firstElementChild!.textContent = old;
-    expect(await api.clearResumeResidue('different-session-0001')).toBe(true);
-    expect(box.textContent).toBe('');
-    expect(await api.prepareAppComposer(other)).toEqual({ ok: true, cleared: 0 });
-  });
-  it('preserves a 166-character Project opening with no registered app fingerprint', async () => {
-    const unknown = projectOpening('B'.repeat(166), 95825);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = unknown;
-    expect(await api.clearResumeResidue('different-session-0001')).toBe(false);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(unknown);
-  });
-  it('cleans a plain app-authored Project opening by its registered exact fingerprint only', async () => {
-    const old = 'A plain opening written by the app with no COS_CONTEXT marker';
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = old;
-    expect(await api.rememberAppDraft(scope, old)).toBe(true);
-    expect(await api.clearResumeResidue('different-session-0001')).toBe(true);
-    expect(box.textContent).toBe('');
-  });
-  it('refuses an unjournaled 95919-character Project first message despite a convincing frame', async () => {
-    const original = projectOpening('B'.repeat(66));
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = original;
-    const info = vi.spyOn(dom.window.console, 'info');
-    expect(await api.projectDraftEvidence(other)).toMatchObject({
-      contextDeclaredChars: 95919, contextVerified: true, briefChars: 66,
-      classification: 'marker-unproved', matchingOwners: 0
-    });
-    expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-    expect(box.textContent).toBe(original);
-    expect(info).not.toHaveBeenCalled();
-    expect(api.insertPrompt('Next authorized resume', false)).toBe(false);
-    expect(box.textContent).toBe(original);
-    info.mockRestore();
-  });
-  it('keeps a draft whose only difference is a removed space between words', async () => {
-    const typed = 'App-written opening with foo bar inside ' + 'Q'.repeat(300);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = typed;
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed.replace('foo bar', 'foobar');
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toContain('foobar');
-  });
-  it('reclaims an app draft that ChatGPT restored with collapsed paragraph breaks, never an edited one', async () => {
-    const typed = '[[COS_CONTEXT:60]]\nLinha um do contexto\n\nLinha dois do contexto aqui\n[[/COS_CONTEXT]]\n\nTeste do CEO sem nenhum rascunho';
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = typed;
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    const restored = typed.replace(/\n+/g, '');
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = restored;
-    expect(await api.projectDraftEvidence(other)).toMatchObject({ classification: 'app-owned-prior-scope', ownerScope: scope });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true });
-    expect(box.textContent).toBe('');
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = restored + ' e uma nota da pessoa';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toContain('uma nota da pessoa');
-  });
-  const mainRow = (scopeId: string, text: string, project?: string, conversation?: string) => {
-    const exact = normalizeDraftText(text), folded = lineFoldDraftText(exact);
-    const sha = (v: string) => createHash('sha256').update(v, 'utf8').digest('hex');
-    return { scope: scopeId, hash: sha(exact), length: exact.length, lhash: sha(folded), llen: folded.length,
-      at: Date.now(), ...(project ? { project } : {}), ...(conversation ? { conversation } : {}) };
-  };
-  it('reclaims a failed app send after reload and a changed ticket in the same chat, never in another route', async () => {
-    const chat = '6af8a098-4a74-83e9-8886-26e60054df2f';
-    const another = '7af8a098-4a74-83e9-8886-26e60054df2f';
-    const old = 'App request that remained after a 409 refusal ' + 'Q'.repeat(240);
-    dom.reconfigure({ url: `https://chatgpt.com/c/${chat}` });
-    box.textContent = old;
-    expect(api.acceptAppDraftFingerprints([mainRow(scope, old, undefined, chat)])).toBe(true);
-    // A new input (or a resumed session) owns a different scope; only the
-    // app-recorded conversation and the untouched editor authorize reclaim.
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true, reason: 'prior-app-chat-fingerprint' });
-    expect(box.textContent).toBe('');
-    box.textContent = old;
-    dom.reconfigure({ url: `https://chatgpt.com/c/${another}` });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false });
-    expect(box.textContent).toBe(old);
-    dom.reconfigure({ url: `https://chatgpt.com/c/${chat}` });
-    box.textContent = old + ' CEO changed this';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false });
-    expect(box.textContent).toContain('CEO changed this');
-  });
-  it('preserves identical CEO text in chat B after Compact & Resume when the old chat A fingerprint has no conversation', async () => {
-    const sourceA = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const resumedB = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
-    const typed = 'The exact text left in chat A before Compact & Resume ' + 'H'.repeat(240);
-    // Simulate the old durable journal: it contains a scope and full hash,
-    // but no route. The scope remains the same after the migration to B.
-    dom.reconfigure({ url: `https://chatgpt.com/c/${sourceA}` });
-    expect(api.acceptAppDraftFingerprints([mainRow(scope, typed)])).toBe(true);
-    dom.reconfigure({ url: `https://chatgpt.com/c/${resumedB}` });
-    box.textContent = typed; // CEO independently typed the identical words in B.
-    expect(await api.prepareAppComposer(scope)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(typed);
-    // The same scope is not enough even to clear in A after reopening it.
-    dom.reconfigure({ url: `https://chatgpt.com/c/${sourceA}` });
-    expect(await api.prepareAppComposer(scope)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(typed);
-  });
-  it('holds legacy route-less drafts and other Project drafts without independent origin proof', async () => {
-    const old = '[[COS_CONTEXT:40]]\\nPrevious app message ' + 'X'.repeat(240);
-    const project = 'g-p-11111111222233334444555555555555';
-    dom.reconfigure({ url: `https://chatgpt.com/g/${project}/project` });
-    box.textContent = old;
-    api.acceptAppDraftFingerprints([mainRow(scope, old)]);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(old);
-    api.acceptAppDraftFingerprints([mainRow(scope, old, 'g-p-99999999888877776666555555555555')]);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false });
-    expect(box.textContent).toBe(old);
-  });
-  it('reclaims a draft another browser typed using the app fingerprint sent with the command', async () => {
-    const typed = 'Opening the app typed in Chrome for this Project\nsecond line ' + 'K'.repeat(300);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    // This browser never typed it: its page storage has no row for this text.
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed.replace(/\n/g, '');
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(api.acceptAppDraftFingerprints([mainRow(scope, typed, 'g-p-11111111222233334444555555555555')])).toBe(true);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true });
-    expect(box.textContent).toBe('');
-  });
-  it('keeps a person-edited draft even with the app fingerprint from the command', async () => {
-    const typed = 'Opening the app typed in Chrome for this Project ' + 'K'.repeat(300);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    api.acceptAppDraftFingerprints([mainRow(scope, typed)]);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed + ' e mais uma frase da pessoa';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toContain('frase da pessoa');
-  });
-  it('never applies an app fingerprint tagged with another Project', async () => {
-    const typed = 'Opening the app typed for a different Project ' + 'K'.repeat(300);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    api.acceptAppDraftFingerprints([mainRow(scope, typed, 'g-p-99999999888877776666555555555555')]);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-    expect(box.textContent).toBe(typed);
-  });
-  it('matches a worker opening restored with the app\'s own mention as plain text, never other trailing words', async () => {
-    resetAppDraftFingerprintsForTests();
-    const typed = '[[COS_CONTEXT:20]]\nshared worker context\n[[/COS_CONTEXT]]\n\nShared context for every worker ' + 'W'.repeat(200);
-    rememberHandout('worker-command-0001', 'ticket:worker-command-0001', typed);
-    // The page proved it typed it on this Project and inserted this exact mention.
-    expect(noteHandoutTyped('worker-command-0001', 'g-p-11111111222233334444555555555555', 'Chat Marks Core (marcos-avell)', ['Chat Marks Core (marcos-avell)'])).toBe(true);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    expect(api.acceptAppDraftFingerprints(appDraftFingerprints())).toBe(true);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed.replace(/\n/g, '') + ' Chat Marks Core (marcos-avell)';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true });
-    expect(box.textContent).toBe('');
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed.replace(/\n/g, '') + ' Chat Marks Core (outra-maquina)';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    box.firstElementChild!.textContent = typed.replace(/\n/g, '') + ' Chat Marks Core (marcos-avell) e mais isto';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    resetAppDraftFingerprintsForTests();
-  });
-  it('a failed opening removes exactly the text it typed, never a changed draft', async () => {
-    const typed = 'Worker opening typed by this page ' + 'Q'.repeat(200);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    expect(await api.clearOwnInsertion(api.leaseOwnInsertion(typed))).toBe(true);
-    expect(box.textContent).toBe('');
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed + ' com uma nota da pessoa';
-    expect(await api.clearOwnInsertion(api.leaseOwnInsertion(typed))).toBe(false);
-    expect(box.textContent).toContain('nota da pessoa');
-  });
-  it('a failed opening erases nothing after its editor was replaced or the page navigated', async () => {
-    const typed = 'Worker opening typed by this page ' + 'Q'.repeat(200);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    const lease = api.leaseOwnInsertion(typed);
-    const replacement = box.cloneNode(true) as HTMLElement;
-    box.replaceWith(replacement);
-    expect(await api.clearOwnInsertion(lease)).toBe(false);
-    expect(replacement.textContent).toBe(typed);
-    replacement.replaceWith(box);
-    const second = api.leaseOwnInsertion(typed);
-    dom.reconfigure({ url: 'https://chatgpt.com/c/11111111-2222-3333-4444-555555555555' });
-    expect(await api.clearOwnInsertion(second)).toBe(false);
-    expect(box.textContent).toBe(typed);
-    expect(await api.clearOwnInsertion(null)).toBe(false);
-  });
-  it('never lets an app fingerprint without a Project clear a Project home', async () => {
-    const typed = 'Opening typed outside any Project ' + 'K'.repeat(300);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-22222222333344445555666666666666/project' });
-    api.acceptAppDraftFingerprints([mainRow(scope, typed)]);
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    expect(await api.prepareAppComposer(scope)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(typed);
-  });
-  it('keeps a draft where a person typed a connector name the app never inserted', async () => {
-    resetAppDraftFingerprintsForTests();
-    const typed = 'Opening typed by the app on this Project ' + 'K'.repeat(300);
-    rememberHandout('worker-command-0002', 'ticket:worker-command-0002', typed);
-    expect(noteHandoutTyped('worker-command-0002', 'g-p-11111111222233334444555555555555', null, ['Chat Marks Core (x)'])).toBe(true);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    api.acceptAppDraftFingerprints(appDraftFingerprints());
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed + ' Chat Marks Core (x)';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(typed + ' Chat Marks Core (x)');
-    resetAppDraftFingerprintsForTests();
-  });
-  it('never lets page-stored fingerprints from another Project clear this Project home', async () => {
-    const typed = '[[COS_CONTEXT:20]]\nidentical opening\n[[/COS_CONTEXT]]\n\nSame text in two Projects ' + 'D'.repeat(300);
-    const projectA = 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project';
-    const projectB = 'https://chatgpt.com/g/g-p-22222222333344445555666666666666/project';
-    // Both page journals hold the identical text, recorded on Project A.
-    dom.reconfigure({ url: projectA });
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    await api.rememberTypedBrief(typed, 'session-two-projects-0001');
-    expect(dom.window.localStorage.getItem('clf-app-draft-hashes-v1')).toContain('g-p-11111111222233334444555555555555');
-    // A reload keeps only page storage.
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    dom.reconfigure({ url: projectB });
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    expect(await api.prepareAppComposer(scope)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(await api.clearResumeResidue('session-two-projects-0001')).toBe(false);
-    expect(await api.projectDraftEvidence(other, typed)).toMatchObject({ classification: 'marker-unproved', matchingOwners: 0 });
-    expect(box.textContent).toBe(typed);
-    // On Project A the same rows still prove the app's own text.
-    dom.reconfigure({ url: projectA });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true });
-    expect(box.textContent).toBe('');
-  });
-  it('never lets old page-stored fingerprints without a Project clear a Project home', async () => {
-    const typed = '[[COS_CONTEXT:20]]\nlegacy opening row\n[[/COS_CONTEXT]]\n\nRecorded before Project tags ' + 'L'.repeat(300);
-    // Rows written by an older build: no project field.
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    await api.rememberTypedBrief(typed, 'session-legacy-rows-0001');
-    expect(dom.window.localStorage.getItem('clf-app-draft-hashes-v1')).not.toContain('g-p-');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = typed;
-    expect(await api.prepareAppComposer(scope)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(await api.clearResumeResidue('session-legacy-rows-0001')).toBe(false);
-    expect(box.textContent).toBe(typed);
-    // Rows with a malformed Project tag are not read at all.
-    dom.window.localStorage.setItem('clf-app-draft-hashes-v1', JSON.stringify([{ scope, hash: 'a'.repeat(64), length: 5, at: Date.now(), project: 'g-p-bad' }]));
-    expect(await api.projectDraftEvidence(scope, 'hello')).toMatchObject({ appDraftHashes: 0 });
-  });
-  it.each(['prepareAppComposer', 'clearResumeResidue'] as const)(
-    '%s deletes nothing when the route moves to another Project home after the proof, before delete', async path => {
-      const typed = '[[COS_CONTEXT:20]]\nroute change opening\n[[/COS_CONTEXT]]\n\nSame editor same text ' + 'R'.repeat(300);
-      const projectA = 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project';
-      const projectB = 'https://chatgpt.com/g/g-p-22222222333344445555666666666666/project';
-      dom.reconfigure({ url: projectA });
-      expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-      await api.rememberTypedBrief(typed, 'session-route-change-0001');
-      box.replaceChildren(document.createElement('span'));
-      box.firstElementChild!.textContent = typed;
-      // The proof is found on A; the editor focus right before delete happens after the move to B.
-      let moved = false;
-      box.focus = function (this: HTMLElement) {
-        if (!moved) { moved = true; dom.reconfigure({ url: projectB }); }
-        dom.window.HTMLElement.prototype.focus.call(this);
-      };
-      const result = path === 'prepareAppComposer'
-        ? await api.prepareAppComposer(scope)
-        : await api.clearResumeResidue('session-route-change-0001');
-      expect(moved).toBe(true);
-      expect(path === 'prepareAppComposer' ? (result as { ok: boolean }).ok : result).toBe(false);
-      expect(box.textContent).toBe(typed);
-      // Control: with no move the same proof on A clears it.
-      moved = true;
-      dom.reconfigure({ url: projectA });
-      const again = path === 'prepareAppComposer'
-        ? await api.prepareAppComposer(scope)
-        : await api.clearResumeResidue('session-route-change-0001');
-      expect(path === 'prepareAppComposer' ? (again as { ok: boolean }).ok : again).toBe(true);
-      expect(box.textContent).toBe('');
-    });
-  it('rejects malformed command fingerprints', () => {
-    expect(api.acceptAppDraftFingerprints('nope')).toBe(false);
-    expect(api.acceptAppDraftFingerprints([{ scope: 'bad', hash: 'x' }])).toBe(true);
-  });
-  it('reclaims an app draft that ChatGPT restored with the connector mention appended', async () => {
-    const typed = 'App-written opening for this Project with a long body ' + 'Z'.repeat(400);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = typed;
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    const chip = document.createElement('span');
-    chip.setAttribute('data-prompt-link-href', 'app://asdk_app_TESTCORE123');
-    chip.setAttribute('contenteditable', 'false');
-    chip.textContent = 'Chat Marks Core';
-    box.replaceChildren(document.createTextNode(typed + ' '), chip);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: true });
-    expect(box.textContent).toBe('');
-    box.replaceChildren(document.createTextNode(typed + ' nota da pessoa '), chip);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-  });
-  it('never discounts a connector name typed as plain text instead of a native mention', async () => {
-    const typed = 'App-written opening for this Project with a long body ' + 'Z'.repeat(400);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = typed;
-    expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-    box.textContent = typed + ' Chat Marks Core';
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(typed + ' Chat Marks Core');
-  });
-  it('also refuses an unjournaled framed first message at insertion time', async () => {
-    const original = projectOpening('B'.repeat(40));
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = original;
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(original);
-  });
-  it.each([false, true])('preserves a valid framed opening plus a short human suffix (app journal: %s)', async journal => {
-    const owned = projectOpening('B'.repeat(40));
-    const humanEdited = owned + ' texto humano'; // Still within the old 80-character structural allowance.
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.textContent = owned;
-    if (journal) expect(await api.rememberAppDraft(scope, owned)).toBe(true);
-    box.textContent = humanEdited;
-    expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(humanEdited);
-  });
-  it.each(['prepareAppComposer', 'clearResumeResidue'] as const)(
-    'refuses deleting when the native connector chip is replaced with identical markup after async evidence (%s)', async action => {
-      const typed = 'Registered app-originated Project brief ' + 'K'.repeat(240);
-      dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-      box.textContent = typed;
-      expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-      const chip = document.createElement('span');
-      chip.setAttribute('data-prompt-link-href', 'app://asdk_app_TESTCORE123');
-      chip.setAttribute('contenteditable', 'false');
-      chip.textContent = 'Chat Marks Core';
-      box.replaceChildren(document.createTextNode(typed + ' '), chip);
-      const originalText = box.textContent;
-      const info = vi.spyOn(dom.window.console, 'info').mockImplementation(() => {
-        chip.replaceWith(chip.cloneNode(true)); // Same text and attributes, different element identity.
-      });
-      if (action === 'prepareAppComposer') {
-        expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-      } else {
-        expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-      }
-      expect(info).toHaveBeenCalled();
-      expect(box.textContent).toBe(originalText);
-      info.mockRestore();
-    }
-  );
-  it.each(['prepareAppComposer', 'clearResumeResidue'] as const)(
-    'refuses deleting when a person types after the native connector chip during async evidence (%s)', async action => {
-      const typed = 'Registered app-originated Project brief ' + 'L'.repeat(240);
-      dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-      box.textContent = typed;
-      expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-      const chip = document.createElement('span');
-      chip.setAttribute('data-prompt-link-href', 'app://asdk_app_TESTCORE123');
-      chip.setAttribute('contenteditable', 'false');
-      chip.textContent = 'Chat Marks Core';
-      box.replaceChildren(document.createTextNode(typed + ' '), chip);
-      const info = vi.spyOn(dom.window.console, 'info').mockImplementation(() => {
-        box.append(document.createTextNode(' texto humano'));
-      });
-      if (action === 'prepareAppComposer') {
-        expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-      } else {
-        expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-      }
-      expect(info).toHaveBeenCalled();
-      expect(box.textContent).toBe(typed + ' Chat Marks Core texto humano');
-      info.mockRestore();
-    }
-  );
-  it.each(['prepareAppComposer', 'clearResumeResidue'] as const)(
-    'revalidates the original chip even when selection itself redraws it immediately before delete (%s)', async action => {
-      const typed = 'Registered app-originated Project brief ' + 'S'.repeat(240);
-      dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-      box.textContent = typed;
-      expect(await api.rememberAppDraft(scope, typed)).toBe(true);
-      const chip = document.createElement('span');
-      chip.setAttribute('data-prompt-link-href', 'app://asdk_app_TESTCORE123');
-      chip.setAttribute('contenteditable', 'false');
-      chip.textContent = 'Chat Marks Core';
-      box.replaceChildren(document.createTextNode(typed + ' '), chip);
-      const selection = document.getSelection()!;
-      const select = selection.selectAllChildren.bind(selection);
-      const selectSpy = vi.spyOn(selection, 'selectAllChildren').mockImplementation(node => {
-        select(node);
-        chip.replaceWith(chip.cloneNode(true));
-      });
-      const deleteSpy = vi.spyOn(document, 'execCommand');
-      if (action === 'prepareAppComposer') {
-        expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-      } else {
-        expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-      }
-      expect(selectSpy).toHaveBeenCalled();
-      expect(deleteSpy).not.toHaveBeenCalledWith('delete', false);
-      expect(box.textContent).toBe(typed + ' Chat Marks Core');
-      selectSpy.mockRestore();
-      deleteSpy.mockRestore();
-    }
-  );
-  it.each([
-    ['personal draft', 'O texto escrito pelo usuário'],
-    ['lookalike opening', '[[COS_CONTEXT:95919]]\nVocê é Marks, assistente geral do Chat Marks.\n[[/COS_CONTEXT]]\n\nNota'],
-    ['modified prefix', projectOpening('B'.repeat(40)).replace('Você é Marks,', 'Você é outra pessoa,')],
-    ['wrong length', projectOpening('B'.repeat(40)).replace('COS_CONTEXT:95919', 'COS_CONTEXT:95918')],
-    ['long brief', projectOpening('B'.repeat(81))],
-    ['new user paragraph', projectOpening('B'.repeat(40)) + '\nPessoa: preservar este rascunho'],
-    ['unexpected suffix', projectOpening('B'.repeat(40)) + ' [[COS_CONTEXT:12]]']
-  ])('keeps %s on Project home without a matching fingerprint', async (_, text) => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = text;
-    expect(await api.clearResumeResidue('new-resume-session-001')).toBe(false);
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false, reason: 'composer-has-foreign-text' });
-    expect(box.textContent).toBe(text);
-  });
-  it('holds a 94k legacy residue after reload without a proven conversation', async () => {
-    const old = 'App-originated previous task: ' + 'A'.repeat(94583 - 30);
-    expect(old).toHaveLength(94583);
-    expect(await api.rememberAppDraft(scope, old)).toBe(true);
-    const stored = dom.window.localStorage.getItem('clf-app-draft-hashes-v1') || '';
-    expect(stored).not.toContain('App-originated previous task');
-    expect(stored).not.toContain('AAAAAAA');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    const span = document.createElement('span');
-    span.textContent = old;
-    box.replaceChildren(span);
-    expect(api.composerNotReadyReason()).toContain('nodes=span:placement=home');
-    expect(await api.prepareAppComposer(scope)).toEqual({
-      ok: false, reason: 'composer-has-foreign-text'
-    });
-    expect(box.textContent).toBe(old);
-    expect(api.insertPrompt('Next app task', false)).toBe(false);
-    expect(box.textContent).toBe(old);
-  });
-  it.each([1533, 95838])('distinguishes COS_CONTEXT %i bytes from saved brief size without exposing text', async n => {
-    const context = 'X'.repeat(n);
-    const brief = 'B'.repeat(96_000 - n - 80);
-    const original = `[[COS_CONTEXT:${n}]]\n${context}\n[[/COS_CONTEXT]]\n\n${brief}`;
-    const scope = 'session:marks3-old-project-1234';
-    { const back = dom.window.location.href; dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' }); expect(await api.rememberAppDraft(scope, original)).toBe(true); dom.reconfigure({ url: back }); }
-    const app = (await api.projectDraftEvidence(scope, original));
-    expect(app).toMatchObject({
-      contextDeclaredChars: n, contextChars: n, briefChars: brief.length,
-      contextVerified: true, classification: 'app-owned-same-scope',
-      ownerScope: scope, appDraftHashes: 1, resumeHashes: 0, totalHashes: 1
-    });
-    expect(app.totalChars).toBe(original.length);
-    expect(JSON.stringify(app)).not.toContain('XXXXX');
-    expect(JSON.stringify(app)).not.toContain('BBBB');
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    const prior = await api.projectDraftEvidence(other, original);
-    expect(prior).toMatchObject({ classification: 'app-owned-prior-scope', ownerScope: scope });
-    const edited = await api.projectDraftEvidence(other, original + ' Pessoa adicionou uma nota.');
-    expect(edited).toMatchObject({ classification: 'marker-unproved', matchingOwners: 0 });
-    expect(await api.prepareAppComposer(other)).toMatchObject({ ok: false });
-  });
-  it('classifies COS_CONTEXT declared size as unverified when the frame does not close correctly', async () => {
-    const text = '[[COS_CONTEXT:95838]]\n' + 'x'.repeat(1533) + '\n[[/COS_CONTEXT]]\n\nTask';
-    const result = await api.projectDraftEvidence(scope, text);
-    expect(result).toMatchObject({
-      contextDeclaredChars: 95838, contextChars: 0, contextVerified: false,
-      totalChars: text.length, marker: 'cos-context', classification: 'marker-unproved'
-    });
-  });
-  it.each([
-    ['COS_CONTEXT', false],
-    ['CLF-RESUME followed by COS_CONTEXT', true]
-  ] as const)('reclaims a proven 95k %s draft left by another app session on Project home', async (_case, framed) => {
-    const body = 'Você é Marks, assistente geral do Chat Marks. ' +
-      'R'.repeat(95838 - 'Você é Marks, assistente geral do Chat Marks. '.length);
-    const context = `[[COS_CONTEXT:95838]]\n${body}\n[[/COS_CONTEXT]]\n\nContinue the work.`;
-    const prior = framed ? `[[CLF-RESUME:pTYR0VjLJ5Xtz2FHFqajqA]]\n\n${context}` : context;
-    expect(prior.length).toBeGreaterThan(95000);
-    { const back = dom.window.location.href; dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' }); await api.rememberAppDraft(scope, prior); dom.reconfigure({ url: back }); }
-    const saved = dom.window.localStorage.getItem('clf-app-draft-hashes-v1') || '';
-    expect(saved).toContain(scope);
-    expect(saved).not.toContain('Você é Marks');
-    expect(saved).not.toContain('RRRRRRR');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    const carrier = document.createElement('span');
-    carrier.textContent = prior;
-    box.replaceChildren(carrier);
-    expect(api.composerNotReadyReason()).toContain('nodes=span:placement=home');
-    expect(await api.prepareAppComposer(other)).toEqual({
-      ok: true, cleared: prior.length, reason: 'prior-app-project-fingerprint'
-    });
-    expect(box.textContent).toBe('');
-    expect(api.insertPrompt('Next app-owned input', false)).toBe(true);
-    expect(box.textContent).toBe('Next app-owned input');
-  });
-  it('preserves an edited or unproven 95k COS_CONTEXT draft on Project home', async () => {
-    const old = '[[COS_CONTEXT:95838]]\n' + 'R'.repeat(95838) + '\n[[/COS_CONTEXT]]';
-    await api.rememberAppDraft(scope, old);
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    const written = old + '\n\nPessoa: não envie isto';
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = written;
-    expect(await api.prepareAppComposer(other)).toMatchObject({
-      ok: false, reason: 'composer-has-foreign-text'
-    });
-    expect(box.textContent).toBe(written);
-    box.firstElementChild!.textContent = '[[COS_CONTEXT:95838]]\n' + 'X'.repeat(95838) + '\n[[/COS_CONTEXT]]';
-    expect(await api.prepareAppComposer(other)).toMatchObject({
-      ok: false, reason: 'composer-has-foreign-text'
-    });
-  });
-  it('accepts an older session proof from the original resume hash journal, without the new draft journal', async () => {
-    const first = '[[COS_CONTEXT:95838]]\n' + 'C'.repeat(95838) + '\n[[/COS_CONTEXT]]';
-    { const back = dom.window.location.href; dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' }); await api.rememberTypedBrief(first, 'session-older-resume-0003'); dom.reconfigure({ url: back }); }
-    expect(dom.window.localStorage.getItem('clf-app-draft-hashes-v1')).toBeNull();
-    const saved = dom.window.localStorage.getItem('clf-resume-brief-hashes-v1') || '';
-    expect(saved).toContain('session-older-resume-0003');
-    expect(saved).not.toContain('CCCCCCC');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-11111111222233334444555555555555/project' });
-    box.replaceChildren(document.createElement('span'));
-    box.firstElementChild!.textContent = first;
-    expect(await api.prepareAppComposer(other)).toEqual({
-      ok: true, cleared: first.length, reason: 'prior-app-project-fingerprint'
-    });
-    expect(box.textContent).toBe('');
-  });
-  it.each([
-    ['unrecorded user draft', 'A personal note', scope],
-    ['app residue with human suffix', 'Recorded app message. Personal note', scope],
-    ['app residue from another session', 'Recorded app message', other]
-  ])('preserves %s and refuses the send', async (_, contents, requesting) => {
-    await api.rememberAppDraft(scope, 'Recorded app message');
-    box.textContent = contents;
-    expect(await api.prepareAppComposer(requesting)).toMatchObject({
-      ok: false, reason: 'composer-has-foreign-text'
-    });
-    expect(box.textContent).toBe(contents);
-  });
-});
-
-it('detects a native temporary opening and retained temporary conversation by URL but refuses a normal chat', () => {
-  expect(api.temporaryChatSurface()).toBe(false);
-  dom.window.history.replaceState(null, '', '/?temporary-chat=true&cos-input=00000000-0000-4000-8000-000000000001');
-  expect(api.temporaryChatSurface()).toBe(true);
-  const id = '00000000-0000-4000-8000-000000000001';
-  dom.window.history.replaceState(null, '', '/c/' + id + '?temporary-chat=true');
-  expect(api.temporaryChatSurface()).toBe(true);
-  dom.window.history.replaceState(null, '', '/c/' + id);
-  expect(api.temporaryChatSurface()).toBe(false);
-  dom.window.history.replaceState(null, '', '/g/g-p-00000000000000000000000000000001/project?temporary-chat=true');
-  expect(api.temporaryChatSurface()).toBe(false);
-});
-
-it('does not interpret Marks controls injected inside the editor as an authored draft', () => {
-  box.textContent = '';
-  document.execCommand = (command, _ui, value) => {
-    if (command !== 'insertHTML' || document.activeElement !== box) return false;
-    const range = document.getSelection()!.getRangeAt(0);
-    range.deleteContents();
-    const template = document.createElement('template');
-    template.innerHTML = value || '';
-    range.insertNode(template.content);
-    return true;
-  };
-  const overlay = document.createElement('span');
-  overlay.className = 'clf-composer';
-  overlay.textContent = 'Marks: Continue';
-  box.append(overlay);
-  expect(api.composerText()).toBe('');
-  let reason = '';
-  expect(api.insertPrompt('New message', false, why => { reason = why; })).toBe(true);
-  expect(reason).toBe('');
-  expect(api.composerText()).toBe('New message');
-  box.textContent = 'User draft';
-  box.append(overlay);
-  expect(api.composerText()).toBe('User draft');
-  expect(api.insertPrompt('New message', false, why => { reason = why; })).toBe(false);
-  expect(reason).toBe('existing_draft');
-  expect(api.composerText()).toBe('User draft');
-});
 function user(text: string) {
   const section = document.createElement('section');
   section.setAttribute('data-testid', 'conversation-turn-1');
@@ -902,170 +238,6 @@ describe('native Project entry readiness', () => {
     return header.querySelector('a')!;
   }
 
-  it('treats a composer containing only zero-width and formatting characters as empty', () => {
-    box.textContent = '\u200b\u200c\u200d\u2060\ufeff\u00ad\u00a0';
-    expect(api.composerSubmitReady()).toBe(true);
-    expect(api.composerNotReadyReason()).toBe('');
-    box.innerHTML = '<p><br class="ProseMirror-trailingBreak"></p>';
-    expect(api.composerSubmitReady()).toBe(true);
-    expect(api.composerNotReadyReason()).toBe('');
-  });
-
-  it('ignores a CLF status bar even when React places it inside the editor container', () => {
-    box.textContent = '';
-    const stage = document.createElement('div');
-    stage.className = 'clf-stage';
-    stage.textContent = 'Abrindo um novo chat — Compact & Resume';
-    const ownedUserText = document.createElement('span');
-    ownedUserText.setAttribute('data-clf-user-text', '');
-    ownedUserText.textContent = 'Marks user-text projection';
-    box.append(stage, ownedUserText);
-    expect(api.composerText()).toBe('');
-    expect(api.composerSubmitReady()).toBe(true);
-    expect(api.composerNotReadyReason()).toBe('');
-  });
-
-  it('reports invisible code points and the text carrier without exposing draft content', () => {
-    box.className = 'ProseMirror';
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    box.setAttribute('aria-label', 'Project home composer');
-    box.textContent = 'Private draft\u200b';
-    const reason = api.composerNotReadyReason();
-    expect(reason).toContain('has-text:length=14:textcontent-length=14');
-    expect(reason).toContain('invisible=u200b');
-    expect(reason).toContain('nodes=div.pm');
-    expect(reason).toContain('placement=home');
-    expect(reason).toMatch(/^[a-z0-9:=.-]+$/);
-    expect(('project-entry:transition-timeout:last=composer-not-ready:' + reason).length)
-      .toBeLessThanOrEqual('project-entry:'.length + 146);
-    expect(reason).not.toContain('Project home composer');
-    expect(reason).not.toContain('Private draft');
-  });
-
-  it('clears an exact previous brief hash for the same session after a DOM reload', async () => {
-    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
-    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
-    const sessionId = 'session-2152-resume-0001';
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    await api.rememberTypedBrief(brief, sessionId);
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    document.execCommand = command => {
-      if (command !== 'delete') return false;
-      const selection = document.getSelection();
-      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-      if (!range) return false;
-      range.deleteContents();
-      return true;
-    };
-    box.replaceChildren(...brief.split(/\n\n/).map(part => {
-      const paragraph = document.createElement('p');
-      paragraph.textContent = part;
-      return paragraph;
-    }));
-    expect(await api.clearResumeResidue(sessionId)).toBe(true);
-    expect(box.textContent).toBe('');
-  });
-
-  it.each([
-    ['exact app brief after reload', '', true, true],
-    ['person added a note to the large brief', '\n\nA personal unsent note.', true, false],
-    ['large brief owned by another session', '', false, false]
-  ] as const)('Project home with 94583-character span composer: %s', async (
-    _case, suffix, sameSession, expectedClear
-  ) => {
-    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
-    const { prependUserPrompt } = await import('../src/shared/user-prompt.js');
-    const token = 'pTYR0VjLJ5Xtz2FHFqajqA';
-    const sessionId = 'session-large-project-brief-001';
-    const messageFor = (summary: string) => prependUserPrompt(
-      resumeBootstrapText(summary, token), 'Only app-owned synthetic context for testing');
-    const frame = messageFor('');
-    const brief = messageFor('B'.repeat(94583 - frame.length));
-    expect(brief).toHaveLength(94583);
-    expect(brief).toMatch(/^\[\[CLF-RESUME:/);
-    expect(brief).toMatch(/^\[\[CLF-RESUME:[^\n]+\]\]\n\n\[\[COS_CONTEXT:/);
-    Object.defineProperty(dom.window.crypto, 'subtle', {
-      configurable: true, value: webcrypto.subtle
-    });
-    { const back = dom.window.location.href; dom.reconfigure({ url: projectUrl }); await api.rememberTypedBrief(brief, sessionId); dom.reconfigure({ url: back }); }
-    const saved = dom.window.localStorage.getItem('clf-resume-brief-hashes-v1') || '';
-    expect(saved).toContain(sessionId);
-    expect(saved).toContain('94583');
-    expect(saved).not.toContain('Only app-owned synthetic context');
-    expect(saved).not.toContain('BBBBBBBB');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    box.closest('form')!.setAttribute('data-composer-placement', 'home');
-    document.execCommand = command => {
-      if (command !== 'delete') return false;
-      document.getSelection()?.getRangeAt(0).deleteContents();
-      return true;
-    };
-    const link = sourceLink();
-    box.textContent = '';
-    link.addEventListener('click', event => {
-      event.preventDefault();
-      dom.reconfigure({ url: projectUrl });
-      const carrier = document.createElement('span');
-      carrier.textContent = brief + suffix;
-      box.replaceChildren(carrier);
-    });
-    const failed = vi.fn();
-    const entered = api.enterProject({ ...entry, sessionId:
-      sameSession ? sessionId : 'session-large-project-other-002' }, undefined, failed);
-    await vi.advanceTimersByTimeAsync(1000);
-    if (!expectedClear) {
-      const diagnostic = api.composerNotReadyReason();
-      expect(diagnostic).toContain('has-text:length=' + (94583 + suffix.length));
-      expect(diagnostic).toContain('nodes=span:placement=home');
-      expect(diagnostic).not.toContain('BBBBBBBB');
-    }
-    await vi.advanceTimersByTimeAsync(29_500);
-    expect(await entered).toBe(expectedClear);
-    if (expectedClear) {
-      expect(box.textContent).toBe('');
-      expect(failed).not.toHaveBeenCalled();
-    } else {
-      expect(box.textContent).toBe(brief + suffix);
-      expect(failed).toHaveBeenCalledWith('composer-has-foreign-text');
-    }
-  });
-
-  it('preserves a different draft even when the prior brief hash belongs to the same session', async () => {
-    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
-    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
-    const sessionId = 'session-2152-resume-0002';
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    await api.rememberTypedBrief(brief, sessionId);
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    const changed = brief + '\n\nKeep the additional note.';
-    box.replaceChildren(...changed.split(/\n\n/).map(part => {
-      const paragraph = document.createElement('p');
-      paragraph.textContent = part;
-      return paragraph;
-    }));
-    expect(await api.clearResumeResidue(sessionId)).toBe(false);
-    expect(box.textContent).toContain('Keep the additional note.');
-  });
-
-  it('does not reclaim an exact brief hash recorded for another session', async () => {
-    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
-    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    await api.rememberTypedBrief(brief, 'session-2152-resume-0003');
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    box.replaceChildren(...brief.split(/\n\n/).map(part => {
-      const paragraph = document.createElement('p');
-      paragraph.textContent = part;
-      return paragraph;
-    }));
-    expect(await api.clearResumeResidue('session-2152-resume-0004')).toBe(false);
-    expect(box.textContent).toContain('Ship the mail service.');
-  });
-
   it('waits for the mounted source editor before spending its one native click', async () => {
     const link = sourceLink();
     box.textContent = '';
@@ -1250,7 +422,7 @@ describe('native Project entry readiness', () => {
     box.textContent = '';
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(clicks).toBe(1);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-route');
@@ -1288,7 +460,7 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(false);
     expect(clicks).toBe(3);
     expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=source-route/));
@@ -1304,58 +476,23 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:missing');
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=no-editor:clears=0:chips=0');
   });
 
-  it('names a draft left in the Project home as the reason the editor is not ready', async () => {
-    const link = sourceLink();
-    box.textContent = '';
-    link.addEventListener('click', event => {
-      event.preventDefault();
-      dom.reconfigure({ url: projectUrl });
-      box.textContent = 'a draft that is not the app\'s own brief';
-    });
-    const failure = vi.fn();
-    const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
-    expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
-  });
-
-  it('reports long foreign drafts with bridge-safe codes, without leaking IDs, labels or the text', () => {
-    box.id = 'prompt-textarea';
-    box.setAttribute('aria-label', 'private#account');
-    box.className = 'secret-project-name';
-    box.textContent = 'Private#draft'.repeat(40) + '\u200b';
-    const reason = api.composerNotReadyReason();
-    const detail = 'project-entry:transition-timeout:last=composer-not-ready:' + reason;
-    expect(detail).toMatch(/^project-entry:transition-timeout:last=composer-not-ready:has-text:length=[0-9]+:textcontent-length=[0-9]+:invisible=u200b:editor=div:nodes=div:placement=na$/);
-    expect(detail.length).toBeLessThanOrEqual(146 + 'project-entry:'.length);
-    expect(detail).toMatch(/^project-entry:[a-z0-9:=.-]+$/);
-    expect(detail).not.toContain('Private');
-    expect(detail).not.toContain('account');
-    expect(detail).not.toContain('secret');
-  });
-
-  // A Project home can retain the previously sent brief; only the exact unchanged
-  // app-owned brief may be cleared, never unrelated or edited user text.
+  // #2068: within one tab ChatGPT keeps the Project home's text after it was sent, so the next resume
+  // found its predecessor's brief there and gave up. Only a brief this page typed itself, unchanged, is
+  // cleared (CodeRabbit on #2069); anything else stays and the entry fails as before.
   it.each([
     ['a brief this page typed', 'own', true],
     ['the same brief with a hard line break ChatGPT escaped', 'escaped', true],
-    ['a legacy brief without the fixed workers preamble', 'legacy', true],
-    ['a brief whose fixed workers preamble was altered', 'altered', false],
-    ["that brief with a person's note added", 'edited', false],
+    ['that brief with a person\'s note added', 'edited', false],
     ['a brief this page never typed', 'foreign', false],
-    ["a person's own words", 'person', false]
-  ] as const)("on the Project home, clears %s only when it is the app's own", async (_name, kind, cleared) => {
+    ['a person\'s own words', 'person', false]
+  ] as const)('on the Project home, clears %s only when it is the app\'s own', async (_name, kind, cleared) => {
     const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
-    const { COMPANY_WORKERS_PREAMBLE } = await import('../src/shared/company.js');
     const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
-    const typedBrief = kind === 'legacy' ? brief.replace(COMPANY_WORKERS_PREAMBLE, '') : brief;
-    const link = sourceLink();
-    box.textContent = '';
     document.execCommand = (command: string, _ui?: boolean, value?: string) => {
       const selection = document.getSelection();
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
@@ -1368,143 +505,177 @@ describe('native Project entry readiness', () => {
       range.insertNode(template.content);
       return true;
     };
-    if (kind !== 'foreign') { const back = dom.window.location.href; dom.reconfigure({ url: projectUrl }); expect(api.insertPrompt(typedBrief, true)).toBe(true); box.textContent = ''; dom.reconfigure({ url: back }); }
+    const link = sourceLink();
+    box.textContent = '';
+    // The previous resume, typed and sent from this page.
+    if (kind !== 'foreign') { expect(api.insertPrompt(brief, true)).toBe(true); box.textContent = ''; }
+    // A hard line break inside one paragraph: ChatGPT stores it as a backslash before the line feed.
+    const left = kind === 'escaped' ? brief.replace(']]\n\n', ']]\\\n') : kind === 'edited' ? `${brief}\n\nAlso check the SMTP port.`
+      : kind === 'person' ? 'Remember to ask about the SMTP port' : brief;
     link.addEventListener('click', event => {
       event.preventDefault();
       dom.reconfigure({ url: projectUrl });
-      document.querySelectorAll('section[data-testid^="conversation-turn"], [data-turn-key]').forEach(turn => turn.remove());
-      const left = kind === 'escaped' ? typedBrief.replace(']]\n\n', ']]\\\n')
-        : kind === 'edited' ? `${typedBrief}\n\nAlso check the SMTP port.`
-        : kind === 'altered' ? typedBrief.replace('REGRA FIXA DO CEO:', 'REGRA ALTERADA DO CEO:')
-        : kind === 'person' ? 'Remember to ask about the SMTP port' : typedBrief;
-      box.replaceChildren(...left.split(/\n\n/).map(part => {
-        const paragraph = document.createElement('p'); paragraph.textContent = part; return paragraph;
-      }));
+      box.replaceChildren(...left.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
-    else expect(box.textContent?.length).toBeGreaterThan(0);
+    else {
+      // What kept it is said in the reason (#2159): a person's words and a brief this page never typed are not the same thing.
+      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind === 'person' ? 'other' : 'brief-foreign'}:clears=0:chips=0`);
+      expect(box.textContent?.length).toBeGreaterThan(0);
+    }
   });
 
+  // 2026-11-12 (Windows VM, Project chat started through the app): ChatGPT also keeps the Project home's text
+  // after the app's FIRST message of a chat was sent from there (its context block, the message and the
+  // connector mention's label). The next Compact & Resume in that Project found it, waited for an empty
+  // editor and gave up: "could not open the source Project", every time. That message is the app's own, so
+  // it is recognised like a brief; the mention label that follows it is allowed, a person's words are not.
   it.each([
-    ['exact first message', '', true, true],
-    ['first message and this installation connector', ' Chat Marks Core', true, true],
-    ['connector words typed as plain text', ' Chat Marks Core', true, false],
-    ['unknown connector label', ' Some Other Connector', true, false],
-    ['person added words', '\n\nAlso check the SMTP port.', true, false],
-    ['two valid connector labels', ' Chat Marks Core Chat Marks Desktop', true, false],
-    ['same message but another session', ' Chat Marks Core', false, false]
-  ] as const)('Project home restores %s: only a same-session fingerprint permits cleanup', async (
-    _case, suffix, sameSession, shouldClear
-  ) => {
-    const first = '[[COS_CONTEXT:21006]]Private working instructions.\n\n[[/COS_CONTEXT]]Compaction test request.';
-    const ownedSession = 'session-project-first-0001';
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    { const back = dom.window.location.href; dom.reconfigure({ url: projectUrl }); await api.rememberTypedBrief(first, ownedSession); dom.reconfigure({ url: back }); }
-    const hashes = dom.window.localStorage.getItem('clf-resume-brief-hashes-v1') || '';
-    expect(hashes).toContain(ownedSession);
-    expect(hashes).not.toContain('Private working instructions');
-    expect(hashes).not.toContain('Compaction test request');
-    // Re-evaluating the DOM module simulates a document reload.
-    dom.window.eval(source);
-    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
-    document.execCommand = command => {
-      if (command !== 'delete') return false;
+    ['the first message of a chat this app typed, followed by its mention label', 'own', ' Chat On Steroids Core', true],
+    ['that message with no label', 'own', '', true],
+    ['that message followed by a label that is not this installation\'s connector', 'own', ' Some Other App', false],
+    ['that message followed by a person\'s note', 'own', '\n\nAlso check the SMTP port, please, and then summarise what you found about the mail service in three short paragraphs for the team lead.', false],
+    ['a first message this app never typed', 'foreign', ' Chat On Steroids Core', false]
+  ] as const)('on the Project home, clears %s only when it is the app\'s own', async (_name, kind, suffix, cleared) => {
+    const typed = '[[COS_CONTEXT:21006]]You are a coding agent working with the user.\n\nRoots: /project\n[[/COS_CONTEXT]]Compaction live test: reply with exactly PROJ-OK-1.';
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
       const selection = document.getSelection();
       const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
       if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
       range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
       return true;
     };
     const link = sourceLink();
+    box.textContent = '';
+    // The first message, typed and sent from this page; ChatGPT keeps its text on the Project home.
+    if (kind === 'own') { expect(api.insertPrompt(typed, true)).toBe(true); box.textContent = ''; }
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      box.replaceChildren(...(typed + suffix).split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(cleared);
+    if (cleared) expect(box.textContent).toBe('');
+    else {
+      expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=context-foreign:clears=0:chips=0');
+      expect(box.textContent?.length).toBeGreaterThan(0);
+    }
+  });
+
+  // #2115: the page that typed a brief is gone (a reload, an app restart, another tab); ChatGPT still holds the
+  // text in the Project home. The brief is the app's own whoever typed it, so it is recognised from storage.
+  // ChatGPT may also put the draft back after it was cleared, so one clear is not enough.
+  it.each([
+    ['a brief an earlier page of this tab typed', 0, true],
+    ['that brief put back twice while the source turns are still going away', 2, true],
+    ['that brief put back four times (it stops, so a busy page cannot loop forever)', 4, false]
+  ] as const)('on the Project home, clears %s', async (_name, restores, cleared) => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+    box.textContent = '';
+    expect(api.insertPrompt(brief, true)).toBe(true);
+    box.textContent = '';
+    // The page reloads: its memory of what it typed is gone, the stored fingerprint is not.
+    dom.window.eval(source);
+    api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
+    const put = () => box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    const link = sourceLink();
+    link.addEventListener('click', event => {
+      event.preventDefault();
+      dom.reconfigure({ url: projectUrl });
+      put();
+      // The source chat's turns are still on the page for a moment, and ChatGPT puts the draft back meanwhile.
+      user('Earlier turn');
+      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') put(); }, 400 * index);
+      setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 400 * (restores + 1));
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(cleared);
+    // The app knows this brief and still gave up: the reason says it was the limit on clears, not the recognition.
+    if (!cleared) expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0');
+  });
+
+  // #2159 (2.1.53, the reporter's Project home): the draft ChatGPT keeps ends with the connector mention as a chip that
+  // names the app as it is called now. An app renamed in ChatGPT shows under a name the app does not list, but the
+  // chip carries the app's id, and the app proved that id is its own. Another app's chip is not.
+  it.each([
+    ['this installation\'s own app, renamed in ChatGPT', 'asdk_app_6ac261da79588191af4e6096fadeeee2', '', true, 'brief-own', 1],
+    ['an app that is not this installation\'s', 'asdk_app_00000000000000000000000000000000', '', false, 'brief-foreign', 1],
+    // CodeRabbit on #2185: the foreign chip's label would pass for a connector name once the own chip is gone.
+    ['this installation\'s own app, renamed, and then another app named like a connector', 'asdk_app_6ac261da79588191af4e6096fadeeee2', 'Chat On Steroids Core', false, 'brief-foreign', 2]
+  ] as const)('on the Project home, clears a brief that ends with the mention chip of %s only when its id is the app\'s own', async (_name, chipId, foreignLabel, cleared, kind, chips) => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+    api.setConnectorApps({ core: [{ appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: null, name: 'Handoff Helper' }] });
+    const link = sourceLink();
+    box.textContent = '';
+    expect(api.insertPrompt(brief, true)).toBe(true);
     box.textContent = '';
     link.addEventListener('click', event => {
       event.preventDefault();
       dom.reconfigure({ url: projectUrl });
-      const restored = _case === 'first message and this installation connector' ? first : first + suffix;
-      box.replaceChildren(...restored.split(/\n\n/).map(part => {
-        const paragraph = document.createElement('p');
-        paragraph.textContent = part;
-        return paragraph;
-      }));
-      if (_case === 'first message and this installation connector') {
-        const chip = document.createElement('span');
-        chip.setAttribute('data-prompt-link-href', 'app://asdk_app_TESTCORE123');
-        chip.setAttribute('contenteditable', 'false');
-        chip.textContent = 'Chat Marks Core';
-        box.lastElementChild!.append(' ', chip);
+      const paragraphs = brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; });
+      const chip = document.createElement('span');
+      chip.setAttribute('app-mention-path', `app://${chipId}`);
+      chip.setAttribute('data-prompt-link-href', `app://${chipId}`);
+      chip.innerHTML = '<span class="Label">Handoff Helper</span>';
+      paragraphs.at(-1)!.append(chip);
+      if (foreignLabel) {
+        const foreign = document.createElement('span');
+        foreign.setAttribute('app-mention-path', 'app://asdk_app_00000000000000000000000000000000');
+        foreign.setAttribute('data-prompt-link-href', 'app://asdk_app_00000000000000000000000000000000');
+        foreign.innerHTML = `<span class="Label">${foreignLabel}</span>`;
+        paragraphs.at(-1)!.append(foreign);
       }
+      box.replaceChildren(...paragraphs);
     });
     const failure = vi.fn();
-    const entered = api.enterProject({ ...entry, sessionId: sameSession ? ownedSession : 'session-project-other-0002' },
-      undefined, failure);
-    await vi.advanceTimersByTimeAsync(1000);
-    await vi.advanceTimersByTimeAsync(29_500);
-    expect(await entered).toBe(shouldClear);
-    if (shouldClear) {
-      expect(box.textContent).toBe('');
-      expect(failure).not.toHaveBeenCalled();
-    } else {
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(12_500);
+    expect(await entered).toBe(cleared);
+    if (cleared) expect(box.textContent).toBe('');
+    else {
+      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=${chips}`);
       expect(box.textContent?.length).toBeGreaterThan(0);
-      expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
     }
-  });
-
-  it('clears up to three Project-home rehydrations of the app-owned first message', async () => {
-    const first = '[[COS_CONTEXT:21006]]Private context.\n\n[[/COS_CONTEXT]]First project message.';
-    const sessionId = 'session-project-three-0003';
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    { const back = dom.window.location.href; dom.reconfigure({ url: projectUrl }); await api.rememberTypedBrief(first, sessionId); dom.reconfigure({ url: back }); }
-    const link = sourceLink();
-    let clears = 0;
-    document.execCommand = command => {
-      if (command !== 'delete') return false;
-      clears++;
-      const selection = document.getSelection();
-      const range = selection?.getRangeAt(0);
-      range?.deleteContents();
-      if (clears < 3) dom.window.setTimeout(() => { box.textContent = first; }, 100);
-      return true;
-    };
-    box.textContent = '';
-    link.addEventListener('click', event => {
-      event.preventDefault(); dom.reconfigure({ url: projectUrl }); box.textContent = first;
-    });
-    const entered = api.enterProject({ ...entry, sessionId });
-    await vi.advanceTimersByTimeAsync(30_500);
-    expect(await entered).toBe(true);
-    expect(clears).toBe(3);
-    expect(box.textContent).toBe('');
-  });
-
-  it('never clears a fourth rehydration after the three-try limit', async () => {
-    const first = '[[COS_CONTEXT:21006]]Private context.\n\n[[/COS_CONTEXT]]First project message.';
-    const sessionId = 'session-project-four-0004';
-    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
-    { const back = dom.window.location.href; dom.reconfigure({ url: projectUrl }); await api.rememberTypedBrief(first, sessionId); dom.reconfigure({ url: back }); }
-    const link = sourceLink();
-    let clears = 0;
-    document.execCommand = command => {
-      if (command !== 'delete') return false;
-      clears++;
-      document.getSelection()?.getRangeAt(0).deleteContents();
-      dom.window.setTimeout(() => { box.textContent = first; }, 100);
-      return true;
-    };
-    box.textContent = '';
-    link.addEventListener('click', event => {
-      event.preventDefault(); dom.reconfigure({ url: projectUrl }); box.textContent = first;
-    });
-    const failure = vi.fn();
-    const entered = api.enterProject({ ...entry, sessionId }, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
-    expect(await entered).toBe(false);
-    expect(clears).toBe(3);
-    expect(box.textContent).toBe(first);
-    expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
   });
 
   it('reports visible source turns as the last observation when the Project transition times out', async () => {
@@ -1517,14 +688,105 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(30_500);
+    await vi.advanceTimersByTimeAsync(12_500);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-turns-remain');
   });
 
+  // CodeRabbit on #2190: the source chat and the Project home are two places ChatGPT can put a draft back into. Three
+  // clears spent in the source chat must not leave the Project home's restored brief without its own.
+  it('clears a brief restored in the Project home even after three clears were spent in the source chat', async () => {
+    const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
+    const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
+    const request = '[[CLF-HANDOFF:9cY6SN6A7R4hDbXp7mNVCg]]\n\nChat On Steroids is compacting this conversation. Write the handoff as one reply.';
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+    const put = (text: string) => box.replaceChildren(...text.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    box.textContent = '';
+    expect(api.insertPrompt(brief, true)).toBe(true);
+    box.textContent = '';
+    expect(api.insertPrompt(request, true)).toBe(true);
+    put(request);
+    const link = sourceLink();
+    // The Project link is not on the page yet, so the entry keeps waiting in the source chat while ChatGPT puts the
+    // request back twice after the first clear: three clears in all, the whole budget.
+    const parent = link.parentNode as Node;
+    link.remove();
+    setTimeout(() => parent.appendChild(link), 1_000);
+    let clicked = false, restores = 2;
+    const restore = setInterval(() => { if (!clicked && restores > 0 && box.textContent === '') { restores--; put(request); } }, 100);
+    link.addEventListener('click', event => {
+      event.preventDefault(); clicked = true;
+      dom.reconfigure({ url: projectUrl });
+      put(brief);
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(61_000);
+    clearInterval(restore);
+    const result = await entered;
+    expect(failure.mock.calls).toEqual([]);
+    expect(result).toBe(true);
+    expect(box.textContent).toBe('');
+  });
+
+  // 2026-11-14 (Windows VM, second Compact & Resume in one Project, 2.1.53): ChatGPT put the handoff request the app had
+  // just sent back into the source chat's composer as a draft. The entry waits for an empty source editor before its one
+  // click, so it gave up after 60 s ("source-not-ready", nothing sent). A composer holding only the handoff request this
+  // app typed, unchanged, is the app's own text like a brief: emptied; anything a person changed or wrote stays.
   it.each([
-    ['missing', 'source-ready-timeout:last=source-not-ready'],
-    ['draft', 'source-ready-timeout:last=source-not-ready'],
+    ['the handoff request this app typed', 'own', true],
+    ['that request with a person\'s words added', 'edited', false],
+    ['a handoff request this app never typed', 'foreign', false]
+  ] as const)('before the click, empties a source composer that holds %s only when it is the app\'s own', async (_name, kind, cleared) => {
+    const typed = '[[CLF-HANDOFF:9cY6SN6A7R4hDbXp7mNVCg]]\n\nChat On Steroids is compacting this conversation. Write the handoff as one reply.';
+    document.execCommand = (command: string, _ui?: boolean, value?: string) => {
+      const selection = document.getSelection();
+      const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range) return false;
+      if (command === 'delete') { range.deleteContents(); return true; }
+      if (command !== 'insertHTML') return false;
+      range.deleteContents();
+      const template = document.createElement('template');
+      template.innerHTML = value || '';
+      range.insertNode(template.content);
+      return true;
+    };
+    const link = sourceLink();
+    box.textContent = '';
+    if (kind !== 'foreign') expect(api.insertPrompt(typed, true)).toBe(true);
+    const left = kind === 'edited' ? `${typed}\n\nAlso list the open pull requests.` : typed;
+    box.replaceChildren(...left.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    let clicks = 0;
+    link.addEventListener('click', event => {
+      event.preventDefault(); clicks++;
+      dom.reconfigure({ url: projectUrl });
+      box.textContent = '';
+    });
+    const failure = vi.fn();
+    const entered = api.enterProject(entry, undefined, failure);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(await entered).toBe(cleared);
+    expect(clicks).toBe(cleared ? 1 : 0);
+    if (!cleared) {
+      expect(failure).toHaveBeenCalledWith('source-ready-timeout:last=source-not-ready:draft=handoff-foreign:clears=0:chips=0');
+      expect(box.textContent?.length).toBeGreaterThan(0);
+    }
+  });
+
+  it.each([
+    ['missing', 'source-ready-timeout:last=source-not-ready:draft=no-editor:clears=0:chips=0'],
+    ['draft', 'source-ready-timeout:last=source-not-ready:draft=other:clears=0:chips=0'],
     ['cancelled', 'current-lost'],
     ['foreign-route', 'wrong-route-before-click']
   ])('never clicks an unready or retired source: %s', async (reason, expectedFailure) => {
@@ -1681,7 +943,7 @@ describe('one native Send and bounded acceptance observation', () => {
 });
 
 describe('Core app mention on app-owned sends (#861)', () => {
-  const mention = { path: 'app://asdk_app_TESTCORE123', name: 'Chat Marks Core' };
+  const mention = { path: 'app://asdk_app_TESTCORE123', name: 'Chat On Steroids Core' };
   beforeEach(() => {
     // The editor turns the pasted mention element into its own non-editable token.
     document.execCommand = (command, _ui, value) => {
@@ -1742,7 +1004,7 @@ describe('Core app mention on app-owned sends (#861)', () => {
     const row = document.querySelector('[data-message-author-role="user"]')!;
     const body = document.createElement('div'); body.className = 'whitespace-pre-wrap';
     const chip = document.createElement('span'); chip.setAttribute('data-prompt-link-href', mention.path);
-    chip.setAttribute('data-prompt-link-label', '$chat-marks-core'); chip.textContent = mention.name;
+    chip.setAttribute('data-prompt-link-label', '$chat-on-steroids-core'); chip.textContent = mention.name;
     body.append(text + ' ', chip); row.append(body);
   }
   it('adds the token at the end right before Send and recognizes the rendered message without it', async () => {
@@ -1757,7 +1019,7 @@ describe('Core app mention on app-owned sends (#861)', () => {
     const clicked = document.createElement('div'); clicked.innerHTML = atClick;
     const token = clicked.querySelector('[app-mention-path]')!;
     expect(token.getAttribute('app-mention-path')).toBe(mention.path);
-    expect(token.getAttribute('data-prompt-link-label')).toBe('$chat-marks-core');
+    expect(token.getAttribute('data-prompt-link-label')).toBe('$chat-on-steroids-core');
     expect(clicked.textContent!.trim().startsWith('Exact app prompt')).toBe(true);
     expect(api.messages().find(message => message.role === 'user')?.text).toBe('Exact app prompt');
   });
@@ -1939,156 +1201,6 @@ describe('why a Send ended without acceptance (#820)', () => {
 });
 
 describe('composer-owned controls and Send readiness', () => {
-  it('uses Project home Enviar beside microphone and voice, not the speech buttons', async () => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.removeAttribute('data-testid');
-    button.setAttribute('aria-label', 'Enviar');
-    button.setAttribute('type', 'button');
-    const controls = button.parentElement!;
-    const microphone = document.createElement('button');
-    microphone.setAttribute('aria-label', 'Ditar');
-    microphone.setAttribute('type', 'button');
-    microphone.dataset.testid = 'composer-speech-button';
-    const voice = document.createElement('button');
-    voice.setAttribute('aria-label', 'Voz');
-    voice.setAttribute('type', 'button');
-    controls.prepend(microphone, voice);
-    const unsafe = vi.fn();
-    microphone.addEventListener('click', unsafe);
-    voice.addEventListener('click', unsafe);
-    const clicked = vi.fn(() => { user('Exact app prompt'); box.replaceChildren(); });
-    button.addEventListener('click', clicked);
-    expect(api.sendButton()).toBe(button);
-    expect(await api.send()).toBe(true);
-    expect(clicked).toHaveBeenCalledTimes(1);
-    expect(unsafe).not.toHaveBeenCalled();
-  });
-
-  it.each([false, true])('captures the same privacy-bounded send evidence for Project=%s', async project => {
-    if (project) dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.setAttribute('aria-label', 'Enviar');
-    const voice = document.createElement('button');
-    voice.setAttribute('aria-label', 'Voz');
-    button.parentElement!.prepend(voice);
-    const received: Record<string, unknown>[] = [];
-    const form = box.closest('form')!;
-    button.addEventListener('click', () => { form.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true })); user('Exact app prompt'); });
-    expect(await api.send({ diagnostic: (value: Record<string, unknown>) => received.push(value) } as never)).toBe(true);
-    const before = received.find(row => row.stage === 'click-before')!;
-    const after = received.find(row => row.stage === 'click-after')!;
-    expect(before).toMatchObject({ project, editorLength: 16, expectedLength: 16, editorFocused: false,
-      formPresent: true, formSubmits: 0, sendEnabled: true });
-    expect(after).toMatchObject({ project, formSubmits: 1, result: 'returned' });
-    expect(after).toMatchObject({ clickAt: expect.any(Number), clickControl: {
-      label: 'Enviar', type: 'button', inForm: true } });
-    expect((before.candidates as Array<Record<string, unknown>>).some(row => row.label === 'Enviar' && row.enabled === true)).toBe(true);
-    expect(JSON.stringify(received)).not.toContain('Exact app prompt');
-  });
-
-  it('records denied pre-click authorization and proves no native click ran', async () => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.setAttribute('aria-label', 'Enviar');
-    const clicked = vi.fn(); button.addEventListener('click', clicked);
-    const received: Record<string, unknown>[] = [];
-    const accepted = await api.send({
-      beforeSend: async (_current: unknown, report: (stage: string, result: string) => void) => {
-        report('preclick-before', 'requested');
-        report('preclick-after', '409-or-error');
-        return false;
-      },
-      diagnostic: (value: Record<string, unknown>) => received.push(value)
-    } as never);
-    expect(accepted).toBe(false);
-    expect(received.map(item => item.stage)).toEqual([
-      'authorize-before', 'preclick-before', 'preclick-after', 'authorize-after', 'finish'
-    ]);
-    expect(received.find(item => item.stage === 'finish')).toMatchObject({
-      result: 'not-authorized', clickAt: null, clickControl: null
-    });
-    expect(clicked).not.toHaveBeenCalled();
-  });
-
-  it('retries an ignored Project home Enviar through its own form once after 22 seconds', async () => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.removeAttribute('data-testid');
-    button.setAttribute('aria-label', 'Enviar');
-    const form = box.closest('form')!;
-    const clicks = vi.fn();
-    button.addEventListener('click', clicks);
-    const submits = vi.fn(() => { user('Exact app prompt'); box.replaceChildren(); });
-    form.requestSubmit = submits;
-    const sent = api.send({ acceptanceTimeoutMs: 30000,
-      acceptUserReceipt: (() => true) as never, sentRequest: (() => null) as never } as never);
-    await vi.advanceTimersByTimeAsync(22001);
-    expect(await sent).toBe(true);
-    expect(clicks).toHaveBeenCalledTimes(1);
-    expect(submits).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(9000);
-    expect(submits).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not retry Project home when the first click has native request evidence', async () => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.removeAttribute('data-testid');
-    button.setAttribute('aria-label', 'Enviar');
-    const form = box.closest('form')!;
-    const submits = vi.fn(); form.requestSubmit = submits;
-    const sent = api.send({ acceptanceTimeoutMs: 30000,
-      acceptUserReceipt: (() => false) as never,
-      sentRequest: (() => ({ id: 'provider-request' })) as never } as never);
-    await vi.advanceTimersByTimeAsync(30001);
-    expect(submits).not.toHaveBeenCalled();
-    // The request could have been accepted despite its user row not mounting.
-    // No second attempt is authorized by a stale composer.
-    void sent;
-  });
-
-
-  it.each([
-    ['unidentified', 'project-send-missing'],
-    ['ambiguous', 'project-send-ambiguous'],
-    ['disabled', 'project-send-disabled']
-  ] as const)('reports a %s Project home Send without clicking voice or guessing', async (kind, reason) => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.removeAttribute('data-testid');
-    button.setAttribute('aria-label', kind === 'unidentified' ? 'Iniciar conversa' : 'Enviar');
-    const voice = document.createElement('button');
-    voice.setAttribute('aria-label', 'Voz');
-    voice.dataset.testid = 'composer-speech-button';
-    button.parentElement!.prepend(voice);
-    if (kind === 'ambiguous') {
-      const second = button.cloneNode(true);
-      button.parentElement!.append(second);
-    }
-    if (kind === 'disabled') button.setAttribute('aria-disabled', 'true');
-    const clicks = vi.fn();
-    document.querySelector('form')!.addEventListener('click', clicks);
-    const said: string[] = [];
-    const sending = api.send({ acceptanceTimeoutMs: 1000, explain: code => said.push(code) });
-    await vi.advanceTimersByTimeAsync(1200);
-    expect(await sending).toBe(false);
-    expect(said).toEqual([reason]);
-    expect(clicks).not.toHaveBeenCalled();
-    expect(box.textContent).toBe('Exact app prompt');
-  });
-
-  it('refuses a changed Project home draft after authorization with no Send click', async () => {
-    dom.reconfigure({ url: 'https://chatgpt.com/g/g-p-0123456789abcdef0123456789abcdef/project' });
-    button.removeAttribute('data-testid');
-    button.setAttribute('aria-label', 'Enviar');
-    const click = vi.fn();
-    button.addEventListener('click', click);
-    const said: string[] = [];
-    const sent = api.send({ explain: code => said.push(code), beforeSend: async () => {
-      box.textContent += ' Personal note';
-      return true;
-    } });
-    expect(await sent).toBe(false);
-    expect(said).toEqual(['draft-changed']);
-    expect(click).not.toHaveBeenCalled();
-    expect(box.textContent).toContain('Personal note');
-  });
-
   it.each(['allowed', 'revoked', 'replaced', 'deadline'])('authorizes only a ready Send and rechecks after authorization (%s)', async state => {
     button.disabled = true;
     let release!: (allowed: boolean) => void;
@@ -2233,6 +1345,33 @@ describe('native image readiness', () => {
     expect(await draft.clear()).toBe(true);
     expect(api.hasComposerAttachments()).toBe(false); draft.dispose();
   });
+
+  it('sends once when a PNG tile finishes by updating its filename text in place', async () => {
+    const input = upload();
+    input.accept = '';
+    const attachments = document.createElement('div');
+    attachments.setAttribute('data-composer-attachments', '');
+    attachments.innerHTML = '<span><span><span>Uploading</span><button type="button" aria-label="capture.png"></button></span><button type="button" aria-label="Quitar"></button></span>';
+    const filename = attachments.querySelector('span span span')!.firstChild!;
+    input.addEventListener('change', () => document.querySelector('form')!.append(attachments));
+    const file = new dom.window.File(['image bytes'], 'capture.png', { type: 'image/png' });
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    const delivery = api.uploadImages([], () => true, undefined, [file])
+      .then(ready => ready && api.send({ beforeSend: authorize }));
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(authorize).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+
+    filename.nodeValue = file.name;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    await expect(delivery).resolves.toBe(true);
+  });
+
   // #1942 (2026-10-30): in German the remove label is "<name> entfernen", the name first, so no file was
   // ever recognized and every message with an attachment hung until "upload not confirmed".
   it.each([['German', 'notes.zip entfernen'], ['no name in the label', 'Datei entfernen']])('accepts the two-button file tile whatever its remove label says (%s)', async (_case, removal) => {
@@ -2324,6 +1463,62 @@ describe('native image readiness', () => {
     const originals = files ? [new dom.window.File(['bytes'], image.name, { type: 'image/webp' })] : [];
     expect(await api.uploadImages(files ? [] : [image], () => true, undefined, originals)).toBe(true);
     expect(wrong).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { scenario: 'matching PNG', expected: true },
+    { scenario: 'different bytes', data: 'Yg==' },
+    { scenario: 'different name', name: 'other(20261119-233120).png' },
+    { scenario: 'extra attachment', extra: true },
+    { scenario: 'disabled Send', disabled: true },
+    { scenario: 'draft becomes stale during the read', stale: true },
+  ])('checks the original bytes before sending a timestamped attachment ($scenario)', async ({
+    name = 'image(20261119-233120).png', data = 'YQ==', extra = false, disabled = false, stale = false, expected = false
+  }) => {
+    const input = upload();
+    input.accept = '';
+    let current = true;
+    const stillCurrent = () => current;
+    const draft = api.captureComposerDraft('Exact app prompt', stillCurrent);
+    const recordAttachments = vi.spyOn(draft, 'attachments');
+    const originalRead = dom.window.FileReader.prototype.readAsDataURL;
+    const read = vi.spyOn(dom.window.FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader, file) {
+      originalRead.call(this, file);
+      if (stale) current = false;
+    });
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    button.disabled = disabled;
+    input.addEventListener('change', () => {
+      const area = document.createElement('div');
+      area.setAttribute('data-composer-attachments', '');
+      area.innerHTML = `<div role="button" aria-label="${name}"><img alt="${name}" src="data:image/png;base64,${data}"><button type="button" aria-label="Quitar ${name}"></button></div>`;
+      if (extra) area.insertAdjacentHTML('beforeend', '<button type="button" aria-label="Other attachment"></button>');
+      input.form!.append(area);
+    });
+    const file = new dom.window.File(['a'], 'image.png', { type: 'image/png' });
+    try {
+      const delivery = api.uploadImages([], stillCurrent, draft, [file])
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn();
+      void delivery.then(settled);
+
+      if (expected || stale) {
+        await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      } else {
+        await vi.advanceTimersByTimeAsync(600_000);
+      }
+      await expect(delivery).resolves.toBe(expected);
+      if (stale) expect(read).toHaveBeenCalledTimes(1);
+      if (disabled) expect(read).not.toHaveBeenCalled();
+      expect(recordAttachments).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    } finally {
+      draft.dispose();
+      read.mockRestore();
+    }
   });
   it.each(['duplicate', 'disabled', 'foreign'])('does not dispatch an upload with %s native ownership', async reason => {
     const input = upload(); const changed = vi.fn(); input.addEventListener('change', changed);

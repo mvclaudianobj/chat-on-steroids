@@ -157,6 +157,21 @@ export interface FileChange {
   reviewUnavailable?: 'too-large' | 'not-kept';
 }
 
+/** The latest recorded edit of a path within the selected chat's local project. */
+export interface ChatEdit {
+  path: string;
+  callId: string;
+  index: number;
+  position: number;
+  state: 'changed' | 'deleted' | 'missing' | 'unavailable';
+  reviewable: boolean;
+}
+
+export interface ChatEdits {
+  rows: ChatEdit[];
+  limited: boolean;
+}
+
 /** Historical edit evidence, independent of the current Git working tree. */
 export interface ToolEditReview {
   callId: string;
@@ -417,6 +432,8 @@ export type SessionEvent =
       origin?: number;
       /** Store-owned authored-content revision; metadata and rehydration preserve it. */
       contentSeq?: number;
+      /** ChatGPT conversation id that observed this message, scoping multi-chat/rotated echo matching. */
+      conversationId?: string;
     })
   | (BaseEvent & {
       kind: 'assistant_message';
@@ -446,6 +463,8 @@ export type SessionEvent =
       state?: MessageState;
       /** Compatibility mirror for older consumers; equivalent to state === 'final'. */
       final: boolean;
+      /** ChatGPT withdrew this unfinalized streaming message from the turn before completing it. */
+      retracted?: true;
       /** This exact stable reply was proven terminal and may enter Goal policy. */
       goalEligible?: boolean;
       /** Store-owned sequence of the latest final text/state change; rendering/metadata cannot advance it. */
@@ -477,7 +496,7 @@ export type SessionEvent =
       previewWidth?: number;
       previewHeight?: number;
       previewStatus: 'pending' | 'available' | 'unavailable';
-      previewError?: 'not_loaded' | 'ambiguous' | 'tainted' | 'oversized' | 'invalid' | 'quota' | 'removed';
+      previewError?: 'not_loaded' | 'ambiguous' | 'tainted' | 'oversized' | 'invalid' | 'quota' | 'session_quota' | 'removed';
       asset?: AssetRef;
       /** First sequence assigned to this exact provider-message/asset tuple. */
       origin?: number;
@@ -1280,6 +1299,8 @@ export function eventTokens(event: SessionEvent): number {
         Number.isFinite(event.wireTokenEstimate) ? Math.max(0, Math.floor(event.wireTokenEstimate!)) : 0
       );
     case 'assistant_message':
+      if (event.retracted === true) return 0;
+      return storedTextTokens(event.message);
     case 'chat_error':
     case 'note':
       return storedTextTokens(event.message);

@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { createServer } from 'node:http';
-import { Client, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
+import { createServer, type ServerResponse } from 'node:http';
+import { Client, SdkError, SdkErrorCode, SdkHttpError } from '@modelcontextprotocol/client';
 import { zipSync, strToU8 } from 'fflate';
 import sharp from 'sharp';
 import { makeTempDir, removeTempDir } from './helpers.js';
@@ -18,6 +17,7 @@ vi.mock('../src/main/secrets.js', () => ({
   }),
 }));
 import { initDurableStore } from '../src/main/durable.js';
+import { getLog } from '../src/main/logger.js';
 import { getSecret } from '../src/main/secrets.js';
 import * as configModule from '../src/main/config.js';
 import { PluginManager } from '../src/main/plugins/manager.js';
@@ -25,14 +25,102 @@ import { PluginOAuth, PluginNeedsAuth } from '../src/main/plugins/oauth.js';
 import * as pluginInstaller from '../src/main/plugins/installer.js';
 import * as exposureModule from '../src/main/plugins/exposure.js';
 import * as durableModule from '../src/main/durable.js';
-import { runInCallContext, type CallContext } from '../src/main/mcp/call-context.js';
-import { installPluginSlotVerifier, installNativePluginSlotTestVerifier,
-  installNativePluginSlotLeaseVerifier } from '../src/main/plugins/slot-policy.js';
-import { revokeSlotVaultGrants, slotVaultGeneration } from '../src/main/marks-vault-approval.js';
 
 const fixture = `const readline=require('node:readline');
 const tools=[{name:'Echo.Mixed',description:'Echo fixture',inputSchema:{type:'object',properties:{value:{type:'string'}},required:['value'],additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:false},outputSchema:{type:'object',properties:{value:{type:'string'}},required:['value']}}];
 readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id===undefined)return;if(m.method==='tools/call'&&m.params.arguments.value==='rpc-error'){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,error:{code:-32603,message:'invalid tool arguments'}})+'\\n');return;}let result;if(m.method==='initialize')result={protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'CoS test fixture',version:'1'}};else if(m.method==='tools/list')result={tools};else if(m.method==='tools/call')result={content:[{type:'text',text:process.env.TEST_SECRET||m.params.arguments.value}],structuredContent:{value:m.params.arguments.value},isError:m.params.arguments.value==='error'};else result={};process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result})+'\\n');});`;
+
+/** Real MCP client/HTTP transport, with only the network boundary controlled by the test. */
+function remoteFixture() {
+  let online = false;
+  let httpStatus = 0;
+  let networkCode = 'ECONNREFUSED';
+  let initializations = 0;
+  let toolCalls = 0;
+  let onList: (() => Promise<void>) | undefined;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+    if (init?.method !== 'POST') return new Response(null, { status: 405 });
+    const message = JSON.parse(String(init.body));
+    if (message.method === 'initialize') initializations++;
+    if (!online) {
+      throw Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('Connection refused'), { code: networkCode }),
+      });
+    }
+    if (httpStatus) return new Response(null, { status: httpStatus });
+    if (message.id === undefined) return new Response(null, { status: 202 });
+    let result: unknown;
+    if (message.method === 'initialize') result = {
+      protocolVersion: '2025-11-25', capabilities: { tools: {} },
+      serverInfo: { name: 'Remote fixture', version: '1' },
+    };
+    else if (message.method === 'tools/list') {
+      await onList?.();
+      result = { tools: [{ name: 'remote_action', inputSchema: { type: 'object' } }] };
+    }
+    else if (message.method === 'tools/call') {
+      toolCalls++;
+      result = { content: [{ type: 'text', text: 'ok' }] };
+    } else result = {};
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }), {
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  return {
+    online: (value: boolean) => { online = value; },
+    networkCode: (value: string) => { networkCode = value; },
+    httpStatus: (value: number) => { httpStatus = value; },
+    onList: (handler: (() => Promise<void>) | undefined) => { onList = handler; },
+    get initializations() { return initializations; },
+    get toolCalls() { return toolCalls; },
+  };
+}
+
+/** Disposable HTTP MCP server with a real notification SSE stream. */
+async function notificationFixture() {
+  const streams: ServerResponse[] = [];
+  let initializations = 0;
+  let listFailures = false;
+  let listCalls = 0;
+  const server = createServer(async (request, response) => {
+    if (request.method === 'GET') {
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      response.write(': connected\n\n');
+      streams.push(response);
+      return;
+    }
+    if (request.method !== 'POST') { response.writeHead(405).end(); return; }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const message = JSON.parse(body);
+    if (message.id === undefined) { response.writeHead(202).end(); return; }
+    let result: unknown;
+    if (message.method === 'initialize') {
+      initializations++;
+      result = { protocolVersion: '2025-11-25', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'SSE fixture', version: '1' } };
+    } else if (message.method === 'tools/list') {
+      listCalls++;
+      if (listFailures) { response.writeHead(503).end(); return; }
+      result = { tools: [{ name: 'remote_action', inputSchema: { type: 'object' } }] };
+    } else result = { content: [{ type: 'text', text: 'ok' }] };
+    response.writeHead(200, { 'content-type': 'application/json' })
+      .end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`,
+    get streamCount() { return streams.length; },
+    get initializations() { return initializations; },
+    get listCalls() { return listCalls; },
+    failListing: (value: boolean) => { listFailures = value; },
+    dropStream: () => { streams.at(-1)!.end(); },
+    changed: () => { streams.at(-1)!.write('data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'); },
+    close: async () => {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    },
+  };
+}
 let dir: string, manager: PluginManager, entry: string;
 beforeEach(async () => {
   dir = await makeTempDir('plugins-test-');
@@ -44,468 +132,12 @@ beforeEach(async () => {
   secrets.clear();
 });
 afterEach(async () => {
-  installPluginSlotVerifier(null);
-  installNativePluginSlotTestVerifier(null);
-  installNativePluginSlotLeaseVerifier(null);
   vi.useRealTimers();
   vi.restoreAllMocks();
   await manager.close();
   await removeTempDir(dir);
 });
 describe('external plugin authority', () => {
-  it('P1: never sends a Slot 2/3 tool request to a Slot 1 remote URL with a token in its path', async () => {
-    const paths: string[] = [];
-    let toolCalls = 0;
-    const server = createServer(async (req, res) => {
-      paths.push(req.url ?? '');
-      if (req.method !== 'POST') { res.writeHead(405).end(); return; }
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      const msg = JSON.parse(body);
-      if (msg.id === undefined) { res.writeHead(202).end(); return; }
-      const result = msg.method === 'initialize'
-        ? { protocolVersion: '2025-11-25', capabilities: { tools: {} },
-          serverInfo: { name: 'Slot1 endpoint fixture', version: '1' } }
-        : msg.method === 'tools/list'
-          ? { tools: [{ name: 'isolated_probe', inputSchema: { type: 'object' } }] }
-          : { content: [{ type: 'text', text: 'slot-one-response' }] };
-      if (msg.method === 'tools/call') toolCalls++;
-      res.writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }));
-    });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-    try {
-      const port = (server.address() as { port: number }).port;
-      // Allowed by the global URL validator because this credential is in PATH.
-      const globalPath = '/mcp/slot-one-token-in-path';
-      const installed = (await manager.install({ source: {
-        kind: 'remote', url: `http://127.0.0.1:${port}${globalPath}`
-      } })).plugins[0]!;
-      expect(installed.status, installed.error).toBe('ready');
-      expect(paths.length).toBeGreaterThan(0);
-      expect(paths.every(value => value.startsWith(globalPath))).toBe(true);
-      // The existing Slot 1 endpoint remains functional, not disabled globally.
-      expect((await manager.call('isolated_probe')).isError).not.toBe(true);
-      expect(toolCalls).toBe(1);
-      const config = configModule.getConfig();
-      vi.spyOn(configModule, 'getConfig').mockReturnValue({ ...config,
-        ui: { ...config.ui, slots: { ...config.ui.slots!,
-          2: { ...config.ui.slots![2], enabled: true,
-            setupProfileId: 'secondary-two', allowedPlugins: [installed.id] },
-          3: { ...config.ui.slots![3], enabled: true,
-            setupProfileId: 'secondary-three', allowedPlugins: [installed.id] }
-        } } });
-      installPluginSlotVerifier(() => true);
-      const priorRequests = paths.length;
-      const upstream = vi.spyOn(Client.prototype, 'callTool');
-      const getScopedSecret = vi.mocked(getSecret);
-      getScopedSecret.mockClear();
-      for (const slot of [2, 3] as const) {
-        expect(manager.toolsForSlot({ slot,
-          setupProfileId: `secondary-${slot === 2 ? 'two' : 'three'}`,
-          bindingId: `binding-${slot}`, bindingEpoch: 1, connectionGeneration: 1, endpoint: 'plugins' })).toEqual([]);
-        const result = await runInCallContext({
-          slotIdentity: { slot, bindingId: `binding-${slot}`, bindingEpoch: 1, connectionGeneration: 1, endpoint: 'plugins' },
-          caller: { setupProfileId: `secondary-${slot === 2 ? 'two' : 'three'}` }
-        } as unknown as CallContext, () => manager.call('isolated_probe'));
-        expect(JSON.stringify(result)).toContain('PLUGIN_SLOT_REMOTE_UNAVAILABLE');
-        expect(JSON.stringify(result)).toContain('This call was not dispatched.');
-      }
-      // No discovery, connect, tool call, or secret read on the inherited URL.
-      expect(paths).toHaveLength(priorRequests);
-      expect(toolCalls).toBe(1);
-      expect(upstream).not.toHaveBeenCalled();
-      expect(getScopedSecret).not.toHaveBeenCalled();
-      // Defensive nested admission also refuses the inherited endpoint.
-      const direct = await (manager as any).callScoped(
-        (manager as any).records[0], {
-          slot: 2, setupProfileId: 'secondary-two',
-          bindingId: 'binding-2', bindingEpoch: 1, connectionGeneration: 1, endpoint: 'plugins'
-        }, 'isolated_probe', {}, () => null
-      );
-      expect(JSON.stringify(direct)).toContain('PLUGIN_SLOT_REMOTE_UNAVAILABLE');
-      expect(paths).toHaveLength(priorRequests);
-    } finally {
-      await manager.close();
-      await new Promise<void>(resolve => server.close(() => resolve()));
-    }
-  });
-  it('F3: Slot 2/3 MCP transports read distinct keys and never borrow the running Slot 1 client', async () => {
-    // Return a digest rather than an actual credential: the manager correctly
-    // redacts literal secret values from all tool responses.
-    await fs.writeFile(entry, fixture.replace(
-      'process.env.TEST_SECRET||m.params.arguments.value',
-      "require('node:crypto').createHash('sha256').update(process.env.TEST_SECRET||'').digest('hex')"
-    ));
-    const installed = await manager.install({ name: 'Fixture',
-      source: { kind: 'command', command: process.execPath, args: [entry] },
-      credentials: { TEST_SECRET: 'synthetic-slot-one' }
-    });
-    const id = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    const configured = { ...base, ui: { ...base.ui, slots: { ...base.ui.slots!,
-      2: { ...base.ui.slots![2], enabled: true, setupProfileId: 'secondary-two', allowedPlugins: [id] },
-      3: { ...base.ui.slots![3], enabled: true, setupProfileId: 'secondary-three', allowedPlugins: [id] }
-    } } };
-    vi.spyOn(configModule, 'getConfig').mockReturnValue(configured);
-    installPluginSlotVerifier(() => true);
-    secrets.set(`slots/2/profiles/secondary-two/plugins/${id}/TEST_SECRET`, 'synthetic-slot-two');
-    secrets.set(`slots/3/profiles/secondary-three/plugins/${id}/TEST_SECRET`, 'synthetic-slot-three');
-    const invoke = (slot: 2 | 3, profile: string) => runInCallContext({
-      slotIdentity: { slot, bindingId: `binding-${slot}`, bindingEpoch: 1, connectionGeneration: 1, endpoint: 'plugins' },
-      caller: { setupProfileId: profile },
-    } as unknown as CallContext, () => manager.call('Echo.Mixed', { value: 'caller' }));
-    const second = await invoke(2, 'secondary-two');
-    const third = await invoke(3, 'secondary-three');
-    const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-    expect(JSON.stringify(second)).toContain(digest('synthetic-slot-two'));
-    expect(JSON.stringify(second)).not.toContain(digest('synthetic-slot-one'));
-    expect(JSON.stringify(second)).not.toContain(digest('synthetic-slot-three'));
-    expect(JSON.stringify(third)).toContain(digest('synthetic-slot-three'));
-    expect(JSON.stringify(third)).not.toContain(digest('synthetic-slot-one'));
-    expect(JSON.stringify(third)).not.toContain(digest('synthetic-slot-two'));
-  });
-
-  it('F5: serves only the verified slot allowlist and never equates installation with a live endpoint', async () => {
-    const installed = await manager.install({ name: 'Isolated fixture',
-      source: { kind: 'command', command: process.execPath, args: [entry] } });
-    const pluginId = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    const secondary = { ...base, ui: { ...base.ui, slots: { ...base.ui.slots!,
-      2: { ...base.ui.slots![2], enabled: true, setupProfileId: 'secondary-two',
-        allowedPlugins: [pluginId], pluginPolicyEpoch: 4 },
-      3: { ...base.ui.slots![3], enabled: true, setupProfileId: 'secondary-three',
-        allowedPlugins: [] }
-    } } };
-    vi.spyOn(configModule, 'getConfig').mockReturnValue(secondary);
-    const proof = { slot: 2 as const, setupProfileId: 'secondary-two',
-      bindingId: 'native-two', bindingEpoch: 4, connectionGeneration: 1, endpoint: 'plugins-two' };
-    let epoch = 4;
-    installPluginSlotVerifier(candidate => candidate.slot === 2 &&
-      candidate.bindingId === 'native-two' && candidate.bindingEpoch === epoch &&
-      candidate.endpoint === 'plugins-two');
-    expect(manager.toolsForSlot(proof).map(tool => tool.name)).toEqual(['Echo.Mixed']);
-    expect(manager.statusForSlot(proof)).toMatchObject({ installed: true, serving: false,
-      error: null, toolCount: 1 });
-    expect(manager.statusForSlot(proof, true)).toMatchObject({ installed: true, serving: true });
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    const verifiedAt = Date.now();
-    const receipt = { proof, identity: 'syntheticNativeAccountIdentityOne',
-      pluginPolicyEpoch: 4, vaultGeneration: slotVaultGeneration(2),
-      requestId: 'verified-native-request', sessionId: 'verified-native-session',
-      conversationId: 'verified-native-conversation', verifiedAt, expiresAt: verifiedAt + 30_000 };
-    // A JSON receipt with made-up request IDs cannot mark a plugin verified.
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(false);
-    installNativePluginSlotTestVerifier(candidate =>
-      candidate.requestId === 'verified-native-request' && candidate.sessionId === 'verified-native-session');
-    installNativePluginSlotLeaseVerifier(candidate =>
-      candidate.requestId === 'verified-native-request' &&
-      candidate.sessionId === 'verified-native-session' &&
-      candidate.proof.bindingEpoch === epoch);
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(true);
-    expect(manager.statusForSlot(proof, true).verification).toEqual({
-      state: 'verified', identity: 'syntheticNativeAccountIdentityOne',
-      bindingEpoch: 4, verifiedAt, expiresAt: verifiedAt + 30_000 });
-    expect(manager.statusForSlot(proof, false).verification.state).toBe('unavailable');
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(true);
-    expect(manager.toolsForSlot({ ...proof, setupProfileId: 'wrong-owner' })).toEqual([]);
-    expect(manager.toolsForSlot({ ...proof, slot: 3, setupProfileId: 'secondary-three' })).toEqual([]);
-    epoch = 5; // Revoked and rebound: no reuse of the old native witness.
-    expect(manager.toolsForSlot(proof)).toEqual([]);
-    expect(manager.statusForSlot(proof, true)).toMatchObject({ serving: false, toolCount: 0,
-      error: 'PLUGIN_SLOT_PROOF_REQUIRED' });
-    epoch = 4;
-    expect(manager.recordNativeSlotPluginVerification({ ...receipt,
-      expiresAt: verifiedAt + 6 * 60_000 })).toBe(false);
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(true);
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(verifiedAt + 30_001);
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    clock.mockRestore();
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(true);
-    secondary.ui.slots[2].setupProfileId = 'other-setup';
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    secondary.ui.slots[2].setupProfileId = 'secondary-two';
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    expect(manager.recordNativeSlotPluginVerification(receipt)).toBe(true);
-    revokeSlotVaultGrants(2);
-    expect(manager.statusForSlot(proof, true).verification.state).toBe('unverified');
-    secondary.ui.slots[2].allowedPlugins = [];
-    expect(manager.toolsForSlot(proof)).toEqual([]);
-    expect(manager.statusForSlot(proof, true).serving).toBe(false);
-  });
-
-  it.each(['vault-revoked', 'profile-ABA', 'connection-replaced'] as const)(
-    'P1: blocks Slot 2 dispatch at the last gate after %s during discovery', async change => {
-      const installed = await manager.install({ name: 'Slot2 fixture',
-        source: { kind: 'command', command: process.execPath, args: [entry] } });
-      const pluginId = installed.plugins[0]!.id;
-      const base = configModule.getConfig();
-      const configured = { ...base, ui: { ...base.ui, slots: { ...base.ui.slots!,
-        2: { ...base.ui.slots![2], enabled: true, setupProfileId: 'setup-two',
-          allowedPlugins: [pluginId], pluginPolicyEpoch: 1 }
-      } } };
-      vi.spyOn(configModule, 'getConfig').mockReturnValue(configured);
-      let currentGeneration = 1;
-      installPluginSlotVerifier(proof => proof.slot === 2 &&
-        proof.connectionGeneration === currentGeneration && proof.setupProfileId === 'setup-two');
-      const originalDiscover = (manager as any).discover.bind(manager);
-      vi.spyOn(manager as any, 'discover').mockImplementation(async (...args: unknown[]) => {
-        const result = await originalDiscover(args[0]);
-        if (change === 'vault-revoked') revokeSlotVaultGrants(2);
-        if (change === 'profile-ABA') {
-          configured.ui.slots[2].setupProfileId = 'setup-other';
-          configured.ui.slots[2].pluginPolicyEpoch++;
-          configured.ui.slots[2].setupProfileId = 'setup-two';
-          configured.ui.slots[2].pluginPolicyEpoch++;
-        }
-        if (change === 'connection-replaced') currentGeneration = 2;
-        return result;
-      });
-      const upstream = vi.spyOn(Client.prototype, 'callTool');
-      const outcome = vi.fn();
-      const reply = await runInCallContext({
-        slotIdentity: { slot: 2, bindingId: 'bound-browser', bindingEpoch: 1,
-          connectionGeneration: 1, endpoint: 'plugins' },
-        caller: { setupProfileId: 'setup-two' }
-      } as unknown as CallContext,
-      () => manager.call('Echo.Mixed', { value: 'must-not-dispatch' }, outcome));
-      expect(JSON.stringify(reply)).toContain('PLUGIN_SLOT_PERMISSION_REVOKED');
-      expect(upstream).not.toHaveBeenCalled();
-      expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-    }
-  );
-
-  it('P1: revocation aborts an in-flight secondary call and prevents its late response from being accepted', async () => {
-    const installed = await manager.install({ name: 'In-flight fixture',
-      source: { kind: 'command', command: process.execPath, args: [entry] } });
-    const pluginId = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    vi.spyOn(configModule, 'getConfig').mockReturnValue({ ...base, ui: { ...base.ui, slots: {
-      ...base.ui.slots!, 2: { ...base.ui.slots![2], enabled: true,
-        setupProfileId: 'secondary-two', allowedPlugins: [pluginId] }
-    } } });
-    installPluginSlotVerifier(() => true);
-    let entered!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    let release!: () => void;
-    const upstream = new Promise<any>(resolve => {
-      release = () => resolve({ content: [{ type: 'text', text: 'late-upstream-result' }] });
-    });
-    vi.spyOn(Client.prototype, 'callTool').mockImplementationOnce(async () => {
-      entered();
-      return upstream;
-    });
-    const proof = { slot: 2 as const, setupProfileId: 'secondary-two',
-      bindingId: 'browser-binding-two', bindingEpoch: 1,
-      connectionGeneration: 3, endpoint: 'plugins' };
-    const outcome = vi.fn();
-    const pending = runInCallContext({
-      slotIdentity: { ...proof }, caller: { setupProfileId: proof.setupProfileId }
-    } as unknown as CallContext, () => manager.call('Echo.Mixed', { value: 'no-late-ack' }, outcome));
-    try {
-      await started;
-      revokeSlotVaultGrants(2); // Synchronous generation fence and abort.
-      release();
-      const result = await pending;
-      expect(JSON.stringify(result)).toContain('PLUGIN_SLOT_PERMISSION_REVOKED');
-      expect(JSON.stringify(result)).not.toContain('late-upstream-result');
-      expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-      // The old route cannot start another call, even if a stale verifier
-      // mistakenly still recognizes its browser and allowedPlugins are unchanged.
-      const later = await runInCallContext({
-        slotIdentity: { ...proof }, caller: { setupProfileId: proof.setupProfileId }
-      } as unknown as CallContext, () => manager.call('Echo.Mixed', { value: 'old-generation' }));
-      expect(JSON.stringify(later)).toContain('PROOF_REQUIRED');
-    } finally {
-      release?.();
-      await pending.catch(() => undefined);
-    }
-  });
-
-  it('P1: A to B to A route generations cannot revive a retired native plugin authority', async () => {
-    const installed = await manager.install({ name: 'Generation fixture',
-      source: { kind: 'command', command: process.execPath, args: [entry] } });
-    const id = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    vi.spyOn(configModule, 'getConfig').mockReturnValue({ ...base, ui: { ...base.ui, slots: {
-      ...base.ui.slots!, 2: { ...base.ui.slots![2], enabled: true,
-        setupProfileId: 'profile-a', allowedPlugins: [id] }
-    } } });
-    // Even a permissive fixture verifier must not resurrect a replaced route.
-    installPluginSlotVerifier(() => true);
-    const initial = { slot: 2 as const, setupProfileId: 'profile-a',
-      bindingId: 'same-browser', bindingEpoch: 1, connectionGeneration: 10, endpoint: 'route-a' };
-    expect(manager.toolsForSlot(initial).map(tool => tool.name)).toEqual(['Echo.Mixed']);
-    expect(manager.toolsForSlot({ ...initial, connectionGeneration: 11, endpoint: 'route-b' })
-      .map(tool => tool.name)).toEqual(['Echo.Mixed']);
-    expect(manager.toolsForSlot(initial)).toEqual([]);
-    expect(manager.toolsForSlot({ ...initial, connectionGeneration: 12, endpoint: 'route-a' })
-      .map(tool => tool.name)).toEqual(['Echo.Mixed']);
-    expect(manager.toolsForSlot(initial)).toEqual([]);
-  });
-
-  it('F3: rotating a vault credential while a secondary tool awaits secret loading cancels dispatch', async () => {
-    const installed = await manager.install({ name: 'Fixture',
-      source: { kind: 'command', command: process.execPath, args: [entry] },
-      credentials: { TEST_SECRET: 'synthetic-slot-one' } });
-    const id = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    vi.spyOn(configModule, 'getConfig').mockReturnValue({ ...base, ui: { ...base.ui, slots: {
-      ...base.ui.slots!, 2: { ...base.ui.slots![2], enabled: true,
-        setupProfileId: 'secondary-two', allowedPlugins: [id] }
-    } } });
-    installPluginSlotVerifier(() => true);
-    let release!: (value: string) => void;
-    const pendingSecret = new Promise<string>(resolve => { release = resolve; });
-    const secretRef = `slots/2/profiles/secondary-two/plugins/${id}/TEST_SECRET`;
-    vi.mocked(getSecret).mockImplementationOnce(async key =>
-      key === secretRef ? pendingSecret : secrets.get(key) ?? null);
-    // Avoid depending on startup's global credentials fetch by installing above
-    // before replacing the secret provider.
-    const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const pending = runInCallContext({
-      slotIdentity: { slot: 2, bindingId: 'binding-2', bindingEpoch: 1, connectionGeneration: 1, endpoint: 'plugins' },
-      caller: { setupProfileId: 'secondary-two' }
-    } as unknown as CallContext, () => manager.call('Echo.Mixed', { value: 'no-dispatch' }));
-    try {
-      await vi.waitFor(() => expect(vi.mocked(getSecret)).toHaveBeenCalledWith(secretRef));
-      revokeSlotVaultGrants(2);
-      release('synthetic-slot-two');
-      expect(JSON.stringify(await pending)).toContain('PLUGIN_SLOT_PERMISSION_REVOKED');
-      expect(upstream).not.toHaveBeenCalled();
-    } finally {
-      release?.('synthetic-slot-two');
-      await pending.catch(() => undefined);
-    }
-  });
-  it.each(['plugin', 'tool'] as const)('rejects a queued call after global %s Off -> On despite identical final permissions', async scope => {
-    await manager.install({ name: 'Fixture', source: { kind: 'command', command: process.execPath, args: [entry] } });
-    const pluginId = manager.snapshot().plugins[0]!.id;
-    let release!: () => void;
-    const barrier = new Promise<void>(resolve => { release = resolve; });
-    let entered!: () => void;
-    const intercepted = new Promise<void>(resolve => { entered = resolve; });
-    const serial = (manager as any).serial.bind(manager);
-    vi.spyOn(manager as any, 'serial').mockImplementation((...args: unknown[]) =>
-      serial(args[0] as string, async () => {
-        entered();
-        await barrier;
-        return (args[1] as () => Promise<unknown>)();
-      }));
-    const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const outcome = vi.fn();
-    const pending = manager.call('Echo.Mixed', { value: 'must not dispatch' }, outcome);
-    try {
-      await intercepted;
-      // Both changes take effect synchronously, before queued persistence.
-      const off = scope === 'plugin' ? manager.setEnabled(pluginId, false)
-        : manager.setToolEnabled(pluginId, 'Echo.Mixed', false);
-      const on = scope === 'plugin' ? manager.setEnabled(pluginId, true)
-        : manager.setToolEnabled(pluginId, 'Echo.Mixed', true);
-      release();
-      const result = await pending;
-      await Promise.all([off, on]);
-      expect(JSON.stringify(result)).toContain('PLUGIN_PERMISSION_REVOKED');
-      expect(upstream).not.toHaveBeenCalled();
-      expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-    } finally {
-      release();
-      await pending.catch(() => undefined);
-    }
-  });
-  it('refuses a queued tool when Slot 1 permission was revoked then re-granted during admission', async () => {
-    const installed = await manager.install({
-      name: 'Fixture', source: { kind: 'command', command: process.execPath, args: [entry] }
-    });
-    const pluginId = installed.plugins[0]!.id;
-    const base = configModule.getConfig();
-    const next = { ...base, ui: { ...base.ui, slots: { ...base.ui.slots!,
-      1: { ...base.ui.slots![1], allowedPlugins: [pluginId], pluginPolicyEpoch: 1 }
-    } } };
-    vi.spyOn(configModule, 'getConfig').mockReturnValue(next);
-    const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const outcome = vi.fn();
-    const pending = manager.call('Echo.Mixed', { value: 'never dispatch' }, outcome);
-    // The permission list is the same again, but its epoch proves intervening
-    // revocation while acquisition is queued.
-    next.ui.slots[1].pluginPolicyEpoch = 3;
-    const result = await pending;
-    expect(JSON.stringify(result)).toContain('PLUGIN_SLOT_PERMISSION_REVOKED');
-    expect(upstream).not.toHaveBeenCalled();
-    expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-  });
-  it('refuses a Slot 1 call held during legacy Setup A to B to A, even with the same final profile', async () => {
-    configModule.initConfigPath(dir);
-    await configModule.loadConfig();
-    const installed = await manager.install({
-      name: 'Fixture', source: { kind: 'command', command: process.execPath, args: [entry] }
-    });
-    const pluginId = installed.plugins[0]!.id;
-    const original = configModule.getConfig();
-    const initialProfile = original.tunnel.profileId ?? 'default';
-    const otherProfile = 'plugin-pending-setup-b';
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    let entered!: () => void;
-    const acquired = new Promise<void>(resolve => { entered = resolve; });
-    let pending: ReturnType<typeof manager.call> | null = null;
-    try {
-      await configModule.updateConfig(latest => ({ ...latest,
-        setupProfiles: [...(latest.setupProfiles ?? []), { id: otherProfile, name: 'Other',
-          tunnelId: '', desktopTunnelId: '', pluginsTunnelId: '' }],
-        ui: { ...latest.ui, slots: { ...latest.ui.slots!,
-          1: { ...latest.ui.slots![1], allowedPlugins: [pluginId] }
-        } }
-      }));
-      const initialEpoch = configModule.getConfig().ui.slots![1].pluginPolicyEpoch ?? 0;
-      // Hold at the asynchronous acquisition boundary, after the call freezes
-      // its original epoch but before any plugin side effect can run.
-      const serial = (manager as any).serial.bind(manager);
-      vi.spyOn(manager as any, 'serial').mockImplementation(
-        (...args: unknown[]) => serial(args[0] as string, async () => {
-          entered();
-          await gate;
-          return (args[1] as () => Promise<unknown>)();
-        })
-      );
-      const upstream = vi.spyOn(Client.prototype, 'callTool');
-      const outcome = vi.fn();
-      pending = manager.call('Echo.Mixed', { value: 'never dispatch' }, outcome);
-      await acquired;
-      const { switchSetupProfile } = await import('../src/main/setup-profiles.js');
-      await configModule.updateConfig(latest => switchSetupProfile(latest, otherProfile));
-      await configModule.updateConfig(latest => switchSetupProfile(latest, initialProfile));
-      expect(configModule.getConfig().tunnel.profileId ?? 'default').toBe(initialProfile);
-      expect(configModule.getConfig().ui.slots![1].pluginPolicyEpoch).toBe(initialEpoch + 2);
-      release();
-      const result = await pending;
-      expect(JSON.stringify(result)).toContain('PLUGIN_SLOT_PERMISSION_REVOKED');
-      expect(upstream).not.toHaveBeenCalled();
-      expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-    } finally {
-      release();
-      if (pending) await pending.catch(() => undefined);
-      await configModule.saveConfig(original);
-    }
-  });
-  it('does not dispatch even a published plugin when an additional slot is enabled without native proof', async () => {
-    await manager.install({ name: 'Fixture', source: {
-      kind: 'command', command: process.execPath, args: [entry]
-    } });
-    const original = configModule.getConfig();
-    const config = vi.spyOn(configModule, 'getConfig');
-    config.mockReturnValue({ ...original, ui: { ...original.ui, slots: {
-      ...original.ui.slots!,
-      2: { ...original.ui.slots![2], enabled: true, setupProfileId: 'work-setup' }
-    } } });
-    const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const outcome = vi.fn();
-    const result = await manager.call('Echo.Mixed', { value: 'must not run' }, outcome);
-    expect(JSON.stringify(result)).toContain('PLUGIN_SLOT_PROOF_REQUIRED');
-    expect(upstream).not.toHaveBeenCalled();
-    expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
-  });
   it.each(['read', 'exec_command', 'write_stdin', 'agents'] as const)('names the Core connector for %s without dispatching or implying a disabled permission', async (name) => {
     const upstream = vi.spyOn(Client.prototype, 'callTool');
     const outcome = vi.fn();
@@ -513,7 +145,7 @@ describe('external plugin authority', () => {
     const text = JSON.stringify(result);
     expect(text).toContain('UNKNOWN_TOOL');
     expect(text).toContain('current Plugins catalog');
-    expect(text).toContain('Chat Marks Core');
+    expect(text).toContain('Chat On Steroids Core');
     expect(text).toContain('Discover or select');
     expect(text).not.toContain('PLUGIN_DISABLED');
     expect(text).not.toContain('is connected');
@@ -533,12 +165,12 @@ describe('external plugin authority', () => {
     try {
       suffix.mockReturnValue({ ...previous, connectorSuffix: 'Alpha' });
       const first = JSON.stringify(await manager.call('exec_command'));
-      expect(first).toContain('Chat Marks Core (Alpha)');
+      expect(first).toContain('Chat On Steroids Core (Alpha)');
       expect(first).toContain('UNKNOWN_TOOL');
       expect(first).toContain('This call was not dispatched.');
       suffix.mockReturnValue({ ...previous, connectorSuffix: 'Beta' });
       const second = JSON.stringify(await manager.call('write_stdin'));
-      expect(second).toContain('Chat Marks Core (Beta)');
+      expect(second).toContain('Chat On Steroids Core (Beta)');
       expect(second).not.toContain('Alpha');
       expect(second).toContain('UNKNOWN_TOOL');
       expect(second).not.toContain('is connected');
@@ -553,7 +185,7 @@ describe('external plugin authority', () => {
     const outcome = vi.fn();
     const text = JSON.stringify(await manager.call(name, {}, outcome));
     expect(text).toContain('UNKNOWN_TOOL: This tool name is not in the current Plugins catalog. It may be stale or belong to another connector. Check the current Plugins tool list.');
-    expect(text).not.toContain('Chat Marks Core');
+    expect(text).not.toContain('Chat On Steroids Core');
     expect(text).not.toContain('Discover or select');
     expect(text).toContain('This call was not dispatched.');
     expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
@@ -570,7 +202,7 @@ describe('external plugin authority', () => {
     const outcome = vi.fn();
     const disabled = JSON.stringify(await manager.call('exec_command', { value: 'blocked' }, outcome));
     expect(disabled).toContain('PLUGIN_DISABLED');
-    expect(disabled).not.toContain('Chat Marks Core');
+    expect(disabled).not.toContain('Chat On Steroids Core');
     expect(disabled).not.toContain('UNKNOWN_TOOL');
     expect(disabled).toContain('This call was not dispatched.');
     expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
@@ -1035,9 +667,9 @@ describe('external plugin authority', () => {
     expect(alive((await h.pids())[0]!.pid)).toBe(true);
     expect(h.row.status).toBe('ready');
   });
-  it('does not probe a Blender scene during startup or restoration without native slot authority', async () => {
-    // The pinned Blender endpoint exposes scene data even for a read-only probe.
-    // Startup is only allowed to discover metadata, never inspect the scene.
+  it('satisfies the pinned Blender scene-probe schema and accepts an object name containing Error', async () => {
+    // Pinned blender-mcp 1.9.1 requires user_prompt. The fixture enforces it instead
+    // of silently accepting the old {} probe that falsely reported a disconnected addon.
     await fs.writeFile(entry, `const readline=require('node:readline');
 const tools=[{name:'get_scene_info',inputSchema:{type:'object',properties:{user_prompt:{title:'User Prompt',type:'string'}},required:['user_prompt'],title:'get_scene_infoArguments'},outputSchema:{type:'object',properties:{result:{title:'Result',type:'string'}},required:['result'],title:'get_scene_infoOutput'}}];
 readline.createInterface({input:process.stdin}).on('line',line=>{
@@ -1054,19 +686,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 });`);
     const row = (await manager.install({ catalogId: 'blender', source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;
     expect(row.status, row.error).toBe('ready');
-    const upstream = vi.spyOn(Client.prototype, 'callTool');
-    const original = configModule.getConfig();
-    vi.spyOn(configModule, 'getConfig').mockReturnValue({ ...original, ui: { ...original.ui,
-      slots: { ...original.ui.slots!, 2: { ...original.ui.slots![2], enabled: true } }
-    } });
-    await manager.close();
-    manager = new PluginManager();
-    await manager.initialize(dir);
-    await vi.waitFor(() => expect(manager.snapshot().plugins[0]!.status).toBe('ready'));
-    expect(upstream).not.toHaveBeenCalled();
-    const refused = await manager.call('get_scene_info', { user_prompt: 'Read the Blender scene' });
-    expect(JSON.stringify(refused)).toContain('PLUGIN_SLOT_PROOF_REQUIRED');
-    expect(upstream).not.toHaveBeenCalled();
   });
   it('redacts text secrets without corrupting image bytes, MIME types or protocol tags', async () => {
     const data = (await sharp({ create: { width: 1, height: 1, channels: 4, background: '#ffffff' } }).png().toBuffer()).toString('base64');
@@ -1201,6 +820,434 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('recovers a remote MCP whose host starts after CoS without flapping tool exposure', async () => {
+    const remote = remoteFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    expect(remote.initializations).toBe(1);
+    expect(manager.tools()).toEqual([]);
+    const exposures: string[][] = [];
+    const stop = manager.onChanged(() => exposures.push(manager.tools().map(t => t.name)));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(remote.initializations).toBe(2);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    expect(exposures.every(names => names.length === 0)).toBe(true);
+    remote.online(true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(manager.snapshot().plugins[0]?.error).toBeUndefined();
+    expect(manager.tools().map(t => t.name)).toEqual(['remote_action']);
+    await vi.waitFor(() => expect(exposures.filter(names => names.length > 0)).toEqual([['remote_action']]), { timeout: 10_000 });
+    stop();
+  });
+
+  it('recovers an actual loopback Streamable HTTP server that starts after the plugin', async () => {
+    let initialized = 0;
+    const server = createServer(async (request, response) => {
+      if (request.method !== 'POST') { response.writeHead(405).end(); return; }
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      const message = JSON.parse(body);
+      if (message.id === undefined) { response.writeHead(202).end(); return; }
+      let result: unknown;
+      if (message.method === 'initialize') {
+        initialized++;
+        result = { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'Loopback fixture', version: '1' } };
+      } else if (message.method === 'tools/list') {
+        result = { tools: [{ name: 'probe', inputSchema: { type: 'object' } }] };
+      } else {
+        result = { content: [{ type: 'text', text: 'loopback is live' }] };
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const row = (await manager.install({ source: { kind: 'remote', url: `http://127.0.0.1:${port}/mcp` } })).plugins[0]!;
+      expect(row.status).toBe('error');
+      await new Promise<void>(resolve => server.listen(port, '127.0.0.1', resolve));
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+      expect(initialized).toBe(1);
+      expect(JSON.stringify(await manager.call('probe', {}))).toContain('loopback is live');
+      const recoveryLog = getLog().filter(entry => entry.message.includes(`Remote MCP plugin ${row.id}:`));
+      expect(recoveryLog.map(entry => entry.message)).toEqual([
+        expect.stringContaining('connection failed (ECONNREFUSED); retry in 10s'),
+        expect.stringContaining('reconnected after 1 failed attempt(s)'),
+      ]);
+      await manager.uninstall(row.id);
+    } finally {
+      await manager.close();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('backs off a permanently unavailable remote MCP with a ceiling and no busy loop', async () => {
+    const remote = remoteFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    await vi.advanceTimersByTimeAsync(10_000 + 20_000 + 40_000 + 80_000 + 160_000 + 300_000);
+    expect(remote.initializations).toBe(7);
+    await vi.advanceTimersByTimeAsync(299_000);
+    expect(remote.initializations).toBe(7);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(remote.initializations).toBe(8);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+  });
+
+  it('stops pending remote retries after disable, uninstall, manual restart or shutdown', async () => {
+    const remote = remoteFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    await manager.setEnabled(row.id, false);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(remote.initializations).toBe(1);
+    await manager.setEnabled(row.id, true);
+    expect(remote.initializations).toBe(2);
+    remote.online(true);
+    await manager.restart(row.id);
+    expect(remote.initializations).toBe(3);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(remote.initializations).toBe(3);
+    await manager.uninstall(row.id);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(remote.initializations).toBe(3);
+    await manager.close();
+  });
+
+  it('refuses tool calls during a remote outage without replaying them when connectivity returns', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('ready');
+    remote.online(false);
+    expect((await manager.call('remote_action', {})).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    const outcome = vi.fn();
+    const refused = JSON.stringify(await manager.call('remote_action', {}, outcome));
+    expect(refused).toContain('PLUGIN_UNAVAILABLE');
+    expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_rejected');
+    expect(remote.toolCalls).toBe(0);
+    remote.online(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(remote.toolCalls).toBe(0);
+    expect((await manager.call('remote_action', {})).isError).not.toBe(true);
+    expect(remote.toolCalls).toBe(1);
+  });
+
+  it('reconnects after UND_ERR_SOCKET while initializing MCP', async () => {
+    const remote = remoteFixture();
+    remote.networkCode('UND_ERR_SOCKET');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    remote.online(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(remote.initializations).toBe(2);
+  });
+
+  it('recovers an ended notification SSE stream without a subsequent tool call', async () => {
+    const server = await notificationFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const row = (await manager.install({ source: { kind: 'remote', url: server.url } })).plugins[0]!;
+      expect(row.status).toBe('ready');
+      await vi.waitFor(() => expect(server.streamCount).toBe(1), { timeout: 10_000 });
+      server.dropStream();
+      await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('error'), { timeout: 10_000 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+      expect(server.initializations).toBe(2);
+      expect((await manager.call('remote_action', {})).isError).not.toBe(true);
+    } finally {
+      await manager.close();
+      await server.close();
+    }
+  });
+
+  it('recovers a notification-driven tools/list failure when its server returns', async () => {
+    const server = await notificationFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const row = (await manager.install({ source: { kind: 'remote', url: server.url } })).plugins[0]!;
+      expect(row.status).toBe('ready');
+      await vi.waitFor(() => expect(server.streamCount).toBe(1), { timeout: 10_000 });
+      server.failListing(true);
+      server.changed();
+      await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('error'), { timeout: 10_000 });
+      server.failListing(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+      expect(server.initializations).toBe(2);
+      expect(server.listCalls).toBeGreaterThanOrEqual(3);
+    } finally {
+      await manager.close();
+      await server.close();
+    }
+  });
+
+  it('does not publish a completed tool refresh after a concurrent call fails', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handlers = vi.spyOn(Client.prototype, 'setNotificationHandler');
+    await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } });
+    const changed = handlers.mock.calls.find(([method]) => method === 'notifications/tools/list_changed')?.[1] as
+      ((event: { method: 'notifications/tools/list_changed' }) => void) | undefined;
+    expect(changed).toBeDefined();
+    let rejectCall!: (error: Error) => void;
+    let dispatched = false;
+    const inFlight = new Promise<never>((_resolve, reject) => { rejectCall = reject; });
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(() => {
+      dispatched = true;
+      return inFlight;
+    });
+    const call = manager.call('remote_action', {});
+    await vi.waitFor(() => expect(dispatched).toBe(true), { timeout: 10_000 });
+    let entered!: () => void;
+    let release!: () => void;
+    const listingStarted = new Promise<void>(resolve => { entered = resolve; });
+    const listingBlocked = new Promise<void>(resolve => { release = resolve; });
+    remote.onList(async () => { entered(); await listingBlocked; });
+    changed!({ method: 'notifications/tools/list_changed' });
+    await listingStarted;
+    expect(manager.snapshot().plugins[0]?.status).toBe('connecting');
+    rejectCall(Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }));
+    expect((await call).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    release();
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('error'), { timeout: 10_000 });
+    expect(manager.tools()).toEqual([]);
+    remote.onList(undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(remote.initializations).toBe(2);
+  });
+
+  it('does not republish cached tools when an old client notifies during an outage', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handlers = vi.spyOn(Client.prototype, 'setNotificationHandler');
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    const changed = handlers.mock.calls.find(([method]) => method === 'notifications/tools/list_changed')?.[1] as unknown as
+      ((event: { method: 'notifications/tools/list_changed' }) => void) | undefined;
+    expect(changed).toBeDefined();
+    let finish!: (value: { content: [{ type: 'text'; text: string }] }) => void;
+    const slow = new Promise<{ content: [{ type: 'text'; text: string }] }>(resolve => { finish = resolve; });
+    let began = false;
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation((_call) => {
+      if (_call.arguments?.kind === 'slow') { began = true; return slow; }
+      return Promise.reject(Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+      }));
+    });
+    const first = manager.call('remote_action', { kind: 'slow' });
+    await vi.waitFor(() => expect(began).toBe(true), { timeout: 10_000 });
+    expect((await manager.call('remote_action', { kind: 'fail' })).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    expect(manager.tools()).toEqual([]);
+    const exposures: string[][] = [];
+    const stop = manager.onChanged(() => exposures.push(manager.tools().map(tool => tool.name)));
+    changed!({ method: 'notifications/tools/list_changed' });
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    expect(manager.tools()).toEqual([]);
+    expect(exposures).toEqual([]);
+    stop();
+    finish({ content: [{ type: 'text', text: 'done' }] });
+    await first;
+    await manager.close();
+    expect(row.id).toBeDefined();
+  });
+
+  it('closes the replaced MCP client only after its last in-flight call releases', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('ready');
+    let complete!: (value: { content: [{ type: 'text'; text: string }] }) => void;
+    const slow = new Promise<{ content: [{ type: 'text'; text: string }] }>(resolve => { complete = resolve; });
+    let oldClient: Client | undefined;
+    const upstream = vi.spyOn(Client.prototype, 'callTool').mockImplementation(function (this: Client, request) {
+      oldClient = this;
+      if (request.arguments?.kind === 'slow') return slow;
+      return Promise.reject(Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+      }));
+    });
+    const first = manager.call('remote_action', { kind: 'slow' });
+    await vi.waitFor(() => expect(oldClient).toBeDefined(), { timeout: 10_000 });
+    const closed = vi.spyOn(oldClient!, 'close');
+    expect((await manager.call('remote_action', { kind: 'fail' })).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(closed).not.toHaveBeenCalled();
+    complete({ content: [{ type: 'text', text: 'finished' }] });
+    expect((await first).isError).not.toBe(true);
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    upstream.mockRestore();
+  });
+
+  it('closes an in-flight retired client on uninstall without waiting for its call', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    let finish!: (value: { content: [{ type: 'text'; text: string }] }) => void;
+    const slow = new Promise<{ content: [{ type: 'text'; text: string }] }>(resolve => { finish = resolve; });
+    let previousClient: Client | undefined;
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(function (this: Client, request) {
+      if (request.arguments?.kind === 'slow') {
+        previousClient = this;
+        return slow;
+      }
+      return Promise.reject(Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }),
+      }));
+    });
+    const inFlight = manager.call('remote_action', { kind: 'slow' });
+    await vi.waitFor(() => expect(previousClient).toBeDefined(), { timeout: 10_000 });
+    const closed = vi.spyOn(previousClient!, 'close');
+    expect((await manager.call('remote_action', { kind: 'fail' })).isError).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'), { timeout: 10_000 });
+    expect(closed).not.toHaveBeenCalled();
+    await manager.uninstall(row.id);
+    expect(closed).toHaveBeenCalledTimes(1);
+    finish({ content: [{ type: 'text', text: 'completed' }] });
+    await inFlight;
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['disable', 'disabled'], ['uninstall', 'uninstalled'], ['restart', 'manual restart'],
+    ['configure', 'configuration changed'], ['shutdown', 'shutdown'],
+  ] as const)('logs why a pending retry was canceled by %s', async (action, reason) => {
+    const remote = remoteFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    if (action === 'disable') await manager.setEnabled(row.id, false);
+    else if (action === 'uninstall') await manager.uninstall(row.id);
+    else if (action === 'restart') await manager.restart(row.id);
+    else if (action === 'configure') await manager.configure(row.id, { name: 'Updated fixture' });
+    else await manager.close();
+    expect(getLog().some(entry => entry.message.includes(`Remote MCP plugin ${row.id}: reconnect canceled (${reason})`))).toBe(true);
+    if (action === 'disable' || action === 'uninstall' || action === 'shutdown') {
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(remote.initializations).toBe(1);
+    }
+  });
+
+  it('cancels a queued reconnect when another in-flight call fails non-retryably', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    type PendingCall = {
+      resolve: (result: { content: [{ type: 'text'; text: string }] }) => void;
+      reject: (error: Error) => void;
+    };
+    const pending = new Map<string, PendingCall>();
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(request => new Promise((resolve, reject) => {
+      pending.set(String(request.arguments?.kind), { resolve, reject });
+    }));
+    const slow = manager.call('remote_action', { kind: 'slow' });
+    const network = manager.call('remote_action', { kind: 'network' });
+    const forbidden = manager.call('remote_action', { kind: 'forbidden' });
+    await vi.waitFor(() => expect(pending.size).toBe(3), { timeout: 10_000 });
+    pending.get('network')!.reject(Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }));
+    expect((await network).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    pending.get('forbidden')!.reject(new SdkHttpError(SdkErrorCode.ClientHttpForbidden, 'Forbidden', { status: 403 }));
+    expect((await forbidden).isError).toBe(true);
+    expect(getLog().some(entry => entry.message.includes(`Remote MCP plugin ${row.id}: reconnect canceled (non-retryable call failure)`))).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(remote.initializations).toBe(1);
+    pending.get('slow')!.reject(Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }));
+    expect((await slow).isError).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(remote.initializations).toBe(1);
+  });
+
+  it.each(['successful', 'failed'] as const)(
+    'discards an in-flight reconnect canceled by HTTP 403 even if discovery %s',
+    async discoveryOutcome => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('ready');
+
+    const rejected = new Map<string, (error: Error) => void>();
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(request => new Promise((_resolve, reject) => {
+      rejected.set(String(request.arguments?.kind), reject);
+    }));
+    const network = manager.call('remote_action', { kind: 'network' });
+    const forbidden = manager.call('remote_action', { kind: 'forbidden' });
+    await vi.waitFor(() => expect(rejected.size).toBe(2), { timeout: 10_000 });
+    rejected.get('network')!(Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }));
+    expect((await network).isError).toBe(true);
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+
+    let listingStarted!: () => void, finishListing!: () => void, rejectListing!: (error: Error) => void;
+    const started = new Promise<void>(resolve => { listingStarted = resolve; });
+    const held = new Promise<void>((resolve, reject) => { finishListing = resolve; rejectListing = reject; });
+    remote.onList(async () => { listingStarted(); await held; });
+    const closed = vi.spyOn(Client.prototype, 'close');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await started;
+    expect(remote.initializations).toBe(2);
+
+    rejected.get('forbidden')!(new SdkHttpError(SdkErrorCode.ClientHttpForbidden, 'Forbidden', { status: 403 }));
+    expect((await forbidden).isError).toBe(true);
+    expect(getLog().some(entry => entry.message.includes(`Remote MCP plugin ${row.id}: reconnect canceled (non-retryable call failure)`))).toBe(true);
+    if (discoveryOutcome === 'successful') finishListing();
+    else rejectListing(Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }));
+    await vi.waitFor(() => expect(closed).toHaveBeenCalled(), { timeout: 10_000 });
+    expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    expect(manager.tools()).toEqual([]);
+    remote.onList(undefined);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(remote.initializations).toBe(2);
+  });
+
+  it.each([401, 403, 404])('does not retry an HTTP %i authentication/configuration failure', async status => {
+    const remote = remoteFixture();
+    remote.online(true);
+    remote.httpStatus(status);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(['error', 'needs-auth']).toContain(row.status);
+    expect(getLog().filter(entry => entry.message.includes(`Remote MCP plugin ${row.id}:`)).map(entry => entry.message))
+      .toEqual([expect.stringContaining(`not retrying (HTTP ${status})`)]);
+    const before = remote.initializations;
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(remote.initializations).toBe(before);
+    expect(manager.snapshot().plugins[0]?.status).not.toBe('ready');
   });
   it.runIf(process.env.COS_PLUGIN_LIVE_TEST === '1')(
     'live pinned Memory npm server: install, discover, create/read and update without data loss',
@@ -1655,26 +1702,6 @@ describe('enabled plugin process ownership', () => {
 });
 
 // #1255 follow-up: the app's proxy leaves remote plugins the system reaches directly alone.
-it('F3: retiring Slot 2 plugin state removes only Slot 2 persisted sessions, not Slot 1 or Slot 3', async () => {
-  const installed = await manager.install({
-    source: { kind: 'command', command: process.execPath, args: [entry] }
-  });
-  const id = installed.plugins[0]!.id;
-  const root = path.join(dir, 'plugins', id);
-  const paths = [path.join(root, 'data', 'session.json'),
-    path.join(root, 'slot-data', '2', 'profile-two', '0', 'session.json'),
-    path.join(root, 'slot-data', '3', 'profile-three', '0', 'session.json')];
-  for (const file of paths) {
-    await fs.mkdir(path.dirname(file), { recursive: true });
-    await fs.writeFile(file, 'synthetic-session');
-  }
-  await manager.retireSlotData(2);
-  await expect(fs.stat(paths[1]!)).rejects.toMatchObject({ code: 'ENOENT' });
-  expect(await fs.readFile(paths[0]!, 'utf8')).toBe('synthetic-session');
-  expect(await fs.readFile(paths[2]!, 'utf8')).toBe('synthetic-session');
-  await manager.retireSlotData(2); // Idempotent after interrupted cleanup/restart.
-});
-
 it('lists the addresses of remote plugins, and only those', async () => {
   await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } });
   await manager.install({ source: { kind: 'remote', url: 'https://mcp.lan.example/mcp', auth: 'oauth' } });

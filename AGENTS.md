@@ -196,7 +196,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Roots | None. | Root-requiring capabilities cannot be published usefully until a root is approved. |
 | Tool capabilities | Current `defaultConfig()` starts all Core capability flags on; read-only off. | Omitted legacy flags use conservative `DEFAULT_CAPABILITIES`. Malformed existing config is conservative recovery, not fresh consent. A `ui` preference holding a value this version does not know (a newer app's choice, e.g. Firefox before 2.1.38) is dropped alone and uses its default; the original file is still kept as `config.json.unreadable-*`. |
 | Recording | Always on; history is kept until a chat is deleted. | Config load normalizes the legacy `sessions.record`/`retainDays` to `true`/`0` (`config.ts`); `pruneSessions` is a no-op. Only an explicit chat delete or confirmed image-storage cleanup removes history. |
-| Context / compaction | Unknown model window defaults to 400,000; advisory/auto 240,000 (60%); limit 320,000 (advisory × 4/3). | Estimated local units. Exact app defaults migrate without raising a lower threshold. Model-specific windows are not currently observed by the catalog. Automatic execution additionally requires live work, current ownership and eligible model/role. |
+| Context / compaction | Advisory 400,000; limit rounded from advisory × 4/3; auto-compaction on at advisory. | Estimated local units. Automatic execution additionally requires live work, current ownership and eligible model/role. |
 | Multi-agent | On, 2 simultaneous slot-holding workers **per family**, configured hard max 8; global worker admission cap Off (`0`, configurable through 64). | Legacy absent enabled/allow-unattributed fields remain false; an absent global cap remains Off. Existing choices stay exact. |
 | Automatic worker worktrees | Off. | `multiAgent.autoWorktrees` requires explicit opt-in on fresh and migrated configs. Existing isolated worker leases retain their own workspace when the setting is disabled. |
 | Wait for sub-agents | Off. | When on, a Goal/Loop chat's next automatic step waits for the workers that exact chat started. A chat with no run, or a run with no workers, waits either way. See §16. |
@@ -206,7 +206,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Archive worker chats | Off (`multiAgent.archiveWorkerChats`). | #1460, #1701. A worker chat queues 2 min after its worker reports done (`onWorkerFinished`, from `publishFinish`; `dueAt`), and every chat the broker retires for good queues at once (`onWorkerChatsRetired`: an ended run, Clear workers retiring parked histories, or a parked history expiring after 7 days), in `worker-archive.ts` (`state/worker-archive.json`, which also remembers the chats it archived). A wake for such a chat is held in the bridge's `onReviveRequest` (`readyForWake`): a not-yet-started archive is dropped; an archived (or being-archived) chat gets an unarchive job first, handed out before archives as `{ conversationId: null, unarchive }` (an old extension reads nothing), retried from 15 s, and the wake is queued on `onWorkerChatReady` (unarchived, given up, or 90 s at most). Unarchiving ignores the setting. The extension's alarm pass takes one via `POST /worker-archive/next` (leased 2 min), asks any registered ChatGPT page (`clf-archive-chat`) to `PATCH /backend-api/conversation/<id>` `{ is_archived: true }` with the signed-in account, and reports `archived`/`unarchived`/`failed`/`deferred` to `POST /worker-archive/result`. `deferred` (no page) costs no attempt; failures back off from 5 min, 6 attempts or a week at most. ChatGPT's own reversible archive: nothing is deleted. Temporary Chats were rejected: tools work there, but a reload loses the conversation (2026-10-14). |
 | Recover ordinary/agent tabs | Off. | Goal/Loop can independently justify recovery; history alone cannot. |
 | Automatic Continue | On. | Unfinished-response recovery also serves enabled Goal/Loop. This switch controls ordinary chats; explicit Off survives and malformed config disables it. See §14. |
-| Continue prompt | Built-in phrases (`ui.customContinue` unset). | Settings › Agents & automation. The person's text (trimmed, at most 500 characters, `CUSTOM_CONTINUE_MAX_CHARS`) replaces only the Continue phrase of a silence-recovery Continue (`recoveryMessage({ custom })`, frozen in the outbox row when it is filed); the notice to check existing work and the optional playful aside stay. Empty, too long or damaged reads as unset. Fresh-turn rotation keeps `rotationMessage()`, which `goal.ts` recognises by its text. |
+| Continue prompt | Built-in phrases (`ui.customContinue` unset). | Settings › Goal & Loop. The person's text (trimmed, at most 500 characters, `CUSTOM_CONTINUE_MAX_CHARS`) replaces only the Continue phrase of a silence-recovery Continue (`recoveryMessage({ custom })`, frozen in the outbox row when it is filed); the notice to check existing work and the optional playful aside stay. Empty, too long or damaged reads as unset. Fresh-turn rotation keeps `rotationMessage()`, which `goal.ts` recognises by its text. |
 | Goal / Loop | Off, preferred mode Goal. Both decision backends default to ChatGPT, helper `gpt-6` High (`DEFAULT_HELPER_CHAT_MODEL`, which High runs on its thinking lane); a config holding a superseded helper (`SUPERSEDED_HELPER_CHAT_MODELS`: `gpt-5.6-sol`, `gpt-6-thinking`) adopts it on load. | API uses the configured OpenRouter/custom endpoint and stored model. These defaults are not account-availability proof. |
 | Ordinary new-chat model | Automatic: no persisted model or reasoning override. | Optional `ui.defaultChatModel` / `ui.defaultChatReasoning` apply only to a fresh ordinary chat before it has a conversation selection. A recorded conversation or accepted opening input wins. Worker and Goal/Loop/Plan defaults remain separate. |
 | Desktop | Windows on; macOS retains its off default and separate native OS consent; Linux supports extension browser control. | Existing screen/control grants also govern browser tools; unsupported native clipboard remains masked. No new per-tab permission dialog. |
@@ -217,7 +217,7 @@ define the tool/config/wire contract. README and worklogs are secondary and can 
 | Phone notifications | Off (`ui.phonePush`, missing means off). | ntfy (`phone-push.ts`, Settings → General → Phone notifications). Three kinds: needs you (the Session finish and stuck/approval notifiers), failures (tunnel loss), finished (the turn notifier hands every completed top-level chat over with `workedMs` from the turn's `turn_start` event, whether or not the window is focused). The phone keeps its own rules: kind switches, finished only after `finishedAfterMinutes` (null never, 0 always; an unknown length counts as long), quiet hours (local, may wrap midnight), away = `powerMonitor.getSystemIdleState(180)` is idle/locked/unknown, at most once per chat and kind in 2 min and 20 an hour; a message that did not arrive does not count. JSON publish to the server root (UTF-8 safe), optional Bearer token from secure storage (`ntfyToken`, IPC `phonePush:token`, `AppState.hasPhonePushToken`). By default a message only says what happened; `includeDetails` adds the chat's name, the answer's start and a `click` link to the ChatGPT chat. One `phone push:` log line per decision, never the message. `phonePush:test` sends now regardless of the rules. |
 | Telegram (#1934) | Off: no token, no link. | A second phone destination beside ntfy, under the same rules and limits (`ui.phonePush.ntfy`, missing means on, turns ntfy alone off; its topic and server are checked only while it is on). `telegram.ts` (bot), `telegram-status.ts` (`/status`), `telegram-app.ts` (wiring). The person's own @BotFather token is in secure storage (`telegramBotToken`, IPC `telegram:connect`), never in `AppState`, a log line or a settings backup; Telegram's address carries it, so a network error quoting the address has it replaced by `<token>`. `connect` checks it with `getMe`, skips earlier updates, and shows an 8-character code for 10 minutes; `/start <code>` from a private chat links exactly that account (durable store `telegram-link`: user id, chat id, names). Linked: long polling (`getUpdates`, 50 s, outgoing only); messages and buttons from any other account are ignored and logged once a minute; commands older than 2 min (sent while the app was closed) are not answered; `/status` (counts, or with `includeDetails` up to eight named chats) and `/help` (also `/start`); anything else gets the command list. A needs-you message for a waiting approval card carries **Deny** only (never Allow: its own security review first); pressing it calls `requestApprovalAnswer(…, 'deny')` for exactly that card, answers "Already answered." when it is gone, and marks the message. 401/404 from Telegram stops the bot (`token-refused`); 409 (another app polls the bot) shows `conflict` and retries every minute. Unlink (`telegram:disconnect`) forgets the link and the token. `AppState.telegram` carries state, bot and account names and the pairing code. No desktop-question button: that question shows only while someone is at the computer and declines itself after 60 s. **Phase 2 (2026-10-31):** each notification about a chat is remembered with Telegram's message id (500 at most), so a reply acts on that chat. `/stop` (the app's Stop on its running or held turn, `stopSessionTurn`), `/pause` (Goal/Loop off, keeping which; the chat is saved in durable `telegram-paused` first) and `/resume` (back on, only for a chat paused from Telegram and still off) act on the replied-to chat, or else on the only chat they can mean (`telegramTargets`, own chats only): none or several get a sentence and nothing happens. A worker or helper chat is never a target and never gets a reply, also when its notification is replied to (`act` and `steer` look the chat up again); a held turn (`sessionHoldsTurn`: the stored open turn and the live recorder agree) counts as running for a bare `/stop`, a stored open turn alone never does. `/pause` means the running Goal/Loop chats first; its marker is kept only if the switch really went off, and any other control that turns the switch on (`onSessionAutomationChange`, `noteAutomationChanged`) ends it. Connecting a new token forgets the old bot's remembered notices. A settings import that turns `ui.phonePush.telegramSteer` on is listed as wider access; the form leaves an absent `telegramSteer` absent until the switch is touched, and shows it as saved after a refused save. Any other reply to a notification goes through `telegram-steer.ts` as the person's message (`sendDesktopInput`, mode by `ui.followUp` while the chat works), only with `ui.phonePush.telegramSteer` on (missing: off; a message can make ChatGPT run tools here), never to a worker or helper chat; its words never reach the log. A reply to an unknown or forgotten message does nothing and says so. |
 | Sounds (#1802) | Off (`ui.sounds`, missing means off). | Settings → General → Chats → Play sounds. `main/sound-cues.ts` decides at the same three points that hand events to the phone (needs you, failed, finished): finished only while the window is not focused, nothing during phone notifications' quiet hours while those are on, at most once per chat and kind in 2 min. It sends `sound:cue` (`SoundCue` in `shared/sound-cues.ts`) to the window, which plays a short Web Audio tone (`renderer/sound-cues.ts`, no audio files); with no window (tray only) nothing plays. One `sound:` log line per decision except when off. Turning the setting on plays the finished sound once as a preview. |
-| Fresh turns for long work | Every 30 minutes (`ui.rotateTurnMinutes`: 0 off, 20/30/45/60; missing or malformed means 30). | #1402. Measured: turns up to ~35 minutes ended cleanly, 37–64 minutes almost always broke; Stop + "continue" by hand never did. `turn-rotation.ts` `considerTurnRotation` runs on each attributed tool call (`noteCallAttribution`, after its `grantActivity`) for the chat's exact running turn. Once that turn's own `turn_start` is `rotateTurnMinutes` old, `input.ts` `fileRotationInput` files one `purpose: 'rotation'` direct-turn message (`rotationMessage()`, Core mention kept) into exactly that turn. The native send makes ChatGPT end the turn as interrupted and continue in a fresh one; the call in flight keeps its result. It must go in while that call still waits for its answer (#1662, measured 2026-10-18: 6/6 clean while a call ran; sent in the gap after a result ChatGPT sometimes queued it behind the reply, and a Stop during a call made the model run it again). So the kernel opens `rotation-hold.ts` `openCallHold` around recording an attributed call, rotation is considered only while `callHoldOpen`, and the bridge's `awaitRotationDelivery` holds the call's answer until the row is sent or settled; a row still unauthorized after 15 s is withdrawn (`withdrawUnsentRotation`, cancelled without an error) and the call answers. The page never stops a turn for it: offered no Send (ChatGPT shows only Stop at that moment), it sends nothing and reports `desktop_input` `fail` with `error` = `input.ts` `ROTATION_DECLINED` word for word and `detail: 'no-send'`; `failBrowserInput` cancels the row with that error, `rotationDelivery` answers `declined`, the held call answers at once, and `noteRotationDeclined` lets a tool result a minute later try again without spending one of the turn's two filings (at most six declines per turn; measured 2026-10-20 on Loop chats, where every continue fell on a Stop moment). Never for Pro, worker or helper chats, and never at the result of a Goal/Loop hold tool (`GOAL_HOLD_TOOLS`: `session_finish`, `keep_astra_on_forever`), which is Loop's next instruction. Goal and Loop chats rotate like any other (2.1.43): the rotated turn ends without a final answer, so no Goal/Loop decision is filed for it, and its continue is recorded with empty `authoredText`, which the Goal helper's transcript leaves out; never for a blocked chat, beside another pending message, or into a different turn. One per turn: a refused filing retries after 1 minute, one the page did not take after 5. A rotation row is not `manualInput`: a page that cannot take it during the turn drops it rather than keeping it for after the turn, and the timeline raises no delivery notice for it. A message of the user's own cancels a rotation that was never handed out. |
+| Fresh turns for long work | Every 30 minutes (`ui.rotateTurnMinutes`: 0 off, 20/30/45/60; missing or malformed means 30). | #1402. Measured: turns up to ~35 minutes ended cleanly, 37–64 minutes almost always broke; Stop + "continue" by hand never did. `turn-rotation.ts` `considerTurnRotation` runs on each attributed tool call (`noteCallAttribution`, after its `grantActivity`) for the chat's exact running turn. Once that turn's own `turn_start` is `rotateTurnMinutes` old, `input.ts` `fileRotationInput` files one `purpose: 'rotation'` direct-turn message (`rotationMessage()`, Core mention kept) into exactly that turn. The native send makes ChatGPT end the turn as interrupted and continue in a fresh one; the call in flight keeps its result. It must go in while that call still waits for its answer (#1662, measured 2026-10-18: 6/6 clean while a call ran; sent in the gap after a result ChatGPT sometimes queued it behind the reply, and a Stop during a call made the model run it again). So the kernel opens `rotation-hold.ts` `openCallHold` around recording an attributed call, rotation is considered only while `callHoldOpen`, and the bridge's `awaitRotationDelivery` holds the call's answer until the row is sent or settled; a row still unauthorized after 15 s is withdrawn (`withdrawUnsentRotation`, cancelled without an error) and the call answers. The page never stops a turn for it: offered no Send (ChatGPT shows only Stop at that moment), it sends nothing and reports `desktop_input` `fail` with `error` = `input.ts` `ROTATION_DECLINED` word for word and `detail: 'no-send'`; `failBrowserInput` cancels the row with that error, `rotationDelivery` answers `declined`, the held call answers at once, and `noteRotationDeclined` lets a tool result a minute later try again without spending one of the turn's two filings (at most six declines per turn; measured 2026-10-20 on Loop chats, where every continue fell on a Stop moment). Never for Pro, worker or helper chats, and never at the result of a Goal/Loop hold tool (`GOAL_HOLD_TOOLS`: `session_finish`, `keep_astra_on_forever`), which is Loop's next instruction. Goal and Loop chats rotate like any other (2.1.43): the rotated turn ends without a final answer, so no Goal/Loop decision is filed for it, and its continue is recorded with empty `authoredText`, which the Goal helper's transcript leaves out; never for a blocked chat, beside another pending message, or into a different turn. One per turn: a refused filing retries after 1 minute, one the page did not take after 5. Both rotation filings (`fileRotationInput`, `fileRotationContinueAfterStop`) also note their text with `noteAutomaticReply`, so the recorder marks the returning message `automatic` and the timeline never shows the app's own prompt as a person's steer (#2187, 2026-11-14). A rotation row is not `manualInput`: a page that cannot take it during the turn drops it rather than keeping it for after the turn, and the timeline raises no delivery notice for it. A message of the user's own cancels a rotation that was never handed out. |
 | Stop fallback for fresh turns | On since 2.1.49 (`ui.rotateStopFallback`; disabled while fresh turns are off). Earlier configs are turned on once (`adoptStopFallback`, marked `ui.rotateStopFallbackAdopted`), because every earlier save wrote the old default; a later off stays off. | Where ChatGPT shows only Stop at a tool result it offers no Send for the continue (`ROTATION_DECLINED`, `no-send`). After `STOP_FALLBACK_AFTER_DECLINES` (2) such declines in one turn and the usual minute, the next held result takes the fallback instead of a third continue (`stopFallbackDue`/`noteStopFallback`, once per turn): `rotation-fence.ts` arms a fence (the kernel refuses that chat's calls with `ROTATION_FENCE_REFUSAL`, nothing runs, so a Stop landing mid-call cannot repeat a call, #1662), and 500 ms later `stopSessionTurn(…, { rotation: true })` queues the native Stop without turning Goal/Loop off or cancelling Compact & Resume. The stopped end of exactly that turn lifts the fence and files `fileRotationContinueAfterStop`: a `purpose: 'rotation'`, `afterStop: true` ordinary message (no `directTurn`), which `typedAfterStop` lets through once the turn shows stopped and nothing runs. The fence lifts at the processed stopped end (which files the continue), at once when the page reports it could not send that Stop (a terminal-failure receipt) or when the person's own Stop takes the turn over (no continue follows; the pending Stop is first saved without its `rotation` mark, `withdrawStopRotation`, so a restart restores neither it nor its fence), or after the Stop's 120 s budget plus 15 s (`FENCE_MS`) without a stopped end; fences are kept in the durable store `rotation-fences` (`[{ conversationId,
 turnId, until }]`) and `restoreCommands` brings back what is left of each (`restoreRotationFences`), so a restart
 after ChatGPT took the Stop but before its stopped end still files the continue; the fresh-turn Stop
@@ -226,7 +226,7 @@ goes out only once its fence is on disk (`armRotationFence` resolves), and not a
 | Enter key | Enter sends (`ui.enterSends`, missing means true). | Codex's "Enter key behavior". With `false`, Enter adds a line in the composer and Cmd/Ctrl+Enter sends; Shift+Enter always adds a line and Cmd/Ctrl+Shift+Enter keeps sending the other way (Follow-up behavior). |
 | Code checkpoints | Off (`projects.codeCheckpoints`; missing or malformed means Off). | Settings → Workspace, Folders: “Save a checkpoint before each turn's first edit”. `checkpointBeforePatch` reads `getConfig()` in the main process at capture time (never a renderer claim), so a flip applies to the next patch without a restart. Off stops new turn checkpoints only: existing ones stay listed in Review and Restore, including its own “Before restore” undo entry, keeps working. §10. |
 | Keep awake | The computer (`ui.keepAwake` on, missing means on; `ui.keepScreenAwake` off). | Codex's "Prevent sleep while running". One select: Off / The computer / The computer and screen. `keep-awake.ts` holds `powerSaveBlocker` (`prevent-app-suspension`: the system stays awake, the screen may sleep; with `keepScreenAwake`, `prevent-display-sleep`, because Windows Modern Standby laptops go to standby once the screen turns off whatever else is held, and the hold is swapped when the choice changes) while any session is working by `sessionWorkingAt` with the bridge's `sessionActivityExpiresAt` deadline, so a chat that died mid-turn releases it when its deadline passes. Refreshed on session changes, at the nearest deadline, every 60 s and when the setting changes. |
-| Browser bridge port | Auto. | `ui.browserBridgePort` accepts Auto or 8765–8769. Auto falls back to 18765–18769, then 38765–38769 (`BROWSER_BRIDGE_AUTO_PORTS`, mirrored by the extension's `PORTS`; #1314: Windows reserved the primary range). The `npm run dev` profile (`dev-profile.ts`, userData `chat-marks-dev`) starts Auto at 18765–18769, then 8765–8769, then 38765–38769 (`DEV_PROFILE_AUTO_PORTS`), so the installed app keeps 8765. Effective `CLF_BRIDGE_PORTS` overrides it and disables the Settings control. |
+| Browser bridge port | Auto. | `ui.browserBridgePort` accepts Auto or 8765–8769. Auto falls back to 18765–18769, then 38765–38769 (`BROWSER_BRIDGE_AUTO_PORTS`, mirrored by the extension's `PORTS`; #1314: Windows reserved the primary range). Effective `CLF_BRIDGE_PORTS` overrides it and disables the Settings control. |
 | Background chats | On. | Omitted legacy settings use On; explicit saved On/Off remains exact. Cold Windows startup requests a minimized browser window. |
 | Background placement | Window. | `ui.backgroundPlacement` `'window'` / `'group'` (an unknown saved value reads as `'window'`), published in `/status` as `backgroundPlacement`. Group mode puts every background tab in one collapsed "Chat On Steroids" tab group in the last-focused normal window (never the background window, never incognito), then keeps using it; failures fall back to the minimized window. No follow and no compaction tab selection in the user's window (#128). |
 
@@ -280,11 +280,10 @@ Paths in this section are repository-relative. Most mechanisms have `main`, `sha
 | --- | --- | --- |
 | Permissions and settings | `config.ts` / `config.json` | Validate every load/save; enforce effective current capabilities at use. |
 | Credentials | `secrets.ts` / encrypted `secrets.bin`; plugin OAuth's encrypted installation store | Main process only; publish updated cache after the encrypted write. |
-| Named password vault | `marks-vault.ts` / authenticated `marks-vault.json`; random vault key protected by OS `secrets.bin` and independently wrapped with the master password | Admin requires master password; daily operation uses OS safeStorage. Fixed-origin `vault_use` needs exact chat authority and explicit approval (once or until app exits). `marks-vault-ipc.ts` is a guarded main-frame-only admin interface; `marks-vault-redaction.ts` keeps decrypted values in main memory for synchronous masking of logs and MCP/tool history. Neither renderer state nor model-facing tools return vault values. |
 | Session/current chat/project | `store.ts` / `sessions/<id>/meta.json` | Rebind is the semantic A→B commit. |
 | Exact request ownership | `correlation.ts` / `state/request-correlations.json` plus recorded proof | Native request proof establishes the session epoch and scoped provider-session bindings. Derived owners commit before publication; native request proof supersedes a derivation. Startup trusts a complete ledger and scans history only to migrate an older one. |
 | Running exec process | `UnifiedExecProcessManager` process memory plus `codex/ownership.ts` custody | The manager is the only live-process authority. A yielded child may start under temporary request custody; exact correlation promotes it to the durable session. IPC/preload/renderer only project that owner-scoped state and may request an ownership- and incarnation-checked stop. |
-| Authored message | `store.ts` / canonical message shard | Replace by stable identity, preserving origin chronology. |
+| Authored message | `store.ts` / canonical message shard | Replace by stable identity, preserving origin chronology. `turn_messages` from `/events` may mark unfinalized extension `assistant_message` shards of that `turnId` `retracted: true` when absent from a complete non-continued turn snapshot (fenced by `docId`, monotonic `docSeq`/`observedAt`, and `settled` for cross-document cleanup; `eventTokens` = 0, hidden on non-incremental reads, cleared if re-observed). |
 | Turn round outline | `recorder.ts` `turn_trace` → `store.ts::writeTurnTrace` / `sessions/<id>/traces/<turnId>.json` | Validated by `shared/turn-trace.ts`; the newest outline replaces the turn's; never an event or evidence. |
 | Agent progress plan | `request-plans.ts` → `store.ts::updateSessionPlan` / `sessions/<id>/plan.json` | Request-scoped storage before proof; exact session and invocation ordering on attachment; atomically replace the whole plan. |
 | Input and checkpoints | `input.ts` / `state/session-input.json` | Serialized acceptance, frozen payload, exclusive claim and receipt; stages belong here. |
@@ -320,31 +319,6 @@ Continuation restore follows swarm restore because it may repair prime ownership
 hooks precede browser traffic. Then the secure window/tray, bridge for recording or agents,
 the opt-in local control API, optional connector
 auto-connect and updater lifetime begin.
-
-Secondary slots start only from an explicit slot connection request or `ui.autoConnect`. If the
-slot's scoped API key read races a temporarily unavailable OS keyring, the connection owner retries
-that same slot/profile/intent only after `onStoredSecretsRestored`; an explicit disconnect, newer
-profile/config epoch or shutdown invalidates the retry. It never falls back to another slot's key.
-
-Packaged Chat Marks uses the `chatmarks` userData directory. After winning the single-instance
-lock and before any credential/config/session initialization, `legacy-data-migration.ts`
-checks for the older `chat-on-steroids` profile and asks through a native Electron dialog
-whether to import it. Neither MCP, control API, IPC nor any agent exposes that consent.
-When another ChatMarks profile exists, the dialog explicitly explains that the entire current
-profile will be preserved in a sibling safety archive before replacement. The legacy source
-is only read: regular files are copied into sibling staging with SHA-256 inventories and
-source revalidation. Symbolic links/special files, changed sources and unsafe target paths
-fail closed. On interruption the durable staging record resumes verified copies; archive
-rollback errors retain the safety folder instead of removing it. Packaged launches use
-only the `chatmarks` directory, whether migration is accepted or declined; the old
-profile remains untouched for the CEO's later decision.
-Legacy `secrets.bin` is preserved byte-for-byte under `secrets.legacy-encrypted.bin` in
-the new directory, never loaded with another product's OS key; credential sign-in is required.
-The encrypted `marks-vault.json` remains byte-identical and the person enters its master
-password through the NEW profile's Vault Recover, creating a new OS-backed slot.
-The plugin manager rebases only its own persisted installation generation paths after
-verifying the migration's durable done record. Explicit `--user-data-dir` and development
-profiles remain separate debugging overrides, not migration triggers.
 The current first-window model-discovery exception is noted in §21.
 A restored catalog is observed again only on Refresh, after a send whose model could not be
 confirmed, or once per saved Settings choice it does not offer (Goal helper, default worker:
@@ -499,6 +473,14 @@ revivals, compaction requests and resumed-chat bootstraps receive no appended se
 A worker revival (wake) command carries the model and effort its worker was opened with
 (`commandModelSelection` → `wakeModelSelection`, vetted against the account like a resume's), so the
 page chooses them before it types (#1952; before, a wake went out on whatever ChatGPT's box held).
+A Worker that ends with `agents finish` and no final answer closes its exact recorded turn
+when the mounted ChatGPT exchange is complete and the composer is idle. The Fiber reply's
+optional `terminalWithoutFinal` describes a completed shell exchange without a text/image
+final; the browser's `/activity` stream carries `endsActivity: true` on the durable successful
+`agents finish` row. Both must name the current Worker turn (including the native question).
+Neither a sleeping broker slot nor a completed tool row authorizes a wake while ChatGPT is
+generating, waiting for approval or still executing work. The browser emits the existing
+`turn_end` without a synthetic assistant message and keeps the existing pre-redeem flush.
 While model discovery is pending, its retained catalog is display data, not a fresh denial:
 `resume-model.ts` carries the requested model/effort to native confirmation unchanged, even when
 the old list lacks that model or effort. Completed discovery retains the existing availability
@@ -588,13 +570,15 @@ grouped under their folder, written once, as `<entry>: /<id> — description` (d
 one closing line saying the user can pick them with `/`.
 `skill-package.ts` stages resource copies and publishes SKILL.md last; the existing serialized
 managed-library owner controls imports and removals. Scripts/assets remain inert resources.
-The Book of Skills also projects the pinned metadata-only AI Hero catalog (`shared/aihero-skills.ts`,
-from mattpocock/skills, with aihero.dev attribution). `renderer/aihero-skills.ts` filters these
-public links alongside installed Skills and asks for explicit confirmation before using the
-existing bounded `skills:githubImport` path. This catalog creates no separate file downloader,
-root, execution authority or installed-state ledger: the managed library and verified GitHub
-origin own installation and version checking. A colliding local or foreign-source id cannot
-be silently overwritten; import errors remain in the catalog for an explicit retry.
+GitHub Skill import (`skill-github.ts`) resolves a public repository, folder or SKILL.md link to
+an exact commit before reading its tree. A single unambiguous nested Skill may be selected from
+a repository-root link; multiple candidates require an explicit folder. Import, linking and
+updates share a bound of 256 regular files, 12 directories, 10 nested levels and 32 MiB per
+package; excessive, unsafe, linked or incomplete trees fail closed. Resources are downloaded
+from commit-pinned raw URLs and verified against Git blob hashes before publication. A locally
+linked Skill keeps its own ID and existing files; the recorded origin revision describes those
+local files until an explicit update replaces them. Updates compare whole-package revisions,
+preserve local edits and swap through the managed-library owner.
 When `CODEX_HOME` has a plugin cache (approved or as a user Skill area), that same read-only
 catalog may project Skills from the last `codex plugin list --json` installed/enabled snapshot.
 Only explicit `skills:library` inspection may create or refresh that runtime snapshot; session
@@ -830,12 +814,11 @@ and stopped before asking); the dock shows it without a clock. An automatic atte
 before asking keeps its ticket and posts `/compact` `sourceDeferred` with `sourceError`, its reason:
 the app logs it and shows `held` until its next pickup. Only the chat's open, still unsent automatic
 ticket accepts it. A deferral at the tool-result receipt also carries `sourceErrorCode`
-(`results-unconfirmed` after the whole wait, `results-wait-changed` when the chat changed during it);
 (`results-unconfirmed` after the whole wait with nothing running here, `results-wait-changed` when
 the chat changed during it on the same route (a tab that moved to another chat reports nothing, so
 the relay never rebinds it), `local-tools-running` when this
 machine's own calls or a missing activity answer kept the receipt from being checked, never counted;
-the code lives with its attempt, never shared);>>>>>>> refs/remotes/upstream/releases/v2.1.51
+the code lives with its attempt, never shared);
 the bridge counts them per ticket (`compactionReceiptMisses`, in memory). After one
 `results-unconfirmed`, or three such deferrals in all, the next automatic `ticket` answer carries
 `waiveReceipt: true` and logs why: the page then still waits for this machine's running calls
@@ -1412,7 +1395,9 @@ Bookmarked answers (#1719): `sessions:bookmarks { id }` → `SessionBookmark[]` 
 and `sessions:bookmark { id, messageId, excerpt, messageTime, on }` → the chat's new list, in
 `src/main/session/bookmarks.ts`, kept in `bookmarks.json` in the session's folder and written serially per
 session; at most `MAX_BOOKMARKS` (200) per chat, excerpts one line of at most 160 characters. A
-missing or damaged file reads as no bookmarks; damaged entries are dropped. Nothing is sent to
+missing or damaged file reads as no bookmarks; damaged entries are dropped alone. Null, scalars and
+arrays are rejected before property access and counted in one log line, without rewriting on read.
+Valid marks remain usable for listing and toggling, and an explicit edit saves the normalized list. Nothing is sent to
 ChatGPT. The header list jumps through `sessions:locate-message`; a reply no longer in the chat
 shows a notice instead of scrolling. Long row menus scroll inside the window (`row-menu.ts`). A file holding more than the limit keeps the ones bookmarked first. Tests: `test/session-bookmarks.test.ts` (storage, limit, damaged files), the "bookmarked answers" cases in `test/renderer-timeline.part6.test.ts` (answer action, header list, jump), and `scripts/verify-bookmark-list.cjs` (200 bookmarks in a short window, real Electron).
 
@@ -1656,864 +1641,6 @@ current page/ink tokens without recreating shells; cursor colors follow the same
 hide/reopen, tabs, Ctrl+C, exit codes, resize and closing against isolated state;
 `test/renderer-terminal-selection.test.ts` tests the Send to chat block, caps, key and draft insert. `test/renderer-terminal-chat-wiring.test.ts` runs `initChat` and checks both the bottom and the right-dock terminal fill the real composer.
 
-### Optional coding CLIs and durable tmux terminals
-
-`main/cli-modules.ts` owns the optional command-line adapters `CLI_IDS = opencode, codex, claude,
-zeroclaw, markscode, marksclaw`. It is separate from the upstream CLIProxyAPI systemd adapter
-(`modules.ts`), which retains its own management console security boundary. The adapters have
-exact fixed IDs, reviewed binary names and acquisition sources: Codex and Claude are installed
-into their own userData/npm prefixes (`cli-source-install.ts`); OpenCode installs its official
-2.x build from the npm registry and ZeroClaw its official GitHub release (see "Upstream modules"
-below). No installer requests
-administrator privileges. The Marks forks are no longer maintained: **MarksCode and MarksClaw are
-retired legacy ids** (`manifest[id].legacy`). They stay only so a saved activation and its tmux
-sessions can be stopped and disabled: their binary is never resolved, probed (`--version`),
-installed, built or run, and Settings shows their card only while one is active or running
-(Stop/Disable only). The fork source builds (`installFork`, Bun/cargo) are gone.
-
-**Data-preservation rule (standing).** The app never reads, writes, migrates or deletes another
-tool's data: MarksCode's `~/.local/share/markscode`, `~/.config/markscode`,
-`~/.local/state/markscode`, per-project `.markscode/`, MarksClaw's `~/.marksclaw`, and the user's
-own upstream folders (`~/.local/share/opencode`, `~/.config/opencode`, `~/.opencode`,
-`~/.zeroclaw`; only the upstream programs themselves use theirs). OpenCode 2.x runs with upstream's
-default folders (data `~/.local/share/opencode`): nothing sets `XDG_*`, `OPENCODE_DB` or
-`OPENCODE_CONFIG_DIR`; inherited variables pointing at MarksCode and MarksCode `PATH` entries are
-removed from the environment the app starts its service with (`opencode/service.ts`, test). The
-app only reads OpenCode's own service registration (`<XDG_STATE_HOME>/opencode/service.json`) to
-reach the service. Future import: the user's MarksCode history databases
-(`~/.local/share/markscode/*.db`) use the same 2.x schema as upstream OpenCode 2.x (MarksCode was
-OpenCode 2.0.25 plus patches); an import into OpenCode would be a copy the user starts, never an
-automatic migration, and is not built. Version
-probes run under `env -i` with a private HOME/XDG folder inside the module folder
-(`<module>/.probe`). Uninstall/disable removes only `<module>/bin`. Real-binary checks run with
-temporary `XDG_DATA_HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`.
-
-`state/marks-cli-modules.json` is the main-owned activation ledger. Activation only exposes
-the module; terminal creation still requires the current Command capability, a real binary,
-and a resolved project canonical cwd. Each module/project pair has a deterministic tmux
-session name under an app-specific tmux socket. On Linux/macOS the main process attaches via
-node-pty and on Windows through the user's WSL tmux installation, converting the approved
-Windows project path with `wslpath`. A session persists when the renderer detaches or the app
-closes; explicit Stop or Disable ends matching tmux sessions. This differs deliberately from
-the ordinary human workspace terminal above, whose PTYs end with the app. IPC requests use
-strict schemas, sender/frame checks, project revalidation before input and output flow control.
-The CLI module root, durable activation ledger and tmux socket all use Electron `userData`; a
-packaged product rename must keep selecting the existing profile so installed binaries and
-their persisted session identities remain reachable together.
-`renderer/cli-modules-ui.ts` owns the four independent sidebar destinations and xterm views.
-`main/cli-chat.ts` and `cli-chat-protocol.ts` separately own headless Codex and Claude chat
-adapters (the MarksCode backend id remains for stored threads but resolves no binary and is not
-offered); `renderer/cli-chat-ui.ts` adds the Chat header's backend selector,
-workspace-scoped timeline and composer. It never calls ChatGPT's native send or changes
-the selected ChatGPT session identity. Main stores its separate local history in
-`marks-cli-chat`, records each accepted input before process spawn, tracks an exact
-backend/provider session id for verified resumes and persists assistant results on exit.
-On restart, pending CLI turns become failed rather than claiming live generation.
-Only allowlisted assistant text is projected from structured JSONL output; tool calls,
-reasoning, process output and stderr remain private to the CLI, and the renderer gets no
-shell, executable or arbitrary IPC authority. Stop/Disable also cancels headless CLI
-processes. An actual CLI account is required to prove provider-side responses.
-
-### Chat Marks API chats (CLIProxy)
-
-A native conversation provider, not a terminal module: an API chat is a local session whose
-model runs through an OpenAI-compatible endpoint (CLIProxyAPI at `http://127.0.0.1:18081/v1`
-by default) instead of a ChatGPT tab. Its conversation id is minted in the `cosapi-` namespace
-(`shared/api-chat.ts` `isApiConversationId`), which no ChatGPT id uses, so ChatGPT-only owners
-can refuse it by id. `main/api-chat/client.ts` streams completions (tool-call fragments
-assembled by index, bounded records, `[DONE]`, in-stream errors, http only on loopback).
-`main/api-chat/catalog.ts` keeps every listed model with its exact id, classified by modality
-(chat, image, audio, embedding, moderation); chat surfaces list chat models only.
-`main/api-chat/settings.ts` owns the Marks durable `marks-api-chat-settings` (endpoint,
-default model, effort, favorites, recents) and `marks-api-chat-availability` (the outcome of the
-last real request per endpoint and model: a listing never proves a model answers). The key is
-the encrypted secret `marks:cliproxyApiKey`, independent of the MarksPanel login; IPC
-`marksApiChat:request` (`main/api-chat/ipc.ts`, sender/frame checked) only writes it and
-answers `hasKey`/`keyRequired`, never the key. Detection is learned from the endpoint's own
-model list, and a 401 without a stored key asks for the key. The settings live in
-`renderer/api-chat-settings-ui.ts` inside Modules > CLIProxyAPI.
-
-`main/api-chat/executor.ts` runs the turns (tools: see D4 below). An API chat is an ordinary
-`createSession` session (no origin, optional project) with a `cosapi-<uuid>` id that never
-changes. The session store owns its history: the question is an app `user_message`
-(`api-user:<turn>`), the answer an `assistant_message` (`api-assistant:<turn>`) written
-`streaming` at most once a second and then `final`, between `turn_start`/`turn_end`
-(`completed|stopped|failed|interrupted`); a failure adds a `chat_error`, and a stopped or
-failed answer keeps its partial text as final. Context is the session's own questions and
-settled answers, newest kept (60 messages / 120k chars), after one short system line. The
-Marks durable `marks-api-chat-sessions` (owner `main/agent-engine/ledger.ts`) holds each chat's
-engine, backend session id, model, effort, approval mode and `openTurn`;
-the turn is opened there before its `turn_start`. Whether a turn runs is process memory
-(one per chat; Stop aborts that request). At IPC registration `recoverApiChats` closes every
-ledger `openTurn` as `interrupted`, settling a streaming answer; sends wait for it. Every
-completed or failed request updates the model's availability, a success its recents. IPC
-`marksApiChat:request` adds `engines`, `createChat`, `send`, `stop`, `chatSettings`, `setChatSettings`
-(preload `apiChatEngines/Create/Send/Stop/ChatSettings/SetChatSettings`), routed by the agent-engine
-registry (below); the renderer follows a
-turn through the store's `session:changed` notices. Fences by id: `bridge.ts`
-`controlledConversation` (controls, Stop, Goal/Loop, Compact) throws `api_chat_session` and
-`noteCallAttribution` ignores API ids; `session/input.ts` `enqueueInput`, `goal.ts`
-`setGoalSwitchNow`/`setGoalObjectiveNow` and `ipc.ts` `openSessionChat` refuse them.
-
-The chat view is the same for both providers: `renderer/api-chat-ui.ts` (created by
-`marks-modules-ui.ts`) owns only what differs. New chat's menu (`cli-modules-ui.ts`
-`newChatItems`) shows, after ChatGPT, one item per engine `apiChatEngines` reports enabled and not
-hidden (`offeredEngines`): an available one can be picked; an unavailable one (Codex not signed in,
-binary missing, …) is a disabled item whose second line and tooltip are its status `detail` (main's
-short, redacted reason), so the user sees why. An engine whose module is off is not listed, nor a
-hidden one (the retired MarksCode). Action ids have separate namespaces: engine items
-`new-chat-engine-<id>` (New chat and the project menu), terminal-module items `new-terminal-<id>`
-(New chat and the project menu's New terminal submenu), so the Claude terminal module and the
-Claude Code engine never share an id. For CLIProxy, without a default model or with a required key missing
-it opens Settings > Modules with a toast instead. Creating
-calls `apiChatCreate({projectId})` and selects the session through `chat.ts`
-`selectChatSession` (reloads the list first, so a stale read cannot drop the new selection). A
-document capture-phase `submit` listener takes the composer for the selected API chat: text goes
-to `apiChatSend` (composer cleared on success, errors as toasts, attachments refused), and the
-Send button showing Stop calls `apiChatStop`; ChatGPT chats keep the outbox path untouched. The
-chat's own model (chat-modality `apiChatModels`, favorites/recents first) and effort selects
-replace ChatGPT's model menu and write `apiChatSetChatSettings`; the header shows
-`<engine label> · <model>` (`CLIProxy · <model>`), and the model list is the chat's engine's
-(`apiChatModels(…, engine)`). `is-api-chat` on the chat panel hides the ChatGPT-only controls
-(attachments, Goal/Loop mode, Plan, model menu, context meter/Compact, delivery options, skill
-and mention menus) in `settings.css`. Hooks in upstream files, each marked `Chat Marks:`:
-`chat.ts` `refreshSessionControls` skips `sessions:controls` for API chats and takes the running
-turn from `apiChatChatSettings` (`running` + the summary's `activeTurnId`), which drives Stop and
-the timeline's working line; `sessionWorking` counts an API chat's open recorded turn (sidebar
-spinner); the row menu drops Open in browser, Copy link, Block and Trust for API chats;
-`selectedChatSession`/`selectChatSession` exports; `main.ts` passes them to
-`initMarksModulesUi`. `control-reads.ts` ignores `api_chat_session` like other expected misses.
-Proof: `test/api-chat-ui.test.ts`, `scripts/verify-api-chat-ui.cjs`.
-
-**Chat type icons (standing rule).** Every chat shows the icon of its type wherever chats are
-listed or opened: sidebar chat rows (projects, loose chats, Inbox cards and settled rows), the
-Terminals list, the New chat and project menus, and the chat header (inside `#apiChatLabel` before
-the engine label; a ChatGPT chat's fox before `#chatTitle`). One owner, `renderer/chat-types.ts`:
-`chatTypeIcon(type)` keyed by `chatgpt | terminal | api | <engine id>` (a `Record<AgentEngineId, …>`,
-so a new engine does not compile without its icon), `chatTypeOf(summary)` and `chatTypeMark`.
-Designs: ChatGPT = the app's fox (`browser-icons/cos.png` as a monochrome mask), terminal =
-`i-terminal`, Codex = a line hexagon around `>_`, Claude Code = a line spark, CLIProxy = Phosphor's
-`plug` (`i-plug`, the glyph its Settings item always had; the same everywhere CLIProxy appears),
-OpenCode = the project's own mark, MarksCode (retired, read-only chats) = `</>`;
-`api` (a record this version cannot read) = `i-chat`. The others are `cm:` entries in `dom.ts` ICONS
-drawn by icons.css `.cm-glyph-*`, painted in `currentColor` through a CSS mask (light and dark
-themes alike): line SVGs on Phosphor's 256 grid with its 16-unit round stroke, **or a project's
-own simple logo when its licence allows it** (OpenCode: `packages/identity/mark.svg`, MIT, the
-frame plus its inner square at 40% coverage). Never a company's brand logo or a fixed colour. The
-ZeroClaw module card uses a line claw (`cm:claw`; its repository has no simple vector mark); the
-Claude Code Router card a line router (`cm:ccr`, `i-module-ccr`: three lines joining a router and
-leaving as one arrow, drawn after its MIT app icon, which is a coloured raster and not usable as a
-mark; not `cm:route*`, the retired CLIProxy drawing the test keeps out). Every
-module's management entry (the Settings sub-nav item, for ZeroClaw its primary sidebar item, its
-Modules card heading and its page heading) shows the module's own icon (`chat-types.ts` `moduleIcon`/`moduleMark`: OpenCode mark, Codex
-hexagon, Claude spark, ZeroClaw and the retired MarksClaw claw, CLIProxyAPI plug, Claude Code Router its router; test
-`chat-types.test.ts`, `cli-chat-ui.test.ts`). Icons are decorative (`aria-hidden`); the title or engine name stays
-the text. The sidebar learns an API chat's engine from `SessionSummary.engine`, a read-time
-projection of the ledger (`agent-engine/ledger.ts` `withChatEngines`, applied by IPC
-`sessions:list` and `sessions:events`; never stored). Proof: `test/chat-types.test.ts` (every
-`AGENT_ENGINE_IDS` entry has a distinct drawn icon), `test/api-chat-ui.test.ts`,
-`test/renderer-timeline.test.ts` (sidebar rows), `test/agent-engine-registry.test.ts` (projection).
-
-**D4 — local tools.** An API chat uses the app's own Core tools as OpenAI function tools, through
-the same kernel as ChatGPT. `main/api-chat/tools.ts` builds the list for each completion from a
-live `ToolContext` (`roots`, `effectiveCapabilities`, `readOnly`, `privacyScreenshots`,
-`agentTools:false`, `withManagedSkills`). It runs `registerCoreTools` on a
-`createRegistrar(null, ctx, 'core')` wrapped so it captures each `(config, handler)`. The
-allowlist is `read`, `find`, `apply_patch`, `exec_command`, `write_stdin` and `update_plan`, under
-their registered names. Agents, `session_finish`, `save_image`, `usage`, `view_image` and code-mode
-`exec` are never offered. With no `exposedCaps`, a tool whose capability is off is not offered
-(Read-only hides the patch and terminal tools, and `find` replaces the terminal tools when
-command execution is off). Schemas come from `toolSchemaJson` with an object root and no
-`$schema`.
-
-Identity is never taken from the model. Each turn mints `requestId = cosapi:<uuid>`. Ingress
-`requestIdFromHeader` accepts only `[a-z0-9_-]`, so the colon makes this id impossible over HTTP.
-Before the first call, `correlateCaller` files the id with `observeRequestCorrelation({conversationId:
-cosapi-…, sessionId, messageId, tool:'api-chat'})` and `commitRequestCorrelations()`. First proof
-wins, and an id owned elsewhere refuses the call. Each call then runs
-`dispatch(name, args, null, requestId, 'core', handler, undefined, null, { local: true })`, so the
-blocked/strict-Trust, superseded, compaction, capability, Read-only, root, command-allowlist and
-exec-custody checks all apply. The kernel records the tool row (`recordToolCall`, exact delivered
-content, `attribution: request_id`); the executor writes none. `local` is the kernel's only Chat
-Marks edit. It skips `noteTransportIdentity`, `surfaceToolCallAt`, `noteConnectorUse` and
-`noteServedRequest`, because those mean "ChatGPT used this connector". Recorded rows carry no
-`turnId`, since the recorder's live map has no API chat. They sit in order between the turn's
-boundaries.
-
-The turn streams with `tools` (`tool_choice:'auto'`) for at most `MAX_TOOL_STEPS` (40)
-completions. Each step's text is its own assistant message: `api-assistant:<turn>` for step 0,
-`:<step>` after that, written `final` before that step's calls run. The assistant message with
-`tool_calls` and one `tool` message per call (the exact delivered text, at most 100k chars,
-images as a short note) are appended, and calls run one at a time, in order. The following are
-returned to the model as error results, with no row and no crash: an unknown name
-(`UNKNOWN_TOOL`), malformed JSON or a non-object (`INVALID_ARGUMENTS`), and a schema failure
-(`INVALID_ARGUMENTS`). When the cap is reached, the turn ends `completed` with a `note` asking the
-user to send a message to continue: nothing failed. The system message is the Chat Marks line,
-the tools' names, `currentCoreInstructions()`, and the project's virtual directory (the form the
-tools take; relative paths and an omitted `workdir` resolve there through the session binding).
-Replayed context stays user and final answer text only, with a turn's steps joined. Recovery
-settles every streaming step of an interrupted turn.
-
-Approvals: `read`, `find`, `update_plan` and a `write_stdin` poll (no `chars`) run without asking.
-`apply_patch`, `exec_command` and `write_stdin` with input follow the chat's ledger `approval`
-(`ask` when absent, or `auto`). In `ask`, the turn pauses on a process-memory pending approval:
-`{approvalId, turnId, toolCallId, tool, summary, files}` plus the sha256 of the canonical
-arguments. IPC `approve {sessionId, approvalId, decision: approve|deny|always}` (sender/frame
-checked; never a notification) answers only that exact id; a stale or answered id is refused.
-`always` also sets `auto`. Deny returns "The user declined this action. It was not run." to the
-model, which continues. `chatSettings` returns `approval` and `pending`, and `setChatSettings`
-takes `approval` (preload `apiChatApprove`, `apiChatSetChatSettings`). The renderer shows the card
-as a composer-dock row: tool, command or patch file list, Approve / Deny / Approve and don't ask
-again. Beside the model and effort selects it shows the mode select "Ask before edits and
-commands / Run edits and commands automatically".
-
-Stop aborts the stream, answers a pending approval `stop`, and ends the turn `stopped` at once,
-even while a tool runs. A running handler is not killed: it finishes under the kernel and exec
-custody (an exec child stays owned by the session and can be stopped from the background-command
-UI) and records its row after the turn ended. Strict mode: `createApiChat` trusts the new chat
-(`setChatsTrusted`) after its session and ledger record are durable, only while strict mode is
-on. This mirrors a composer opening. A chat created while strict mode was off stays untrusted, and
-its tools are refused (the row menu offers no Trust for API chats). Proof:
-`test/api-chat-tools.test.ts`.
-
-**Agent engines (E0).** `main/agent-engine/` (Marks-owned) puts an engine contract behind the
-same chat screen, so coding CLIs (upstream OpenCode, Codex, Claude Code) run an API chat's turns. E0 changes no CLIProxy behavior.
-- Contract (`types.ts` `AgentEngine`): `id`, `label`, `terminalMode`, `status()` (available +
-  one-line detail, never throws for "not set up"), `models(query)` (the catalog's row shape),
-  `create`, `view`, `send` (resolves once the question is recorded), `stop`, `approve`,
-  `setChatSettings`, `recover`, optional `terminal(chat)` → `{argv, mode: live|handover}` and
-  optional `openTerminal(sessionId)` → `{cliSessionId}` (IPC `terminal`).
-  Ids (`shared/agent-engine.ts`): `cliproxy`, `opencode`, `codex`, `claude`, `markscode` (retired;
-  kept so its ledger records still parse).
-- Registry (`registry.ts`): `cliproxy.ts` wraps the executor and catalog unchanged; `opencode.ts`,
-  `codex.ts` and `claude.ts` are the real OpenCode, Codex and Claude Code engines (below), each
-  available only while its own `status()` is; `reservedEngine` remains for an id registered before
-  its engine plugs in (`registerAgentEngine`). `retiredEngine('markscode', 'OpenCode')`: status
-  unavailable ("MarksCode chats are read-only. New chats use OpenCode."), so New chat never offers
-  it; `view` answers from the ledger (the history is in the app's store and stays readable);
-  create/send/approve/setChatSettings refuse; no terminal; it claims no recovery, so
-  `recoverApiChats` closes a turn the last MarksCode run left open as interrupted. It is also in
-  `HIDDEN_ENGINES`: listed `hidden` without probing its status, never shown in New chat or the
-  project menu, and `createChat` refuses it with the same read-only reason. IPC `createChat` takes `engine` (default `cliproxy`; refused while the
-  engine's status is unavailable); `send/stop/approve/chatSettings/setChatSettings` route by the
-  chat's ledger record; `models` takes `engine` (default `cliproxy`); `engines` lists every
-  engine with its status: `available`, `enabled` (available, or its CLI module switched on per
-  cli-modules `cliModuleState`; CLIProxy: its endpoint is set), `hidden` and `detail`. A hidden engine
-  (`HIDDEN_ENGINES`: the retired `markscode`) is listed without probing its status and refused by
-  `createChat` ("MarksCode chats are read-only. New chats use OpenCode."); its existing chats still
-  route to it and stay readable (`retiredEngine`). `ApiChatView.engine` names the chat's engine. The executor refuses a
-  chat of another engine.
-- Ledger (`ledger.ts`): a record without `engine` is a `cliproxy` chat, and `cliproxy` records
-  are still written without it (older records keep their exact shape). `backendSessionId` is the
-  engine's own session/thread id. Records are parsed one by one: one this version cannot read
-  (an engine added later) is kept verbatim, written back untouched, and its chat refused
-  ("created by a newer version") instead of reset. The `cosapi-` id and every fence are unchanged.
-  Startup recovery (`recoverApiChats`) closes every open turn `interrupted` (shared helper
-  `recovery.ts` `closeInterruptedTurn`), except records of an engine that claimed its own
-  recovery (`claimTurnRecovery`; Codex and OpenCode do).
-- Approvals (`approval.ts` `ApprovalGate`): the app mints the approval id and binds it to
-  `argsHash` (sha256 of the tool name and canonical action), process memory only, oldest pending
-  shown. The engine's own request id (Codex JSON-RPC id, Claude `request_id`, OpenCode permission
-  id) stays main-side beside it; `dismiss(engineRequestId)` removes a card the engine settled
-  elsewhere (its TUI). `codex/claude/openCodeApprovalDecision` map approve/always/deny/stop to
-  `accept|acceptForSession|decline|cancel`, `allow{updatedInput}|deny{message}`, `once|once|reject|–`
-  (OpenCode's own `always` is never sent and Stop answers nothing: see the OpenCode engine).
-  The executor uses the same gate.
-- Projector (`projector.ts` `TurnProjector`): CLI adapters translate their stream into
-  engine-neutral `EngineEvent`s (`text_delta/final`, `tool_started/output/finished` with kind
-  `command|patch|read|mcp|other`, `approval_requested/resolved`, `usage`, `error`, `turn_end`).
-  It writes the API chat's shapes: ledger `openTurn`, `user_message` `api-user:<turn>`,
-  `turn_start`, one `assistant_message` per answer step (`api-assistant:<turn>[:<step>]`,
-  `streaming` at most once a second, `final` when the step closes before a tool/approval/end),
-  `chat_error` (a fatal one fails the turn), `turn_end`, then the ledger close. Usage is kept as
-  the turn's latest totals (not stored yet). Events after the end are ignored.
-- CLI tool rows (`tool-row.ts`): these tools ran inside the CLI, so nothing goes through the MCP
-  kernel, correlation or the recorder. One `tool_call` per finished tool (or per tool still open
-  at the end, as "did not finish") is appended with `appendEvent`: `source: 'app'`, the turn's
-  `turnId`, `attribution`/`attributionMethod: 'engine'` (new `CallAttribution`; the row's facts read
-  "by <engine label> in this chat", translated, not the generic "placed by …"), `engine`, `requestId: null`, a stable `callId` (hash of engine, turn and
-  tool id), tool name by kind (`exec_command`, `apply_patch`, `read`, `mcp:<name>`, else the
-  engine's), a summary in the recorder's wording, `changes` from unified diffs
-  (`reviewUnavailable: 'not-kept'`), credentials redacted. Request-id placement only reads
-  `source: 'mcp'` rows, so the row is placed by its turnId. Written once, it needs no revision
-  and the session's tool count stays exact.
-- Codex engine (F, `codex.ts`, `codex-protocol.ts`, `jsonrpc.ts`; codex-cli 0.163, experimental
-  app-server protocol). Process model: ONE shared app-server per route (see Routes below) per app
-  instance, started lazily (direct `<hash>.sock`, router `<hash>-router.sock`; without a detected
-  router both routes use the direct one):
-  `codex app-server -c approval_policy="on-request" -c sandbox_mode="workspace-write"
-  -c approvals_reviewer="user" --listen unix://<userData>/codex/<sha256(userData)[:16]>.sock`
-  (0700 dir, owner/symlink checked; tmp fallback when the path exceeds ~100 bytes; pidfile so a
-  crashed instance's orphan is stopped; 0.163 makes the path a symlink to its own
-  `/tmp/codex-daemon-<uid>/` socket, accepted when the followed socket is the user's), and our
-  client `codex app-server proxy --sock <sock>`, which only relays bytes. 0.163 serves the socket
-  as WebSocket (HTTP 101, `x-codex-websocket-max-unfragmented-message-bytes: 16777216`), so
-  `jsonrpc.ts` runs a `ws` client over the proxy's stdio (`createConnection` returns the
-  stdout/stdin duplex; one path for Linux and `wsl.exe`): one JSON-RPC message per text frame (no
-  `jsonrpc` member, as Codex sends; 16 MiB `maxPayload`, 20 s handshake, per-request timeouts,
-  proxy exit or socket close closes the peer; stderr kept as a redacted 4 KB tail, never logged). Both die on
-  `will-quit`, on Codex module Stop/Disable, or when either exits (running turns fail). The `-c`
-  overrides keep a user `config.toml`/profile from turning approvals off; no bypass/`never`/
-  `danger-full-access` flag is ever passed (argv snapshot test). Each new Codex chat is Read Only;
-  its per-chat selector and `/permissions` command can choose Auto, while Full Access requires
-  native confirmation for that exact idle top-level chat. It grants filesystem writes through
-  `workspaceWrite` rooted at the filesystem root; network stays disabled, on-request approvals
-  remain, and Chat Marks' risk gate keeps secrets and destructive actions out of automatic
-  approval. Agents, helpers and Company-owned chats cannot receive Full Access. Windows: same argv through
-  `wsl.exe --exec`, socket under the WSL home, folders `wslpath -a` (untested).
-  - `status()`: cli-modules gates (`cliEngineRuntime`: command capability, module enabled, binary
-    from userData/modules, node_modules/.bin, `which`), `codex --version` gate (other major or
-    older minor refused; newer minor available with a warning), `account/read` (no account and
-    `requiresOpenaiAuth` → unavailable "Codex is not signed in…"; login stays the user's), asked of
-    the direct server; with a router detected the engine stays available without a direct account
-    and the detail says `direct: <account|not signed in> · Claude Code Router detected`. 30 s cache.
-  - `models({route})`: `model/list` of that route's server (paged, 5 min cache per route) → rows
-    with `label` (shown `GPT-6.1-Sol (gpt-6.1-sol)`), Codex's own `efforts` and `defaultEffort`;
-    the renderer disables the efforts a model lacks; an unsupported chat effort is omitted from
-    `turn/start`. `create` takes the route's default model.
-  - `create`: `thread/start {model, cwd, approvalPolicy, approvalsReviewer:"user",
-    sandbox:"read-only" by default (`workspace-write` for Auto/confirmed Full Access), ephemeral:false}` first (cwd = canonical local project root, else
-    home; a server project is refused), then the `cosapi-` session and the ledger record
-    (`backendSessionId` = thread id). `send`: thread resumed if this server has not loaded it
-    (a chat that never ran starts a new thread instead), then `turn/start {threadId,
-    input:[text], model, effort?, cwd, approvalPolicy (Ask `untrusted`, Auto `on-request`),
-    approvalsReviewer:"user", sandboxPolicy: readOnly by default, or workspaceWrite [cwd, all
-    currently approved local `config.roots`] for Auto; confirmed Full Access uses the filesystem root
-    with network off. Each configured root is canonicalized and validated again before the turn starts;
-    remote or unavailable roots are refused, and legacy per-chat folder/network values no longer grant
-    access. The chat workspace (`cwd`) is writable in Auto by default.`
-  - Events: `item/agentMessage/delta` → text_delta, `item/completed agentMessage` → text_final;
-    commandExecution → command row (outputDelta chunks, `aggregatedOutput`, exit code);
-    fileChange → patch row (changes, diff counts); mcpToolCall → `mcp:<server>/<tool>`;
-    webSearch/dynamicToolCall → other; `thread/tokenUsage/updated` → usage (turn delta of totals);
-    `error` → chat_error (recoverable when `willRetry`, else fatal); `turn/completed` → turn end
-    (completed/failed; interrupted, or `stopped` after Stop). Only the chat's own thread and turn
-    are projected; turns typed in the TUI are not mirrored.
-  - Approvals: `item/commandExecution|fileChange/requestApproval` bound in the ApprovalGate to
-    the JSON-RPC id, thread, turn, item, Codex approvalId and the command+cwd or the item's
-    changes (sha256 via `argsHash`); approve→`accept`, always→`acceptForSession` (+ chat to Auto),
-    deny→`decline`, Stop→`cancel`, each sent once to that exact id. `serverRequest/resolved`
-    (answered in the TUI) removes the card and sends nothing. Legacy `execCommandApproval`/
-    `applyPatchApproval` → `{decision:{denied:{rejection}}}`; any other server request →
-    JSON-RPC error -32601; an approval for a turn the app did not start is left to the TUI.
-  - Stop: gate stopped (pending → `cancel`), `turn/interrupt {threadId, turnId}`, outcome
-    `stopped` on Codex's confirmation or after 15 s.
-  - `recover()`: per open Codex turn, `thread/resume` (and `turn/interrupt` if Codex still
-    reports it `inProgress`), then closed `interrupted` with a detail saying the thread was resumed.
-  - Terminal (live, through the shared seam below): `openTerminal` starts the server if needed
-    and opens `codex resume <thread> --remote unix://<sock>` in the chat's Codex module terminal;
-    allowed while a turn runs (same server and thread, so the TUI sees the turn and its approvals).
-    Codex's open hook only makes sure the server runs before the pane attaches.
-  Proof: `test/agent-engine-codex.test.ts` (fake proxy and app-server speaking WebSocket on
-  stdio, `test/fixtures/agent-engine/codex-fake-app-server.cjs` with `websocket-stdio.cjs`;
-  params and replies validated against the checked-in schema subset `codex-app-server-schema.json`
-  from `generate-json-schema`),
-  `test/cli-modules.test.ts` (engine terminal), `test/api-chat-ui.test.ts` (terminal button).
-  The transport was run against the installed codex-cli 0.163.0 on Linux (initialize,
-  account/read, model/list, an ephemeral `thread/start`; no model turn). Needs a real run: a
-  model turn and its approvals, TUI `--remote` attach, Windows.
-- **Claude Code (`claude.ts`, G).** Registered as `claude` (label "Claude Code", terminal
-  `handover`); New chat and the project menus offer it once `status()` is available: Claude
-  module active and Command on (cli-modules `cliChatRuntime`: binary, canonical cwd, `wsl.exe
-  --cd … --exec` on Windows), `--version` answers and `claude auth status --json` does not say
-  `loggedIn:false` (cached 60 s; an auth-looking failure clears the cache). `models({route})` is the
-  CLI's own catalog of that route: the `initialize` control answer of a probe process (`-p
-  --input-format stream-json --output-format stream-json --verbose --no-session-persistence
-  --strict-mcp-config --settings <route settings>`, sent `initialize` only and killed once it
-  answers: no prompt, no session file, no MCP server; cached 5 min per route). Each entry is
-  `{value, resolvedModel, displayName, supportedEffortLevels}` (2.1.306); the row is the alias with
-  its concrete model as label (`opus (claude-opus-5-5)`), `default` is left out (a chat without a
-  model), and models a `system/init` reported are appended; the bare aliases `fable, opus, sonnet,
-  haiku` only when the probe fails. The same answer's `account` (`tokenSource`/`apiKeySource`
-  `none` = no credential) is the direct route's sign-in check. Effort is the shared
-  `low|medium|high` (`--effort`). `create` mints the Claude session uuid as
-  `backendSessionId` (no strict-mode trust: its tools never touch the MCP kernel).
-  One long-lived process per chat, spawned on send in the canonical project folder (home without
-  a project) with `CLAUDECODE`/`ELECTRON_RUN_AS_NODE` removed and
-  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 CLAUDE_CODE_DISABLE_CRON=1` set: `-p --input-format stream-json
-  --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio
-  --permission-mode <default|manual> --settings <route settings: {"permissions":{"disableBypassPermissionsMode":"disable"}},
-  or router.ts CLAUDE_DIRECT_SETTINGS for a direct chat with a router detected> --disallowedTools ScheduleWakeup,Monitor,CronCreate,CronDelete,CronList [--model=M] [--effort L] --session-id=<uuid>|--resume=<uuid>`. `manual` only when `--help` lists
-  it without `default` (2.1.306 renamed the choice). Never a bypass flag or mode; a `system/init`
-  reporting `bypassPermissions` kills the process and fails the turn. User/project/local settings
-  still load (auth helpers, env, MCP and the user's own rules keep working, and the terminal
-  resumes with the same settings); the flag layer only forbids bypass. A user allow rule can
-  therefore skip a prompt; the tool still appears as its row. `--resume` when the store has an
-  earlier `turn_start` of the chat, else `--session-id`; a process that exits before any output
-  with "No conversation found" / "already in use" is retried once with the other flag. A
-  model/effort change restarts the idle process with `--resume` on the next send; an idle process
-  ends after 10 minutes. Module Stop/Disable ends every host (running turns `stopped`).
-  Wire (Agent SDK protocol): host sends `control_request {subtype:'initialize', hooks:null}`
-  first (an error answer is accepted), then per turn `{type:'user', message:{role:'user',
-  content:[{type:'text',text}]}, parent_tool_use_id:null}`. Mapping: `stream_event`
-  `content_block_delta/text_delta` → `text_delta`; `assistant` text block → `text_final`
-  (authoritative); `tool_use` → `tool_started` (Bash/PowerShell `command`; Edit/Write/MultiEdit/
-  NotebookEdit `patch` with files and a diff from the input or `structuredPatch`; Read/Grep/Glob/
-  LS `read`; `mcp__s__t` `mcp` named `s/t`; else `other`); `user` `tool_result` → `tool_finished`
-  (`declined` when the user denied it, `failed` on `is_error`; an `Agent`/`Task` result is shown
-  as the sub-agent's report alone: `claudeAgentReport` drops Claude Code's "[Subagent hand-back] …
-  The report follows:" preamble and the trailing `agentId: …` / `<usage>…</usage>` block and
-  de-indents the report; display only, nothing goes back to the CLI); messages with a
-  `parent_tool_use_id` (sub-agents) are skipped; `result` → `usage` (input incl. cache, output,
-  cached) then `turn_end` `completed`, or a fatal `chat_error` + `failed` when `is_error` or the
-  subtype is not `success`. A process exit mid-turn is a fatal error with the redacted
-  (`redactSecretText`) last stderr lines, then `failed`.
-  Approvals: `control_request {subtype:'can_use_tool', tool_name, input, tool_use_id,
-  permission_suggestions}` → the gate (action `{tool_use_id, input}` hashed with the tool name;
-  the CLI `request_id` stays main-side). The chat's `auto` mode answers allow with the input at
-  once (no card). Answers are `control_response {subtype:'success', request_id, response}`:
-  approve `{behavior:'allow', updatedInput:<the shown input>}`; always adds `updatedPermissions`
-  = the CLI's `addRules`(allow)/`addDirectories` suggestions with `destination:'session'` (never
-  `setMode`; the chat's mode is unchanged); deny/stop `{behavior:'deny', message}`. A
-  `control_cancel_request {request_id}` removes the card and is never answered; any other CLI
-  control request gets `{subtype:'error'}`. Stop sends `control_request {subtype:'interrupt'}`,
-  answers pending cards `stop` and ends the turn `stopped` at once; the stopped turn's own late
-  `result` is drained (a process that sends none within 5 s is ended). Recovery: no process
-  survives the app; `recover()` is the engine-neutral `recoverApiChats` (open turn →
-  `interrupted`), and the next send resumes with `--resume`.
-  Hand-over terminal: IPC `terminal {sessionId}` (preload `apiChatTerminal`, the composer's "Open
-  in terminal" button for engines with a terminal) → `openTerminal`: refused while a turn runs,
-  else the host process is stopped and cli-modules `cliEngineTerminal` creates or reuses the
-  chat's Claude module terminal (`engineChat` + `args` `--resume <uuid>`, or `--session-id <uuid>`
-  before the first turn; strictly validated) and the renderer shows it
-  (`cli-modules-ui` `openSession`). tmux starts `sh -c 'exec "$@"' marks-cli <bin> <args>`. Every
-  open of such a terminal (also from the sidebar) first runs the engine's hook, which refuses
-  while the chat answers and stops its host. Return rule: the next send asks
-  `cliEngineTerminalState` — `attached` (only the app's own terminal view; each view is one tmux
-  client) or `external` (more tmux clients than app views: a terminal outside the app) refuses the
-  send with `ENGINE_TERMINAL_OPEN_IN_APP` / `_ELSEWHERE` (`shared/agent-engine.ts`). The composer
-  recognises those exact texts and shows a row above it with "Close the terminal and continue here"
-  (the external text says that terminal is closed too) and Cancel; only that click sends again with
-  IPC `send {takeBackTerminal: true}` (preload `apiChatSend(id, text, {takeBackTerminal})`). Then, and
-  for `detached` without asking, `cliEndEngineTerminal` tells the app's views of that tmux session
-  they exited, detaches them and kills the session (Claude Code saved its session), and the host
-  restarts with `--resume` and sends the message. Nothing kills the TUI without that action or a
-  detached terminal. Opening the terminal is still refused while the chat answers. The TUI and the
-  host never run at once. Still needs a real run: auth
-  detection wording, `manual` vs `default`, `initialize`/`interrupt` answers and suggestion shapes
-  of the installed CLI.
-- **Terminals (one seam for every engine).** Contract: `terminal(chat)` describes the argv and
-  mode (`live` | `handover`); `openTerminal(sessionId) → {cliSessionId}` is the only entry point.
-  IPC `marksApiChat` `terminal {sessionId}` (preload `apiChatTerminal`) routes by the chat's
-  record to it; a chat without one answers "This chat has no terminal". One composer button
-  ("Open in terminal") shows for engines the registry lists with a terminal mode; its tooltip
-  follows the mode, and it is disabled while a turn runs only for `handover`. The renderer then
-  shows the module terminal by id (`cli-modules-ui` `openSession`: reload, show).
-  cli-modules `cliEngineTerminal(module, {sessionId, projectId, args, title})` keeps one durable
-  session per chat (`engineChat` + `args`, reused with new args); args are validated per module
-  (Claude: `[--settings <exactly CLAUDE_DIRECT_SETTINGS>] --resume|--session-id <uuid>`, the
-  settings for a direct chat with a router detected; Codex: `resume <thread> --remote unix:///<abs>.sock`;
-  OpenCode: `-s ses_<id> <abs cwd>`; anything else refused, also when a
-  stored session is loaded). tmux starts
-  `sh -c 'exec "$@"' marks-cli <bin> <args>`; every OpenCode terminal (engine or plain) runs
-  `OPENCODE_TERMINAL_SCRIPT` (`OPENCODE_DISABLE_AUTOUPDATE=1 exec "$@"`) instead; the TUI reads the
-  background service's URL and password itself, so neither tmux's argv nor its environment holds
-  them. Every open (also from the sidebar) first runs that module's hook
-  (`registerCliEngineOpenHook(module, hook)`): required for hand-over modules (Claude: refuses while
-  answering, stops its host), optional for live ones (Codex: starts the server; OpenCode: runs for
-  every OpenCode terminal, also a plain one, and starts the background service with the app's
-  binary and environment, so the TUI joins it instead of starting its own). A TUI reconnects by
-  itself after a service restart (checked live). `cliEngineTerminalState`/`cliEndEngineTerminal` serve Claude's return rule.
-- **Routes: direct CLI account or Claude Code Router (`router.ts`).** Claude Code Router (CCR, a
-  third-party proxy on `127.0.0.1:3456`) configures itself into the user's own CLI files
-  (`~/.claude/settings.json` `env` `ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL`/… plus `apiKeyHelper`;
-  `~/.codex/config.toml` `model_provider = "claude-code-router"`, its provider table and its own
-  `model_catalog_json`), so every Codex and Claude Code process talks to the router, never to the
-  account the CLI is signed in with. A Codex or Claude Code chat therefore has a route (ledger
-  `route`, `shared/agent-engine.ts` `AgentEngineRoute`): `direct` (default for new chats: the
-  CLI's own account) or `router` (the CLI exactly as configured; a record without `route` is
-  `router`, as every chat ran before routes). Detection reads only those two files (plus the
-  inherited `ANTHROPIC_BASE_URL`, `CLAUDE_CONFIG_DIR`/`CODEX_HOME` and the existence of CCR's
-  `settings.json.ccr-original`): Claude — a loopback base URL with CCR's port 3456, that backup or a
-  `CCR_` variable; Codex — the top-level provider is CCR's (id, table `name` or its managed-block
-  marker). A remote gateway or another custom provider is the user's own setup and never
-  overridden; without a detected router both routes are the same unmodified process
-  (`effectiveRoute`) and no choice is shown. Windows (CLIs inside WSL) detects nothing (untested).
-  **Router availability** (main/ccr, below): a router configured in those files but whose program is
-  not installed (`not_installed`) or whose gateway does not answer `/health` (`stopped`) is not
-  usable: the detection carries `unavailable` (registered by the CCR module through
-  `registerRouterAvailability`, cached 5 s, re-checked by `refreshRouterAvailability` before every
-  engine status, view, create, route change and send; without a registered provider nothing
-  changes). Then `effectiveRoute` is `direct` for both routes and the direct overrides apply to both
-  (the CLI never tries the dead router address); `chatRoutes(stored, detection)` offers both routes
-  only while the router is usable, none without a configured router, and `['direct']` plus
-  `routeNotice` (`not_installed` | `stopped`) for a chat stored on `router`, so it can move away.
-  Claude Code falls back: the same session runs with the direct settings (refused with both reasons
-  when the CLI has no account of its own). Codex cannot (a router thread keeps CCR's provider): the
-  send is refused before anything is recorded (`ROUTER_UNAVAILABLE_TEXT` + "Or switch this chat to
-  "CLI account (direct)"; Codex then starts a new thread."), and moving to direct always forgets the
-  thread (`homeRoute`). Choosing the router (a new router chat, a route change to it) is refused with
-  the same text while it is unavailable. Engine status says it (`· Claude Code Router is not
-  installed. Install it from Settings > Modules > Claude Code Router.`; `router: false`). The
-  renderer shows `routeNotice` as a row of the composer dock (`#apiChatRouteNotice`, translated by
-  code) and keeps the stored router choice visible in the route select. On a fresh machine without
-  CCR nothing is detected, no route select appears and every chat runs as before.
-  Direct overrides apply only to the processes the app starts; the user's files are never
-  written. Claude Code: precedence is flag `--settings` > local > project > user settings, and a
-  settings `env` beats the process environment, so the direct process gets `CLAUDE_DIRECT_SETTINGS`
-  (the hardening plus every router variable `CLAUDE_ROUTER_ENV_KEYS` set to `""` and `apiKeyHelper:
-  ""`). Checked live against 2.1.306: `""` reads as unset (`[gatewayDiscovery] skipped:
-  ANTHROPIC_BASE_URL is unset`, model `claude-opus-5-5`, `tokenSource: none` without a login of its
-  own, even with the router URL inherited), while `null` fails validation and Claude Code silently
-  drops the whole `--settings` layer. `claude auth status` reads the user's settings and has no
-  `--settings`, so it answers for the router route only; the direct account comes from the
-  probe's `initialize` answer. A direct send without one is refused before anything is recorded
-  ("Claude Code has no account of its own for direct chats. Run "claude auth login"…"). Codex: the
-  direct server adds `-c model_provider="openai"` (the built-in provider: `account/read` then
-  reports the ChatGPT login) and, when CCR replaced the catalog, `-c model_catalog_json="<CODEX_HOME>/
-  models_cache.json"` (Codex's own cached catalog of the account; an empty value is a directory
-  error, and a key cannot be unset with `-c`); `codexServerArgv` accepts only those two shapes.
-  Other user overrides (e.g. an `openai_base_url` of another local bridge) stay as configured.
-  Route change (IPC `setChatSettings {route}`, refused while a turn runs, Codex/Claude only):
-  Claude Code keeps its session (same session file; the next send resumes it with the other
-  route's settings; a direct `--resume` of a router-made session loads, checked live); Codex
-  threads keep the provider they started with (`Thread.modelProvider`) and their history holds
-  that provider's items, so the chat forgets its thread and the next send starts a new one on the
-  other route's server (the renderer says so; the chat's own history stays). A model the other
-  route does not list gives way to its default (Codex) or the CLI's default (Claude, `null`).
-  The hand-over Claude terminal of a direct chat runs `--settings <direct> --resume <uuid>`; a
-  Codex live terminal attaches to the server of the chat's route. Renderer: the composer's route
-  select (`apiChatComposerRoute`: "CLI account (direct)" / "Via Claude Code Router") shows only
-  when the view lists both `routes`; the model list is that route's, grouped under the route's
-  name; the header reads `Codex · GPT-6.1-Sol (gpt-6.1-sol) · direct` or `… · via Claude Code
-  Router`. `AgentEngineInfo.router` and the status detail say when a router is detected.
-Proof: `test/agent-engine-registry.test.ts` (routing, ledger migration),
-`test/agent-engine-projector.test.ts` (fixtures `test/fixtures/agent-engine/*.json`, real store),
-`test/agent-engine-claude.test.ts` (fake CLI `test/fixtures/agent-engine/fake-claude.mjs`: argv,
-turn rows, exact control responses, cancel, interrupt, failures, recovery/resume, hand-over; routes:
-direct settings, catalog per route with concrete models, direct sign-in refusal, route change on
-the same session), `test/agent-engine-router.test.ts` (detection with synthetic CCR files in a
-temporary HOME, negative cases, direct overrides), `test/agent-engine-codex.test.ts` (one fake
-app-server per route: overrides, models per route, new thread after a route change),
-`test/cli-modules.test.ts` (engine terminal args, open hook, attached/external state, take-back end),
-`test/api-chat-ui.test.ts` (offered engines, unavailable ones disabled with their reason, hidden ones
-absent; the terminal button; the take-back offer), `test/cli-chat-ui.test.ts` and
-`test/renderer-timeline.test.ts` (engine and terminal items of the same name both enabled).
-
-**OpenCode engine (`opencode`).** `agent-engine/opencode.ts` + `opencode-client.ts` (Marks-owned)
-drive **upstream OpenCode 2.x** (`anomalyco/opencode`, MIT; published only on npm as
-`@opencode/cli`; checked against 2.1.2) through its background service's `/api` HTTP API (the
-same model the retired MarksCode fork 2.0.25 had; its engine is the base). The TUI uses the same
-service, so the chat and an attached TUI share one session. Routes (checked against
-`GET /openapi.json` of 2.1.2 and live): `/api/info`, `/api/model[/default]` (`location[directory]`),
-`POST /api/session {title, location:{directory}, model, permissions}`, `GET|PATCH
-/api/session/:id` (PATCH replaces the ruleset), `/api/session/active`, `/api/session/:id/
-{prompt {text} → {data:{id}} | interrupt | model {model:{providerID,id,variant}} | message?order=
-desc | permission[/:req[/reply {decision, message}]]}`, SSE `/api/event` (`data: {id,type,data}`,
-`: heartbeat`). Errors answer `{_tag, message}`.
-- Service (`opencode/service.ts`): upstream's per-user background service (`opencode service
-  start|stop|restart`; it runs `<binary> serve --service`, default port 49374, registers
-  `{id, version, url, pid, password}` in `<XDG_STATE_HOME>/opencode/service.json` and keeps the
-  password in `<XDG_CONFIG_HOME>/opencode/service.json`; it inherits the caller's environment).
-  The app starts it on first use (create/send/models/terminal open; status never starts it) with
-  the resolved binary and `opencodeServiceEnvironment` (no `ELECTRON_RUN_AS_NODE`,
-  `OPENCODE_SERVER_*`/`OPENCODE_PASSWORD` or MarksCode variable/PATH entry; plus
-  `OPENCODE_DISABLE_AUTOUPDATE=1`, which 2.x's updater honors). It is the app's own only when
-  `/proc/<pid>/exe` is the resolved binary (` (deleted)` = our file before an update); without an
-  exe (macOS) the version must match. Another OpenCode's service is `foreign`: the engine is
-  unavailable ("…runs another OpenCode program…Restart it from Settings > Modules > OpenCode") and
-  only the card's Restart (`service restart` with our binary, user-confirmed) replaces it; `service
-  start` alone would leave it (checked live with 2.1.1 vs 2.1.2). Only a loopback http URL gets the
-  password; `/api/info` must answer the registered pid. The service outlives the app (quit only
-  closes event streams). Module Stop/Disable stop it when it is the app's own. After an update
-  (`requestOpenCodeRestart`) it restarts at once when nothing runs (no app turn and
-  `/api/session/active` empty, so a TUI run counts), else `restartPending`, retried when a turn
-  ends and on the next use: no running answer is cut. Windows: the same commands inside WSL
-  (untested).
-- `status()` (never throws): Command capability, module enabled, binary (cli-modules
-  `cliModuleState`: the module's own `bin/opencode` first, else PATH), its `--version` (`opencode
-  v2.1.2`) probed with a private HOME inside the gate `opencodeSupport`: 2.1.x ok, newer 2.x
-  available with "newer than tested", 1.x, 2.0 and 3.x unavailable ("OpenCode 2.1 or a newer 2.x is
-  needed"); a PATH binary is noted "not installed by Chat Marks"; a stopped service is noted "starts
-  on first use"; a foreign service is unavailable. The name `opencode` can never resolve a MarksCode
-  binary, and a binary path inside MarksCode's folders is refused.
-- `create`: approved local project only (`localProjectPath`; WSL path on Windows). The session is
-  created at that location with the default model (`/api/model/default`) or the chosen one and the
-  ruleset `shell * ask`, `edit * ask`, `question * deny` (a turn must not block on a form),
-  `edit /*` and `read /*` deny (outside the project resources are absolute), `external_directory *
-  deny`, `edit .markscode/*` and `edit */.markscode/*` deny (inside the project resources are
-  relative; the last matching rule wins, `*` matches `/`; all checked live: `/etc/hostname` →
-  external_directory, `.markscode/a.txt` and `sub/.markscode/b.txt` → denied).
-- `send`: refused while `/api/session/active` lists the session (its TUI); the projector opens
-  the turn, `/api/event` connects (`server.connected`), then `POST …/prompt {text}`; its answer's id
-  is the question. Mapping: `session.text.delta/ended` → text_delta/text_final (reasoning never
-  shown); `session.tool.input.started` (name) + `tool.called` → tool_started; `tool.success/
-  failed` → tool_finished (`shell` → command with `metadata.exit`; `write/edit/patch` → patch with
-  `metadata.files` or the diff its permission request showed (2.x `write` reports none); `read/
-  glob/grep/list` → read; `error.type permission.rejected` → declined); `session.step.ended`
-  tokens summed per assistant message → usage (`session.usage.updated` is the session total and
-  ignored); `session.execution.succeeded/failed/interrupted` end the turn (interrupted: the app's
-  Stop → stopped, else interrupted "stopped in its terminal").
-- Approvals: `permission.asked {id, sessionID, action, resources, save, metadata, source}` →
-  ApprovalGate card bound to sha256 of `{sessionID, requestID, action, resources}`. `approve` reads
-  `GET …/permission/:req` back and refuses a vanished or changed request, then `…/reply
-  {decision:'once'|'reject', message?}`. **"Always" is never sent upstream**: 2.x saves an
-  `always` as a project-wide allow rule (`/api/permission/saved`, persistent, and it beat another
-  session's `edit * ask` in a live check); the app answers `once`, replaces the chat's ruleset with
-  its Auto one and switches the chat to Auto (the client cannot even send `always`). Stop: `POST
-  …/interrupt`, which settles pending requests itself (nothing is answered); the turn ends on
-  `execution.interrupted` or after a 5 s grace. A `permission.replied` this app did not send (the
-  TUI) removes the card.
-- The stream is volatile: bounded lines (1 MiB) and records (4 MiB), 45 s silence = dead,
-  reconnect with backoff (250 ms … 8 s, then interrupted). After every reconnect: messages (newest
-  50, oldest first) → missed settled texts, finished tools and step tokens, pending permissions →
-  new/vanished cards, `/api/session/active` + the session's `outcome`/`time.idle` → the end.
-- Recovery (claimed, `claimTurnRecovery`): the service outlives the app, so a turn left open is
-  re-attached while its session still runs, else what finished is imported and the turn closes
-  with the session's outcome. Recovery never starts the service; a stopped one closes the turn
-  interrupted.
-- Terminal (live, through the shared seam): args `-s <ses_id> <folder>` (the TUI attaches to the
-  background service session; checked live in tmux, no second server); opens while a turn runs.
-Proof: `test/agent-engine-opencode.test.ts` (fake 2.1.2 service in-process plus the real
-`service.ts` with a fake host: status gate incl. foreign service, start on first use with the
-sanitized environment, ruleset, full turn mapping with diffs and per-step usage, once / always→
-once+Auto (never `always`) / stale / changed / deny, TUI reply, Stop→interrupt with nothing
-answered, TUI interrupt, failure, busy session, SSE drop + reconcile, re-attach and close after a
-restart, terminal args and hook, Basic auth never logged; service: registration trust, Start/Stop/
-Restart and foreign refusal, update restart with a turn or a TUI session running, stale service on
-next use, environment), `test/cli-modules.test.ts` (OpenCode args, the terminal script, the hook
-also for a plain terminal), `test/api-chat-ui.test.ts`. Checked live with the real 2.1.2 (temporary
-HOME/XDG, as the user): installed through `installUpstream` from npm (integrity checked,
-`opencode v2.1.2`), service started through `ensureOpenCodeService` (`/proc/<pid>/exe` = the
-module binary, `OPENCODE_DISABLE_AUTOUPDATE=1` in its environment), 11 models incl. OpenCode's free
-ones, a chat on `opencode/minimax-m3.1-flash-free` (free): shell card → "always" → `once` + Auto,
-no saved project rule upstream, `echo` row and answer, turn completed; the TUI attached in tmux
-showed the same session; restart-after-update path and Stop. Needs a real run: the chat UI end
-to end, Windows/WSL, macOS.
-
-### Upstream modules: OpenCode and ZeroClaw
-
-`main/upstream/` (Marks-owned, IPC `marksUpstream:request` `status|install|service|facts`, sender/frame
-checked; preload `upstreamStatus/Install/Service/ZeroClawFacts`, progress `marksUpstream:progress`) installs and
-updates an upstream CLI from its official release into the user's module folder, without root,
-like the CLIProxyAPI card but per user. Each module names a `ReleaseSource` (`upstream/install.ts`):
-- GitHub (`githubSource`, `github-release.ts`, shared with CLIProxyAPI; ZeroClaw): `releases/latest`
-  of the trusted repository only (`vX.Y.Z`, no draft/prerelease), each asset's API `digest`
-  (`sha256:…`), downloads only from `https://github.com/<repo>/releases/download/` through GitHub
-  release hosts (bounded, at most five redirects).
-- npm (`npmSource`, `npm-release.ts`; OpenCode 2.x): only `https://registry.npmjs.org/` (no other
-  host, no redirect, no credentials). `/<pkg>/latest` (`@opencode%2fcli/latest`: exact x.y.z, its
-  `optionalDependencies` must list the host's platform package at that same version), then the
-  platform package's version document (`@opencode%2fcli-linux-x64/2.1.2`, bounded 1 MiB), whose
-  `dist.tarball` must be exactly the canonical URL and whose `dist.integrity` (SRI `sha512-…`) must
-  match the downloaded tarball before anything is extracted.
-- `installUpstream(spec, confirmedVersion, mode)`: refuses a latest other than the one the user
-  confirmed (`version_changed`); picks the build for the host (`HOST_PROBE_SCRIPT`: `uname -m`,
-  avx2 in /proc/cpuinfo, musl); checks the tar listing first (only regular files and folders, no
-  absolute or `..` path, nothing outside the allowlist); extracts only the allowlisted members
-  (with `--strip-components` for npm's `package/bin/`) into a private 0700 `<module>/.stage-<uuid>`
-  (same filesystem); each binary must be a regular non-link ELF file and report exactly the
-  confirmed x.y.z under `env -i` with a private HOME/XDG; then promotes: `file` layout = rename over
-  the old binary (a running service keeps its inode), `directory` layout = `bin` → `bin.old`,
-  stage → `bin`. Every step is argv to a fixed program, through a Runner: direct on Linux,
-  `wsl.exe --exec` on Windows (the archive copied into WSL and re-checked with `sha256sum`;
-  untested). Destination: `<userData>/modules/<id>/bin`, or `~/.local/share/chat-marks-modules/<id>/bin` in WSL.
-- OpenCode (`opencode/release.ts`, 2.x only; 1.x GitHub releases are a different server API and are
-  not used): `@opencode/cli-linux-<x64|arm64>[-baseline][-musl]` (baseline on x64 without avx2),
-  tarball `package/package.json` + `package/bin/opencode`; only `package/bin/opencode` is
-  extracted (256 MiB bound; 2.1.2 x64 is 99 MB). The update indicator compares installed vs npm
-  latest; a latest outside the gate (3.x) is shown "not supported yet" and never offered. After an
-  update the service restarts without interrupting a running answer (`requestOpenCodeRestart`).
-  OpenCode's own `opencode upgrade` is never offered and its auto-update is off.
-- ZeroClaw (`zeroclaw/release.ts`, `zeroclaw-labs/zeroclaw`, Apache-2.0, checked against 0.8.6):
-  `zeroclaw-<x86_64|aarch64>-unknown-linux-<gnu|musl>.tar.gz` + `SHA256SUMS`; installs `zeroclaw`,
-  `zerocode` (the TUI, which needs the daemon's exact version) and the dashboard `web/dist/`
-  beside them (`<dir-of-binary>/web/dist` is one of the gateway's auto-detected locations);
-  `zerorelay` is not installed. ZeroClaw is an autonomous agent to configure, **not a chat or
-  terminal type**: it never appears in New chat, the project's New terminal submenu or the sidebar
-  Terminals (`cli-modules-ui.ts` `TERMINAL_MODULE`; test `cli-chat-ui.test.ts`). It has its own
-  page instead: the primary sidebar item **ZeroClaw** right below Pets (`#sidebarZeroClaw`,
-  `data-sidebar-page="zeroclaw"`, claw mark, shown only while the module is enabled) opens the
-  `zeroclaw` main view (`data-panel="zeroclaw"`, a `plugins-panel` beside Plugins/Skills/Pets;
-  `main.ts` `showTab` counts it as a library page; the old `module-zeroclaw` Settings sub-page is
-  gone and `normalizeTab` maps that name to it, or to Settings > Modules while disabled; disabling
-  the module while the page is open goes back to the chat). Its Modules card keeps install and
-  update and links to the page ("Open ZeroClaw"); the page links back ("Manage in Settings >
-  Modules"). Sections: Status (state, installed/latest version), Agent ("Configure agent" opens
-  `zeroclaw quickstart`, `cliCreateSession(…, 'quickstart')`, args `['quickstart']` only, in a
-  terminal inside the page, one reused session; a setup that ended is started again, one still
-  running is reattached; when it ends the page says so and the terminal keeps its last output) and
-  Settings. **This area grows with ZeroClaw settings over time**; it starts
-  with read-only key facts (`zeroclaw/settings.ts`, IPC `marksUpstream` `facts`): agent aliases
-  (`zeroclaw agents list`) with each one's model provider, memory backend and enabled flag, the
-  runtime, the gateway address and the cost limits, each through `zeroclaw config get --json` of a
-  fixed non-secret path. Checked against 0.8.6 with a temporary HOME: `status`, `config get` and
-  `agents list` write a default `~/.zeroclaw/config.toml` (and `data/`, `shared/`) when none exists,
-  so nothing runs until ZeroClaw is configured (the page says "Not configured yet"); with a
-  configuration they read without rewriting it. `zeroclaw update` is never offered (it could
-  update `zeroclaw` alone). Apart from ZeroClaw's own reads, `~/.zeroclaw` (shared with the
-  retired MarksClaw fork) is never touched (only its `config.toml` existence is checked), with one
-  exception below.
-- ZeroClaw terminals (`cli-modules.ts` `ZEROCLAW_TERMINAL_SCRIPT`, quickstart and `zerocode`):
-  `sh -c '<script>' marks-cli <bin> [quickstart]` runs ZeroClaw under `umask 077`, first removes
-  only the group/other write bits of `~/.zeroclaw` and `~/.zeroclaw/data` when each is a real
-  folder owned by the user (never through a link), and after ZeroClaw exits keeps the pane open
-  with its last output and `[<bin> exited with status N. Press Enter to close.]`. Found with 0.8.6
-  as the user (temporary HOME, tmux attached through node-pty like `cliOpen`): ZeroClaw creates
-  those folders with the session umask (002 → 775) and its daemon then refuses them ("config
-  lifecycle directory …/data is writable by other users (mode 775)"), so `zerocode` exited before
-  drawing and tmux's alternate screen took its error with it. The facts reads (`settings.ts`) run
-  under the same umask. `zeroclaw quickstart` itself drew fine in tmux.
-- "Configure agent showed nothing" (2.1.44.1): the setup terminal's mount was a block, so the
-  terminal body was 0 px high, xterm fitted 1 row and `cliOpen` asked for `rows: 1`, which the IPC
-  schema (2–200) refuses before anything starts (no tmux session, no `~/.zeroclaw/config.toml`);
-  the refusal was written into the 0 px terminal. Fixed in `settings.css` (the mount is a flex
-  column) and `workspace-terminal.ts` (sizes sent to main are clamped to 2–500 × 2–200). Proof:
-  `cli-chat-ui.test.ts`, `cli-modules.test.ts` (launcher argv, the script with a real `sh`).
-- UI (`renderer/upstream-manage-ui.ts` in the module's card): installed version (or "not installed
-  by Chat Marks" for a PATH binary), latest release, "Update available", support notes, OpenCode's
-  background service (running on port / stopped, starts on first use / run by another OpenCode,
-  restart pending) with Start / Stop / Restart (Stop and Restart confirmed), and one Install/Update
-  button confirmed with `window.confirm` naming the source (npm registry / GitHub).
-Proof: `test/upstream-release.test.ts` (npm platform package matrix, the 2.x gate, `opencode
-v2.1.2` parsing, registry host allowlist, exact versions, sha512 integrity ok/mismatch, no
-redirect, canonical tarball URL, member allowlist of the npm tarball, OpenCode install/update with
-rename, refusals (moved latest, integrity, missing platform build, foreign tarball URL, extra or
-linked member, non-ELF, wrong version); GitHub digest/SHA256SUMS, redirect hosts and ZeroClaw's bin
-swap, with real `tar` archives). Installed through this code from the real sources on Linux
-(OpenCode 2.1.2 from npm, integrity-verified, `opencode v2.1.2`; ZeroClaw 0.8.6, `zeroclaw 0.8.6
-(c473221)`, `zerocode 0.8.6`).
-
-### Claude Code Router module (`ccr`)
-
-`main/ccr/` (Marks-owned; IPC `marksCcr:request` `status|install|service|openUi`, sender/frame
-checked; preload `ccrStatus/Install/Service/OpenUi`, progress `marksCcr:progress`) manages Claude Code
-Router (`@musistudio/claude-code-router`, MIT, `musistudio/claude-code-router`; checked against
-3.1.3), the gateway behind the "Via Claude Code Router" route. It is a module card in Settings >
-Modules (`renderer/ccr-manage-ui.ts`, created by `marks-modules-ui.ts` after the CLI modules), not a
-chat or terminal type, with no activation toggle: the route needs it installed and configured.
-- Copies (`service.ts`): Chat Marks' own copy is an npm prefix `<userData>/modules/ccr/versions/
-  v<x.y.z>-<8 hex>/`, the one in use named by `<userData>/modules/ccr/current` (replaced by rename),
-  plus the launcher `<userData>/modules/ccr/bin/ccr` (`exec <node> <cli.js> "$@"`); it takes
-  precedence over PATH. A new version is a new folder, so a running daemon keeps its files; an older
-  folder is removed only when no daemon runs from it (`pruneVersions`, by the process list). A copy
-  the user installed (the `ccr` on PATH, else `~/.local/bin`, `~/.npm-global/bin`, `~/.volta/bin`,
-  `/usr/local/bin`, `/usr/bin`) must resolve to this package's `dist/main/cli.js` (its package.json
-  name, x.y.z version and `bin.ccr`); it is shown as "Using installed <path> <version>" (home as `~`)
-  and used as it is. It can be updated in place only after confirmation and only when its npm
-  prefix (`<prefix>/lib/node_modules/…`) and package folder are writable by the user (never with
-  administrator rights; otherwise `external_not_writable`), and "Install a copy managed by Chat Marks"
-  is offered beside it.
-- Install/update (`release.ts`): CCR is a Node.js program (`engines.node >=22`) with runtime
-  dependencies, one native (`better-sqlite3`, its config store): 3.1.3 pulls 101 packages, ~110 MB.
-  So the system's own Node.js (>= the `engines` major, else `node_too_old`) and npm do the tree,
-  under these rules: the main tarball comes from the registry through `npm-release.ts` (registry
-  only, no redirect, canonical URL, latest must still be the confirmed version: `version_changed`)
-  and is used only after its SHA-512 equals `dist.integrity`; `npm install --prefix=<stage>/app
-  --ignore-scripts --omit=dev --no-save --registry=https://registry.npmjs.org/ --userconfig=<empty>
-  --no-audit --no-fund -- <verified package.tgz>` (no package runs a script; `npm_config_*` and the
-  app's Electron variables are removed from its environment); then `npm rebuild -- better-sqlite3`
-  only (`NATIVE_PACKAGES`: its `prebuild-install || node-gyp rebuild` fetches the prebuilt binding
-  from better-sqlite3's own GitHub releases); the installed package must report exactly the version
-  and the binding must open a memory database (`node -e`) before the folder is renamed into
-  `versions/`. Stage `<module>/.stage-<uuid>` (0700) is removed in every case. The gate:
-  `ccrSupport` 3.x (`ok`, `newer` above 3.1.3), anything else `unsupported` (never offered).
-  Errors: `node_missing`, `node_too_old`, `npm_missing`, `npm_failed`, `version_mismatch`,
-  `native_failed`, `checksum_mismatch`, `version_changed`, `unsupported_version`, … (translated in
-  the card).
-- Service: `node <cli.js> start --daemon --no-open` (it starts `cli.js serve --daemon-child` for the
-  web UI and a gateway child, then exits; its stdout names the web UI with its token, so it is
-  never logged or returned) and `node <cli.js> stop` (stops the daemon `~/.claude-code-router/
-  service.json` names), with the copy in use; Restart = stop, wait for the gateway to go, start,
-  wait for `/health`. State = the gateway's own `GET http://<host>:<port>/health` (200 JSON with a
-  `status`; checked: `{"runtimeId":…,"status":"ok",…}` on 3456; the web UI port answers 404 there),
-  plus `ps -eo pid=,args=` for which copy the daemon came from. The gateway address is read,
-  read-only, from CCR's store `~/.claude-code-router/config.sqlite` (`node:sqlite` with
-  `readOnly`, `app_config` row `default`, only `gateway.host`/`gateway.port`, else `HOST`/`PORT`),
-  else from the user's CLI files' loopback router URL (`routerAddressFromCliFiles`), else
-  127.0.0.1:3456. "Open router UI" opens the `url` CCR registered in `service.json` (only an http
-  loopback URL of a live pid) with `shell.openExternal`; the address never reaches the renderer.
-- No downtime: after an install or update the router restarts with the copy in use only when no
-  routed Codex/Claude Code turn runs (`routedTurnsRunning`, probes registered by both engines), else
-  `restartPending` (checked every 5 s); a stopped router stays stopped. Stop and Restart are
-  confirmed, saying when routed chats are answering.
-- The user's files: the module never writes `~/.claude/settings.json`, `~/.codex/config.toml` or
-  anything in `~/.claude-code-router` (CCR edits those itself), and never prints or copies a key or
-  token. `configured` = the router detection of those files (Claude Code, Codex).
-- Card: state (Running / Stopped / Not installed), installed version (managed / "Using installed"),
-  latest release with "Update available", router address and which copy runs it, restart pending,
-  which CLIs it is configured for (or how to configure them in the router UI), notes (newer/
-  unsupported version, why it cannot install), one confirmed Install/Update button naming the npm
-  registry, Start / Stop / Restart router, Open router UI. Linux only (`unsupported_platform`
-  elsewhere; the routes detect nothing on Windows).
-Proof: `test/ccr-module.test.ts` (version gate, registry-only metadata, moved latest, integrity
-mismatch, npm/service argv, install into a version folder with launcher and pointer, refusals before
-npm, failures keeping the old copy, an installed copy shown and updated in place, daemon process
-parsing, `/health`, the config store read-only with synthetic keys, web UI URL checks, start/stop
-through the CLI, restart only without routed turns, fresh machine, configured-but-missing/stopped
-fallback), `test/ccr-manage-ui.test.ts` (card states), `test/agent-engine-claude.test.ts` and
-`test/agent-engine-codex.test.ts` (fallback/refusal with an unavailable router), `test/api-chat-ui.test.ts`
-(route notice). Checked live as the user (2026-10-22): the installed 3.1.3 (`~/.local`) was found,
-running from that copy on 127.0.0.1:3456 (port read from its store), configured for Claude Code and
-Codex, read-only; an install of 3.1.3 through this code into a temporary prefix and HOME (integrity
-verified, 92 top-level entries, 110 MB, better-sqlite3 built, 21 s with a cold npm cache) whose
-launcher answered `--help` and whose `start --daemon --no-open --port 3497` / `stop` ran in that
-temporary HOME without touching the user's running router.
-
-### CLIProxyAPI module management
-
-`main/modules.ts` adapts the systemd service (`cli-proxy-api.service`, `/usr/local/bin/cli-proxy-api`,
-start/stop/restart/enable/disable through `pkexec systemctl`). It identifies the service by the root
-banner (`GET /` → `CLI Proxy API Server`) and the console page title, never by an unauthenticated
-management request: CLIProxyAPI counts each one as a failed login and bans the loopback client for
-30 minutes after five. `main/cliproxy/` (Marks-owned, IPC `marksCliProxy:request`, sender/frame
-checked; preload `cliProxy*`, progress `marksCliProxy:progress`) adds:
-- versions (`release.ts`): installed = the binary's own `CLIProxyAPI Version:` line (`-config
-  <absent> -h`, 5 s); latest = GitHub `releases/latest` of `router-for-me/CLIProxyAPI` (official
-  community releases only, x.y.z, cached 1 h, bounded). A version that is not exactly x.y.z
-  (e.g. `-dirty`) is a local build and the UI warns that updating replaces it;
-- install/update (`installer.ts`, Linux x64/arm64; other platforms keep the guide/releases page):
-  the default `CLIProxyAPI_<v>_linux_<amd64|aarch64>.tar.gz` (never `_no-plugin`) and
-  `checksums.txt`, redirects only to GitHub release hosts, SHA-256 checked before extraction,
-  `/usr/bin/tar … -- cli-proxy-api` into a private 0700 staging dir, ELF check, then ONE
-  `pkexec /bin/sh -c <constant script> <name> <staged paths>`: update = install as
-  `.marks-new` + `mv` + restart if active; fresh install = system user, state dir, config only
-  when absent (from the release's `config.example.yaml`: 127.0.0.1:18081, generated management
-  password and `sk-marks-` key, saved as secrets only when the script printed `config-written`),
-  fixed unit (upstream unit + `ReadWritePaths=/etc/cli-proxy-api`), `enable --now`. The renderer
-  sends the version the user confirmed; a different latest release is refused;
-- management (`management.ts`): password = encrypted secret `marks:cliproxyManagementKey`, saved
-  only after `GET /v0/management/config` answers 200 (401 = wrong), never returned; a rejected
-  password is not retried until replaced. API keys: `GET /v0/management/api-keys` (renderer sees
-  sha256-prefix id + last 4), Create = `PATCH {old:new,new:new}` (appends) then `setApiChatKey`,
-  Revoke = `DELETE ?index=n` after re-reading the list by id (clears the chat key if it was it).
-  Writes fail with `management_save_failed` when the service cannot write its config (the
-  upstream unit mounts `/etc` read-only);
-- save repair for existing installs (`installer.ts` `repairConfigWrites`): offered when a key write
-  answered `management_save_failed`, or proactively when `systemctl show -p ProtectSystem -p
-  ReadWritePaths` reports strict/full without `/etc/cli-proxy-api` covered, or root still owns
-  that directory. After confirmation, ONE `pkexec /bin/sh -c <constant script>` (no arguments)
-  writes the drop-in `cli-proxy-api.service.d/marks-writable-config.conf`
-  (`ReadWritePaths=/etc/cli-proxy-api`), `chown cli-proxy-api:` the directory and `config.yaml`
-  (modes unchanged), `daemon-reload`, and restarts only an active service; the unit is not edited.
-The installed version probe is cached by the binary's path, mtime and size.
-The console opens signed in: with a stored password, `seedConsoleLogin` loads `/healthz` in the
-ephemeral partition, checks the origin, writes the page's own `managementKey`/`apiBase`/
-`isLoggedIn` localStorage entries, then loads `management.html` (same request fence).
-UI: `renderer/cliproxy-manage-ui.ts` inside the CLIProxyAPI card (confirmations via
-`window.confirm`). Proof: `test/cliproxy-module.test.ts`, `test/modules.test.ts`,
-`scripts/verify-cliproxy-module.cjs`.
-
-### MarksPanel application admission
-
-`main/markspanel-auth.ts` owns the mandatory MarksPanel login boundary. On every startup,
-the encrypted OS credential store is consulted and the bearer is validated against
-`https://marks.ia.br/api/user`; expired access tokens are renewed through the existing
-device-token endpoint. Without valid identity proof, the main workspace, IPC and MCP
-listeners do not start. The dedicated sandboxed login window offers server-mediated
-email/password and device-code authorization, with credentials and tokens withheld from
-the renderer. The encrypted session records the instant of successful user authentication:
-login admission expires after seven days even if the bearer/refresh token is still accepted.
-Refreshing a bearer preserves that instant; an older stored session without an authentic
-timestamp requires a new login. After admission, one main-owned check refreshes or validates
-the session every 60 seconds. A revoked/invalid/expired login clears the local secret and closes the app;
-an unavailable server closes this runtime while retaining encrypted credentials for a
-later startup. The General page's sign-out action clears that local session and exits.
-There is no verified server-side token-revocation endpoint, so local sign-out must not
-claim to invalidate already issued remote credentials. `test/markspanel-auth.test.ts`
-covers startup/refresh/revocation and negative network responses; a real account remains
-necessary for provider-side acceptance evidence.
-
 ### Images
 
 `view_image` accepts PNG/JPEG/GIF/WebP under an 8 MiB raw bound and explicit decoded-pixel/memory
@@ -2540,7 +1667,12 @@ has its own draft key. Manual deletion remains deleted; accepted openings retire
 draft as the outbox/session takes ownership. Navigation still fences stale async imports.
 Draft text is also written to the renderer's local storage (`composer-drafts.ts`, the newest 100
 drafts in at most 1,000,000 stored characters), so an unsent draft survives a restart; staged files and a new
-chat's Goal/Loop choices stay window-local. A chat other than the open one that holds a draft shows
+chat's Goal/Loop choices stay window-local. The renderer publishes its live staged attachment IDs
+for every draft and pending admission through `sessions:retainDraftAttachments`. Staging checks the
+current window's references and the latest published outbox membership for each file eligible
+for pruning after 24 hours. It does not take the outbox lock while staging; validation renews
+the file's age to cover admission until the row is published. Releasing the last reference makes
+an expired file eligible again. A chat other than the open one that holds a draft shows
 a pencil mark on its sidebar row, and removing a chat removes its saved draft.
 
 The chat composer and queued-message editor have no HTML character cap. Send and queue edits
@@ -2854,23 +1986,14 @@ Fiber terminal check), since the turn goes on once the person answers (#1977: 2.
 12 s and lost every answer section that followed). Its last message is not published as `final`
 meanwhile (the recorder closes a turn on a final), nor for 10 s after the card goes (`APPROVAL_SETTLE_MS`: the old final can still be on the page while the turn goes on), and the app's Stop still ends it as stopped. The chat gets one `approval-wait:` progress row (texts in
 `src/shared/approval-wait.ts`, translated by the renderer, with Open in browser) and, after 30 s, one
-stop-notice-style desktop notice whose click opens the chat in the app. The app answers only from
-an exact CEO choice, a saved CEO rule whose provider action identity and live scope still match,
-or marks-coo's separate opt-in Company authority below.
-The session list carries every waiting chat as `approval`; a catalog-only
+stop-notice-style desktop notice whose click opens the chat in the app. The app never answers the
+card on its own. The session list carries every waiting chat as `approval`; a catalog-only
 `session:changed` fires when a wait starts, ends, or goes stale with no poll left to say so.
-The central Approvals view (`src/renderer/approval-inbox.ts`) reads the same pending-card
-projection and refreshes on `onSessionChanged`, so newly observed cards and card removals appear
-while the view remains open. Unknown and incomplete layouts stay visible; without a provider-owned
-action identity and matching saved CEO rule they require an exact manual decision.
 
 Since 2.1.38 the person can answer it in the app. With `approval=1` the page also sends
-`approvalCard` (JSON `{ id, lines, raw, complete, allow, nativeRequestId, structuredTool }`: an id per card element, kept in a
-`WeakMap` while it stands; a bounded display excerpt plus provider-observed full text and an
-explicit completeness bit, separate from line/character limits; and whether Allow once is enabled,
-which ChatGPT disables in a chat without external app access). Main uses `complete === true` as
-the sole proof that provider text was fully read; a long complete card is not treated as truncated,
-and a short incomplete card remains incomplete.
+`approvalCard` (JSON `{ id, lines, allow }`: an id per card element, kept in a `WeakMap` while it
+stands; up to 8 lines of the card's text without its buttons and key hints, 300 characters each; and
+whether Allow once is enabled, which ChatGPT disables in a chat without external app access).
 `CLF_DOM.approvalCard()` reads it and `answerApprovalCard(node, 'deny'|'allow')` presses the button
 whose `<kbd>` hint is `Esc` (Deny) or `⏎` (Allow once), never the options menu beside Allow once
 (where "always" lives), and only while `node` is still the waiting card. The row's panel (renderer
@@ -2882,57 +2005,6 @@ the page carries each token out once and reports `approvalResult` (`clicked`, `c
 `unavailable`) on its next poll. A new card drops an unsent answer; one nobody took within 30 s is
 `expired`. A standing card polls at the active cadence (2 s) even in a hidden tab.
 `sessions:approvalCard { id }` gives the panel the card and the last answer's outcome.
-An automated COO/Blanket answer whose page receipt is `card_changed` may be re-evaluated only when a
-different DOM card is observed with the same provider `nativeRequestId` and structured action digest;
-current Company ownership, policy and grant authority are checked again before a new token. A CEO
-click is never carried across that redraw. If a CEO clicks a stale inbox card with no live wait, the
-trusted click can request a full origin-page card rescan, but does not carry Allow or Deny into it.
-
-Unified approval choices are a CEO-directed target (2026-11-17), not yet a complete implementation:
-Allow once, remember for this chat, remember for this project, four hours, until app restart, and
-deny, with a single card and an audit row for every choice. Saved choices must use provider-owned
-connector/tool/action identity and local owner scope, never matching prose. Incomplete display text
-may match only with the same provider request identity and an independent MCP receipt proving the
-request, slot, setup profile and actual risk categories. Every actual risk must be covered; absent
-identity, stale owner, changed scope or revoked choice stays held. The current fluidity work extends
-project action grants and adds an in-memory until-restart action rule, both bound to structured
-action identity and slot/profile. The until-restart choice is still in the native consent dialog,
-not yet in the unified card; chat/four-hour scopes, the single-card UI and complete audit coverage
-remain pending.
-
-Chat Marks (2026-10-29): the one other filer of that same answer is marks-coo, under the CEO's
-opt-in, revocable authority in Company settings (`cooHostApproval` in company.json: `enabled`,
-`epoch`, `riskTerms`, `categories`, `audit`; off by default; enabling asks a native confirmation, IPC
-`marksCompany:request { action: 'cooHostPolicy' }`). After each `/activity` poll's
-`noteApprovalCard`, `cooHostApprover().consider(conversationId)` (`src/main/company-coo-approval.ts`)
-files Allow once through `requestApprovalAnswer` and `wakeApprovalConversation` only when
-`companyApprovalOwner` finds the conversation id on exactly one live admitted/running ticket (or the
-verified delegated chief binding), the complete command is recognized by the finite allowlist, its
-category is enabled (for risk operations), no CEO risk term matches the card's words, the provider
-reported the card complete, Allow once is enabled and no person's answer is pending. Unknown commands,
-shell syntax, scripts, wrappers and any deletion, data loss or machine-stop operation always require CEO.
-Every `read_file` card goes to the CEO. Shell reads (`cat`/`head`/`tail`/`wc`/`grep`) are approved only when
-no path component is a symlink (`lstat` per component), the target stays inside the chat's local
-workspace and does not match the sensitive-file filter; the residual race of the agent swapping a
-regular file during the approval window is accepted.
-Historical projectDelete grants are ignored and removed on migration. A chat no
-Company record names is left alone; ambiguous, risky or Allow-disabled cards are audited as
-`held-*` and the CEO is told through the notification center (`approval-pending`). Every policy
-change bumps the epoch and first calls `revoke`, which withdraws unsent answers
-(`withdrawApprovalAnswer`); the store refuses an `allowed` audit row of another epoch.
-
-A card waiting in a chat that is not on screen is named in the window's notices
-(`#approvalNotice`, renderer `paintApprovalNotice`): one line per waiting chat, "worker-1 waits for
-your approval" for a worker of the open chat (its parent's title added otherwise, a chat's own title
-for any other chat), the open chat's workers first, each with Open (shows the Chat page and that chat)
-and the same `approvalCardPanel` Deny / Allow once. Lines are kept by session id, so a repaint never
-re-reads a card or drops an answer being sent; the open chat's own card stays in its timeline only.
-Off the Chat page the catalog is not reread, so a `session:changed` there reads only the waiting set
-(`scheduleApprovalRead`). The desktop notice is retried on later polls while the notifier returns
-`false` (the window had focus), so leaving the window still tells the person. A poll that sees the
-card go keeps the episode as answered before it awaits anything, and writes "answered" only when no
-redraw took the episode back meanwhile (live 2.1.44.1, 2026-10-22: two workers of the open prime
-waited 85 minutes while the window had focus and only a folded dot said so).
 
 At ordinary silence recovery, a never-offered immediate correction takes priority over generated
 Goal/Loop work and is sent as a normal native user message. Include at most the next eligible
@@ -3207,21 +2279,63 @@ No periodic generated-input daemon is part of this design; old periodic rows are
 ### Scheduled runs (#1826)
 
 A chat's own message sent into that same chat at set times; one schedule per chat, durable
-`scheduled-runs` (`main/scheduled-runs.ts`, rules in `shared/schedule.ts`). Kinds: every n minutes
-(1–60, real minutes from when it was saved), every n hours (1–24, real hours from when it was saved),
-daily, weekdays and weekly at a local `HH:MM`. The global runner admits at most three queued
-scheduled runs at once; archived chats are never sent a scheduled message. A time
+`scheduled-runs` (`main/scheduled-runs.ts`, rules in `shared/schedule.ts`). Kinds: every n hours
+(1–24, real hours from when it was saved), daily, weekdays and weekly at a local `HH:MM`. A time
 the spring clock change skips runs at the first minute after it; a repeated autumn hour runs once.
 Checked every 30 s and on `powerMonitor` resume. A due run is one `enqueueInput` row with
-`scheduled { scheduleId, dueAt, late }`, mode `after-turn` while the chat has an active turn
-(never joining it), else `auto`, so read-only mode, the "slow down" hold and a missing browser hold
+`scheduled { scheduleId, dueAt, late }`. The outbox chooses `after-turn` only for a
+recorded active turn with a durable completion boundary; browser-only activity without such a
+boundary remains an `auto` browser send that waits for the live idle policy. Scheduled rows never
+join the active model turn through the tool or direct-composer path; browser claim and Send
+authorization recheck eligibility. Read-only mode, the "slow down" hold and a missing browser hold
 it like any automatic send. Exactly once: the row id is derived from the schedule id and `dueAt`, so
 a crash before the schedule is saved queues the same id and the queue keeps one row. Missed runs
 (app closed, asleep) send one run, `late` when more than 2 min after its time; a time whose previous
-run still waits in the queue is skipped; a refused queueing skips that time once (no 30 s retry
-loop); saving or resuming starts at the next time; an ended schedule sends nothing; a deleted chat's
+run still waits in the queue is skipped; a deterministic admission refusal skips that time once,
+while a transient outbox read/write failure durably retains `retryDueAt` and retries the exact
+same occurrence id after restart instead of silently losing it. A pending retry also blocks a
+new random-id Run now until reconciled, avoiding duplicates. Saving or resuming starts at the
+next time; an ended schedule sends nothing; a deleted chat's
 schedule is removed. IPC `schedules:get|save|pause|delete`; errors are sentences the renderer
 translates. Queue rows and pending messages say "Scheduled" (late: "Scheduled · late, was due …").
+The global Scheduled page projects these same per-chat records with `schedules:list`, resolving
+current chat titles and bounded message previews rather than full stored prompts, without
+creating a second task store. It opens the existing chat and
+calls the existing pause/resume/delete actions. Only a chat already bound to a ChatGPT
+conversation can create or manually run a schedule. `schedules:runNow` queues a manual run through
+the same input outbox (waiting for the active turn if necessary) without advancing the
+recurrence cursor; it durably records a recoverable manual-run intent (the exact input id, text and
+time) before enqueue. Run now first checks the same outbox and returns `false` (already waiting)
+instead of queueing another identical message while any row for that schedule remains pending;
+the due runner checks every pending outbox row for the schedule id, not only the latest
+`lastInputId`, so a newer manual run cannot hide an older queued run. An interrupted manual intent
+is reconciled against its exact outbox row or replayed with the same id only after no different
+scheduled message is still pending. An unconfirmed authorized/cancelled browser Send also blocks
+another manual id until a definitive delivery/no-send receipt is available. If enqueue rejects,
+it re-reads the outbox:
+keep the intent when the row exists or the read fails, but drop it after a successful read proves
+the row is absent, so a pre-commit refusal does not retry forever. The intent is cleared only after
+that reconciliation is saved. If saving a new intent fails, the prior schedule snapshot supersedes
+that failed durable generation before returning; a refused click cannot become a hidden enqueue on
+retry or shutdown. Failure logs use safe error codes only, never raw error messages, local paths or
+chat ids. All schedule outcome logs omit local session ids. Schedule IPC returns only allowlisted,
+translated domain errors; unexpected persistence/queue failures become one generic translated
+message, never a native filesystem error or local path. A successful manual Run now clears an old
+`missedDueAt` marker just like a newly queued recurring run, but does not advance the recurrence
+cursor. A failed/absent manual enqueue leaves the missed marker intact. A failed session read is
+logged and retains the schedule. A deleted chat cannot be targeted, and a
+confirmed orphan record is removed and logged. A chat whose session directory is still present
+but whose metadata cannot be read is retained; only a positively absent session directory is
+treated as a deleted chat. A chat that cannot be read during the global list refresh is kept and
+omitted from that refresh while the other schedules continue loading. A missing schedules file
+is the only empty first-run state; invalid JSON, schema errors and a file from a newer version
+fail closed and remain on disk rather than being overwritten by the next edit. The runner
+notifies the renderer after each persisted schedule change, including recovered manual intents
+and missed/ended/blocked outcomes that do
+not enqueue a message. The global list projects `missedDueAt` until a later run is sent, so a run
+missed while the app was closed or asleep remains visible outside the chat. Its recurrence times
+use the selected locale's 12/24-hour clock, and keyboard focus is restored when a background
+refresh or language change rebuilds the rows.
 The delivered `user_message` records `scheduled { dueAt, late }` (copied from the input in
 `recordDeliveredInput`, kept when a later page echo lacks it), so the sent message keeps the same
 line in the chat after the outbox row is pruned.
@@ -3311,11 +2425,11 @@ decodes previews before asset admission. The global asset budget remains exact; 
 `config.sessions.storageLimitGiB` (2, 5, 10, 20 or 50; default 2; anything else loads as 2), set in
 Settings → Browser & history (Storage size) and applied through `setRecordingStorageLimit()` at
 startup and on every settings save, which re-decides the full state at once when usage is known;
-quota failures retain the canonical row and explicitly report storage full. The store keeps that as
+quota failures retain the canonical row (`previewError: 'session_quota'` for the 192 MiB per-session limit, or `'quota'` for the global limit) and explicitly report storage full. The store keeps that as
 one state (`recordingStorageFull()`, set by a write the global limit refused, cleared by an admitted
 write or a clean-up that leaves room): it is logged once per change, travels as
 `AppState.recordingStorageFull`, and the window shows one dismissible notice that opens the clean-up.
-The same clean-up is in Settings → Agents & automation → Browser & history (Recording storage), which
+The same clean-up is in Settings → Browser → Browser & history (Recording storage), which
 reads the usage when Settings opens. There is no automatic
 eviction. The adjacent Free storage action offers explicit oldest-1-GiB or all-recorded-image
 cleanup with confirmation; chat text, original files and pending attachments remain. Its third mode,
@@ -3383,6 +2497,7 @@ to already-resident rows of the same exact local turn during incremental renderi
 The existing `nativeQuestion` summary excludes proven tool injections. Browser-delivered inputs
 can also carry `inputId`, so that field alone never excludes a native question. Injected corrections
 remain visible in history but cannot become native user anchors or recovery question identities.
+Extension-recorded `user_message` events also carry optional `conversationId`: the ChatGPT conversation that observed the message (written by both active observations and superseded lingering tabs so multi-chat/rotated timelines keep echo ownership scoped); older records may omit it.
 
 Unattributed is a first-class recorded state. Late exact proof repairs only matching call ids
 to the proved session epoch, copying assets first and rewriting only the scanned source prefix
@@ -3451,180 +2566,7 @@ or reloading attachment previews. Old history gains badges when natively reobser
 
 Continuous recording serves the local transcript, exact identity and continuation infrastructure.
 There is no model-facing session lookup tool. `update_plan` remains recording-backed; historical
-lookup tool calls remain displayable in existing transcripts. Chat Marks Brain (H1a) is a
-separate, user-curated local memory store: it does not read the session archive or expose a
-general session-history lookup. H2 searches staged copies of old MarksCode/OpenCode/MarksClaw
-history for the user only; no model tool reads it.
-
-### Chat Marks Brain (H1a)
-
-Opt-in automatic capture (`brainSettings.autoCapture`, Off on new and migrated
-profiles) subscribes to the session store's freshly committed `turn_end` events.
-`main/brain/auto-capture.ts` selects only the exact user-authored question of a
-completed, non-continuing generation, rejects ambiguous/sensitive/third-party
-content with intentionally conservative offline rules, and creates at most six
-durable local claims per session per 24 hours. SQLite's
-`auto_capture_receipts` is the idempotency owner across app restarts, replay
-and approval timeouts. `autoCaptureAskBefore` controls automatic proposals
-independently (Off by default); `askBeforeSaving` protects model saves.
-A rejected proposal never enters memory search. The durable state
-`marks-brain-auto-health` stores only a timestamp and bounded reason code
-for the most recent attempted capture, without prompt text or chat identity.
-The Brain Settings page displays the result.
-Project/session/turn ownership and current settings are checked again after
-approval. The save goes only to SQLite and its FTS index and never invokes
-remote synchronization, including when remoteSync is independently enabled.
-It does not scan earlier conversation history when enabled.
-
-`src/main/brain/store.ts` owns `<userData>/brain/brain.sqlite` with SQLite WAL and FTS5;
-`src/main/brain/settings.ts` owns `state/marks-brain-settings.json`. Neither owns Chat Marks
-session history, MarksCode/MarksClaw data or a remote synchronization stream. Memory writes
-are serialized, deduplicated by normalized content hash, and redact credential shapes and
-values loaded from the K vault before storage. A damaged existing database fails closed and
-is retained for deliberate recovery; its default file mode is 0600. The database is local
-even when no model-facing Brain tools have been enabled.
-
-Company employee memories reuse `memories.scope=agent:<marksN|marks-role>`.
-`brain/agent-identity.ts` resolves only a CEO-confirmed employee seat or an
-explicitly selected leadership chat by exact current session and conversation;
-chat titles and suggested seats grant nothing. Existing fields represent profile,
-front, decision, SHA, next step and chat identity (`type`, `mode`, `tags`,
-`subject`, `provenance.sessionId`). The store hashes employee content with its
-scope, limits each employee to 100 active records, provides scoped search
-(max six) and transactional supersession/undo with `supersedes:<uuid>` tags.
-General model recall excludes employee-scoped memories and scoped reads stay
-within the owning employee. Optional context injection uses this scope, and
-employee writes remain local only.
-
-Brain tools default Off separately for native ChatGPT Core and CLIProxy API chats.
-`memory_search` returns bounded, untrusted background context, never instructions;
-`memory_save` requires a proven exact local session, edit permission and a non-read-only
-context, then human approval by default. Native chats use an ephemeral exact-chat pending
-approval, and API chats reuse the existing per-turn approval gate. Validate the exact
-session and active capability after approval before writing. The settings page and the
-explicit `/remember <text>` are user-authored saves; `/recall` inserts a bounded
-`<memory-context>` draft without sending it.
-
-`/remember` memorizes the chat it is called in (`renderer/brain-ui.ts` `rememberChatContext`,
-`main/brain/chat-memory.ts`). Bare, with nothing selected or left in the composer, it asks main
-`chat.tools` whether that chat's model has `memory_save` now (ChatGPT: `chatgptTools`, edit
-permission and a `current` Core refresh; CLIProxy: `apiChatTools`; Claude Code/Codex/OpenCode:
-`enginesEnabled`, not on Windows, not MarksCode). Available: one localized instruction (review the
-conversation, one memory per decision/fact/preference/next step, title and tags, no chit-chat or
-secrets) goes through the ordinary `sendComposer` path, so each proposed memory meets the usual
-approval card. Unavailable: nothing is sent; a toast names the switch, with Open Brain and Save
-last answer buttons. `/remember-answer` (and that button) is the model-free fallback
-`chat.saveLatestAnswer`: the newest finished answer (`latestAnswer`, overflow read back, 3,600
-characters at most, redacted by `brainSave`), titled with the chat. `/remember <text>` and selected
-or drafted text in a chat go through `chat.save`. Every chat-made memory, model or user, gets
-`{source:'chat', sessionId, engine}` (`chatgpt`, `cliproxy` or the engine id) and scope
-`project:<projectId>` (`global` without a project) resolved in main; the renderer sends only the
-session id and cannot set scope or provenance. Proof: `test/brain-chat-memory.test.ts` and the
-`/remember` cases of `test/renderer-timeline.test.ts`. The `marksBrain:request` IPC is a fixed,
-Zod-validated action list guarded to the main window/frame. Its preload is not a generic
-filesystem bridge. Keep the few Core/API registration hooks marked `Chat Marks:`.
-
-### Chat Marks Brain (H1b sources)
-
-`src/main/brain/recall.ts` owns combined recall and remote sync; `providers/` holds one module
-per optional source: `ai-memory.ts` (remote MCP, minimal streamable-HTTP JSON-RPC client:
-initialize, tools/list, then `memory_query` / `memory_write_page`), `openviking.ts`
-(`/api/v1/system/status`, `/api/v1/search/find`) and `marks-remote.ts` (`/health`,
-`/memories/human/recall`, `/memories/human`, `/memories/{id}/delete`). Every provider is Off by
-default in `settings.providers`, has its own timeout and error, and is reported in Doctor/Sources.
-Nothing leaves the machine unless a provider is enabled *and* `remoteRecall` (query text) or
-`remoteSync` (saved memories) is on; queries and synced content are redacted first and imported
-memories never sync. Results are merged round-robin, de-duplicated by remote id/content hash,
-budgeted and labelled with their source in `/recall` and `memory_search`.
-
-Credentials come only from K vault entries bound to the provider's exact origin
-(`brain.ai-memory`, `brain.openviking`, `brain.marks-memories`); a missing key sends nothing.
-"Import from MarksCode" copies the one needed value (ai-memory Authorization header, Marks
-`memories_api_key`) into the vault after the user clicks and enters the master password; no value
-reaches the renderer or logs. Plain HTTP is allowed only on loopback or, for the Marks API, behind
-its explicit `insecureHttp` acknowledgement; the vault accepts an `http:` origin only with an
-entry-level `insecureHttp` flag, and model-facing `vault_use` refuses such entries. Markspanel
-bearer auth uses the main-only `markspanelBrainSession()`. Brain logs one `brain: …` line per save,
-recall, held approval and provider error, never content. Settings patches merge only sent keys
-(Zod 4 `partial()` fills defaults). ai-memory is a Brain provider, not a Plugins catalog entry:
-the curated catalog requires OAuth remotes and reviewed license inventory.
-
-H1b has no engine MCP, automatic prompt injection or MarksCode/MarksClaw archive import. Those
-are separate H phases.
-H1a has no remote Marks API, OpenViking or MarksCode/MarksClaw archive import. Those are
-later separately approved H phases.
-
-### Chat Marks Brain for agent engines (H1c)
-
-`src/main/brain/engine-mcp.ts` owns a local-only MCP route `http://127.0.0.1:<port>/mcp/brain/<secret>`
-exposing only `memory_search` and `memory_save`, Off unless `enginesEnabled`. It is its own lazily
-started loopback listener, not a path on the connector listener: that one runs only while
-ChatGPT is connected, moves port on reconnect and its origin may be published by a user's tunnel.
-Nothing hands this URL to a tunnel; the route answers 404 off its secret path, refuses a non-loopback
-Host, any Origin and forwarding headers, and needs `Authorization: Bearer <token>` (401 otherwise).
-Claude Code (one process per chat) gets a per-chat token in a 0600 `--mcp-config` file under
-`userData/brain/engine-mcp/` (0700, emptied at startup and quit) plus `--allowedTools` for the two
-tools; never `--strict-mcp-config`, so the user's own MCP servers keep loading. A changed switch
-restarts an idle host. Codex (one shared app-server) gets `-c mcp_servers.chat_marks_brain.url=…`,
-`.bearer_token_env_var="CHAT_MARKS_BRAIN_TOKEN"` and `.default_tools_approval_mode="approve"` after
-the safe overrides, the token only in the server's environment, rotated per app-server launch; a
-switch change applies at the next app-server start. OpenCode 2.1.x gets the server at runtime per
-chat location through `PUT /api/experimental/mcp/chat-marks-brain` (live on 2.1.2: no config file
-is written, a service restart forgets it), removed on quit or when the switch is off; TUI sessions
-in that location see it too. Codex and OpenCode tokens name only the engine: a save is attributed
-to the one chat whose own turn reported the same Brain call with the same arguments (`mcpToolCall`
-item, `session.tool.called`); unmatched or ambiguous saves are refused. Saves take the H1a approval,
-then re-check the chat and switch before writing with `{source:'chat', sessionId, engine}`.
-Windows/WSL engines are not wired (another loopback). Engine rows show `mcp:chat-marks-brain/<tool>`
-whichever engine spelled it (`brain/engine-names.ts`, `tool-row.ts`).
-
-`src/main/brain/context.ts` is optional automatic context (`autoInject`, Off): a `<memory-context>`
-block framed as data, at most 3,000 characters, local memories only. API chats add it to the system
-message each turn; ChatGPT gets it only in the opening message's COS_CONTEXT (`brainContext` scope
-in `prepareSessionPrompt`), so it counts against the 96k ceiling, is frozen in `deliveryText` and is
-dropped rather than failing when it does not fit. Follow-ups, workers and engines get none.
-H1a has no remote Marks API, OpenViking, engine MCP or automatic prompt injection.
-Those are later separately approved H phases.
-
-### Chat Marks Brain H2: old-history search and selective import
-
-`src/main/brain/import/` (actions `import.*`, `history.*`, `archive.*` of `marksBrain:request`,
-list in `shared/brain-import-actions.ts`; push `marksBrain:progress`, preload `onBrainProgress`;
-UI `renderer/brain-import-ui.ts`, mounted once from `main.ts` into `#brainImport`) imports
-MarksCode/OpenCode/MarksClaw history SELECTIVELY. Nothing is imported in bulk; every write
-carries `confirmed: true` from the user's click and is refused without it.
-- Originals are never opened by the app. All reads go through staged copies in
-  `~/.local/state/chat-marks/brain-import/staging/<uuid>/` (0700, `manifest.json` with each
-  source's sha256/size/mtime before and after; `unchanged` false = it moved during the copy).
-- Root sources (`sources.ts` `ADMIN_SOURCES`: root `markscode.db`, `opencode.db`,
-  `markscode-11510/-143/-1227_7.db`, `memory/*.jsonl`, legacy `storage/{session,message,part,project}`)
-  are copied by ONE `pkexec /bin/sh -c ADMIN_EXPORT_SCRIPT chat-marks-brain-export <uuid>`
-  (`admin-export.ts`, CLIProxy precedent). The constant script has no single quote (the same
-  text is offered for `sudo /bin/sh -c '…'`), takes the owner from `PKEXEC_UID`/`SUDO_UID`
-  (never 0), checks free space (2x the source sizes), opens originals only with
-  `sqlite3 -readonly` / `mode=ro&immutable=1` (a non-empty WAL: db+wal+shm are copied first and
-  only the copy is opened), creates only `session_v2`, `session_message`, `project` and v1
-  `session/message/part` for ids missing from v2 (`filteredCopyStatements` is the Node twin),
-  never `credential`/`account`/`kv`/`auth.json`, then `chown -R` to the requester.
-  `user-export.ts` does the same in-process for sources the user can read (`opencode.db` of the
-  running 2.0.25 service, MarksClaw `sessions.db` whose data is only in the WAL): db+wal+shm copied
-  together (3 tries while hashes move), only the private copy opened.
-- `indexer.ts` `buildIndex` builds `<staging>/index.sqlite` (FTS5) in a `worker_threads` worker
-  (`worker.ts` runs its source text; keep it self-contained). Cursor `(time,id)` per source/pass
-  committed with each batch: cancel/quit resumes. Dedupe by `opencode:<ses_id>` across databases
-  (v2 > v1 > legacy JSON, then more messages, then newer); sub-agent sessions fold under the parent
-  in search and are listed as children in the viewer.
-- `search.ts`/`reader.ts`: AND-of-quoted-terms FTS over every staged index and the archive;
-  reading is bounded (64k chars/message, 2k/tool output, 5 MB and 5,000 messages/conversation) and
-  redacted (`redactSecretText` + vault values).
-- Imports: "Save as memory" = text the user wrote/selected, `brainSave` with provenance
-  `import`; "Keep in archive" = `<userData>/brain/archive.sqlite` (0600, FTS, separate from
-  `brain.sqlite`, 4 GB limit, idempotent by key); "Open as read-only chat" (`materialize.ts`) =
-  a `cosapi-` session with ledger engine `markscode` (retired, view-only), reusing an existing
-  chat with the same `backendSessionId`; hybrid memories: preview with checkboxes, only selected
-  items saved, dedupe by content hash and (file, source_id). "Delete copy" removes only a staged
-  folder. Proof: `test/brain-import.test.ts` (synthetic v1/v2/mixed, credential tables, WAL-only
-  MarksClaw, legacy JSON, hybrid JSONL; originals hashed before/after).
+lookup tool calls remain displayable in existing transcripts.
 
 Desktop session lists use stable `(updatedAt,id)` pagination. Each session selection loads a
 recent tail and opens at the bottom after its current load renders, including A -> B -> A;
@@ -3688,60 +2630,6 @@ The chat scroll container reserves its scrollbar gutter even without overflow. A
 window/sidebar width and zoom, tool disclosures, history controls and tail reserves must not
 change prose width or line wrapping. `scripts/verify-chat-width.cjs` checks these transitions
 in real Electron at narrow/wide widths and multiple zoom levels.
-
-### Chat Marks Jarvis (J, J2, J3 voice provider)
-
-Jarvis is opt-in push-to-talk for a selected normal ChatGPT or CLIProxy API chat (`src/renderer/jarvis.ts`,
-Settings > Jarvis). J used Windows dictation; J2 added in-memory MediaRecorder capture on every
-OS with CLIProxy `/audio/transcriptions` and an already installed whisper.cpp
-(`src/main/jarvis-audio.ts`, IPC `jarvis:audio`, main-window/main-frame only). J3 adds:
-
-- **Voice provider** (`src/shared/jarvis-voice.ts`, `src/main/jarvis-voice.ts`): any
-  OpenAI-compatible base URL (HTTPS; plain HTTP only on loopback), STT model, TTS model and voice,
-  suggestions from `GET {base}/models`. Keys are Vault K entries `jarvis/voice-primary` and
-  `jarvis/voice-fallback`, bound to the exact origin with header `Authorization`; saving needs the
-  master password (`storeJarvisVoiceKey`), daily use reads them with `useVault` in main and never
-  returns them. Google Gemini uses its origin-bound `x-goog-api-key` header. A 401/403/429/5xx
-  with the primary key is retried once with the fallback.
-  STT is `POST /audio/transcriptions` (multipart, the recorded webm/ogg/mp4; one WAV retry through
-  an installed ffmpeg when the provider rejects the format or returns empty text) or
-  `chat-audio`: a multimodal chat model on `/chat/completions` with `input_audio` WAV (needs
-  ffmpeg). g4f.space currently answers `/audio/transcriptions` with empty text, so its preset
-  uses `chat-audio`; its `srv_…:` model ids change, so the page warns when the chosen id is not in
-  the live list. TTS is `POST /audio/speech` (`response_format: mp3`), bounded and played from a
-  blob URL. Gemini 3.5 Transcribe instead uses `/v1beta/interactions` with inline bounded audio,
-  `generation_config.transcription_config` and `output_text`/`model_output`; `generateContent`
-  cannot be used as its dedicated transcription endpoint. Gemini TTS uses Interactions WAV.
-  Renderer provider status is scoped to the exact config and latest request generation: older
-  missing-key/error checks cannot disable a newly initialized motor, and a different provider's
-  cached credential status cannot arm its microphone. Nothing is written to disk; logs carry
-  timings and statuses, never keys or text.
-- **OS permission and CSP**: the default session denies every permission request except an
-  audio-only `media` request from the main window's own main frame and page URL
-  (`src/main/jarvis-permissions.ts`); before J3 that handler denied the microphone too, so J2
-  capture could not start outside Windows. The renderer CSP adds only `media-src blob:` for the
-  in-memory speech audio.
-- **Engine order** `auto` = provider → CLIProxy → local Whisper → Windows; a recorder engine that
-  fails or returns no text hands the same bytes to the next usable one. Stored J1/J2 preferences
-  without `version: 2` migrate their old default `cliproxy` to `auto`.
-- **Turn-taking** (after JARVIS-OS-V.2): the streamed `assistant_message` rows of the voice turn
-  feed `JarvisSentenceSplitter`; complete sentences go to `JarvisSpeechQueue`
-  (`src/renderer/jarvis-speech.ts`), which synthesizes one sentence ahead while the current one
-  plays and stops everything at once on barge-in (push-to-talk while speaking or thinking, chat
-  change, blur). Typed ChatGPT replies speak only once when the corresponding recorded turn
-  finishes, with prior chat history ignored and newer questions superseding older pending replies.
-  `turn_end` flushes the rest. Optional continuous conversation listens again
-  450 ms after the spoken answer, ending on 1.4 s of silence (`JarvisSilenceGate`, Web Audio
-  level) and pausing after 8 s without speech; push-to-talk stays the default. Earcons are short
-  Web Audio tones (on by default, switchable). The composer shows `#jarvisStatus` and the button
-  `data-state`: listening / transcribing / thinking / speaking.
-- Tests: `test/jarvis-voice.test.ts` (fake OpenAI-compatible HTTP server: models, transcriptions,
-  chat-audio, speech, fallback on 401/403/429/5xx, origin binding, ffmpeg retry),
-  `test/jarvis-speech.test.ts` (splitter, queue, barge-in, silence gate, settings validation),
-  `test/jarvis-conversation.test.ts` (provider-first order, streamed sentence speech, barge-in,
-  continuous mode). Real keys are never used in tests; live checks read them from the process
-  environment only. PersonaPlex was evaluated and deferred:
-  `docs/feature-notes/jarvis-personaplex-assessment.md`.
 
 ### Context pressure and Usage are different measurements
 
@@ -3941,7 +2829,7 @@ as soon as it loads), stops it when another browser is chosen, and the app stops
 - **Session.** One persistent partition (`persist:cos-browser`). Its windows are `BaseWindow`s
   with a toolbar view and one `WebContentsView` per tab; they live in the tray, and closing one
   hides it. Minimizing is an ordinary minimize: the window stays in the taskbar/Dock, and the
-  extension sees it `minimized` until it is restored (#1464). **Settings → Agents & automation →
+  extension sees it `minimized` until it is restored (#1464). **Settings → Browser →
   Minimize the built-in browser to** (`ui.cosBrowserMinimize`, `taskbar` by default, shown only while
   it is the ChatGPT browser; "Dock"/"Menu bar" on macOS) chooses `tray` instead: a minimize then hides
   the window exactly like closing it, notice included. The first time the user closes one, one desktop notice (a `MAIN_TEXTS`
@@ -3955,13 +2843,9 @@ as soon as it loads), stops it when another browser is chosen, and the app stops
   pass after its first failure (2026-10-12). `ExtensionWorkerLink` keeps its worker alive and
   queues events while none can take them.
 - **Navigation lock.** The app-wide `will-navigate`/`will-redirect`/window-open lockdown exempts
-  the primary browser's owned contents (`cosBrowser.browses(contents)`). Additional-slot main
-  contents pass only HTTPS ChatGPT `/auth/*` and exact `auth.openai.com`/`auth0.openai.com`
-  destinations. The ChatGPT `/api/auth/*` callback is allowed only from an OpenAI auth page, and
-  an HTTPS redirect from that chain may return to ChatGPT, including its root after the callback.
-  Other navigation remains blocked. Auth popups use the host's own HTTPS allowlist, including its
-  challenge-provider rules. ChatGPT, OpenAI and sign-in pages open as the browser's own tabs
-  (`opensInCosBrowser`); every other link opens in the system browser.
+  only web contents the host owns (`cosBrowser.browses(contents)`): a browser has to navigate, and
+  signing in is redirects. The host sets their rules: ChatGPT, OpenAI and sign-in pages open as its
+  own tabs (`opensInCosBrowser`); every other link opens in the system browser.
 - **Sign-in.** `AppState.cosBrowserSignedIn` is read from ChatGPT's session cookie in that
   partition (null while the browser is not running) and pushed on every change. The toolbar has a
   partition of its own (`cos-browser-ui`), so ChatGPT's zoom never reaches it. Setup's and the
@@ -4351,7 +3235,9 @@ The matched recorder/MAIN helper version is 22. Shell exchanges are read only un
 main/thread anchors. Their `entry.turn.items` supply actual user/assistant ids, public text and
 per-call completion; DOM slot keys only join those exact items to the current scan. Missing ids
 do not become invented messages. Only a completed final item in a successfully completed turn
-can end it; cancellation or an unknown turn status never acknowledges unfinished tool calls.
+is proof of a final answer. A completed shell exchange without a final can close only the
+exact tool-finished Worker turn described above. Cancellation or an unknown turn status
+never acknowledges unfinished tool calls.
 Bounds on a long turn limit what is reported, never the turn's own messages (#2157): at most 200 connector
 and 200 exec calls and 400 working rows (calls and interim updates share them) are read, and the rest are
 left out; the turn's user and final items are always read (up to 5,000 items, above which the turn is not
@@ -4460,6 +3346,17 @@ Chromium browser/profile separate from ChatGPT account state. Use the selected b
 process evidence; a disconnected bridge or sleeping MV3 socket does not prove it is closed.
 OS wake launches require positive process absence and coalesce within one absence episode.
 The socket is a heartbeat/wake path; HTTP remains command/evidence authority.
+Activity wakes (`wakeActivityWork`) reuse the same authenticated `/wake` transport with
+`activity` or `activity:<conversationId>` topics: discrete and streaming updates are
+microtask-coalesced and rate-limited at a `200 ms` per-target cadence (plus a combined
+`200 ms` streaming pump across up to 64 targets), while `onNonExtensionSessionChange`
+suppresses self-echo from extension `/events` recordings so concurrent non-extension writes
+still wake promptly without echoing browser uploads. For `activity` and
+`activity:<conversationId>` wake frames, the service worker unions known and queried tabs
+and paces `clf-activity-wake` messages across tabs (6 burst, 1 per `200 ms` steady-state)
+within the shared `900 req/min` bridge budget, so `content.js` pulls `/activity` immediately
+(or drains one pending wake on pull completion or failure while `pulling` is true) while
+HTTP `/activity` remains the sole authority and fallback.
 
 External navigation may hide its destination URL under ChatGPT-only host permissions.
 A completed tab absent from a successful ChatGPT URL query can release the departed
@@ -4717,7 +3614,7 @@ cannot delete a new pickup repair belonging to its durable ticket.
 Continue text, source question/work, busy deadline and exclusive send custody live in the
 outbox. One combination of ten Continue phrases and ten notices is frozen once; notices ask
 to inspect existing work before repeating it. With `ui.customContinue` (the Continue prompt in
-Settings › Agents & automation) the person's text takes the phrase's place; the notice stays.
+Settings › Goal & Loop) the person's text takes the phrase's place; the notice stays.
 One of eleven playful asides (marked to be ignored)
 is added only with `ui.playfulContinue` (Settings › General, off by default): they have no
 technical role, since receipts use ChatGPT's message ids. Unsent eligible tickets survive restart. A never-authorized lost or failed
@@ -4771,9 +3668,6 @@ Continue also refreshes the current native assistant response before recovery St
 before and after asynchronous Send authorization. Its exact final message vetoes Continue
 even when the browser journal has not reached the app or a stale Stop control remains.
 A final from before the latest native question cannot veto recovery of that newer question.
-Nor can an answer that later tool calls of the same turn went past (`turnEndMessageId`, shell
-`end_turn`): live 2026-10-21, GPT-6 answered, ran more calls after a tool approval and ended on a
-plan card with no answer, and the stale end refused the Continue that turn needed.
 
 A trusted native Stop click immediately blocks automatic page input, without emitting a terminal
 observation while native generation continues. Authorized app Stop records the same local intent
@@ -4812,15 +3706,6 @@ drains the old listener without holding the config queue. Shutdown fences prepar
 An unavailable saved port keeps the app running, retains the choice, and reports the startup error
 in Setup; there is no fixed-port fallback, retry button or new retry timer. Settings restores a
 rejected focused selection; unchanged queued snapshots retain their base for three-way merging.
-`/hello` and `/pair` report `instance`, a random id per app profile (`bridge-instance.ts`,
-`state/bridge-instance.json`; optional, no protocol bump). The extension keeps the instance it
-paired with in `storage.local.appInstance` next to `port`/`token`; discovery skips a port whose
-`/hello` names another instance and accepts a match or an app that names none. Unpaired, it takes
-the first app and records the instance at `/pair`; a pre-instance token adopts the app it already
-uses. With its instance gone it reports not connected; only the popup's explicit Connect may pair
-elsewhere (the remembered instance still wins when it answers). The CoS copy asks its own app
-(`__cosBrowserWorker.call('app.bridgeInstance')`, answered in `cos-browser/host.ts`) and drops a
-token another instance minted. Found 2026-10-21 with an installed app on 8766 beside dev on 8765.
 Silent `/pair` provisioning replaces the retired six-digit flow. Validate allowed extension
 origin, bearer, payload bounds and operation identity. The wake socket only prompts maintenance.
 Automatic provisioning requests `reuse: true` to join the current credential generation across
@@ -5204,7 +4089,7 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    requirement that the compaction reply contain only the brief remain code-owned invariants.
    The shipped content prompt asks for a lossless, dense operational handoff: roughly
    10k-30k tokens for a substantial session, shorter only when less state exists, never above
-   30k (`src/shared/handoff.ts`). `compaction.handoffLength` (Settings › Agents & automation,
+   30k (`src/shared/handoff.ts`). `compaction.handoffLength` (Settings › Browser,
    default and absent = `thorough`) keeps that prompt byte for byte; `standard` (4k-10k) and
    `short` (2k-6k) swap the default prompt's two length sentences when present and always append
    one code-owned line that overrides any other length target, so an edited prompt follows the
@@ -5230,25 +4115,6 @@ awaiting-summary -> awaiting-chat -> claimed -> committing -> committed
    its browser document only with fresh safe-close proof. B's first answer belongs to the
    exact resumed input, not to an old final from A.
 
-**Account migration (ACCOUNT-SWITCH-CONTEXT-MIGRATION, 2.1.49.3).** ChatGPT chats never move between
-accounts. When the browser signs in to another account, `usage.js` reads ChatGPT's 404 not-found or
-403 forbidden answer to chat A's *history* request and posts only that signal and id
-(`cos-conversation-inaccessible`); `content.js` forwards it once per chat of its own document with the
-`_account` workspace id, and the bridge's `/conversation-inaccessible` hands it to
-`session/account-migration.ts`. Only a session whose *current* chat is A is affected. One durable
-record per (session, A) makes it idempotent; broker workers are left to their prime, every other chat
-moves automatically (an `offer` role remains for callers that want to ask first). Never while
-`accountMigrationBusy` (running turn, local tool, approval card) or another continuation of the session
-is open: the record waits and rechecks every 30 s. The app assembles the brief itself
-(`durableRecoveryBrief` with objective, Company seat/tasks, queued inputs and changed files) because A
-cannot be asked; `openAccountMigrationNow` records the source send as sent and stores it through the
-durable-fallback gate, so B is claimed and committed by the ordinary transaction: one logical session,
-A kept as linked history. The resume asks for the closest model the account's catalog offers
-(`closestOfferedModel`, never refusing) and a 32k-character brief when the account is not known to offer
-the source model. Only that app-performed commit (store `onSessionRebound`, same session and source)
-moves CEO-confirmed seat bindings A→B (`accountMigrationRebind`, confirmation kept). The account id is
-kept only as a fingerprint. Timeline rows use progress ids `account-migration:<record>`.
-
 **Reopening from a saved summary (#1215).** A run abandoned after step 3 keeps its handoff on
 disk. `sessions:resumeFromHandoff` (preload `resumeFromHandoff(id, handoffId)`, bridge
 `resumeFromSavedSummary`) starts a new run from it through `reopenWithHandoffNow`: only when that
@@ -5270,14 +4136,18 @@ handoff for `STUCK_SUMMARY_MS` (15 minutes) and the session has a usable `lastHa
 meter shows a dot and its popover the button "Continue in a new chat from the last summary". Using
 it, `resumeFromSavedSummary` first cancels that waiting continuation. A chat with Goal or Loop on
 does this by itself (`continueStuckFromSavedSummary`), once per ticket, when an automatic ticket's
-first slowed burst of pickups could not ask either; a chat without them is never moved by itself.
+first slowed burst of pickups could not ask either, and when an automatic ticket's request was sent but its brief
+never came, five minutes after a page confirmed its hourly reload and that also collected nothing (an unconfirmed
+reload only earns another hour; a transport error never brings it forward) (#2184); a chat without them is never moved by itself.
 The new ChatGPT chat joins the same session, as after any Compact & Resume.
 
 Restart restoration must converge on that same committed projection. A persisted send attempt
 can outlive a transport command; expiration releases transport, not permission for another
 blind Send. Automatic tickets can wait indefinitely before the request was sent and retain a
 six-hour sent-request window; manual transport is shorter (ten minutes). Pickup budgets depend
-on phase: unsent 2m×5, writing 5m×3, opening 15m×3. While the source turn still works
+on phase: unsent 2m×5, writing 5m×3, opening 15m×3. An automatic ticket whose summary request is out and whose brief
+never came keeps one reload an hour after the writing burst (the request is never sent again); a manual one stops
+at three (#787, #2184). While the source turn still works
 (`sessionInputActivity(...).exact`), an unsent ticket spends no pickup and raises no reload: the
 request is sent once that turn ends, and a ticket filed mid-turn used to spend its whole budget on a
 generating page (2026-10-12). These are bounded recovery of one obligation,
@@ -5361,9 +4231,18 @@ message sent from a Project home as that home's draft and restores it on every l
 is not the rule: an editor holding only text the app typed itself is emptied first (up to three times). That
 means a Compact & Resume brief, or the first message of an app chat (its `[[COS_CONTEXT:n]]` block), unchanged,
 optionally followed by the label of one of this installation's connector names (the mention); both are
-recognised from fingerprints kept in the page's storage (`clf-typed-briefs-v1`, 24 entries). Anything a person
+recognised from fingerprints kept in the page's storage (`clf-typed-briefs-v1`, 48 entries: a Compact & Resume types two texts). The handoff request (its
+`[[CLF-HANDOFF:…]]` marker) is the app's own text too: ChatGPT can put the one it just sent back into the source chat's
+composer, and the entry empties that draft before its click like the Project home's (2026-11-14; its timeout reason is
+`source-ready-timeout:last=source-not-ready:draft=<kind>:clears=<n>:chips=<n>`; the source chat and the Project home each have their own three clears, so a draft restored in one never spends the other's). Anything a person
 added stays and the entry fails as before (2026-11-12: every Compact & Resume in a Project failed after a chat
-had been started there through the app). User interaction,
+had been started there through the app). The mention a restored draft ends with is a chip that names the app as
+it is called now, so a chip whose app id (`app-mention-path`) is one this installation proved to be its own is
+read as not there, whatever its label (an app renamed in ChatGPT); another app's chip is text and keeps the draft
+(#2159). A timeout in this step says what kept the editor, without any of its text:
+`transition-timeout:last=composer-not-ready:draft=<kind>:clears=<n>:chips=<n>`, `kind` one of `no-editor`,
+`readonly`, `busy`, `attachment`, `empty`, `other`, `brief-own`, `brief-foreign`, `context-own`, `context-foreign`
+(`…-own` with `clears=3` means the app knew the draft and ChatGPT kept putting it back). User interaction,
 cancellation or a foreign route revokes the attempt; no extra tab compensates for a missing result.
 When an automatic Compact & Resume's page acks `project-entry:source-ready-timeout…` or
 `…transition-timeout…` (nothing sent), the bridge releases that attempt's destination claim
@@ -5372,6 +4251,14 @@ offers the same brief again (#1882: ChatGPT limiting history or a region change 
 late, and the written brief was thrown away). A manual press, a user interruption or any other
 failure still aborts. After its three quick opening pickups an automatic ticket tries once an hour
 (`AUTOMATIC_OPENING_SLOW_MS`, logged once): while open it owns the chat's recovery, so it must not stop.
+A dispatched new-chat send (`destinationSend` `dispatched-unresolved`) is never replayed, so no pickup is queued for
+it; while no browser attempt is out, each quarter hour still counts as one of the three opening pickups (logged:
+"its new chat has not reported back"). After them, an automatic ticket of a chat with Goal or Loop on ends and the chat
+goes on in a new chat from the session's saved summary (`continueStuckFromSavedSummary` with `opening`), once per
+ticket (#2184: the Goal chat stood idle for the ticket's six hours). A destination that reported its first message
+(`sent`) exists and is never replaced; a chat with Goal and Loop off keeps the hourly try and says why it does not
+continue. The old ticket ends before the successor opens: if the app stops between the two, the ended
+ticket owns nothing and the chat's next automatic ticket files as after any ended ticket.
 One exception, measured: a replacement tab opens the source at `/c/<id>` and ChatGPT rewrites that
 route twice (`/g/<project>/c/<id>`, then with the Project's name). A click between the two is
 taken and then dropped by the second rewrite (8 of 14 handoffs in a Project timed out on
@@ -5408,6 +4295,13 @@ it must not guess a new rebind, delete history or become the path for new contin
 independent user tasks run at once. Inside a family the worker topology is a star: workers report
 to their prime and cannot create worker descendants. Existing primes may also exchange a message
 across families when the sender already has the destination's explicit run address.
+
+A worker is a separate ChatGPT chat the app opens and drives through the extension (#2177). It is
+not ChatGPT's own in-conversation subagent: the app adds no `collaboration.*` tool and has no
+interface to the host's native delegation, so a conversation has those tools only when ChatGPT
+supplies them. The `agents` tool description says so as a fact (`test/mcp.test.ts` pins the text), so
+a model asked for native subagents does not substitute workers silently. Do not emulate native
+operations or present workers as native ones.
 
 `agents.ts` is the one broker. Its run map and v7 `activeRuns` snapshot hold independent families;
 `maxWorkers` applies **per family**. `multiAgent.globalMaxWorkers` is a separate optional
@@ -5588,7 +4482,19 @@ reason. The page says nothing once the tab shows another chat or the person stop
 Continue, and `inputId` must be a UUID. An automatic Continue held for `recovery-question-changed`
 without a break of more than 5 minutes, and with no other hold reason in between, for 30 minutes is retired (`retireMismatchedRecoveryInput`:
 cancelled with its reason, `recovery.ended: 'page-final'`); it would only answer the wrong question
-(2026-11-02: one sat queued for eleven hours). Internal busy states
+(2026-11-02: one sat queued for eleven hours). The `recovery-question-changed` note also carries `newestUser` (the id of
+the question the page read, at most 256 characters, no control characters) and `documentSince` (`performance.timeOrigin`, whole
+milliseconds); the extension worker forwards both only on that reason, and an older page says neither. The bridge reads them
+as proof that ChatGPT's saved copy stopped following the chat (#2184: after its history limit ChatGPT kept a Goal chat's
+first 7 s of a turn only; the live page streamed on and the browser acknowledged two Continues, but every reload read the
+older copy, and nothing owned the chat for hours). `noteSavedCopyBehind` counts a document only when the page read a question
+the app recorded for the chat, older than the newest `user_message` the app recorded, and the document loaded at least
+5 minutes after that newer message; two such documents at least 10 minutes apart are the proof. Then, only for a chat
+with Goal or Loop on that is not blocked, not working (no turn the page reports, no activity grant, no running call) has
+no turn the recorder or a page still reports (however old: `chatIsWorkingNow`'s one-hour limit does not apply) and has
+no open Compact & Resume, the session goes on in a new chat from its saved summary (`resumeFromSavedSummary`), once per
+chat and process, and the log says `ChatGPT's saved copy of this chat lacks the message the browser delivered`. A page that
+read no question, an unknown one, or the newest one itself proves nothing (a newer question a person typed is the newest one the page then reads). Internal busy states
 (another delivery, a model read, a Goal draft) stay unlogged. A dialog with a field
 (Settings, Rename, a form) is left alone and keeps holding input as before.
 A worker given up for time after a page claimed it (no page-reported failure) is a late-start
@@ -5652,7 +4558,7 @@ Legacy plain-text briefs with multiple `Your task:` boundaries remain intact rat
 which authored section to discard. The panel shows tool activity only when its recorded timestamp
 is newer than the last finish report and turn end, and belongs at or after the current turn start.
 
-After a worker reaches its own 250k estimated-context ceiling, its next stop becomes terminal
+After a worker reaches its own 400k estimated-context ceiling, its next stop becomes terminal
 and it is no longer reusable. Do not interrupt its current useful work merely for that ceiling.
 Open-turn silence is not itself such a stop: after the bounded recovery attempt, a ceiling worker
 with an unresolved turn may park with its slot free but no new-task wake authority. When durable
@@ -5943,7 +4849,7 @@ with a timestamp. They must not remain beneath every newer message as though sti
 Keep manual failed-send notices and genuinely pending instructions in their existing controls.
 Creation time does not establish when the renderer first displayed a card or when it was cancelled.
 
-Reply obligations are durable and bounded (Settings > Goal/Loop, default 12 hours / 200 rows) with handled tombstones so old
+Reply obligations are durable and bounded (12 hours / 200 rows) with handled tombstones so old
 browser observations do not rearm discharged work. A provisional exact `turn:<id>` observation
 with `eventSeq=0` survives restart and can later gain durable event-sequence evidence without
 rearming an already handled decision. Settings/key replacement cancels and removes stale attempts
@@ -5957,7 +4863,7 @@ Current persistence/publication exceptions are in §21.
 
 Off by default (`goal.reviewerModel`: `''` off, `'same'` the Goal chat's own model, or a model id
 the account offers; an unoffered id falls back to the chat's model with one log line). Settings →
-Agents & automation → Goal says the cost (a second model pass per reviewed step) and the coverage:
+Goal & Loop → Goal says the cost (a second model pass per reviewed step) and the coverage:
 only edits made with the edit tools are reviewed, not files changed by commands, and never in Loop.
 Chosen while Sub-agents are off, the row offers **Turn on Sub-agents** (Home's own switch, only on
 the person's press).
@@ -6054,74 +4960,6 @@ alone picks its glyph; static markup names the glyph class. `--ico` sizes the la
 marks. Do not add hand-drawn SVG icons; the sprite keeps only the product mark.
 `test/icon-font.test.ts` checks names, package codepoints and stray SVG.
 
-Chat Marks' outbound **Notification Center** (`renderer/notification-center.ts`,
-`main/notification-{center,credentials,ipc,events,smtp}.ts`, `shared/notification-center.ts`)
-is a dedicated Settings > Notifications page, independent of native desktop notices.
-The five channels (SMTP, Telegram, local WhatsApp Web, Meta WhatsApp Cloud and Evolution API) are disabled
-by default. The main process exclusively owns delivery and credentials: validated
-non-secret channel settings live in the `marks-notification-center` durable record;
-provider credentials are entries `notification/<channel>` in Vault K's portable,
-encrypted store and **never** return through IPC. Writing/rotating a credential
-requires the administrator's master password; routine dispatch invokes Vault K's
-`useVault` in the main process and never asks for the master password. The authenticated,
-main-frame-checked `marksNotify:request` IPC supports `get`, `save`, `credential`
-(write-only), `test`, `export`, and `import`. Preload exposes typed fixed entrypoints,
-never a generic secret reader. File dialogs and IO happen only in the main process:
-the versioned JSON export contains allowlisted non-secret settings, never vault data.
-Import rejects unknown formats/keys and atomically requires credential reactivation
-per channel before applying imported preferences; the separate durable activation
-record is never included in exports. Old Vault K entries may stay encrypted but are
-inert until newly saved from Notifications with the master password.
-Renderer gets only Boolean credential-presence flags. Saved data is schema-validated;
-a missing/invalid record resolves to off-by-default settings, not a network send.
-The session ledger owns turn outcomes, approval-wait owns pending human decisions,
-and the version owners report availability; notifications only observe those events
-and never answer a permission prompt or start an update. Per-event throttling,
-per-channel hourly limits, bounded batch windows, opt-in excerpts, HTTPS/TLS
-enforcement and restricted template substitution belong to the main process.
-A failed test or send is a `NotificationDeliveryError` (`main/notification-failure.ts`) carrying
-only a `NotificationFailure` from `shared/notification-center.ts`: a code from
-`NOTIFICATION_FAILURE_CODES` (DNS, connect timeout, refused, closed, TLS untrusted or name
-mismatch, STARTTLS missing, auth/sender/recipient refused, server error; for HTTP providers
-invalid token, unknown chat/number, rate limited, 4xx/5xx), the channel, the numeric SMTP reply
-or HTTP status, a `cloudflare` flag when a resolved address is in Cloudflare's published proxy
-ranges (embedded as data; proxied records carry no SMTP), and for TLS failures the presented
-certificate's names, self-signed flag and SHA-256 fingerprint. Provider response text is read
-only to classify and is never kept; passwords, tokens, URLs and bodies never enter a failure.
-IPC returns it as `failure` beside the fixed English error, the log line names the code, and the
-renderer's `notificationFailureMessage` translates an actionable sentence per code (12 catalogs).
-`main/notification-smtp.ts` decides trust itself after the handshake (`rejectUnauthorized: false`
-plus an explicit check of `authorized`, the host name and the pin) before writing anything over
-TLS, so no AUTH or mail ever follows an unchecked certificate; replies sent in plain text before
-the STARTTLS handshake are discarded. As a documented fallback for a server without a publicly
-trusted certificate, the SMTP card offers "Trust this certificate" after a `tls_untrusted` or
-`tls_hostname_mismatch` failure: after an explicit confirm showing the fingerprint, the exact
-`fingerprint256` is stored as the non-secret SMTP setting `tlsFingerprint` (validated form).
-With a pin, only that certificate is accepted (still encrypted, STARTTLS still mandatory, host
-names no longer checked); any other one fails `tls_untrusted` with `pinned`. "Remove trust"
-deletes it. A certificate from a public authority for the configured host is the recommendation.
-`sendSmtp(..., { inspectOnly: true, connectAddress })` stops after the certificate check
-without credentials, for diagnostics.
-`test/notification-center.test.ts`, `test/notification-persistence.test.ts`,
-`test/notification-http-providers.test.ts`, `test/notification-smtp.test.ts` (local fake SMTP
-with in-memory test certificates from `test/fixtures/test-certificate.ts`),
-`test/notification-center-renderer.test.ts` and
-`scripts/verify-notification-center.cjs` cover settings import/export round trips,
-Vault K, fake transports and real Electron UI without real credentials. Real-provider
-delivery still requires separate manual homologation. This item is stacked on Vault
-K's PR: do not merge, tag or release it before the Vault contract is integrated.
-
-QR setup: Telegram pairs the user's own BotFather token (stored only in Vault K) to a
-private chat with a random, single-use `/start` code expiring after three minutes.
-`main/notification-telegram-pair.ts` owns the code and `getUpdates` polling; no webhook
-is installed or modified. WhatsApp Web is a separate channel backed by Baileys in
-`main/notification-whatsapp-web.ts`; its session is stored under
-`<userData>/notifications/whatsapp-web/` (0700), and only registered sessions reconnect
-on restart. Disconnect attempts a remote logout and removes local session files. This
-is unofficial and WhatsApp can block the number. QR images are generated locally in
-authenticated IPC. Cloud API and Evolution remain advanced options. Details and
-synthetic screenshots: `docs/feature-notes/notifications-qr.md`.
-
 `renderer/pet-machine.ts` owns the optional Tur Tur Sahur companion's gesture,
 animation and autonomous-action state. `renderer/pet.ts` projects it with Pointer
 Events and one visible-window animation clock. The composer launcher and context
@@ -6157,13 +4995,22 @@ replace them directly; queue/status repaints must not flash the New Chat welcome
 A failed destination read clears retained rows. The welcome belongs only to explicit New Chat.
 Unbound local sessions do not request provider-only controls. The timeline and pending-message
 projection reconcile exact input/native message identities in the same paint: keep an accepted
-bubble until its history arrives, then remove its pending copy. Unchanged pending rows stay mounted.
+bubble until its history arrives (including an early unattributed extension `user_message` echo on the
+mounted newest page once text and media readiness match after authorization/dispatch, scoped by
+`user_message.conversationId` on multi-chat or rotated sessions and ignoring other conversations'
+late user messages when choosing the newest echo while still treating unattributed later questions
+conservatively), then remove its pending copy. Unchanged pending rows stay mounted.
 The outbox's `historySeq` is the store-confirmed canonical origin. Once the loaded publication
 cursor covers it, the pending projection cannot resurrect that input when its history page is
 evicted. Historical browsing leaves committed inputs with history. Never infer membership from
 the minimum event timestamp: old observations and tool start times can occur on newer pages.
 Pushes and async loads are scoped to selection/draft generation; a late load must not overwrite
 focused edits or a newer A → B → A view.
+The Scheduled list coalesces overlapping refreshes, but a mutation waits for only one read requested
+after the mutation; a continuing `session:changed` stream must not keep its controls disabled.
+The Refresh button remains enabled and keyboard-focusable during reads and exposes the read state
+through `aria-busy`; only an active mutation disables it. A successful background read clears a
+load error, never an action error.
 `session:changed` carries a `SessionChange`: the recorder coalesces the exact local ids it
 wrote in one 400 ms burst (`sessionIds`; input-history offered → confirmed revisions publish
 their owner there too), and a mutation without enumerable owners, such as image-storage
@@ -6385,7 +5232,7 @@ read after a reload sends its outline too, which is how recaps that arrived late
 The bridge validates it (`shared/turn-trace.ts`), and the recorder stores it per turn in
 `sessions/<id>/traces/<turnId>.json`, replacing the turn's previous outline. It is presentation
 beside the log, never an event, message, call, work or completion evidence. `sessions:traces`
-(preload `turnTraces`) returns the outlines of up to 64 turns a timeline shows.
+(`sessions:traces`, preload `turnTraces`) returns the outlines of up to 64 turns a timeline shows. For complete non-conflicted non-steered turns (`messagesComplete: true`), `fiber.js` / `content.js` likewise emits coalesced `turn_messages` on settlement or when a previously observed streaming `assistant_message` vanishes for two consecutive complete scans, and `/activity` consumers drop `assistant_message` rows marked `retracted: true`.
 
 A message the user sends into a running answer (#1301): ChatGPT shows it as the start of a turn
 of its own but keeps the answer's one MCP request id across it. The page ends the local turn there
@@ -6404,7 +5251,10 @@ An older question remounting after the generation opened does not block its answ
 durable anchors prove that question preceded the generation's own unmounted question.
 A consolidated final belongs to the continuation open when it settled, consistently in timeline
 projection, completion lookup, finish holds and recorder/Goal completion; it cannot advance to
-a continuation that opened after that settlement. Image-only completion follows the same proven
+a continuation that opened after that settlement. While still streaming, a consolidated message whose
+content sequence advances past a `continued` end also projects and orders inside that continuation
+without changing completion eligibility, whereas an unmodified pre-steer interim remains in its
+earlier turn. Image-only completion follows the same proven
 continued chain while the canonical image retains its first owner; a reload hint alone is insufficient.
 A promoted final cannot override its resolved turn's failed/stopped end without a recorded reopen.
 A question sent after a shared assistant
@@ -6533,8 +5383,17 @@ own title is never changed.
 Chat search (#1107) is IPC `sessions:search { query ≤200 }` → `SessionSearchReply { results ≤50,
 indexed, total }`. `session/search.ts` never reads a journal per query: each chat gets
 `<session>/search.txt` (first line the stamp `version:updatedAt:events`, then the user's authored
-words and ChatGPT's answers, overflow text included, capped at 1M characters), built in the
-background newest first, reused while the stamp matches, deleted with the chat. Helper chats are
+words and ChatGPT's answers, overflow text included), built in the background newest first,
+reused while the stamp matches, deleted with the chat. Version 2 indexes cover the full transcript;
+version 1's potentially truncated indexes are rebuilt from the recording. Index construction writes
+one message at a time through a fixed `search.txt.tmp`, truncating an interrupted build on restart
+before atomic publication; failed publication removes that temporary. Queries stream 64 KiB UTF-8
+windows with overlap for words and snippets.
+Only indexes of at most 1M characters are cached, within the existing 24M-character cache budget;
+this is a memory bound, not a searchable-history cutoff. An unreadable index is rebuilt from the
+recording when its directory allows replacement. A missing/stale index discovered during a query
+clears only its own current stamp so polling can recover; this skip and a streamed result superseded
+by a newer stamp each log their reason. Helper chats are
 left out, as in the sidebar. Every query word must match (title or text, any order, case- and
 accent-folded with `foldCase`, which keeps UTF-16 lengths so ranges index the original; `ß` stays). Title matches rank
 first, then text matches, each newest first. `titleMatches` and `snippet.matches` are UTF-16
@@ -6656,6 +5515,15 @@ Catalog checks cover all source keys and numbered placeholders;
 `dom.run()` translates catalogued IPC errors before displaying a toast; unknown error strings
 and successful payloads stay literal.
 Settings search folds both query and labels with the selected locale, including Turkish İ/ı.
+Settings pages: the sidebar lists Workspace, Setup, General, Appearance, then the group Agents
+(Goal & Loop, Models, Workers, Tools & access, Browser) and the group Insight (Usage, Activity);
+the group labels are quiet text in a `role="group"`. The five Agents tabs (`agents-goal`, `-models`,
+`-workers`, `-tools`, `-browser`, listed in `src/renderer/settings-tabs.ts`) are one view of the chat
+card (`[data-view="settings"]`): every direct child names its page in `data-agents-page`, and the
+page shown is `data-agents-current` on `.automation-content` (CSS hides the others; each page starts
+with its own `h1`). The old tab id `settings` opens Goal & Loop. A setting moves between pages only by
+moving its markup: ids, names, defaults and stored keys never depend on the page. Settings search
+reads each Agents tab through the blocks that name it, so a result opens the page that holds it.
 `scripts/verify-setup-guide.cjs` exercises narrow/zoomed layouts and native keyboard selection.
 Bindings live only in a WeakMap keyed by their DOM node. Language changes walk the current
 document, including hidden panels and bound text nodes. Never retain or periodically dereference
@@ -6945,6 +5813,19 @@ only the bounded viewport. Unavailable reads reset lazy-load admission so closin
 retries, while a pending or successful read remains single-flight/cached. Inline syntax uses the
 file viewer's palette in the selected theme; dark overrides are scoped to dark mode for both
 surfaces. The existing Review dock remains available.
+The Review dock's **Recorded edits in this chat** section calls `sessions:chatEdits { id, projectId }`
+(`getChatEdits`). It projects up to 30 latest distinct project paths from a bounded read of that
+exact local session's successful, request-attributed patch records (including committed Compact &
+Resume predecessors). It uses the session's current project and approved project path checks, not
+the working-tree diff or shell output. A missing old path stays missing; a rename is not inferred.
+The list reads no file contents. It opens the latest immutable diff for a path via the existing
+`sessions:toolEditReview` with an optional `projectId` to recheck scope and return a project-relative path. Existing
+historical callers omit it and retain their contract. Records carry virtual paths, not a durable
+root identity. After an approved root is renamed, old paths that no longer match the current
+prefix are omitted from Review; the timeline still shows them. Never infer an old root from a
+matching path suffix. A source jump uses the recorded call and timeline position, clears the
+timeline's agent filter, and closes the dock only when it would hide the timeline. No saved
+fields or filesystem authority are added.
 Per answer (#1827, `main/session/turn-changes.ts`): `sessions:turnChanges` { sessionId, turnId, from }
 groups a turn's successful recorded edits by path (first-change order, the prime's own calls only,
 never a `worker-N` agent's) and gives each file one net diff, the first edit's before against the
@@ -6997,6 +5878,19 @@ shutdown. Accept bounded validated schemas (up to 256 upstream tools and 250,000
 upstream names, and fail closed on collisions, including retained disabled-name claims. A
 cached unauthorized schema is not live exposure. External servers retain their own OS/account
 permissions; the app's approved-path wrapper is not an OS sandbox around a third-party process.
+Transient remote MCP connection failures retry only connection/discovery: the first retry waits
+10 seconds, then exponential backoff caps at five minutes. The plugin stays in `error` with its
+tools unpublished through each retry, and emits one availability change when ready again;
+no failed tool call is replayed. HTTP authorization/configuration failures do not retry.
+Disabling, uninstalling, reconfiguring, manually restarting or shutting down cancels pending
+retries. Each failed connection attempt logs its classified reason and next delay.
+This also recovers a notification SSE stream that has exhausted the SDK's zero stream retries
+(without an onclose callback), and transient notification-driven tools/list failures, but not
+parsing, authorization or configuration errors. A replaced remote client with in-flight tool
+calls is retained until those calls release it; explicit shutdown/uninstall closes retired
+clients too. Pending retry cancellations name their lifecycle reason in the activity log.
+Notifications from an unavailable connection cannot republish cached tools. A non-retryable
+failure from a concurrent call cancels any previously queued reconnect for that connection.
 Each installation owns a typed `longestCallSeconds` outside its MCP server `config`: default 120,
 integer range 1–1800 (30 minutes maximum). Old or malformed stored values normalize to 120
 without deleting the installation. Plugin install/configure IPC rejects invalid input. Changing
@@ -7395,32 +6289,6 @@ already cancelled), `not_sent` only for a terminal row whose Send was never auth
 out. Time, text, turn ids on the row and recorder sequence ranges are never evidence, and an
 unconfirmed row is never resent by this API.
 
-API chats (`cosapi-*`: CLIProxy, OpenCode, Codex, Claude Code) have no outbox, browser or queue,
-and `control-api-chats.ts` drives them through the agent-engine registry exactly as their own
-composer does (IPC `marksApiChat:request`). `POST /v1/inputs` with an API chat's `sessionId` calls
-that chat's engine `send` (202 `{ chat, turnId, created:false, replayed }`, no outbox row; a
-`model`/`reasoningEffort` there is a 400, the chat keeps its own). Like the composer it refuses a
-message while a turn runs (409 `busy`, `interrupt` changes nothing: the engine cannot take one into
-a running turn), and an engine refusal is a 409 `send_refused` or `engine_unavailable` with the
-engine's short reason, never a 500. With `engine` and no `sessionId` it creates a chat on that
-engine as the New chat menu does (`createAgentChat`: route `direct`, approval `ask`; optional
-engine-native `model`, `reasoningEffort` `low|medium|high`, `projectId`, `title`), filed under the
-request's `id` as its session id, then sends the first message (202, `created:true`). The created
-session proves a repeated creation, across restarts; a message to an existing API chat is
-remembered by id only for the life of the process. `POST /v1/sessions/{id}/stop` on an API chat
-calls its engine's Stop when `turnId` is the recorded open turn. Reads name `engine` and the
-ledger's `model` on API chat sessions; `?live=1` adds `apiChat` (engine, model, effort, approval,
-running, pending approval) and a `live` whose only fact is `activeTurnId`. Approvals keep the
-chat's mode from the app: under `ask` a turn waits for the app window, never for this API. Worker
-and helper chats stay refused.
-
-Core `chatmarks_company_control` is available only to a verified caller in the CEO-designated
-Company project, with the local Control API and Core chat tools enabled. It reads the allowlisted
-Company config/bindings and routes configuration, Goal/access and binding changes through the
-existing Local Control API handlers. Those handlers retain native CEO confirmation, current
-Company checks and action limits. The tool does not grant approval authority or expose cluster
-network operations; those require their own main-process owner and consent contract.
-
 Direct worker control uses protocol 1 and the `/v1/workers/{ownerId}` routes
 advertised by health. `control-workers.ts` accepts a lowercase UUID as `ownerId`.
 It identifies a local caller under the existing filesystem token grant. It grants no
@@ -7541,43 +6409,22 @@ process once and retains an explicit access error; ordinary network retry remain
 
 ### Native Desktop
 
-Linux Desktop is separately opted-in with `ui.linuxDesktopEnabled` and live Screen/Control
-capabilities. `linux_observe` exposes app/window/display inventory, fresh AT-SPI snapshots,
-and display-0 screenshots. Wayland screenshots use the GNOME portal and may require a person
-to approve its prompt; denial/timeout is not automatically retried. X11 screenshots can
-provide frames for physical actions. `linux_act` supports semantic click/set_value on fresh
-chat-owned refs and typed physical actions (move, click, double-click, scroll, drag,
-brush_stroke, keypress, type and sequence) through X11/XTest. Physical actions require a fresh
-single-use frame and exact active chat lease; Safe mode additionally requires ownership of
-the exact launched window/process incarnation. `linux_open` launches allowlisted GIMP with
-`--new-instance` in Safe mode so the launched process can own its window, and a validated
-desktop app ID in Complete mode. The physical backend refuses
-Wayland: the screenshot portal is not a RemoteDesktop input session and there is no XTest
-fallback. `linux_open` re-enumerates windows for up to 10 seconds after launch; only one newly
-observed app-matching window is accepted, and Safe mode additionally requires the launched PID
-before recording chat ownership. Expiry remains an unknown outcome. Physical Escape×3 is
-available only on X11 when the xinput listener starts; it counts three physical Escape presses
-within one second and ignores synthetic XTEST events.
-Preserve Stop/revocation/emergency fences, single-use frames/refs and per-chat ownership.
+Native physical mouse/keyboard Desktop control is available only on Windows and supported macOS.
+Linux instead offers separately opted-in, semantic AT-SPI `linux_act` input:
+`click` and `set_value` of fresh, chat-owned accessibility refs only, never
+unrestricted pointer/keyboard input or a physical-input fallback.
 Windows uses the bounded PowerShell/Win32/
 UIA helper; macOS uses Swift ScreenCaptureKit/AX/CGEvent through an architecture-matched N-API
 addon on an Electron worker. The packaged Electron app is the macOS permission subject; a
 standalone CLI probe does not prove Screen Recording/Accessibility permission for the app.
 
-**Linux Desktop screenshot and observation.** A separate,
+**GNOME Wayland read-only display screenshots (Linux staged integration, part 2).** A separate,
 default-off `ui.linuxDesktopEnabled` setting is saved by `config.ts`, projected through
 `shared/types.ts`, edited through Settings/IPC and treated as wider access in settings imports.
-Neither browser permission nor native Control permission enables it. `linux_observe` admits
-apps/windows/displays, one-window AT-SPI snapshots and `what:'screenshot',display:0`; a nonzero
-display is rejected even on an internal direct call. On X11, `xrandr --query` supplies connected
-outputs with name, resolution, signed position and primary marker. `ui.linuxAllowedMonitors` is
-the global allow-list: absent means only the primary output; an explicit empty list denies all.
-Settings persists the allow-list in the main process. `/controlar-maquina` chooses a per-chat
-subset bound to the exact session/conversation generation and never wider than the global list.
-X11 `linux_observe` captures each selected output separately; unselected output pixels are never
-acquired. Blank canvas regions are composed in memory, and a window spanning an unselected
-monitor or gap is refused. The Wayland portal route is screenshot only and does not create a
-physical-input frame. The X11 route can capture a frame for physical actions. Its registrar requires live `screen` capability and Linux opt-in before
+Neither browser permission nor native Control permission enables it. `linux_observe` has only
+`what:'screenshot',display:0` in this stage; a nonzero display is rejected even
+on an internal direct call. It has no window inventory, accessibility refs, clicks, typing
+or coordinates. Its registrar requires live `screen` capability and the Linux opt-in before
 and after backend waits, image decoding and portal consent; a revoked grant emits no image.
 The checked `agent-desktop` 1.0.2 subprocess adapter (`linux-screenshot-backend.ts`)
 admits only `version` and `screenshot`, never uses a shell, bounds output and validates
@@ -7587,39 +6434,26 @@ A full-display capture is never a per-window screenshot.
 
 The Settings button calls `linuxScreenshotConsent` via preload →
 `desktop:linuxScreenshotConsent` only from the focused CoS main window. It triggers one
-GNOME screenshot portal request only in a compatible GNOME Wayland session and returns only
-the PNG byte count; no image is saved or sent to the renderer. X11 instead reports the real
-XRandR/X11-grab capture probe state and does not show the GNOME test. Non-GNOME Wayland does not
-show or invoke that test. Aborted/denied portal prompts are not retried. Saved opt-in changes invalidate
+GNOME screenshot portal request and returns only the PNG byte count; no image is saved or sent
+to the renderer. Aborted/denied portal prompts are not retried. Saved opt-in changes invalidate
 MCP surface exposure so a removed tool is not retained in model-facing discovery. Tests cover
 the backend command boundary, malformed PNG, opt-in and Screen revocation mid-capture, Settings
 consent and twelve locale catalogs.
 
-**Native Linux control.** Semantic accessibility snapshots and physical X11/XTest input
-share the proven profile/session/conversation owner (32 owners maximum, 120-second ref
-expiry). Unattributed observations cannot act. `linux_act` supports click/set_value on fresh
-refs and typed physical actions against a fresh, single-use X11 frame; native XTest preflight
-re-enumerates XRandR and fail-closes unless every point belongs to a chat-authorized output.
-Drag and brush-stroke segments must be continuously covered by the selected-output union, so
-crossing an unselected monitor or gap is refused before any input. The native helper checks the
-full topology before dispatch and before every physical point/button/key event. Before each XTest
-key event, it checks in the same native process that X11 focus descends from the unique native
-window matching the fresh authorized process and bounds, and that the window's complete bounds
-remain inside the allowed monitor union. It holds the X server while proving focus and sending a
-key event, so another client cannot change focus between the check and dispatch. Keyboard input
-without a targeted window frame is refused. It rejects stale
-or foreign refs/frames, browsers, changed owners, ambiguous process incarnations and revoked
-Control/Read-only permission. Safe mode requires exact window ownership; Complete mode stays
-scoped to the selected chat and its explicit native confirmation.
+**Native Linux semantic control (part 3, dependent on part 2).** `linux_observe`
+also admits window/app/display inventories and a semantic accessibility snapshot
+of one identified nonbrowser window. Snapshot references are scoped to a proven
+profile, session and conversation (32 owners maximum, 120-second expiry).
+Unattributed observations may have ephemeral private snapshots but cannot act.
+`linux_act` supports **only** click and set_value of previously observed,
+snapshot-scoped refs: it rejects stale/foreign refs, browsers, changed owners,
+ambiguous process incarnations and revoked Control/Read-only permission.
 CoS's own windows are excluded by its main process PID and recognized app IDs
 (including the packaged `com.chatonsteroids.app.desktop`), even in other app
 instances, to prevent a chat from clicking its own Desktop Ask or Settings.
 It rechecks the exact app identity and grant after any per-chat Desktop Ask
 approval, consumes refs after any attempted action and never falls back to a
-unowned pointer, keyboard, coordinate command or automatic action retry. Physical X11
-actions are serialized and return delivered/refused/unknown receipts; unknown delivery
-requires a fresh observation and is never automatically replayed. Escape×3 is X11-only,
-not a Wayland portal feature.
+physical pointer, keyboard, coordinate command or automatic action retry.
 The command adapter remains pinned to agent-desktop 1.0.2, never uses a shell,
 and only publishes bounded backend error codes. Tests cover those ownership
 and revocation gates as well as legacy Windows/macOS Desktop Ask behavior.
@@ -7737,7 +6571,7 @@ remain semantically targetable; they never receive image coordinates or supply d
 Operational Desktop errors expose their original code, nullable completion evidence and a concrete
 recovery step. Recovery never dispatches another input or treats a target failure as global
 read-only mode. Preserve exact identity, generation, geometry, clipboard and browser policy checks.
-See `docs/worklog-2026-09-19-computer-use-audit.md` for the forty-chat audit and regression coverage.
+See `docs/archive/worklog-2026-09-19-computer-use-audit.md` for the forty-chat audit and regression coverage.
 
 For Chromium browser windows, `BrowserRootView` owns the current accessibility tree, including
 the address bar and displayed document. Legacy renderer HWNDs can expose old tabs with plausible
@@ -7860,6 +6694,14 @@ the whole run replaying one long workflow; avoid optimizing speculative edge cas
 | Plugins/auth/native Desktop | manager/exposure/OAuth or computer frame owner | `plugins-*`, `computer*`, `tools-desktop-*`, `macos-*` |
 | Startup/connection/shipping | lifecycle/config/connection or packaging script | `config`, `window-*`, `shutdown`, `tunnel*`, `control-api`, `packaging`, `update`, `third-party-notices` |
 
+The process-lifetime regression in `test/exec.test.ts` waits for a newline-terminated child-PID
+receipt on stdout (`test/process-ready.ts`), not a polled PID file. Startup errors, premature exits
+and timeout include bounded stdout/stderr, drained through close within the original deadline.
+Failed startup attempts cleanup of the fixture's process tree; the POSIX parent owns a detached
+process group so an unreported child can be reclaimed even after the parent exits.
+Windows retains its PowerShell parent so the assertion still tests parent-only termination rather
+than Node's Windows job-object behavior. Helper tests use fake time, not real startup sleeps.
+
 Discover current suites with `rg --files test`; do not maintain a stale suite count. Vitest runs files in
 parallel but the tests of one file in sequence, so a file that boots the renderer per test is split
 into parts sharing one harness (`renderer-timeline.part*.test.ts` with `renderer-timeline.harness.ts`,
@@ -7934,20 +6776,8 @@ file in the PR (CONTRIBUTING.md "Clean contents"). Keep security reproductions/p
 session material out of public docs and fixtures; follow `SECURITY.md`. Do not package, install,
 commit or publish merely because a source/documentation task was requested.
 
-Runtime data for packaged Chat Marks uses `chatmarks` under the platform's Electron
-`appData` directory (Windows `%APPDATA%/chatmarks`, macOS `~/Library/Application Support/chatmarks`,
-Linux XDG config `chatmarks`). The old `chat-on-steroids` path is migration input only;
-explicit developer overrides retain their own paths.
-`dev-profile.ts` selects `chatmarks` as the packaged default even when the legacy
-`chat-on-steroids` directory exists. Only after the single-instance lock, before
-opening active userData stores, `legacy-data-migration.ts` proposes a separate,
-human-confirmed, copy-only migration from the old profile. If the current ChatMarks
-profile already contains data, the operation preserves it in an independently verified
-archive; neither profile is silently merged or deleted. Declining the native dialog
-continues with the existing `chatmarks` profile and never reopens legacy data.
-Explicit `--user-data-dir`, non-default paths and the development profile remain
-authoritative and bypass this migration. Do not copy live authority files manually or
-start parallel profiles as a repair shortcut.
+Runtime data is under Electron userData: `%APPDATA%/chat-on-steroids` on Windows,
+`~/Library/Application Support/chat-on-steroids` on macOS and the XDG config location on Linux.
 Inspect exact session/state files (§4), never edit live ledgers as a repair shortcut. `logger.ts`
 keeps a redacted 500-entry ring and bounded async `app.log` batches with rotation, explicit
 overload omissions, a two-second final flush and separate `.crash` snapshot. Logs are human
@@ -8124,20 +6954,6 @@ shared-tree change may already have addressed them.
 - **Goal cross-ledger controls:** master/config/secret changes still cross separate ledgers.
   Attempt invalidation now preserves debt, but these remaining controls still need one durable
   semantic transaction and effective current-setting enforcement.
-- **OpenCode first start on an existing upstream database:** the user's own
-  `~/.local/share/opencode/opencode.db` (from earlier upstream use) may be migrated by the version
-  Chat Marks installs, and an older OpenCode the user runs elsewhere may then not open it. No
-  one-time backup offer exists yet. Same for `~/.zeroclaw` on ZeroClaw's first run.
-- **OpenCode TUI "always":** an "always" answered in the attached TUI still saves a project-wide
-  allow rule upstream (OpenCode 2.x's own rule, persistent); only the chat's own answers avoid it.
-- **OpenCode service shared with the user:** the background service is per user. When the user's
-  own OpenCode (another binary) runs it, OpenCode chats are unavailable until the user restarts it
-  from the module card; a Restart interrupts that service's running sessions.
-- **MarksCode session import discovery:** The read-only catalog in `session-import/catalog.ts`
-  scans the default MarksCode/OpenCode data directories and explicitly configured extra roots
-  (`CHAT_MARKS_SESSION_IMPORT_DIRS`, `MARKSCODE_DATA_DIR`, `OPENCODE_DATA_DIR`). Other
-  locations are not discovered automatically. The user selects individual sessions; source
-  databases remain unchanged. Brain H2 has a separate selective history-import workflow.
 
 Do not restore obsolete claims while investigating: two MCP surfaces, one global prime run,
 three browser command kinds, fixed 60s Unattributed repair, tab-query

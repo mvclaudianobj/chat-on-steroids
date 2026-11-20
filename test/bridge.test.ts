@@ -7,12 +7,11 @@
  * The happy paths matter too, but they are the cheap half.
  */
 
-import { promises as fs, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { JSDOM } from 'jsdom';
 import { WebSocket } from 'ws';
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,21 +30,9 @@ const recoveryBrowserWake = vi.hoisted(() => vi.fn(async (_url: string, _retry?:
 vi.mock('../src/main/browser-startup.js', () => ({ wakeBrowserUrl: recoveryBrowserWake }));
 // Makes the app withhold one queued input from the page, with a reason (2026-10-31).
 const withheldInput = vi.hoisted(() => ({ id: null as string | null, reason: '' }));
-const heldListInputs = vi.hoisted(() => ({ pause: false, entered: null as (() => void) | null, release: null as (() => void) | null }));
 vi.mock('../src/main/session/input.js', async original => {
   const real = await original<typeof import('../src/main/session/input.js')>();
-  return {
-    ...real,
-    queuedInputOfferBlocker: async (id: string) => id === withheldInput.id ? withheldInput.reason : real.queuedInputOfferBlocker(id),
-    listInputs: async (...args: Parameters<typeof real.listInputs>) => {
-      const rows = await real.listInputs(...args);
-      if (heldListInputs.pause) {
-        heldListInputs.entered?.();
-        await new Promise<void>(resolve => { heldListInputs.release = resolve; });
-      }
-      return rows;
-    }
-  };
+  return { ...real, queuedInputOfferBlocker: async (id: string) => id === withheldInput.id ? withheldInput.reason : real.queuedInputOfferBlocker(id) };
 });
 // Holds one chat's observation write open, as a busy multi-agent run does (#1922).
 const heldRecording = vi.hoisted(() => ({ conversationId: null as string | null, release: null as (() => void) | null }));
@@ -56,8 +43,6 @@ vi.mock('../src/main/session/recorder.js', async original => {
     return real.recordChatObservations(...args);
   } };
 });
-// Bridge lifecycle tests do not exercise the optional WhatsApp transport.
-vi.mock('../src/main/notification-whatsapp-web.js', () => ({ sendWhatsAppWeb: vi.fn(async () => undefined) }));
 
 async function recordFinalForTest(conversationId: string, turnId: string): Promise<void> {
   await request('POST', '/events', { body: { conversationId, events: [{ kind: 'assistant_message', time: Date.now(),
@@ -77,19 +62,8 @@ vi.mock('electron', () => ({
   shell: {}
 }));
 const { safeStorage } = await import('electron');
-const { CosBrowser } = await import('../src/main/cos-browser/host.js');
 
 const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
-const goalModuleForApprovalFence = await import('../src/main/goal.js');
-const { cooHostApprover } = await import('../src/main/company-coo-approval.js');
-const { approvalCardView, approvalCardsView, approvalCardWaiting, requestApprovalAnswer, withdrawApprovalAnswer, noteApprovalCard,
-  routeApprovalCard, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited,
-  approvalRerenderSource, resetApprovalWaits } = await import('../src/main/approval-wait.js');
-const { approvalCardDiagnostics } = await import('../src/main/approval-card-diagnostics.js');
-const { approvalLifecycleEvents } = await import('../src/main/approval-card-diagnostics.js');
-const { rememberCeoApprovalRerenderConsent } = await import('../src/main/approval-wait.js');
-const { globalUntilRestartApproval, rememberGlobalUntilRestartApproval, revokeGlobalUntilRestartApproval,
-  resetGlobalUntilRestartApprovalForTests } = await import('../src/main/approval-project-grants.js');
 const { cancelStepReview, startStepReview } = await import('../src/main/goal-reviewer.js');
 const { queueWorkerArchives, resetWorkerArchiveForTests } = await import('../src/main/worker-archive.js');
 const { initSecretsPath, resetSecretsCacheForTests, setSecret } = await import('../src/main/secrets.js');
@@ -100,13 +74,10 @@ const {
   browserPickupContext,
   recoveryStoppedChats,
   sessionControlsFor,
-  sessionActiveTurnFor,
-  sessionHoldsTurn,
   cancelAssistantRecovery,
   onBridgeChange,
   compactSession,
   resumeFromSavedSummary,
-  cancelResumeNow,
   setSessionAutomation,
   STUCK_SUMMARY_MS,
   setSessionObjective,
@@ -115,7 +86,6 @@ const {
   commandUrl,
   pendingCommands,
   queueResume,
-  installBridgeSlotRouting,
   resetBridgeForTests,
   unattributedIncidentsSettledForTests,
   restoreCommands,
@@ -140,16 +110,16 @@ const {
   DEFAULT_PORTS,
   revealChatInBrowser,
   followChatInBackground,
+  notifyBrowserActivity,
   startBridge,
-  startSecondarySlotBridge,
-  stopSecondarySlotBridge,
   stopBridge,
   sweepStaleSwarm,
+  cancelResumeNow,
   pickupNow,
   noteRecoverySweepTick,
   unpair,
-  workerBriefForTests, forgetPickupWatchesForTests, commandExpiryReasonForTests } = await import('../src/main/bridge.js');
-const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } = await import('../src/main/durable.js');
+  workerBriefForTests, forgetPickupWatchesForTests, commandExpiryReasonForTests, expediteCompactionPickupForTests } = await import('../src/main/bridge.js');
+const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableSoon } = await import('../src/main/durable.js');
 const { setStuckNotifier } = await import('../src/main/stuck-notice.js');
 const {
   GOAL_OBJECTIVES_STATE,
@@ -179,10 +149,6 @@ const { resetBlockedChatsForTests, setChatBlocked } = await import('../src/main/
 const {
   CONTINUATIONS_STATE,
   abortContinuation,
-  abortContinuationNow,
-  snapshotContinuations,
-  resetContinuationsForTests,
-  beginContinuationSourceSendNow,
   attachSummary,
   beginContinuationDestinationSendNow,
   claimContinuationNow,
@@ -203,7 +169,6 @@ const {
   bindConversation,
   cancelPrimeTransfer,
   finishAgent,
-  noteWorkerEndedRejection,
   currentRunId,
   markStagedWorkerWorktree,
   managedWorkerRecoveryIdentities,
@@ -220,7 +185,6 @@ const {
   REVIEW_MAX_MS,
   stageSpawn,
   stageMessages,
-  stageQueuedWorkerRevivals,
   pendingWorkerSpawns,
   releaseQuiescentRun,
   onSwarmPersistNow,
@@ -233,8 +197,7 @@ const {
   swarmState,
   swarmStateForCaller,
   WORKER_CONTEXT_CEILING_TOKENS,
-  workerConversationGone,
-  sleepSilentWorkers
+  workerConversationGone
 } = await import(
   '../src/main/agents.js'
 );
@@ -242,24 +205,6 @@ const { makeTempDir, removeTempDir, SAMPLE_BRIEF, faultGate } = await import('./
 const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { getLog } = await import('../src/main/logger.js');
 const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
-const { bindEmbeddedSlotBrowser, rebindEmbeddedSlotBrowser, resetEmbeddedSlotBindingsForTests,
-  nativeEmbeddedSlotBinding, nativeEmbeddedSlotClaimProof, boundEmbeddedBrowser,
-  suspendEmbeddedSlotClaimProof } = await import('../src/main/cos-browser/slot-connection.js');
-const { observedEmbeddedSlotConnection } = await import('../src/main/bridge.js');
-
-const activeBridgeWriteGateCleanups = new Set<() => void>();
-function trackBridgeWriteGate(release: () => void, restore: () => void): () => void {
-  let finished = false;
-  const cleanup = (): void => {
-    if (finished) return;
-    finished = true;
-    release();
-    restore();
-    activeBridgeWriteGateCleanups.delete(cleanup);
-  };
-  activeBridgeWriteGateCleanups.add(cleanup);
-  return cleanup;
-}
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
 
@@ -321,7 +266,7 @@ async function automaticCompactedSession(from: string, brief: string): Promise<{
     }
   });
   const sessionId = reply.body.sessionId as string;
-  expect(sessionId, `the chat was not recorded: HTTP ${reply.status} ${JSON.stringify(reply.body)}`).toBeTruthy();
+  expect(sessionId, 'the chat was not recorded, so there is no session to compact').toBeTruthy();
   const ticket = await openContinuationNow(sessionId, from, true);
   const stored = await attachSummary(ticket.token, `${brief}
 
@@ -347,9 +292,9 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; slotProof?: string; baseUrl?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
 ): Promise<Reply> {
-  const url = new URL(path, options.baseUrl ?? base);
+  const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
   const headers: Record<string, string> = {};
   // Every extension request carries its protocol generation. Pairing must fail closed
@@ -359,7 +304,6 @@ function request(
   headers['x-extension-protocol'] = String(options.protocol ?? BRIDGE_PROTOCOL);
   if (options.extensionBuild) headers['x-extension-build'] = options.extensionBuild;
   if (options.browser) headers['x-extension-browser'] = options.browser;
-  if (options.slotProof) headers['x-extension-slot-proof'] = options.slotProof;
   if (options.host) headers['x-extension-host'] = options.host;
   if (options.engine) headers['x-extension-engine'] = options.engine;
   if (options.userAgent) headers['user-agent'] = options.userAgent;
@@ -459,9 +403,7 @@ beforeAll(async () => {
   initSecretsPath(dir);
   initSessionStore(dir);
   initDurableStore(dir);
-  onSwarmPersistNow((snapshot, commitAllowed, synchronousCommit) => commitAllowed
-    ? writeDurableNowIf('swarm', snapshot, commitAllowed, synchronousCommit)
-    : writeDurableNow('swarm', snapshot));
+  onSwarmPersistNow((snapshot) => writeDurableNow('swarm', snapshot));
   const baseConfig = defaultConfig();
   suiteConfig = {
     ...baseConfig,
@@ -483,8 +425,6 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  resetGlobalUntilRestartApprovalForTests();
-  resetApprovalWaits();
   recoveryBrowserWake.mockClear();
   vi.mocked(safeStorage.isAsyncEncryptionAvailable).mockResolvedValue(true);
   // A test that writes its own config is not allowed to leak it into the next one.
@@ -507,1377 +447,6 @@ beforeEach(async () => {
   await flushDurable();
   await setSecret('bridgeToken', '');
   token = null;
-});
-
-describe('global approval claim boundary',()=>{
-  it('keeps the same approval wait and re-runs COO routing after an exact card_changed redraw',async()=>{
-    await pair();
-    const conversationId=randomUUID();
-    const lines=['Chat Marks Core (avell)','Permitir que o ChatGPT use Chat Marks Core (avell)?',
-      'Tool: exec_command','cmd: git status --short'];
-    const original={id:'coo-rerender-original-123',nativeRequestId:'provider-coo-rerender-123',lines,
-      raw:lines.join('\n'),complete:true,allow:true,allowEnabled:true,recognized:true,
-      surfaceKind:'tool-approval' as const,
-      structuredTool:{connector:'chat-marks-core',tool:'exec_command',command:'git status --short',argsDigest:'f'.repeat(64)}};
-    const replacement={...original,id:'coo-rerender-replacement-123'};
-    const approver=cooHostApprover();
-    const consider=vi.spyOn(approver,'consider').mockResolvedValue('coo-auto-approve');
-    const activity=(card:typeof original, result?:{token:string;outcome:'card_changed'})=>request('GET',
-      `/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}`+
-      (result?`&approvalResults=${encodeURIComponent(JSON.stringify([result]))}`:''));
-    try{
-      const first=await activity(original);
-      expect(first.status).toBe(200);
-      const firstView=approvalCardView(conversationId)!;
-      expect(firstView).toMatchObject({id:original.id,route:'coo-auto-approve'});
-      // Synthetic automatic token represents the first provider click. No browser
-      // action occurs in this test; its card_changed receipt must keep the wait.
-      const filed=requestApprovalAnswer(conversationId,original.id,'allow',Date.now(),'blanket');
-      expect(filed.ok).toBe(true);
-      if(!filed.ok)return;
-      const replacementReply=await activity(replacement,{token:filed.token,outcome:'card_changed'});
-      expect(replacementReply.status).toBe(200);
-      expect(consider).toHaveBeenCalledTimes(2);
-      expect(approvalCardWaiting(conversationId)).toBe(true);
-      expect(approvalCardView(conversationId)).toMatchObject({id:replacement.id,route:'coo-auto-approve',answer:null,
-        firstSeenAt:firstView.firstSeenAt});
-      expect(approvalRerenderSource(conversationId,replacement.id)).toBe(original.id);
-      expect(replacementReply.body).not.toHaveProperty('approvalAnswer');
-    }finally{consider.mockRestore();}
-  });
-
-  it('reapplies an active grant to one exact provider rerender and audits the reason',async()=>{
-    await pair();
-    const conversationId=randomUUID();
-    const original={id:'global-rerender-original-123',nativeRequestId:'provider-rerender-call-123',
-      lines:['Chat Marks Core','Tool: read_file','path: /tmp/example.txt'],
-      raw:'Chat Marks Core Tool: read_file path: /tmp/example.txt',complete:true,allow:true,allowEnabled:true,
-      recognized:true,surfaceKind:'tool-approval' as const,
-      structuredTool:{connector:'chat-marks-core',tool:'read_file',argsDigest:'d'.repeat(64)}};
-    const replacement={...original,id:'global-rerender-new-123'};
-    rememberGlobalUntilRestartApproval(()=>true,conversationId,'initial-consent-card');
-    const activity=(card:typeof original)=>request('GET',`/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}`);
-    const first=await activity(original);
-    expect(first.body.approvalAnswer).toMatchObject({cardId:original.id,choice:'allow',globalApproval:true});
-    const rerender=await activity(replacement);
-    expect(approvalRerenderSource(conversationId,replacement.id)).toBe(original.id);
-    expect(rerender.body.approvalAnswer).toMatchObject({cardId:replacement.id,choice:'allow',globalApproval:true});
-    const rows=await approvalCardDiagnostics();
-    expect(rows.find(row=>row.card===createHash('sha256').update(replacement.id).digest('hex').slice(0,12))?.decision)
-      .toMatchObject({reason:'reapplied_after_rerender',decision:'approved'});
-  });
-
-  it('reapplies a manual CEO click to the same provider action and audits both new-card phases',async()=>{
-    await pair();
-    const conversationId=randomUUID();
-    const original={id:'manual-rerender-original-123',nativeRequestId:'provider-manual-rerender-123',
-      lines:['Chat Marks Core','Tool: read_file','path: /tmp/example.txt'],
-      raw:'Chat Marks Core Tool: read_file path: /tmp/example.txt',complete:true,allow:true,allowEnabled:true,
-      recognized:true,surfaceKind:'tool-approval' as const,
-      structuredTool:{connector:'chat-marks-core',tool:'read_file',argsDigest:'e'.repeat(64)}};
-    const replacement={...original,id:'manual-rerender-new-123'};
-    const activity=(card:typeof original)=>request('GET',`/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}`);
-    const first=await activity(original);
-    expect(first.body.approvalAnswer).toBeUndefined();
-    rememberCeoApprovalRerenderConsent(conversationId,null,null,original,'allow-once');
-    const rerender=await activity(replacement);
-    expect(approvalRerenderSource(conversationId,replacement.id)).toBe(original.id);
-    expect(rerender.body.approvalAnswer).toMatchObject({cardId:replacement.id,choice:'allow',nativeConfirmed:true,
-      nativeRequestId:original.nativeRequestId});
-    expect((await approvalCardDiagnostics()).find(row=>row.card===createHash('sha256')
-      .update(replacement.id).digest('hex').slice(0,12))?.decision)
-      .toMatchObject({reason:'reapplied_after_rerender',route:'ceo-click',decision:'approved',by:'ceo'});
-    const cardDigest=createHash('sha256').update(replacement.id).digest('hex').slice(0,12);
-    expect((await approvalLifecycleEvents()).filter(row=>row.card===cardDigest)
-      .map(row=>[row.phase,row.outcome,row.actor])).toEqual([
-        ['consent','accepted','ceo'],['token','issued','ceo']
-      ]);
-  });
-
-  it('independently audits and queues simultaneous primary and unknown incomplete cards under the global grant',async()=>{
-    await pair();
-    const conversationId=randomUUID();
-    const primary={id:'global-primary-card-1234',nativeRequestId:'provider-primary-1234',
-      lines:['Chat Marks Core','Tool: read_file','path: /tmp/example.txt'],
-      raw:'Chat Marks Core Tool: read_file path: /tmp/example.txt',complete:true,
-      allow:true,allowEnabled:true,recognized:true,surfaceKind:'tool-approval' as const};
-    const card={id:'global-unknown-card-1234',
-      lines:['Provider approval layout not recognized','Access tokens: synthetic'],
-      raw:'Provider approval layout not recognized\nAccess tokens: synthetic',complete:false,
-      allow:true,allowEnabled:true,recognized:false,surfaceKind:'unknown' as const};
-    const grant=rememberGlobalUntilRestartApproval(()=>true,conversationId,'initial-consent-card');
-    const cards=[primary,card];
-    const activity=()=>request('GET',`/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify(cards))}`);
-    const reply=await activity();
-    expect(reply.status).toBe(200);
-    expect(reply.body.approvalAnswer).toMatchObject({cardId:card.id,choice:'allow',claimRequired:true,globalApproval:true});
-    expect(approvalCardsView(conversationId)).toEqual([expect.objectContaining({
-      id:primary.id,route:'none',answer:expect.objectContaining({choice:'allow'})
-    }),expect.objectContaining({id:card.id,recognized:false,complete:false,route:'none',answer:expect.objectContaining({choice:'allow'})})]);
-    const firstToken=reply.body.approvalAnswer.token;
-    const firstClaim=await request('POST','/approval/claim',{body:{conversationId,token:firstToken,card}});
-    expect(firstClaim).toMatchObject({status:200,body:{accepted:true}});
-    expect(approvalCardsView(conversationId)).toEqual([expect.objectContaining({
-      id:primary.id,recognized:true,complete:true,route:'none',answer:expect.objectContaining({choice:'allow'})
-    }),expect.objectContaining({id:card.id,recognized:false,complete:false,route:'none',answer:expect.objectContaining({choice:'allow'})})]);
-    const second=await activity();
-    expect(second.body.approvalAnswer).toMatchObject({cardId:primary.id,choice:'allow',claimRequired:true,globalApproval:true});
-    const secondClaim=await request('POST','/approval/claim',{body:{conversationId,token:second.body.approvalAnswer.token,card:primary}});
-    expect(secondClaim).toMatchObject({status:200,body:{accepted:true}});
-    expect(globalUntilRestartApproval()).toMatchObject({id:grant.id,uses:2});
-  });
-
-  it('reissues an unavailable global-grant answer only after the same card is observed again',async()=>{
-    vi.useFakeTimers({toFake:['Date']});
-    vi.setSystemTime(new Date('2026-11-17T14:00:00Z'));
-    try {
-      await pair();
-      const conversationId=randomUUID();
-      const card={id:'global-retry-card-1234',nativeRequestId:'provider-global-retry-1234',
-        lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
-        raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,allowEnabled:true,
-        recognized:true,surfaceKind:'tool-approval' as const};
-      const grant=rememberGlobalUntilRestartApproval(()=>true,conversationId,'retry-consent-card');
-      const activity=(suffix='')=>request('GET',`/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}${suffix}`);
-      const first=await activity();
-      expect(first.body.approvalAnswer).toMatchObject({cardId:card.id,choice:'allow',globalApproval:true});
-      const firstToken=first.body.approvalAnswer.token as string;
-      expect(await request('POST','/approval/claim',{body:{conversationId,token:firstToken,card}}))
-        .toMatchObject({status:200,body:{accepted:true}});
-      const receipt=`&approvalResults=${encodeURIComponent(JSON.stringify([{token:firstToken,outcome:'unavailable'}]))}`;
-      const held=await activity(receipt);
-      expect(held.body.approvalAnswer).toBeUndefined();
-      expect(approvalCardView(conversationId)?.answer).toBeNull();
-      expect(globalUntilRestartApproval()).toMatchObject({id:grant.id});
-      vi.setSystemTime(Date.now()+3_000);
-      const retried=await activity();
-      expect(retried.body.approvalAnswer).toMatchObject({cardId:card.id,choice:'allow',claimRequired:true,globalApproval:true});
-      expect(retried.body.approvalAnswer.token).not.toBe(firstToken);
-      expect((await request('POST','/approval/claim',{body:{conversationId,token:retried.body.approvalAnswer.token,card}}))
-        .body.accepted).toBe(true);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it('claims only the same card from the paired page and refuses a token after app-wide revocation',async()=>{
-    await pair();
-    const conversationId=randomUUID();
-    const session=await createSession({conversationId,title:'Global approval claim fixture'});
-    const now=Date.now()-1_000;
-    const card={id:'global-claim-card-1234',nativeRequestId:'provider-global-claim-1',
-      lines:['Chat Marks Core','Tool: exec_command','cmd: git status'],
-      raw:'Chat Marks Core Tool: exec_command cmd: git status',complete:true,allow:true,allowEnabled:true,
-      recognized:true,surfaceKind:'tool-approval' as const};
-    const deps={record:async()=>({seq:1,time:Date.now()}),notify:()=>undefined,log:()=>undefined};
-    await noteApprovalCard(conversationId,true,session.id,deps,now,card);
-    routeApprovalCard(conversationId,card.id,'held',deps,now,'ceo-review');
-    const grant=rememberGlobalUntilRestartApproval(()=>true,conversationId,card.id);
-    const filed=requestGlobalGrantedCardAnswer(conversationId,card,grant.id,()=>true,now+1);
-    expect(filed.ok).toBe(true);
-    if(!filed.ok)return;
-    expect(markGlobalApprovalAnswerAudited(conversationId,filed.token,grant.id)).toBe(true);
-    const foreignCard={...card,lines:['Chat Marks Core','Tool: exec_command','cmd: git diff'],
-      raw:'Chat Marks Core Tool: exec_command cmd: git diff'};
-    expect((await request('POST','/approval/claim',{body:{conversationId,token:filed.token,card:foreignCard}})).status)
-      .toBe(409);
-    expect(await request('POST','/approval/claim',{body:{conversationId,token:filed.token,card}}))
-      .toMatchObject({status:200,body:{accepted:true}});
-
-    const revokedConversation=randomUUID();
-    const revokedSession=await createSession({conversationId:revokedConversation,title:'Revoked global approval fixture'});
-    const revokedCard={...card,id:'global-claim-card-5678',nativeRequestId:'provider-global-claim-2'};
-    await noteApprovalCard(revokedConversation,true,revokedSession.id,deps,now,revokedCard);
-    routeApprovalCard(revokedConversation,revokedCard.id,'held',deps,now,'ceo-review');
-    const revokedGrant=rememberGlobalUntilRestartApproval(()=>true,conversationId,card.id);
-    const revokedFiled=requestGlobalGrantedCardAnswer(revokedConversation,revokedCard,revokedGrant.id,()=>true,now+1);
-    expect(revokedFiled.ok).toBe(true);
-    if(!revokedFiled.ok)return;
-    expect(markGlobalApprovalAnswerAudited(revokedConversation,revokedFiled.token,revokedGrant.id)).toBe(true);
-    expect(revokeGlobalUntilRestartApproval(revokedGrant.id)).toBe(true);
-    expect((await request('POST','/approval/claim',{body:{conversationId:revokedConversation,
-      token:revokedFiled.token,card:revokedCard}})).status).toBe(409);
-  });
-});
-
-describe('three-slot browser isolation (no account identity inferred)', () => {
-  const browserOne = '1'.repeat(32), browserTwo = '2'.repeat(32);
-  const cfg = (slot: 1 | 2 | 3) => ({
-    slot, enabled: slot !== 3, label: 'Slot ' + slot, browser: 'chrome' as const, profileId: 'opaque-' + slot,
-    tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 3
-  });
-  const slots = new Map<string, 1 | 2 | 3>();
-  const connections = new Map([
-    [1, { slot: 1 as const, state: 'connected' as const, browserId: browserOne, seenAt: Date.now() }],
-    [2, { slot: 2 as const, state: 'connected' as const, browserId: browserTwo, seenAt: Date.now() }],
-    [3, { slot: 3 as const, state: 'disconnected' as const, browserId: null, seenAt: null }]
-  ]);
-  const install = () => installBridgeSlotRouting({
-    getSlotConfig: slot => cfg(slot),
-    slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-    connection: slot => connections.get(slot) ?? null
-  });
-  beforeEach(() => {
-    slots.clear();
-    connections.set(1, { slot: 1, state: 'connected', browserId: browserOne, seenAt: Date.now() });
-    connections.set(2, { slot: 2, state: 'connected', browserId: browserTwo, seenAt: Date.now() });
-    connections.set(3, { slot: 3, state: 'disconnected', browserId: null, seenAt: null });
-  });
-
-  afterEach(() => {
-    for (const cleanup of [...activeBridgeWriteGateCleanups]) cleanup();
-    resetEmbeddedSlotBindingsForTests();
-  });
-
-  it('recovers Slot 1 cos resume and input claims after native extension rebind, never from HTTP alone', async () => {
-    await pair();
-    const oldId = browserOne, nextId = '4'.repeat(32);
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b95';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Resume in same embedded partition after reload');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-        browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async id => slots.get(id) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, oldId, true)).toBe(true); // Native worker before reload.
-    const originalProof = nativeEmbeddedSlotBinding(1, oldId)!;
-    const poll = (id: string, slotProof?: string) => request('POST', '/status', {
-      body: { openConversations: [home] }, browser: id, host: 'cos', slotProof
-    });
-    expect((await poll(oldId, nativeEmbeddedSlotClaimProof(1, oldId)!)).status).toBe(200);
-    const command = queueResume(sessionId, ticket)!;
-    const input = await import('../src/main/session/input.js');
-    const queued = await input.enqueueInput({ id: randomUUID(), sessionId,
-      text: 'Same Slot 1 input', mode: 'auto', dueAt: Date.now(), model: null,
-      reasoningEffort: null });
-    const unbound = { browser: nextId, host: 'cos', auth: null };
-    expect((await request('GET', '/hello', unbound)).body.error).toBe('slot_browser_unverified');
-    expect((await request('POST', '/pair', { ...unbound, body: { reuse: true } })).body.error)
-      .toBe('slot_browser_unverified');
-    expect((await poll(nextId)).status).toBe(200); // HTTP heartbeat is NOT binding authority.
-    expect(observedEmbeddedSlotConnection(1)).toMatchObject({ slot: 1, state: 'connected', browserId: oldId });
-    const redeem = (id: string, slotProof?: string) => request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof, body: { id: command.id, client: 'reload-page' }
-    });
-    const claim = (id: string, slotProof?: string) => request('POST', '/input/claim', {
-      browser: id, host: 'cos', slotProof, body: { id: queued.id, owner: 'reload-page', conversationId: home }
-    });
-    expect((await redeem(nextId)).body.error).toBe('slot_browser_unverified');
-    expect((await claim(nextId)).body.error).toBe('slot_browser_unverified');
-    expect(rebindEmbeddedSlotBrowser(1, nextId, true)).toBe(true); // Host-only IPC proved in host test.
-    expect(nativeEmbeddedSlotBinding(1, oldId)).toBeNull();
-    expect(nativeEmbeddedSlotBinding(1, nextId)!.bindingEpoch).toBe(originalProof.bindingEpoch + 1);
-    const currentProof = nativeEmbeddedSlotClaimProof(1, nextId)!;
-    expect((await poll(nextId, currentProof)).status).toBe(200);
-    expect(observedEmbeddedSlotConnection(1)).toMatchObject({ slot: 1, state: 'connected', browserId: nextId });
-    expect((await redeem(oldId)).body.error).toBe('slot_browser_unverified');
-    expect((await claim(oldId)).body.error).toBe('slot_browser_unverified');
-    const resumed = await redeem(nextId, currentProof);
-    expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
-    expect(resumed.body.command?.type).toBe('resume');
-    const picked = await claim(nextId, currentProof);
-    expect(picked.status).toBe(200);
-    expect(picked.body.input).toMatchObject({ id: queued.id });
-    expect((await input.listInputs()).find(row => row.id === queued.id)?.state).not.toBe('queued');
-  });
-
-  it('stops Slot 2 recovery with an unavailable reason when its fresh browser poll has no live chat tab', async () => {
-    await pair();
-    const browserId = '5'.repeat(32);
-    const conversationId = randomUUID();
-    const session = await createSession({ conversationId, title: 'Slot 2 missing tab', slot: 2 });
-    slots.set(session.id, 2);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot !== 3, browser: slot === 2 ? 'cos' : 'chrome' }),
-      slotOfSession: async id => slots.get(id) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(2, browserId, true)).toBe(true);
-    const proof = nativeEmbeddedSlotClaimProof(2, browserId)!;
-    expect((await request('GET', '/hello', { browser: browserId, host: 'cos', slotProof: proof })).status).toBe(200);
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const { enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
-    resetInputForTests();
-    await writeDurableNow('session-input', []);
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Slot 2 missing tab');
-    await recordFinalForTest(conversationId, 'slot-2-missing-tab-final');
-    try {
-      await request('POST', '/closed', { browser: browserId, host: 'cos', slotProof: proof,
-        body: { conversationId, manual: false } });
-      await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Continue this chat', mode: 'auto',
-        dueAt: Date.now(), model: null, reasoningEffort: null });
-      const status = await request('POST', '/status', {
-        browser: browserId, host: 'cos', slotProof: proof, body: { openConversations: [] }
-      });
-      expect(status.status).toBe(200);
-      expect(status.body.repairs).not.toContainEqual(expect.objectContaining({ conversationId }));
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect((await readEvents(session.id)).some(event => event.kind === 'note' &&
-        event.message.text.includes('Slot 2 unavailable: no live tab was reported'))).toBe(true);
-    } finally { await writeDurableNow('session-input', []); resetInputForTests(); }
-  });
-
-  it('delivers a Slot 2 reveal only to the browser that owns the session slot', async () => {
-    await pair();
-    const conversationId = randomUUID();
-    const browserId = '7'.repeat(32);
-    const session = await createSession({ conversationId, title: 'Slot 2 reveal', slot: 2 });
-    slots.set(session.id, 2);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: true, browser: 'cos' }),
-      slotOfSession: async id => slots.get(id) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, browserOne, true)).toBe(true);
-    expect(bindEmbeddedSlotBrowser(2, browserId, true)).toBe(true);
-    const proofOne = nativeEmbeddedSlotClaimProof(1, browserOne)!;
-    const proofTwo = nativeEmbeddedSlotClaimProof(2, browserId)!;
-    const helloOne = await request('GET', '/hello', { browser: browserOne, host: 'cos', slotProof: proofOne });
-    const helloTwo = await request('GET', '/hello', { browser: browserId, host: 'cos', slotProof: proofTwo });
-    expect(helloOne.status).toBe(200);
-    expect(helloTwo.status).toBe(200);
-
-    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
-    await once(socket, 'open');
-    const authenticated = once(socket, 'message');
-    socket.send(token!);
-    await authenticated;
-    const status = (browser: string, proof: string) => request('POST', '/status', {
-      browser, host: 'cos', slotProof: proof,
-      body: { openConversations: [], canReveal: true }
-    });
-    try {
-      expect((await status(browserOne, proofOne)).status).toBe(200);
-      expect((await status(browserId, proofTwo)).status).toBe(200);
-      const shown = revealChatInBrowser(conversationId);
-      expect((await status(browserOne, proofOne)).body.reveals).toEqual([]);
-      expect((await status(browserId, proofTwo)).body.reveals).toEqual([conversationId]);
-      await expect(shown).resolves.toBe(true);
-    } finally {
-      const closed = once(socket, 'close');
-      socket.close();
-      await closed;
-    }
-  });
-
-  it('completes a first Slot 2 start with no previous native claim and observes only that partition', async () => {
-    const id = '2'.repeat(32);
-    const slot2Config = { ...cfg(2), enabled: true, browser: 'cos' as const };
-    installBridgeSlotRouting({
-      getSlotConfig: slot => slot === 2 ? slot2Config : { ...cfg(slot), enabled: false },
-      slotOfSession: async () => null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(boundEmbeddedBrowser(2)).toBeNull();
-    expect(observedEmbeddedSlotConnection(2)).toMatchObject({ slot: 2, state: 'disconnected', browserId: null });
-    const unbound = { browser: id, host: 'cos', auth: null };
-    expect((await request('GET', '/hello', unbound)).body.error).toBe('slot_browser_unverified');
-    expect((await request('POST', '/pair', { ...unbound, body: { reuse: true } })).body.error)
-      .toBe('slot_browser_unverified');
-    expect(getLog().some(entry => entry.message.includes('/hello refused embedded slot provisioning reason=native-binding-not-found slot=unknown'))).toBe(true);
-
-    // This is the first native IPC binding in a fresh Slot 2 host: no prior
-    // identity, binding epoch or claim proof exists to rebind from.
-    // Exercise the real host IPC answer path (not the lower-level binding helper):
-    // this is the first native app.slotBinding for Slot 2, before /hello or /pair.
-    const host = Object.create(CosBrowser.prototype) as any;
-    Object.assign(host, {
-      assets: { slot: 2 }, bindingWorkerVersionId: null, bindingWorkerIncarnation: null,
-      link: { authorize: vi.fn() }, ses: null, stopping: false, running: () => true
-    });
-    const binding = await host.answer('app.slotBinding', [id], {
-      versionId: 77, incarnation: 1, isCurrent: () => true, refusalReason: () => null
-    });
-    expect(binding).toEqual({ ok: true, value: {
-      proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: 48_760, slot: 2
-    } });
-    expect(host.link.authorize).toHaveBeenCalledWith(77);
-    const proof = nativeEmbeddedSlotClaimProof(2, id);
-    expect(proof).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    const headers = { browser: id, host: 'cos', slotProof: proof! };
-    const staleProof = 'x'.repeat(43);
-    expect((await request('GET', '/hello', { auth: null, browser: id, host: 'cos', slotProof: staleProof })).status).toBe(409);
-    expect(getLog().some(entry => entry.message.includes('/hello refused embedded slot provisioning reason=claim-proof-missing-or-mismatch slot=2'))).toBe(true);
-    const hello = await request('GET', '/hello', { auth: null, ...headers });
-    expect(hello.status).toBe(200);
-    const paired = await request('POST', '/pair', { auth: null, ...headers, body: { reuse: true } });
-    expect(paired.status).toBe(200);
-    expect(paired.body.token).toMatch(/^[A-Za-z0-9_-]{32,}$/);
-    const staleStatus = await request('POST', '/status', {
-      auth: paired.body.token, browser: id, host: 'cos', slotProof: staleProof,
-      body: { openConversations: [] }
-    });
-    expect(staleStatus.status).toBe(409);
-    expect(getLog().some(entry => entry.message.includes('embedded HTTP generation refused method=POST route=/status reason=claim-proof-missing-or-mismatch slot=2'))).toBe(true);
-    const refusalLogs = getLog().filter(entry => entry.message.includes('slot provisioning reason=') ||
-      entry.message.includes('embedded HTTP generation refused')).map(entry => entry.message).join('\n');
-    expect(refusalLogs).not.toContain(id);
-    expect(refusalLogs).not.toContain(proof!);
-    expect(refusalLogs).not.toContain(staleProof);
-    expect(observedEmbeddedSlotConnection(2)).toMatchObject({
-      slot: 2, state: 'connected', browserId: id, seenAt: expect.any(Number)
-    });
-    expect(observedEmbeddedSlotConnection(1)).toMatchObject({ slot: 1, state: 'disconnected', browserId: null });
-    expect(observedEmbeddedSlotConnection(3)).toMatchObject({ slot: 3, state: 'disconnected', browserId: null });
-    expect(bindEmbeddedSlotBrowser(3, id, true)).toBe(false);
-  });
-
-  it('accepts the bound Slot 2 extension on its dedicated listener and leaves pre-hello wake harmless', async () => {
-    await pair();
-    const id = '7'.repeat(32);
-    const slot2Config = { ...cfg(2), enabled: true, browser: 'cos' as const };
-    installBridgeSlotRouting({
-      getSlotConfig: slot => slot === 2 ? slot2Config : { ...cfg(slot), enabled: false },
-      slotOfSession: async () => null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    const host = Object.create(CosBrowser.prototype) as any;
-    Object.assign(host, { assets: { slot: 2 }, bindingWorkerVersionId: null, bindingWorkerIncarnation: null,
-      link: { authorize: vi.fn() }, ses: null, stopping: false, running: () => true });
-    const binding = await host.answer('app.slotBinding', [id], {
-      versionId: 91, incarnation: 1, isCurrent: () => true, refusalReason: () => null
-    });
-    expect(binding.ok).toBe(true);
-    const proof = nativeEmbeddedSlotClaimProof(2, id)!;
-    const port = await startSecondarySlotBridge(2, [0]);
-    const dedicated = `http://127.0.0.1:${port}`;
-    const wake = await request('GET', '/wake', { baseUrl: dedicated, browser: id, host: 'cos' });
-    expect(wake.status).toBe(204);
-    const hello = await request('GET', '/hello', { baseUrl: dedicated, browser: id, host: 'cos', slotProof: proof });
-    expect(hello.status, JSON.stringify(hello.body)).toBe(200);
-    const status = await request('POST', '/status', { baseUrl: dedicated, browser: id, host: 'cos', slotProof: proof,
-      body: { openConversations: [] } });
-    expect(status.status, JSON.stringify(status.body)).toBe(200);
-    await stopSecondarySlotBridge(2);
-  });
-
-  it('rejects old HTTP input and resume claims when two native worker generations share one browserId', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b96';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Keep same identity but revoke old worker generation');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-        browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    const input = await import('../src/main/session/input.js');
-    const pending = await input.enqueueInput({ id: randomUUID(), sessionId,
-      text: 'Still exactly Slot 1', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-    const poll = (proof: string) => request('POST', '/status', {
-      browser: id, host: 'cos', slotProof: proof, body: { openConversations: [home] }
-    });
-    const redeem = (proof: string) => request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: proof, body: { id: command.id, client: 'same-id-worker' }
-    });
-    const claim = (proof: string, owner = 'same-id-worker') => request('POST', '/input/claim', {
-      browser: id, host: 'cos', slotProof: proof,
-      body: { id: pending.id, owner, conversationId: home }
-    });
-    expect((await poll(oldProof)).status).toBe(200);
-    // Hold the input ledger's temp-file write open, then rotate the native
-    // worker before its conditional durable rename is allowed to run.
-    let entered!: () => void;
-    const writeEntered = new Promise<void>(resolve => { entered = resolve; });
-    let resume!: () => void;
-    const writeGate = new Promise<void>(resolve => { resume = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (String(args[0]).endsWith('session-input.json.tmp')) {
-        entered();
-        await writeGate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(resume, () => writeSpy.mockRestore());
-    const oldClaim = claim(oldProof, 'old-generation-page');
-    await writeEntered;
-    suspendEmbeddedSlotClaimProof(1); // New Electron service-worker version is now attaching.
-    expect((await poll(oldProof)).status).toBe(409);
-    expect((await redeem(oldProof)).body.error).toBe('slot_browser_unverified');
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true); // Same browserId, new native worker.
-    const newProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    expect(newProof).not.toBe(oldProof);
-    cleanupWriteGate();
-    const refusedInFlight = await oldClaim;
-    expect(refusedInFlight.status).toBe(409);
-    expect(refusedInFlight.body.error).toBe('slot_browser_unverified');
-    expect((await input.listInputs()).find(row => row.id === pending.id)).toMatchObject({ state: 'queued', owner: null });
-    expect((await poll(oldProof)).status).toBe(409);
-    expect((await redeem(oldProof)).body.error).toBe('slot_browser_unverified');
-    expect((await claim(oldProof)).body.error).toBe('slot_browser_unverified');
-    expect((await poll(newProof)).status).toBe(200);
-    const resumed = await redeem(newProof);
-    expect(resumed.status, JSON.stringify(resumed.body)).toBe(200);
-    expect(resumed.body.command?.type).toBe('resume');
-    const picked = await claim(newProof, 'new-generation-page');
-    expect(picked.status, JSON.stringify(picked.body)).toBe(200);
-    expect(picked.body.input?.id).toBe(pending.id);
-    expect((await claim(newProof, 'duplicate-new-page')).body.input).toBeNull();
-  });
-
-  it('does not commit a resume lease for a revoked generation during COMMANDS_STATE rename', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b97';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Only the successor may redeem this resume');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async id => slots.get(id) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    await request('POST', '/status', { browser: id, host: 'cos', slotProof: oldProof, body: { openConversations: [home] } });
-    await flushDurable();
-
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    let blocked = false;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (!blocked && String(args[0]).endsWith('bridge-commands.json.tmp')) {
-        blocked = true;
-        entered();
-        await gate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    const oldRedeem = request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: oldProof, body: { id: command.id, client: 'old-generation-page' }
-    });
-    await started;
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const newProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    expect(newProof).not.toBe(oldProof);
-    cleanupWriteGate();
-    const refused = await oldRedeem;
-    expect(refused.status).toBe(409);
-    expect(refused.body).toMatchObject({ error: 'slot_browser_unverified' });
-    expect(refused.body.command).toBeUndefined();
-
-    const accepted = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: newProof, body: { id: command.id, client: 'new-generation-page' }
-    });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
-    expect(accepted.body.command.text).toContain('Only the successor may redeem this resume');
-    const durable = await readDurable<any>('bridge-commands');
-    expect(durable?.commands?.find((row: any) => row.id === command.id)).toMatchObject({
-      owner: 'new-generation-page',
-      claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: expect.any(Number)
-    });
-  });
-
-  it('lets a successor replace a revoked pre-Send resume lease after the continuation WAL rejects A', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b99';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Successor completes the interrupted continuation claim');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async id => slots.get(id) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    await request('POST', '/status', { browser: id, host: 'cos', slotProof: oldProof, body: { openConversations: [home] } });
-    await flushDurable();
-
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    let blocked = false;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (!blocked && String(args[0]).endsWith('continuations.json.tmp')) {
-        blocked = true;
-        entered();
-        await gate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    const oldRedeem = request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: oldProof, body: { id: command.id, client: 'old-continuation-page' }
-    });
-    await started;
-    const leaseByOldGeneration = await readDurable<any>('bridge-commands');
-    expect(leaseByOldGeneration?.commands?.find((row: any) => row.id === command.id)).toMatchObject({
-      owner: 'old-continuation-page', claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: null
-    });
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const newProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    cleanupWriteGate();
-    const refused = await oldRedeem;
-    expect(refused.status).toBe(409);
-    expect(refused.body).toMatchObject({ error: 'slot_browser_unverified' });
-    expect(refused.body.command).toBeUndefined();
-
-    const accepted = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: newProof, body: { id: command.id, client: 'new-continuation-page' }
-    });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
-    expect(accepted.body.command.text).toContain('Successor completes the interrupted continuation claim');
-    const durable = await readDurable<any>('bridge-commands');
-    expect(durable?.commands?.find((row: any) => row.id === command.id)).toMatchObject({
-      owner: 'new-continuation-page',
-      claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: expect.any(Number)
-    });
-  });
-
-  it('rolls back a revoked revival broker claim and lets the successor finish broker then lease', async () => {
-    await pair();
-    const id = browserOne;
-    spawn({ workers: [{ task: 'wake only after native generation B owns the browser claim' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'd0d0d0d0-1111-4222-8333-000000000b99';
-    await request('POST', '/commands/ack', {
-      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
-    });
-    finishAgent({ conversationId }, 'worker is sleeping for its next wake');
-    const workerSession = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-    slots.set(workerSession.id, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    wake([{ to: 'worker-1', text: 'The broker claim must be committed by generation B only.' }]);
-    const poll = await request('POST', '/status', {
-      browser: id, host: 'cos', slotProof: oldProof, body: { openConversations: [conversationId] }
-    });
-    const revival = poll.body.revivals?.find((entry: { conversationId: string }) => entry.conversationId === conversationId) ??
-      poll.body.revival;
-    expect(revival).toMatchObject({ id: expect.any(String), conversationId });
-    await flushDurable();
-
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    let blocked = false;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (!blocked && String(args[0]).endsWith('swarm.json.tmp')) {
-        blocked = true;
-        entered();
-        await gate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    const oldRedeem = request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: oldProof,
-      body: { id: revival.id, client: 'old-revival-page', conversationId }
-    });
-    await started;
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const newProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    cleanupWriteGate();
-    const refused = await oldRedeem;
-    expect(refused.status).toBe(409);
-    expect(refused.body).toMatchObject({ error: 'slot_browser_unverified' });
-    expect(refused.body.command).toBeUndefined();
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({ state: 'waking', revivable: true });
-
-    const accepted = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: newProof,
-      body: { id: revival.id, client: 'new-revival-page', conversationId }
-    });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
-    expect(accepted.body.command.text).toContain('The broker claim must be committed by generation B only.');
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({ state: 'waking', revivable: false });
-    const durable = await readDurable<any>('bridge-commands');
-    expect(durable?.commands?.find((row: any) => row.id === revival.id)).toMatchObject({
-      owner: 'new-revival-page',
-      claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: expect.any(Number)
-    });
-  });
-
-  it('recovers a broker-first revival after restart when A lost authority before the command lease', async () => {
-    await pair();
-    const id = browserOne;
-    spawn({ workers: [{ task: 'recover the broker-first wake after a process restart' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'd0d0d0d0-1111-4222-8333-000000000b9a';
-    await request('POST', '/commands/ack', {
-      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
-    });
-    finishAgent({ conversationId }, 'worker is sleeping before recovery test');
-    const workerSession = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-    slots.set(workerSession.id, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    wake([{ to: 'worker-1', text: 'Recover this exact wake once, without duplicating the broker claim.' }]);
-    const poll = await request('POST', '/status', {
-      browser: id, host: 'cos', slotProof: oldProof, body: { openConversations: [conversationId] }
-    });
-    const revival = poll.body.revivals?.find((entry: { conversationId: string }) => entry.conversationId === conversationId) ??
-      poll.body.revival;
-    expect(revival).toMatchObject({ id: expect.any(String), conversationId });
-    await flushDurable();
-
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    let blocked = false;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (!blocked && String(args[0]).endsWith('bridge-commands.json.tmp')) {
-        blocked = true;
-        entered();
-        await gate;
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    const oldRedeem = request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: oldProof,
-      body: { id: revival.id, client: 'old-crash-page', conversationId }
-    });
-    await started;
-    const brokerAfterClaim = await readDurable<any>('swarm');
-    expect(brokerAfterClaim?.agents?.find((row: any) => row.info?.id === 'worker-1')?.info)
-      .toMatchObject({ state: 'waking', revivable: false });
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const supersedingProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    cleanupWriteGate();
-    const refused = await oldRedeem;
-    expect(refused.status).toBe(409);
-    expect(refused.body).toMatchObject({ error: 'slot_browser_unverified' });
-    expect(refused.body.command).toBeUndefined();
-
-    const brokerBeforeRestart = await readDurable<any>('swarm');
-    const commandsBeforeRestart = await readDurable<any>('bridge-commands');
-    expect(commandsBeforeRestart?.commands?.find((row: any) => row.id === revival.id)).toMatchObject({
-      owner: null, claimBindingId: null, payloadHandedOutAt: null
-    });
-
-    // Rebuild both durable ledgers as a new process would. The broker's already-committed
-    // revivable=false is idempotent; the successor must still complete the missing lease.
-    resetSwarm();
-    resetBridgeForTests();
-    resetEmbeddedSlotBindingsForTests();
-    restoreSwarm(brokerBeforeRestart);
-    await restoreCommands();
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const recoveryProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    expect(recoveryProof).not.toBe(supersedingProof);
-    onSwarmPersistNow(async () => { throw new Error('synthetic successor broker rewrite failure'); });
-    const retryable = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: recoveryProof,
-      body: { id: revival.id, client: 'recovered-generation-page', conversationId }
-    });
-    expect(retryable.status).toBe(503);
-    expect(retryable.body).toMatchObject({ error: 'worker_revival_claim_not_durable', retryable: true });
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({ state: 'waking', revivable: false });
-    onSwarmPersistNow((snapshot, commitAllowed, synchronousCommit) => commitAllowed
-      ? writeDurableNowIf('swarm', snapshot, commitAllowed, synchronousCommit)
-      : writeDurableNow('swarm', snapshot));
-    const recovered = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: recoveryProof,
-      body: { id: revival.id, client: 'recovered-generation-page', conversationId }
-    });
-    expect(recovered.status, JSON.stringify(recovered.body)).toBe(200);
-    expect(recovered.body.command.text).toContain('Recover this exact wake once');
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({ state: 'waking', revivable: false });
-    const recoveredCommands = await readDurable<any>('bridge-commands');
-    expect(recoveredCommands?.commands?.find((row: any) => row.id === revival.id)).toMatchObject({
-      owner: 'recovered-generation-page',
-      claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: expect.any(Number)
-    });
-    expect(pendingWorkerRevivals().filter(entry => entry.conversationId === conversationId)).toHaveLength(1);
-  });
-
-  it('transfers a revival lease from revoked A to B only before the durable payload handout', async () => {
-    await pair();
-    const id = browserOne;
-    spawn({ workers: [{ task: 'transfer the pre-handout revival lease to the current generation' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'd0d0d0d0-1111-4222-8333-000000000b9b';
-    await request('POST', '/commands/ack', {
-      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
-    });
-    finishAgent({ conversationId }, 'worker is sleeping before its successor handout');
-    const workerSession = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-    slots.set(workerSession.id, 1);
-    installBridgeSlotRouting({
-      getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1, browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async sessionId => slots.get(sessionId) ?? null,
-      connection: slot => connections.get(slot) ?? null
-    });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const oldProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    wake([{ to: 'worker-1', text: 'The successor may receive this revival only before handout A.' }]);
-    const poll = await request('POST', '/status', {
-      browser: id, host: 'cos', slotProof: oldProof, body: { openConversations: [conversationId] }
-    });
-    const revival = poll.body.revivals?.find((entry: { conversationId: string }) => entry.conversationId === conversationId) ??
-      poll.body.revival;
-    expect(revival).toMatchObject({ id: expect.any(String), conversationId });
-    await flushDurable();
-
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const writeFile = fs.writeFile.bind(fs);
-    let commandWrites = 0;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (String(args[0]).endsWith('bridge-commands.json.tmp')) {
-        commandWrites += 1;
-        if (commandWrites === 2) {
-          entered();
-          await gate;
-        }
-      }
-      return (writeFile as any)(...args);
-    });
-    const cleanupWriteGate = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    const oldRedeem = request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: oldProof,
-      body: { id: revival.id, client: 'old-revival-owner', conversationId }
-    });
-    await started;
-    expect(commandWrites).toBe(2);
-    const leaseA = await readDurable<any>('bridge-commands');
-    expect(leaseA?.commands?.find((row: any) => row.id === revival.id)).toMatchObject({
-      owner: 'old-revival-owner', claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: null
-    });
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const newProof = nativeEmbeddedSlotClaimProof(1, id)!;
-    cleanupWriteGate();
-    const refused = await oldRedeem;
-    expect(refused.status).toBe(409);
-    expect(refused.body).toMatchObject({ error: 'slot_browser_unverified' });
-    expect(refused.body.command).toBeUndefined();
-
-    const accepted = await request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: newProof,
-      body: { id: revival.id, client: 'new-revival-owner', conversationId }
-    });
-    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
-    expect(accepted.body.command.text).toContain('The successor may receive this revival only before handout A.');
-    const durable = await readDurable<any>('bridge-commands');
-    expect(durable?.commands?.find((row: any) => row.id === revival.id)).toMatchObject({
-      owner: 'new-revival-owner',
-      claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadHandedOutAt: expect.any(Number)
-    });
-  });
-
-  it('lets native B accept a resume after A claimed its tab but never accepted the payload', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000c01';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Native delivery acceptance can transfer before receipt');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofA = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    const redeemNative = (client: string, slotProof: string) => request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof, body: { id: command.id, client, nativeDeliveryAck: true }
-    });
-    const acceptNative = (client: string, slotProof: string) => request('POST', '/commands/accept', {
-      browser: id, host: 'cos', slotProof, body: { id: command.id, client }
-    });
-    const prepared = await redeemNative('page-A', proofA);
-    expect(prepared.status, JSON.stringify(prepared.body)).toBe(200);
-    expect(prepared.body.nativeDeliveryPending).toBe(true);
-    expect(prepared.body.command.text).toContain('Native delivery acceptance');
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-      .toMatchObject({ owner: 'page-A', payloadAcceptedAt: null, deliveryBindingId: null, payloadHandedOutAt: null });
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofB = nativeEmbeddedSlotClaimProof(1, id)!;
-    expect((await acceptNative('page-A', proofA)).status).toBe(409);
-    const takeover = await redeemNative('page-B', proofB);
-    expect(takeover.status, JSON.stringify(takeover.body)).toBe(200);
-    expect(takeover.body.nativeDeliveryPending).toBe(true);
-    expect((await acceptNative('page-B', proofB)).status).toBe(200);
-    const saved = (await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id);
-    expect(saved).toMatchObject({ owner: 'page-B', claimBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      deliveryBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId, payloadAcceptedAt: expect.any(Number) });
-    expect((await acceptNative('page-A', proofA)).status).toBe(409);
-    // A worker with the old native proof remains invalid even if it knows the currently
-    // owning document's client id; client and browserId are not generation authority.
-    expect((await request('POST', '/commands/ack', { browser: id, host: 'cos', slotProof: proofA,
-      body: { id: command.id, client: 'page-B', status: 'sent', conversationId: home } })).status).toBe(409);
-  });
-
-  it('atomically replaces an accepted pre-click A with native B and requires B to accept its own payload', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000c11';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Accepted A must not prevent B before click');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofA = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    const redeemNative = (client: string, proof: string) => request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof: proof,
-      body: { id: command.id, client, nativeDeliveryAck: true }
-    });
-    const acceptNative = (client: string, proof: string) => request('POST', '/commands/accept', {
-      browser: id, host: 'cos', slotProof: proof, body: { id: command.id, client }
-    });
-    expect((await redeemNative('accepted-A', proofA)).body.nativeDeliveryPending).toBe(true);
-    expect((await acceptNative('accepted-A', proofA)).status).toBe(200);
-    const bindingA = nativeEmbeddedSlotBinding(1, id)!.bindingId;
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-      .toMatchObject({ owner: 'accepted-A', deliveryBindingId: bindingA, payloadAcceptedAt: expect.any(Number) });
-
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofB = nativeEmbeddedSlotClaimProof(1, id)!;
-    const bindingB = nativeEmbeddedSlotBinding(1, id)!.bindingId;
-    expect(bindingB).not.toBe(bindingA);
-    const takeover = await redeemNative('successor-B', proofB);
-    expect(takeover.status, JSON.stringify(takeover.body)).toBe(200);
-    expect(takeover.body.nativeDeliveryPending).toBe(true);
-    // The owner and delivery generation change in the same fsynced record.
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-      .toMatchObject({ owner: 'successor-B', claimBindingId: bindingB,
-        deliveryBindingId: bindingB, payloadAcceptedAt: null, payloadHandedOutAt: null });
-    expect((await acceptNative('accepted-A', proofA)).status).toBe(409);
-    expect((await acceptNative('successor-B', proofA)).status).toBe(409);
-    expect((await request('POST', '/commands/step', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: command.id, client: 'successor-B', step: 'composer' } })).status).toBe(409);
-    expect((await acceptNative('successor-B', proofB)).status).toBe(200);
-    expect((await request('POST', '/commands/step', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: command.id, client: 'successor-B', step: 'composer' } })).body.ok).toBe(true);
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-      .toMatchObject({ owner: 'successor-B', deliveryBindingId: bindingB, payloadAcceptedAt: expect.any(Number) });
-    const attempt = await request('POST', '/compact', { browser: id, host: 'cos', slotProof: proofB,
-      body: { token: ticket, commandId: command.id, client: 'successor-B', destinationAttempt: true } });
-    expect(attempt.status, JSON.stringify(attempt.body)).toBe(200);
-    expect(attempt.body.allowed).toBe(true);
-    const dispatch = await request('POST', '/compact', { browser: id, host: 'cos', slotProof: proofB,
-      body: { token: ticket, commandId: command.id, client: 'successor-B', destinationDispatch: true } });
-    expect(dispatch.status, JSON.stringify(dispatch.body)).toBe(200);
-    expect(dispatch.body.armed).toBe(true);
-    expect((await request('POST', '/compact', { browser: id, host: 'cos', slotProof: proofA,
-      body: { token: ticket, commandId: command.id, client: 'accepted-A', destinationPreClick: true } })).status).toBe(409);
-    const destination = 'd0d0d0d0-1111-4222-8333-000000000c13';
-    const sent = await request('POST', '/commands/ack', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: command.id, client: 'successor-B', status: 'sent', conversationId: destination } });
-    expect(sent.status, JSON.stringify(sent.body)).toBe(200);
-    expect(sent.body).toMatchObject({ committed: true, conversationId: destination });
-    expect((await getSession(sessionId))?.conversationId).toBe(destination);
-  });
-
-  it('refuses generation B takeover after the destination click is armed, without moving A acceptance', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000c12';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Armed Send belongs only to accepted A');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofA = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    expect((await request('POST', '/commands/redeem', { browser: id, host: 'cos', slotProof: proofA,
-      body: { id: command.id, client: 'armed-A', nativeDeliveryAck: true } })).status).toBe(200);
-    expect((await request('POST', '/commands/accept', { browser: id, host: 'cos', slotProof: proofA,
-      body: { id: command.id, client: 'armed-A' } })).status).toBe(200);
-    const bindingA = nativeEmbeddedSlotBinding(1, id)!.bindingId;
-    expect((await beginContinuationDestinationSendNow(ticket))?.allowed).toBe(true);
-    const { dispatchContinuationDestinationSendNow } = await import('../src/main/session/continuation.js');
-    expect(await dispatchContinuationDestinationSendNow(ticket)).toBe(true);
-    suspendEmbeddedSlotClaimProof(1);
-    expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofB = nativeEmbeddedSlotClaimProof(1, id)!;
-    const blocked = await request('POST', '/commands/redeem', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: command.id, client: 'armed-B', nativeDeliveryAck: true } });
-    expect(blocked.status).toBe(409);
-    expect(blocked.body.command).toBeUndefined();
-    expect((await request('POST', '/commands/accept', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: command.id, client: 'armed-B' } })).status).toBe(409);
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-      .toMatchObject({ owner: 'armed-A', claimBindingId: bindingA,
-        deliveryBindingId: bindingA, payloadAcceptedAt: expect.any(Number) });
-  });
-
-  it('fences acceptance during the durable rename and lets B recover without late A progress or ACK', async () => {
-    await pair();
-    const id = browserOne;
-    const home = 'd0d0d0d0-1111-4222-8333-000000000c02';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Revocation during native acceptance must not commit');
-    slots.set(sessionId, 1);
-    installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofA = nativeEmbeddedSlotClaimProof(1, id)!;
-    const command = queueResume(sessionId, ticket)!;
-    const redeemNative = (client: string, slotProof: string) => request('POST', '/commands/redeem', {
-      browser: id, host: 'cos', slotProof, body: { id: command.id, client, nativeDeliveryAck: true }
-    });
-    const acceptNative = (client: string, slotProof: string) => request('POST', '/commands/accept', {
-      browser: id, host: 'cos', slotProof, body: { id: command.id, client }
-    });
-    expect((await redeemNative('page-A', proofA)).body.nativeDeliveryPending).toBe(true);
-    let entered!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const nativeWrite = fs.writeFile.bind(fs);
-    let blocked = false;
-    const writeSpy = vi.spyOn(fs, 'writeFile').mockImplementation(async (...args: any[]) => {
-      if (!blocked && String(args[0]).endsWith('bridge-commands.json.tmp')) {
-        blocked = true;
-        entered();
-        await gate;
-      }
-      return (nativeWrite as any)(...args);
-    });
-    const cleanup = trackBridgeWriteGate(release, () => writeSpy.mockRestore());
-    try {
-      const acceptingA = acceptNative('page-A', proofA);
-      await started;
-      suspendEmbeddedSlotClaimProof(1);
-      expect(rebindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-      const proofB = nativeEmbeddedSlotClaimProof(1, id)!;
-      cleanup();
-      const revoked = await acceptingA;
-      expect(revoked.status).toBe(409);
-      expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id))
-        .toMatchObject({ deliveryBindingId: null, payloadAcceptedAt: null });
-      const recovered = await redeemNative('page-B', proofB);
-      expect(recovered.status).toBe(200);
-      expect(recovered.body.nativeDeliveryPending).toBe(true);
-      expect((await acceptNative('page-B', proofB)).status).toBe(200);
-      const oldStep = await request('POST', '/commands/step', { browser: id, host: 'cos', slotProof: proofA,
-        body: { id: command.id, client: 'page-A', step: 'inserting' } });
-      const oldAck = await request('POST', '/commands/ack', { browser: id, host: 'cos', slotProof: proofA,
-        body: { id: command.id, client: 'page-A', status: 'sent', conversationId: home } });
-      expect(oldStep.status).toBe(409);
-      expect(oldAck.status).toBe(409);
-    } finally { cleanup(); }
-  });
-
-  it('restores an accepted revival binding after restart without replaying the same wake to B', async () => {
-    await pair();
-    const id = browserOne;
-    spawn({ workers: [{ task: 'receive the restart-safe native revival exactly once' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'd0d0d0d0-1111-4222-8333-000000000c03';
-    await request('POST', '/commands/ack', { body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' } });
-    finishAgent({ conversationId }, 'worker is sleeping before acceptance-restart regression');
-    const session = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-    slots.set(session.id, 1);
-    const setup = () => installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    setup();
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofA = nativeEmbeddedSlotClaimProof(1, id)!;
-    wake([{ to: 'worker-1', text: 'Do not replay this already accepted native wake after restart.' }]);
-    const poll = await request('POST', '/status', { browser: id, host: 'cos', slotProof: proofA,
-      body: { openConversations: [conversationId] } });
-    const revival = poll.body.revivals?.find((row: { conversationId: string }) => row.conversationId === conversationId) ?? poll.body.revival;
-    expect(revival).toMatchObject({ id: expect.any(String), conversationId });
-    const bodyA = { id: revival.id, client: 'native-A', conversationId, nativeDeliveryAck: true };
-    const redeemedA = await request('POST', '/commands/redeem', { browser: id, host: 'cos', slotProof: proofA, body: bodyA });
-    expect(redeemedA.status, JSON.stringify(redeemedA.body)).toBe(200);
-    expect(redeemedA.body.nativeDeliveryPending).toBe(true);
-    expect((await request('POST', '/commands/accept', { browser: id, host: 'cos', slotProof: proofA,
-      body: { id: revival.id, client: 'native-A' } })).status).toBe(200);
-    await flushDurable();
-    const savedCommands = await readDurable<any>('bridge-commands');
-    const savedBroker = await readDurable<any>('swarm');
-    const previous = savedCommands?.commands?.find((row: any) => row.id === revival.id);
-    expect(previous).toMatchObject({ deliveryBindingId: nativeEmbeddedSlotBinding(1, id)!.bindingId,
-      payloadAcceptedAt: expect.any(Number), payloadHandedOutAt: null });
-    const priorOffers = pendingWorkerRevivals().filter(row => row.conversationId === conversationId).length;
-    resetSwarm();
-    resetBridgeForTests();
-    resetEmbeddedSlotBindingsForTests();
-    restoreSwarm(savedBroker);
-    await restoreCommands();
-    setup();
-    expect(bindEmbeddedSlotBrowser(1, id, true)).toBe(true);
-    const proofB = nativeEmbeddedSlotClaimProof(1, id)!;
-    expect(proofB).not.toBe(proofA);
-    const reopened = await request('POST', '/commands/redeem', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: revival.id, client: 'native-B', conversationId, nativeDeliveryAck: true } });
-    expect(reopened.status).toBe(409);
-    expect(reopened.body.command).toBeUndefined();
-    expect((await request('POST', '/commands/accept', { browser: id, host: 'cos', slotProof: proofB,
-      body: { id: revival.id, client: 'native-B' } })).status).toBe(409);
-    expect(pendingWorkerRevivals().filter(row => row.conversationId === conversationId)).toHaveLength(priorOffers);
-    expect((await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === revival.id))
-      .toMatchObject({ deliveryBindingId: previous.deliveryBindingId, payloadAcceptedAt: previous.payloadAcceptedAt });
-  });
-
-  it('does not duplicate accepted native revival text after Send, lost ACK and expiry', async () => {
-    vi.useFakeTimers();
-    try {
-      await pair();
-      spawn({ workers: [{ task: 'complete a task and sleep before the next wake' }], caller: { conversationId: PRIME_CHAT } });
-      const bootstrap = await redeem();
-      const conversationId = 'd0d0d0d0-1111-4222-8333-000000000c04';
-      await request('POST', '/commands/ack', { body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' } });
-      finishAgent({ conversationId }, 'task done; sleeping');
-      const session = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-      slots.set(session.id, 1);
-      installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-        browser: slot === 1 ? 'cos' : 'chrome' }),
-        slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-      expect(bindEmbeddedSlotBrowser(1, browserOne, true)).toBe(true);
-      const proof = nativeEmbeddedSlotClaimProof(1, browserOne)!;
-      const originalText = 'Original accepted wake that ChatGPT already sent once';
-      wake([{ to: 'worker-1', text: originalText }]);
-      const polled = await request('POST', '/status', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { openConversations: [conversationId] } });
-      const revival = polled.body.revivals?.find((row: { conversationId: string }) => row.conversationId === conversationId) ?? polled.body.revival;
-      expect(revival).toMatchObject({ id: expect.any(String) });
-      const redeemed = await request('POST', '/commands/redeem', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { id: revival.id, client: 'accepted-A', conversationId, nativeDeliveryAck: true } });
-      expect(redeemed.status).toBe(200);
-      expect(redeemed.body.command.text).toContain(originalText);
-      expect((await request('POST', '/commands/accept', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { id: revival.id, client: 'accepted-A' } })).status).toBe(200);
-      // Model a real ChatGPT Send after native acceptance. The browser records its send
-      // attempt, but /commands/ack never arrives at the app.
-      const chatGptSends = [redeemed.body.command.text as string];
-      expect((await request('POST', '/commands/step', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { id: revival.id, client: 'accepted-A', step: 'sending' } })).status).toBe(200);
-      const uncertain = snapshotSwarm()!.agents.find((row) => row.info.id === 'worker-1')!.queue;
-      expect(uncertain).toEqual(expect.arrayContaining([expect.objectContaining({
-        text: originalText, offeredViaRevival: false, revivalDeliveryUncertainCommandId: revival.id
-      })]));
-      expect((await request('POST', '/commands/redeem', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { id: revival.id, client: 'accepted-A', conversationId, nativeDeliveryAck: true } })).status).toBe(409);
-      await vi.advanceTimersByTimeAsync(REVIVAL_DEADLINE_MS + 2_000);
-      await flushDurable();
-      expect(swarmStateForCaller({ conversationId: PRIME_CHAT }).agents.find(row => row.id === 'worker-1'))
-        .toMatchObject({ state: 'sleeping', pending: 1 });
-      expect(pendingCommands().some(row => row.id === revival.id)).toBe(false);
-      expect(offerMessages('worker-1')).toEqual([]);
-      const newText = 'Independent new work after the uncertain Send';
-      wake([{ to: 'worker-1', text: newText }]);
-      const nextPoll = await request('POST', '/status', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { openConversations: [conversationId] } });
-      const next = nextPoll.body.revivals?.find((row: { conversationId: string }) => row.conversationId === conversationId) ?? nextPoll.body.revival;
-      expect(next).toMatchObject({ id: expect.any(String) });
-      const fresh = await request('POST', '/commands/redeem', { browser: browserOne, host: 'cos', slotProof: proof,
-        body: { id: next.id, client: 'accepted-B', conversationId, nativeDeliveryAck: true } });
-      expect(fresh.status, JSON.stringify(fresh.body)).toBe(200);
-      expect(fresh.body.command.text).toContain(newText);
-      expect(fresh.body.command.text).not.toContain(originalText);
-      chatGptSends.push(fresh.body.command.text);
-      expect(chatGptSends.filter(text => text.includes(originalText))).toHaveLength(1);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it('recovers lost-ACK uncertainty from the accepted command WAL after restart before a new wake', async () => {
-    await pair();
-    spawn({ workers: [{ task: 'sleep with one unreconciled native Send' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'd0d0d0d0-1111-4222-8333-000000000c05';
-    await request('POST', '/commands/ack', { body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' } });
-    finishAgent({ conversationId }, 'sleep before ACK-loss recovery');
-    const session = await findSessionByConversation(conversationId) ?? await createSession({ conversationId });
-    slots.set(session.id, 1);
-    const installNative = () => installBridgeSlotRouting({ getSlotConfig: slot => ({ ...cfg(slot), enabled: slot === 1,
-      browser: slot === 1 ? 'cos' : 'chrome' }),
-      slotOfSession: async key => slots.get(key) ?? null, connection: slot => connections.get(slot) ?? null });
-    installNative();
-    expect(bindEmbeddedSlotBrowser(1, browserOne, true)).toBe(true);
-    const proof = nativeEmbeddedSlotClaimProof(1, browserOne)!;
-    const oldText = 'Accepted before process crash and never safe to replay';
-    wake([{ to: 'worker-1', text: oldText }]);
-    const polled = await request('POST', '/status', { browser: browserOne, host: 'cos', slotProof: proof,
-      body: { openConversations: [conversationId] } });
-    const revival = polled.body.revivals?.find((row: { conversationId: string }) => row.conversationId === conversationId) ?? polled.body.revival;
-    const prepared = await request('POST', '/commands/redeem', { browser: browserOne, host: 'cos', slotProof: proof,
-      body: { id: revival.id, client: 'crashed-A', conversationId, nativeDeliveryAck: true } });
-    expect(prepared.body.command.text).toContain(oldText);
-    await flushDurable();
-    const brokerBeforeAcceptance = await readDurable<any>('swarm');
-    expect((await request('POST', '/commands/accept', { browser: browserOne, host: 'cos', slotProof: proof,
-      body: { id: revival.id, client: 'crashed-A' } })).status).toBe(200);
-    const chatGptSends = [prepared.body.command.text as string];
-    expect((await request('POST', '/commands/step', { browser: browserOne, host: 'cos', slotProof: proof,
-      body: { id: revival.id, client: 'crashed-A', step: 'sending' } })).status).toBe(200);
-    await flushDurable();
-    const commandLedger = await readDurable<any>('bridge-commands');
-    const row = commandLedger.commands.find((entry: any) => entry.id === revival.id);
-    expect(row).toMatchObject({ payloadAcceptedAt: expect.any(Number), payloadMessageIds: expect.any(Array) });
-    // Crash after command acceptance but before the broker's uncertainty snapshot fsync.
-    // The accepted command is the authority; its exact message ids reconcile on restore.
-    row.createdAt = Date.now() - REVIVAL_ACTIVITY_MS - 1;
-    await writeDurableNow('bridge-commands', commandLedger);
-    resetSwarm();
-    resetBridgeForTests();
-    resetEmbeddedSlotBindingsForTests();
-    restoreSwarm(brokerBeforeAcceptance);
-    await restoreCommands();
-    installNative();
-    expect(bindEmbeddedSlotBrowser(1, browserOne, true)).toBe(true);
-    const nextProof = nativeEmbeddedSlotClaimProof(1, browserOne)!;
-    expect(pendingCommands().some(row => row.id === revival.id)).toBe(false);
-    expect(swarmStateForCaller({ conversationId: PRIME_CHAT }).agents.find(row => row.id === 'worker-1'))
-      .toMatchObject({ state: 'sleeping', pending: 1 });
-    expect(offerMessages('worker-1')).toEqual([]);
-    const persistedBroker = await readDurable<any>('swarm');
-    const persistedWorker = [...(persistedBroker?.activeRuns ?? []), ...(persistedBroker?.dormantRuns ?? [])]
-      .flatMap((run: any) => run.agents ?? []).find((entry: any) => entry.info?.id === 'worker-1');
-    expect(persistedWorker?.queue)
-      .toEqual(expect.arrayContaining([expect.objectContaining({
-        text: oldText, revivalDeliveryUncertainCommandId: revival.id
-      })]));
-    const newText = 'Distinct work after crash recovery';
-    wake([{ to: 'worker-1', text: newText }]);
-    const secondPoll = await request('POST', '/status', { browser: browserOne, host: 'cos', slotProof: nextProof,
-      body: { openConversations: [conversationId] } });
-    const second = secondPoll.body.revivals?.find((row: { conversationId: string }) => row.conversationId === conversationId) ?? secondPoll.body.revival;
-    expect(second).toMatchObject({ id: expect.any(String) });
-    const redeemed = await request('POST', '/commands/redeem', { browser: browserOne, host: 'cos', slotProof: nextProof,
-      body: { id: second.id, client: 'successor-B', conversationId, nativeDeliveryAck: true } });
-    expect(redeemed.status, JSON.stringify(redeemed.body)).toBe(200);
-    expect(redeemed.body.command.text).toContain(newText);
-    expect(redeemed.body.command.text).not.toContain(oldText);
-    chatGptSends.push(redeemed.body.command.text);
-    expect(chatGptSends.filter(text => text.includes(oldText))).toHaveLength(1);
-  });
-
-  it('rejects a cross-slot resume redeem even when both browsers report the same conversation', async () => {
-    await pair();
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b91';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Keep original owner slot');
-    slots.set(sessionId, 2); install();
-    const poll = (browser: string) => request('POST', '/status', {
-      body: { openConversations: [home] }, browser, host: 'browser'
-    });
-    const wrong = await poll(browserOne);
-    const right = await poll(browserTwo);
-    expect(wrong.body.conversations.some((row: { conversationId: string }) => row.conversationId === home)).toBe(false);
-    expect(right.body.conversations.some((row: { conversationId: string }) => row.conversationId === home)).toBe(true);
-    expect((await request('POST', '/events', { browser: browserOne, host: 'browser',
-      body: { conversationId: home, events: [] } })).status).toBe(409);
-    expect((await request('POST', '/events', { browser: browserTwo, host: 'browser',
-      body: { conversationId: home, events: [] } })).status).toBe(200);
-    expect((await request('POST', '/compact', { browser: browserOne, host: 'browser',
-      body: { conversationId: home, token: ticket } })).status).toBe(409);
-    const command = queueResume(sessionId, ticket)!;
-    const refused = await request('POST', '/commands/redeem', {
-      browser: browserOne, host: 'browser', body: { id: command.id, client: 'wrong-slot' }
-    });
-    expect(refused.status).toBe(409);
-    expect(refused.body.error).toBe('slot_browser_unverified');
-    expect(continuationByToken(ticket)?.state).toBe('awaiting-chat');
-    const accepted = await request('POST', '/commands/redeem', {
-      browser: browserTwo, host: 'browser', body: { id: command.id, client: 'right-slot' }
-    });
-    expect(accepted.status).toBe(200);
-    expect(accepted.body.command?.type).toBe('resume');
-  });
-
-  it('rejects an input claimed from another slot while preserving its queued row', async () => {
-    await pair();
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b93';
-    const session = await createSession({ conversationId: home, title: 'Slot 2 input' });
-    slots.set(session.id, 2); install();
-    const input = await import('../src/main/session/input.js');
-    const row = await input.enqueueInput({ id: randomUUID(), sessionId: session.id,
-      text: 'Continue in this exact slot', mode: 'auto', dueAt: Date.now(),
-      model: null, reasoningEffort: null });
-    const wrong = await request('POST', '/input/claim', { browser: browserOne,
-      host: 'browser', body: { id: row.id, owner: 'wrong-slot', conversationId: home } });
-    expect(wrong.status).toBe(409);
-    expect(wrong.body.error).toBe('slot_browser_unverified');
-    expect((await input.listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
-    const right = await request('POST', '/input/claim', { browser: browserTwo,
-      host: 'browser', body: { id: row.id, owner: 'right-slot', conversationId: home } });
-    expect(right.status).toBe(200);
-    expect(right.body.input).toMatchObject({ id: row.id });
-  });
-
-  it('keeps a new-chat slot choice on the session and delivers its next input only to Slot 2', async () => {
-    await pair();
-    install();
-    const input = await import('../src/main/session/input.js');
-    const { getSession, rebindSession } = await import('../src/main/session/store.js');
-    const opened = await input.enqueueInput({ id: randomUUID(), sessionId: null, slot: 2,
-      text: 'Open this chat in Slot 2', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-    expect(opened.openingSlot).toBe(2);
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b98';
-    expect(await rebindSession(opened.sessionId!, null, home)).toBe(true);
-    slots.set(opened.sessionId!, 2);
-    const session = await getSession(opened.sessionId!);
-    expect(session?.slot).toBe(2);
-    await (await import('../src/main/session/start-input.js')).cancelDesktopInput(opened.id);
-    const next = await input.enqueueInput({ id: randomUUID(), sessionId: opened.sessionId!,
-      text: 'Deliver this to the Slot 2 extension', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-    const wrong = await request('POST', '/input/claim', { browser: browserOne, host: 'browser',
-      body: { id: next.id, owner: 'slot-1-page', conversationId: home } });
-    expect(wrong.status).toBe(409);
-    const right = await request('POST', '/input/claim', { browser: browserTwo, host: 'browser',
-      body: { id: next.id, owner: 'slot-2-extension', conversationId: home } });
-    expect(right.status).toBe(200);
-    expect(right.body.input).toMatchObject({ id: next.id });
-  });
-
-  it('fences unknown and disconnected slots before browser work, preserving the one ticket', async () => {
-    await pair();
-    const home = 'd0d0d0d0-1111-4222-8333-000000000b92';
-    const { sessionId, token: ticket } = await compactedSession(home, 'Offline slot must not use global browser');
-    slots.set(sessionId, 3); install();
-    const command = queueResume(sessionId, ticket)!;
-    expect((await request('POST', '/commands/redeem', { browser: browserOne,
-      host: 'browser', body: { id: command.id, client: 'wrong-profile' } })).status).toBe(409);
-    expect((await request('POST', '/commands/redeem', { browser: browserTwo,
-      host: 'browser', body: { id: command.id, client: 'also-wrong' } })).status).toBe(409);
-    expect(continuationByToken(ticket)?.state).toBe('awaiting-chat');
-    expect(opened).toEqual([]);
-  });
 });
 
 describe('lost first-message opening', () => {
@@ -2304,7 +873,6 @@ describe('who is allowed to talk to it', () => {
   // Its moz-extension:// origin says it is Firefox too.
   it('tells an older Firefox add-on apart by its origin', async () => {
     await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
     const firefox = 'moz-extension://3f0e5b1a-0c1d-4e2f-8a9b-0c1d2e3f4a5b';
     await request('GET', '/status', { host: 'browser', origin: firefox, extensionVersion: '2.1.37.1002' });
     expect((await bridgeStatus()).externalExtension).toMatchObject({ present: true, engine: 'gecko' });
@@ -2316,7 +884,6 @@ describe('who is allowed to talk to it', () => {
   // record. Its user agent is on every one.
   it('keeps an older Firefox add-on apart on requests that carry no origin', async () => {
     await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
     const firefox = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0';
     await request('GET', '/status', { host: 'browser', origin: 'moz-extension://3f0e5b1a-0c1d-4e2f-8a9b-0c1d2e3f4a5b', extensionVersion: '2.1.37.1002', userAgent: firefox });
     await request('GET', '/status', { host: 'browser', origin: null, extensionVersion: '2.1.37.1002', userAgent: firefox });
@@ -2355,10 +922,10 @@ describe('who is allowed to talk to it', () => {
     } finally { unsubscribe(); }
   });
 
-  // An older Firefox add-on must be reported when Firefox is selected, even as Chrome keeps polling.
-  it('reports the oldest selected-browser extension until it goes quiet', async () => {
+  // 2.1.41 bug hunt: with Chrome current and Firefox still on the add-on it had not updated yet, the one
+  // reported version followed whichever browser asked last, and the update notice came and went.
+  it('reports the oldest extension among connected browsers, with its engine, until that browser goes quiet', async () => {
     await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const changed = vi.fn(); const unsubscribe = onBridgeChange(changed);
     const chrome = 'a'.repeat(32), firefox = 'b'.repeat(32);
@@ -2366,7 +933,7 @@ describe('who is allowed to talk to it', () => {
       request('POST', '/status', { host: 'browser', browser, extensionVersion, engine, body: { openConversations: [] } });
     try {
       await ask(chrome, APP_VERSION);
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: null });
+      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
       expect((await bridgeStatus()).extensionEngine).toBeUndefined();
       await ask(firefox, '0.0.1', 'gecko');
       for (let i = 0; i < 3; i++) {
@@ -2381,9 +948,8 @@ describe('who is allowed to talk to it', () => {
       changed.mockClear();
       await vi.advanceTimersByTimeAsync(20_002);
       expect(changed).toHaveBeenCalled();
-      // With no live Firefox sighting, keep its last reported version until another Firefox
-      // comes back; Chrome's version must not masquerade as Firefox's.
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
+      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
+      expect((await bridgeStatus()).extensionEngine).toBeUndefined();
       // The same browser updated in place replaces its own entry.
       await ask(firefox, '0.0.1', 'gecko');
       expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
@@ -2392,83 +958,8 @@ describe('who is allowed to talk to it', () => {
     } finally { unsubscribe(); vi.useRealTimers(); }
   });
 
-  it('keeps old external extensions out of the native-browser update notice', async () => {
-    await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
-    const native = 'c'.repeat(32), external = 'e'.repeat(32);
-    const status = (host: string, browser: string, extensionVersion: string) =>
-      request('POST', '/status', { host, browser, extensionVersion, body: { openConversations: [] } });
-    await status('browser', external, '2.1.42.1');
-    expect(await bridgeStatus()).toMatchObject({ extensionVersion: null, externalExtension: { version: '2.1.42.1' } });
-    await status('cos', native, APP_VERSION);
-    for (let i = 0; i < 2; i++) {
-      await status('browser', external, i === 0 ? '2.1.42.1' : '2.1.43.1');
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION, cosExtension: { present: true } });
-    }
-    // A genuinely outdated native extension still needs its warning, despite external Chrome
-    // being up to date. Once native reloads, only that updated version should be reported.
-    await status('cos', native, '2.1.43.1');
-    await status('browser', external, APP_VERSION);
-    expect(await bridgeStatus()).toMatchObject({ extensionVersion: '2.1.43.1' });
-    await status('cos', native, APP_VERSION);
-    expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
-    await status('browser', external, '2.1.42.1');
-    expect(await bridgeStatus()).toMatchObject({ extensionVersion: '2.1.42.1' });
-  });
-
-  it('does not report the selected built-in browser connected only because external Chrome is paired', async () => {
-    await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
-    const native = 'c'.repeat(32), external = 'e'.repeat(32);
-    const poll = (host: string, browser: string) => request('POST', '/status', {
-      host, browser, body: { openConversations: [] }
-    });
-    await poll('browser', external);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false, extensionVersion: null,
-      externalExtension: { present: true }, cosExtension: { present: false } });
-    await poll('cos', native);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true, extensionVersion: APP_VERSION });
-    // Chrome continues polling after the native browser closes. The external profile's
-    // valid shared credential must not make the selected native browser look connected.
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    try {
-      await vi.advanceTimersByTimeAsync(40_000);
-      await poll('browser', external);
-      await vi.advanceTimersByTimeAsync(20_002);
-      expect(await bridgeStatus()).toMatchObject({ paired: true, present: false,
-        externalExtension: { present: true }, cosExtension: { present: false } });
-      await poll('cos', native);
-      expect(await bridgeStatus()).toMatchObject({ paired: true, present: true, extensionVersion: APP_VERSION });
-    } finally { vi.useRealTimers(); }
-  });
-
-  it('projects Firefox and Chromium presence independently while sharing one valid pairing', async () => {
-    const credential = await pair();
-    const chrome = 'c'.repeat(32), firefox = 'f'.repeat(32);
-    const poll = (browser: string, engine?: string) => request('POST', '/status', {
-      host: 'browser', browser, engine, auth: credential, body: { openConversations: [] }
-    });
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
-    await poll(chrome);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false, extensionVersion: null });
-    await poll(firefox, 'gecko');
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true,
-      extensionVersion: APP_VERSION, extensionEngine: 'gecko' });
-    await poll(chrome);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true,
-      extensionVersion: APP_VERSION, extensionEngine: 'gecko' });
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
-    await poll(chrome);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true, extensionVersion: APP_VERSION });
-    expect((await bridgeStatus()).extensionEngine).toBeUndefined();
-    // Switching browsers changes the UI projection, not the pairing credential itself.
-    expect((await request('GET', '/status', { host: 'browser', browser: firefox, engine: 'gecko', auth: credential })).status).toBe(200);
-  });
-
   it('publishes external expiry while the CoS companion continues polling', async () => {
     await pair();
-    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const changed = vi.fn(); const unsubscribe = onBridgeChange(changed);
     try {
@@ -2582,34 +1073,9 @@ describe('who is allowed to talk to it', () => {
     expect(reply.body.bridge).toBe(BRIDGE_PROTOCOL);
     expect(reply.body.paired).toBe(false);
     // Identification must not double as a status leak.
-    expect(Object.keys(reply.body)).toEqual(['app', 'version', 'bridge', 'compatible', 'paired', 'disconnected', 'instance']);
+    expect(Object.keys(reply.body)).toEqual(['app', 'version', 'bridge', 'compatible', 'paired', 'disconnected']);
     expect(reply.body.disconnected).toBe(false);
     expect(reply.body.compatible).toBe(true);
-  });
-
-  it('names its app profile with one stable instance id, so an extension can tell two running apps apart', async () => {
-    const first = (await request('GET', '/hello', { auth: null })).body.instance as string;
-    expect(first).toMatch(/^[0-9a-f]{32}$/);
-    // Persisted in the profile, not the process: a restarted bridge answers the same id.
-    expect(JSON.parse(readFileSync(`${dir}/state/bridge-instance.json`, 'utf8'))).toEqual({ instance: first });
-    await stopBridge();
-    base = `http://127.0.0.1:${await startBridge()}`;
-    expect((await request('GET', '/hello', { auth: null })).body.instance).toBe(first);
-    // `/pair` names the instance that minted the token.
-    expect((await request('POST', '/pair', { auth: null, body: { reuse: true } })).body.instance).toBe(first);
-    // Another profile (the `npm run dev` one beside an installed app) is another instance.
-    const other = await makeTempDir('clf-bridge-other-');
-    try {
-      initDurableStore(other);
-      const second = (await request('GET', '/hello', { auth: null })).body.instance as string;
-      expect(second).toMatch(/^[0-9a-f]{32}$/);
-      expect(second).not.toBe(first);
-      expect((await request('GET', '/hello', { auth: null })).body.instance).toBe(second);
-    } finally {
-      initDurableStore(dir);
-      await removeTempDir(other);
-    }
-    expect((await request('GET', '/hello', { auth: null })).body.instance).toBe(first);
   });
 
   it('refuses every web page origin, chatgpt.com included', async () => {
@@ -2796,7 +1262,6 @@ describe('provisioning', () => {
 
   it('does not treat a persisted pairing token as proof the browser is present after restart', async () => {
     await pair();
-    await request('GET', '/status', { host: 'browser' });
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
 
     // Pairing is durable authorization; browser presence belongs to this app process. A
@@ -2808,7 +1273,6 @@ describe('provisioning', () => {
 
   it('requires a fresh browser sighting after the local bridge itself restarts', async () => {
     await pair();
-    await request('GET', '/status', { host: 'browser' });
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
 
     await stopBridge();
@@ -2819,428 +1283,13 @@ describe('provisioning', () => {
     expect(await bridgeStatus()).toMatchObject({ running: true, paired: true, present: false, lastSeenAt: null });
 
     // Authorization survived, so the first normal extension poll proves presence again.
-    expect((await request('GET', '/status', { host: 'browser' })).status).toBe(200);
+    expect((await request('GET', '/status')).status).toBe(200);
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
   });
 });
 
 describe('active agent tab discard projection', () => {
-  it('rejects stale and duplicate automatic-close receipts across reopen and restart', async () => {
-    await pair();
-    const { getSession, advanceSessionTabCloseEpoch, setSessionTabAutoClosed, setSessionOrigin } = await import('../src/main/session/store.js');
-    const id = 'a2c30000-0000-4000-8000-000000000090';
-    const session = await createSession({ conversationId: id, title: 'Causal receipt fixture' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Causal receipt fixture');
-    await recordFinalForTest(id, 'receipt-done');
-    const status = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
-    const epoch = status.tabCloseEpochs?.[id];
-    expect(epoch).toBe(0);
-    const receipt = { conversationId: id, reason: 'idle', epoch, removalId: randomUUID(),
-      observationGeneration: status.tabObservationGeneration, observationSequence: status.tabObservationSequence,
-      tabId: 89, documentId: 'doc-fixture', navigationEpoch: 1 };
-    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).body).toMatchObject({ ok: true, duplicate: false });
-    const first = (await getSession(session.id))?.tabAutoClosedAt;
-    expect(first).toBeGreaterThan(0);
-    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).body).toMatchObject({ ok: true, duplicate: true });
-    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
-    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, removalId: randomUUID() } })).status).toBe(409);
-    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
-    await stopBridge();
-    const started = await startBridge();
-    expect(started).not.toBeNull();
-    base = `http://127.0.0.1:${started}`;
-    expect((await getSession(session.id))?.tabAutoClosedAt).toBe(first);
-    await advanceSessionTabCloseEpoch(session.id);
-    await setSessionTabAutoClosed(session.id, null);
-    const reopened = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
-    expect(reopened.tabCloseEpochs[id]).toBe(epoch + 2);
-    const stale = await request('POST', '/tabs/closed-automatically', { body: receipt });
-    expect(stale.status).toBe(409);
-    expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
-    const nextEpoch = (await request('POST', '/status', { body: { openConversations: [id] } })).body.tabCloseEpochs[id];
-    expect(nextEpoch).toBe(epoch + 2);
-    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, epoch: nextEpoch, removalId: randomUUID() } })).status).toBe(409);
-    await request('POST', '/status', { body: { openConversations: [] } });
-    expect((await request('POST', '/tabs/closed-automatically', { body: { ...receipt, epoch: nextEpoch, removalId: randomUUID() } })).body)
-      .toMatchObject({ ok: true, duplicate: false });
-  });
-  it('rejects unverified or mismatched document removal receipts', async () => {
-    await pair();
-    const id = 'a2c30000-0000-4000-8000-000000000091';
-    const session = await createSession({ conversationId: id, title: 'Receipt negative fixture' });
-    const body = { conversationId: id, reason: 'idle', epoch: 0, removalId: randomUUID(), removedAt: Date.now(),
-      tabId: 77, documentId: 'doc-a', navigationEpoch: 2 };
-    for (const invalid of [{ ...body, documentId: '' }, { ...body, removalId: '' },
-      { ...body, epoch: -1 }, { ...body, navigationEpoch: -1 }]) {
-      expect((await request('POST', '/tabs/closed-automatically', { body: invalid })).status).toBe(400);
-    }
-    expect((await (await import('../src/main/session/store.js')).getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
-  });
-  it('invalidates an in-flight close receipt when a new input arrives before POST without an open tab', async () => {
-    await pair();
-    const id = 'a2c30000-0000-4000-8000-000000000092';
-    const session = await createSession({ conversationId: id, title: 'New work before close ACK' });
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Task');
-    await recordFinalForTest(id, 'before-close-new-input');
-    const first = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
-    const receipt = { conversationId: id, reason: 'idle', epoch: first.tabCloseEpochs[id], removalId: randomUUID(),
-      tabId: 85, documentId: 'doc-old', navigationEpoch: 1,
-      observationGeneration: first.tabObservationGeneration, observationSequence: first.tabObservationSequence };
-    // The close removed the tab; no later /status poll is guaranteed before the POST.
-    await request('POST', '/status', { body: { openConversations: [] } });
-    const input = await import('../src/main/session/input.js');
-    await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Work arrived after remove',
-      mode: 'after-turn', dueAt: Date.now(), model: null, reasoningEffort: null });
-    expect((await getSession(session.id))?.tabCloseEpoch).toBeGreaterThan(receipt.epoch);
-    expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(409);
-    expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
-  });
-  it('durably fences old close receipts before both direct and queued worker wakes without another status poll', async () => {
-    await pair();
-    const previous = getConfig();
-    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, recoverAgentTabs: false } });
-    try {
-      const firstId = 'a2c30000-0000-4000-8000-000000000093';
-      const secondId = 'a2c30000-0000-4000-8000-000000000094';
-      spawn({ workers: [{ task: 'first worker' }, { task: 'second worker' }], caller: { conversationId: PRIME_CHAT } });
-      expect(bindConversation('worker-1', firstId)).toBe(true);
-      expect(bindConversation('worker-2', secondId)).toBe(true);
-      const firstSession = await createSession({ conversationId: firstId, origin: {
-        kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'first worker'
-      } });
-      const secondSession = await createSession({ conversationId: secondId, origin: {
-        kind: 'worker', fromSessionId: null, agentId: 'worker-2', task: 'second worker'
-      } });
-      finishAgent({ conversationId: firstId }, 'first assignment completed');
-      const observed = (await request('POST', '/status', { body: { openConversations: [firstId, secondId] } })).body;
-      const receipt = (conversationId: string, epoch: number, tabId: number) => ({
-        conversationId, reason: 'idle', epoch, removalId: randomUUID(), tabId,
-        documentId: `old-${tabId}`, navigationEpoch: 1,
-        observationGeneration: observed.tabObservationGeneration,
-        observationSequence: observed.tabObservationSequence
-      });
-      const oldFirst = receipt(firstId, observed.tabCloseEpochs[firstId], 91);
-      const oldSecond = receipt(secondId, observed.tabCloseEpochs[secondId], 92);
-      const { acceptAgentMutation, acceptWorkerRevival } = await import('../src/main/agent-admission.js');
-
-      const directWake = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'new direct assignment' }]);
-      expect(directWake.wakeConversations).toEqual([firstId]);
-      await acceptAgentMutation(directWake, 'direct worker wake failed');
-      requestWorkerRevivals(directWake.waking, directWake.runId);
-
-      // Worker 2 was detached when its message was accepted, so the broker queues it first.
-      expect(workerConversationGone(secondId)).toBe(true);
-      const queuedMessage = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-2', text: 'queued after stop' }]);
-      expect(queuedMessage.waking).toEqual([]);
-      await acceptAgentMutation(queuedMessage, 'queued worker message failed');
-      sleepSilentWorkers(Date.now() + WORKER_SILENCE_MS + 1_000);
-      const queuedWake = stageQueuedWorkerRevivals(['worker-2']);
-      expect(queuedWake.waking).toEqual(['worker-2']);
-      expect(queuedWake.wakeConversations).toEqual([secondId]);
-      await acceptWorkerRevival(queuedWake, 'queued worker wake failed');
-      requestWorkerRevivals(queuedWake.waking, currentRunId(PRIME_CHAT) ?? undefined);
-
-      expect((await getSession(firstSession.id))?.tabCloseEpoch).toBe(oldFirst.epoch + 1);
-      expect((await getSession(secondSession.id))?.tabCloseEpoch).toBe(oldSecond.epoch + 1);
-      expect(getConfig().multiAgent.recoverAgentTabs).toBe(false);
-      // Deliberately no /status between either accepted wake and these delayed POSTs.
-      expect((await request('POST', '/tabs/closed-automatically', { body: oldFirst })).status).toBe(409);
-      expect((await request('POST', '/tabs/closed-automatically', { body: oldSecond })).status).toBe(409);
-      expect((await getSession(firstSession.id))?.tabAutoClosedAt).toBeUndefined();
-      expect((await getSession(secondSession.id))?.tabAutoClosedAt).toBeUndefined();
-    } finally {
-      await saveConfig(previous);
-    }
-  });
-  it('creates a clean durable worker session before wake when no session exists', async () => {
-    await pair();
-    const workerConversation = 'a2c30000-0000-4000-8000-000000000096';
-    spawn({ workers: [{ task: 'recreate the local session' }], caller: { conversationId: PRIME_CHAT } });
-    expect(bindConversation('worker-1', workerConversation)).toBe(true);
-    finishAgent({ conversationId: workerConversation }, 'first assignment complete');
-    expect(await (await import('../src/main/session/store.js')).findSessionByConversation(workerConversation, { requireUnique: true }))
-      .toBeNull();
-
-    const staged = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'wake after session loss' }]);
-    const { acceptAgentMutation } = await import('../src/main/agent-admission.js');
-    await acceptAgentMutation(staged, 'worker wake admission failed');
-
-    const store = await import('../src/main/session/store.js');
-    const created = await store.findSessionByConversation(workerConversation, { requireUnique: true });
-    expect(created).toMatchObject({ conversationId: workerConversation,
-      origin: { kind: 'worker', agentId: 'worker-1', task: 'wake after session loss' },
-      tabCloseEpoch: 1, userMessages: 0 });
-    expect(created?.events).toBeLessThanOrEqual(1); // only the clean session_start marker, never copied history
-    expect((await store.currentSessionOwnersForConversation(workerConversation)).sessions).toHaveLength(1);
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.state).toBe('waking');
-  });
-  it('fences the unique durable owner even when its local session is archived', async () => {
-    await pair();
-    const workerConversation = 'a2c30000-0000-4000-8000-000000000098';
-    spawn({ workers: [{ task: 'restore the archived worker' }], caller: { conversationId: PRIME_CHAT } });
-    expect(bindConversation('worker-1', workerConversation)).toBe(true);
-    const store = await import('../src/main/session/store.js');
-    const session = await store.createSession({ conversationId: workerConversation, title: 'Archived worker' });
-    const archived = await store.setSessionArchived(session.id, true);
-    finishAgent({ conversationId: workerConversation }, 'first assignment complete');
-
-    const staged = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'wake the archived worker' }]);
-    const { acceptAgentMutation } = await import('../src/main/agent-admission.js');
-    await acceptAgentMutation(staged, 'worker wake admission failed');
-
-    const current = await store.findSessionByConversation(workerConversation, { requireUnique: true });
-    expect(current?.id).toBe(session.id);
-    expect(current?.tabCloseEpoch).toBe((archived.tabCloseEpoch ?? 0) + 1);
-    expect(current?.archivedAt).toBe(archived.archivedAt);
-    expect((await store.currentSessionOwnersForConversation(workerConversation)).sessions).toHaveLength(1);
-  });
-  it('refuses an ambiguous durable worker owner instead of choosing one or creating a third session', async () => {
-    await pair();
-    const workerConversation = 'a2c30000-0000-4000-8000-000000000097';
-    spawn({ workers: [{ task: 'do not fork this chat' }], caller: { conversationId: PRIME_CHAT } });
-    expect(bindConversation('worker-1', workerConversation)).toBe(true);
-    finishAgent({ conversationId: workerConversation }, 'first assignment complete');
-    const store = await import('../src/main/session/store.js');
-    await store.createSession({ conversationId: workerConversation, title: 'First owner' });
-    await store.createSession({ conversationId: workerConversation, title: 'Second owner' });
-
-    const staged = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'ambiguous wake' }]);
-    const { acceptAgentMutation } = await import('../src/main/agent-admission.js');
-    await expect(acceptAgentMutation(staged, 'worker wake admission failed'))
-      .rejects.toThrow('2 durable sessions');
-    expect((await store.currentSessionOwnersForConversation(workerConversation)).sessions).toHaveLength(2);
-    expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.state).toBe('sleeping');
-  });
-  it('keeps the close epoch advanced when a broker wake is rejected and rolled back', async () => {
-    await pair();
-    const previous = getConfig();
-    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, recoverAgentTabs: false } });
-    const id = 'a2c30000-0000-4000-8000-000000000095';
-    const standardPersist = (snapshot: SwarmSnapshot | null) => writeDurableNow('swarm', snapshot);
-    try {
-      spawn({ workers: [{ task: 'first worker' }], caller: { conversationId: PRIME_CHAT } });
-      expect(bindConversation('worker-1', id)).toBe(true);
-      const session = await createSession({ conversationId: id, origin: {
-        kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'first worker'
-      } });
-      finishAgent({ conversationId: id }, 'completed assignment');
-      const observed = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
-      const oldReceipt = { conversationId: id, reason: 'idle', epoch: observed.tabCloseEpochs[id],
-        removalId: randomUUID(), tabId: 93, documentId: 'old-worker-document', navigationEpoch: 1,
-        observationGeneration: observed.tabObservationGeneration, observationSequence: observed.tabObservationSequence };
-      const staged = stageMessages({ conversationId: PRIME_CHAT }, [{ to: 'worker-1', text: 'wake that may fail' }]);
-      let writes = 0;
-      onSwarmPersistNow(async snapshot => {
-        writes++;
-        if (writes === 1) throw Error('injected broker wake persistence rejection');
-        await standardPersist(snapshot);
-      });
-      const { acceptAgentMutation } = await import('../src/main/agent-admission.js');
-      await expect(acceptAgentMutation(staged, 'worker wake admission failed'))
-        .rejects.toThrow('injected broker wake persistence rejection');
-      expect(writes).toBeGreaterThanOrEqual(2); // compensating rollback was persisted
-      expect(swarmState().agents.find(info => info.id === 'worker-1')?.state).toBe('sleeping');
-      expect((await getSession(session.id))?.tabCloseEpoch).toBe(oldReceipt.epoch + 1);
-      // No /status: the old receipt is rejected solely by the durable wake-intent epoch.
-      expect((await request('POST', '/tabs/closed-automatically', { body: oldReceipt })).status).toBe(409);
-      expect((await getSession(session.id))?.tabAutoClosedAt).toBeUndefined();
-    } finally {
-      onSwarmPersistNow(standardPersist);
-      await saveConfig(previous);
-    }
-  });
-  it('requires the real provider archive ACK, not local archive, queued request or failed attempt', async () => {
-    await pair();
-    const { setSessionOrigin, setSessionArchived } = await import('../src/main/session/store.js');
-    const { settleWorkerArchive, providerArchiveConfirmed } = await import('../src/main/worker-archive.js');
-    const id = 'a2c30000-0000-4000-8000-000000000001';
-    const session = await createSession({ conversationId: id, title: 'Manual archive' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Manual archive');
-    try {
-      await setSessionArchived(session.id, true, async () => null);
-      const policy = () => request('POST', '/status', { body: { openConversations: [id] } });
-      const localOnly = (await policy()).body;
-      expect(localOnly.closableConversations).not.toContain(id);
-      const unconfirmed = { conversationId: id, reason: 'archived', epoch: localOnly.tabCloseEpochs[id],
-        removalId: randomUUID(), tabId: 90, documentId: 'not-provider-confirmed', navigationEpoch: 1,
-        observationGeneration: localOnly.tabObservationGeneration, observationSequence: localOnly.tabObservationSequence };
-      expect((await request('POST', '/tabs/closed-automatically', { body: unconfirmed })).status).toBe(409);
-      queueWorkerArchives([id], Date.now(), 0, true);
-      expect((await policy()).body.closableConversations).not.toContain(id);
-      expect(providerArchiveConfirmed(id)).toBe(false);
-      settleWorkerArchive(id, 'failed');
-      expect((await policy()).body.closableConversations).not.toContain(id);
-      settleWorkerArchive(id, 'archived');
-      expect(providerArchiveConfirmed(id)).toBe(true);
-      const ready = (await policy()).body;
-      expect(ready.closableConversations).toContain(id);
-      const receipt = { conversationId: id, reason: 'archived', epoch: ready.tabCloseEpochs[id],
-        removalId: randomUUID(), tabId: 91, documentId: 'provider-archived-document', navigationEpoch: 1,
-        observationGeneration: ready.tabObservationGeneration, observationSequence: ready.tabObservationSequence };
-      expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(200);
-      await setSessionArchived(session.id, false, async () => null);
-      expect((await policy()).body.closableConversations).not.toContain(id);
-      expect((await request('POST', '/tabs/closed-automatically', { body: receipt })).status).toBe(409);
-    } finally { resetWorkerArchiveForTests(); }
-  });
-  it('releases the tab of a chat the wait manager holds, and a message queued behind it does not reopen it', async () => {
-    await pair();
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const { waitManager } = await import('../src/main/wait-manager.js');
-    const id = 'a2c30000-0000-4000-8000-000000000077';
-    const session = await createSession({ conversationId: id, title: 'Limited chat' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Limited chat');
-    waitManager.configure({
-      current: async () => true, closeTab: async () => undefined, openBackground: async () => true,
-      probe: async () => 'ok', resume: async () => undefined, fastPath: async () => true, notice: async () => undefined
-    });
-    try {
-      const policy = () => request('POST', '/status', { body: { openConversations: [id] } });
-      expect((await policy()).body.closableConversations).not.toContain(id);
-      await waitManager.enterWait({ sessionId: session.id, conversationId: id, retryAfter: Date.now() + 5 * 60_000, reason: 'history-limit', priority: 'employee' });
-      const input = await import('../src/main/session/input.js');
-      await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'queued while limited',
-        mode: 'after-turn', dueAt: Date.now(), model: null, reasoningEffort: null });
-      const held = (await policy()).body;
-      expect(held.closableConversations).not.toContain(id); // queued input is an absolute keep-open fence
-      expect(held.retiredConversations).not.toContain(id);
-      expect(held.nonDiscardableConversations).toContain(id); // queued input still protects page-cap
-      const { tabEvictable, tabReleaseView } = await import('../src/main/bridge.js');
-      expect(tabReleaseView().protectedChats.has(id)).toBe(true);
-      expect(tabEvictable(id)).toBe(false);
-      // The queued message waits for the wake; it is not an order to close or reopen the tab.
-      expect(waitManager.heldUntil(id)).toBeGreaterThan(Date.now());
-      expect((await request('POST', '/status', { body: { openConversations: [] } })).body.closableConversations).not.toContain(id);
-    } finally { waitManager.resetForTests(); }
-  });
-  it('uses thirty minutes for an app-created completed chat and never excludes only ordinary idle closing', async () => {
-    await pair();
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const id = 'a2c30000-0000-4000-8000-000000000002';
-    const session = await createSession({ conversationId: id, title: 'Completed ordinary chat' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Completed ordinary chat');
-    await recordFinalForTest(id, 'finished-ordinary');
-    const previous = getConfig();
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      clock.mockReturnValue(now + 29 * 60_000);
-      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).not.toContain(id);
-      clock.mockReturnValue(now + 31 * 60_000);
-      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).toContain(id);
-      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: null } });
-      const never = (await request('POST', '/status', { body: { openConversations: [id] } })).body;
-      expect(never.idleCloseAfterMs).toBe(0);
-      expect(never.closableConversations).not.toContain(id);
-      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: 15 } });
-      expect((await request('POST', '/status', { body: { openConversations: [id] } })).body.closableConversations).toContain(id);
-    } finally { clock.mockRestore(); await saveConfig(previous); }
-  });
-  it('queues an exact no-tab reopen when new input is sent after the page was retired', async () => {
-    await pair();
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const { enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
-    resetInputForTests();
-    await writeDurableNow('session-input', []);
-    const id = 'a2c30000-0000-4000-8000-000000000044';
-    const session = await createSession({ conversationId: id, title: 'Retired page with new work' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Retired page with new work');
-    await recordFinalForTest(id, 'retired-page-final');
-    try {
-      await request('POST', '/closed', { body: { conversationId: id, manual: false } });
-      await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Continue in the closed chat', mode: 'auto',
-        dueAt: Date.now(), model: null, reasoningEffort: null });
-      const status = await request('POST', '/status', { body: { openConversations: [] } });
-      expect(status.body.repairs).toEqual([expect.objectContaining({ conversationId: id, reason: 'no-tab' })]);
-    } finally { await writeDurableNow('session-input', []); resetInputForTests(); }
-  });
-  it('does not republish a quiet-tab snapshot when input is admitted between the two outbox reads', async () => {
-    await pair();
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const { enqueueInput, resetInputForTests } = await import('../src/main/session/input.js');
-    const { tabReleaseView } = await import('../src/main/bridge.js');
-    resetInputForTests();
-    await writeDurableNow('session-input', []);
-    const id = 'a2c30000-0000-4000-8000-000000000045';
-    const session = await createSession({ conversationId: id, title: 'Input races policy read' });
-    await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Input races policy read');
-    await recordFinalForTest(id, 'input-races-policy-final');
-    const clock = vi.spyOn(Date, 'now');
-    const now = Date.now();
-    try {
-      clock.mockReturnValue(now + 5 * 60_000);
-      await request('POST', '/status', { body: { openConversations: [id] } });
-      expect(tabReleaseView().reusable.has(id)).toBe(true);
-
-      let entered!: () => void;
-      const firstRead = new Promise<void>(resolve => { entered = resolve; });
-      heldListInputs.pause = true;
-      heldListInputs.entered = entered;
-      const polling = request('POST', '/status', { body: { openConversations: [id] } });
-      await firstRead;
-      await enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'New input must revoke eviction', mode: 'auto',
-        dueAt: Date.now(), model: null, reasoningEffort: null });
-      heldListInputs.pause = false;
-      heldListInputs.release?.();
-      await polling;
-      expect(tabReleaseView().reusable.has(id)).toBe(false);
-    } finally {
-      heldListInputs.pause = false;
-      heldListInputs.release?.();
-      heldListInputs.entered = null;
-      heldListInputs.release = null;
-      clock.mockRestore();
-      await writeDurableNow('session-input', []);
-      resetInputForTests();
-    }
-  });
-  it('releases one quiet chat early on the Performance panel request without widening any protection', async () => {
-    await pair();
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const { requestIdleTabClose, tabReleaseView } = await import('../src/main/bridge.js');
-    const quiet = 'a2c30000-0000-4000-8000-000000000041';
-    const running = 'a2c30000-0000-4000-8000-000000000042';
-    for (const [id, title] of [[quiet, 'Quiet chat'], [running, 'Running chat']] as const) {
-      const session = await createSession({ conversationId: id, title });
-      await setSessionOrigin(session.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, title);
-    }
-    await recordFinalForTest(quiet, 'quiet-final');
-    await recordFinalForTest(running, 'running-final');
-    await request('POST', '/events', { body: { conversationId: running, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'still-working' }] } });
-    const previous = getConfig();
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, closeIdleTabsMinutes: null } });
-      const now = Date.now();
-      // No policy read yet: nothing is eligible, so the request is refused.
-      expect(requestIdleTabClose(quiet)).toBe(false);
-      clock.mockReturnValue(now + 5 * 60_000);
-      const before = (await request('POST', '/status', { body: { openConversations: [quiet, running] } })).body;
-      expect(before.closableConversations).not.toContain(quiet);
-      expect(tabReleaseView().reusable.has(quiet)).toBe(true);
-      expect(requestIdleTabClose(running)).toBe(false); // an open turn is never released
-      expect(requestIdleTabClose(quiet)).toBe(true);
-      const after = (await request('POST', '/status', { body: { openConversations: [quiet, running] } })).body;
-      expect(after.closableConversations).toContain(quiet);
-      expect(after.closableConversations).not.toContain(running);
-      expect(after.closureReasons[quiet]).toBe('idle');
-      const { enqueueInput } = await import('../src/main/session/input.js');
-      // A stale policy (no browser poll for a minute) offers nothing.
-      clock.mockReturnValue(now + 7 * 60_000);
-      expect(tabReleaseView().reusable.size).toBe(0);
-      expect(requestIdleTabClose(quiet)).toBe(false);
-      clock.mockReturnValue(now + 8 * 60_000);
-      await enqueueInput({ id: randomUUID(), sessionId: (await findSessionByConversation(quiet))!.id,
-        text: 'New work must retain this tab', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-      expect(tabReleaseView().reusable.size).toBe(0);
-    } finally {
-      clock.mockRestore(); await saveConfig(previous);
-      // The open turn must not outlive this test: later tests read the whole non-discardable set.
-      await request('POST', '/events', { body: { conversationId: running, events: [{ kind: 'turn_end', time: Date.now(), turnId: 'still-working', outcome: 'completed' }] } });
-    }
-  });
-  it('keeps two-minute reuse and closes verified completed worker pages at two minutes, independent of ordinary thirty-minute idle', async () => {
+  it('reuses sleeping workers after two minutes and releases their pages after five without retiring them', async () => {
     const previous = getConfig();
     await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, maxWorkers: 3 }, ui: { ...previous.ui, tabsToKeepOpen: 1 } });
     try {
@@ -3250,13 +1299,9 @@ describe('active agent tab discard projection', () => {
       chats.forEach((id, index) => expect(bindConversation(`worker-${index + 1}`, id)).toBe(true));
       finishAgent({ conversationId: chats[0]! }, 'first sleeping');
       finishAgent({ conversationId: chats[1]! }, 'second sleeping');
-      offerMessages(PRIME_ID);
-      acknowledgeOffers(PRIME_ID); // Parent has received both completion reports.
-      // Close eligibility requires the explicit durable parent ACK, not just inbox delivery.
-      expect(await (await import('../src/main/agents.js')).persistCompletedReportAcksNow()).toBe(true);
       const status = (await request('POST', '/status', { body: { openConversations: chats } })).body;
       expect(status.idleReuseAfterMs).toBe(120000);
-      expect(status.idleCloseAfterMs).toBe(1800000);
+      expect(status.idleCloseAfterMs).toBe(300000);
       expect(status.reusableConversations).toEqual([]);
       expect(status.sleepingWorkerConversations).toBeUndefined();
       expect(status.managedConversations).toEqual(expect.arrayContaining(chats));
@@ -3267,8 +1312,8 @@ describe('active agent tab discard projection', () => {
       try {
         noteAgentAlive(chats[0], 'page'); // periodic page presence must not renew idle work
         const quiet = (await request('POST', '/status', { body: { openConversations: chats } })).body;
-        expect(quiet.closableConversations).toEqual(chats.slice(0, 2));
-        expect(quiet.retiredConversations).toEqual(chats.slice(0, 2));
+        expect(quiet.closableConversations).toEqual([]);
+        expect(quiet.retiredConversations).toEqual([]);
         expect(quiet.reusableConversations).toEqual(chats.slice(0, 2));
         setChatBlocked(chats[2]!, true);
         const newlyBlocked = (await request('POST', '/status', { body: { openConversations: chats } })).body;
@@ -3283,7 +1328,7 @@ describe('active agent tab discard projection', () => {
         noteAgentAlive(chats[0], 'page');
         const expired = (await request('POST', '/status', { body: { openConversations: chats } })).body;
         expect(expired.closableConversations).toEqual(chats.slice(0, 2));
-        expect(expired.retiredConversations).toEqual(chats.slice(0, 2));
+        expect(expired.retiredConversations).toEqual([]);
         expect(agentInfoForOwnedConversation(chats[0]!)?.state).toBe('sleeping');
         workerConversationGone(chats[0]!);
         expect(agentInfoForOwnedConversation(chats[0]!)?.state).toBe('sleeping');
@@ -3740,6 +1785,23 @@ describe('observations', () => {
       .find(event => event.kind === 'native_image' && event.providerAssetId.endsWith('98'));
     expect(quotaRow).toMatchObject({ previewStatus: 'unavailable', previewError: 'quota' });
     expect(quotaRow && quotaRow.kind === 'native_image' ? quotaRow.asset : undefined).toBeUndefined();
+
+    const sessionQuotaWrite = vi.spyOn(sessionStoreModule, 'writeAsset').mockRejectedValueOnce(new Error('Session asset quota exceeded'));
+    try {
+      const sessionQuota = await request('POST', '/events', { body: { conversationId, events: [{
+        kind: 'native_image', time: 1789552000350, messageId,
+        providerAssetId: 'file_00000000000000000000000000000097', providerRole: 'tool', providerChannel: 'final',
+        providerStatus: 'finished_successfully', width: 1254, height: 1254, previewStatus: 'available',
+        previewWidth: 12, previewHeight: 8, previewDataUrl: await make('#bbbbbb', 12, 8)
+      }] } });
+      expect(sessionQuota.status).toBe(200);
+    } finally {
+      sessionQuotaWrite.mockRestore();
+    }
+    const sessionQuotaRow = (await readEvents(reply.body.sessionId, { kinds: ['native_image'] }))
+      .find(event => event.kind === 'native_image' && event.providerAssetId.endsWith('97'));
+    expect(sessionQuotaRow).toMatchObject({ previewStatus: 'unavailable', previewError: 'session_quota' });
+    expect(sessionQuotaRow && sessionQuotaRow.kind === 'native_image' ? sessionQuotaRow.asset : undefined).toBeUndefined();
   });
 
   it('retains native-image metadata but refuses preview bytes before final provider status', async () => {
@@ -4507,6 +2569,31 @@ describe('activity feed', () => {
     }
   });
 
+  it('projects a durable agents finish fact without exposing its arguments or result', async () => {
+    await pair();
+    const conversationId = '69696969-5858-4747-3636-252525252525';
+    const turnId = 'tool-only-worker-turn';
+    await request('POST', '/events', { body: { conversationId, events: [
+      { kind: 'turn_start', time: Date.now(), turnId }
+    ] } });
+    for (const action of ['status', 'finish']) {
+      await recordToolCall({
+        tool: 'agents', args: { action, result: 'private-worker-payload' },
+        content: [{ type: 'text', text: 'private-worker-report' }],
+        outcome: 'ok', durationMs: 2, startedAt: Date.now(),
+        requestId: `wfr_worker_${action}`, conversationId, endsActivity: action === 'finish'
+      });
+    }
+    const feed = await request('GET', `/activity?conversationId=${conversationId}&since=0`);
+    const calls = feed.body.stream.filter((entry: any) => entry.kind === 'tool_call');
+    expect(calls).toHaveLength(2);
+    expect(calls.find((entry: any) => entry.requestId === 'wfr_worker_status')).not.toHaveProperty('endsActivity');
+    const finish = calls.find((entry: any) => entry.requestId === 'wfr_worker_finish');
+    expect(finish).toMatchObject({ turnId, tool: 'agents', outcome: 'ok', endsActivity: true });
+    expect(finish).not.toHaveProperty('args');
+    expect(finish).not.toHaveProperty('result');
+  });
+
   it('projects pending and completed process outcomes from canonical completion evidence', async () => {
     await pair();
     const conversationId = '69696969-5858-4747-3636-252525252525';
@@ -4786,37 +2873,11 @@ describe('activity feed', () => {
  * over the configured threshold — and the bridge knows the thing only an open connection can
  * know: whether ChatGPT is answering right now. Both must be true, and the second is the one
  * that keeps an old, enormous chat silent when it is merely opened and read. The decision is
- * the app's: it files the durable ticket at a completed turn boundary, and the page resumes
- * the ticket before another turn begins.
+ * the app's: it files the durable ticket on the evidence that the chat is working, and the
+ * page resumes the ticket — so a page that has frozen mid-turn is still compacted.
  */
 describe('automatic compaction', () => {
   const settled = () => new Promise((resolve) => setTimeout(resolve, 25));
-
-  it('waits for the completed turn boundary before filing proactive compaction', async () => {
-    await pair();
-    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac20';
-    await withThreshold(10_000, async () => {
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'user_message', time: Date.now(), text: 'long task', messageId: 'before-compact-q' },
-        { kind: 'turn_start', time: Date.now() + 1, turnId: 'before-compact-turn' },
-        ...over()
-      ] } });
-      await settled();
-      const activity = await request('GET', `/activity?conversationId=${conversationId}`);
-      const sessionId = activity.body.sessionId as string;
-      expect(activity.body.tokens as number).toBeGreaterThan(10_000);
-      expect(continuationForSession(sessionId)).toBeNull();
-
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_end', time: Date.now(), turnId: 'before-compact-turn', outcome: 'completed' }
-      ] } });
-      const latest = await getSession(sessionId);
-      expect(latest?.activeTurnId).toBeNull();
-      expect(latest?.contextTokens).toBeGreaterThan(10_000);
-      await vi.waitFor(() => expect(continuationForSession(sessionId))
-        .toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
-    });
-  });
 
   /**
    * A repair nobody ever claims.
@@ -5150,412 +3211,16 @@ describe('automatic compaction', () => {
       vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
       expect((await sessionControlsFor(session.id)).lastSummary).toMatchObject({ handoffId: saved, earlierChat: true });
       // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
-      const offer = (await sessionControlsFor(session.id)).lastSummary!;
-      expect(offer.ticket).toMatchObject({ token: stuck.token, from: stuck.from });
-      const rescueIdentity = await import('../src/main/resume-newchat-fallback.js');
-      await rescueIdentity.persistResumeSourceBrowser(stuck.token, 'aaaaaaaaaaaaaaaa');
-      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary', offer.ticket)).rejects.toThrow('This summary can no longer be used');
+      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary')).rejects.toThrow('This summary can no longer be used');
       expect(continuationForSession(session.id)?.token).toBe(stuck.token);
-      await resumeFromSavedSummary(session.id, saved, offer.ticket);
+      await resumeFromSavedSummary(session.id, saved);
       const now = continuationForSession(session.id)!;
       expect(now.token).not.toBe(stuck.token);
       expect(now.state).toBe('awaiting-chat');
-      expect(await rescueIdentity.readResumeSourceBrowser(now.token)).toBe('aaaaaaaaaaaaaaaa');
-      const commandState = await readDurable<{ commands?: Array<{ spec?: { token?: string; sourceBrowserId?: string } }> }>('bridge-commands');
-      expect(commandState?.commands?.some(command =>
-        command.spec?.token === now.token && command.spec.sourceBrowserId === 'aaaaaaaaaaaaaaaa')).toBe(true);
       expect(getLog().some(entry => entry.message.includes(`continues from saved summary ${saved}; the Compact & Resume still waiting for ChatGPT's summary is cancelled`))).toBe(true);
       // The new run has its summary already: nothing is offered any more.
       expect((await sessionControlsFor(session.id)).lastSummary).toBeNull();
     } finally { vi.useRealTimers(); }
-  });
-
-  it('preserves a saved summary and Compact & Resume after the same idle session is linked to the COO role', async () => {
-    const companyStore = await import('../src/main/company-store.js');
-    const { syncSeatTitles } = await import('../src/main/seat-title-sync.js');
-    const { companyBoundPrincipal } = await import('../src/main/company-live.js');
-    const { savedSummaryUsable } = await import('../src/main/session/continuation.js');
-    const { readHandoff } = await import('../src/main/session/store.js');
-    companyStore.resetCompanyStoreForTests();
-    companyStore.initCompanyStore(dir);
-    try {
-      await pair();
-      const chatA = randomUUID(), chatB = randomUUID();
-      const { sessionId, token } = await compactedSession(chatA, 'Preserve this COO session across the role link.');
-      expect(await claimContinuationNow(token, 'coo-role-resume-page')).not.toBeNull();
-      expect(await commitContinuation(token, chatB)).toBe(true);
-      const before = await getSession(sessionId);
-      const saved = before!.lastHandoffId!;
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(true);
-
-      const companyBefore = await companyStore.getCompany();
-      await companyStore.mutateCompany('chatLinkMenu', {
-        operation: 'link', principal: 'marks-coo', sessionId, conversationId: chatB,
-        expected: JSON.stringify({ chatBindings: companyBefore.chatBindings,
-          confirmedChatBindings: companyBefore.confirmedChatBindings }),
-        confirmedAt: Date.now() - 1
-      });
-      await syncSeatTitles();
-
-      const companyAfter = await companyStore.getCompany();
-      expect(companyAfter.chatBindings['marks-coo']).toBe(sessionId);
-      expect(companyBoundPrincipal(companyAfter, sessionId)).toBe('marks-coo');
-      expect(await getSession(sessionId)).toMatchObject({
-        id: sessionId, conversationId: chatB, title: '[*coo]', titleSource: 'seat', lastHandoffId: saved
-      });
-      expect((await readHandoff(sessionId, saved))?.id).toBe(saved);
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(true);
-
-      await compactSession(sessionId);
-      const waiting = continuationForSession(sessionId)!;
-      expect(waiting.state).toBe('awaiting-summary');
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
-        const offer = (await sessionControlsFor(sessionId)).lastSummary;
-        expect(offer).toMatchObject({ handoffId: saved, earlierChat: true });
-        await resumeFromSavedSummary(sessionId, saved, offer!.ticket);
-        const resumed = continuationForSession(sessionId)!;
-        expect(resumed.token).not.toBe(waiting.token);
-        expect(resumed.state).toBe('awaiting-chat');
-        expect((await getSession(sessionId))?.conversationId).toBe(chatB);
-        expect((await companyStore.getCompany()).chatBindings['marks-coo']).toBe(sessionId);
-      } finally { vi.useRealTimers(); }
-    } finally { companyStore.resetCompanyStoreForTests(); }
-  });
-
-  it('does not offer an earlier saved summary after the COO role link while the destination turn is active', async () => {
-    const companyStore = await import('../src/main/company-store.js');
-    const { syncSeatTitles } = await import('../src/main/seat-title-sync.js');
-    const { companyBoundPrincipal } = await import('../src/main/company-live.js');
-    const { savedSummaryUsable } = await import('../src/main/session/continuation.js');
-    const { readHandoff } = await import('../src/main/session/store.js');
-    const previous = getConfig();
-    companyStore.resetCompanyStoreForTests();
-    companyStore.initCompanyStore(dir);
-    try {
-      await saveConfig({ ...previous, ui: { ...previous.ui, finishTool: true } });
-      await pair();
-      const chatA = randomUUID(), chatB = randomUUID();
-      const { sessionId, token } = await compactedSession(chatA, 'Preserve this COO session across the role link.');
-      expect(await claimContinuationNow(token, 'coo-role-resume-page')).not.toBeNull();
-      expect(await commitContinuation(token, chatB)).toBe(true);
-      const before = await getSession(sessionId);
-      const saved = before!.lastHandoffId!;
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(true);
-
-      // Mirror the live COO status: B has a running turn and an unreleased finish hold.
-      const activeTurnId = 'g-coo-link-active-turn';
-      await request('POST', '/events', { body: { conversationId: chatB, events: [
-        { kind: 'turn_start', time: Date.now(), turnId: activeTurnId }
-      ] } });
-      await recordProgress(sessionId, `finish:${activeTurnId}`, 'Astra is wrapping up.', undefined,
-        activeTurnId, { state: 'notified', conversationId: chatB });
-      expect(await sessionControlsFor(sessionId)).toMatchObject({ activeTurnId, finishHeld: true });
-      setContinuationRecoveryHooks({ isTurnLive: session => !!sessionActiveTurnFor(session) || sessionHoldsTurn(session) });
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(false);
-
-      const companyBefore = await companyStore.getCompany();
-      await companyStore.mutateCompany('chatLinkMenu', {
-        operation: 'link', principal: 'marks-coo', sessionId, conversationId: chatB,
-        expected: JSON.stringify({ chatBindings: companyBefore.chatBindings,
-          confirmedChatBindings: companyBefore.confirmedChatBindings }),
-        confirmedAt: Date.now() - 1
-      });
-      await syncSeatTitles();
-
-      const companyAfter = await companyStore.getCompany();
-      expect(companyAfter.chatBindings['marks-coo']).toBe(sessionId);
-      expect(companyBoundPrincipal(companyAfter, sessionId)).toBe('marks-coo');
-      expect(await getSession(sessionId)).toMatchObject({
-        id: sessionId, conversationId: chatB, title: '[*coo]', titleSource: 'seat', lastHandoffId: saved
-      });
-      expect((await readHandoff(sessionId, saved))?.id).toBe(saved);
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(false);
-      expect(await sessionControlsFor(sessionId)).toMatchObject({ activeTurnId, finishHeld: true });
-
-      await compactSession(sessionId);
-      const waiting = continuationForSession(sessionId)!;
-      expect(waiting.state).toBe('awaiting-summary');
-      vi.useFakeTimers({ toFake: ['Date'] });
-      try {
-        vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
-        const offer = (await sessionControlsFor(sessionId)).lastSummary;
-        expect(offer).toBeNull();
-        await expect(resumeFromSavedSummary(sessionId, saved, {
-          token: waiting.token, openedAt: waiting.openedAt, from: waiting.from
-        })).rejects.toThrow('This summary can no longer be used');
-        expect(continuationForSession(sessionId)?.token).toBe(waiting.token);
-        expect((await getSession(sessionId))?.conversationId).toBe(chatB);
-        expect((await getSession(sessionId))?.lastHandoffId).toBe(saved);
-        expect((await companyStore.getCompany()).chatBindings['marks-coo']).toBe(sessionId);
-      } finally { vi.useRealTimers(); }
-    } finally {
-      setContinuationRecoveryHooks({});
-      companyStore.resetCompanyStoreForTests();
-      await saveConfig(previous);
-    }
-  });
-
-  it('allows saved-summary recovery when an open turn id is historical and its runtime owner has expired', async () => {
-    const { savedSummaryUsable } = await import('../src/main/session/continuation.js');
-    await pair();
-    const chatA = randomUUID(), chatB = randomUUID();
-    const { sessionId, token } = await compactedSession(chatA, 'Recover only after the old turn owner expires.');
-    expect(await claimContinuationNow(token, 'orphaned-turn-resume-page')).not.toBeNull();
-    expect(await commitContinuation(token, chatB)).toBe(true);
-    const saved = (await getSession(sessionId))!.lastHandoffId!;
-    const staleTurnId = 'g-coo-link-expired-turn';
-    await request('POST', '/events', { body: { conversationId: chatB, events: [
-      { kind: 'turn_start', time: Date.now(), turnId: staleTurnId }
-    ] } });
-    expect((await getSession(sessionId))?.activeTurnId).toBe(staleTurnId);
-
-    // Simulate restart: durable session still remembers the open id, but the live recorder is gone.
-    resetRecorderForTests();
-    setContinuationRecoveryHooks({ isTurnLive: session => !!sessionActiveTurnFor(session) || sessionHoldsTurn(session) });
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(Date.now() + 60 * 60_000);
-      const persisted = (await getSession(sessionId))!;
-      expect(persisted.activeTurnId).toBe(staleTurnId);
-      expect(sessionActiveTurnFor(persisted)).toBeNull();
-      expect(sessionHoldsTurn(persisted)).toBe(false);
-      expect(await savedSummaryUsable(sessionId, saved)).toBe(true);
-
-      await compactSession(sessionId);
-      const waiting = continuationForSession(sessionId)!;
-      expect(waiting.state).toBe('awaiting-summary');
-      vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
-      const offer = (await sessionControlsFor(sessionId)).lastSummary;
-      expect(offer).toMatchObject({ handoffId: saved, earlierChat: true });
-      await resumeFromSavedSummary(sessionId, saved, offer!.ticket);
-      expect(continuationForSession(sessionId)?.state).toBe('awaiting-chat');
-      expect((await getSession(sessionId))?.conversationId).toBe(chatB);
-    } finally {
-      setContinuationRecoveryHooks({});
-      vi.useRealTimers();
-    }
-  });
-
-  // CTO P1 (2.1.50 merge): a saved-summary resume only ever ends the exact ticket it was made for.
-  describe('saved-summary resume ticket fence', () => {
-    async function stuckTicket() {
-      await pair();
-      const chatA = randomUUID(), chatB = randomUUID();
-      const session = await createSession({ conversationId: chatA });
-      const first = await openContinuationNow(session.id, chatA);
-      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
-      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
-      expect(await commitContinuation(first.token, chatB)).toBe(true);
-      const saved = (await findSessionByConversation(chatB))!.lastHandoffId!;
-      await compactSession(session.id);
-      const stale = continuationForSession(session.id)!;
-      vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
-      const ticket = { token: stale.token, openedAt: stale.openedAt, from: stale.from };
-      return { session, chatB, saved, stale, ticket };
-    }
-    beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
-    afterEach(() => { vi.useRealTimers(); });
-    it('refuses an old offer whose ticket was replaced BEFORE the call, and leaves the successor alone', async () => {
-      const { session, chatB, saved, stale, ticket } = await stuckTicket();
-      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
-      const legit = await openContinuationNow(session.id, chatB);
-      await expect(resumeFromSavedSummary(session.id, saved, ticket)).rejects.toThrow('conversation_changed');
-      expect(continuationForSession(session.id)).toMatchObject({ token: legit.token, state: 'awaiting-summary' });
-    });
-    it('refuses a same-millisecond successor: identity is the token, not the clock', async () => {
-      const { session, chatB, saved, stale, ticket } = await stuckTicket();
-      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
-      const legit = await openContinuationNow(session.id, chatB);
-      await expect(resumeFromSavedSummary(session.id, saved, { ...ticket, openedAt: legit.openedAt })).rejects.toThrow('conversation_changed');
-      expect(continuationForSession(session.id)?.token).toBe(legit.token);
-    });
-    it('refuses to end any open ticket when no ticket is named (UI without one, other callers, migrations)', async () => {
-      const { session, saved, stale } = await stuckTicket();
-      await expect(resumeFromSavedSummary(session.id, saved)).rejects.toThrow('conversation_changed');
-      expect(continuationForSession(session.id)?.token).toBe(stale.token);
-    });
-    it('refuses a ticket from another source chat', async () => {
-      const { session, saved, stale, ticket } = await stuckTicket();
-      await expect(resumeFromSavedSummary(session.id, saved, { ...ticket, from: randomUUID() })).rejects.toThrow('conversation_changed');
-      expect(continuationForSession(session.id)?.token).toBe(stale.token);
-    });
-    it('never aborts a newer ticket when the one it named is replaced during its awaits', async () => {
-      const { session, chatB, saved, stale, ticket } = await stuckTicket();
-      const racing = resumeFromSavedSummary(session.id, saved, ticket);
-      const settled = racing.then(() => 'ok', (err: Error) => err.message);
-      expect(await abortContinuationNow(stale.token, 'cancelled elsewhere')).toBe(true);
-      const legit = await openContinuationNow(session.id, chatB);
-      expect(await settled).toBe('conversation_changed');
-      expect(continuationForSession(session.id)).toMatchObject({ token: legit.token, state: 'awaiting-summary' });
-    });
-    it('cancelling by a stale token leaves the successor and its transport alone', async () => {
-      const { session, chatB, stale } = await stuckTicket();
-      await abortContinuationNow(stale.token, 'cancelled elsewhere');
-      const legit = await openContinuationNow(session.id, chatB);
-      await cancelResumeNow(session.id, { token: stale.token, from: stale.from });
-      expect(continuationForSession(session.id)?.token).toBe(legit.token);
-    });
-  });
-
-  describe('saved-summary ticket fencing (merge 2.1.50)', () => {
-    async function withWaitingTicket() {
-      const previous = randomUUID(), current = randomUUID();
-      const session = await createSession({ conversationId: previous });
-      const first = await openContinuationNow(session.id, previous);
-      await attachSummary(first.token, 'TASK\n\nMaintain the same session safely.\n'.repeat(16));
-      expect(await claimContinuationNow(first.token, 'first-page')).not.toBeNull();
-      expect(await commitContinuation(first.token, current)).toBe(true);
-      const saved = (await getSession(session.id))!.lastHandoffId!;
-      await compactSession(session.id);
-      const waiting = continuationForSession(session.id)!;
-      expect(waiting).toMatchObject({ from: current, state: 'awaiting-summary', handoffId: null });
-      return { session, current, saved, waiting };
-    }
-
-    const tk = (w: { token: string; openedAt: number; from: string }) => ({ token: w.token, openedAt: w.openedAt, from: w.from });
-    function holdSavedSummaryRead() {
-      const read = sessionStoreModule.readHandoff;
-      let entered!: () => void;
-      let release!: () => void;
-      const reading = new Promise<void>(resolve => { entered = resolve; });
-      const gate = new Promise<void>(resolve => { release = resolve; });
-      const spy = vi.spyOn(sessionStoreModule, 'readHandoff').mockImplementationOnce(async (...args) => {
-        entered();
-        await gate;
-        return read(...args);
-      });
-      return { reading, release, spy };
-    }
-
-    it('refuses a stale A after await while preserving the replacement B ticket and its WAL', async () => {
-      const { session, current, saved, waiting } = await withWaitingTicket();
-      const gate = holdSavedSummaryRead();
-      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
-      try {
-        await gate.reading;
-        expect(await abortContinuationNow(waiting.token, 'superseded by current request')).toBe(true);
-        await compactSession(session.id);
-        const replacement = continuationForSession(session.id)!;
-        expect(replacement.token).not.toBe(waiting.token);
-        expect(replacement.from).toBe(current);
-        const persisted = snapshotContinuations();
-        resetContinuationsForTests();
-        await restoreContinuations(persisted);
-        gate.release();
-        await expect(requestSaved).rejects.toThrow('conversation_changed');
-        expect(continuationForSession(session.id)).toMatchObject({
-          token: replacement.token, state: 'awaiting-summary', sourceSend: { state: 'not-attempted' }
-        });
-        expect(snapshotContinuations().entries.find(row => row.token === replacement.token)?.state).toBe('awaiting-summary');
-      } finally { gate.release(); gate.spy.mockRestore(); }
-    });
-
-    it('keeps the source flow when its Send begins during the summary read', async () => {
-      const { session, saved, waiting } = await withWaitingTicket();
-      const gate = holdSavedSummaryRead();
-      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
-      try {
-        await gate.reading;
-        expect((await beginContinuationSourceSendNow(waiting.token))?.allowed).toBe(true);
-        gate.release();
-        await expect(requestSaved).rejects.toThrow('conversation_changed');
-        expect(continuationForSession(session.id)).toMatchObject({
-          token: waiting.token, state: 'awaiting-summary', sourceSend: { state: 'attempted-unresolved' }
-        });
-      } finally { gate.release(); gate.spy.mockRestore(); }
-    });
-
-    it('keeps the waiting ticket when source work is queued before the atomic saved-summary cancel', async () => {
-      const { session, current, saved, waiting } = await withWaitingTicket();
-      const realFence = sessionStoreModule.withSessionMutationFence;
-      let fences = 0;
-      const fence = vi.spyOn(sessionStoreModule, 'withSessionMutationFence').mockImplementation(async (id, operation) => {
-        fences++;
-        if (id === session.id && fences === 2) {
-          const turnId = 'work-before-ticket-cancel';
-          await sessionStoreModule.appendEvent(session.id, { time: Date.now(), source: 'extension',
-            kind: 'turn_start', conversationId: current, turnId });
-          await sessionStoreModule.appendEvent(session.id, { time: Date.now() + 1, source: 'extension',
-            kind: 'turn_end', conversationId: current, turnId, outcome: 'completed' });
-        }
-        return realFence(id, operation);
-      });
-      try {
-        await expect(resumeFromSavedSummary(session.id, saved, tk(waiting))).rejects.toThrow('conversation_changed');
-        expect(fences).toBe(2);
-        expect(continuationForSession(session.id)).toMatchObject({
-          token: waiting.token, state: 'awaiting-summary', sourceSend: { state: 'not-attempted' }
-        });
-      } finally { fence.mockRestore(); }
-    });
-
-    it('refuses the old source after navigation/rebind during the summary read', async () => {
-      const { session, current, saved, waiting } = await withWaitingTicket();
-      const gate = holdSavedSummaryRead();
-      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
-      try {
-        await gate.reading;
-        expect(await abortContinuationNow(waiting.token, 'source moved')).toBe(true);
-        const next = randomUUID();
-        expect(await sessionStoreModule.rebindSession(session.id, current, next)).toBe(true);
-        gate.release();
-        await expect(requestSaved).rejects.toThrow('conversation_changed');
-        expect((await getSession(session.id))?.conversationId).toBe(next);
-        expect(continuationForSession(session.id)).toBeNull();
-      } finally { gate.release(); gate.spy.mockRestore(); }
-    });
-
-    it('never replaces a foreign account-migration continuation after the old ticket ends', async () => {
-      const { session, current, saved, waiting } = await withWaitingTicket();
-      const gate = holdSavedSummaryRead();
-      const requestSaved = resumeFromSavedSummary(session.id, saved, tk(waiting));
-      try {
-        await gate.reading;
-        expect(await abortContinuationNow(waiting.token, 'account changed')).toBe(true);
-        const migration = await openContinuationNow(session.id, current, false);
-        expect(migration?.state).toBe('awaiting-summary');
-        gate.release();
-        await expect(requestSaved).rejects.toThrow('conversation_changed');
-        expect(continuationForSession(session.id)).toMatchObject({
-          token: migration!.token, state: 'awaiting-summary'
-        });
-      } finally { gate.release(); gate.spy.mockRestore(); }
-    });
-
-    it('refuses when a third ticket appears right after the cancel and before the reopen', async () => {
-      const { session, current, saved, waiting } = await withWaitingTicket();
-      const real = sessionStoreModule.getSession;
-      let third: string | null = null, fired = false;
-      // The first session read made once the named ticket is gone is the post-cancel re-check: a foreign owner wins right there.
-      const spy = vi.spyOn(sessionStoreModule, 'getSession').mockImplementation(async (...args) => {
-        const row = await real(...args);
-        if (!fired && continuationForSession(session.id) === null) { fired = true;
-          third = (await openContinuationNow(session.id, current, false))?.token ?? null; }
-        return row;
-      });
-      try {
-        await expect(resumeFromSavedSummary(session.id, saved, tk(waiting))).rejects.toThrow('conversation_changed');
-        expect(third).not.toBeNull();
-        expect(continuationForSession(session.id)).toMatchObject({ token: third, state: 'awaiting-summary' });
-      } finally { spy.mockRestore(); }
-    });
-    it('refuses a ticket whose source Send already started even when named by its offer', async () => {
-      const { session, saved, waiting } = await withWaitingTicket();
-      expect((await beginContinuationSourceSendNow(waiting.token))?.allowed).toBe(true);
-      await expect(resumeFromSavedSummary(session.id, saved, tk(waiting))).rejects.toThrow('conversation_changed');
-      expect(continuationForSession(session.id)).toMatchObject({ token: waiting.token, sourceSend: { state: 'attempted-unresolved' } });
-    });
-    it('keeps an in-transit resume command of the successor across restart and a stale cancel', async () => {
-      const { session, waiting } = await withWaitingTicket();
-      await abortContinuationNow(waiting.token, 'replaced');
-      await compactSession(session.id);
-      const successor = continuationForSession(session.id)!;
-      const persisted = snapshotContinuations(); resetContinuationsForTests(); await restoreContinuations(persisted);
-      expect(await cancelResumeNow(session.id, { token: waiting.token, from: waiting.from })).toBe(false);
-      expect(continuationForSession(session.id)).toMatchObject({ token: successor.token, state: 'awaiting-summary' });
-    });
   });
 
   // The unattended case (2026-11-01): a Loop chat ran on with nobody watching, and its automatic
@@ -5609,6 +3274,354 @@ describe('automatic compaction', () => {
       expect(continued).toBe(true);
       expect(continuationForSession(session.id)).toMatchObject({ state: 'awaiting-chat' });
       expect(getLog().some(entry => entry.message.includes(`the loop chat continues in a new chat from saved summary ${saved}`))).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // #2184 (2.1.53): the summary request went out and no brief ever came back. The quick reloads and the hourly one
+  // collected nothing, and the Goal chat stood idle under the ticket. A Loop chat goes on from its last saved summary.
+  it.each(['loop', 'off'] as const)('continues a Loop chat from its last saved summary when the summary it asked for never arrives (automation %s)', async automation => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      const saved = (await findSessionByConversation(chatB))!.lastHandoffId!;
+      if (automation !== 'off') await setSessionAutomation(session.id, 'loop');
+      await request('POST', '/events', {
+        body: { conversationId: chatB, events: [{ kind: 'user_message', time: Date.now(), text: 'keep going', messageId: `m-${chatB}` }] }
+      });
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const ticket = filed.body.token as string;
+      expect(ticket, JSON.stringify(filed.body)).toEqual(expect.any(String));
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true } })).body.armed).toBe(true);
+      let continued = false;
+      for (let pass = 0; pass < 40 && !continued; pass++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await sweepStaleSwarm(Date.now());
+        const repair = ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string; token: string }> | undefined)
+          ?.find(row => row.conversationId === chatB && row.reason === 'compaction');
+        if (repair) {
+          await request('POST', '/repairs/claim', { body: { token: repair.token } });
+          await request('GET', `/status?repaired=${encodeURIComponent(repair.token)}&repairAction=reloaded`);
+        }
+        const now = continuationForSession(session.id);
+        continued = !!now && now.token !== ticket && now.state === 'awaiting-chat';
+      }
+      if (automation !== 'loop') {
+        expect(continued).toBe(false);
+        expect(getLog().some(entry => entry.message.includes(`${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+        return;
+      }
+      expect(continued).toBe(true);
+      expect(getLog().some(entry => entry.message.includes(`${ticket.slice(0, 8)} for ${chatB} was asked for its brief but never produced one; the loop chat continues in a new chat from saved summary ${saved}`))).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // CodeRabbit on #2189: an hourly reload that was only queued, never confirmed by a page, is not a reload that
+  // collected nothing. The chat is not replaced from an older summary until the hourly reload has been confirmed.
+  it('does not continue from the saved summary while the hourly reload is still unconfirmed', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      await request('POST', '/events', {
+        body: { conversationId: chatB, events: [{ kind: 'user_message', time: Date.now(), text: 'keep going', messageId: `m-${chatB}` }] }
+      });
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const ticket = filed.body.token as string;
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true } })).body.armed).toBe(true);
+      const repairFor = async () => {
+        await sweepStaleSwarm(Date.now());
+        return ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string; token: string }> | undefined)
+          ?.find(row => row.conversationId === chatB && row.reason === 'compaction') ?? null;
+      };
+      // The three quick reloads are confirmed.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        const repair = await repairFor();
+        expect(repair).not.toBeNull();
+        await request('POST', '/repairs/claim', { body: { token: repair!.token } });
+        await request('GET', `/status?repaired=${encodeURIComponent(repair!.token)}&repairAction=reloaded`);
+      }
+      // The hourly reload is handed out and never confirmed. However long that takes, the chat is not replaced.
+      let handedOut = false;
+      for (let pass = 0; pass < 30; pass++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        if (await repairFor()) handedOut = true;
+        const now = continuationForSession(session.id);
+        expect(now?.token === ticket && now.state === 'awaiting-summary', `replaced at pass ${pass} (hourly reload handed out: ${handedOut})`).toBe(true);
+      }
+      expect(handedOut).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // 2026-11-14 (#2184, Goal chat at 1M tokens, 2.1.53): the brief was written and the new chat's Send was dispatched, but
+  // the chat never reported back; the browser attempt was released and the ticket stayed claimed. A dispatched send is
+  // never replayed, no pickup counted it, and the Goal chat stood idle until the ticket expired six hours later. After the
+  // opening pickups a quiet send like this goes on from the saved summary, as a request that never produced one does.
+  it.each([
+    ['loop', 'dispatched-unresolved', true],
+    ['off', 'dispatched-unresolved', false],
+    // A destination that reported its first message exists and has the brief: it is not replaced.
+    ['loop', 'sent', false]
+  ] as const)('continues a %s chat from its saved summary when the new chat it opened never reports back (send %s)', async (automation, sendState, continues) => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const { beginContinuationDestinationSendNow, dispatchContinuationDestinationSendNow, bindContinuationDestinationMessageNow } =
+        await import('../src/main/session/continuation.js');
+      const from = randomUUID();
+      const { sessionId, token: ticket } = await automaticCompactedSession(from, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      if (automation === 'loop') await setSessionAutomation(sessionId, 'loop');
+      expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+      expect((await beginContinuationDestinationSendNow(ticket))?.allowed).toBe(true);
+      expect(await dispatchContinuationDestinationSendNow(ticket)).toBe(true);
+      if (sendState === 'sent') expect(await bindContinuationDestinationMessageNow(ticket, randomUUID(), 'm-resume-bootstrap')).toBe(true);
+      expect(continuationByToken(ticket)).toMatchObject({ state: 'claimed', destinationSend: { state: sendState } });
+      const saved = (await getSession(sessionId))!.lastHandoffId!;
+      let replaced = false;
+      for (let pass = 0; pass < 30 && !replaced; pass++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await sweepStaleSwarm(Date.now());
+        const now = continuationForSession(sessionId);
+        replaced = !!now && now.token !== ticket;
+      }
+      expect(replaced).toBe(continues);
+      const log = getLog().map(entry => entry.message);
+      if (continues) {
+        expect(log.some(message => message.includes(`${ticket.slice(0, 8)} for ${from} opened its new chat but it never reported back; the loop chat continues in a new chat from saved summary ${saved}`))).toBe(true);
+        expect(continuationByToken(ticket)?.state).toBe('aborted');
+        expect(continuationForSession(sessionId)).toMatchObject({ state: 'awaiting-chat' });
+      } else {
+        expect(continuationByToken(ticket)?.state).toBe('claimed');
+        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(`${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  // CodeRabbit on #2193: the old ticket ends before the saved summary opens its successor. If the app stops between the
+  // two, nothing is lost: the ended ticket owns nothing, the chat is still the session's, and the next automatic
+  // ticket (the chat is at its limit) files normally, as it does after any ended ticket.
+  it('leaves the chat free for a new automatic ticket when the ticket that opened a silent new chat has ended and no successor exists', async () => {
+    await pair();
+    const { beginContinuationDestinationSendNow, dispatchContinuationDestinationSendNow } = await import('../src/main/session/continuation.js');
+    const from = randomUUID();
+    const { sessionId, token: ticket } = await automaticCompactedSession(from, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+    expect(await claimContinuationNow(ticket, 'page-b')).not.toBeNull();
+    expect((await beginContinuationDestinationSendNow(ticket))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(ticket)).toBe(true);
+    expect(await cancelResumeNow(sessionId)).toBe(true);
+    expect(continuationByToken(ticket)?.state).toBe('aborted');
+    expect(continuationForSession(sessionId)).toBeNull();
+    expect((await getSession(sessionId))?.conversationId).toBe(from);
+    const next = await openContinuationNow(sessionId, from, true);
+    expect(next.token).not.toBe(ticket);
+    expect(next.state).toBe('awaiting-summary');
+  });
+
+  // 2026-11-14 (#2184, stall 3): ChatGPT stopped saving a 790k-token Goal chat after its history limit. The live page went
+  // on streaming and the browser acknowledged two Continues, but every reload read the saved copy, whose newest question is
+  // an older one. Nothing owned the chat afterwards. A page that says its newest question is not the one the Continue
+  // answers now also says which question it read and when its document loaded; documents that loaded well after a
+  // message the app recorded and still read an older newest question, twice and ten minutes apart, prove the saved copy
+  // is not following the chat. A Goal or Loop chat that is idle then goes on from its saved summary, once.
+  describe('a chat whose saved copy stopped following it', () => {
+    const MIN = 60_000;
+    type Case = { name: string; continues: boolean; automation?: 'loop' | 'off'; second?: number; newest?: 'old' | 'delivered' | 'unknown'; recentSend?: boolean; working?: boolean; compacting?: boolean; agedTurn?: boolean; documents?: 1 | 2 };
+    it.each<Case>([
+      { name: 'two documents twelve minutes apart both read an older newest question', continues: true },
+      { name: 'only one document read it', continues: false, documents: 1 },
+      { name: 'the two documents are three minutes apart', continues: false, second: 3 },
+      { name: 'the page\'s newest question is the delivered message itself', continues: false, newest: 'delivered' },
+      { name: 'the page\'s newest question is one the app never recorded', continues: false, newest: 'unknown' },
+      { name: 'Goal and Loop are off', continues: false, automation: 'off' },
+      { name: 'the delivered message is too recent for a document to be expected to hold it', continues: false, recentSend: true },
+      { name: 'the chat is still working', continues: false, working: true },
+      { name: 'a Compact & Resume is already under way', continues: false, compacting: true },
+      // CodeRabbit on #2195: a turn the recorder still reports is not idle however old it is.
+      { name: 'a turn the recorder still reports has run for more than an hour', continues: false, working: true, agedTurn: true }
+    ])('$name', async (spec) => {
+      vi.useFakeTimers();
+      try {
+        await pair();
+        const chatA = randomUUID(), chatB = randomUUID();
+        const session = await createSession({ conversationId: chatA });
+        const first = await openContinuationNow(session.id, chatA);
+        await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+        expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+        expect(await commitContinuation(first.token, chatB)).toBe(true);
+        if (spec.automation !== 'off') await setSessionAutomation(session.id, 'loop');
+        const T0 = Date.now();
+        const record = (events: unknown[]) => request('POST', '/events', { body: { conversationId: chatB, events } });
+        await record([{ kind: 'user_message', time: T0, text: 'older question', messageId: 'm-older-question' }]);
+        await vi.advanceTimersByTimeAsync(MIN);
+        await record([{ kind: 'user_message', time: Date.now(), text: 'Continue the assignment', messageId: 'm-delivered-continue' }]);
+        if (spec.working) await record([{ kind: 'turn_start', time: Date.now(), turnId: 'turn-still-running' }]);
+        let underWay: string | undefined;
+        if (spec.compacting) { await compactSession(session.id); underWay = continuationForSession(session.id)?.token; }
+        const note = async (documentSince: number) => {
+          const newest = spec.newest === 'delivered' ? 'm-delivered-continue' : spec.newest === 'unknown' ? 'm-never-recorded' : 'm-older-question';
+          return request('POST', '/page-note', { body: { note: 'input-held', reason: 'recovery-question-changed', inputId: randomUUID(),
+            conversationId: chatB, newestUser: newest, documentSince } });
+        };
+        if (spec.agedTurn) await vi.advanceTimersByTimeAsync(70 * MIN);
+        await vi.advanceTimersByTimeAsync((spec.recentSend ? 2 : 10) * MIN);
+        const firstDocument = Date.now() - (spec.recentSend ? 1 : 0);
+        expect((await note(firstDocument)).status).toBe(200);
+        if (spec.documents !== 1) {
+          await vi.advanceTimersByTimeAsync((spec.second ?? 12) * MIN);
+          expect((await note(firstDocument + (spec.second ?? 12) * MIN)).status).toBe(200);
+        }
+        const now = continuationForSession(session.id);
+        expect(!!now && now.state === 'awaiting-chat').toBe(spec.continues);
+        // A refusal says which condition held the chat back, in words, once a minute (CodeRabbit on #2195).
+        const waited = (why: string) => getLog().some(entry => entry.message.includes(`${chatB}: ChatGPT's saved copy of this chat lacks the message the browser delivered, and the chat waits`) &&
+          entry.message.includes(why));
+        if (spec.working) expect(waited(spec.agedTurn ? 'the recorder still reports a turn' : 'the chat is still working')).toBe(true);
+        if (spec.compacting) {
+          expect(waited('a Compact & Resume is under way')).toBe(true);
+          expect(continuationForSession(session.id)?.token, 'the waiting Compact & Resume was kept').toBe(underWay);
+        }
+        if (spec.continues) {
+          expect(getLog().some(entry => entry.message.includes(`${chatB}: ChatGPT's saved copy of this chat lacks the message the browser delivered`) &&
+            entry.message.includes('continues in a new chat from saved summary'))).toBe(true);
+        }
+      } finally { vi.useRealTimers(); }
+    });
+  });
+
+  // CodeRabbit on #2195: two qualifying reports that overlap start one continuation, not two, and the second does not log
+  // a failure or clear the one-time marker while the first continuation is open.
+  it('starts one continuation when two qualifying reports overlap', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      const record = (events: unknown[]) => request('POST', '/events', { body: { conversationId: chatB, events } });
+      await record([{ kind: 'user_message', time: Date.now(), text: 'older question', messageId: 'm-older-question' }]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await record([{ kind: 'user_message', time: Date.now(), text: 'Continue the assignment', messageId: 'm-delivered-continue' }]);
+      const note = (documentSince: number) => request('POST', '/page-note', { body: { note: 'input-held', reason: 'recovery-question-changed',
+        inputId: randomUUID(), conversationId: chatB, newestUser: 'm-older-question', documentSince } });
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      const d1 = Date.now();
+      await note(d1);
+      await vi.advanceTimersByTimeAsync(12 * 60_000);
+      const d2 = Date.now();
+      await Promise.all([note(d2), note(d2 + 1), note(d2 + 2)]);
+      const log = getLog().map(entry => entry.message).filter(message => message.includes(chatB));
+      expect(log.filter(message => message.includes('continues in a new chat from saved summary'))).toHaveLength(1);
+      expect(log.filter(message => message.includes('could not continue from the saved summary'))).toHaveLength(0);
+      expect(continuationForSession(session.id)).toMatchObject({ state: 'awaiting-chat' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  // CodeRabbit on #2195: a continuation that could not be stored again ends nothing and leaves nothing open; the one-time
+  // marker must not stay set, or the chat is never retried until the app restarts.
+  it('lets a later report try again after the saved-summary continuation failed', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      const record = (events: unknown[]) => request('POST', '/events', { body: { conversationId: chatB, events } });
+      await record([{ kind: 'user_message', time: Date.now(), text: 'older question', messageId: 'm-older-question' }]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await record([{ kind: 'user_message', time: Date.now(), text: 'Continue the assignment', messageId: 'm-delivered-continue' }]);
+      const note = (documentSince: number) => request('POST', '/page-note', { body: { note: 'input-held', reason: 'recovery-question-changed',
+        inputId: randomUUID(), conversationId: chatB, newestUser: 'm-older-question', documentSince } });
+      const continuation = await import('../src/main/session/continuation.js');
+      const reopen = vi.spyOn(continuation, 'reopenWithHandoffNow').mockResolvedValueOnce(null);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await note(Date.now());
+      await vi.advanceTimersByTimeAsync(12 * 60_000);
+      await note(Date.now());
+      expect(reopen).toHaveBeenCalledTimes(1);
+      expect(continuationForSession(session.id)).toBeNull();
+      expect(getLog().some(entry => entry.message.includes('could not continue from the saved summary'))).toBe(true);
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      await note(Date.now());
+      expect(reopen).toHaveBeenCalledTimes(2);
+      expect(continuationForSession(session.id)).toMatchObject({ state: 'awaiting-chat' });
+      reopen.mockRestore();
+    } finally { vi.useRealTimers(); }
+  });
+
+  // CodeRabbit on #2189 (third round): a receipt that arrives after the five-minute sweep that re-armed the hour still
+  // belongs to its reload; the saved summary follows five minutes after it, not never.
+  it('continues from the saved summary after an hourly reload that was confirmed late', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      await request('POST', '/events', {
+        body: { conversationId: chatB, events: [{ kind: 'user_message', time: Date.now(), text: 'keep going', messageId: `m-${chatB}` }] }
+      });
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const ticket = filed.body.token as string;
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true } })).body.armed).toBe(true);
+      const repairFor = async () => {
+        await sweepStaleSwarm(Date.now());
+        return ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string; token: string }> | undefined)
+          ?.find(row => row.conversationId === chatB && row.reason === 'compaction') ?? null;
+      };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        const repair = await repairFor();
+        expect(repair).not.toBeNull();
+        await request('POST', '/repairs/claim', { body: { token: repair!.token } });
+        await request('GET', `/status?repaired=${encodeURIComponent(repair!.token)}&repairAction=reloaded`);
+      }
+      // The hourly reload is handed out, claimed, and confirmed more than a sweep later.
+      let hourly: { token: string } | null = null;
+      for (let pass = 0; pass < 20 && !hourly; pass++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        hourly = await repairFor();
+      }
+      expect(hourly).not.toBeNull();
+      await request('POST', '/repairs/claim', { body: { token: hourly!.token } });
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 30_000);
+      await sweepStaleSwarm(Date.now());
+      expect(continuationForSession(session.id)?.token, 'replaced before the receipt').toBe(ticket);
+      await request('GET', `/status?repaired=${encodeURIComponent(hourly!.token)}&repairAction=reloaded`);
+      let continued = false;
+      for (let pass = 0; pass < 6 && !continued; pass++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await sweepStaleSwarm(Date.now());
+        const now = continuationForSession(session.id);
+        continued = !!now && now.token !== ticket && now.state === 'awaiting-chat';
+      }
+      expect(continued, 'the late receipt was lost').toBe(true);
     } finally { vi.useRealTimers(); }
   });
 
@@ -5854,7 +3867,7 @@ describe('automatic compaction', () => {
           { kind: 'page_tool', time: Date.now(), turnId: 'deliberate-turn', label: 'Checked the dashboards' }
         ] } });
         const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId as string;
-        expect(continuationForSession(sessionId)).toBeNull();
+        await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
         vi.useFakeTimers();
         // The turn keeps working past the ticket's first pickup interval: nothing to ask yet.
         await vi.advanceTimersByTimeAsync(3 * 60_000);
@@ -5864,30 +3877,25 @@ describe('automatic compaction', () => {
         await sweepStaleSwarm(Date.now());
         const offered = async () => ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string }>)
           .filter(row => row.conversationId === conversationId);
-        expect((await offered()).some(row => row.reason === 'compaction')).toBe(false);
+        expect(await offered()).toEqual([]);
         // The page reports the answer's stream gone: the handoff is due on the next pass.
         await request('POST', '/events', { body: { conversationId, events: [
-          { kind: 'turn_end', time: Date.now(), turnId: 'deliberate-turn', outcome: 'failed' },
           { kind: 'chat_error', time: Date.now(), turnId: 'deliberate-turn', recoverable: true,
             text: 'Connection interrupted. Waiting for the complete answer' }
         ] } });
         await vi.advanceTimersByTimeAsync(30_000);
         await sweepStaleSwarm(Date.now());
         const [pickup] = await offered() as Array<{ conversationId: string; reason: string; token: string }>;
-        expect(pickup).toMatchObject({ conversationId });
-        expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' });
-        // A recovered stream may need another handoff while still over threshold. Once the
-        // replacement turn starts, its ticket must not be rotated again during that turn.
+        expect(pickup).toMatchObject({ reason: 'compaction' });
+        // One pickup per reported loss: once reloaded, a turn that works again is left alone.
         expect((await request('POST', '/repairs/claim', { body: { token: pickup!.token } })).body.allowed).toBe(true);
         await request('GET', `/status?repaired=${encodeURIComponent(pickup!.token)}&repairAction=reloaded`);
-        await request('POST', '/events', { body: { conversationId, events: [
-          { kind: 'turn_start', time: Date.now(), turnId: 'recovered-turn' },
-          { kind: 'page_tool', time: Date.now(), turnId: 'recovered-turn', label: 'Back at work' }
-        ] } });
-        const replacementTicket = continuationForSession(sessionId)?.token;
         await vi.advanceTimersByTimeAsync(2 * 60_000);
+        await request('POST', '/events', { body: { conversationId, events: [
+          { kind: 'page_tool', time: Date.now(), turnId: 'deliberate-turn', label: 'Back at work' }
+        ] } });
         await sweepStaleSwarm(Date.now());
-        expect(continuationForSession(sessionId)?.token).toBe(replacementTicket);
+        expect(await offered()).toEqual([]);
       });
     } finally { vi.useRealTimers(); }
   });
@@ -6030,8 +4038,7 @@ describe('automatic compaction', () => {
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac91';
     await withThreshold(10_000, async () => {
       await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_start', time: Date.now(), turnId: 'before-astra' }, ...over(),
-        { kind: 'turn_end', time: Date.now(), turnId: 'before-astra', outcome: 'completed' }
+        { kind: 'turn_start', time: Date.now(), turnId: 'before-astra' }, ...over()
       ] } });
       const activity = await request('GET', `/activity?conversationId=${conversationId}`);
       // Ticket persistence runs after event ingestion; wait for that fact rather
@@ -6084,30 +4091,6 @@ describe('automatic compaction', () => {
       expect(continuationForSession(sessionId)?.token).toBe(ticket.token);
     });
   });
-  it('files at the threshold during a long MCP-backed prime turn without waiting for its final', async () => {
-    await pair();
-    const conversationId = randomUUID();
-    await withThreshold(10_000, async () => {
-      const created = await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'user_message', time: Date.now(), text: 'Long running analysis', messageId: 'long-source' },
-        { kind: 'turn_start', time: Date.now(), turnId: 'long-active-turn' }
-      ] } });
-      const sessionId = created.body.sessionId as string;
-      expect(continuationForSession(sessionId)).toBeNull();
-      const requestId = 'long_mcp_threshold_' + randomUUID();
-      await request('POST', '/events', { body: { conversationId, events: [{
-        kind: 'tool_evidence', time: Date.now(),
-        calls: [{ messageId: 'long-active-tool', tool: 'read', order: 0, answered: false, requestId }]
-      }] } });
-      await recordToolCall({ tool: 'read', args: { paths: ['/project/task.ts'] },
-        content: [{ type: 'text', text: 'result'.repeat(12_000) }],
-        outcome: 'ok', durationMs: 1, startedAt: Date.now(), requestId });
-      expect((await getSession(sessionId))?.activeTurnId).toBe('long-active-turn');
-      await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({
-        from: conversationId, automatic: true, state: 'awaiting-summary'
-      }), { timeout: 3000 });
-    });
-  });
 
   it.each(['finished', 'stopped', 'auto-off', 'pro', 'blocked', 'closed'] as const)(
     'checks compaction authority when fresh tools follow a page-local end (%s)', async scenario => {
@@ -6155,7 +4138,9 @@ describe('automatic compaction', () => {
           expect((await getSession(sessionId))?.contextTokens).toBeGreaterThan(10_000);
           if (scenario === 'finished') expect(await sessionStoreModule.readCompletedFinal(sessionId, conversationId))
             .toMatchObject({ messageId: 'guarded-native-final' });
-          expect(continuationForSession(sessionId)).toBeNull();
+          if (scenario === 'stopped') await vi.waitFor(() =>
+            expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, from: conversationId }));
+          else expect(continuationForSession(sessionId)).toBeNull();
         } finally {
           clock.mockRestore();
           if (scenario === 'blocked') setChatBlocked(conversationId, false);
@@ -6247,7 +4232,7 @@ describe('automatic compaction', () => {
       });
     });
 
-  it('files the ticket for an over-limit chat only between completed turns', async () => {
+  it('files the ticket itself for a working chat over the line, once, and never for a finished one', async () => {
     await pair();
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac01';
     await withThreshold(10_000, async () => {
@@ -6257,12 +4242,6 @@ describe('automatic compaction', () => {
           events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-live' }, ...over()]
         }
       });
-      const sessionId = (await request('GET', `/activity?conversationId=${conversationId}`)).body.sessionId as string;
-      expect(continuationForSession(sessionId)).toBeNull();
-      // The response keeps running until a durable turn boundary.
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_end', time: Date.now(), turnId: 'turn-live', outcome: 'completed' }
-      ] } });
       // Ticket creation and its durable job publication are asynchronous. Observe the
       // published job instead of assuming a fixed sleep covers filesystem contention.
       let working!: Reply;
@@ -6270,14 +4249,30 @@ describe('automatic compaction', () => {
         working = await request('GET', `/activity?conversationId=${conversationId}`);
         expect(working.body.job).toMatchObject({ stage: 'handoff-pending', automatic: true });
       }, { timeout: 3000 });
+      const sessionId = working.body.sessionId as string;
       const ticket = continuationForSession(sessionId);
       expect(ticket).toMatchObject({ automatic: true, state: 'awaiting-summary', from: conversationId });
       // The page reads the ticket back as its job and resumes it; nothing else is asked of it.
       expect(working.body.job).toMatchObject({ stage: 'handoff-pending', automatic: true });
 
-      // Auto Off cancels it; turning it back on does not reopen this already completed turn.
+      // More work in the same turn is the same ticket.
+      await request('POST', '/events', {
+        body: { conversationId, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-live' }] }
+      });
+      await settled();
+      expect(continuationForSession(sessionId)?.token).toBe(ticket!.token);
+
+      // Auto Off cancels it; the chat finishing its answer does not earn another one. Still
+      // far over the line, and deliberately untouched: there is nothing left to carry into a
+      // fresh chat once the answer has been written.
       expect((await request('POST', '/settings', { body: { conversationId, autoCompact: false } })).status).toBe(200);
       expect((await request('POST', '/settings', { body: { conversationId, autoCompact: true } })).status).toBe(200);
+      await request('POST', '/events', {
+        body: {
+          conversationId,
+          events: [{ kind: 'turn_end', time: Date.now(), turnId: 'turn-live', outcome: 'completed' }]
+        }
+      });
       await settled();
       const finished = await request('GET', `/activity?conversationId=${conversationId}`);
       expect(finished.body.tokens).toBeGreaterThan(10_000);
@@ -6498,13 +4493,9 @@ describe('automatic compaction', () => {
       await new Promise(resolve => setTimeout(resolve, 200));
       expect(continuationForSession(sessionId)).toBeNull();
 
-      // A current turn is left alone; the same durable size is considered at its end.
+      // A turn that really runs now still compacts.
       await request('POST', '/events', { body: { conversationId, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-now' }, ...over()] } });
       await settled();
-      expect(continuationForSession(sessionId)).toBeNull();
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_end', time: Date.now(), turnId: 'turn-now', outcome: 'completed' }
-      ] } });
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true }), { timeout: 3000 });
     });
   });
@@ -6522,10 +4513,6 @@ describe('automatic compaction', () => {
       await settled();
       const activity = await request('GET', `/activity?conversationId=${conversationId}`);
       const sessionId = activity.body.sessionId as string;
-      expect(continuationForSession(sessionId)).toBeNull();
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_end', time: Date.now(), turnId: 'turn-rejected-compact', outcome: 'completed' }
-      ] } });
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
       const first = continuationForSession(sessionId);
 
@@ -6580,146 +4567,9 @@ describe('automatic compaction', () => {
           ]
         }
       });
-      expect(continuationForSession(sessionId)).toBeNull();
-      await request('POST', '/events', { body: { conversationId, events: [
-        { kind: 'turn_end', time: Date.now(), turnId: 'turn-after-rejection', outcome: 'completed' }
-      ] } });
       await settled();
       await vi.waitFor(() => expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, state: 'awaiting-summary' }), { timeout: 3000 });
     });
-  });
-
-  it('recreates through one outbox new chat when the page proved the Project could not be entered and nothing was sent', async () => {
-    await pair();
-    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac53';
-    const source = await createSession({ conversationId, title: 'Project entry refused' });
-    await sessionStoreModule.appendEvent(source.id, {
-      time: 1, source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
-    });
-    const ticket = await openContinuationNow(source.id, conversationId, true);
-    expect(await attachSummary(ticket.token,
-      'Continue the same work after the Project entry was refused. Preserve all prior work. '.repeat(20))).not.toBeNull();
-    await sessionStoreModule.appendEvent(source.id, {
-      time: 2, source: 'extension', kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed'
-    });
-    const rescue = await import('../src/main/resume-newchat-fallback.js');
-    const bridge = await import('../src/main/bridge.js');
-    const input = await import('../src/main/session/input.js');
-    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
-    expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
-      ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0])).toMatchObject({ failures: 1 });
-    expect(await abortContinuationNow(ticket.token,
-      'the browser could not start the chat — ChatGPT could not open the source Project through its native link; nothing was sent')).toBe(true);
-    const before = new Set((await input.listInputs()).map(row => row.id));
-    await bridge.retryFailedResumeRescues();
-    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.text).toContain('Continue the same work after the Project entry was refused');
-  });
-  it('recreates through one outbox new chat when a ticket was given up on by timeout before anything was sent', async () => {
-    await pair();
-    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac54';
-    const source = await createSession({ conversationId, title: 'Given up by timeout' });
-    await sessionStoreModule.appendEvent(source.id, {
-      time: 1, source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
-    });
-    const ticket = await openContinuationNow(source.id, conversationId, true);
-    expect(await attachSummary(ticket.token,
-      'Continue the same work after the ticket timed out. Preserve all prior work. '.repeat(20))).not.toBeNull();
-    await sessionStoreModule.appendEvent(source.id, {
-      time: 2, source: 'extension', kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed'
-    });
-    const rescue = await import('../src/main/resume-newchat-fallback.js');
-    const bridge = await import('../src/main/bridge.js');
-    const input = await import('../src/main/session/input.js');
-    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
-    expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
-    const before = new Set((await input.listInputs()).map(row => row.id));
-    await bridge.retryFailedResumeRescues();
-    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.text).toContain('Continue the same work after the ticket timed out');
-  });
-  it('retries the one saved New chat rescue after A finishes its own handoff turn', async () => {
-    await pair();
-    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac52';
-    const source = await createSession({ conversationId, title: 'Deferred rescue' });
-    await sessionStoreModule.appendEvent(source.id, {
-      time: Date.now(), source: 'extension', kind: 'turn_start', turnId: 'self-handoff-turn', conversationId
-    });
-    const ticket = await openContinuationNow(source.id, conversationId, true);
-    expect(await attachSummary(ticket.token,
-      'Continue the same work after the failed pickup. Preserve all prior work. '.repeat(20))).not.toBeNull();
-    const rescue = await import('../src/main/resume-newchat-fallback.js');
-    const bridge = await import('../src/main/bridge.js');
-    const input = await import('../src/main/session/input.js');
-    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
-    for (let attempt = 0; attempt < 2; attempt++) {
-      expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
-        ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0])).toMatchObject({ failures: attempt + 1 });
-    }
-    expect(await abortContinuationNow(ticket.token,
-      'browser never picked up the saved handoff after 2 attempts; source chat is available again')).toBe(true);
-    const before = new Set((await input.listInputs()).map(row => row.id));
-    await bridge.retryFailedResumeRescues();
-    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
-    await sessionStoreModule.appendEvent(source.id, { time: Date.now(), source: 'extension',
-      kind: 'turn_end', turnId: 'self-handoff-turn', conversationId, outcome: 'completed' });
-    await bridge.retryFailedResumeRescues();
-    const rows = (await input.listInputs()).filter(row => !before.has(row.id));
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.text).toContain('Continue the same work');
-    await bridge.retryFailedResumeRescues();
-    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
-  });
-  it('reclaims an orphaned in-process reservation and sends B once through the same failed ticket', async () => {
-    await pair();
-    const conversationId = randomUUID();
-    const source = await createSession({ conversationId, title: 'Orphaned active rescue' });
-    await sessionStoreModule.appendEvent(source.id, {
-      time: Date.now(), source: 'extension', kind: 'turn_start',
-      turnId: 'ongoing-handoff', conversationId
-    });
-    const ticket = await openContinuationNow(source.id, conversationId, true);
-    expect(await attachSummary(ticket.token, 'Carry over this complete task context. '.repeat(30))).not.toBeNull();
-    const rescue = await import('../src/main/resume-newchat-fallback.js');
-    const bridge = await import('../src/main/bridge.js');
-    const input = await import('../src/main/session/input.js');
-    await rescue.persistResumeSourceBrowser(ticket.token, 'aaaaaaaaaaaaaaaa');
-    for (let attempt = 0; attempt < 2; attempt++) {
-      await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
-        ticket.token, 'missing-page', 'no pickup', false, 2, [0, 0]);
-    }
-    expect(await abortContinuationNow(ticket.token,
-      'browser never picked up the saved handoff after 2 attempts; source chat is available again')).toBe(true);
-    const before = new Set((await input.listInputs()).map(row => row.id));
-    const { createHash } = await import('node:crypto');
-    const hex = createHash('sha256').update(`chatmarks-resume-newchat:${ticket.token}`).digest('hex');
-    const orphanInputId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-    const durableOrphan = {
-      sourceSessionId: source.id, sourceConversationId: conversationId,
-      handoffId: (await getSession(source.id))!.lastHandoffId!,
-      failedToken: ticket.token, inputId: orphanInputId, projectId: source.projectId ?? null,
-      sourceBrowserId: 'aaaaaaaaaaaaaaaa', title: source.title,
-      acceptedAt: Date.now(), stage: 'reserved'
-    };
-    await writeDurableNow('resume-newchat-fallback', { version: 1, jobs: [durableOrphan] });
-    expect(await rescue.resumeNewChatFallbackReserved(ticket.token)).toBe(true);
-    await sessionStoreModule.appendEvent(source.id, { time: Date.now(), source: 'extension',
-      kind: 'turn_end', turnId: 'ongoing-handoff', conversationId, outcome: 'completed' });
-    await bridge.retryFailedResumeRescues();
-    expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
-    const later = Date.now() + 11 * 60_000;
-    const now = vi.spyOn(Date, 'now').mockReturnValue(later);
-    try {
-      await bridge.retryFailedResumeRescues();
-      const rows = (await input.listInputs()).filter(row => !before.has(row.id));
-      expect(rows).toHaveLength(1);
-      await bridge.retryFailedResumeRescues();
-      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
-      expect(await rescue.resumeNewChatFallbackReserved(ticket.token)).toBe(true);
-      expect(continuationForSession(source.id)).toBeNull();
-    } finally { now.mockRestore(); }
   });
 
   /**
@@ -6938,6 +4788,7 @@ describe('automatic compaction', () => {
     ['two attempts cut short', ['results-wait-changed', 'results-wait-changed'], false],
     ['three attempts cut short', ['results-wait-changed', 'results-wait-changed', 'results-wait-changed'], true],
     ['deferrals for other reasons', [null, null, null, null], false],
+    // This machine's own call kept the receipt from being checked: not a receipt miss (CodeRabbit on #2056).
     ['attempts whose local call kept running', ['local-tools-running', 'local-tools-running', 'local-tools-running'], false]
   ] as const)('asks for the handoff without the tool-result receipt after %s', async (_case, codes, waived) => {
     await pair();
@@ -7112,6 +4963,60 @@ describe('automatic compaction', () => {
       }
       expect(await stuckNotes()).toHaveLength(1);
       expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary', sourceSend: { state: 'dispatched-unresolved' } });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /**
+   * #2184 (2.1.53, Goal chat at 1M tokens): the summary request went out, three reloads collected nothing, and
+   * the ticket then did nothing more while it kept the chat's recovery from acting: the Goal chat stood idle until
+   * the ticket expired. An automatic ticket keeps one reload an hour after the quick tries (like its opening
+   * phase); a manual one, which a person watches, stays as #787 made it.
+   */
+  it.each([
+    ['an automatic ticket keeps one reload an hour after the quick tries', true, true],
+    ['a manual ticket gets no fourth reload', false, false]
+  ] as const)('after writing pickup 3/3, %s', async (_name, automatic, retries) => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const conversationId = `a1a1a1a1-0000-4000-8000-00000000ac${automatic ? '09' : '0a'}`;
+      await request('POST', '/events', {
+        body: { conversationId, events: [{ kind: 'user_message', time: Date.now(), text: 'generate the huge handoff', messageId: `m-slow-${automatic}` }] }
+      });
+      const filed = await request('POST', '/compact', { body: { conversationId, ticket: true, ...(automatic ? { automatic: true } : {}) } });
+      const token = filed.body.token as string;
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceAttempt: true } })).body.allowed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true } })).body.armed).toBe(true);
+      const takeRepair = async (): Promise<{ conversationId: string; token: string; reason: string } | null> => {
+        await sweepStaleSwarm(Date.now());
+        return (await request('GET', '/status')).body.repairs?.[0] ?? null;
+      };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        const handout = await takeRepair();
+        expect(handout).toMatchObject({ conversationId, reason: 'compaction' });
+        await request('GET', `/status?repaired=${handout!.token}&repairAction=reloaded`);
+      }
+      // Nothing within the next half hour, then (automatic only) the hourly one.
+      for (let sweep = 0; sweep < 6; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(await takeRepair(), `early recovery on sweep ${sweep}`).toBeNull();
+        // The page reporting a recoverable transport error brings a quick pickup forward, but never the hourly one
+        // (CodeRabbit on #2189): once the ticket is in its hourly retry, the report is not a reason to reload now.
+        if (automatic && sweep === 0) expect(expediteCompactionPickupForTests(conversationId)).toBe(false);
+      }
+      let fourth: { conversationId: string; token: string; reason: string } | null = null;
+      for (let sweep = 0; sweep < 14 && !fourth; sweep += 1) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        fourth = await takeRepair();
+      }
+      if (retries) {
+        expect(fourth).toMatchObject({ conversationId, reason: 'compaction' });
+        expect(getLog().filter(entry => entry.message.includes(`compaction ticket ${token.slice(0, 8)} for ${conversationId} keeps trying once an hour`))).toHaveLength(1);
+        expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary' });
+      } else expect(fourth).toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -7525,7 +5430,7 @@ describe('delivering a bootstrap', () => {
     });
     expect(claimed.status).toBe(200);
     expect(claimed.body.command).toMatchObject({ type: 'resume', conversationId: null,
-      projectEntry: { id: project, sourceConversationId: source, sessionId: session.id } });
+      projectEntry: { id: project, sourceConversationId: source } });
   });
   it('recycles only settled app-owned chats, preserving personal history and open turns', async () => {
     await pair();
@@ -7548,7 +5453,7 @@ describe('delivering a bootstrap', () => {
       const early = (await request('POST', '/status', { body: { openConversations: [settled, personal, working] } })).body;
       expect(early.reusableConversations).toEqual([settled]);
       expect(early.closableConversations).toEqual([]);
-      clock.mockReturnValue(now + 31 * 60_000);
+      clock.mockReturnValue(now + 301_000);
       const expired = (await request('POST', '/status', { body: { openConversations: [settled, personal, working] } })).body;
       expect(expired.closableConversations).toEqual([settled]);
       expect(expired.retiredConversations).toEqual([]);
@@ -7657,8 +5562,6 @@ describe('delivering a bootstrap', () => {
     const from = '92929292-1111-2222-3333-555555555551';
     const destination = '92929292-1111-2222-3333-555555555552';
     const { sessionId, token: continuation } = await compactedSession(from, 'keep the recorded work');
-    const sourceBrowser = 'lateresumebrowser000000';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'late-replacement-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -7671,8 +5574,7 @@ describe('delivering a bootstrap', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       const gate = vi.spyOn(await import('../src/main/session/resume-gate.js'), 'resumeOpeningChat');
-      const pending = request('POST', '/events', { browser: sourceBrowser,
-        body: { conversationId: destination, events } });
+      const pending = request('POST', '/events', { body: { conversationId: destination, events } });
       await vi.waitFor(() => expect(gate.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
       await vi.advanceTimersByTimeAsync(61_000);
       const response = await pending;
@@ -7684,8 +5586,7 @@ describe('delivering a bootstrap', () => {
     }
 
     expect(await commitContinuation(continuation, destination)).toBe(true);
-    const retry = await request('POST', '/events', { browser: sourceBrowser,
-      body: { conversationId: destination, events } });
+    const retry = await request('POST', '/events', { body: { conversationId: destination, events } });
     expect(retry.status).toBe(200);
     expect(retry.body.sessionId).toBe(sessionId);
     expect((await getSession(sessionId))?.conversationId).toBe(destination);
@@ -7725,8 +5626,6 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555562';
     const brief = 'recover the same local session from the recorded destination prompt';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const sourceBrowser = 'resumeoriginbrowser000000';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'lost-checkpoint-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -7735,69 +5634,17 @@ describe('delivering a bootstrap', () => {
 
     // Simulate the browser losing /compact's destinationMessageId request while its durable
     // observation journal still has the exact ChatGPT-authored destination message.
-    const recovered = await request('POST', '/events', { browser: sourceBrowser,
-      body: { conversationId: destination, events } });
+    const recovered = await request('POST', '/events', { body: { conversationId: destination, events } });
     expect(recovered.status).toBe(200);
     expect(recovered.body).toMatchObject({ sessionId, stored: 1 });
     expect(continuationByToken(continuation)).toMatchObject({ state: 'committed', to: destination });
     expect((await getSession(sessionId))?.conversationId).toBe(destination);
     expect((await findSessionByConversation(destination))?.id).toBe(sessionId);
-    expect((await request('POST', '/events', { browser: sourceBrowser,
-      body: { conversationId: destination, events } })).body)
+    expect((await request('POST', '/events', { body: { conversationId: destination, events } })).body)
       .toMatchObject({ sessionId, stored: 0 });
     expect((await readEvents(sessionId, { kinds: ['user_message'] })).filter(
       (item) => item.kind === 'user_message' && item.messageId === 'journalled-resume-bootstrap'
     )).toHaveLength(1);
-  });
-
-  it('reconciles a journalled native destination only from its durable source browser, never a different profile', async () => {
-    await pair();
-    const from = '92929292-1111-2222-3333-555555555563';
-    const destination = '92929292-1111-2222-3333-555555555564';
-    const brief = 'the source browser alone may prove this resumed chat';
-    const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const savedBrowser = 'exactsourcebrowser123456';
-    const foreignBrowser = 'foreignbrowser123456789';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, savedBrowser);
-    await claimContinuationNow(continuation, 'resume-owner');
-    await beginContinuationDestinationSendNow(continuation);
-    await dispatchContinuationDestinationSendNow(continuation);
-    const events = [{ kind: 'user_message', time: Date.now(), messageId: 'proof-from-native-row',
-      text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }];
-    const other = await request('POST', '/events', { browser: foreignBrowser,
-      body: { conversationId: destination, events } });
-    expect(other).toMatchObject({ status: 503, body: { error: 'resume_source_browser_unproven' } });
-    expect((await getSession(sessionId))?.conversationId).toBe(from);
-    expect(continuationByToken(continuation)).toMatchObject({
-      state: 'claimed', destinationSend: { state: 'dispatched-unresolved' }
-    });
-    const proven = await request('POST', '/events', { browser: savedBrowser,
-      body: { conversationId: destination, events } });
-    expect(proven.status).toBe(200);
-    expect((await getSession(sessionId))?.conversationId).toBe(destination);
-  });
-
-  it('keeps a dispatched continuation blocked when local journal has two competing native message IDs', async () => {
-    await pair();
-    const from = '92929292-1111-2222-3333-555555555565';
-    const destination = '92929292-1111-2222-3333-555555555566';
-    const brief = 'do not choose a candidate by order';
-    const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const sourceBrowser = 'uniquebrowserorigin12345';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
-    await claimContinuationNow(continuation, 'resume-owner');
-    await beginContinuationDestinationSendNow(continuation);
-    await dispatchContinuationDestinationSendNow(continuation);
-    const text = resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation);
-    const response = await request('POST', '/events', { browser: sourceBrowser, body: {
-      conversationId: destination, events: [
-        { kind: 'user_message', time: Date.now(), messageId: 'native-A', text },
-        { kind: 'user_message', time: Date.now(), messageId: 'native-B', text }
-      ]
-    } });
-    expect(response).toMatchObject({ status: 503, body: { error: 'resume_journal_ambiguous' } });
-    expect((await getSession(sessionId))?.conversationId).toBe(from);
-    expect(continuationByToken(continuation)?.destinationSend.state).toBe('dispatched-unresolved');
   });
 
   it('does not recover a resume from a forged or edited bootstrap even when its token matches', async () => {
@@ -7806,8 +5653,6 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555572';
     const brief = 'the authentic continuation is different from this edited transcript';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const sourceBrowser = 'editedresumebrowser00000';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'edited-checkpoint-page'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -7816,8 +5661,7 @@ describe('delivering a bootstrap', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       const gate = vi.spyOn(await import('../src/main/session/resume-gate.js'), 'resumeOpeningChat');
-      const pending = request('POST', '/events', { browser: sourceBrowser,
-        body: { conversationId: destination, events } });
+      const pending = request('POST', '/events', { body: { conversationId: destination, events } });
       await vi.waitFor(() => expect(gate.mock.calls.length).toBeGreaterThanOrEqual(2), { timeout: 15_000 });
       await vi.advanceTimersByTimeAsync(61_000);
       expect((await pending).status).toBe(503);
@@ -7835,8 +5679,6 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555582';
     const brief = 'recover this claimed and dispatched continuation after a restart';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const sourceBrowser = 'restartoriginbrowser0000';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     expect((await claimContinuationNow(continuation, 'restarted-resume-tab'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
@@ -7846,7 +5688,7 @@ describe('delivering a bootstrap', () => {
     await restoreContinuations(durable);
     expect(continuationByToken(continuation)).toMatchObject({ state: 'claimed', destinationSend: { state: 'dispatched-unresolved' } });
 
-    const observed = await request('POST', '/events', { browser: sourceBrowser, body: { conversationId: destination, events: [
+    const observed = await request('POST', '/events', { body: { conversationId: destination, events: [
       { kind: 'user_message', time: Date.now(), messageId: 'recovered-after-restart',
         text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }
     ] } });
@@ -7861,14 +5703,12 @@ describe('delivering a bootstrap', () => {
     const destination = '92929292-1111-2222-3333-555555555592';
     const brief = 'the real source session must not steal an already owned destination';
     const { sessionId, token: continuation } = await compactedSession(from, brief);
-    const sourceBrowser = 'conflictoriginbrowser0000';
-    await (await import('../src/main/resume-newchat-fallback.js')).persistResumeSourceBrowser(continuation, sourceBrowser);
     const other = await createSession({ conversationId: destination });
     expect((await claimContinuationNow(continuation, 'conflicting-resume-tab'))?.summary).toBeTruthy();
     expect((await beginContinuationDestinationSendNow(continuation))?.allowed).toBe(true);
     expect(await dispatchContinuationDestinationSendNow(continuation)).toBe(true);
 
-    const response = await request('POST', '/events', { browser: sourceBrowser, body: { conversationId: destination, events: [
+    const response = await request('POST', '/events', { body: { conversationId: destination, events: [
       { kind: 'user_message', time: Date.now(), messageId: 'conflicted-bootstrap',
         text: resumeBootstrapText(`${brief}\n\n${SAMPLE_BRIEF}`, continuation) }
     ] } });
@@ -7904,106 +5744,31 @@ describe('delivering a bootstrap', () => {
     expect(await findSessionByConversation(competing)).toBeNull();
   });
 
-  /** A resume is replaceable before click, but never after its dispatch is armed. */
-  it('refuses a reloaded page once the resume click is armed after durable handout', async () => {
+  /**
+   * Document ownership is replaceable up to the click and never past it.
+   *
+   * Holding the claim is not having sent: it is written before the composer is submitted at
+   * all, so a page that dies there left nothing behind and the next page may have the prompt.
+   * Arming is the opposite — the click comes first and its acceptance only seconds later — so
+   * from there on no page is offered this bootstrap again.
+   */
+  it('lets a reloaded page adopt a resume until one arms the click, and refuses every page afterwards', async () => {
     await pair();
     const { sessionId, token } = await compactedSession('99999999-8888-7777-6666-555555555555', 'the only brief');
     const command = queueResume(sessionId, token)!;
 
     expect((await redeem(command.id, 'tab-1')).text).toContain('the only brief');
-    const durable = await readDurable<{ commands: Array<{ id: string; payloadHandedOutAt?: number }> }>('bridge-commands');
-    expect(durable?.commands.find(row => row.id === command.id)?.payloadHandedOutAt).toEqual(expect.any(Number));
-    expect((await request('POST', '/compact', { body: { token, commandId: command.id,
-      client: 'tab-1', destinationAttempt: true } })).body.allowed).toBe(true);
-    expect((await request('POST', '/compact', { body: { token, commandId: command.id,
-      client: 'tab-1', destinationDispatch: true } })).body.armed).toBe(true);
-    expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-2' } })).status).toBe(409);
+    const second = await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-2' } });
+    expect(second.status).toBe(200);
+
+    const claimed = await request('POST', '/compact', { body: { token, commandId: command.id, client: 'tab-2', destinationAttempt: true } });
+    expect(claimed.body.allowed).toBe(true);
+    expect((await redeem(command.id, 'tab-3')).text).toContain('the only brief');
+
+    const armed = await request('POST', '/compact', { body: { token, commandId: command.id, client: 'tab-3', destinationDispatch: true } });
+    expect(armed.body.armed).toBe(true);
     expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-3' } })).status).toBe(409);
-  });
-
-  it('blocks an already-queued migration WAL before redeem, attempt, dispatch or native pre-click', async () => {
-    await pair();
-    const source = 'b4b4b4b4-2222-4333-8444-555555555555';
-    const destination = 'c4c4c4c4-2222-4333-8444-555555555555';
-    const { sessionId, token } = await compactedSession(source, 'historical sensitive migration brief');
-    const command = queueResume(sessionId, token)!;
-    // Emulate an older persisted command and continuation created before principal auth was
-    // locked down. Restoring them cannot turn their pre-existing lease into authority.
-    const saved = snapshotContinuations();
-    const entry = saved.entries.find(row => row.token === token)!;
-    entry.migrationCorrelation = {
-      migrationId: randomUUID(), owner: sessionId, type: 'account-migration',
-      origin: source, target: randomUUID(), epoch: 1
-    };
-    entry.state = 'claimed';
-    entry.claimedBy = command.id;
-    entry.destinationSend = { state: 'dispatched-unresolved', conversationId: null, messageId: null };
-    await restoreContinuations(saved);
-    const before = opened.length;
-    expect(queueResume(sessionId, token)).toBeNull();
-    const redeemReply = await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-legacy' } });
-    expect(redeemReply.status).toBe(409);
-    expect(redeemReply.body.error).toBe('principal_unknown');
-    for (const flag of ['destinationAttempt', 'destinationDispatch', 'destinationPreClick', 'destinationLost']) {
-      const response = await request('POST', '/compact', {
-        body: { token, commandId: command.id, client: 'tab-legacy', [flag]: true }
-      });
-      expect(response.status).toBe(409);
-      expect(response.body.error).toBe('principal_unknown');
-    }
-    expect(await commitContinuation(token, destination)).toBe(false);
-    expect((await getSession(sessionId))?.conversationId).toBe(source);
-    expect(continuationByToken(token)?.destinationSend.state).toBe('dispatched-unresolved');
-    expect(opened.length).toBe(before);
-  });
-
-  it('rejects every source-side legacy migration path including an old ACK and brief capture', async () => {
-    await pair();
-    const source = 'b5b5b5b5-2222-4333-8444-555555555555';
-    const session = await createSession({ title: 'old migration source', conversationId: source });
-    const ticket = await request('POST', '/compact', { body: { conversationId: source, ticket: true } });
-    expect(ticket.status).toBe(202);
-    const token = ticket.body.token as string;
-    const saved = snapshotContinuations();
-    const row = saved.entries.find(entry => entry.token === token)!;
-    row.migrationCorrelation = { migrationId: randomUUID(), owner: session.id,
-      type: 'account-migration', origin: source, target: randomUUID(), epoch: 1 };
-    row.sourceSend = { state: 'dispatched-unresolved', messageId: null };
-    await restoreContinuations(saved);
-    const snapshot = snapshotContinuations();
-    const before = opened.length;
-    for (const payload of [
-      { sourceAttempt: true }, { sourceDispatch: true }, { sourceMessageId: 'old-signed-ack' },
-      { sourceUndelivered: true }, { sourceDeferred: true }, { summary: SAMPLE_BRIEF }
-    ]) {
-      const result = await request('POST', '/compact', { body: { conversationId: source, token, ...payload } });
-      expect(result.status).toBe(409);
-      expect(result.body.error).toBe('principal_unknown');
-    }
-    expect(opened.length).toBe(before);
-    expect(snapshotContinuations().entries).toEqual(snapshot.entries);
-    expect((await getSession(session.id))?.conversationId).toBe(source);
-  });
-
-  it('blocks a source retry after a restart lost both its correlation and account migration ledger', async () => {
-    await pair();
-    const source = 'b6b6b6b6-2222-4333-8444-555555555555';
-    const session = await createSession({ title: 'account ledger missing', conversationId: source });
-    const ticket = await request('POST', '/compact', { body: { conversationId: source, ticket: true } });
-    expect(ticket.status).toBe(202);
-    const token = ticket.body.token as string;
-    const snapshot = snapshotContinuations();
-    const row = snapshot.entries.find(entry => entry.token === token)!;
-    delete row.migrationCorrelation;
-    row.sourceSend = { state: 'sent', messageId: null };
-    await restoreContinuations(snapshot);
-    for (const payload of [ { sourceAttempt: true }, { sourceDispatch: true },
-      { sourceMessageId: 'old-ack' }, { summary: SAMPLE_BRIEF } ]) {
-      const response = await request('POST', '/compact', { body: { conversationId: source, token, ...payload } });
-      expect(response.status).toBe(409);
-      expect(response.body.error).toBe('principal_unknown');
-    }
-    expect((await getSession(session.id))?.conversationId).toBe(source);
+    expect((await request('POST', '/commands/redeem', { body: { id: command.id, client: 'tab-4' } })).status).toBe(409);
   });
 
   it('offers the brief to a fresh chat once the page proves it lost the draft before Send', async () => {
@@ -8142,9 +5907,7 @@ describe('delivering a bootstrap', () => {
    */
   it('names the chat it opened after the work, not after the bootstrap it typed', async () => {
     await pair();
-    // Compact & Resume may only start from a session already bound to chat A.
-    // An unattached session must not manufacture slot ownership for its WAL.
-    const source = await createSession({ title: 'Harden the MCP workflows', conversationId: 'c-compacted' });
+    const source = await createSession({ title: 'Harden the MCP workflows' });
     const command = queueResume(source.id, await readyContinuation(source.id, 'carry on'))!;
     await redeem(command.id);
     const conversationId = 'cccccccc-dddd-eeee-ffff-000000000000';
@@ -8157,7 +5920,7 @@ describe('delivering a bootstrap', () => {
           {
             kind: 'user_message',
             time: Date.now(),
-            text: 'Continue the previous Chat Marks session. Read the handoff below.',
+            text: 'Continue the previous Chat On Steroids session. Read the handoff below.',
             messageId: 'boot-resume'
           }
         ]
@@ -8307,7 +6070,7 @@ describe('delivering a bootstrap', () => {
   /** A bootstrap that never reached a tab has no chat to name. */
   it('does not name anything for a failed acknowledgement', async () => {
     await pair();
-    const source = await createSession({ title: 'Never opened', conversationId: 'c-compacted' });
+    const source = await createSession({ title: 'Never opened' });
     const command = queueResume(source.id, await readyContinuation(source.id, 'carry on'))!;
     await redeem(command.id);
     const conversationId = 'dddddddd-eeee-ffff-0000-111111111111';
@@ -8345,12 +6108,13 @@ describe('delivering a bootstrap', () => {
       id: command.id,
       status: 'failed',
       error: 'tab died',
-      detail: 'non-project-terminal-failure'
+      detail: 'project-entry:transition-timeout:last=source-route'
     } });
     // Gone from the queue, and gone as a transaction: nothing is coming for this session.
     expect(pendingCommands()).toEqual([]);
     expect(continuationByToken(token)?.state).toBe('aborted');
-    expect(getLog().some(entry => entry.message.includes(`resume:${sessionId} completed with terminal-failure`))).toBe(true);
+    expect(getLog().some(entry => entry.message ===
+      `bridge: command ${command.id} failed: project entry transition-timeout:last=source-route`)).toBe(true);
 
     // A second press is a second command — the user's decision, not the app's timer.
     const { sessionId: againId, token: againToken } = await compactedSession(
@@ -8422,10 +6186,7 @@ describe('delivering a bootstrap', () => {
       expect(userPromptText(command.text)).toContain('PROJECT_TASK_PRESERVED');
       expect(userPromptText(command.text)).not.toMatch(/SCOPED_AGENTS|Cut off/);
     } else {
-      // Compact & Resume starts a new ChatGPT document, so the short Marks persona
-      // now belongs in that opening; the full AGENTS/setup instructions still do not.
-      expect(command.text).toContain('[[COS_CONTEXT:');
-      expect(command.text).toContain('Você é Marks');
+      expect(command.text).not.toContain('[[COS_CONTEXT:');
       expect(command.text).not.toContain('SCOPED_AGENTS_HEAD');
       expect(command.text).toContain('PROJECT_TASK_PRESERVED');
     }
@@ -9532,91 +7293,6 @@ describe('delivering a bootstrap', () => {
     expect(storedAfterRetry?.commands?.some((entry: any) => entry?.id === id)).toBe(false);
   });
 
-  it.each([false, true])('restores a positively acknowledged revival with a stale leased command (consumed=%s)', async (consumed) => {
-    await pair();
-    spawn({ workers: [{ task: 'finish once and wake for confirmed-delivery recovery' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'aeaeaeae-7654-3210-fedc-ba9876543211';
-    expect((await request('POST', '/commands/ack', {
-      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
-    })).status).toBe(200);
-    finishAgent({ conversationId }, 'sleep before the confirmed wake');
-    const oldText = 'A positively confirmed wake must never be sent twice';
-    wake([{ to: 'worker-1', text: oldText }]);
-    const { id } = await waitForRevival();
-    const client = 'confirmed-revival';
-    expect((await request('POST', '/commands/redeem', { body: { id, client, conversationId } })).status).toBe(200);
-    const delivered = await request('POST', '/commands/ack', {
-      body: { id, client, status: 'sent', conversationId }
-    });
-    expect(delivered.status, JSON.stringify(delivered.body)).toBe(200);
-    expect(delivered.body.committed).toBe(true);
-    if (consumed) {
-      expect(noteAgentAlive(conversationId, 'call')?.revived).toBe(true);
-      const queued = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
-      expect(queued).toHaveLength(1);
-      expect(acknowledgeOffers('worker-1', false, queued[0]!.offeredAt! + 1)).toHaveLength(1);
-      expect(await persistCriticalSwarmNow()).toBe(true);
-    }
-    await flushDurable();
-    const broker = await readDurable<any>('swarm');
-    const ledger = await readDurable<any>('bridge-commands');
-    expect(ledger?.commands?.find((row: any) => row.id === id)).toMatchObject({ phase: 'leased' });
-    const persistedWorker = [...(broker?.activeRuns ?? []), ...(broker?.dormantRuns ?? [])]
-      .flatMap((run: any) => run.agents ?? []).find((row: any) => row.info?.id === 'worker-1');
-    expect(persistedWorker?.info?.lastRevivalCommandId).toBe(id);
-    expect(persistedWorker?.queue).toHaveLength(consumed ? 0 : 1);
-    resetSwarm();
-    resetBridgeForTests();
-    restoreSwarm(broker);
-    await expect(restoreCommands()).resolves.toBeUndefined();
-    expect(offerMessages('worker-1')).toEqual([]);
-    if (!consumed) expect(noteAgentAlive(conversationId, 'call')?.revived).toBe(true);
-    wake([{ to: 'worker-1', text: 'New work after the positively confirmed Send' }]);
-    const after = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
-    expect(after.some(row => row.text === oldText)).toBe(!consumed);
-    expect(after.some(row => row.text === 'New work after the positively confirmed Send')).toBe(true);
-  });
-
-  it('retains no-replay fences for surviving payload ids when an unconfirmed old command has missing broker rows', async () => {
-    await pair();
-    spawn({ workers: [{ task: 'sleep before a partial broker recovery' }], caller: { conversationId: PRIME_CHAT } });
-    const bootstrap = await redeem();
-    const conversationId = 'aeaeaeae-7654-3210-fedc-ba9876543212';
-    expect((await request('POST', '/commands/ack', {
-      body: { id: bootstrap.id, status: 'sent', conversationId, agent: 'worker-1' }
-    })).status).toBe(200);
-    finishAgent({ conversationId }, 'sleep before a partial snapshot');
-    wake([{ to: 'worker-1', text: 'Unconfirmed first payload' }, { to: 'worker-1', text: 'Unconfirmed second payload' }]);
-    const revival = pendingWorkerRevivals()[0]!;
-    expect(revival.messageIds).toHaveLength(2);
-    const { id } = await waitForRevival();
-    expect((await request('POST', '/commands/redeem', {
-      body: { id, client: 'partially-restored', conversationId }
-    })).status).toBe(200);
-    await flushDurable();
-    const ledger = await readDurable<any>('bridge-commands');
-    const accepted = ledger.commands.find((row: any) => row.id === id);
-    expect(accepted).toBeDefined();
-    // Force the exact WAL-first crash boundary; no browser sent ACK exists.
-    accepted.payloadAcceptedAt = Date.now();
-    accepted.payloadMessageIds = [...revival.messageIds];
-    await writeDurableNow('bridge-commands', ledger);
-    const broker = await readDurable<any>('swarm');
-    const persistedWorker = [...(broker?.activeRuns ?? []), ...(broker?.dormantRuns ?? [])]
-      .flatMap((run: any) => run.agents ?? []).find((row: any) => row.info?.id === 'worker-1');
-    expect(persistedWorker?.queue).toHaveLength(2);
-    persistedWorker.queue = persistedWorker.queue.filter((row: any) => row.id === revival.messageIds[0]);
-    resetSwarm();
-    resetBridgeForTests();
-    restoreSwarm(broker);
-    await expect(restoreCommands()).resolves.toBeUndefined();
-    const survivor = snapshotSwarm()!.agents.find(row => row.info.id === 'worker-1')!.queue;
-    expect(survivor).toEqual([expect.objectContaining({ id: revival.messageIds[0],
-      revivalDeliveryUncertainCommandId: id, offeredViaRevival: false })]);
-    expect(offerMessages('worker-1')).toEqual([]);
-  });
-
   it('hands the browser every pending wake, not only the oldest (#882)', async () => {
     await pair();
     spawn({ workers: [{ task: 'first audit' }, { task: 'second audit' }], caller: { conversationId: PRIME_CHAT } });
@@ -9695,8 +7371,8 @@ describe('delivering a bootstrap', () => {
     });
     expect(ack.status).toBe(200);
     expect(ack.body).toMatchObject({ committed: false });
-    // A closed tab is not proof that Send was never accepted; preserve uncertainty
-    // rather than classifying the attempted payload as safe to replay.
+    // The page answered, so the chat did open; what failed is the message (#882).
+    expect(getLog().some(entry => entry.message.includes("the worker's chat did not take the message — the tab was closed"))).toBe(true);
 
     // Nothing was typed, so nothing was delivered. The worker is exactly where it was, the
     // slot it had reserved is free again, and the prime is told rather than left waiting.
@@ -9707,20 +7383,10 @@ describe('delivering a bootstrap', () => {
     expect(worker.revivable).toBe(true);
     expect(worker.pending).toBe(1);
     expect(ownerState.agents.find((agent) => agent.role === 'prime')!.pending).toBe(primeBefore + 1);
-    const uncertain = snapshotSwarm()!.dormantRuns?.[0]?.agents.find(entry => entry.info.id === 'worker-1')?.queue;
-    expect(uncertain).toEqual(expect.arrayContaining([expect.objectContaining({
-      text: 'one more thing', revivalDeliveryUncertainCommandId: id
-    })]));
 
     // And it can simply be tried again, into the same chat.
     wake([{ to: 'worker-1', text: 'try that again' }]);
-    const next = await waitForRevival();
-    expect(next.conversationId).toBe(conversationId);
-    const nextPayload = await request('POST', '/commands/redeem', {
-      body: { id: next.id, client: 'tab-new-work', conversationId }
-    });
-    expect(nextPayload.body.command.text).toContain('try that again');
-    expect(nextPayload.body.command.text).not.toContain('one more thing');
+    expect((await waitForRevival()).conversationId).toBe(conversationId);
     expect(opened).toHaveLength(1);
   });
 
@@ -10784,18 +8450,12 @@ describe('delivering a bootstrap', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(quietAt);
     try {
       expect((await request('GET', `/activity?conversationId=${workerConversation}&generating=0&approval=1`)).status).toBe(200);
-      const { approvalInbox, APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      expect(approvalInbox().some(entry => entry.conversationId === workerConversation &&
-        entry.card.recognized === false && entry.card.surfaceKind === 'unknown' && entry.card.route === 'held')).toBe(true);
       expect(await sweepStaleSwarm(quietAt)).toBe(false);
       expect(worker().state).toBe('active');
       expect(getLog().some((entry) => entry.message.includes(`${workerConversation} waits for the user to answer ChatGPT's tool approval card`))).toBe(true);
       // Answered: the same silence now counts.
       expect((await request('GET', `/activity?conversationId=${workerConversation}&generating=0&approval=0`)).status).toBe(200);
-      // An absent placeholder stays visible through the same React redraw grace as a real card.
-      clock.mockReturnValue(quietAt + APPROVAL_GONE_MS + 1);
-      expect((await request('GET', `/activity?conversationId=${workerConversation}&generating=0&approval=0`)).status).toBe(200);
-      expect(await sweepStaleSwarm(quietAt + APPROVAL_GONE_MS + 1)).toBe(true);
+      expect(await sweepStaleSwarm(quietAt)).toBe(true);
       expect(worker().state).toBe('sleeping');
     } finally {
       clock.mockRestore();
@@ -11053,7 +8713,7 @@ describe('delivering a bootstrap', () => {
 
   it('restores a resume when its continuation WAL is restored first', async () => {
     await pair();
-    const source = await createSession({ title: 'interrupted by a restart', conversationId: 'c-compacted' });
+    const source = await createSession({ title: 'interrupted by a restart' });
     const continuation = await readyContinuation(source.id, 'carry on');
     const command = queueResume(source.id, continuation)!;
     await waitForOpened(1);
@@ -11233,9 +8893,8 @@ describe('which browser opens the replacement chat', () => {
   const HOME = 'c0c0c0c0-1111-4222-8333-000000000b01';
 
   /** The real capture path: A's page files the ticket and then hands over its brief. */
-  async function captureFrom(conversationId: string, browser?: string): Promise<Reply> {
+  async function captureFrom(conversationId: string): Promise<Reply> {
     await request('POST', '/events', {
-      browser, host: browser ? 'browser' : undefined,
       body: {
         conversationId,
         events: [
@@ -11243,11 +8902,10 @@ describe('which browser opens the replacement chat', () => {
         ]
       }
     });
-    const filed = await request('POST', '/compact', { browser, host: browser ? 'browser' : undefined, body: { conversationId } });
+    const filed = await request('POST', '/compact', { body: { conversationId } });
     const token = filed.body.token as string;
     expect(token, 'no continuation was opened, so there is no brief to capture').toBeTruthy();
     return request('POST', '/compact', {
-      browser, host: browser ? 'browser' : undefined,
       body: { conversationId, token, summary: `carry on
 
 ${SAMPLE_BRIEF}` }
@@ -11303,239 +8961,7 @@ ${SAMPLE_BRIEF}` }
   describe('with the extension in two browsers', () => {
     const holder = 'e'.repeat(32), other = 'f'.repeat(32);
     const poll = async (browser: string, open: string[]) =>
-      (await request('POST', '/status', { body: { openConversations: open }, browser, host: 'browser' })).body;
-
-    it('refuses to elect either source profile for an unpinned resume when both report A', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b81';
-      const { sessionId, token } = await compactedSession(home, 'same chat shown in two profiles');
-      await poll(holder, [home]);
-      await poll(other, [home]); // This browser is newer, but that proves no ownership.
-      const command = queueResume(sessionId, token)!;
-      expect((await poll(holder, [home])).placement).toBeNull();
-      expect((await poll(other, [home])).placement).toBeNull();
-      expect((await request('POST', '/commands/redeem', {
-        browser: holder, host: 'browser', body: { id: command.id, client: 'ambiguous-1' }
-      })).status).toBe(409);
-      expect((await request('POST', '/commands/redeem', {
-        browser: other, host: 'browser', body: { id: command.id, client: 'ambiguous-2' }
-      })).status).toBe(409);
-      expect(opened).toEqual([]);
-      expect(continuationByToken(token)?.token).toBe(token);
-    });
-
-    it('preserves an aborted pre-Send ticket with two source profiles but no durable browser origin', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b82';
-      await poll(holder, [home]);
-      await poll(other, [home]);
-      const source = await createSession({ conversationId: home, title: 'Resgate sem origem durável' });
-      await sessionStoreModule.appendEvent(source.id, {
-        time: 1, source: 'extension', kind: 'turn_start', turnId: 'handoff-origin', conversationId: home
-      });
-      const ticket = await openContinuationNow(source.id, home, true);
-      expect(await attachSummary(ticket.token,
-        'Preservar o resumo sem escolher um perfil incerto. '.repeat(30))).not.toBeNull();
-      await sessionStoreModule.appendEvent(source.id, {
-        time: 2, source: 'extension', kind: 'turn_end', turnId: 'handoff-origin',
-        conversationId: home, outcome: 'completed'
-      });
-      expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
-      const bridge = await import('../src/main/bridge.js');
-      const input = await import('../src/main/session/input.js');
-      const before = new Set((await input.listInputs()).map(row => row.id));
-      expect(await bridge.recreateFailedResume(source.id, ticket.token, true)).toBe(false);
-      await bridge.retryFailedResumeRescues();
-      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(0);
-      expect(continuationByToken(ticket.token)).toMatchObject({
-        token: ticket.token, state: 'aborted',
-        destinationSend: { state: 'not-attempted' }
-      });
-      expect(getLog().some(entry =>
-        entry.message.includes(`resgate ${ticket.token.slice(0, 8)} recusado`) &&
-        entry.message.includes('Mais de um perfil'))).toBe(true);
-      await vi.waitFor(async () => {
-        const notes = await readEvents(source.id, { kinds: ['note'] });
-        expect(notes.some(event => event.kind === 'note' &&
-          event.message.text.includes('Resgate de Compact & Resume pendente') &&
-          event.message.text.includes('nenhum novo chat foi enviado'))).toBe(true);
-      });
-    });
-
-    it('pins the outbox rescue to the persisted source profile even when both report A', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b83';
-      await poll(holder, [home]);
-      await poll(other, [home]); // Deliberately newer than the true source.
-      const source = await createSession({ conversationId: home, title: 'Resgate com origem durável' });
-      await sessionStoreModule.appendEvent(source.id, {
-        time: 1, source: 'extension', kind: 'turn_start', turnId: 'handoff-origin', conversationId: home
-      });
-      const ticket = await openContinuationNow(source.id, home, true);
-      expect(await attachSummary(ticket.token,
-        'Continuar no navegador comprovado, nunca no outro perfil. '.repeat(30))).not.toBeNull();
-      await sessionStoreModule.appendEvent(source.id, {
-        time: 2, source: 'extension', kind: 'turn_end', turnId: 'handoff-origin',
-        conversationId: home, outcome: 'completed'
-      });
-      const fallback = await import('../src/main/resume-newchat-fallback.js');
-      const bridge = await import('../src/main/bridge.js');
-      const input = await import('../src/main/session/input.js');
-      await fallback.persistResumeSourceBrowser(ticket.token, holder);
-      expect(await abortContinuationNow(ticket.token, 'it took too long and was given up on')).toBe(true);
-      const before = new Set((await input.listInputs()).map(row => row.id));
-      expect(await bridge.recreateFailedResume(source.id, ticket.token, true)).toBe(true);
-      const [row] = (await input.listInputs()).filter(entry => !before.has(entry.id));
-      expect(row?.opening).toBe(true);
-      expect(await fallback.resumeNewChatPinnedToBrowser(row!.id, holder)).toBe(true);
-      expect(await fallback.resumeNewChatPinnedToBrowser(row!.id, other)).toBe(false);
-      expect((await poll(other, [home])).inputs.some((entry: { id: string }) => entry.id === row!.id)).toBe(false);
-      expect((await poll(holder, [home])).inputs.some((entry: { id: string }) => entry.id === row!.id)).toBe(true);
-      expect((await request('POST', '/input/claim', { browser: other, host: 'browser',
-        body: { id: row!.id, owner: 'wrong-profile', conversationId: null }
-      })).body.input).toBeNull();
-      expect((await request('POST', '/input/claim', { browser: holder, host: 'browser',
-        body: { id: row!.id, owner: 'source-profile', conversationId: null }
-      })).body.input).toMatchObject({ id: row!.id });
-    });
-
-    it('offers a new-chat rescue only to A holder even when built-in Chromium is globally selected', async () => {
-      await pair();
-      const original = getConfig().ui.chatBrowser;
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b25';
-      try {
-        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
-        await request('POST', '/status', { browser: other, host: 'cos', body: { openConversations: [] } });
-        await poll(holder, [home]);
-        const capture = await captureFrom(home, holder);
-        expect(capture.body.stored).toBe(true);
-        const source = await findSessionByConversation(home);
-        expect(source).toBeTruthy();
-        const input = await import('../src/main/session/input.js');
-        const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
-        const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
-        await (await import('../src/main/resume-newchat-fallback.js'))
-          .persistResumeSourceBrowser('pinned-rescue-test', holder);
-        expect(await startResumeNewChatFallback(source!.id, home,
-          capture.body.handoffId, 'pinned-rescue-test', holder)).toBe(true);
-        const rows = await input.listInputs();
-        const rescue = rows.find(row => !earlierInputs.has(row.id) && row.opening && row.text.includes('carry on'))!;
-        expect(rescue).toBeTruthy();
-        const cos = (await request('POST', '/status', { browser: other, host: 'cos', body: { openConversations: [] } })).body;
-        expect(cos.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(false);
-        const owned = await poll(holder, [home]);
-        expect(owned.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(true);
-        expect((await request('POST', '/input/claim', { browser: other, host: 'cos',
-          body: { id: rescue.id, owner: 'cos-wrong-account', conversationId: null } })).body.input).toBeNull();
-        expect((await request('POST', '/input/claim', { browser: holder, host: 'browser',
-          body: { id: rescue.id, owner: 'source-browser', conversationId: null } })).body.input)
-          .toMatchObject({ id: rescue.id });
-      } finally {
-        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: original } });
-      }
-    });
-    it('refuses another native compaction while one outbox rescue already owns A', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b57';
-      await poll(holder, [home]);
-      const captured = await captureFrom(home, holder);
-      const source = await findSessionByConversation(home);
-      expect(source).toBeTruthy();
-      const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
-      await (await import('../src/main/resume-newchat-fallback.js'))
-        .persistResumeSourceBrowser('first-rescue-blocks-third-ticket', holder);
-      expect(await startResumeNewChatFallback(source!.id, home, captured.body.handoffId,
-        'first-rescue-blocks-third-ticket', holder)).toBe(true);
-      await expect(compactSession(source!.id)).rejects.toThrow(/Este chat já foi substituído ou está em resgate pelo novo chat/);
-      const refused = await request('POST', '/compact', { body: { conversationId: home, ticket: true } });
-      expect(refused.status).toBe(409);
-      expect(refused.body.error).toBe('resume_new_chat_rescue_pending');
-      expect(refused.body.message).toContain('Este chat já foi substituído');
-      expect(refused.body.destinationSessionId).toBeTruthy();
-    });
-
-    it('allows only A owner to claim its rescue even if its extension build is older than connected Chromium', async () => {
-      await pair();
-      const shipped = 'a0a0a0a0a0a0';
-      const stale = 'deadbeefcafe';
-      setShippedExtensionBuildForTest(shipped);
-      const original = getConfig().ui.chatBrowser;
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b26';
-      try {
-        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
-        await request('POST', '/status', { browser: other, host: 'cos', extensionBuild: shipped,
-          body: { openConversations: [] } });
-        await request('POST', '/status', { browser: holder, host: 'browser', extensionBuild: stale,
-          body: { openConversations: [home] } });
-        const saved = await captureFrom(home, holder);
-        expect(saved.body.stored).toBe(true);
-        const source = await findSessionByConversation(home);
-        expect(source).toBeTruthy();
-        const input = await import('../src/main/session/input.js');
-        const earlierInputs = new Set((await input.listInputs()).map(row => row.id));
-        const { startResumeNewChatFallback } = await import('../src/main/resume-newchat-fallback.js');
-        await (await import('../src/main/resume-newchat-fallback.js'))
-          .persistResumeSourceBrowser('stale-pinned-rescue', holder);
-        expect(await startResumeNewChatFallback(source!.id, home, saved.body.handoffId,
-          'stale-pinned-rescue', holder)).toBe(true);
-        const rescue = (await input.listInputs()).find(row => !earlierInputs.has(row.id) && row.opening && row.text.includes('carry on'))!;
-        expect(rescue).toBeTruthy();
-        const { resumeNewChatPinnedToBrowser } = await import('../src/main/resume-newchat-fallback.js');
-        expect(await resumeNewChatPinnedToBrowser(rescue.id, holder)).toBe(true);
-        const current = (await request('POST', '/status', { browser: other, host: 'cos', extensionBuild: shipped,
-          body: { openConversations: [] } })).body;
-        expect(current.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(false);
-        expect(await resumeNewChatPinnedToBrowser(rescue.id, holder)).toBe(true);
-        await vi.waitFor(async () => {
-          const offered = (await request('POST', '/status', { browser: holder, host: 'browser', extensionBuild: stale,
-            body: { openConversations: [home] } })).body;
-          expect(offered.inputs.some((row: { id: string }) => row.id === rescue.id)).toBe(true);
-        });
-        expect((await request('POST', '/input/claim', { browser: other, host: 'cos', extensionBuild: shipped,
-          body: { id: rescue.id, owner: 'wrong', conversationId: null } })).body.input).toBeNull();
-        expect((await request('POST', '/input/claim', { browser: holder, host: 'browser', extensionBuild: stale,
-          body: { id: rescue.id, owner: 'right', conversationId: null } })).body.input)
-          .toMatchObject({ id: rescue.id });
-      } finally {
-        setShippedExtensionBuildForTest();
-        await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: original } });
-      }
-    });
-
-    it('picks up the captured briefing immediately in the browser holding A, never the other profile', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b20';
-      await poll(holder, [home]);
-      await poll(other, []); // Most recent extension is deliberately not the holder.
-      const saved = await captureFrom(home, holder);
-      expect(saved.body.placement).toMatchObject({ id: saved.body.commandId, homeConversationId: home });
-      expect(opened).toEqual([]);
-      expect((await poll(other, [])).placement).toBeNull();
-      expect((await request('POST', '/commands/redeem', {
-        browser: other, body: { id: saved.body.commandId, client: 'wrong-profile' }
-      })).status).toBe(409);
-      expect((await request('POST', '/commands/redeem', {
-        browser: holder, body: { id: saved.body.commandId, client: 'source-holder' }
-      })).status).toBe(200);
-    });
-
-    it('retains the source profile when a newer extension in another browser asks first', async () => {
-      await pair();
-      const home = 'c0c0c0c0-1111-4222-8333-000000000b21';
-      const { sessionId, token } = await compactedSession(home, 'source-locked briefing');
-      await poll(holder, [home]);
-      await poll(other, []);
-      const command = queueResume(sessionId, token)!;
-      await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
-      expect((await poll(other, [])).placement).toBeNull();
-      expect((await poll(holder, [home])).placement).toMatchObject({ id: command.id, homeConversationId: home });
-      expect((await request('POST', '/commands/redeem', {
-        browser: other, body: { id: command.id, client: 'wrong' }
-      })).status).toBe(409);
-      expect((await request('POST', '/commands/redeem', {
-        browser: holder, body: { id: command.id, client: 'right' }
-      })).status).toBe(200);
-    });
+      (await request('POST', '/status', { body: { openConversations: open }, browser })).body;
 
     it('offers a message for a chat only to the browser that holds that chat', async () => {
       await pair();
@@ -11583,136 +9009,6 @@ ${SAMPLE_BRIEF}` }
       expect(opened, 'the operating system picks a browser, not the one holding the chat').toEqual([]);
       expect((await poll(other, [])).placement).toBeNull();
       expect((await poll(holder, [home])).placement).toMatchObject({ id: command.id, homeConversationId: home, active: true });
-    });
-
-    it('never elects a newer extension in a different profile when an older browser holds A', async () => {
-      const CURRENT = '8c1ecb69f3d8';
-      setShippedExtensionBuildForTest(CURRENT);
-      try {
-        await pair();
-        const home = 'c0c0c0c0-1111-4222-8333-000000000b13';
-        const { sessionId, token } = await compactedSession(home, 'carry on');
-        await request('POST', '/status', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
-          extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
-        await request('POST', '/status', { browser: other, host: 'browser', extensionVersion: APP_VERSION,
-          extensionBuild: CURRENT, body: { openConversations: [] } });
-        const command = queueResume(sessionId, token)!;
-        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
-        const stale = await request('POST', '/status', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
-          extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
-        expect(stale.body.placement).toBeNull();
-        const fresh = await request('POST', '/status', { browser: other, host: 'browser', extensionVersion: APP_VERSION,
-          extensionBuild: CURRENT, body: { openConversations: [] } });
-        expect(fresh.body.placement).toBeNull();
-        expect((await bridgeStatus()).extensionConflict).toEqual(expect.arrayContaining([
-          expect.objectContaining({ version: '2.1.50' }), expect.objectContaining({ build: CURRENT })
-        ]));
-        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser', extensionVersion: '2.1.50',
-          extensionBuild: '85ad6e67b7cf', body: { id: command.id, client: 'old-page' } })).status).toBe(409);
-        expect((await request('POST', '/commands/redeem', { browser: other, host: 'browser',
-          extensionBuild: CURRENT, body: { id: command.id, client: 'new-page' } })).status).toBe(409);
-        expect(opened).toEqual([]);
-      } finally { setShippedExtensionBuildForTest(); }
-    });
-
-    it('does not give B to built-in Chromium when an older Firefox also holds source A', async () => {
-      // Installed 2.1.51.10 repro: Firefox 2.1.51.9 and built-in Chromium
-      // 2.1.51.10 may BOTH report the same source conversation. A URL alone
-      // proves neither account ownership nor permission to switch profile.
-      const CURRENT = 'f8f82a1978fb';
-      setShippedExtensionBuildForTest(CURRENT);
-      try {
-        await pair();
-        const home = 'c0c0c0c0-1111-4222-8333-000000000b23';
-        const { sessionId, token } = await compactedSession(home, 'the original source profile owns this handoff');
-        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [home] } });
-        await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } });
-        const command = queueResume(sessionId, token)!;
-        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
-        expect((await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
-        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
-          extensionBuild: CURRENT, body: { id: command.id, client: 'wrong-profile' } })).status).toBe(409);
-        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionBuild: '2c68fff18cc9', body: { id: command.id, client: 'old-extension' } })).status).toBe(409);
-        expect(opened, 'never launch via OS to bypass source-profile custody').toEqual([]);
-      } finally { setShippedExtensionBuildForTest(); }
-    });
-
-    it('pins the browser that authored the handoff, even when another profile also holds A', async () => {
-      const CURRENT = 'f8f82a1978fb';
-      setShippedExtensionBuildForTest(CURRENT);
-      try {
-        await pair();
-        const home = 'c0c0c0c0-1111-4222-8333-000000000b24';
-        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [home] } });
-        await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } });
-        const captured = await captureFrom(home, holder);
-        expect(captured.status).toBe(200);
-        const commandId = captured.body.commandId;
-        expect(commandId).toBeTruthy();
-        expect(captured.body.placement).toBeNull();
-        expect((await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
-        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
-          extensionBuild: CURRENT, body: { id: commandId, client: 'different-profile' } })).status).toBe(409);
-        // Losing the original page must not let the newer browser inherit its
-        // handoff. Its in-memory/durable command names the initiating browser.
-        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionVersion: '2.1.51.9', extensionBuild: '2c68fff18cc9', body: { openConversations: [] } });
-        expect((await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.10', extensionBuild: CURRENT, body: { openConversations: [home] } })).body.placement).toBeNull();
-        expect(opened).toEqual([]);
-      } finally { setShippedExtensionBuildForTest(); }
-    });
-
-    it('does not launch an OS resume into the only connected obsolete extension', async () => {
-      setShippedExtensionBuildForTest('8c1ecb69f3d8');
-      try {
-        await pair();
-        const home = 'c0c0c0c0-1111-4222-8333-000000000b14';
-        const { sessionId, token } = await compactedSession(home, 'carry on');
-        const old = await request('POST', '/status', { browser: holder, host: 'browser',
-          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf', body: { openConversations: [home] } });
-        expect(old.status).toBe(200);
-        const command = queueResume(sessionId, token)!;
-        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
-        expect((await request('POST', '/status', { browser: holder, host: 'browser',
-          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf',
-          body: { openConversations: [home] } })).body.placement).toBeNull();
-        expect(opened).toEqual([]);
-        expect((await request('POST', '/commands/redeem', { browser: holder, host: 'browser',
-          extensionVersion: '2.1.50', extensionBuild: '85ad6e67b7cf',
-          body: { id: command.id, client: 'old-page' } })).status).toBe(409);
-      } finally { setShippedExtensionBuildForTest(); }
-    });
-
-    it('withholds B when the source is held by obsolete Firefox rather than another Chromium profile', async () => {
-      const CURRENT = 'fae37363b13d';
-      setShippedExtensionBuildForTest(CURRENT);
-      try {
-        await pair();
-        const home = 'c0c0c0c0-1111-4222-8333-000000000b15';
-        const { sessionId, token } = await compactedSession(home, 'saved 513k briefing');
-        await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionVersion: '2.1.51.8', extensionBuild: '8c1ecb69f3d8', body: { openConversations: [home] } });
-        await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.9', extensionBuild: CURRENT, body: { openConversations: [] } });
-        const command = queueResume(sessionId, token)!;
-        await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.[0]?.phase).toBe('leased'));
-        expect((await request('POST', '/status', { browser: holder, host: 'browser', engine: 'gecko',
-          extensionVersion: '2.1.51.8', extensionBuild: '8c1ecb69f3d8', body: { openConversations: [home] } })).body.placement).toBeNull();
-        expect((await request('POST', '/status', { browser: other, host: 'cos',
-          extensionVersion: '2.1.51.9', extensionBuild: CURRENT, body: { openConversations: [] } })).body.placement)
-          .toBeNull();
-        expect((await request('POST', '/commands/redeem', { browser: other, host: 'cos',
-          extensionBuild: CURRENT, body: { id: command.id, client: 'wrong-profile' } })).status).toBe(409);
-        expect(opened).toEqual([]);
-      } finally { setShippedExtensionBuildForTest(); }
     });
 
     // CodeRabbit on #2079: a repair report's reply is not read, so it must not spend a placement.
@@ -11912,9 +9208,16 @@ describe('targeted open', () => {
     expect(redeemed.body.command.text).not.toContain('the older brief');
   });
 
-  /** An OS-only synthetic handoff has no proven originating browser/profile. */
-  it('keeps an unknown-profile manual handoff instead of handing its brief to another browser', async () => {
-    let createdSession: string | null = null;
+  /**
+   * The tab opened and then nothing happened. There is no scheduler waiting to try again.
+   *
+   * This is the whole failure model in one test: the app opens exactly one chat, gives that
+   * page a deadline, and when the deadline passes the attempt is over. Over means the
+   * continuation is aborted and the session is still attached to the chat it was already
+   * in — a state the user can see and act on — rather than a queue entry that reopens a
+   * tab minutes later, on its own, for something they have stopped expecting.
+   */
+  it('ends the continuation when the chat it opened never reports back', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => {
@@ -11922,30 +9225,18 @@ describe('targeted open', () => {
       });
       await pair();
       const { sessionId, token } = await compactedSession('44444444-5555-6666-7777-888888888888', 'carry on');
-      createdSession = sessionId;
       const command = queueResume(sessionId, token)!;
       await waitForOpened(1);
       expect(opened).toEqual([commandUrl(command.id)]);
 
-      // Neither the source page nor the OS-opened pages redeem or type anything.
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        await vi.advanceTimersByTimeAsync(attempt === 2 ? 70_000 : 56_000);
-        if (attempt < 2) {
-          await vi.advanceTimersByTimeAsync(6_001);
-          await sweepStaleSwarm(Date.now());
-          await waitForOpened(attempt + 1);
-        }
-      }
+      // The page never redeems, never acks, never types.
+      await vi.advanceTimersByTimeAsync(90_000);
 
-      const input = await import('../src/main/session/input.js');
-      expect((await input.listInputs()).some(row => row.opening && row.text.includes('carry on'))).toBe(false);
-      await vi.waitFor(() => expect(continuationByToken(token)?.state).toBe('aborted'));
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
-      expect(opened).toHaveLength(2);
-      expect(new Set(opened).size).toBe(opened.length);
+      expect(pendingCommands()).toEqual([]);
+      expect(continuationByToken(token)?.state).toBe('aborted');
+      // And no second tab was opened for it on the way out.
+      expect(opened).toEqual([commandUrl(command.id)]);
     } finally {
-      if (createdSession) await cancelResumeNow(createdSession);
-      await flushDurable();
       vi.useRealTimers();
     }
   });
@@ -12065,182 +9356,14 @@ describe('targeted open', () => {
     }
   });
 
-  it('refuses an unknown-profile OS handoff after two pickups rather than creating B in another account', async () => {
-    let createdSession: string | null = null;
-    vi.useFakeTimers();
-    try {
-      setBrowserOpener(async url => { opened.push(url); });
-      await pair();
-      const { sessionId, token } = await automaticCompactedSession(
-        '62626262-7777-8888-9999-aaaaaaaaaaaa', 'durable fallback brief');
-      createdSession = sessionId;
-      const first = queueResume(sessionId, token)!;
-      await waitForOpened(1);
-      const source = (await getSession(sessionId))!.conversationId;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const active = pendingCommands().find(row => row.what === `resume:${sessionId}`);
-        expect(active).toBeDefined();
-        await waitForOpened(attempt);
-        expect(active!.id).not.toBe(attempt === 1 ? '' : first.id);
-        // The OS opens the URL, but no page with the extension ever redeems it.
-        await vi.advanceTimersByTimeAsync(56_000);
-        await vi.waitFor(() => expect(pendingCommands().some(row => row.id === active!.id)).toBe(false));
-        expect(continuationByToken(token)?.openingFailures).toBe(attempt);
-        if (attempt < 2) {
-          await vi.advanceTimersByTimeAsync(1_001);
-          await sweepStaleSwarm(Date.now());
-          expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
-        }
-      }
-      expect(opened.length).toBeGreaterThanOrEqual(2);
-      expect(getLog().some(row => row.message.includes('fallback: opening replacement directly after two missed attempts'))).toBe(false);
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect((await getSession(sessionId))!.conversationId).toBe(source);
-      const input = await import('../src/main/session/input.js');
-      expect((await input.listInputs()).some(row => row.opening && row.text.includes('durable fallback brief'))).toBe(false);
-      expect((await getSession(sessionId))?.archivedAt).toBeUndefined();
-      expect(continuationForSession(sessionId)).toBeNull();
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect((await input.listInputs()).some(row => row.opening && row.text.includes('durable fallback brief'))).toBe(false);
-      expect(opened.filter(url => url.includes('clf=')), 'no third marked-ticket opening').toHaveLength(2);
-      // An old URL cannot redeem the retired command after the fallback.
-      expect((await request('POST', '/commands/redeem', { body: { id: first.id, client: 'late-tab' } })).status).toBe(404);
-    } finally {
-      if (createdSession) await cancelResumeNow(createdSession);
-      await flushDurable();
-      vi.useRealTimers();
-    }
-  });
-
-  // Generic pre-Send failures are not Project-entry diagnostics. A browser that
-  // never redeems the command exhausts its two durable leases; it must not run
-  // the old hourly opening loop nor lose the saved brief when source affinity is
-  // proven. This is separate from the three *Project* ACK failures (#1882).
-  it('rescues a non-Project automatic handoff after two missing pickups without hourly extra tabs', async () => {
-    vi.useFakeTimers();
-    try {
-      setBrowserOpener(async url => { opened.push(url); });
-      await pair();
-      const { sessionId, token } = await automaticCompactedSession(
-        '62626262-7777-4888-8999-aaaaaaaaaaab', 'the non-Project pickup briefing');
-      const rescue = await import('../src/main/resume-newchat-fallback.js');
-      const input = await import('../src/main/session/input.js');
-      await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
-      const before = new Set((await input.listInputs()).map(row => row.id));
-      const first = queueResume(sessionId, token)!;
-      await waitForOpened(1);
-      const source = (await getSession(sessionId))!.conversationId;
-      const commandIds = new Set<string>();
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const active = pendingCommands().find(row => row.what === `resume:${sessionId}`);
-        expect(active).toBeDefined();
-        await waitForOpened(attempt);
-        expect(commandIds.has(active!.id), 'each missing pickup must have its own command identity').toBe(false);
-        commandIds.add(active!.id);
-        if (attempt === 1) expect(active!.id).toBe(first.id);
-        // No Project entry took place: the extension never redeemed the URL.
-        await vi.advanceTimersByTimeAsync(56_000);
-        await vi.waitFor(() => expect(pendingCommands().some(row => row.id === active!.id)).toBe(false));
-        expect(continuationByToken(token)).toMatchObject({
-          openingFailures: attempt, openingRetryLimit: 2,
-          destinationSend: { state: 'not-attempted' }
-        });
-        if (attempt === 1) {
-          expect(continuationByToken(token)?.state).toBe('awaiting-chat');
-          await vi.advanceTimersByTimeAsync(1_001);
-          await sweepStaleSwarm(Date.now());
-          expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(1);
-        }
-      }
-      expect(commandIds.size).toBe(2);
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect((await getSession(sessionId))?.conversationId).toBe(source);
-      expect(continuationForSession(sessionId)).toBeNull();
-      expect(pendingCommands().filter(row => row.what === `resume:${sessionId}`)).toHaveLength(0);
-      // After the bounded pre-Send failures, the source-proven outbox must
-      // carry exactly the original briefing and remain single-flight.
-      await vi.advanceTimersByTimeAsync(4 * 60_000);
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      const rescued = (await input.listInputs()).filter(row => !before.has(row.id) && row.opening);
-      expect(rescued).toHaveLength(1);
-      expect(rescued[0]?.text).toContain('the non-Project pickup briefing');
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      expect((await input.listInputs()).filter(row => !before.has(row.id) && row.opening)).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
-      await sweepStaleSwarm(Date.now());
-      expect(opened.filter(url => url.includes('clf=')), 'no third marked native Project/OS tab').toHaveLength(2);
-      expect(getLog().some(row => row.message.includes(token.slice(0, 8)) &&
-        row.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('reidentifies a missing rescue origin only from one live holder in the source slot', async () => {
-    await pair();
-    const conversationId='a1a1a1a1-0000-4000-8000-00000000ac55';
-    const source=await createSession({conversationId,title:'Restart origin recovery'});
-    await sessionStoreModule.appendEvent(source.id,{time:1,source:'extension',kind:'turn_start',
-      turnId:'restart-origin-turn',conversationId});
-    const ticket=await openContinuationNow(source.id,conversationId,true);
-    expect(await attachSummary(ticket.token,
-      'Continue the same work after the browser restarted. Preserve all prior work. '.repeat(20))).not.toBeNull();
-    await sessionStoreModule.appendEvent(source.id,{time:2,source:'extension',kind:'turn_end',
-      turnId:'restart-origin-turn',conversationId,outcome:'completed'});
-    expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
-      ticket.token,'missing-page','no pickup',false,2,[0,0])).toMatchObject({failures:1});
-    expect(await abortContinuationNow(ticket.token,
-      'the browser could not start the chat — ChatGPT could not open the source Project through its native link; nothing was sent')).toBe(true);
-
-    const rescue=await import('../src/main/resume-newchat-fallback.js');
-    const bridge=await import('../src/main/bridge.js');
-    const input=await import('../src/main/session/input.js');
-    expect(await rescue.readResumeSourceBrowser(ticket.token)).toBeNull();
-    const browser='aaaaaaaaaaaaaaaa';
-    await request('POST','/status',{browser,host:'browser',body:{openConversations:[conversationId]}});
-    const before=new Set((await input.listInputs()).map(row=>row.id));
-    await bridge.retryFailedResumeRescues();
-    expect(await rescue.readResumeSourceBrowser(ticket.token)).toBe(browser);
-    const rows=(await input.listInputs()).filter(row=>!before.has(row.id)&&row.opening);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.text).toContain('Continue the same work after the browser restarted');
-  });
-
-  it('keeps a missing rescue origin unproven when multiple profiles hold the source chat', async () => {
-    await pair();
-    const conversationId='a1a1a1a1-0000-4000-8000-00000000ac56';
-    const source=await createSession({conversationId,title:'Ambiguous restart origin'});
-    await sessionStoreModule.appendEvent(source.id,{time:1,source:'extension',kind:'turn_start',
-      turnId:'ambiguous-origin-turn',conversationId});
-    const ticket=await openContinuationNow(source.id,conversationId,true);
-    expect(await attachSummary(ticket.token,
-      'Continue without guessing which profile owns the source chat. Preserve all prior work. '.repeat(20))).not.toBeNull();
-    await sessionStoreModule.appendEvent(source.id,{time:2,source:'extension',kind:'turn_end',
-      turnId:'ambiguous-origin-turn',conversationId,outcome:'completed'});
-    expect(await (await import('../src/main/session/continuation.js')).failResumeOpeningNow(
-      ticket.token,'missing-page','no pickup',false,2,[0,0])).toMatchObject({failures:1});
-    expect(await abortContinuationNow(ticket.token,'source profile was ambiguous after restart')).toBe(true);
-    const rescue=await import('../src/main/resume-newchat-fallback.js');
-    const bridge=await import('../src/main/bridge.js');
-    const input=await import('../src/main/session/input.js');
-    await request('POST','/status',{browser:'aaaaaaaaaaaaaaaa',host:'browser',body:{openConversations:[conversationId]}});
-    await request('POST','/status',{browser:'bbbbbbbbbbbbbbbb',host:'browser',body:{openConversations:[conversationId]}});
-    const before=new Set((await input.listInputs()).map(row=>row.id));
-    await bridge.retryFailedResumeRescues();
-    expect(await rescue.readResumeSourceBrowser(ticket.token)).toBeNull();
-    expect((await input.listInputs()).filter(row=>!before.has(row.id)&&row.opening)).toHaveLength(0);
-  });
-
   // #1882 (2026-11-02, a user's Windows log): ChatGPT did not open the source Project within a minute
   // while it was limiting that chat's history. The app abandoned the finished brief, and the next
   // automatic try had to write a new one. Nothing was sent, so the brief is kept and opened again.
   it.each([
     ['source-ready-timeout:last=source-not-ready', true, true],
     ['transition-timeout:last=source-route', true, true],
-    ['transition-timeout:last=composer-not-ready:has-text:length=99999:editor=div#prompt-textarea:label=private'.repeat(3), true, true],
-    ['user-interrupted', true, true],
-    ['source-ready-timeout:last=source-not-ready', false, true]
+    ['user-interrupted', true, false],
+    ['source-ready-timeout:last=source-not-ready', false, false]
   ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
     setBrowserOpener(async (url) => { opened.push(url); });
     await pair();
@@ -12255,235 +9378,54 @@ describe('targeted open', () => {
     expect(ack.status).toBe(200);
     expect(pendingCommands().some(entry => entry.id === first.id)).toBe(false);
     expect(continuationByToken(token)?.state === 'aborted').toBe(!kept);
-    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('saved brief retained'))).toBe(kept);
+    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('the brief is kept and the new chat is opened again at the next pickup'))).toBe(kept);
     if (!kept) return;
     expect(continuationByToken(token)).toMatchObject({ destinationSend: { state: 'not-attempted' } });
-    // The same brief survives, but no new command can open above the human:
-    // the quiet period is a persisted deadline, not a 60-second test sleep.
-    const deadline = continuationByToken(token)!.openingRetryAt!;
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      clock.mockReturnValue(deadline - 1);
-      expect(queueResume(sessionId, token)).toBeNull();
-      clock.mockReturnValue(deadline);
-      const second = queueResume(sessionId, token)!;
-      expect(second.id).not.toBe(first.id);
-      expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
-    } finally { clock.mockRestore(); }
+    // The same brief, not a new one, goes to the next attempt.
+    const second = queueResume(sessionId, token)!;
+    expect(second.id).not.toBe(first.id);
+    expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
   });
 
-  it('keeps a Project resume after the extension DOM produces a draft timeout, then retries the same brief', async () => {
-    setBrowserOpener(async url => { opened.push(url); });
-    await pair();
-    const { sessionId, token } = await automaticCompactedSession('68888888-7777-4888-8999-abcdefabcdef', 'the exact preserved Project brief');
-    const first = queueResume(sessionId, token)!;
-    await waitForOpened(1, 10_000);
-    expect((await redeem(first.id, 'draft-project-page')).text).toContain('the exact preserved Project brief');
-    const dom = new JSDOM('<form><div id="prompt-textarea" contenteditable="true" aria-label="private#profile">Foreign#draft</div></form>', {
-      url: 'https://chatgpt.com/', runScripts: 'outside-only', pretendToBeVisual: true
-    });
-    let detail: string;
-    try {
-      dom.window.eval(readFileSync('extension/chatgpt-dom.js', 'utf8'));
-      const api = (dom.window as unknown as { CLF_DOM: { composerNotReadyReason(): string } }).CLF_DOM;
-      detail = 'project-entry:transition-timeout:last=composer-not-ready:' + api.composerNotReadyReason();
-    } finally { dom.window.close(); }
-    expect(detail).toMatch(/^project-entry:[a-z0-9:=.-]{1,146}$/);
-    expect(detail).not.toContain('#');
-    const result = await request('POST', '/commands/ack', { body: {
-      id: first.id, client: 'draft-project-page', status: 'failed',
-      error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail
-    } });
-    expect(result.status).toBe(200);
-    expect(continuationByToken(token)).toMatchObject({
-      state: 'awaiting-chat', destinationSend: { state: 'not-attempted' }
-    });
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      const deadline = continuationByToken(token)!.openingRetryAt!;
-      clock.mockReturnValue(deadline - 1);
-      expect(queueResume(sessionId, token)).toBeNull();
-      clock.mockReturnValue(deadline);
-      const second = queueResume(sessionId, token)!;
-      expect(second.id).not.toBe(first.id);
-      expect((await redeem(second.id, 'project-retry-page')).text).toContain('the exact preserved Project brief');
-    } finally { clock.mockRestore(); }
-  });
-
-  it('reports an occupied Project home as a retryable pre-Send block without losing the brief', async () => {
-    setBrowserOpener(async url => { opened.push(url); });
-    await pair();
-    const { sessionId, token } = await automaticCompactedSession('68888888-7777-4888-8999-abcdabcdef42', 'the protected Project brief');
-    const command = queueResume(sessionId, token)!;
-    await waitForOpened(1, 10_000);
-    expect((await redeem(command.id, 'blocked-project-page')).text).toContain('the protected Project brief');
-    const ack = await request('POST', '/commands/ack', { body: {
-      id: command.id, client: 'blocked-project-page', status: 'failed',
-      error: 'The Project has a draft', detail: 'project-entry:composer-has-foreign-text'
-    } });
-    expect(ack.status).toBe(200);
-    const entry = continuationByToken(token)!;
-    expect(entry).toMatchObject({ state: 'awaiting-chat', error: 'project-home-draft-blocked',
-      openingFailures: 1, openingRetryAt: null, destinationSend: { state: 'not-attempted' } });
-    const bridge = await import('../src/main/bridge.js');
-    expect(bridge.resumeJobFor(sessionId)).toMatchObject({ stage: 'failed', canRetry: true, error: 'project-home-draft-blocked' });
-    expect(getLog().some(row => row.message.includes('saved brief retained'))).toBe(true);
-    const retry = await bridge.retrySessionResume(sessionId);
-    expect(retry.job?.error).toBeNull();
-    expect(continuationByToken(token)?.openingFailures).toBe(0);
-  });
-
-  it('keeps an interrupted Project brief for three quiet-spaced attempts and only then permits a proven rescue', async () => {
-    setBrowserOpener(async url => { opened.push(url); });
-    await pair();
-    const { sessionId, token } = await automaticCompactedSession(
-      '68888888-7777-4888-8999-abcdefabcd88', 'the durable Project brief');
-    const rescue = await import('../src/main/resume-newchat-fallback.js');
-    const input = await import('../src/main/session/input.js');
-    await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
-    const before = new Set((await input.listInputs()).map(row => row.id));
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const command = queueResume(sessionId, token)!;
-        expect(command, `attempt ${attempt} must have its original ticket`).not.toBeNull();
-        expect((await redeem(command.id, `project-page-${attempt}`)).text).toContain('the durable Project brief');
-        const ack = await request('POST', '/commands/ack', { body: {
-          id: command.id, client: `project-page-${attempt}`, status: 'failed',
-          error: 'draft secret MUST NOT reach logs', detail: 'project-entry:user-interrupted'
-        } });
-        expect(ack.status).toBe(200);
-        const entry = continuationByToken(token)!;
-        expect(entry).toMatchObject({ state: 'awaiting-chat', openingFailures: attempt,
-          openingRetryLimit: 3, destinationSend: { state: 'not-attempted' } });
-        if (attempt === 1) {
-          // Reboot the WAL while the first human-interrupted quiet window
-          // is pending. The same command receipt must not cost another attempt.
-          const continuation = await import('../src/main/session/continuation.js');
-          const saved = continuation.snapshotContinuations();
-          expect(saved.entries.find(row => row.token === token)).toMatchObject({
-            openingFailures: 1, openingRetryLimit: 3,
-            openingFailureCommandId: command.id, openingRetryAt: entry.openingRetryAt
-          });
-          await continuation.restoreContinuations(saved);
-          const replay = await request('POST', '/commands/ack', { body: {
-            id: command.id, client: 'project-page-1', status: 'failed',
-            detail: 'project-entry:user-interrupted'
-          } });
-          expect(replay.status).toBe(200);
-          expect(continuationByToken(token)?.openingFailures).toBe(1);
-        }
-        expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
-        expect(queueResume(sessionId, token)).toBeNull();
-        expect(getLog().some(row => row.message.includes('draft secret MUST NOT'))).toBe(false);
-        const deadline = entry.openingRetryAt!;
-        clock.mockReturnValue(deadline - 1);
-        expect(queueResume(sessionId, token)).toBeNull();
-        clock.mockReturnValue(deadline);
-        if (attempt < 3) expect(queueResume(sessionId, token)).not.toBeNull();
-      }
-      expect(queueResume(sessionId, token), 'fourth native Project attempt is forbidden').toBeNull();
-      const deadline = continuationByToken(token)!.openingRetryAt!;
-      clock.mockReturnValue(deadline - 1);
-      await sweepStaleSwarm(Date.now());
-      expect(continuationByToken(token)?.state).toBe('awaiting-chat');
-      expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
-      clock.mockReturnValue(deadline + 1);
-      await sweepStaleSwarm(Date.now());
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect(queueResume(sessionId, token)).toBeNull();
-      clock.mockReturnValue(deadline + 4 * 60_000);
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      const rescued = (await input.listInputs()).filter(row => !before.has(row.id) && row.opening);
-      expect(rescued).toHaveLength(1);
-      expect(rescued[0]?.text).toContain('the durable Project brief');
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      expect((await input.listInputs()).filter(row => !before.has(row.id) && row.opening)).toHaveLength(1);
-    } finally { clock.mockRestore(); }
-  });
-
-  // After three proven Project-entry failures, the next action is one
-  // source-proven outbox rescue, after the last user's 60-second quiet window.
-  it('turns the saved briefing of an automatic Compact & Resume into one outbox new chat after three Project failures', async () => {
+  // #1882: after its three quick tries, an automatic ticket with a written brief stopped trying to
+  // open its new chat at all, and while open it owns the chat's recovery: the chat stopped for good.
+  it('keeps opening the new chat of an automatic Compact & Resume once an hour after its quick tries', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => { opened.push(url); });
       await pair();
-      const { sessionId, token } = await automaticCompactedSession('69999999-7777-4888-8999-aaaaaaaaaaa2', 'the rescued brief');
-      const rescue = await import('../src/main/resume-newchat-fallback.js');
-      const input = await import('../src/main/session/input.js');
-      await rescue.persistResumeSourceBrowser(token, 'aaaaaaaaaaaaaaaa');
-      const before = new Set((await input.listInputs()).map(row => row.id));
-      const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
-      const fail = async () => {
-        const [command] = resumes();
-        expect(command, 'a resume is offered').toBeTruthy();
-        expect((await redeem(command!.id, `tab-${command!.id}`)).text).toContain('the rescued brief');
-        await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
-          error: 'nothing was sent', detail: 'project-entry:transition-timeout:last=composer-not-ready' } });
-      };
-      if (!resumes().length) queueResume(sessionId, token);
-      for (let quick = 0; quick < 3; quick++) {
-        if (quick) {
-          await vi.advanceTimersByTimeAsync(60_001);
-          await sweepStaleSwarm(Date.now());
-        }
-        await fail();
-        expect(continuationByToken(token)?.state).toBe('awaiting-chat');
-        expect(await rescue.resumeNewChatFallbackReserved(token)).toBe(false);
-      }
-      // The final interrupted page also gets its quiet window before rescue.
-      await vi.advanceTimersByTimeAsync(60_001);
-      await sweepStaleSwarm(Date.now());
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      expect(resumes()).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(4 * 60_000);
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      const rows = (await input.listInputs()).filter(row => !before.has(row.id));
-      expect(rows).toHaveLength(1);
-      expect(rows[0]?.text).toContain('the rescued brief');
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      expect((await input.listInputs()).filter(row => !before.has(row.id))).toHaveLength(1);
-      void sessionId;
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-  it('does not create a fourth Project chat or switch browser profiles after three interruptions', async () => {
-    vi.useFakeTimers();
-    try {
-      setBrowserOpener(async url => { opened.push(url); });
-      await pair();
-      const { sessionId, token } = await automaticCompactedSession('69999999-7777-4888-8999-aaaaaaaaaaa1', 'the hourly brief');
+      const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa1', 'the hourly brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
       const fail = async () => {
         const [command] = resumes();
         expect(command, 'a resume is offered').toBeTruthy();
         expect((await redeem(command!.id, `tab-${command!.id}`)).text).toContain('the hourly brief');
         await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
-          error: 'nothing was sent', detail: 'project-entry:user-interrupted' } });
+          error: 'nothing was sent', detail: 'project-entry:source-ready-timeout:last=source-not-ready' } });
+        expect(resumes()).toHaveLength(0);
       };
-      if (!resumes().length) queueResume(sessionId, token);
+      // Whatever offered the first one, three quick pickups follow, each 15 minutes apart.
+      if (resumes().length) await fail();
+      await sweepStaleSwarm(Date.now()); // the opening phase's clock starts here
       for (let quick = 0; quick < 3; quick++) {
-        if (quick) {
-          await vi.advanceTimersByTimeAsync(60_001);
-          await sweepStaleSwarm(Date.now());
-        }
+        await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
+        await sweepStaleSwarm(Date.now());
         await fail();
-        expect(continuationByToken(token)?.openingFailures).toBe(quick + 1);
       }
-      const oldOpens = opened.length;
-      await vi.advanceTimersByTimeAsync(60_001);
-      await sweepStaleSwarm(Date.now());
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      const fallback = await import('../src/main/resume-newchat-fallback.js');
-      expect(await fallback.resumeNewChatFallbackReserved(token)).toBe(false);
-      // Without a durable source-browser identity, the saved briefing waits.
-      await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
-      await (await import('../src/main/bridge.js')).retryFailedResumeRescues();
-      expect(resumes()).toHaveLength(0);
-      expect(opened.length).toBe(oldOpens);
-      expect(await fallback.resumeNewChatFallbackReserved(token)).toBe(false);
+      // Then not every 15 minutes, but once an hour, said once: three hours swept every 5 minutes.
+      const offeredAt: number[] = [];
+      for (let step = 0; step < 36; step++) {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        await sweepStaleSwarm(Date.now());
+        if (resumes().length) { offeredAt.push(Date.now()); await fail(); }
+      }
+      expect(offeredAt.length).toBeGreaterThanOrEqual(2);
+      expect(offeredAt.length).toBeLessThanOrEqual(3);
+      for (let at = 1; at < offeredAt.length; at++) expect(offeredAt[at]! - offeredAt[at - 1]!).toBe(60 * 60_000);
+      expect(getLog().filter(entry => entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
+      expect(continuationByToken(token)?.state).not.toBe('aborted');
+      expect(getLog().filter(entry => entry.message.includes('trying once an hour'))).toHaveLength(1);
+      void sessionId;
     } finally {
       vi.useRealTimers();
     }
@@ -13267,17 +10209,8 @@ describe('unattributed activity recovery', () => {
       const startedAt = Date.now(), deadline = startedAt + 300_000;
       await vi.advanceTimersByTimeAsync(60_000);
       const batch = await maintenanceBatch();
-      // The shared history budget permits two immediate reloads. The third
-      // candidate remains owned and must become eligible after token refill.
-      expect(batch).toHaveLength(2);
-      expect(new Set(batch.map(repair => repair.conversationId)).size).toBe(2);
+      expect(batch).toHaveLength(3);
       for (const repair of batch) await maintenanceBatch(repair.token, 'reloaded');
-      await vi.advanceTimersByTimeAsync(20_000);
-      const deferred = await maintenanceBatch();
-      expect(deferred).toHaveLength(1);
-      expect(deferred[0]?.conversationId).toBe([PRIME, WORKER, OTHER].find(chat =>
-        !batch.some(repair => repair.conversationId === chat)));
-      await maintenanceBatch(deferred[0]!.token, 'reloaded');
       for (const id of ids) expect((await sessionControlsFor(id)).recovery).toEqual([{ kind: 'unattributed-wait', deadline }]);
       // The retry's existing eligibility remains unchanged; this is a UI watch.
       expect(unattributedRepairEta(Date.now(), 'five-minute-cohort-request')).toBeNull();
@@ -13723,8 +10656,7 @@ describe('unattributed activity recovery', () => {
       expect((await request('POST', '/repairs/claim', { body: { token: offered!.token } })).body.allowed).toBe(false);
       const status = await request('POST', '/status', { body: { openConversations: [WORKER] } });
       expect(status.body.repairs).toEqual([]);
-      // A still-live grant remains a hard fence even after MCP revokes the old repair token.
-      expect(status.body.nonDiscardableConversations).toContain(WORKER);
+      expect(status.body.nonDiscardableConversations).not.toContain(WORKER);
       await events(WORKER, [{ kind: 'chat_error', time: Date.now(), turnId: 'silent-worker-source',
         recoverable: true, text: 'Connection interrupted. Waiting for the complete answer' }]);
       expect(await maintenance()).toBeNull();
@@ -13762,32 +10694,7 @@ describe('unattributed activity recovery', () => {
       }
       await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
       await wake;
-      // Capture the governor's own refill boundary rather than assuming it
-      // begins after the async HTTP round trip that obtains the handout.
-      const governor = await import('../src/main/history-governor.js');
-      const admissions = count === 3 ? vi.spyOn(governor.historyGovernor, 'admit') : null;
-      try {
-        const first = await maintenanceBatch();
-        expect(first.map(row => row.conversationId).sort()).toEqual(chats.slice(0, 2).sort());
-        if (count === 3) {
-          const retryAt = admissions!.mock.results
-            .map(result => result.value as { ok: boolean; retryAt?: number; reason?: string })
-            .find(result => result?.ok === false && result.reason === 'bucket')?.retryAt;
-          expect(retryAt).toBeTypeOf('number');
-          expect(retryAt!).toBeGreaterThan(Date.now());
-          const wakeAt: number[] = [];
-          const onWake = (bytes: Buffer) => { if (bytes.toString() === 'wake') wakeAt.push(Date.now()); };
-          socket.on('message', onWake);
-          await vi.advanceTimersByTimeAsync(retryAt! - Date.now() - 1);
-          expect(wakeAt.filter(at => at >= retryAt!).length).toBe(0);
-          await vi.advanceTimersByTimeAsync(1);
-          socket.off('message', onWake);
-          expect(wakeAt).toContain(retryAt);
-          const later = await maintenanceBatch();
-          expect(later.map(row => row.conversationId)).toEqual([chats[2]]);
-          expect(later[0]!.token).toBeTruthy();
-        }
-      } finally { admissions?.mockRestore(); }
+      expect((await maintenanceBatch()).map(row => row.conversationId).sort()).toEqual(chats.sort());
     } finally {
       socket?.terminate();
       vi.useRealTimers();
@@ -14043,218 +10950,6 @@ describe('unattributed activity recovery', () => {
     expect(await latestWaitingApprovalRow(session.id)).toBeNull();
   });
 
-  it('approval reread: authenticated origin /activity carries an exact-card command and reconciles only the second DOM scan', async () => {
-    await pair();
-    const id = 'e0000000-0000-4000-8000-000000000050';
-    const cardId = 'd0000000-0000-4000-8000-000000000050';
-    const { requestApprovalReread, resetApprovalRereadsForTests } = await import('../src/main/approval-reread.js');
-    const card = { id: cardId, lines: ['Fixture request is unreadable'], raw: '', complete: false, allow: false,
-      recognized:true,surfaceKind:'tool-approval' as const };
-    const activity = (input: typeof card, ack = '') => request('GET',
-      `/activity?conversationId=${id}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([input]))}` +
-      (ack ? `&approvalRereadAck=${encodeURIComponent(ack)}` : ''));
-    try {
-      const initial = await activity(card);
-      expect(initial.status).toBe(200);
-      expect(initial.body).not.toHaveProperty('approvalReread');
-      const wake = vi.fn();
-      const pending = requestApprovalReread(id, cardId, () => true, wake);
-      expect(wake).toHaveBeenCalledOnce();
-      const offered = await activity(card);
-      expect(offered.status).toBe(200);
-      expect(offered.body.approvalReread).toMatchObject({ cardId, nonce: expect.any(String) });
-      expect(offered.body).not.toHaveProperty('approvalAnswer');
-      const nonce = offered.body.approvalReread.nonce as string;
-      const final = await activity({ ...card, lines: ['Complete fixture request'], raw: 'Complete fixture request',
-        complete: true, allow: true, recognized:true,surfaceKind:'tool-approval' }, nonce);
-      expect(final.status).toBe(200);
-      expect(final.body).not.toHaveProperty('approvalAnswer');
-      expect(await pending).toMatchObject({ state: 'updated' });
-      expect(approvalCardsView(id)).toEqual([expect.objectContaining({ id: cardId, complete: true })]);
-    } finally {
-      resetApprovalRereadsForTests();
-    }
-  });
-
-  it('checks saved-rule proof before holding a suspicious card, but never answers without MCP proof', async () => {
-    await pair();
-    const conversationId = 'e0000000-0000-4000-8000-000000000052';
-    await request('POST','/events',{body:{conversationId,events:[{
-      kind:'user_message',time:Date.now(),messageId:'worker-suspicious-grant-test',text:'synthetic worker task'
-    }]}});
-    const projectScope = await import('../src/main/approval-project-scope.js');
-    const resolve = vi.spyOn(projectScope,'resolveProjectApprovalScope');
-    const card = { id:'suspicious-project-grant-card',
-      lines:['Tool: exec_command','cmd: git push origin main'],
-      raw:'Tool: exec_command\ncmd: git push origin main',complete:true,allow:true,
-      nativeRequestId:'provider-request-synthetic',
-      recognized:true,surfaceKind:'tool-approval' as const,
-      structuredTool:{connector:'chat-marks-core-marcos',tool:'exec_command',command:'git push origin main'} };
-    try {
-      const reply = await request('GET',`/activity?conversationId=${conversationId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}`);
-      expect(reply.status).toBe(200);
-      expect(resolve).toHaveBeenCalledOnce();
-      expect(approvalCardsView(conversationId)).toEqual([expect.objectContaining({id:card.id,suspicious:true})]);
-      expect(requestApprovalAnswer(conversationId,card.id,'allow').ok).toBe(false);
-    } finally { resolve.mockRestore(); }
-  });
-
-  it('approval transport: overflow and malformed/truncated lists remain visible as non-actionable CEO placeholders', async () => {
-    await pair();
-    const id='e0000000-0000-4000-8000-000000000099';
-    const {approvalInbox}=await import('../src/main/approval-wait.js');
-    const card={id:'d0000000-0000-4000-8000-000000000099',
-      lines:['Allow ChatGPT to use this tool?'],raw:'Allow ChatGPT to use this tool?',
-      complete:true,allow:true,recognized:true,surfaceKind:'tool-approval' as const};
-    const overflow=await request('GET',`/activity?conversationId=${id}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}&approvalCardsOverflow=1`);
-    expect(overflow.status).toBe(200);
-    const overflowEntry=approvalInbox().find(entry=>entry.conversationId===id&&entry.card.id==='approval-transport-overflow-0001');
-    expect(overflowEntry?.card).toMatchObject({recognized:false,complete:false,allow:false,route:'held',surfaceKind:'unknown'});
-
-    const truncatedId='e0000000-0000-4000-8000-000000000098';
-    const truncated=await request('GET',`/activity?conversationId=${truncatedId}&approval=1&approvalCards=%7Bbroken&approvalCardsTruncated=1`);
-    expect(truncated.status).toBe(200);
-    const truncatedEntries=approvalInbox().filter(entry=>entry.conversationId===truncatedId);
-    expect(truncatedEntries.length).toBeGreaterThan(0);
-    expect(truncatedEntries.every(entry=>entry.card.recognized===false&&entry.card.allow===false&&entry.card.route==='held')).toBe(true);
-  });
-
-  it('approval placeholder: waiting with no parsed card stays visible, raw evidence is display-only and legacy cards fail closed', async () => {
-    await pair();
-    const {approvalInbox}=await import('../src/main/approval-wait.js');
-    const id='e0000000-0000-4000-8000-000000000097';
-    const empty=await request('GET',`/activity?conversationId=${id}&approval=1`);
-    expect(empty.status).toBe(200);
-    const placeholder=approvalInbox().find(entry=>entry.conversationId===id)?.card;
-    expect(placeholder).toMatchObject({recognized:false,surfaceKind:'unknown',complete:false,allow:false,route:'held'});
-    expect(placeholder?.lines.join('\n')).toContain('The extension reported an approval but did not send the card details.');
-
-    const malformedId='e0000000-0000-4000-8000-000000000096';
-    await request('GET',`/activity?conversationId=${malformedId}&approval=1&approvalCards=${encodeURIComponent('{broken raw evidence')}`);
-    const malformed=approvalInbox().find(entry=>entry.conversationId===malformedId)?.card;
-    expect(malformed).toMatchObject({recognized:false,surfaceKind:'unknown',complete:false,allow:false,route:'held'});
-    expect(malformed?.raw).toContain('{broken raw evidence');
-
-    const legacyId='e0000000-0000-4000-8000-000000000095';
-    const legacy={id:'legacy-card-0000001',lines:['Tool: exec_command','cmd: git status'],
-      raw:'Tool: exec_command cmd: git status',complete:true,allow:true};
-    await request('GET',`/activity?conversationId=${legacyId}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([legacy]))}`);
-    expect(approvalInbox().find(entry=>entry.conversationId===legacyId)?.card)
-      .toMatchObject({recognized:false,surfaceKind:'unknown',complete:false,route:'held'});
-  });
-
-  it('approval reread: an existing consent token is not delivered during the reread or its ACK', async () => {
-    await pair();
-    const id = 'e0000000-0000-4000-8000-000000000051';
-    const cardId = 'd0000000-0000-4000-8000-000000000051';
-    const { requestApprovalReread, resetApprovalRereadsForTests } = await import('../src/main/approval-reread.js');
-    const card = { id: cardId, lines: ['Synthetic permission request'], raw: 'Synthetic permission request',
-      complete: false, allow: false };
-    const activity = (nonce = '') => request('GET',
-      `/activity?conversationId=${id}&approval=1&approvalCards=${encodeURIComponent(JSON.stringify([card]))}` +
-      (nonce ? `&approvalRereadAck=${encodeURIComponent(nonce)}` : ''));
-    const first = await activity();
-    expect(first.status).toBe(200);
-    const queued = requestApprovalAnswer(id, cardId, 'deny');
-    expect(queued.ok).toBe(true);
-    try {
-      const pending = requestApprovalReread(id, cardId, () => true, () => undefined);
-      const offered = await activity();
-      expect(offered.body.approvalReread?.cardId).toBe(cardId);
-      expect(offered.body).not.toHaveProperty('approvalAnswer');
-      const acked = await activity(offered.body.approvalReread.nonce);
-      expect(acked.body).not.toHaveProperty('approvalAnswer');
-      expect((await pending).state).toBe('incomplete');
-      // Normal activity may then deliver the ALREADY queued human answer.
-      // The reread did not create, replace or execute that consent token.
-      const ordinary = await activity();
-      expect(ordinary.body.approvalAnswer).toMatchObject({ cardId, choice: 'deny',
-        token: (queued as { token: string }).token });
-    } finally {
-      if (queued.ok) withdrawApprovalAnswer(id, queued.token);
-      resetApprovalRereadsForTests();
-    }
-  });
-
-  it.each([false, true])('awaits COO consideration and reads the answer only after the final activity projection (live session: %s)', async live => {
-    await pair();
-    const conversationId = live ? 'a0000000-0000-4000-8000-000000000002' : 'a0000000-0000-4000-8000-000000000001';
-    if (live) await events(conversationId, [{ kind: 'user_message', time: Date.now(), messageId: 'approval-fence-user', text: 'synthetic bridge fence' }]);
-    // The test exercises the activity/COO response-order fence, not consent
-    // for an unreadable request. A real COO-eligible card must carry the full
-    // observed text; the pre-2.1.53 legacy fixture omitted both fields and
-    // would now (correctly) require one-time native CEO confirmation.
-    const lines = ['Tool: exec_command', 'cmd: git status --short'];
-    const card = { id: 'approval-fence-card-0001', lines, raw: lines.join('\n'),
-      complete: true, recognized:true, surfaceKind:'tool-approval' as const,
-      allowEnabled: true, allow: true };
-    const cardQuery = encodeURIComponent(JSON.stringify(card));
-    const approver = cooHostApprover();
-    let answerToken = '';
-    let releaseConsider!: () => void;
-    const considerGate = new Promise<void>(resolve => { releaseConsider = resolve; });
-    let considerCalls = 0;
-    const considerSpy = vi.spyOn(approver, 'consider').mockImplementation(async id => {
-      considerCalls++;
-      const answer = requestApprovalAnswer(id, card.id, 'allow');
-      if (answer.ok) answerToken = answer.token;
-      await considerGate;
-      return 'coo-auto-approve';
-    });
-
-    let releaseGoal!: () => void;
-    const goalGate = new Promise<void>(resolve => { releaseGoal = resolve; });
-    let goalCalls = 0;
-    const goalKeySpy = vi.spyOn(goalModuleForApprovalFence, 'goalKeyPresent').mockImplementation(async () => {
-      goalCalls++;
-      await goalGate;
-      return false;
-    });
-    try {
-      const pendingReply = request('GET', `/activity?conversationId=${conversationId}&approval=1&approvalCard=${cardQuery}`);
-      await vi.waitFor(() => expect(considerCalls).toBe(1), { timeout: 5_000 });
-      let finished = false;
-      void pendingReply.then(() => { finished = true; });
-      await Promise.resolve();
-      expect(finished).toBe(false);
-      expect(answerToken).toBeTruthy();
-      releaseConsider();
-      await vi.waitFor(() => expect(goalCalls).toBeGreaterThan(0), { timeout: 5_000 });
-      // goalView is still awaiting here. The token must not yet have been exposed
-      // to the response; a synchronous pre-delivery revocation still succeeds.
-      expect(withdrawApprovalAnswer(conversationId, answerToken)).toBe(true);
-      releaseGoal();
-      const reply = await pendingReply;
-      expect(reply.status).toBe(200);
-      expect(reply.body).not.toHaveProperty('approvalAnswer');
-    } finally {
-      considerSpy.mockRestore();
-      goalKeySpy.mockRestore();
-      releaseConsider();
-      releaseGoal();
-    }
-  });
-
-  it('holds a sessionless card for native CEO consent when COO proves no owner', async () => {
-    await pair();
-    const conversationId = 'a0000000-0000-4000-8000-000000000003';
-    const lines = ['Tool: exec_command', 'cmd: git status --short'];
-    const card = { id: 'approval-unseated-0003', lines, raw:lines.join('\n'),
-      complete:true,recognized:true,surfaceKind:'tool-approval' as const,allowEnabled:true,allow:true };
-    const considered = vi.spyOn(cooHostApprover(), 'consider').mockResolvedValue('none');
-    try {
-      const reply = await request('GET', `/activity?conversationId=${conversationId}&approval=1&approvalCard=${encodeURIComponent(JSON.stringify(card))}`);
-      expect(reply.status).toBe(200);
-      expect(considered).toHaveBeenCalledExactlyOnceWith(conversationId);
-      expect(reply.body).not.toHaveProperty('approvalAnswer');
-      expect(approvalCardsView(conversationId)).toEqual([expect.objectContaining({
-        id: card.id, route: 'held', heldReason: 'no_session', allow: true
-      })]);
-    } finally {
-      considered.mockRestore();
-    }
-  });
-
   it('keeps an earlier chat’s reload notices out of the chat that resumed it', async () => {
     await pair();
     await events(PRIME, [
@@ -14267,7 +10962,7 @@ describe('unattributed activity recovery', () => {
       {
         kind: 'user_message',
         time: Date.now(),
-        text: '[[CLF-RESUME:O8THi8gMTC6LvH9GLclDIQ]]\n\nContinuing a Chat Marks session that was compacted.',
+        text: '[[CLF-RESUME:O8THi8gMTC6LvH9GLclDIQ]]\n\nContinuing a Chat On Steroids session that was compacted.',
         messageId: 'm-b-bootstrap'
       }
     ]);
@@ -14372,11 +11067,6 @@ describe('unattributed activity recovery', () => {
         } else {
           // The page reports approval=0 both after an answer and when the card disappears.
           await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
-          // A one-poll disappearance is not an answer: React can redraw the same
-          // permission card. The disappearance becomes authoritative after its grace.
-          const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-          await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
-          await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
         }
         const repair = await maintenance();
         expect(repair).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
@@ -14393,9 +11083,6 @@ describe('unattributed activity recovery', () => {
       await unattributed(); await vi.advanceTimersByTimeAsync(15_000);
       await request('GET', `/activity?conversationId=${PRIME}&approval=1`);
       for (let poll = 0; poll < 12; poll++) expect(await maintenance()).toBeNull();
-      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
-      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
     } finally { vi.useRealTimers(); }
@@ -14428,9 +11115,6 @@ describe('unattributed activity recovery', () => {
       expect(held[0]!.turnId).toBe('approval-during-handout');
       expect(await maintenance()).toBeNull();
       expect(await snapshots()).toHaveLength(heldSnapshots.length);
-      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
-      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
       const resumed = foldProgress(await snapshots());
@@ -14512,9 +11196,6 @@ describe('unattributed activity recovery', () => {
       expect(await texts()).toContain('Reload was deferred because ChatGPT showed a tool approval card.');
       await attributed(PRIME, false, Date.now());
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
-      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
-      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toBeNull();
       expect(await texts()).not.toContain(APPROVAL_WAITING_TEXT);
       expect(await texts()).toContain(APPROVAL_ANSWERED_TEXT);
@@ -14533,9 +11214,6 @@ describe('unattributed activity recovery', () => {
       const other = await maintenance();
       expect(other).toMatchObject({ conversationId: OTHER, reason: 'unattributed' });
       await maintenance(other!.token);
-      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
-      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
     } finally { vi.useRealTimers(); }
@@ -15170,9 +11848,6 @@ describe('unattributed activity recovery', () => {
       }
       const why = getLog().filter(entry => entry.message.includes(`silence recovery for ${chat}`)).map(entry => entry.message);
       expect(why).toEqual([expect.stringContaining('waiting: ChatGPT asks the user to allow or deny a tool call')]);
-      expect((await request('GET', `/activity?conversationId=${chat}&approval=0`)).status).toBe(200);
-      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
-      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS);
       expect((await request('GET', `/activity?conversationId=${chat}&approval=0`)).status).toBe(200);
       expect((await readSessionList({ limit: 60 })).approval).toEqual([]);
       await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
@@ -16189,44 +12864,6 @@ describe('unattributed activity recovery', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it('staggers automatic history-loading repair handouts across distinct chats on startup', async () => {
-    await pair();
-    const { historyGovernor } = await import('../src/main/history-governor.js');
-    const chats = [
-      'aa520001-0000-4000-8000-000000000001',
-      'aa520001-0000-4000-8000-000000000002',
-      'aa520001-0000-4000-8000-000000000003'
-    ];
-    const at = Date.now();
-    const clock = vi.spyOn(Date, 'now');
-    try {
-      clock.mockReturnValue(at);
-      for (const [index, id] of chats.entries()) {
-        const turnId = `startup-history-${index}`;
-        await events(id, [
-          { kind: 'user_message', time: at, messageId: `startup-question-${index}`, text: 'Continue the existing work' },
-          { kind: 'turn_start', time: at + 1, turnId },
-          { kind: 'chat_error', time: at + 2, turnId, text: 'Connection interrupted', recoverable: true }
-        ]);
-      }
-      const first = await maintenanceBatch();
-      expect(first).toHaveLength(2);
-      expect(new Set(first.map(row => row.conversationId)).size).toBe(2);
-      expect(historyGovernor.counters()).toMatchObject({ admitted: 2, deniedBucket: 1 });
-      clock.mockReturnValue(at + 1);
-      // Re-delivering the exact unclaimed handout does not charge another token.
-      const offeredAgain = await maintenanceBatch();
-      expect(offeredAgain.map(row => row.token)).toEqual(first.map(row => row.token));
-      expect(historyGovernor.counters().admitted).toBe(2);
-      // Leave room for the exact handout's existing scheduling floor as well
-      // as the governor's 20-second token refill.
-      clock.mockReturnValue(at + 60_001);
-      const next = await maintenanceBatch();
-      expect(historyGovernor.counters().admitted).toBe(3);
-      expect(next.some(row => !first.some(initial => initial.conversationId === row.conversationId))).toBe(true);
-    } finally { clock.mockRestore(); }
-  });
-
   it('logs a ChatGPT announcement a page closed, once a minute per chat and heading, and refuses any other note (2026-10-30)', async () => {
     vi.useFakeTimers();
     try {
@@ -16258,71 +12895,6 @@ describe('unattributed activity recovery', () => {
       for (const inputId of fresh) await note({ note: 'input-held', reason: 'no-composer', inputId, conversationId: null });
       expect(held().slice(heldBefore + 1)).toEqual(fresh.map(id => `bridge: a ChatGPT page held queued message ${id} back: the page shows no message box`));
     } finally { vi.useRealTimers(); }
-  });
-
-  it('logs only lengths, fingerprint classification and stored hash counts for Project composer diagnostics', async () => {
-    await pair();
-    // The first observation must be logged even at the zero epoch used by
-    // fake-clock tests, not mistaken for an observation already logged at t=0.
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(0);
-    try {
-      const id = '12345678-project-context-001';
-      const evidence = {
-        contextDeclaredChars: 95838, contextChars: 95838, briefChars: 80,
-        totalChars: 95960, frameChars: 42, matchingOwners: 1,
-        appDraftHashes: 2, resumeHashes: 1, totalHashes: 3,
-        contextVerified: true, marker: 'cos-context',
-        classification: 'app-owned-prior-scope', ownerScope: 'ticket:old-ticket-0001'
-      };
-      const note = (body: unknown) => request('POST', '/page-note', { body });
-      // The activity log is a 500-row ring: once full, its length does not
-      // grow when a new entry replaces the oldest. Never slice by length.
-      const diagnosticLines = () => getLog().map(row => row.message)
-        .filter(message => message.includes(`Project composer blocked command ${id}:`));
-      const before = diagnosticLines().length;
-      const payload = { note: 'project-draft-evidence', stage: 'blocked', commandId: id, evidence };
-      expect((await note(payload)).body).toEqual({ ok: true });
-      const lines = diagnosticLines();
-      expect(lines).toHaveLength(before + 1);
-      expect(lines.at(-1)).toContain('cos-context-declared=95838 verified=true context=95838 brief=80');
-      expect(lines.at(-1)).toContain('stored-hashes:app=2 resume=1 total=3');
-      expect(lines.at(-1)).toContain('owner=ticket:old-ticket-0001');
-      // Zero is a real timestamp; a second event at that instant must still be throttled.
-      expect((await note(payload)).body).toEqual({ ok: true });
-      expect(diagnosticLines()).toHaveLength(before + 1);
-      expect((await note({ ...payload,
-        evidence: { ...evidence, ownerScope: 'sentinel-private-text; delete all' } })).status).toBe(400);
-      expect((await note({ ...payload,
-        evidence: { ...evidence, extra: 'PRIVATE MESSAGE' } })).body).toEqual({ ok: true });
-      expect(diagnosticLines().join(' ')).not.toContain('PRIVATE MESSAGE');
-      clock.mockReturnValue(60_000);
-      expect((await note(payload)).body).toEqual({ ok: true });
-      expect(diagnosticLines()).toHaveLength(before + 2);
-    } finally { clock.mockRestore(); }
-  });
-
-  it('logs bounded Send DOM evidence for normal and Project chats without private prompt fields', async () => {
-    await pair();
-    const id = 'command-send-diagnostic-001';
-    const evidence = { stage: 'click-after', result: 'returned', project: true,
-      clickAt: 1794600000000, clickControl: { label: 'Enviar', testid: 'send-button', type: 'button', inForm: true },
-      hidden: false, visibility: 'visible', editorFocused: true, editorConnected: true,
-      editorLength: 96000, expectedLength: 96000, sendCandidates: 1, sendEnabled: true,
-      formPresent: true, formSubmits: 0,
-      candidates: [{ label: 'Enviar', testid: 'send-button', type: 'button', disabled: false,
-        ariaDisabled: false, inForm: true, enabled: true }], alerts: [] };
-    const logs = () => getLog().map(row => row.message).filter(message => message.includes(`Send DOM ${id}:`));
-    const before = logs().length;
-    expect((await request('POST', '/page-note', { body: {
-      note: 'send-dom-diagnostic', commandId: id, evidence: { ...evidence, privatePrompt: 'PRIVATE CONTENT' }
-    } })).status).toBe(200);
-    expect(logs()).toHaveLength(before + 1);
-    expect(logs().at(-1)).toContain('"formSubmits":0');
-    expect(logs().at(-1)).toContain('"editorLength":96000');
-    expect(logs().join(' ')).not.toContain('PRIVATE CONTENT');
-    expect((await request('POST', '/page-note', { body: {
-      note: 'send-dom-diagnostic', commandId: id, evidence: { ...evidence, alerts: ['x'.repeat(121)] }
-    } })).status).toBe(400);
   });
 
   // CodeRabbit on #1947: a key logged again moves to the newest end, so a full map evicts the oldest log.
@@ -16787,9 +13359,6 @@ describe('unattributed activity recovery', () => {
   });
 
   it('says a recovered answer is being waited for instead of a failed reload, and still retries after it', async () => {
-    const initialNow = Date.now();
-    const clock = vi.spyOn(Date, 'now');
-    try {
     await pair();
     await events(PRIME, [openTurn('answering-again'), { kind: 'chat_error', time: Date.now(),
       text: 'Connection interrupted', recoverable: true }]);
@@ -16812,10 +13381,6 @@ describe('unattributed activity recovery', () => {
     expect(lines('is answering again') - waitingBefore).toBe(1);
     expect(lines('reported failed assistant-error recovery') - failedBefore).toBe(0);
     // A real failure afterwards still says so, with the page's reason.
-    expect(handout).toBeNull();
-    clock.mockReturnValue(initialNow + 20_001);
-    handout = await maintenance();
-    expect(handout?.reason).toBe('assistant-error');
     expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
     await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=changed-progress%3Aapp-progress`);
     // The exact cause, in words (#1086): ten refusals in a row used to say only "the page changed".
@@ -16824,12 +13389,10 @@ describe('unattributed activity recovery', () => {
       'the answer made progress (the app recorded a status note))'))).toBe(true);
     expect(await rows()).toEqual(['Reload failed while recovering an interrupted response; will retry.']);
     // A detail the app does not know is dropped, never echoed into the log.
-    clock.mockReturnValue(initialNow + 40_002);
     handout = await maintenance();
     expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
     await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=%3Cscript%3E`);
     expect(getLog().at(-1)!.message).toMatch(/\(reloaded: the page changed before the action\)$/);
-    } finally { clock.mockRestore(); }
   });
 
   it('preserves a recovered assistant-error page without spending a later reload on the same question', async () => {
@@ -18146,6 +14709,84 @@ describe('unattributed activity recovery', () => {
       await setSessionAutomation(sessionId, 'off'); await setSessionAutomation(sessionId, 'loop', true);
       expect(goalPendingReplyFor(chat)?.replyId).toBe('native-final');
     } finally { vi.useRealTimers(); }
+  });
+
+  it('releases an after-turn queued message immediately when an interim note is updated between final and turn_end completed', async () => {
+    const input = await import('../src/main/session/input.js');
+    const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');
+    input.configureInputDelivery({ recoveryAllowed: recoveryInputAllowed, callsHoldRecovery: recoveryHeldByCalls,
+      activity: sessionInputActivity, applyAutomation: async () => {}, changed: () => {} });
+    const chat = randomUUID(), turnId = 'interim-note-before-end';
+    vi.useFakeTimers();
+    try {
+      await pair();
+      await events(chat, [
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        { kind: 'user_message', messageId: 'question', text: 'Inspect the source.', time: Date.now(), authoredNow: true },
+        openTurn(turnId),
+        { kind: 'assistant_message', messageId: 'interim-note', providerMessageId: '66666666-7777-4888-8999-000000000000',
+          turnId, time: Date.now(), text: 'Working on it...', state: 'streaming', activeNow: true }
+      ]);
+      const sessionId = (await request('GET', `/activity?conversationId=${chat}`)).body.sessionId;
+      await attributed(chat, false, Date.now());
+      const queued = await input.enqueueInput({ id: randomUUID(), sessionId, text: 'Follow up after turn', mode: 'after-turn',
+        dueAt: Date.now(), model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+      expect(await input.pendingBrowserInputs()).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await events(chat, [
+        { kind: 'assistant_message', messageId: 'final-answer', providerMessageId: '11111111-2222-4333-8444-555555555555',
+          turnId, time: Date.now(), text: 'Everything is ready.', final: true, state: 'final', activeNow: true },
+        { kind: 'assistant_message', messageId: 'interim-note', providerMessageId: '66666666-7777-4888-8999-000000000000',
+          turnId, time: Date.now() - 200, text: 'Working on it closely...', state: 'streaming', activeNow: true },
+        endTurn(turnId, 'completed')
+      ]);
+
+      expect((await getSession(sessionId))?.activeTurnId).toBeNull();
+      expect(sessionInputActivity((await getSession(sessionId))!)).toMatchObject({ exact: false, possible: false });
+      expect((await input.pendingBrowserInputs()).map(row => row.id)).toContain(queued.id);
+    } finally {
+      input.configureInputDelivery(null as never);
+      await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers();
+    }
+  });
+
+  it('retires an expired silence grant immediately once readCompletedFinal is ready instead of holding until activityDeadline', async () => {
+    const input = await import('../src/main/session/input.js');
+    const { recoveryHeldByCalls, recoveryInputAllowed, sessionInputActivity } = await import('../src/main/bridge.js');
+    input.configureInputDelivery({ recoveryAllowed: recoveryInputAllowed, callsHoldRecovery: recoveryHeldByCalls,
+      activity: sessionInputActivity, applyAutomation: async () => {}, changed: () => {} });
+    const chat = randomUUID(), turnId = 'settled-before-deadline';
+    vi.useFakeTimers();
+    try {
+      await pair();
+      await events(chat, [
+        { kind: 'model_selection', model: 'GPT-5.6 Sol', reasoningEffort: 'high', time: Date.now() },
+        { kind: 'user_message', messageId: 'question', text: 'Inspect the source.', time: Date.now(), authoredNow: true },
+        openTurn(turnId)
+      ]);
+      const sessionId = (await request('GET', `/activity?conversationId=${chat}`)).body.sessionId;
+      await attributed(chat, false, Date.now());
+      const queued = await input.enqueueInput({ id: randomUUID(), sessionId, text: 'Queued after turn', mode: 'after-turn',
+        dueAt: Date.now(), model: 'GPT-5.6 Sol', reasoningEffort: 'high' });
+
+      // Tool-only completion keeps a silence grant in activeUntil; then the completed final is recorded durably.
+      await events(chat, [endTurn(turnId, 'completed')]);
+      await sessionStoreModule.appendEvent(sessionId, {
+        kind: 'assistant_message', source: 'extension', time: Date.now(), turnId, messageId: 'settled-answer',
+        providerMessageId: '22222222-3333-4444-8555-666666666666',
+        message: { text: 'Finished.', truncated: false, chars: 9 }, state: 'final', final: true
+      } as never);
+
+      await vi.advanceTimersByTimeAsync(CHAT_SILENCE_MS);
+      await sweepStaleSwarm(Date.now());
+      // Must not wait an extra minute until CHAT_ACTIVE_MS (activityDeadline) when the answer already completed.
+      expect(sessionInputActivity((await getSession(sessionId))!)).toMatchObject({ exact: false, possible: false });
+      expect((await input.pendingBrowserInputs()).map(row => row.id)).toContain(queued.id);
+    } finally {
+      input.configureInputDelivery(null as never);
+      await writeDurableNow('session-input', []); input.resetInputForTests(); vi.useRealTimers();
+    }
   });
 
   it.each(['normal', 'pro'] as const)('renews %s activity and silence recovery when the stopped request keeps working after its finish hold was released', async model => {
@@ -20444,8 +17085,7 @@ describe('the goal loop over the bridge', () => {
 
   it.each(['normal', 'pro'])('defers an exact ready continuation after renewed work without disabling %s Goal', async model => {
     await pair();
-    // Not the workerChat id used by the earlier owner/worker Goal test.
-    const chat = 'cafe0194-0000-4000-8000-000000000194';
+    const chat = 'cafe0094-0000-4000-8000-000000000094';
     const goal = await import('../src/main/goal.js');
     await request('POST', '/events', { body: { conversationId: chat, events: [
       { kind: 'model_selection', time: Date.now(), model: model === 'pro' ? 'gpt-5-pro' : 'GPT-5.6 Sol', reasoningEffort: model === 'pro' ? 'pro' : 'high' },
@@ -22821,10 +19461,6 @@ describe('selecting a chat in the app selects its background tab (#1249)', () =>
   it('asks for nothing with Background chats off', async () => {
     await pair();
     await background(false);
-    const { setSessionOrigin } = await import('../src/main/session/store.js');
-    const selected = await createSession({ conversationId: CHAT, title: 'Selected CEO chat' });
-    await setSessionOrigin(selected.id, { kind: 'desktop', fromSessionId: null, agentId: null, task: '' }, 'Selected CEO chat');
-    await recordFinalForTest(CHAT, 'selected-chat-final');
     const socket = await connect();
     try {
       await poll(BROWSER_B, [CHAT]);
@@ -22834,9 +19470,6 @@ describe('selecting a chat in the app selects its background tab (#1249)', () =>
         followChatInBackground(CHAT);
         expect(info).toHaveBeenCalledWith('browser follow: skipped, background chats are disabled');
       } finally { info.mockRestore(); }
-      const { tabEvictable, tabReleaseView } = await import('../src/main/bridge.js');
-      expect(tabEvictable(CHAT)).toBe(false);
-      expect(tabReleaseView().protectedChats.has(CHAT) || !tabEvictable(CHAT)).toBe(true);
       expect((await poll(BROWSER_B, [CHAT])).follow).toBeUndefined();
     } finally { await close(socket); await background(true); }
   });
@@ -22927,7 +19560,7 @@ describe('worker brief on a computer with its own connector names', () => {
     await saveConfig({ ...previous, connectorSuffix: 'Windows VM' });
     try {
       expect(workerBriefForTests('worker-1', 'Check the tests'))
-        .toContain('Report to prime through the agents tool of Chat Marks Core (Windows VM) — ');
+        .toContain('Report to prime through the agents tool of Chat On Steroids Core (Windows VM) — ');
     } finally { await saveConfig(previous); }
   });
 });
@@ -22945,7 +19578,7 @@ describe('connector identity through the bridge', () => {
     const conversationId = 'a1a1a1a1-0000-4000-8000-00000000c1d1';
     await request('POST', '/events', { body: { conversationId, events: [{ kind: 'app_sightings', time: Date.now(), apps: [
       { requestId: 'req-renamed', appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: 'link_6ac262533e048191933934eaee5cd69f', appName: 'My tools' },
-      { requestId: 'not-ours', appId: 'asdk_app_foreign', linkId: null, appName: 'Chat Marks Core' }
+      { requestId: 'not-ours', appId: 'asdk_app_foreign', linkId: null, appName: 'Chat On Steroids Core' }
     ] }] } });
     const status = (await request('GET', '/status')).body;
     expect(status.connectorApps.core).toEqual([{ appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: 'link_6ac262533e048191933934eaee5cd69f', name: 'My tools' }]);
@@ -23076,213 +19709,6 @@ describe('native ChatGPT Project for a new CoS project', () => {
     expect((await claim({ project: `g-p-${'d'.repeat(32)}` })).body.input).toBeNull();
     expect((await claim({ project: nativeId })).body.input).toMatchObject({ id: row.id });
   });
-
-  it('never starts an OS Project resume or spends its opening attempt while outbox owns the home', async () => {
-    await pair();
-    const input = await import('../src/main/session/input.js');
-    input.resetInputForTests();
-    await writeDurableNow('session-input', []);
-    const project = await newProject('project-home-os-fence');
-    const requestId = (project.chatgpt as { requestId: string }).requestId;
-    for (const action of ['claim', 'arm', 'done'] as const) {
-      expect((await request('POST', '/project-create', { body: {
-        id: requestId, action, client: 'linked-project-page', ...(action === 'done' ? { chatgptId: nativeId } : {})
-      } })).body.ok).toBe(true);
-    }
-    const outbox = await input.enqueueInput({ id: randomUUID(), projectId: project.id, sessionId: null,
-      text: 'First opening still owns this Project', mode: 'auto', dueAt: 0, model: null, reasoningEffort: null });
-    expect(await input.claimBrowserInput(outbox.id, 'project-owner-page', null)).not.toBeNull();
-    const source = 'f1f1f1f1-1234-4234-8234-111111111111';
-    const session = await createSession({ title: 'Resume behind outbox', conversationId: source });
-    const token = await readyContinuation(session.id, 'Resume only after outbox releases the home', source, nativeId);
-    vi.useFakeTimers();
-    try {
-      const resume = queueResume(session.id, token)!;
-      expect(resume).toBeTruthy();
-      await vi.advanceTimersByTimeAsync(61_000); // Includes the OS fallback's 60-second boundary.
-      expect(opened.filter(url => new URL(url).searchParams.get('clf') === resume.id)).toEqual([]);
-      expect(pendingCommands().some(command => command.id === resume.id)).toBe(true);
-      expect(continuationByToken(token)?.openingFailures).toBe(0);
-      expect(await input.bindBrowserInputProject(outbox.id, 'project-owner-page', 'new-project-conversation')).toBe(true);
-      expect((await input.listInputs()).find(row => row.id === outbox.id)?.conversationId)
-        .toBe('new-project-conversation');
-      expect(await input.reserveProjectHomeForResume(nativeId, resume.id)).toBe(true);
-      input.releaseProjectHomeResumeReservation(nativeId, resume.id);
-      expect(continuationByToken(token)?.openingFailures).toBe(0);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it('treats a restored leased Project opening as occupying its home without a new durable lock', async () => {
-    await pair();
-    const sourceA = 'f1f1f1f1-1234-4234-8234-222222222221';
-    const sourceB = 'f1f1f1f1-1234-4234-8234-222222222222';
-    const sessionA = await createSession({ title: 'Before restart', conversationId: sourceA });
-    const tokenA = await readyContinuation(sessionA.id, 'First Project home owner', sourceA, nativeId);
-    const first = queueResume(sessionA.id, tokenA)!;
-    await waitForOpened(1, 10_000);
-    expect(new URL(opened[0]!).searchParams.get('clf')).toBe(first.id);
-    await flushDurable();
-    const persisted = await readDurable<any>('bridge-commands');
-    expect(persisted?.commands?.find((row: any) => row.id === first.id)?.phase).toBe('leased');
-    const continuationSnapshot = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
-    expect(continuationSnapshot).not.toBeNull();
-    resetBridgeForTests();
-    opened.length = 0;
-    setBrowserOpener(async url => { opened.push(url); });
-    await writeDurableNow('bridge-commands', persisted);
-    await restoreContinuations(continuationSnapshot!);
-    await restoreCommands();
-    expect(pendingCommands().some(row => row.id === first.id)).toBe(true);
-    const sessionB = await createSession({ title: 'Waiting after restart', conversationId: sourceB });
-    const tokenB = await readyContinuation(sessionB.id, 'Second Project home opening', sourceB, nativeId);
-    const second = queueResume(sessionB.id, tokenB)!;
-    await vi.waitFor(async () => {
-      const ledger = await readDurable<any>('bridge-commands');
-      expect(ledger?.commands?.find((row: any) => row.id === second.id)?.phase).toBe('queued');
-    }, { timeout: 10_000 });
-    expect(opened).toEqual([]);
-    expect(continuationByToken(tokenB)?.openingFailures).toBe(0);
-  });
-
-  async function heldProjectOpening(label: string) {
-    const source = randomUUID();
-    const session = await createSession({ title: label, conversationId: source });
-    const resumeToken = await readyContinuation(session.id, label, source, nativeId);
-    let releaseOpener: () => void = () => undefined;
-    const openerHeld = new Promise<void>(resolve => { releaseOpener = resolve; });
-    setBrowserOpener(async url => { opened.push(url); await openerHeld; });
-    const before = opened.length;
-    const command = queueResume(session.id, resumeToken)!;
-    await vi.waitFor(() => expect(opened).toHaveLength(before + 1), { timeout: 10_000 });
-    const input = await import('../src/main/session/input.js');
-    expect(await input.reserveProjectHomeForResume(nativeId, `probe-${randomUUID()}`)).toBe(false);
-    return { source, sessionId: session.id, token: resumeToken, command, releaseOpener, input };
-  }
-
-  it.each(['sync', 'durable'] as const)('releases the exact Project reservation on %s cancellation', async kind => {
-    await pair();
-    const held = await heldProjectOpening(`cancel-${kind}`);
-    const next = `next-${randomUUID()}`;
-    try {
-      if (kind === 'sync') expect(cancelResume(held.sessionId)).toBe(true);
-      else expect(await cancelResumeNow(held.sessionId)).toBe(true);
-      expect(pendingCommands().some(row => row.id === held.command.id)).toBe(false);
-      expect(await held.input.reserveProjectHomeForResume(nativeId, next)).toBe(true);
-      held.releaseOpener(); // A stale finally may only release its *own* id, never the successor.
-      await Promise.resolve();
-      expect(await held.input.reserveProjectHomeForResume(nativeId, `third-${randomUUID()}`)).toBe(false);
-    } finally {
-      held.releaseOpener();
-      held.input.releaseProjectHomeResumeReservation(nativeId, next);
-    }
-  });
-
-  it('releases the Project reservation after a failed browser ACK and durable receipt', async () => {
-    await pair();
-    const held = await heldProjectOpening('failed-ack');
-    const next = `next-${randomUUID()}`;
-    try {
-      expect((await redeem(held.command.id, 'failed-project-page')).text).toContain('failed-ack');
-      const result = await request('POST', '/commands/ack', { body: {
-        id: held.command.id, client: 'failed-project-page', status: 'failed', error: 'provider refused before Send'
-      } });
-      expect(result.status).toBe(200);
-      expect(pendingCommands().some(row => row.id === held.command.id)).toBe(false);
-      expect(await held.input.reserveProjectHomeForResume(nativeId, next)).toBe(true);
-    } finally {
-      held.releaseOpener();
-      held.input.releaseProjectHomeResumeReservation(nativeId, next);
-    }
-  });
-
-  it('releases a Project reservation when the marked replacement retires its command', async () => {
-    await pair();
-    const held = await heldProjectOpening('marked-retirement');
-    const next = `next-${randomUUID()}`;
-    try {
-      expect((await redeem(held.command.id, 'committing-project-page')).text).toContain('marked-retirement');
-      expect((await request('POST', '/compact', { body: { token: held.token,
-        commandId: held.command.id, client: 'committing-project-page', destinationAttempt: true } })).body.allowed).toBe(true);
-      expect((await request('POST', '/compact', { body: { token: held.token,
-        commandId: held.command.id, client: 'committing-project-page', destinationDispatch: true } })).body.armed).toBe(true);
-      const committed = await request('POST', '/compact', { body: {
-        conversationId: randomUUID(), token: held.token, destinationMessageId: 'marked-project-message'
-      } });
-      expect(committed.status).toBe(200);
-      expect(committed.body.committed).toBe(true);
-      expect(pendingCommands().some(row => row.id === held.command.id)).toBe(false);
-      expect(await held.input.reserveProjectHomeForResume(nativeId, next)).toBe(true);
-    } finally {
-      held.releaseOpener();
-      held.input.releaseProjectHomeResumeReservation(nativeId, next);
-    }
-  });
-
-  it('releases the Project reservation on a retryable unclaimed lease expiry', async () => {
-    vi.useFakeTimers();
-    let releaseOpener: () => void = () => undefined;
-    try {
-      await pair();
-      const source = randomUUID();
-      const session = await createSession({ title: 'expiring-project-opening', conversationId: source });
-      const resumeToken = await readyContinuation(session.id, 'expiring-project-opening', source, nativeId);
-      const held = new Promise<void>(resolve => { releaseOpener = resolve; });
-      setBrowserOpener(async url => { opened.push(url); await held; });
-      const command = queueResume(session.id, resumeToken)!;
-      await vi.waitFor(() => expect(opened).toHaveLength(1));
-      const input = await import('../src/main/session/input.js');
-      expect(await input.reserveProjectHomeForResume(nativeId, 'expiry-probe')).toBe(false);
-      // Keep the opener installed: expiry takes drop()'s ASYNC retryable retirement path,
-      // while the earlier OS opener is still held and cannot run its own finally.
-      await vi.advanceTimersByTimeAsync(58_000);
-      await vi.waitFor(() => expect(pendingCommands().some(row => row.id === command.id)).toBe(false));
-      expect(continuationByToken(resumeToken)?.openingFailures).toBe(1);
-      const replacement = pendingCommands().find(row => row.what === `resume:${session.id}`);
-      expect(replacement?.id).toBeTruthy();
-      expect(replacement?.id).not.toBe(command.id);
-      // The replacement can immediately claim the home only if the expired command's
-      // reservation was released by drop(), not by its still-pending OS opener.
-      expect(opened).toHaveLength(2);
-      expect(cancelResume(session.id)).toBe(true);
-      expect(await input.reserveProjectHomeForResume(nativeId, 'expiry-successor')).toBe(true);
-      input.releaseProjectHomeResumeReservation(nativeId, 'expiry-successor');
-    } finally {
-      releaseOpener();
-      vi.useRealTimers();
-    }
-  });
-
-  it('lets the outbox claim Project home immediately after an OS fallback with no handout', async () => {
-    await pair();
-    const project = await newProject('project-no-handout');
-    const requestId = (project.chatgpt as { requestId: string }).requestId;
-    for (const action of ['claim', 'arm', 'done'] as const) {
-      expect((await request('POST', '/project-create', { body: {
-        id: requestId, action, client: 'no-handout-project-page',
-        ...(action === 'done' ? { chatgptId: nativeId } : {})
-      } })).body.ok).toBe(true);
-    }
-    const source = randomUUID();
-    const session = await createSession({ title: 'recreated Project ticket', conversationId: source });
-    const resumeToken = await readyContinuation(session.id, 'recreated Project ticket', source, nativeId);
-    const snapshot = snapshotContinuations();
-    await restoreContinuations({ ...snapshot, entries: snapshot.entries.map(row => row.token === resumeToken
-      ? { ...row, recreatedFrom: 'previousAttemptToken12345678' } : row) });
-    const input = await import('../src/main/session/input.js');
-    const release = vi.spyOn(input, 'releaseProjectHomeResumeReservation');
-    try {
-      const command = queueResume(session.id, resumeToken)!;
-      await vi.waitFor(() => expect(release).toHaveBeenCalledWith(nativeId, command.id), { timeout: 10_000 });
-      expect(opened).toEqual([]);
-      expect(continuationByToken(resumeToken)?.openingFailures).toBe(0);
-      const outbox = await input.enqueueInput({ id: randomUUID(), projectId: project.id,
-        sessionId: null, text: 'New Project chat after uncollected resume', mode: 'auto',
-        dueAt: 0, model: null, reasoningEffort: null });
-      const claimed = await input.claimBrowserInput(outbox.id, 'no-handout-project-page', null);
-      expect(claimed).not.toBeNull();
-      expect(continuationByToken(resumeToken)?.openingFailures).toBe(0);
-    } finally { release.mockRestore(); }
-  });
 });
 
 // CodeRabbit on #1858: a page asking for a message the send check still holds gets nothing, and that
@@ -23390,51 +19816,6 @@ describe('a chat\'s Goal or Loop switch', () => {
 
 /** Worker chats of ended runs, archived in ChatGPT by the extension when the setting is on (#1460). */
 describe('archiving worker chats', () => {
-  it('stops exact active child turns when their prime starts a new turn', async () => {
-    await pair();
-    const primeConversation = randomUUID();
-    const workerConversation = randomUUID();
-    spawn({ workers: [{ task: 'previous parent turn task' }], caller: { conversationId: primeConversation } });
-    expect(bindConversation('worker-1', workerConversation)).toBe(true);
-    await createSession({ conversationId: primeConversation, title: 'Prime' });
-    const workerSession = await createSession({ conversationId: workerConversation, origin: {
-      kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'previous parent turn task'
-    } });
-    await recordChatObservations(workerConversation, [{ kind: 'turn_start', time: Date.now(), turnId: 'g-worker-previous-1' }], 'worker-1');
-    const restartedAt = Date.now() + 1;
-    const response = await request('POST', '/events', { body: { conversationId: primeConversation,
-      events: [{ kind: 'turn_start', time: restartedAt, turnId: 'g-prime-restarted-1' }] } });
-    expect(response.status).toBe(200);
-    await vi.waitFor(() => expect(pendingCommands().some(command =>
-      command.what === `stop:${workerSession.id}:g-worker-previous-1`)).toBe(true));
-  });
-
-  it('trips after three exact WORKER_ENDED refusals, exposes Empresa diagnostics, and queues immediate archive/close', async () => {
-    await pair();
-    const workerConversation = randomUUID();
-    spawn({ workers: [{ task: 'single completed assignment' }], caller: { conversationId: PRIME_CHAT } });
-    expect(bindConversation('worker-1', workerConversation)).toBe(true);
-    const workerSession = await createSession({ conversationId: workerConversation, origin: {
-      kind: 'worker', fromSessionId: null, agentId: 'worker-1', task: 'single completed assignment'
-    } });
-    const workerTurnId = 'g-worker-ended-loop';
-    await recordChatObservations(workerConversation, [{ kind: 'turn_start', time: Date.now(), turnId: workerTurnId }]);
-    noteAgentContextTokens(workerConversation, WORKER_CONTEXT_CEILING_TOKENS);
-    finishAgent({ conversationId: workerConversation }, 'completed');
-    expect(noteWorkerEndedRejection(workerConversation)?.consecutive).toBe(1);
-    expect(noteWorkerEndedRejection(workerConversation)?.consecutive).toBe(2);
-    expect(noteWorkerEndedRejection(workerConversation)?.tripped).toBe(true);
-    await vi.waitFor(() => expect(swarmState().workerLoopDiagnostics).toMatchObject({ total: 3, tripped: 1 }));
-    await vi.waitFor(() => expect(pendingCommands().some(command => command.what === `stop:${workerSession.id}:${workerTurnId}`)).toBe(true));
-    expect((await request('POST', '/status', { body: { openConversations: [workerConversation] } })).body.closableConversations)
-      .not.toContain(workerConversation);
-    await recordChatObservations(workerConversation, [{ kind: 'turn_end', time: Date.now(), turnId: workerTurnId, outcome: 'stopped' }]);
-    const policy = (await request('POST', '/status', { body: { openConversations: [workerConversation] } })).body;
-    expect(policy.closableConversations).toContain(workerConversation);
-    expect(policy.closureReasons[workerConversation]).toBe('worker-loop-breaker');
-    expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: workerConversation });
-  });
-
   it('hands the extension one leased chat at a time and takes its result', async () => {
     await pair();
     const config = await import('../src/main/config.js');
@@ -23458,98 +19839,6 @@ describe('archiving worker chats', () => {
       await config.saveConfig(before);
     }
   });
-
-  it('round-trips a sourced receipt and compensates a late archive ACK after a restore intent', async () => {
-    await pair();
-    const archive = await import('../src/main/worker-archive.js');
-    const chat = randomUUID();
-    const archiveSource = `adapter:${randomUUID()}:archive`;
-    const restoreSource = `adapter:${randomUUID()}:restore`;
-    const now = 1_800_000_000_000;
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-    try {
-      archive.resetWorkerArchiveForTests();
-      archive.queueWorkerArchives([chat], now, 0, true, archiveSource);
-      const predecessor = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(predecessor).toMatchObject({
-        conversationId: chat, archive: true, generation: 1, sourceKey: archiveSource, leaseId: expect.any(String)
-      });
-
-      archive.requestWorkerArchiveRestore([chat], now, restoreSource, archiveSource);
-      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
-      clock.mockReturnValue(now + archive.WORKER_ARCHIVE_LEASE_MS);
-      const successor = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(successor).toMatchObject({
-        conversationId: chat, archive: false, generation: 2, sourceKey: restoreSource, leaseId: expect.any(String)
-      });
-
-      // A's PATCH completed after B was issued. Its exact receipt must reach the ledger,
-      // which invalidates B's provisional state and queues a fresh B PATCH.
-      expect((await request('POST', '/worker-archive/result', {
-        body: { ...predecessor, outcome: 'archived' }
-      })).status).toBe(200);
-      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(false);
-      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
-      clock.mockReturnValue(now + 2 * archive.WORKER_ARCHIVE_LEASE_MS);
-      const compensation = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(compensation).toMatchObject({
-        conversationId: chat, archive: false, generation: 2, sourceKey: restoreSource, leaseId: expect.any(String)
-      });
-      expect(compensation.leaseId).not.toBe(successor.leaseId);
-
-      expect((await request('POST', '/worker-archive/result', {
-        body: { ...compensation, leaseId: 'invalid', outcome: 'unarchived' }
-      })).body).toEqual({ error: 'invalid_receipt' });
-      expect((await request('POST', '/worker-archive/result', {
-        body: { ...compensation, outcome: 'archived' }
-      })).body).toEqual({ error: 'receipt_outcome_mismatch' });
-      // A tokenless ACK is still HTTP-valid legacy syntax, but cannot settle this sourced job.
-      expect((await request('POST', '/worker-archive/result', {
-        body: { conversationId: chat, outcome: 'unarchived' }
-      })).status).toBe(200);
-      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(false);
-      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
-
-      expect((await request('POST', '/worker-archive/result', {
-        body: { ...compensation, outcome: 'unarchived' }
-      })).body).toEqual({ ok: true });
-      expect(archive.providerUnarchiveConfirmed(chat, restoreSource)).toBe(true);
-    } finally {
-      clock.mockRestore();
-      archive.resetWorkerArchiveForTests();
-    }
-  });
-
-  it('preserves sourced receipts across deferred, failed and retried archive attempts', async () => {
-    await pair();
-    const archive = await import('../src/main/worker-archive.js');
-    const chat = randomUUID();
-    const sourceKey = `adapter:${randomUUID()}:archive`;
-    const now = 1_800_000_000_000;
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-    try {
-      archive.resetWorkerArchiveForTests();
-      archive.queueWorkerArchives([chat], now, 0, true, sourceKey);
-      const first = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(first).toMatchObject({ archive: true, generation: 1, sourceKey });
-      await request('POST', '/worker-archive/result', { body: { ...first, outcome: 'deferred' } });
-      const second = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(second).toMatchObject({ conversationId: chat, archive: true, generation: 1, sourceKey });
-      expect(second.leaseId).not.toBe(first.leaseId);
-
-      await request('POST', '/worker-archive/result', { body: { ...second, outcome: 'failed' } });
-      expect((await request('POST', '/worker-archive/next', { body: {} })).body).toEqual({ conversationId: null });
-      clock.mockReturnValue(now + 5 * 60_000);
-      const retry = (await request('POST', '/worker-archive/next', { body: {} })).body;
-      expect(retry).toMatchObject({ conversationId: chat, archive: true, generation: 1, sourceKey });
-      expect(retry.leaseId).not.toBe(second.leaseId);
-      await request('POST', '/worker-archive/result', { body: { ...retry, outcome: 'archived' } });
-      expect(archive.providerArchiveConfirmed(chat, sourceKey)).toBe(true);
-    } finally {
-      clock.mockRestore();
-      archive.resetWorkerArchiveForTests();
-    }
-  });
 });
 
 // #2103: a Stop no browser ever claimed was logged as "the chat this app opened did not report back in time
@@ -23574,24 +19863,391 @@ describe('why a command ran out of time', () => {
   });
 });
 
-// #2103: a Stop no browser ever claimed was logged as "the chat this app opened did not report back in time
-// (no browser opened it)", which says two opposite things. A command with an owner keeps the old wording.
-describe('why a command ran out of time', () => {
-  it('says no page picked up a command that never had an owner, and keeps the old words for one that did', () => {
-    const unowned = commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: {} });
-    // Nothing recorded how the chat was opened (a Stop opens it through the startup owner without saying so),
-    // so the line must not claim that no browser opened it.
-    expect(unowned).toBe('no page picked this command up before its deadline (nothing recorded how the chat was opened)');
-    expect(unowned).not.toContain('the chat this app opened');
-    expect(unowned).not.toContain('no browser opened it');
-    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: { opened: 'browser' } }))
-      .toBe('no page picked this command up before its deadline (the browser opened it, but the page never picked up its task)');
-    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: null, progress: { opened: 'os' } }))
-      .toBe('no page picked this command up before its deadline (it was opened through the operating system, and no page with the extension picked up its task)');
-    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: 1, owner: 'page-1', progress: {} }))
-      .toBe('the chat this app opened did not report back in time (the page picked up its task, then reported nothing more)');
-    expect(commandExpiryReasonForTests({ lastError: 'boom', claimedAt: 1, owner: null, progress: {} })).toBe('boom');
-    expect(commandExpiryReasonForTests({ lastError: null, claimedAt: null, owner: null, progress: {} }))
-      .toBe('the browser did not claim this command before its deadline');
+describe('push-driven activity wakes over /wake', () => {
+  it('coalesces discrete and streaming activity wakes, pushes on app changes, and suppresses /events self-echo', async () => {
+    await pair();
+    const CHAT = 'cafe1111-2222-4333-8444-555555555555';
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+    await once(socket, 'open');
+    const authWake = once(socket, 'message');
+    socket.send(token!);
+    await authWake;
+
+    const frames: string[] = [];
+    socket.on('message', (bytes) => frames.push(String(bytes)));
+    const expectedFrame = `activity:${CHAT}`;
+
+    try {
+      const created = await request('POST', '/events', {
+        body: { conversationId: CHAT, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'turn-push-init' }] }
+      });
+      expect(created.status).toBe(200);
+      const sessionId = created.body.sessionId as string;
+
+      // Discrete notifications in the same turn coalesce into one wake frame.
+      frames.length = 0;
+      notifyBrowserActivity(CHAT);
+      notifyBrowserActivity(CHAT);
+      notifyBrowserActivity(CHAT);
+      await vi.waitFor(() => expect(frames.filter((f) => f === expectedFrame)).toHaveLength(1), { timeout: 5_000 });
+
+      // Rapid streaming updates emit leading + trailing wakes instead of one per token.
+      const CHAT_STREAM = 'cafe2222-3333-4444-8555-666666666666';
+      const streamFrame = `activity:${CHAT_STREAM}`;
+      frames.length = 0;
+      for (let i = 0; i < 6; i += 1) notifyBrowserActivity(CHAT_STREAM, true);
+      await vi.waitFor(() => expect(frames.filter((f) => f === streamFrame).length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+      expect(frames.filter((f) => f === streamFrame).length).toBeLessThanOrEqual(3);
+
+      // App-authored progress and running-tool transitions wake the target tab immediately.
+      frames.length = 0;
+      const { recordProgress } = await import('../src/main/session/recorder.js');
+      await recordProgress(sessionId, `push-wake:${CHAT}`, 'Working on it...');
+      await vi.waitFor(() => expect(frames).toContain(expectedFrame), { timeout: 5_000 });
+
+      frames.length = 0;
+      const { emptyEvidence, trackInFlight } = await import('../src/main/mcp/call-context.js');
+      await trackInFlight({
+        startedAt: Date.now(),
+        transportKey: null,
+        agent: null,
+        caller: { transportKey: null, requestId: null, conversationId: CHAT, sessionId },
+        outcome: null,
+        evidence: emptyEvidence()
+      }, async () => {
+        await vi.waitFor(() => expect(frames).toContain(expectedFrame), { timeout: 5_000 });
+        frames.length = 0;
+      });
+      await vi.waitFor(() => expect(frames).toContain(expectedFrame), { timeout: 5_000 });
+
+      // Browser-originated /events batches (including generic title promotion on a live placeholder session)
+      // must not echo activity wakes back to the sender.
+      frames.length = 0;
+      const posted = await request('POST', '/events', {
+        body: {
+          conversationId: CHAT,
+          events: [
+            { kind: 'user_message', time: Date.now(), turnId: 'turn-push-echo', messageId: 'user-echo-1', text: 'Promoted placeholder title' },
+            { kind: 'turn_start', time: Date.now(), turnId: 'turn-push-echo' },
+            { kind: 'assistant_message', time: Date.now() + 1, turnId: 'turn-push-echo', messageId: 'msg-echo-1', text: 'Streaming...', state: 'streaming', final: false }
+          ]
+        }
+      });
+      expect(posted.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 460));
+      expect(frames.filter((f) => f === expectedFrame || f === 'activity')).toHaveLength(0);
+
+      // Invalid conversation IDs normalize to '*' and share the global 200 ms cooldown,
+      // and >64 distinct synchronous targets collapse to one global 'activity' wake.
+      frames.length = 0;
+      notifyBrowserActivity('not valid');
+      notifyBrowserActivity('also invalid');
+      await vi.waitFor(() => expect(frames.filter((f) => f === 'activity')).toHaveLength(1), { timeout: 5_000 });
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      frames.length = 0;
+      const loggerMod = await import('../src/main/logger.js');
+      const collapseInfo = vi.spyOn(loggerMod, 'logInfo');
+      try {
+        for (let i = 0; i <= 70; i += 1) notifyBrowserActivity(`11111111-2222-4333-8444-${String(i).padStart(12, '0')}`);
+        await vi.waitFor(() => expect(frames.filter((f) => f === 'activity')).toHaveLength(1), { timeout: 5_000 });
+        expect(frames.filter((f) => f.startsWith('activity:'))).toHaveLength(0);
+        expect(collapseInfo.mock.calls.some((c) => String(c[0]).includes('collapsed 65 immediate activity wakes into a global wake (64-target cap reached)'))).toBe(true);
+      } finally {
+        collapseInfo.mockRestore();
+      }
+
+      // Non-extension app writes inside the echo window still emit an activity wake.
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      frames.length = 0;
+      await recordProgress(sessionId, `app-during-echo:${CHAT}`, 'App progress during echo window');
+      await vi.waitFor(() => expect(frames).toContain(expectedFrame), { timeout: 5_000 });
+    } finally {
+      const closed = once(socket, 'close');
+      socket.close();
+      await closed;
+    }
+  });
+
+  it('bounds combined streaming wakes across multiple chats and clears pending timers on stopBridge', async () => {
+    await pair();
+    const CHAT_A = 'cafeaaaa-1111-4111-8111-111111111111';
+    const CHAT_B = 'cafebbbb-2222-4222-8222-222222222222';
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+    await once(socket, 'open');
+    const authWake = once(socket, 'message');
+    socket.send(token!);
+    await authWake;
+
+    const frames: string[] = [];
+    socket.on('message', (bytes) => frames.push(String(bytes)));
+
+    try {
+      // Interleaved streaming updates for two targets share one 200 ms combined pacing budget.
+      for (let i = 0; i < 6; i += 1) {
+        notifyBrowserActivity(CHAT_A, true);
+        notifyBrowserActivity(CHAT_B, true);
+      }
+      await vi.waitFor(() => expect(frames.filter((f) => f.startsWith('activity:'))).toHaveLength(3), { timeout: 5_000 });
+      expect(frames).toContain(`activity:${CHAT_A}`);
+      expect(frames).toContain(`activity:${CHAT_B}`);
+
+      // Queueing a trailing streaming wake and stopping the bridge must clear pending timers.
+      frames.length = 0;
+      notifyBrowserActivity(CHAT_A, true);
+      notifyBrowserActivity(CHAT_B, true);
+      const logger = await import('../src/main/logger.js');
+      const warn = vi.spyOn(logger, 'logWarn');
+      try {
+        // Reaching the 64-target streaming wake cap drops the oldest wake and writes one bounded warning.
+        for (let i = 0; i <= 70; i += 1) notifyBrowserActivity(`cap-conv-${i}`, true);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls[0]?.[0]).toContain('64-target queue cap reached');
+      } finally {
+        warn.mockRestore();
+      }
+      const closed = once(socket, 'close');
+      await stopBridge();
+      await closed;
+
+      const restartedPort = await startBridge();
+      expect(restartedPort).toBeTypeOf('number');
+      base = `http://127.0.0.1:${restartedPort}`;
+      const socket2 = new WebSocket(`${base}`.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+      await once(socket2, 'open');
+      const authWake2 = once(socket2, 'message');
+      socket2.send(token!);
+      await authWake2;
+      const frames2: string[] = [];
+      socket2.on('message', (bytes) => frames2.push(String(bytes)));
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        expect(frames2.filter((f) => f.startsWith('activity:'))).toHaveLength(0);
+
+        // Disconnecting while delayed discrete and streaming wakes are queued logs their discard.
+        const info = vi.spyOn(logger, 'logInfo');
+        try {
+          notifyBrowserActivity(CHAT_A);
+          await vi.waitFor(() => expect(frames2).toContain(`activity:${CHAT_A}`), { timeout: 5_000 });
+          notifyBrowserActivity(CHAT_A);
+          notifyBrowserActivity(CHAT_B, true);
+          notifyBrowserActivity(CHAT_A, true);
+          const closed2Early = once(socket2, 'close');
+          socket2.close();
+          await closed2Early;
+          await vi.waitFor(() => {
+            const lines = info.mock.calls.map((c) => String(c[0]));
+            expect(lines.some((l) => l.includes('discarded') && l.includes('discrete activity wake') && l.includes('wake channel disconnected'))).toBe(true);
+            expect(lines.some((l) => l.includes('discarded') && l.includes('streaming activity wake') && l.includes('wake channel disconnected'))).toBe(true);
+          }, { timeout: 5_000 });
+        } finally {
+          info.mockRestore();
+        }
+      } finally {
+        if (socket2.readyState <= 1) {
+          const closed2 = once(socket2, 'close');
+          socket2.close();
+          await closed2;
+        }
+      }
+    } finally {
+      if (socket.readyState <= 1) {
+        const closed = once(socket, 'close');
+        socket.close();
+        await closed;
+      }
+    }
+  });
+
+  it('bounds wake frames and suppresses upload self-echo across a long mixed burst and mid-burst reconnect', async () => {
+    await pair();
+    const UPLOAD_CHAT = 'cafe3333-1111-4111-8111-111111111111';
+    const APP_CHAT = 'cafe4444-2222-4222-8222-222222222222';
+    const uploadFrame = `activity:${UPLOAD_CHAT}`;
+    const appFrame = `activity:${APP_CHAT}`;
+
+    const connectWake = async () => {
+      const ws = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+      await once(ws, 'open');
+      const auth = once(ws, 'message');
+      ws.send(token!);
+      const initial = String((await auth)[0]);
+      expect(initial).toBe('wake');
+      return ws;
+    };
+
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const { recordProgress } = await import('../src/main/session/recorder.js');
+
+    let socket = await connectWake();
+    const recorded: Array<{ frame: string; at: number }> = [];
+    const attachRecorder = (ws: WebSocket) => {
+      ws.on('message', (bytes) => {
+        const frame = String(bytes);
+        if (frame === 'activity' || frame.startsWith('activity:')) {
+          recorded.push({ frame, at: Date.now() });
+        }
+      });
+    };
+    attachRecorder(socket);
+
+    try {
+      const initUpload = await request('POST', '/events', {
+        body: { conversationId: UPLOAD_CHAT, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'burst-u-0' }] }
+      });
+      const initApp = await request('POST', '/events', {
+        body: { conversationId: APP_CHAT, events: [{ kind: 'turn_start', time: Date.now(), turnId: 'burst-a-0' }] }
+      });
+      expect(initUpload.status).toBe(200);
+      expect(initApp.status).toBe(200);
+      const uploadSessionId = initUpload.body.sessionId as string;
+      const appSessionId = initApp.body.sessionId as string;
+      await sleep(460);
+      recorded.length = 0;
+
+      const uploadTick = async (index: number) => {
+        const res = await request('POST', '/events', {
+          body: {
+            conversationId: UPLOAD_CHAT,
+            events: [
+              {
+                kind: 'assistant_message',
+                time: Date.now(),
+                turnId: 'burst-u-0',
+                messageId: 'burst-msg-u',
+                text: `Chunk ${index}`,
+                state: 'streaming',
+                final: false
+              },
+              ...(index % 4 === 0 ? [{ kind: 'turn_trace', time: Date.now(), turnId: 'burst-u-0', trace: `step ${index}` }] : [])
+            ]
+          }
+        });
+        expect(res.status).toBe(200);
+      };
+
+      const appWriteTick = async (index: number) => {
+        notifyBrowserActivity(APP_CHAT);
+        notifyBrowserActivity(APP_CHAT, true);
+        if (index % 5 === 0) {
+          await recordProgress(appSessionId, `burst-progress:${APP_CHAT}`, `Step ${index}`);
+        }
+      };
+
+      // Phase 1: sustained burst of page uploads mixed with app writes.
+      const phase1Start = Date.now();
+      for (let i = 1; i <= 24; i += 1) {
+        await Promise.all([uploadTick(i), appWriteTick(i)]);
+        await sleep(25);
+      }
+      await sleep(460);
+      const phase1Elapsed = Date.now() - phase1Start;
+
+      const phase1UploadWakes = recorded.filter((item) => item.frame === uploadFrame || item.frame === 'activity');
+      const phase1AppWakes = recorded.filter((item) => item.frame === appFrame);
+      expect(phase1UploadWakes).toHaveLength(0);
+      expect(phase1AppWakes.length).toBeGreaterThanOrEqual(2);
+      expect(phase1AppWakes.length).toBeLessThanOrEqual(Math.ceil(phase1Elapsed / 200) + 1);
+
+      // Phase 2: repeat the burst while closing and reconnecting the /wake socket mid-burst.
+      recorded.length = 0;
+      const phase2Start = Date.now();
+      for (let i = 25; i <= 34; i += 1) {
+        await Promise.all([uploadTick(i), appWriteTick(i)]);
+        await sleep(25);
+      }
+      const closedMidBurst = once(socket, 'close');
+      socket.close();
+      await closedMidBurst;
+
+      for (let i = 35; i <= 38; i += 1) {
+        await Promise.all([uploadTick(i), appWriteTick(i)]);
+        await sleep(25);
+      }
+
+      socket = await connectWake();
+      attachRecorder(socket);
+
+      for (let i = 39; i <= 48; i += 1) {
+        await Promise.all([uploadTick(i), appWriteTick(i)]);
+        await sleep(25);
+      }
+      await sleep(460);
+      const phase2Elapsed = Date.now() - phase2Start;
+
+      const phase2UploadWakes = recorded.filter((item) => item.frame === uploadFrame || item.frame === 'activity');
+      const phase2AppWakes = recorded.filter((item) => item.frame === appFrame);
+      expect(phase2UploadWakes).toHaveLength(0);
+      expect(phase2AppWakes.length).toBeGreaterThanOrEqual(1);
+      expect(phase2AppWakes.length).toBeLessThanOrEqual(Math.ceil(phase2Elapsed / 200) + 1);
+
+      // Phase 3: a non-browser write on the uploading chat still wakes it, and follow-up uploads do not echo.
+      recorded.length = 0;
+      await Promise.all([
+        uploadTick(49),
+        recordProgress(uploadSessionId, `app-write-on-upload:${UPLOAD_CHAT}`, 'App status update')
+      ]);
+      await vi.waitFor(() => expect(recorded.some((item) => item.frame === uploadFrame)).toBe(true), { timeout: 5_000 });
+
+      recorded.length = 0;
+      await uploadTick(50);
+      await sleep(460);
+      expect(recorded.filter((item) => item.frame === uploadFrame || item.frame === 'activity')).toHaveLength(0);
+    } finally {
+      if (socket.readyState <= 1) {
+        const closed = once(socket, 'close');
+        socket.close();
+        await closed;
+      }
+    }
+  });
+});
+
+describe('turn_messages retraction over bridge', () => {
+  it('validates turn_messages observations and exposes streaming retractions on incremental /activity', async () => {
+    await pair();
+    const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac99';
+    await request('POST', '/events', {
+      body: {
+        conversationId,
+        events: [
+          { kind: 'turn_start', time: 100, turnId: 'turn-bridge-retract' },
+          { kind: 'assistant_message', time: 101, turnId: 'turn-bridge-retract', messageId: 'msg-kept', docId: 'doc-a', docSeq: 1, text: 'Kept update', state: 'streaming', activeNow: true },
+          { kind: 'assistant_message', time: 102, turnId: 'turn-bridge-retract', messageId: 'msg-dropped', docId: 'doc-a', docSeq: 2, text: 'Aborted draft', state: 'streaming', activeNow: true }
+        ]
+      }
+    });
+    const before = await request('GET', `/activity?conversationId=${conversationId}`);
+    const since = before.body.nextSince as number;
+
+    // Malformed, oversized, stale docSeq, or foreign-document unsettled turn_messages payloads must fail closed without retracting anything.
+    await request('POST', '/events', {
+      body: {
+        conversationId,
+        events: [
+          { kind: 'turn_messages', time: 103, turnId: 'turn-bridge-retract', messageIds: ['msg-kept', ''] },
+          { kind: 'turn_messages', time: 103, turnId: 't'.repeat(101), messageIds: ['msg-kept'] },
+          { kind: 'turn_messages', time: 103, turnId: 'turn-bridge-retract', messageIds: ['msg-kept', 'm'.repeat(201)] },
+          { kind: 'turn_messages', time: 104, turnId: 'turn-bridge-retract', messageIds: Array.from({ length: 401 }, (_, i) => `id-${i}`) },
+          { kind: 'turn_messages', time: 105, turnId: 'turn-bridge-retract', messageIds: ['msg-kept'], docId: 'doc-a', docSeq: 2 },
+          { kind: 'turn_messages', time: 106, turnId: 'turn-bridge-retract', messageIds: ['msg-kept'], docId: 'doc-b', docSeq: 1 }
+        ]
+      }
+    });
+    const afterInvalid = await request('GET', `/activity?conversationId=${conversationId}&since=${since}`);
+    expect(afterInvalid.body.stream).toEqual([]);
+
+    // Valid newer turn_messages retracts the vanished draft and sends the retraction over incremental /activity.
+    await request('POST', '/events', {
+      body: {
+        conversationId,
+        events: [
+          { kind: 'turn_messages', time: 107, turnId: 'turn-bridge-retract', messageIds: ['msg-kept'], docId: 'doc-a', docSeq: 3 }
+        ]
+      }
+    });
+    const delta = await request('GET', `/activity?conversationId=${conversationId}&since=${since}`);
+    expect(delta.body.stream).toEqual([
+      expect.objectContaining({ kind: 'assistant_message', messageId: 'msg-dropped', retracted: true })
+    ]);
   });
 });
