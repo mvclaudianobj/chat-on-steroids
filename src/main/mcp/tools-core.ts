@@ -42,7 +42,7 @@ import { logInfo, logWarn } from '../logger.js';
 import { SandboxError, isAbsoluteVirtualPath, isNativeWindowsPath, resolvePath, strayVirtualPath } from '../sandbox.js';
 import { currentWorkspace, primeWorkspace } from '../workspace.js';
 import { getSessionProject } from '../projects.js';
-import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers } from '../agent-admission.js';
+import { acceptAgentMutation, measureSleepingWorkers, spawnAgentWorkers, wakeQueuedStoppedWorkers } from '../agent-admission.js';
 import { checkpointBeforePatch } from '../checkpoints/index.js';
 import type { Capabilities, Root } from '../../shared/types.js';
 import { commandHasSameArguments, evaluateCommandAllowlist } from '../../shared/command-allowlist.js';
@@ -1665,6 +1665,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
           }
           const { info, report, repeat } = staged;
           if (report) await recordAgentMessage(report, 'sent', info.conversationId);
+          if (info.state === 'sleeping' && info.runId) await wakeQueuedStoppedWorkers([info.id], info.runId);
           // A retry is answered as a retry. Repeating "marked finished" would read as a
           // second finish and invite the model to keep going until it gets a different
           // answer, which is how one lost result became a queue of identical reports.

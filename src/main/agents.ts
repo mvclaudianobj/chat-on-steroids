@@ -3025,6 +3025,8 @@ function stageMessagesActive(
     assertRoom(to, already + 1);
     perRecipient.set(to.info.id, already + 1);
     const message = newMessage(from.info.id, to.info.id, trimmed);
+    if (from.info.role === 'prime' && to.info.role === 'worker' &&
+        (to.info.state === 'active' || to.info.state === 'detached')) message.queuedWhileBusy = true;
     // This is not derived from model-authored text or a supplied sender field:
     // requireMember() above resolved the bound caller to this worker.
     if (from.info.role === 'worker' && to.info.role === 'prime' && caller.conversationId)
@@ -3139,6 +3141,8 @@ function offerAgentMessages(agent: Agent, onFinish = false, maxChars = MAX_INBOX
   let offeredChars = 0;
   for (const message of agent.queue) {
     if (message.ackedAt !== null || message.offeredViaRevival || message.revivalDeliveryUncertainCommandId || unpublishedMessages.has(message)) continue;
+    // Prime instructions accepted during a busy worker turn use the next browser wake.
+    if (message.queuedWhileBusy) continue;
     if (offeredChars + message.text.length > maxChars) break;
     waiting.push(message);
     offeredChars += message.text.length;
@@ -3551,8 +3555,8 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     silenceRecoveryRequestOriginMax: null
   };
   // A message never offered to the worker is not lost: it stays in this inbox and reaches the
-  // worker next, either on this finish result or through the revival that wakes it for exactly
-  // that unread work. Calling it unread made the prime distrust a result that was fine (#551).
+  // worker next. Instructions queued during a busy turn wait for revival. Calling queued
+  // instructions unread made the prime distrust a result that was fine (#551).
   // Only a message already offered on an earlier finish (a possibly lost retry), or any message
   // to a worker that ends for good, is genuinely uncertain.
   const queuedNext = terminal ? [] : unconfirmed.filter(id => agent.queue.some(message => message.id === id && message.offeredAt === null));
@@ -4248,7 +4252,8 @@ export function clearWorkerRevivalDeliveryUncertain(
  * and still believes it is finished.
  */
 function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
-  const waiting: AgentMessage[] = [];
+  const messageIds: string[] = [];
+  const parts: string[] = [];
   let chars = 0;
   for (const message of agent.queue) {
     // A browser `sent` ACK is stronger than an ordinary MCP offer: ChatGPT already accepted
@@ -4257,20 +4262,22 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
     // a later revival in the meantime. This matters especially across feature-disable parking:
     // an active revived worker can be put back to sleep before it makes another tool call.
     if (message.ackedAt !== null || message.offeredViaRevival || message.revivalDeliveryUncertainCommandId || unpublishedMessages.has(message)) continue;
-    if (waiting.length > 0 && chars + message.text.length > MAX_INBOX_OFFER_CHARS) break;
-    waiting.push(message);
-    chars += message.text.length;
-    // Existing inbox rows are the legacy work queue. Preserve their order and migrate them
-    // lazily: one exact message becomes the next user turn; the rest remain app-owned.
-    break;
+    const part = message.queuedWhileBusy ? `*** instrução ${parts.length + 1} ***\n${message.text}` : message.text;
+    const cost = part.length + (parts.length > 0 ? 2 : 0);
+    if (parts.length > 0 && (!message.queuedWhileBusy || chars + cost > MAX_INBOX_OFFER_CHARS)) break;
+    parts.push(part);
+    messageIds.push(message.id);
+    chars += cost;
+    // Work admitted while sleeping keeps its original one-assignment-per-turn semantics.
+    if (!message.queuedWhileBusy) break;
   }
-  const body = waiting.map((message) => message.text).join('\n\n');
+  const body = parts.join('\n\n');
   const text =
-    (body || 'The prime agent has more work for you; check your inbox on the next tool result.') +
+    (body || 'The prime agent has woken you to continue your work.') +
     `\n\n(Chat Marks: you are still ${agent.info.id} in the same run, and this is the prime agent talking to ` +
     'you again in the chat you already know. Pick up from what you did here before rather than starting over. ' +
     `Report with ${ownCoreHint() ? `the agents tool${ownCoreHint()}: ` : 'agents '}action=message to="prime" as you go and action=finish when this piece is done.)`;
-  return { text, messageIds: waiting.map((message) => message.id) };
+  return { text, messageIds };
 }
 
 type WorkerAssignment = Pick<
@@ -4467,8 +4474,8 @@ export function noteWorkerRevived(
     message.offeredViaRevival = true;
     message.revivalDeliveryUncertainCommandId = null;
   }
-  // The accepted browser payload owns exactly one step. A legacy command may have carried
-  // several ids; in that case retain the oldest as the current step and do not replay the rest.
+  // The accepted browser payload owns one turn. The oldest delivered ID guards that turn;
+  // every ID in the payload has its own revival receipt and is excluded from replay.
   agent.info.activeTaskMessageId ??= agent.queue.find(message => offered.has(message.id))?.id ?? null;
   recount(agent);
   logInfo(`multi-agent: revival message reached ${id} in conversation ${conversationId}; waiting for worker liveness`);

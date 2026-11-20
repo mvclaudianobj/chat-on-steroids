@@ -1179,6 +1179,8 @@ export interface AgentMessage {
    * to the receiving prime.
    */
   fromRunId?: string;
+  /** Prime instruction accepted while the recipient's worker turn was busy. */
+  queuedWhileBusy?: true;
   time: number;
   text: string;
   /** When it was last written into a tool result. Re-offered until acknowledged. */

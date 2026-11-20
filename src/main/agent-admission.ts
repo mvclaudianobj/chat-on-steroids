@@ -1,6 +1,6 @@
 import nodePath from 'node:path';
 import { getConfig } from './config.js';
-import { agentInfoForOwnedConversation, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
+import { agentInfoForOwnedConversation, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, stageQueuedWorkerRevivals, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
 import { setWorkspaceFor } from './workspace.js';
 import { createSession, currentSessionOwnersForConversation, findSessionByConversation, setSessionTabAutoClosed } from './session/store.js';
@@ -166,6 +166,21 @@ export async function acceptWorkerRevival(
       throw new Error(`Worker revival rollback could not be made durable (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)})`);
     }
     throw error;
+  }
+}
+
+/**
+ * Reserve the next worker turn durably before handing it to the browser. The existing
+ * revival protocol waits for the previous ChatGPT turn to settle before redeeming the brief.
+ */
+export async function wakeQueuedStoppedWorkers(ids: readonly string[], runId: string): Promise<void> {
+  try {
+    const staged = stageQueuedWorkerRevivals(ids, runId);
+    if (staged.waking.length === 0) return;
+    await acceptWorkerRevival(staged, 'queued work could not reserve a durable revival after its worker stopped');
+    requestWorkerRevivals(staged.waking, runId);
+  } catch (error) {
+    logWarn(`multi-agent: queued work could not reserve a durable revival after its worker stopped — ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

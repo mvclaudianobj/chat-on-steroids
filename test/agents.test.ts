@@ -923,41 +923,41 @@ describe('star topology', () => {
 describe('at-least-once delivery', () => {
   it('re-offers an unacknowledged message and retires it only on the next call', () => {
     startSwarm(1);
-    startWorker('worker-1');
-    sendMessage(prime, 'worker-1', 'a correction');
+    const worker = startWorker('worker-1');
+    sendMessage(worker.caller, PRIME_ID, 'a worker report');
 
-    const first = offerMessages('worker-1');
+    const first = offerMessages(PRIME_ID);
     expect(first).toHaveLength(1);
     expect(first[0]?.offers).toBe(1);
 
     // The result never came back, so the same message is offered again rather than lost.
-    const second = offerMessages('worker-1');
+    const second = offerMessages(PRIME_ID);
     expect(second).toHaveLength(1);
     expect(second[0]?.offers).toBe(2);
 
-    // The worker's next authenticated call is the evidence the previous result arrived.
-    expect(acknowledgeOffers('worker-1')).toHaveLength(1);
-    expect(pendingCount('worker-1')).toBe(0);
-    expect(offerMessages('worker-1')).toEqual([]);
+    // The prime's next authenticated call is the evidence the previous result arrived.
+    expect(acknowledgeOffers(PRIME_ID)).toHaveLength(1);
+    expect(pendingCount(PRIME_ID)).toBe(0);
+    expect(offerMessages(PRIME_ID)).toEqual([]);
   });
 
   it('offers a bounded inbox batch so a deep queue cannot make every tool result enormous', () => {
     startSwarm(1);
-    startWorker('worker-1');
+    const worker = startWorker('worker-1');
     for (let index = 0; index < 20; index++) {
-      sendMessage(prime, 'worker-1', `message-${index} ${'x'.repeat(3_980)}`);
+      sendMessage(worker.caller, PRIME_ID, `message-${index} ${'x'.repeat(3_980)}`);
     }
 
-    const first = offerMessages('worker-1');
+    const first = offerMessages(PRIME_ID);
     // The old broker appended every waiting row in one go. Even this 20-message fixture was
     // ~80k characters; the real queue limit permits ~800k before MCP framing/tool output is
     // counted. A result too large to reach ChatGPT is then re-offered unchanged forever.
     expect(first.length).toBeLessThan(20);
     expect(first.reduce((sum, message) => sum + message.text.length, 0)).toBeLessThanOrEqual(32_000);
 
-    const delivered = acknowledgeOffers('worker-1');
+    const delivered = acknowledgeOffers(PRIME_ID);
     expect(delivered.map((message) => message.id)).toEqual(first.map((message) => message.id));
-    const second = offerMessages('worker-1');
+    const second = offerMessages(PRIME_ID);
     expect(second.length).toBeGreaterThan(0);
     expect(second.some((message) => first.some((prior) => prior.id === message.id))).toBe(false);
   });
@@ -968,6 +968,53 @@ describe('at-least-once delivery', () => {
     for (let i = 0; i < 200; i++) sendMessage(prime, 'worker-1', `message ${i}`);
     expect(() => sendMessage(prime, 'worker-1', 'one too many')).toThrow(AgentError);
     expect(pendingCount('worker-1')).toBe(200);
+  });
+
+  it.each(['active', 'detached'] as const)('keeps instructions out of a %s worker turn and composes them at the next revival', state => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    if (state === 'detached') expect(workerConversationGone('c-worker-1')).toBe(true);
+    const first = sendMessage(prime, 'worker-1', 'Revise o contrato da fila.');
+    const second = sendMessage(prime, 'worker-1', 'Adicione o teste de retomada.');
+
+    expect(swarmState().agents.find((agent) => agent.id === 'worker-1')?.state).toBe(state);
+    expect(offerMessages('worker-1')).toEqual([]);
+    expect(offerMessagesForConversation('c-worker-1')?.messages).toEqual([]);
+    expect(pendingCount('worker-1')).toBe(2);
+
+    finishAgent(worker.caller, 'Concluí a tarefa atual.');
+    expect(offerMessages('worker-1', true)).toEqual([]);
+    const staged = stageQueuedWorkerRevivals(['worker-1']);
+    expect(staged.waking).toEqual(['worker-1']);
+    staged.commit();
+
+    const revival = pendingWorkerRevivals()[0]!;
+    expect(revival.text).toContain('*** instrução 1 ***\nRevise o contrato da fila.');
+    expect(revival.text).toContain('*** instrução 2 ***\nAdicione o teste de retomada.');
+    expect(revival.messageIds).toEqual([first.id, second.id]);
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', revival.messageIds)).toBe(true);
+    expect(acknowledgeOffers('worker-1', false, Date.now() + 1)).toHaveLength(2);
+    expect(pendingCount('worker-1')).toBe(0);
+  });
+
+  it('retains an ordered overflow for the next wake after the browser confirms the first batch', () => {
+    startSwarm(1);
+    const worker = startWorker('worker-1');
+    const rows = Array.from({ length: 10 }, (_, index) =>
+      sendMessage(prime, 'worker-1', `${index} ${'x'.repeat(3_998)}`));
+    finishAgent(worker.caller, 'current turn done');
+    stageQueuedWorkerRevivals(['worker-1']).commit();
+    const first = pendingWorkerRevivals()[0]!;
+    expect(first.messageIds).toEqual(rows.slice(0, 7).map(row => row.id));
+    expect(noteWorkerRevived('worker-1', 'c-worker-1', first.messageIds, 'first-batch')).toBe(true);
+    expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
+
+    const settled = stageWorkerConversationFinish('c-worker-1', 'first batch done')!;
+    expect(settled.report?.text).toContain('first batch done');
+    settled.commit();
+    expect(pendingCount('worker-1')).toBe(3);
+    stageQueuedWorkerRevivals(['worker-1']).commit();
+    expect(pendingWorkerRevivals()[0]?.messageIds).toEqual(rows.slice(7).map(row => row.id));
   });
 
   // A run does not end because its workers did. The prime is the run, and it is still
@@ -1980,8 +2027,10 @@ describe('a worker that is sleeping', () => {
       persisted.push(snapshot);
     });
     startSwarm(1);
-    startWorker('worker-1');
-    sendMessage(prime, 'worker-1', 'also inspect the parser edge case');
+    const worker = startWorker('worker-1');
+    finishAgent(worker.caller, 'first piece done');
+    stageMessages(prime, [{ to: 'worker-1', text: 'also inspect the parser edge case' }]).commit();
+    expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
     const offered = offerMessages('worker-1');
     expect(offered).toHaveLength(1);
     expect(pendingCount('worker-1')).toBe(1);
@@ -2398,15 +2447,15 @@ describe('a worker that is sleeping', () => {
     const during = swarmState().agents.find((agent) => agent.id === 'worker-1');
     expect(during?.state).toBe('active');
     expect(during?.revivable).toBe(false);
-    // The ceiling revokes the *next wake*, not live messaging. Prime redirects sent while this
-    // exact worker is still active must remain deliverable through its normal inbox.
+    // Crossing the ceiling does not interrupt the current turn or inject a new instruction.
     expect(() => sendMessage(prime, 'worker-1', 'include the last parser edge case')).not.toThrow();
-    expect(offerMessages('worker-1').at(-1)?.text).toBe('include the last parser edge case');
+    expect(offerMessages('worker-1')).toEqual([]);
     expect(() => sendMessage(worker.caller, PRIME_ID, 'still going')).not.toThrow();
 
     const done = finishAgent(worker.caller, 'the last thing it will ever do');
     expect(done.info.state).toBe('finished');
     expect(done.info.revivable).toBe(false);
+    expect(done.report?.text).toContain('ended without ever confirming 1 message(s)');
     expect(() => sendMessage(prime, 'worker-1', 'once more')).toThrow(/finished/);
   });
 
@@ -3638,10 +3687,11 @@ describe('restart', () => {
     // The prime is still the same chat, and the worker is still in its own.
     expect(identify(prime).id).toBe(PRIME_ID);
     expect(identify({ conversationId: 'c-worker-1' }).id).toBe('worker-1');
-    // An offer that was in flight when the app stopped is offered again, not lost.
-    expect(offerMessages('worker-1').map((message) => message.text)).toEqual([
-      'keep going, but check the parser'
-    ]);
+    expect(offerMessages('worker-1')).toEqual([]);
+    expect(pendingCount('worker-1')).toBe(1);
+    finishAgent({ conversationId: 'c-worker-1' }, 'done after restart');
+    stageQueuedWorkerRevivals(['worker-1']).commit();
+    expect(pendingWorkerRevivals()[0]?.text).toContain('keep going, but check the parser');
   });
 
   it('replays a queued worker spawn when the bridge registers after the restore', () => {
@@ -3988,8 +4038,13 @@ describe('through the MCP endpoint', () => {
       const message = await replyWithRequestId('wfr_mcp_recovered_fleet', 'message', { run_id: recoveredRun, to: 'worker-1', text: 'Only recovered worker' });
       expect(message.result?.isError, textOfReply(message)).not.toBe(true);
       expect(offerMessagesForConversation('mcp-original-worker')?.messages).toEqual([]);
-      expect(offerMessagesForConversation('mcp-recovered-worker')?.messages[0]?.text).toBe('Only recovered worker');
+      expect(offerMessagesForConversation('mcp-recovered-worker')?.messages).toEqual([]);
       await asChat('mcp-recovered-worker', 'finish', { result: 'Done with first task' });
+      const queued = pendingWorkerRevivals().find(worker => worker.runId === recoveredRun)!;
+      expect(queued.conversationId).toBe('mcp-recovered-worker');
+      expect(queued.text).toContain('*** instrução 1 ***\nOnly recovered worker');
+      expect(noteWorkerRevived(queued.id, queued.conversationId, queued.messageIds, undefined, recoveredRun)).toBe(true);
+      await asChat('mcp-recovered-worker', 'finish', { result: 'Done with queued task' });
       // As a prime does: it hears the finish (its status call delivers the report), and the family is parked
       // before it is woken. Under CI load the wake used to race the parking and found the run still active,
       // so it came back with the same incarnation (Windows, 2026-11-02, both attempts).
@@ -4804,7 +4859,8 @@ describe('through the MCP endpoint', () => {
   it('does not tell the prime a worker missed a message that the finish call itself confirms', async () => {
     startSwarm(1);
     bindConversation('worker-1', 'c-worker-1');
-    sendMessage(prime, 'worker-1', 'include the parser edge case in your final result');
+    finishAgent({ conversationId: 'c-worker-1' }, 'first piece done');
+    stageMessages(prime, [{ to: 'worker-1', text: 'include the parser edge case in your final result' }]).commit();
 
     // This result offers the instruction. It stays pending until the worker's *next* exact
     // call, because that next call is the broker's evidence that this result reached ChatGPT.
@@ -4818,8 +4874,7 @@ describe('through the MCP endpoint', () => {
     await asChat('c-worker-1', 'finish', { result: 'parser edge case included' });
     expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.pending).toBe(0);
     const report = offerMessagesForConversation(PRIME_CHAT)?.messages.find((message) =>
-      message.text.includes('[worker-1 reported]')
-    );
+      message.text.includes('parser edge case included'));
     expect(report?.text).toContain('parser edge case included');
     expect(report?.text).not.toContain('ended without ever confirming');
   });
@@ -4940,18 +4995,19 @@ describe('through the MCP endpoint', () => {
     expect(pendingCount(PRIME_ID)).toBe(0);
   });
 
-  it('pushes waiting messages onto a worker result and acknowledges them on the next call', async () => {
+  it('leaves busy worker instructions queued across ordinary and finish MCP results', async () => {
     startSwarm(1);
     bindConversation('worker-1', 'c-worker-1');
 
-    sendMessage(prime, 'worker-1', 'stop and check the parser first');
+    const queued = sendMessage(prime, 'worker-1', 'stop and check the parser first');
     const withMessage = await asChat('c-worker-1', 'status');
-    expect(withMessage).toContain('stop and check the parser first');
+    expect(withMessage).not.toContain('stop and check the parser first');
 
-    // The next placed call is what retires it, so a lost result is re-offered.
     const after = await asChat('c-worker-1', 'status');
     expect(after).not.toContain('stop and check the parser first');
-    expect(pendingCount('worker-1')).toBe(0);
+    const finished = await asChat('c-worker-1', 'finish', { result: 'current task done' });
+    expect(finished).not.toContain('stop and check the parser first');
+    expect(pendingWorkerRevivals().find(worker => worker.conversationId === 'c-worker-1')?.messageIds).toEqual([queued.id]);
   });
 
   it('does not let an MCP call already in flight across a browser revival ACK consume or repeat the wake text', async () => {
@@ -5027,7 +5083,7 @@ describe('through the MCP endpoint', () => {
     expect(pendingCount('worker-1')).toBe(0);
   }, 45_000);
 
-  it('keeps a terminal worker tombstone only for finish retry and re-offers the lost finish inbox', async () => {
+  it('keeps a terminal worker tombstone for finish retry without injecting busy instructions', async () => {
     startSwarm(1);
     bindConversation('worker-1', 'c-worker-1');
     sendMessage(prime, 'worker-1', 'check the parser before you stop');
@@ -5035,15 +5091,14 @@ describe('through the MCP endpoint', () => {
     // welcome back on its own next call.
     fillContext('c-worker-1');
 
-    // The message is first offered on the finish result. If that result is lost, another
-    // finish call is not evidence that the worker saw it and must not ACK it.
+    // A terminal worker cannot be revived. Its finish must not expose queued instructions.
     const first = await asChat('c-worker-1', 'finish', { result: 'done' });
-    expect(first).toContain('check the parser before you stop');
+    expect(first).not.toContain('check the parser before you stop');
     expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.pending).toBe(1);
 
     const retry = await asChat('c-worker-1', 'finish', { result: 'done, retry after lost result' });
     expect(retry).toMatch(/already finished|already.*done/i);
-    expect(retry).toContain('check the parser before you stop');
+    expect(retry).not.toContain('check the parser before you stop');
     expect(swarmStateForCaller(prime).agents.find((agent) => agent.id === 'worker-1')?.pending).toBe(1);
 
     // The tombstone is not general membership. The same terminal chat still cannot use the
@@ -5548,9 +5603,12 @@ describe('simultaneous independent prime families', () => {
     sendMessage(prime, 'worker-1', 'A-only instruction');
     sendMessage(primeB, 'worker-1', 'B-only instruction');
     expect(offerMessages('worker-1')).toEqual([]);
-    expect(offerMessagesForConversation('parallel-worker-a')?.messages.map(m => m.text)).toEqual(['A-only instruction']);
-    expect(offerMessagesForConversation('parallel-worker-b')?.messages.map(m => m.text)).toEqual(['B-only instruction']);
+    expect(offerMessagesForConversation('parallel-worker-a')?.messages).toEqual([]);
+    expect(offerMessagesForConversation('parallel-worker-b')?.messages).toEqual([]);
     finishAgent({ conversationId: 'parallel-worker-a' }, 'A-only result');
+    stageQueuedWorkerRevivals(['worker-1'], a.runId).commit();
+    expect(pendingWorkerRevivals().find(revival => revival.runId === a.runId)?.text).toContain('A-only instruction');
+    expect(pendingWorkerRevivals().find(revival => revival.runId === a.runId)?.text).not.toContain('B-only instruction');
     expect(offerMessagesForConversation(PRIME_CHAT)?.messages.map(m => m.text).join('')).toContain('A-only result');
     expect(offerMessagesForConversation(primeB.conversationId)?.messages).toEqual([]);
     expect(() => recruit({ conversationId: 'parallel-worker-b' }, 1)).toThrow(/worker/i);
@@ -5711,8 +5769,9 @@ describe('simultaneous independent prime families', () => {
     resetAgentsForTests(); restoreSwarm(snapshot);
     expect(currentRunId(PRIME_CHAT)).toBe(a.runId);
     expect(currentRunId(primeB.conversationId!)).toBe(b.runId);
-    expect(offerMessagesForConversation('parallel-worker-a')?.messages.map(m => m.text)).toEqual(['durable A']);
-    expect(offerMessagesForConversation('parallel-worker-b')?.messages.map(m => m.text)).toEqual(['durable B']);
+    expect(offerMessagesForConversation('parallel-worker-a')?.messages).toEqual([]);
+    expect(offerMessagesForConversation('parallel-worker-b')?.messages).toEqual([]);
+    expect(pendingCount('worker-1', a.runId)).toBe(1);
     expect(acknowledgeOffers('worker-1', false, Infinity, 'old-incarnation')).toEqual([]);
     expect(pendingCount('worker-1', b.runId)).toBe(1);
   });
@@ -6022,10 +6081,10 @@ describe('finished worker chats', () => {
     expect(await persistCompletedReportAcksNow()).toBe(true);
     expect(completedIdleWorkerAssignments()).toHaveLength(1);
   });
-  it('restores the pending ACK guard when a queued-worker revival rolls back', async () => {
+  it('keeps the busy instruction queued when its staged revival and the report ACK roll back', async () => {
     startSwarm(1);
     const worker = startWorker('worker-1');
-    sendMessage(prime, 'worker-1', 'queued R2 assignment');
+    const queued = sendMessage(prime, 'worker-1', 'queued R2 assignment');
     finishAgent(worker.caller, 'R1 completed');
     offerMessages(PRIME_ID);
     acknowledgeOffers(PRIME_ID);
@@ -6044,15 +6103,18 @@ describe('finished worker chats', () => {
     expect(staged.waking).toEqual(['worker-1']);
     staged.rollback();
     expect(statusForCaller(prime).state.agents.find(info => info.id === 'worker-1')?.state).toBe('sleeping');
-    offerMessages('worker-1');
-    acknowledgeOffers('worker-1');
+    expect(offerMessages('worker-1')).toEqual([]);
+    expect(acknowledgeOffers('worker-1')).toEqual([]);
     expect(completedIdleWorkerAssignments()).toEqual([]);
     release();
     await expect(ackBarrier).rejects.toThrow('injected ACK barrier rejection');
     expect(completedIdleWorkerAssignments()).toEqual([]);
     onSwarmPersistNow(async () => undefined);
     expect(await persistCompletedReportAcksNow()).toBe(true);
-    expect(completedIdleWorkerAssignments()).toHaveLength(1);
+    const retried = stageQueuedWorkerRevivals(['worker-1']);
+    expect(retried.waking).toEqual(['worker-1']);
+    retried.commit();
+    expect(pendingWorkerRevivals()[0]?.messageIds).toEqual([queued.id]);
   });
   it('does not restore close authority from a rejected preparatory ACK snapshot', async () => {
     startSwarm(1);

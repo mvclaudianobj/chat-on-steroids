@@ -38,7 +38,7 @@ import { fsForRoot } from '../remote/project-fs.js';
 import { CAPABILITY_LABELS, WRITE_CAPABILITIES } from '../../shared/types.js';
 import { FsOpError, formatBytes, type FileInfo } from '../fsops.js';
 import { logInfo, logWarn } from '../logger.js';
-import { acceptWorkerRevival } from '../agent-admission.js';
+import { wakeQueuedStoppedWorkers } from '../agent-admission.js';
 import { toolSchema } from './tool-declarations.js';
 import {
   SandboxError,
@@ -87,10 +87,8 @@ import {
   hasRetiredWorkerLeases,
   offerMessagesForCaller,
   workerPrimeOwner,
-  requestWorkerRevivals,
   releaseQuiescentRun,
   retiredWorkerForConversation,
-  stageQueuedWorkerRevivals,
   swarmRunning,
   isReviewerConversation
 } from '../agents.js';
@@ -1154,19 +1152,7 @@ async function dispatchTracked(
     if (!runId) continue;
     quietByRun.set(runId, [...(quietByRun.get(runId) ?? []), entry.info.id]);
   }
-  for (const [runId, ids] of quietByRun) {
-    const deferredWake = stageQueuedWorkerRevivals(ids, runId);
-    if (deferredWake.waking.length > 0) {
-      try {
-        await acceptWorkerRevival(deferredWake, 'could not durably reserve queued work for a worker that just fell asleep');
-        requestWorkerRevivals(deferredWake.waking, runId);
-      } catch (err) {
-        logWarn(
-          `multi-agent: could not durably reserve queued work for a worker that just fell asleep — ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    }
-  }
+  for (const [runId, ids] of quietByRun) await wakeQueuedStoppedWorkers(ids, runId);
   context.agent = isFinish ? agentForFinishCaller(context.caller) : agentForCaller(context.caller);
   const retiredWorker = retiredWorkerForConversation(context.caller.conversationId);
   // A ceiling-silenced worker is deliberately neither reusable nor terminal. The only ordinary

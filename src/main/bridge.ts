@@ -258,7 +258,6 @@ import { ownCoreHint,
   primeConversation,
   currentRunId,
   workerBootstrapWorktreeIdentity,
-  requestWorkerRevivals,
   rollbackWorkerRevivalClaim,
   releaseQuiescentRun,
   retiredWorkerForConversation,
@@ -268,7 +267,6 @@ import { ownCoreHint,
   notePageGenerating,
   occupiesSlot,
   sleepWorker,
-  stageQueuedWorkerRevivals,
   swarmState,
   swarmTransferActive,
   noteAgentAlive,
@@ -282,7 +280,7 @@ import { ownCoreHint,
   type WorkerRevival
 } from './agents.js';
 import { reviewWaitUntil } from './goal-reviewer.js';
-import { acceptWorkerRevival } from './agent-admission.js';
+import { wakeQueuedStoppedWorkers } from './agent-admission.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from './worktrees/index.js';
 import {
   abortContinuation,
@@ -8468,26 +8466,6 @@ interface DurableQuiescence {
   quiescent: boolean;
   ended: boolean;
   lastOutcome: string | null;
-}
-
-/**
- * Turns already-accepted, never-offered worker inbox rows into a browser revival after stop.
- *
- * The broker stages the `sleeping -> waking` reservation first; this helper owns the matching
- * durability barrier and only asks the browser after that exact revision is on disk. Failure is
- * recoverable: rollback leaves the worker sleeping with the original message still unread.
- */
-async function wakeQueuedStoppedWorkers(ids: readonly string[], runId: string): Promise<void> {
-  const staged = stageQueuedWorkerRevivals(ids, runId);
-  if (staged.waking.length === 0) return;
-  try {
-    await acceptWorkerRevival(staged, 'queued work could not reserve a durable revival after its worker stopped');
-    requestWorkerRevivals(staged.waking, runId);
-  } catch (err) {
-    logWarn(
-      `multi-agent: queued work could not reserve a durable revival after its worker stopped — ${err instanceof Error ? err.message : String(err)}`
-    );
-  }
 }
 
 /**
