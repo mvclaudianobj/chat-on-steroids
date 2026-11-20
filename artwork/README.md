@@ -2,12 +2,12 @@
 
 ## Chat Marks
 
-The Marks fork uses **`/icon_marks_new.png`** (Chat Marks wolf and Harness AI logo)
-as its application and extension identity, retaining the supplied artwork. Run
+The Marks fork uses **`/icon_marks.png`** as its application and extension identity.
+The new **`/icon_marks_new.png`** artwork appears only in the center of an empty new chat.
+Run
 `npm run icon` to generate the Windows ICO, desktop and Linux PNG files, Chrome
 extension icons, and the in-app browser/brand icon. The build and installer use
-the generated icon files. The former `icon_marks.png` and `app-icon-source.png`
-remain historical artwork and are not used for packaging.
+the generated icon files. `app-icon-source.png` remains historical upstream artwork.
 
 ## Original upstream icon
 

@@ -19,9 +19,9 @@ describe('native BrowserWindow icon policy', () => {
     expect(browserWindowIconPath('darwin', true, '/irrelevant/resources')).toBeUndefined();
   });
 
-  it.each(['linux', 'win32'] as const)('uses the original artwork in %s development runs without generated assets', (platform) => {
+  it.each(['linux', 'win32'] as const)('uses the established app artwork in %s development runs without generated assets', (platform) => {
     expect(browserWindowIconPath(platform, false, '/electron/resources')).toBe(
-      path.join(process.cwd(), 'icon_marks_new.png')
+      path.join(process.cwd(), 'icon_marks.png')
     );
   });
 
@@ -49,6 +49,7 @@ describe('Linux desktop icon set', () => {
     try {
       for (const dir of ['scripts', 'extension/icons', 'src/renderer/browser-icons']) mkdirSync(path.join(work, dir), { recursive: true });
       cpSync(path.join(root, 'scripts', 'make-icon.mjs'), path.join(work, 'scripts', 'make-icon.mjs'));
+      cpSync(path.join(root, 'icon_marks.png'), path.join(work, 'icon_marks.png'));
       cpSync(path.join(root, 'icon_marks_new.png'), path.join(work, 'icon_marks_new.png'));
       execFileSync(process.execPath, [path.join(work, 'scripts', 'make-icon.mjs')], { cwd: work, stdio: 'ignore' });
       for (const size of [16, 22, 24, 32, 48, 64, 128, 256, 512]) {

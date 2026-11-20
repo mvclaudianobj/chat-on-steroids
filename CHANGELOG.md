@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.3] — Keep the app icon and give new chats the new logo
+
+Restore the established application, launcher and extension icon. The new artwork now appears only in the center of an empty new chat at three times its previous size.
+
 ## [2.1.54.2] — Restore the workspace after startup
 
 Fix a renderer initialization race that could stop the chat list and history from appearing after launch. This revision also aligns the packaged tunnel and ripgrep metadata with the official Chat On Steroids v2.1.54 release.
