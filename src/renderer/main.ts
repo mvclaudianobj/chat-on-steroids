@@ -3529,6 +3529,9 @@ $('updateExtension').addEventListener('click', () => {
   openSetupStep('browser');
 });
 
+// Reconnect state can arrive before the initial snapshot finishes loading.
+// Initialize this dependency before subscribing to state notifications.
+const unfinishedResumeModal = initUnfinishedResumeModal(api);
 api.onStateChanged(next => apply(next, true));
 // Lines logged while the startup snapshot loads arrive live and are in the snapshot too. Hold
 // them until it lands, so each shows once and after the lines that came before it.
@@ -3582,7 +3585,6 @@ initChat({ save: () => save(), state: () => state ,
     .filter(entry => !/[.!?…]$/.test(entry.title) && matchesWords(entry.title, query))
     .map(entry => ({ title: entry.title, place: [entry.page, entry.section].filter(Boolean).join(' › '), open: () => settingsSearch.reveal(entry) }))
 } });
-const unfinishedResumeModal=initUnfinishedResumeModal(api);
 window.setInterval(() => void unfinishedResumeModal.check('periodic').catch(error =>
   console.warn('Unfinished recovery periodic check unavailable', error)), 60_000);
 

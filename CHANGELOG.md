@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.2] — Restore the workspace after startup
+
+Fix a renderer initialization race that could stop the chat list and history from appearing after launch. This revision also aligns the packaged tunnel and ripgrep metadata with the official Chat On Steroids v2.1.54 release.
+
 ## [2.1.54.1] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
 A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.
