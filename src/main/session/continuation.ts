@@ -515,7 +515,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.briefRetries = record.briefRetries ?? 0;
   entry.openingFailures = record.openingFailures ?? 0;
   entry.openingRetryAt = record.openingRetryAt ?? null;
-  entry.openingRetryLimit = record.openingRetryLimit === 3 ? 3 : 2;
+  entry.openingRetryLimit = record.automatic === true ? 3 : record.openingRetryLimit === 3 ? 3 : 2;
   entry.openingFailureCommandId = record.openingFailureCommandId ?? null;
   entry.openingFallbackModel = record.openingFallbackModel === true;
   entry.recreatedFrom = typeof record.recreatedFrom === 'string' ? record.recreatedFrom : null;
@@ -1107,7 +1107,9 @@ function makeContinuation(
     briefRetries: 0,
     openingFailures: 0,
     openingRetryAt: null,
-    openingRetryLimit: 2,
+    // Automatic compact tickets share the opening phase's three-pickup budget.
+    // Manual resumes keep their shorter, explicit retry/recreate contract.
+    openingRetryLimit: automatic ? 3 : 2,
     openingFailureCommandId: null,
     openingFallbackModel: false,
     recreatedFrom,
@@ -1489,28 +1491,36 @@ export async function releaseContinuationDestinationSendNow(token: string, unatt
 
 /** The failed browser attempt and its next due time are one durable transition. */
 export async function failResumeOpeningNow(token: string, claimant: string, reason: string,
-  failedModel: boolean, maxAttempts: number, backoffMs: readonly number[]): Promise<{ failures: number; retryAt: number | null } | null> {
+  failedModel: boolean, maxAttempts: number, backoffMs: readonly number[], projectEntry = false): Promise<{ failures: number; retryAt: number | null } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     // The durable failure precedes the bridge's receipt. HTTP ACK retransmission
     // after a crash must return the same attempt, including after terminal abort.
-    if (maxAttempts === 3 && entry && !principalUnknown(entry) &&
+    if (projectEntry && entry && !principalUnknown(entry) &&
         entry.openingFailureCommandId === claimant)
       return { failures: entry.openingFailures, retryAt: entry.openingRetryAt };
     if (!entry || principalUnknown(entry) || !isOpen(entry) || !['claimed', 'awaiting-chat'].includes(entry.state) ||
         (entry.claimedBy !== claimant && entry.claimedBy !== null) ||
         entry.destinationSend.state !== 'not-attempted') return null;
-    const failures = entry.openingFailures + 1;
+    // A missed automatic browser pickup is paced by `compactionWatch` (15 min,
+    // then hourly), not by a second retry counter. Keep the fast budget bounded
+    // at three; after it is spent the same ticket remains eligible for that watch.
+    const failures = projectEntry ? entry.openingFailures + 1
+      : Math.min(entry.openingFailures + 1, maxAttempts);
     recordHistoryTelemetry('resume-opening-failed', { at: Date.now(), conversationId: entry.from });
     // After the third Project failure, give the CEO one final quiet window
     // before the exact-source rescue may create the fallback chat.
-    const retryAt = reason === 'project-home-draft-blocked' || failures >= maxAttempts && maxAttempts !== 3 ? null
-      : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!;
+    const retryAt = projectEntry
+      ? reason === 'project-home-draft-blocked' ? null
+        : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!
+      : entry.automatic || failures >= maxAttempts ? null
+        : Date.now() + backoffMs[Math.min(failures - 1, backoffMs.length - 1)]!;
     await transitionNow(entry, current => ({ ...current,
       state: 'awaiting-chat', claimedBy: null,
       destinationSend: { state: 'not-attempted', conversationId: null, messageId: null },
-      openingFailures: failures, openingRetryAt: retryAt, openingRetryLimit: maxAttempts === 3 ? 3 : current.openingRetryLimit,
-      openingFailureCommandId: maxAttempts === 3 ? claimant : current.openingFailureCommandId,
+      openingFailures: failures, openingRetryAt: retryAt,
+      openingRetryLimit: projectEntry ? 3 : current.openingRetryLimit,
+      openingFailureCommandId: projectEntry ? claimant : null,
       openingFallbackModel: current.openingFallbackModel || failedModel,
       error: reason === 'project-home-draft-blocked' ? reason
         : failures >= maxAttempts ? `Resume could not open after ${failures} attempts: ${reason}` : null
@@ -2792,7 +2802,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       briefRetries: Number.isSafeInteger(raw.briefRetries) && raw.briefRetries! >= 0 && raw.briefRetries! <= 8 ? raw.briefRetries! : 0,
       openingFailures: Number.isSafeInteger(raw.openingFailures) && raw.openingFailures! >= 0 && raw.openingFailures! <= 50 ? raw.openingFailures! : 0,
       openingRetryAt: Number.isFinite(raw.openingRetryAt) && raw.openingRetryAt! > 0 ? raw.openingRetryAt! : null,
-      openingRetryLimit: raw.openingRetryLimit === 3 ? 3 : 2,
+      openingRetryLimit: raw.automatic === true ? 3 : raw.openingRetryLimit === 3 ? 3 : 2,
       openingFailureCommandId: typeof raw.openingFailureCommandId === 'string' &&
         /^[a-f0-9]{16}$/.test(raw.openingFailureCommandId) ? raw.openingFailureCommandId : null,
       openingFallbackModel: raw.openingFallbackModel === true,

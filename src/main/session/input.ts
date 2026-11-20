@@ -735,6 +735,14 @@ async function retireRemovedSessionReceipts(current: InputEntry[], pendingOnly =
   await commit(next);
   return next;
 }
+/** When the destination page last held this message, count that hold only for its exact chat. */
+async function heldUntil(row: InputEntry): Promise<number> {
+  const hold = row.pageHold;
+  if (!hold) return 0;
+  if (hold.conversationId === undefined) return hold.at;
+  const goesTo = await target(row).catch(() => undefined);
+  return goesTo !== undefined && (goesTo ?? null) === hold.conversationId ? hold.at : 0;
+}
 /** Mirror every main-process gate before counting a scheduled browser pickup second. */
 async function scheduledPickupEligible(row: InputEntry, current: InputEntry[]): Promise<boolean> {
   if (!row.scheduled || row.state !== 'queued' || row.dueAt > Date.now() || heldBySendCheck(row) || companionOf(current, row)) return false;
@@ -816,8 +824,13 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       if (since === undefined) return { ...row, scheduledPickupSince: now };
       if (interval >= 5_000) return { ...row, scheduledPickupMs: eligibleMs, scheduledPickupSince: now };
     }
-    // An unclaimed ordinary input remains queued under its original id. Elapsed time
-    // cannot prove the browser missed it; scheduled rows retain their eligible-time limit above.
+    // An eligible ordinary message that no page claimed gets one bounded pickup window.
+    // App holds and page/send-check/slot holds move the start; only pre-Send rows qualify.
+    if (row.state === 'queued' && !row.scheduled && row.mode === 'auto' && !row.controlQueued && !row.opening && !row.finishOwner && !row.silenceBoundary &&
+        (row.transportIntent === 'browser' || (!row.transportIntent && !row.sessionId)) &&
+        !row.error?.startsWith('Message queued. ') &&
+        Date.now() - Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
+      return { ...row, state: 'failed', pickupFailedAt: Date.now(), error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
     // Preparation can expire before Send. Once authorized, this exact claim owns
     // the uncertain outcome until receipt or explicit cancellation, regardless of
     // how long ChatGPT takes to assign its durable conversation identity.

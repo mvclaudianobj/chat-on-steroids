@@ -13,6 +13,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -629,6 +630,12 @@ describe('desktop input delivery and helper ownership', () => {
   const chatB = 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff';
   const text = 'Inspect the exact requested task';
   const claimed = (extra: Record<string, unknown> = {}) => ({ id: inputId, owner: 'input-owner', text, model: null, reasoningEffort: null, purpose: 'user', images: [], ...extra });
+  // Only a previously recorded app fingerprint authorizes replacing composer residue.
+  // Without this setup, even byte-identical text may be a draft authored by the person.
+  const recordPriorAppInput = async (value: string) => {
+    Object.defineProperty(live!.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+    expect(await live!.window.CLF_DOM.rememberAppDraft('ticket:' + inputId, value)).toBe(true);
+  };
   it('reports native Stop for a silence pickup without claiming or interrupting the turn', async () => {
     live = await harness();
     startGenerating(live.document); live.hook.observe(); await settle();
@@ -1369,6 +1376,7 @@ describe('desktop input delivery and helper ownership', () => {
     }, () => undefined, false, true);
     // The composer already holds text before anything is delivered.
     live.document.querySelector('#prompt-textarea')!.textContent = own ? text : 'A sentence I was still writing';
+    if (own) await recordPriorAppInput(text);
     await settle();
     const sends = watchSend(live.document);
     // ChatGPT's own half of a successful send: the question mounts and the composer empties.

@@ -550,6 +550,20 @@ describe('account-migration principal_unknown at the continuation owner', () => 
 });
 
 describe('reopening from a saved summary (#1215)', () => {
+  it('gives automatic tickets the three-opening budget and upgrades restored legacy defaults', async () => {
+    const manual = await readyContinuation(false);
+    const automatic = await readyContinuation(true, 'automatic-opening-budget-source');
+    expect(continuationByToken(manual.token)?.openingRetryLimit).toBe(2);
+    expect(continuationByToken(automatic.token)?.openingRetryLimit).toBe(3);
+
+    const snapshot = snapshotContinuations();
+    snapshot.entries.find(entry => entry.token === automatic.token)!.openingRetryLimit = 2;
+    resetContinuationsForTests();
+    await restoreContinuations(snapshot);
+    expect(continuationByToken(automatic.token)?.openingRetryLimit).toBe(3);
+    expect(continuationByToken(manual.token)?.openingRetryLimit).toBe(2);
+  });
+
   /** A run that captured its brief and was then abandoned, as when chat B never opened. */
   async function abandonedAfterCapture(): Promise<{ sessionId: string; token: string; handoffId: string }> {
     const { sessionId, token } = await readyContinuation();

@@ -73,6 +73,7 @@ const {
   companionDiagnostics,
   browserPickupContext,
   recoveryStoppedChats,
+  recoveryInputAllowed,
   sessionControlsFor,
   cancelAssistantRecovery,
   onBridgeChange,
@@ -85,6 +86,7 @@ const {
   cancelResume,
   commandUrl,
   pendingCommands,
+  setCommandTransitionWaitObserverForTests,
   queueResume,
   resetBridgeForTests,
   unattributedIncidentsSettledForTests,
@@ -9167,6 +9169,96 @@ describe('targeted open', () => {
     expect(pendingCommands()).toEqual([]);
   });
 
+  it('returns 404 without a payload when a resume retires during redeem', async () => {
+    await pair();
+    const { sessionId, token } = await compactedSession('73333333-8888-9999-aaaa-bbbbbbbbbbbb', 'never hand out after retirement');
+    setBrowserOpener(async () => { throw new Error('browser closed during open'); });
+
+    const durable = await import('../src/main/durable.js');
+    const originalWrite = durable.writeDurableNow;
+    let releaseRetirement!: () => void;
+    let retirementStarted!: () => void;
+    const retirementHeld = new Promise<void>((resolve) => { releaseRetirement = resolve; });
+    const retirementObserved = new Promise<void>((resolve) => { retirementStarted = resolve; });
+    let commandId = '';
+    const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+      const rows = (value as any)?.commands as Array<{ id?: string }> | undefined;
+      if (name === 'bridge-commands' && commandId && rows && !rows.some(row => row.id === commandId)) {
+        retirementStarted();
+        await retirementHeld;
+      }
+      return originalWrite(name, value);
+    });
+    try {
+      const command = queueResume(sessionId, token)!;
+      commandId = command.id;
+      await retirementObserved;
+      expect(pendingCommands().some(entry => entry.id === command.id)).toBe(true);
+
+      let reachLeaseGate!: () => void;
+      const leaseGateReached = new Promise<void>((resolve) => { reachLeaseGate = resolve; });
+      setCommandTransitionWaitObserverForTests((waitingCommandId) => {
+        if (waitingCommandId === command.id) reachLeaseGate();
+      });
+      const redeemRequest = request('POST', '/commands/redeem', { body: { id: command.id, client: 'stale-resume-page' } });
+      await leaseGateReached;
+      releaseRetirement();
+
+      const reply = await redeemRequest;
+      expect(reply.status).toBe(404);
+      expect(reply.body).toEqual({ error: 'no_such_command' });
+      expect(pendingCommands().some(entry => entry.id === command.id)).toBe(false);
+      expect((await readDurable<any>('bridge-commands'))?.commands?.some((row: any) => row.id === command.id)).toBe(false);
+    } finally {
+      releaseRetirement();
+      setCommandTransitionWaitObserverForTests(null);
+      write.mockRestore();
+    }
+  });
+
+  it('returns retryable 503 and keeps the command queued when lease persistence fails', async () => {
+    await pair();
+    const { sessionId, token } = await compactedSession('74444444-8888-9999-aaaa-bbbbbbbbbbbb', 'retry only after durable lease');
+    const command = queueResume(sessionId, token)!;
+    await waitForOpened(1);
+    const beforeLease = (await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id);
+    expect(beforeLease).toBeTruthy();
+
+    const durable = await import('../src/main/durable.js');
+    const originalWrite = durable.writeDurableNow;
+    let leaseWriteFailed = false;
+    const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+      const rows = (value as any)?.commands as Array<{ id?: string; owner?: string | null }> | undefined;
+      if (!leaseWriteFailed && name === 'bridge-commands' && rows?.some(row => row.id === command.id && row.owner === 'retryable-resume-page')) {
+        leaseWriteFailed = true;
+        throw new Error('simulated lease storage failure');
+      }
+      return originalWrite(name, value);
+    });
+    let failedReply: any;
+    try {
+      failedReply = await request('POST', '/commands/redeem', { body: { id: command.id, client: 'retryable-resume-page' } });
+    } finally {
+      write.mockRestore();
+    }
+
+    expect(leaseWriteFailed).toBe(true);
+    expect(failedReply.status).toBe(503);
+    expect(failedReply.body).toEqual({ error: 'command_lease_not_durable', retryable: true });
+    expect(failedReply.body.command).toBeUndefined();
+    expect(pendingCommands().some(entry => entry.id === command.id)).toBe(true);
+    await vi.waitFor(async () => {
+      await flushDurable();
+      const retainedRecord = (await readDurable<any>('bridge-commands'))?.commands?.find((row: any) => row.id === command.id);
+      expect(retainedRecord).toMatchObject({ owner: beforeLease.owner, claimedAt: beforeLease.claimedAt,
+        payloadAcceptedAt: beforeLease.payloadAcceptedAt ?? null, payloadHandedOutAt: beforeLease.payloadHandedOutAt ?? null });
+    }, { timeout: 5_000, interval: 20 });
+
+    const retried = await request('POST', '/commands/redeem', { body: { id: command.id, client: 'retryable-resume-page' } });
+    expect(retried.status).toBe(200);
+    expect(retried.body.command.text).toContain('retry only after durable lease');
+  });
+
   /**
    * No opener at all is an ending, not a wait.
    *
@@ -9441,18 +9533,16 @@ describe('targeted open', () => {
     }
   });
 
-  // #1882 (2026-11-02, a user's Windows log): ChatGPT did not open the source Project within a minute
-  // while it was limiting that chat's history. The app abandoned the finished brief, and the next
-  // automatic try had to write a new one. Nothing was sent, so the brief is kept and opened again.
+  // #1882: a pre-Send Project-entry failure preserves the exact brief and honors its quiet interval.
   it.each([
-    ['source-ready-timeout:last=source-not-ready', true, true],
-    ['transition-timeout:last=source-route', true, true],
-    ['user-interrupted', true, false],
-    ['source-ready-timeout:last=source-not-ready', false, false]
-  ] as const)('keeps the brief of a Compact & Resume whose new chat ChatGPT did not open in time (%s, automatic: %s)', async (detail, automatic, kept) => {
+    ['source-ready-timeout:last=source-not-ready', true],
+    ['transition-timeout:last=source-route', true],
+    ['user-interrupted', true],
+    ['source-ready-timeout:last=source-not-ready', false]
+  ] as const)('keeps the brief after a Compact & Resume Project-entry failure and waits before reopening (%s, automatic: %s)', async (detail, automatic) => {
     setBrowserOpener(async (url) => { opened.push(url); });
     await pair();
-    const source = `68888888-7777-8888-9999-${automatic ? 'a' : 'b'}${kept ? 'c' : 'd'}${detail.slice(0, 1) === 's' ? 'e' : detail.slice(0, 1) === 't' ? 'f' : '0'}aaaaaaaa1`;
+    const source = `68888888-7777-8888-9999-${automatic ? 'a' : 'b'}${detail.slice(0, 1) === 's' ? 'e' : detail.slice(0, 1) === 't' ? 'f' : '0'}aaaaaaaa1`;
     const { sessionId, token } = automatic ? await automaticCompactedSession(source, 'the kept brief') : await compactedSession(source, 'the kept brief');
     const first = queueResume(sessionId, token)!;
     await waitForOpened(1, 10_000);
@@ -9462,54 +9552,188 @@ describe('targeted open', () => {
       error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail: `project-entry:${detail}` } });
     expect(ack.status).toBe(200);
     expect(pendingCommands().some(entry => entry.id === first.id)).toBe(false);
-    expect(continuationByToken(token)?.state === 'aborted').toBe(!kept);
-    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('the brief is kept and the new chat is opened again at the next pickup'))).toBe(kept);
-    if (!kept) return;
-    expect(continuationByToken(token)).toMatchObject({ destinationSend: { state: 'not-attempted' } });
-    // The same brief, not a new one, goes to the next attempt.
-    const second = queueResume(sessionId, token)!;
-    expect(second.id).not.toBe(first.id);
-    expect((await redeem(second.id, 'tab-2')).text).toContain('the kept brief');
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: 1,
+      openingRetryLimit: 3, openingFailureCommandId: first.id, destinationSend: { state: 'not-attempted' } });
+    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('Project entry pre-Send') &&
+      entry.message.includes('saved brief retained'))).toBe(true);
+    // The durable quiet deadline blocks an immediate duplicate; after it elapses,
+    // recovery offers a new command ID carrying the same saved brief.
+    expect(queueResume(sessionId, token)).toBeNull();
+    vi.useFakeTimers();
+    let second: ReturnType<typeof pendingCommands>[number] | undefined;
+    try {
+      await vi.advanceTimersByTimeAsync(60_001);
+      await sweepStaleSwarm(Date.now());
+      second = pendingCommands().find(entry => entry.what.startsWith('resume:'));
+      expect(second).toBeTruthy();
+      expect(second!.id).not.toBe(first.id);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await redeem(second!.id, 'tab-2')).text).toContain('the kept brief');
   });
 
-  // #1882: after its three quick tries, an automatic ticket with a written brief stopped trying to
-  // open its new chat at all, and while open it owns the chat's recovery: the chat stopped for good.
-  it('keeps opening the new chat of an automatic Compact & Resume once an hour after its quick tries', async () => {
+  it('keeps Project-entry failures on the separate three-failure quiet path', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const { sessionId, token } = await automaticCompactedSession('68888888-7777-8888-9999-aaaacccce111', 'project quiet brief');
+      const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
+      let commandId = queueResume(sessionId, token)!.id;
+      await waitForOpened(1);
+      for (let failure = 1; failure <= 3; failure++) {
+        expect((await redeem(commandId, `project-tab-${failure}`)).text).toContain('project quiet brief');
+        const ack = await request('POST', '/commands/ack', { body: { id: commandId, client: `project-tab-${failure}`,
+          status: 'failed', error: 'nothing was sent', detail: 'project-entry:source-ready-timeout:last=source-not-ready' } });
+        expect(ack.status).toBe(200);
+        expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: failure,
+          openingRetryLimit: 3, openingFailureCommandId: commandId });
+        expect(resumes()).toHaveLength(0);
+        if (failure < 3) {
+          await vi.advanceTimersByTimeAsync(60_001);
+          await sweepStaleSwarm(Date.now());
+          const next = resumes()[0];
+          expect(next).toBeTruthy();
+          commandId = next!.id;
+        } else {
+          expect(queueResume(sessionId, token)).toBeNull();
+          await vi.advanceTimersByTimeAsync(60_001);
+          await sweepStaleSwarm(Date.now());
+          expect(resumes()).toHaveLength(0);
+          expect(continuationByToken(token)?.state).toBe('aborted');
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #1882: stale markers never receive the handoff, while an automatic ticket keeps its
+  // three scheduled pickups and then offers a fresh marker hourly.
+  it('retires timed-out marker ids and offers a redeemable new automatic resume hourly', async () => {
     vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => { opened.push(url); });
       await pair();
       const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa1', 'the hourly brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
-      const fail = async () => {
-        const [command] = resumes();
-        expect(command, 'a resume is offered').toBeTruthy();
-        expect((await redeem(command!.id, `tab-${command!.id}`)).text).toContain('the hourly brief');
-        await request('POST', '/commands/ack', { body: { id: command!.id, client: `tab-${command!.id}`, status: 'failed',
-          error: 'nothing was sent', detail: 'project-entry:source-ready-timeout:last=source-not-ready' } });
-        expect(resumes()).toHaveLength(0);
+      const waitForNextId = async (previousId: string, maxMinutes = 20) => {
+        for (let step = 0; step < maxMinutes / 5; step++) {
+          await vi.advanceTimersByTimeAsync(5 * 60_000);
+          await sweepStaleSwarm(Date.now());
+          const next = resumes()[0];
+          if (next && next.id !== previousId) return next;
+        }
+        throw new Error(`no fresh resume marker appeared after ${maxMinutes} minutes (previous ${previousId})`);
       };
-      // Whatever offered the first one, three quick pickups follow, each 15 minutes apart.
-      if (resumes().length) await fail();
-      await sweepStaleSwarm(Date.now()); // the opening phase's clock starts here
-      for (let quick = 0; quick < 3; quick++) {
+      const timeoutPickedUpAttempt = async (id: string) => {
+        expect((await redeem(id, `tab-${id}`)).text).toContain('the hourly brief');
         await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
-        await sweepStaleSwarm(Date.now());
-        await fail();
+        await vi.waitFor(() => expect(resumes().some(row => row.id === id)).toBe(false));
+        const stale = await request('POST', '/commands/redeem', { body: { id, client: `tab-${id}` } });
+        expect(stale.status).toBe(404);
+        expect(stale.body).toEqual({ error: 'no_such_command' });
+        expect(stale.body.command).toBeUndefined();
       }
-      // Then not every 15 minutes, but once an hour, said once: three hours swept every 5 minutes.
-      const offeredAt: number[] = [];
-      for (let step = 0; step < 36; step++) {
-        await vi.advanceTimersByTimeAsync(5 * 60_000);
-        await sweepStaleSwarm(Date.now());
-        if (resumes().length) { offeredAt.push(Date.now()); await fail(); }
+
+      const first = queueResume(sessionId, token)!;
+      await waitForOpened(1);
+      expect(continuationByToken(token)?.openingRetryLimit).toBe(3);
+      await sweepStaleSwarm(Date.now());
+      let currentId = first.id;
+      const quickPickupIds: string[] = [];
+      for (let quick = 0; quick < 3; quick++) {
+        await timeoutPickedUpAttempt(currentId);
+        const next = await waitForNextId(currentId);
+        currentId = next.id;
+        quickPickupIds.push(next.id);
       }
-      expect(offeredAt.length).toBeGreaterThanOrEqual(2);
-      expect(offeredAt.length).toBeLessThanOrEqual(3);
-      for (let at = 1; at < offeredAt.length; at++) expect(offeredAt[at]! - offeredAt[at - 1]!).toBe(60 * 60_000);
+
+      expect(new Set([first.id, ...quickPickupIds]).size).toBe(4);
       expect(getLog().filter(entry => entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
-      expect(continuationByToken(token)?.state).not.toBe('aborted');
-      expect(getLog().filter(entry => entry.message.includes('trying once an hour'))).toHaveLength(1);
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', automatic: true,
+        openingRetryLimit: 3, openingFailures: 3 });
+
+      const hourlyBase = Date.now();
+      await timeoutPickedUpAttempt(currentId);
+      const hourly = await waitForNextId(currentId, 120);
+      expect(Date.now() - hourlyBase).toBeGreaterThanOrEqual(60 * 60_000);
+      expect(Date.now() - hourlyBase).toBeLessThanOrEqual(65 * 60_000);
+      const client = `tab-${hourly.id}`;
+      const durable = await import('../src/main/durable.js');
+      const originalWrite = durable.writeDurableNow;
+      let releaseLeaseWrite!: () => void;
+      let noteLeaseWrite!: () => void;
+      const leaseWriteHeld = new Promise<void>(resolve => { releaseLeaseWrite = resolve; });
+      const leaseWriteStarted = new Promise<void>(resolve => { noteLeaseWrite = resolve; });
+      let held = false;
+      const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+        const rows = (value as any)?.commands as Array<{ id?: string; phase?: string; owner?: string | null }> | undefined;
+        if (!held && name === 'bridge-commands' && rows?.some(row => row.id === hourly.id &&
+            row.phase === 'leased' && row.owner === client)) {
+          held = true;
+          noteLeaseWrite();
+          await leaseWriteHeld;
+        }
+        return originalWrite(name, value);
+      });
+      let redeemSettled = false;
+      const redeemRequest = request('POST', '/commands/redeem', { body: { id: hourly.id, client } })
+        .finally(() => { redeemSettled = true; });
+      let redeemed: Awaited<typeof redeemRequest>;
+      try {
+        await leaseWriteStarted;
+        await Promise.resolve();
+        expect(redeemSettled, 'the payload must wait behind the durable lease write').toBe(false);
+      } finally {
+        releaseLeaseWrite();
+        write.mockRestore();
+      }
+      redeemed = await redeemRequest;
+      expect(redeemed.status).toBe(200);
+      expect(redeemed.body.command.text).toContain('the hourly brief');
+      expect(hourly.id).not.toBe(currentId);
+      const leasedWal = await readDurable<any>('bridge-commands');
+      expect(leasedWal?.commands?.find((row: any) => row.id === hourly.id)).toMatchObject({
+        id: hourly.id, phase: 'leased', owner: client
+      });
+
+      const destination = '69999999-7777-8888-9999-bbbbbbbbbbb1';
+      const ackBody = { id: hourly.id, client, status: 'sent', conversationId: destination };
+      const ack = await request('POST', '/commands/ack', { body: ackBody });
+      expect(ack.status).toBe(200);
+      expect(ack.body).toMatchObject({ committed: true, outcome: 'committed', conversationId: destination });
+      await flushDurable();
+      expect(continuationByToken(token)).toMatchObject({ state: 'committed', to: destination });
+      const committedWal = await readDurable<any>('continuations');
+      expect(committedWal?.entries?.find((row: any) => row.token === token)).toMatchObject({ state: 'committed', to: destination });
+      const receiptWal = await readDurable<any>('bridge-commands');
+      expect(receiptWal?.commands?.some((row: any) => row.id === hourly.id)).toBe(false);
+      expect(receiptWal?.receipts?.find((row: any) => row.id === hourly.id)).toMatchObject({
+        id: hourly.id, client, conversationId: destination, outcome: 'committed', committed: true
+      });
+      const repeatedAck = await request('POST', '/commands/ack', { body: ackBody });
+      expect(repeatedAck.status).toBe(200);
+      expect(repeatedAck.body).toEqual(ack.body);
+
+      const staleOldId = await request('POST', '/commands/redeem', { body: { id: currentId, client: `tab-${currentId}` } });
+      expect(staleOldId.status).toBe(404);
+      expect(staleOldId.body).toEqual({ error: 'no_such_command' });
+      expect(staleOldId.body.command).toBeUndefined();
+
+      const openedBeforeRestart = [...opened];
+      await stopBridge();
+      resetBridgeForTests();
+      await restoreContinuations(committedWal);
+      const restartedPort = await startBridge();
+      expect(restartedPort).toBeTypeOf('number');
+      base = `http://127.0.0.1:${restartedPort}`;
+      expect(pendingCommands()).toEqual([]);
+      expect(opened).toEqual(openedBeforeRestart);
+      const lateAck = await request('POST', '/commands/ack', { body: ackBody });
+      expect(lateAck.status).toBe(200);
+      expect(lateAck.body).toEqual(ack.body);
       void sessionId;
     } finally {
       vi.useRealTimers();
@@ -17853,9 +18077,8 @@ describe('the goal loop over the bridge', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  // An expired page hold does not prove an unclaimed message was never offered.
-  // Retain the same durable input ID beyond 60 seconds, awaiting pickup or a real receipt.
-  it('keeps a queued message on its original ID after the chat page stops reporting a hold', async () => {
+  // An exact page hold extends the pickup window; once it expires, a never-authorized row fails visibly.
+  it('expires an unclaimed message on its original ID after the chat page stops reporting a hold', async () => {
     vi.useFakeTimers();
     const input = await import('../src/main/session/input.js');
     const { resetInputForTests, enqueueInput, listInputs } = input;
@@ -17880,8 +18103,8 @@ describe('the goal loop over the bridge', () => {
         expect(await row()).toMatchObject({ state: 'queued', pageHold: { reason: 'still-answering' } });
       }
       await vi.advanceTimersByTimeAsync(60_001);
-      expect(await row()).toMatchObject({ id, text: 'Continue', state: 'queued' });
-      expect((await row())?.pickupFailedAt).toBeUndefined();
+      expect(await row()).toMatchObject({ id, text: 'Continue', state: 'failed', pickupFailedAt: Date.now() });
+      expect((await row())?.error).toBe('Not sent: the browser did not pick up this message within 60 seconds.');
       expect((await row())?.sendAuthorizedAt).toBeUndefined();
       expect((await listInputs()).filter(entry => entry.id === id)).toHaveLength(1);
     } finally { resetInputForTests(); vi.useRealTimers(); }
@@ -18231,6 +18454,66 @@ describe('the goal loop over the bridge', () => {
       }
       await saveConfig(before);
       await writeDurableNow('session-input', []);
+      input.configureInputDelivery(null as never);
+      input.resetInputForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it('requeues and wakes once after restart for a fresh pre-Send timeout using the same outbox ID', async () => {
+    const realSetTimeout = setTimeout;
+    vi.useFakeTimers();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    const before = getConfig();
+    const chat = randomUUID();
+    const id = randomUUID();
+    const eventPrefix = `build79-retry-${randomUUID()}`;
+    try {
+      await writeDurableNow('session-input', []);
+      input.configureInputDelivery({ applyAutomation: async () => {}, changed: () => {}, recoveryAllowed: recoveryInputAllowed });
+      await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
+      await pair();
+      await request('POST', '/events', { body: { conversationId: chat, events: [
+        { kind: 'user_message', time: Date.now(), text: 'previous task', messageId: `${eventPrefix}-user` },
+        { kind: 'turn_start', time: Date.now(), turnId: `${eventPrefix}-turn` },
+        { kind: 'turn_end', time: Date.now(), turnId: `${eventPrefix}-turn`, outcome: 'completed' }
+      ] } });
+      const session = (await findSessionByConversation(chat, { requireUnique: true }))!;
+      const row = await input.enqueueInput({ id, sessionId: session.id, text: 'safe retry', mode: 'auto',
+        dueAt: Date.now(), model: 'gpt-5.6-sol', reasoningEffort: null });
+      const seeded = await input.listInputs();
+      await writeDurableNow('session-input', seeded.map(entry => entry.id === id ? { ...entry, state: 'failed' as const,
+        error: 'Not sent: the browser did not pick up this message within 60 seconds.',
+        pickupFailedAt: Date.now() - 120_000 } : entry));
+      input.resetInputForTests();
+
+      await stopBridge();
+      resetBridgeForTests(); // Process restart: durable session/outbox remain; ephemeral activity does not.
+      const port = await startBridge();
+      expect(port).not.toBeNull();
+      base = `http://127.0.0.1:${port}`;
+      const deadline = Date.now() + 5_000;
+      let rows = await input.listInputs();
+      while (!(rows.some(entry => entry.id === id && entry.state === 'queued' && entry.pickupRetryCount === 1)
+        && recoveryBrowserWake.mock.calls.length === 1)) {
+        if (Date.now() >= deadline) throw new Error('Timed out waiting for persisted retry and browser wake');
+        await new Promise<void>(resolve => realSetTimeout(resolve, 10));
+        rows = await input.listInputs();
+      }
+      expect(rows.filter(entry => entry.id === id)).toHaveLength(1);
+      expect(rows.find(entry => entry.id === id)).toMatchObject({ id, text: row.text, state: 'queued', pickupRetryCount: 1 });
+      expect(recoveryBrowserWake).toHaveBeenCalledTimes(1);
+      expect(recoveryBrowserWake.mock.calls[0]?.[0]).toBe(`https://chatgpt.com/c/${chat}`);
+      expect(await recoveryBrowserWake.mock.calls[0]?.[3]?.current()).toBe(true);
+    } finally {
+      if (bridgePort() === null) {
+        const port = await startBridge();
+        if (port !== null) base = `http://127.0.0.1:${port}`;
+      }
+      await saveConfig(before);
+      await writeDurableNow('session-input', []);
+      input.configureInputDelivery(null as never);
       input.resetInputForTests();
       vi.useRealTimers();
     }

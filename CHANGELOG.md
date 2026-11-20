@@ -9,9 +9,11 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
+## [2.1.54.1] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
 A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.
+
+The 2.1.54.1 integration candidate restores a bounded 60-second pickup window for eligible ordinary browser messages, with one safe retry under the same ID only when no page authorized Send; it also accounts for eligible scheduled pickup time and defers queued worker wakeups when the working-chat cap is full.
 
 ### 👉 After updating
 
