@@ -78,7 +78,7 @@ const sendBody = z
     text: z.string().max(MAX_TEXT).refine((value) => value.trim().length > 0, 'text is empty'),
     // Consent to a send that would stop the answer ChatGPT is writing right now.
     interrupt: z.boolean().optional(),
-    /** Queue until a safe boundary; the default for busy Goal/Loop/scheduled chats. */
+    /** Queue until a safe boundary; the default for any busy chat. */
     delivery: z.enum(['queue', 'immediate']).optional(),
     // A model and one of its thinking levels from GET /v1/models, always together, as the composer sends them.
     model: z.string().min(1).max(80).optional(),

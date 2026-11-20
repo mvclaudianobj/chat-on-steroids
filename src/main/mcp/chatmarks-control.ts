@@ -173,7 +173,7 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
     }
   });
   reg.register('chatmarks_send', {
-    description: 'Submits a message to another chat in Empresa. delivery=queue stores it for a safe boundary and combines queued messages; busy Goal/Loop chats default to queue. interrupt=true joins a running answer. Optional UUID idempotency key. The result reports outbox admission, not delivery.',
+    description: 'Submits a message to another chat in Empresa. delivery=queue stores it for a safe boundary and combines queued messages; any busy chat defaults to queue. interrupt=true joins a running answer. Optional UUID idempotency key. The result reports outbox admission, not delivery.',
     inputSchema: sendSchema, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   }, args => execute('chatmarks_send', async () => {
     if (reg.ctx.readOnly) return fail('TOOL_DISABLED: chatmarks_send requires Read-only mode off.');

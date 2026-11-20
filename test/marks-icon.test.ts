@@ -7,12 +7,12 @@ const pngSize = (png: Buffer): [number, number] => [png.readUInt32BE(16), png.re
 const hash = (data: Buffer): string => createHash('sha256').update(data).digest('hex');
 
 it('uses the supplied transparent Marks artwork as the only icon generation source', () => {
-  const source = read('icon_marks.png');
+  const source = read('icon_marks_new.png');
   expect(source.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
   expect(source[25]).toBe(6); // PNG RGBA: transparent details must be retained.
-  expect(pngSize(source)).toEqual([732, 729]);
+  expect(pngSize(source)).toEqual([1254, 1254]);
   const generator = read('scripts/make-icon.mjs').toString('utf8');
-  expect(generator).toContain("'icon_marks.png'");
+  expect(generator).toContain("'icon_marks_new.png'");
   expect(generator).not.toContain("'app-icon-source.png'");
 });
 

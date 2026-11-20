@@ -59,6 +59,86 @@ describe('browser bridge port config', () => {
 });
 
 describe('settings migration', () => {
+  it('migrates legacy secondary bridge defaults once and persists the migration marker', async () => {
+    const legacy = structuredClone(defaultConfig());
+    delete legacy.ui.secondarySlotBridgePortMigrationVersion;
+    legacy.ui.slots![2].bridgePort = 48_760;
+    legacy.ui.slots![3].bridgePort = 48_761;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
+    const firstLoad = await loadConfig();
+    expect(firstLoad.ui.slots).toMatchObject({
+      2: { bridgePort: 8766 }, 3: { bridgePort: 8767 }
+    });
+    expect(firstLoad.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    const persisted = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+    expect(persisted.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(persisted.ui.slots).toMatchObject({ 2: { bridgePort: 8766 }, 3: { bridgePort: 8767 } });
+    const secondLoad = await loadConfig();
+    expect(secondLoad.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(secondLoad.ui.slots).toMatchObject({ 2: { bridgePort: 8766 }, 3: { bridgePort: 8767 } });
+  });
+
+  it('preserves runtime-selected fallback bridge ports persisted after migration on reload', async () => {
+    const adopted = defaultConfig();
+    expect(adopted.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(adopted), 'utf8');
+    const loaded = await loadConfig();
+
+    // Mirrors slot-runtime's updateConfig persistence of the effective bound ports.
+    await updateConfig(latest => ({
+      ...latest,
+      ui: {
+        ...latest.ui,
+        slots: {
+          ...latest.ui.slots!,
+          2: { ...latest.ui.slots![2], bridgePort: 48_760 },
+          3: { ...latest.ui.slots![3], bridgePort: 48_761 }
+        }
+      }
+    }));
+    const persisted = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+    expect(persisted.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(persisted.ui.slots).toMatchObject({ 2: { bridgePort: 48_760 }, 3: { bridgePort: 48_761 } });
+
+    const reloaded = await loadConfig();
+    expect(reloaded.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(reloaded.ui.slots).toMatchObject({ 2: { bridgePort: 48_760 }, 3: { bridgePort: 48_761 } });
+    expect(loaded.ui.slots![2].bridgePort).toBe(8766);
+  });
+
+  it('preserves custom bridge ports, including post-migration values matching legacy sentinels', async () => {
+    const custom = structuredClone(defaultConfig());
+    custom.ui.slots![2].bridgePort = 48_769;
+    custom.ui.slots![3].bridgePort = 48_760;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(custom), 'utf8');
+    expect((await loadConfig()).ui.slots).toMatchObject({
+      2: { bridgePort: 48_769 }, 3: { bridgePort: 48_760 }
+    });
+
+    const adoptedCustom = structuredClone(defaultConfig());
+    adoptedCustom.ui.slots![2].bridgePort = 48_760;
+    adoptedCustom.ui.slots![3].bridgePort = 48_761;
+    await saveConfig(adoptedCustom);
+    const reloaded = await loadConfig();
+    expect(reloaded.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(reloaded.ui.slots).toMatchObject({ 2: { bridgePort: 48_760 }, 3: { bridgePort: 48_761 } });
+  });
+
+  it('treats a malformed bridge-port migration marker as adopted without rewriting saved ports', async () => {
+    const damaged = structuredClone(defaultConfig());
+    (damaged.ui as any).secondarySlotBridgePortMigrationVersion = 'damaged';
+    damaged.ui.slots![2].bridgePort = 48_760;
+    damaged.ui.slots![3].bridgePort = 48_761;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(damaged), 'utf8');
+
+    const loaded = await loadConfig();
+    expect(loaded.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(loaded.ui.slots).toMatchObject({ 2: { bridgePort: 48_760 }, 3: { bridgePort: 48_761 } });
+    const persisted = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+    expect(persisted.ui.secondarySlotBridgePortMigrationVersion).toBe(1);
+    expect(persisted.ui.slots).toMatchObject({ 2: { bridgePort: 48_760 }, 3: { bridgePort: 48_761 } });
+  });
+
   it('keeps the legacy two-minute worker archive delay and accepts only bounded integer minutes', async () => {
     const original = defaultConfig();
     const legacy = structuredClone(original);

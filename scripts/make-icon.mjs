@@ -11,7 +11,7 @@
  *   extension/icons/*.png     16/32/48/128 for the Chrome extension
  *   src/renderer/browser-icons/cos.png  in-app browser and brand logo
  *
- *   icon_marks.png           user's original transparent full-colour artwork
+ *   icon_marks_new.png       user's new transparent full-colour artwork
  *
  * Preserve the original colours, transparency and fine details at every resolution.
  */
@@ -25,7 +25,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ICO_SIZES = [256, 128, 64, 48, 32, 16];
 const EXTENSION_SIZES = [128, 48, 32, 16];
 const LINUX_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512];
-const SOURCE_PATH = path.join(root, 'icon_marks.png');
+const SOURCE_PATH = path.join(root, 'icon_marks_new.png');
 
 // ------------------------------------------------------------- source png
 
@@ -42,7 +42,7 @@ function paeth(left, up, upperLeft) {
 function decodeSourcePng(encoded) {
   const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   if (encoded.length < signature.length || !encoded.subarray(0, 8).equals(signature)) {
-    throw new Error('icon_marks.png is not a PNG');
+    throw new Error('icon_marks_new.png is not a PNG');
   }
 
   let width = 0;

@@ -256,6 +256,8 @@ export interface UiPrefs {
   contextThresholdMigrationAdopted?: boolean;
   /** One-time repair for Slot 2/3 bindings inherited from Slot 1. */
   secondarySetupOwnershipMigrationAdopted?: boolean;
+  /** Versioned one-time move of legacy Slot 2/3 Browser Bridge defaults; preserves runtime fallback ports across restarts. */
+  secondarySlotBridgePortMigrationVersion?: number;
   /** Usage › Other apps: read Codex's and Claude Code's local logs (numbers only). Missing means on. */
   localAppUsage?: boolean;
   /** New Claude Code chats may opt into the CLI's own cron /loop. Existing chats keep their own choice; default off. */

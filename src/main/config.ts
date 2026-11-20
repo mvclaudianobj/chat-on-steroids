@@ -93,6 +93,8 @@ const slotSetupJournalSchema = z.discriminatedUnion('state', [
   z.object({ version: z.literal(SLOT_SETUP_MIGRATION_VERSION), state: z.literal('committed') }).strict()
 ]);
 
+const SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION = 1;
+
 /** No credential, cookie or browser profile ever travels from slot 1 to other slots. */
 function defaultSlots(legacy: Pick<Config['ui'], 'chatBrowser' | 'tabsToKeepOpen' | 'closeIdleTabsMinutes'>):
   Record<ChatSlot, SlotConfig> {
@@ -124,6 +126,15 @@ function migrateSlotsOnLoad(value: unknown): unknown {
   });
   const stored = ui.slots && typeof ui.slots === 'object' && !Array.isArray(ui.slots)
     ? ui.slots as Record<string, unknown> : null;
+  const bridgePortMigrationVersion = ui.secondarySlotBridgePortMigrationVersion;
+  const migrateLegacyBridgePorts = bridgePortMigrationVersion === undefined;
+  const validBridgePortMigrationMarker = z.number().int().min(1).safeParse(bridgePortMigrationVersion).success;
+  if (!migrateLegacyBridgePorts && !validBridgePortMigrationMarker) {
+    // Damaged migration metadata is not permission to rewrite a saved port.
+    // Treat it as adopted so a valid custom/runtime fallback survives startup.
+    logWarn('Secondary Slot bridge-port migration marker is malformed; preserving saved ports and treating migration as already adopted');
+    ui.secondarySlotBridgePortMigrationVersion = SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION;
+  }
   const repaired = { ...defaults };
   for (const slot of CHAT_SLOTS) {
     const source = stored?.[String(slot)];
@@ -136,9 +147,19 @@ function migrateSlotsOnLoad(value: unknown): unknown {
       const result = schema.safeParse(item[key]);
       return result.success ? [[key, result.data]] : [];
     }));
+    if (migrateLegacyBridgePorts) {
+      // Before this versioned migration, these exact values were generated defaults.
+      // The same range is still used for runtime fallback, so never reinterpret them
+      // after adoption: a later startup must preserve the effective persisted port.
+      const previousBridgeDefault = slot === 2 ? 48_760 : slot === 3 ? 48_761 : null;
+      if (previousBridgeDefault !== null && valid.bridgePort === previousBridgeDefault)
+        valid.bridgePort = fallback.bridgePort;
+    }
     repaired[slot] = { ...fallback, ...valid, slot };
   }
   ui.slots = repaired;
+  if (migrateLegacyBridgePorts)
+    ui.secondarySlotBridgePortMigrationVersion = SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION;
   // Slot 1 remains the single authority; these keys are compatibility projections.
   // Preserve malformed legacy values until the existing unreadable-preference
   // recovery has copied the original settings file for inspection.
@@ -553,6 +574,8 @@ const configSchema = z.object({
       logWarn('Slot Setup ownership migration marker is malformed; preserving saved slot bindings and treating migration as already adopted');
       return true;
     }),
+    // Missing means pre-migration; malformed means adopted to preserve saved fallback/custom ports.
+    secondarySlotBridgePortMigrationVersion: z.number().int().min(1).optional().catch(1),
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
     claudeNativeLoopDefault: z.boolean().optional().default(false).catch(false),
@@ -824,7 +847,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-    ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 30 }), closeIdleTabsMinutes: 30, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+      ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 30 }), closeIdleTabsMinutes: 30, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, secondarySlotBridgePortMigrationVersion: SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },

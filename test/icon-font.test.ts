@@ -62,7 +62,7 @@ it('maps exactly the glyphs the renderer draws, at the codepoints the bundled Ph
 
 it('uses the icon font except for explicitly authored interface drawings', () => {
   // Allowed SVG: language flags, the context ring, and the authored disclosure chevron.
-  // The product mark is now a PNG derived from icon_marks.png.
+  // The product mark is now a PNG derived from icon_marks_new.png.
   for (const [, tag, rest] of html.matchAll(/(<svg\b[^>]*>)([\s\S]{0,80})/g)) {
     const allowed = /class="(sprite|language-flag|setup-folder-icon|setup-connect-icon|disclosure-chevron\b[^"]*)"/.test(tag!) || /^<use href="#i-mark"/.test(rest!) ||
       /^<circle class="context-track"/.test(rest!.trim());

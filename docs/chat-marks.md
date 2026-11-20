@@ -6,8 +6,8 @@ v2.1.38.1. Later community improvements are adopted only through reviewed
 upstream merges, not untagged automatic updates. This fork uses
 **Chat Marks** for its app, connectors, extension and installation labels.
 
-The application and Chrome extension icons are generated from `icon_marks.png`
-(the transparent metallic wolf artwork). Run `npm run icon` to regenerate the
+The application and Chrome extension icons are generated from `icon_marks_new.png`
+(the Chat Marks wolf and Harness AI artwork). Run `npm run icon` to regenerate the
 multi-resolution Windows ICO, macOS/Linux app icons, browser card and extension
 assets without changing the source's colours or alpha details.
 

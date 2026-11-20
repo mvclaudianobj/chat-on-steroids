@@ -55,7 +55,7 @@ vi.mock('electron', () => ({
   nativeImage: {}, shell: {}
 }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({ ui: { chatBrowser: 'cos', slots: {
-  2: { bridgePort: 49760 }, 3: { bridgePort: 49761 }
+  2: { bridgePort: 8766 }, 3: { bridgePort: 8767 }
 } } }) }));
 vi.mock('../src/main/extension-path.js', () => ({ extensionDir: () => '/synthetic/companion' }));
 vi.mock('../src/main/bridge-instance.js', () => ({ bridgeInstance: async () => '0123456789abcdef0123456789abcdef' }));
@@ -83,7 +83,7 @@ const assets = (slot: 1 | 2 | 3) => ({
   rendererUrl: () => null
 });
 const issuedBinding = (slot: 1 | 2 | 3) => ({ ok: true,
-  value: { proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: slot === 1 ? null : 49_758 + slot, slot } });
+  value: { proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: slot === 1 ? null : 8765 + slot - 1, slot } });
 beforeEach(() => {
   electron.sessions.clear(); electron.fromPartition.mockClear(); electron.windowsCreated = 0; resetEmbeddedSlotBindingsForTests();
   vi.mocked(logInfo).mockClear(); vi.mocked(logWarn).mockClear();
@@ -409,7 +409,7 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(native).not.toBeNull();
     const bound = await native!.bind(id) as { ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } | null };
     expect(bound.ok).toBe(true);
-    expect(bound.value).toMatchObject({ proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: 49_760, slot: 2 });
+    expect(bound.value).toMatchObject({ proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: 8766, slot: 2 });
     expect(nativeEmbeddedSlotBinding(2, id)).toMatchObject({ slot: 2, browserId: id, bindingEpoch: 1 });
     expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(bound.value!.proof);
 
@@ -436,7 +436,7 @@ describe('per-slot embedded Chromium hosts', () => {
     }>;
     const first = results[0]!;
     const second = results[1]!;
-    expect(first).toMatchObject({ ok: true, value: { bridgePort: 49_760, slot: 2 } });
+    expect(first).toMatchObject({ ok: true, value: { bridgePort: 8766, slot: 2 } });
     expect(second.value?.proof).toBe(first.value?.proof);
     expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(first.value?.proof);
 
@@ -461,7 +461,7 @@ describe('per-slot embedded Chromium hosts', () => {
     const rebound = await Promise.all([successor.bind(id), successor.bind(id)]) as Array<{
       ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } | null
     }>;
-    expect(rebound[0]).toMatchObject({ ok: true, value: { bridgePort: 49_760, slot: 2 } });
+    expect(rebound[0]).toMatchObject({ ok: true, value: { bridgePort: 8766, slot: 2 } });
     expect(rebound[1]?.value?.proof).toBe(rebound[0]?.value?.proof);
     expect(rebound[0]?.value?.proof).not.toBe(first.value.proof);
     expect(nativeEmbeddedSlotClaimProof(2, id)).toBe(rebound[0]?.value?.proof);

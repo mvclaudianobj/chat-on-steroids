@@ -8,8 +8,8 @@ function config(slots: Partial<NonNullable<Config['ui']['slots']>> | undefined):
 
 describe('dedicated secondary slot ports', () => {
   it('assigns stable, distinct bridge and MCP defaults to each slot', () => {
-    expect(defaultSecondarySlotPorts(2)).toEqual({ bridgePort: 48_760, mcpPort: 49_760 });
-    expect(defaultSecondarySlotPorts(3)).toEqual({ bridgePort: 48_761, mcpPort: 49_761 });
+    expect(defaultSecondarySlotPorts(2)).toEqual({ bridgePort: 8766, mcpPort: 49_760 });
+    expect(defaultSecondarySlotPorts(3)).toEqual({ bridgePort: 8767, mcpPort: 49_761 });
   });
 
   it('moves from an occupied saved port to the next free slot-owned port', () => {
@@ -22,9 +22,15 @@ describe('dedicated secondary slot ports', () => {
     expect(secondarySlotPortCandidates(current, 2, 'bridgePort').slice(0, 2)).toEqual([48_760, 48_762]);
   });
 
-  it('keeps MCP and Browser Bridge listeners in separate dedicated ranges', () => {
+  it('uses adjacent extension-visible bridge ports and keeps MCP in its separate range', () => {
     const current = config(undefined);
-    expect(secondarySlotPortCandidates(current, 2, 'bridgePort')[0]).toBe(48_760);
+    expect(secondarySlotPortCandidates(current, 2, 'bridgePort')[0]).toBe(8766);
+    expect(secondarySlotPortCandidates(current, 3, 'bridgePort')[0]).toBe(8767);
     expect(secondarySlotPortCandidates(current, 2, 'mcpPort')[0]).toBe(49_760);
+  });
+
+  it('skips the primary port when the user fixed it to the slot default', () => {
+    const current = { ...config(undefined), ui: { browserBridgePort: 8766 } } as Config;
+    expect(secondarySlotPortCandidates(current, 2, 'bridgePort')[0]).not.toBe(8766);
   });
 });

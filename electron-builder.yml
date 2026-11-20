@@ -78,7 +78,7 @@ toolsets:
 
 win:
   target: nsis
-  # Native executable and Explorer shortcut icon, regenerated from icon_marks.png.
+  # Native executable and Explorer shortcut icon, regenerated from icon_marks_new.png.
   icon: build/icon.ico
   requestedExecutionLevel: asInvoker
   files:

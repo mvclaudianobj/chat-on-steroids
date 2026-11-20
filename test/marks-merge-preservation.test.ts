@@ -35,7 +35,7 @@ it('preserves desktop modules, projects and the Marks Agency Skills catalog', ()
 
 it('preserves app identity, executable artwork and Marks-only update origin', () => {
   const icons = source('scripts/make-icon.mjs');
-  expect(icons).toContain("'icon_marks.png'");
+  expect(icons).toContain("'icon_marks_new.png'");
   expect(source('src/main/index.ts')).toContain('browserWindowIconPath(');
   expect(source('src/main/index.ts')).toContain('window.setIcon?.(icon)');
   expect(source('src/main/window-icon.ts')).toContain('runtime-icon.png');

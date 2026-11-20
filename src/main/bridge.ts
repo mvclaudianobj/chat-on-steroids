@@ -13266,7 +13266,14 @@ async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
   const protectedChats = new Set(nonDiscardableAgentConversations());
   if (selectedChatForTabPolicy && openConversations.has(selectedChatForTabPolicy))
     protectedChats.add(selectedChatForTabPolicy);
-  for (const row of summaries) if (row.conversationId && row.activeTurnId) protectedChats.add(row.conversationId);
+  for (const row of summaries) if (row.conversationId && row.activeTurnId) {
+    const agent = agentInfoForOwnedConversation(row.conversationId);
+    // A broker sleep is authoritative for its worker even when the provider transcript
+    // still exposes the old turn as open. Do not keep that abandoned page protected from
+    // cleanup; active/detached/waking workers remain protected by their live ownership.
+    if (agent?.role === 'worker' && !['active', 'detached', 'waking'].includes(agent.state)) continue;
+    protectedChats.add(row.conversationId);
+  }
   for (const id of approvalWaitingChats()) protectedChats.add(id);
   for (const entry of pendingContinuations()) protectedChats.add(entry.from);
   // Recorder history can restore an unclosed old turn. Only the existing live-work grant,

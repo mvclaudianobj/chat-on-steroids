@@ -632,13 +632,16 @@ describe('sending', () => {
   it('will not stop the answer ChatGPT is writing unless the caller says so', async () => {
     const answering = await answeringSession('Answering', 'chat-answering', 'turn-live');
     const refused = await post('/v1/inputs', sendBody({ sessionId: answering }));
-    expect(refused.status).toBe(409);
-    expect(refused.body.error).toBe('would_interrupt');
-    expect(await outbox()).toEqual([]);
+    expect(refused.status).toBe(202);
+    expect(refused.body.input).toMatchObject({ state: 'queued', mode: 'after-turn' });
+    const queued = await outbox();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ controlQueued: true, state: 'queued', mode: 'after-turn' });
+    expect(queued[0]).not.toHaveProperty('directTurn');
     const allowed = await post('/v1/inputs', sendBody({ sessionId: answering, interrupt: true }));
     expect(allowed.status).toBe(202);
     // The outbox itself marked the row as one that stops the answer; the caller had agreed to that.
-    expect((await outbox())[0]).toMatchObject({ directTurn: { id: 'turn-live' } });
+    expect((await outbox()).find(row => row.id === allowed.body.input.id)).toMatchObject({ directTurn: { id: 'turn-live' } });
   });
 
   it('queues three Goal requests as one durable ordered browser delivery, retaining the batch behind a native draft', async () => {

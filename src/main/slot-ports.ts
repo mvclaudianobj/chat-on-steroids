@@ -11,7 +11,7 @@ const RANGES: Record<SlotPortKind, readonly [number, number]> = {
 };
 
 export function defaultSecondarySlotPorts(slot: SecondarySlot): Pick<SlotConfig, SlotPortKind> {
-  return { bridgePort: 48_760 + slot - 2, mcpPort: 49_760 + slot - 2 };
+  return { bridgePort: 8765 + slot - 1, mcpPort: 49_760 + slot - 2 };
 }
 
 /** Preferred first, then a bounded slot-owned range; never scan to an OS-assigned port. */
@@ -19,7 +19,10 @@ export function secondarySlotPortCandidates(config: Config, slot: SecondarySlot,
   kind: SlotPortKind): number[] {
   const own = config.ui.slots?.[slot];
   const preferred = own?.[kind] ?? defaultSecondarySlotPorts(slot)[kind];
-  const occupied = new Set<number>(BROWSER_BRIDGE_AUTO_PORTS);
+  // The primary Auto listener binds before a secondary listener and rejects
+  // collisions at listen(); keep the documented adjacent defaults available.
+  // MCP and bridge listeners still use distinct ranges.
+  const occupied = new Set<number>(kind === 'bridgePort' ? [] : BROWSER_BRIDGE_AUTO_PORTS);
   const configuredPrimary = config.ui.browserBridgePort;
   if (typeof configuredPrimary === 'number') occupied.add(configuredPrimary);
   for (const candidate of [2, 3] as const) {

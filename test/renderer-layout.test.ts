@@ -102,7 +102,7 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
 
 it('finds settings on every settings page by name, description and section, never a row its page hides', () => {
   const entries = collectSettings(document);
-  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage']));
+  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage', 'approvals', 'brain', 'jarvis', 'modules', 'notifications', 'remote-hosts']));
   const [finish] = searchSettings(entries, '  SESSION FINISH  ', 'en');
   expect([finish!.title, finish!.page, finish!.section, finish!.tab]).toEqual(['Session finish', 'Goal & Loop', 'Keep the turn open', 'agents-goal']);
   expect(finish!.target.contains(document.getElementById('finishTool'))).toBe(true);
@@ -123,6 +123,12 @@ it('finds settings on every settings page by name, description and section, neve
   // Titles are the setting's name alone, never its description or the choices of its menu.
   const language = searchSettings(entries, 'language', 'en')[0]!;
   expect([language.title, language.section]).toEqual(['Language', 'Preferences']);
+});
+
+it('shows each Settings page exactly once in navigation', () => {
+  const tabs = [...document.querySelectorAll<HTMLButtonElement>('#tabs button[data-tab]')]
+    .map(button => button.dataset.tab!);
+  expect(new Set(tabs).size).toBe(tabs.length);
 });
 
 it('splits Agents into five pages, each block on exactly one, each page with one title and no setting lost', async () => {
@@ -309,6 +315,7 @@ describe('the session card header', () => {
     expect(header.contains(connection)).toBe(false);
     expect(footer).not.toBeNull();
     expect([...footer.children].map((node) => (node as HTMLElement).id || (node as HTMLElement).className)).toEqual([
+      'resumeUnfinishedEntry',
       'workspaceSettings',
       'connection-anchor'
     ]);
@@ -566,9 +573,9 @@ describe('the chat panel cards', () => {
 
   it('gives the session card one row per child, including its navigation row', () => {
     const card = document.getElementById('chatBody')!.closest('.card')!;
-    // The chat's header, subhead, scrolling conversation, shared process/plan/queue dock, composer and footer.
+    // The chat's header, project notice, subhead, scrolling conversation, dock, composer and footer.
     const layoutChildren = [...card.children].filter(child => child.id !== 'chatSettingsBtn');
-    expect(layoutChildren.length).toBe(6);
+    expect(layoutChildren.length).toBe(7);
     expect(layoutChildren[0]!.classList.contains('chat-head')).toBe(true);
     const dockBody = document.getElementById('composerDock')!.firstElementChild!;
     expect(dockBody.classList.contains('composer-dock-body')).toBe(true);
