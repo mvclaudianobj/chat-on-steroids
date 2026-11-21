@@ -2092,8 +2092,10 @@ export function resetHelperModelFallbackForTests(): void { helperModelUnconfirme
 /**
  * How long one Goal or Loop draft may take. A ChatGPT helper that thinks longer needs longer: GPT-6 at
  * extra-high reasoning over a long transcript timed out at three minutes five times in a row
- * (2026-11-01). API backends keep three minutes. The effort is the one actually used (an effort the
- * account does not offer falls back to ChatGPT's selection, and then three minutes apply).
+ * (2026-11-01); High also exceeded its five-minute limit repeatedly on the 222k-token GERENTE-GERAL
+ * conversation (2026-11-21). Give High the same 12-minute window as xhigh. API backends keep three
+ * minutes. The effort is the one actually used (an unavailable effort falls back to ChatGPT's
+ * selection, and then three minutes apply).
  */
 export function goalRequestTimeoutMs(backend: string, helper?: HelperSelection): number {
   if (backend !== 'chatgpt') return REQUEST_TIMEOUT_MS;
@@ -2101,7 +2103,7 @@ export function goalRequestTimeoutMs(backend: string, helper?: HelperSelection):
   const effort = (helper ?? goalHelperSelection()).reasoningEffort;
   if (effort === 'pro') return 20 * 60_000;
   if (effort === 'xhigh' || effort === 'max' || effort === 'ultra') return 12 * 60_000;
-  if (effort === 'high') return 5 * 60_000;
+  if (effort === 'high') return 12 * 60_000;
   return REQUEST_TIMEOUT_MS;
 }
 
