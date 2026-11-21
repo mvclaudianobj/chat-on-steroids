@@ -1113,7 +1113,8 @@ describe('who is allowed to talk to it', () => {
     expect(reply.body.bridge).toBe(BRIDGE_PROTOCOL);
     expect(reply.body.paired).toBe(false);
     // Identification must not double as a status leak.
-    expect(Object.keys(reply.body)).toEqual(['app', 'version', 'bridge', 'compatible', 'paired', 'disconnected']);
+    expect(Object.keys(reply.body)).toEqual(['app', 'version', 'bridge', 'compatible', 'paired', 'disconnected', 'instance']);
+    expect(reply.body.instance).toEqual(expect.any(String));
     expect(reply.body.disconnected).toBe(false);
     expect(reply.body.compatible).toBe(true);
   });
@@ -3249,11 +3250,12 @@ describe('automatic compaction', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(Date.now() + STUCK_SUMMARY_MS + 1_000);
-      expect((await sessionControlsFor(session.id)).lastSummary).toMatchObject({ handoffId: saved, earlierChat: true });
+      const offer = (await sessionControlsFor(session.id)).lastSummary!;
+      expect(offer).toMatchObject({ handoffId: saved, earlierChat: true });
       // A summary that cannot be used ends nothing: the waiting Compact & Resume stays (CodeRabbit on #2019).
-      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary')).rejects.toThrow('This summary can no longer be used');
+      await expect(resumeFromSavedSummary(session.id, 'not-a-saved-summary', offer.ticket)).rejects.toThrow('This summary can no longer be used');
       expect(continuationForSession(session.id)?.token).toBe(stuck.token);
-      await resumeFromSavedSummary(session.id, saved);
+      await resumeFromSavedSummary(session.id, saved, offer.ticket);
       const now = continuationForSession(session.id)!;
       expect(now.token).not.toBe(stuck.token);
       expect(now.state).toBe('awaiting-chat');
@@ -4310,7 +4312,7 @@ describe('automatic compaction', () => {
           if (scenario === 'finished') expect(await sessionStoreModule.readCompletedFinal(sessionId, conversationId))
             .toMatchObject({ messageId: 'guarded-native-final' });
           if (scenario === 'stopped') await vi.waitFor(() =>
-            expect(continuationForSession(sessionId)).toMatchObject({ automatic: true, from: conversationId }));
+            expect(continuationForSession(sessionId), JSON.stringify(getLog().slice(-8))).toMatchObject({ automatic: true, from: conversationId }));
           else expect(continuationForSession(sessionId)).toBeNull();
         } finally {
           clock.mockRestore();
@@ -6263,15 +6265,10 @@ describe('delivering a bootstrap', () => {
   });
 
   /**
-   * One command is one delivery, and a page that gives up ends it.
-   *
-   * There is no retry budget, nothing sweeping the queue behind this, and no status a page
-   * can send to buy itself more time — `working` existed for exactly that and went with the
-   * ticker that sent it. A bootstrap that fails fails now, and takes its continuation down
-   * with it, so the session is left in the chat it is already in and the user can see that
-   * and press the button again.
+   * A structured Project-entry failure is proof the brief was not sent. The same saved
+   * continuation stays claimable after a bounded quiet retry; an ambiguous delivery does not.
    */
-  it('ends a failed bootstrap instead of retrying it, and has no way to postpone one', async () => {
+  it('keeps a failed pre-Send Project bootstrap on the same continuation for bounded retry', async () => {
     await pair();
     const { sessionId, token } = await compactedSession('22222222-3333-4444-5555-666666666666', 'carry on');
     const command = queueResume(sessionId, token)!;
@@ -6283,9 +6280,10 @@ describe('delivering a bootstrap', () => {
       error: 'tab died',
       detail: 'project-entry:transition-timeout:last=source-route'
     } });
-    // Gone from the queue, and gone as a transaction: nothing is coming for this session.
+    // The exact failed command is settled, but the same continuation remains open for retry.
     expect(pendingCommands()).toEqual([]);
-    expect(continuationByToken(token)?.state).toBe('aborted');
+    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: 1 });
+    expect(continuationByToken(token)?.openingRetryAt).toEqual(expect.any(Number));
     expect(getLog().some(entry => entry.message ===
       `bridge: command ${command.id} failed: project entry transition-timeout:last=source-route`)).toBe(true);
 
@@ -13992,17 +13990,29 @@ describe('unattributed activity recovery', () => {
     try {
       await pair();
       await events(PRIME, [openTurn('completed-ordinary'), endTurn('completed-ordinary', 'completed')]);
+      await recordFinalForTest(PRIME, 'completed-ordinary');
       await vi.advanceTimersByTimeAsync(69_000);
-      await events(PRIME, [{ kind: 'chat_error', time: Date.now(), turnId: null, recoverable: true,
+      await events(PRIME, [{ kind: 'chat_error', time: Date.now(), turnId: 'completed-ordinary', recoverable: true,
+        reason: 'composer_stuck_after_terminal',
         text: 'ChatGPT finished its answer but its composer is still stuck on Stop. Recovering this page before delivering the queued message.' }]);
       const repair = await maintenance();
       expect(chatOf(repair)).toBe(PRIME);
-      expect(repair?.reason).toBe('assistant-error');
+      expect(repair?.reason).toBe('composer-stuck');
       expect(await maintenance(repair!.token)).toBeNull();
-      await events(PRIME, [{ kind: 'chat_error', time: Date.now(), turnId: null, recoverable: true,
+      await events(PRIME, [{ kind: 'chat_error', time: Date.now(), turnId: 'completed-ordinary', recoverable: true,
+        reason: 'composer_stuck_after_terminal',
         text: 'ChatGPT finished its answer but its composer is still stuck on Stop. Recovering this page before delivering the queued message.' }]);
       expect(await maintenance()).toBeNull();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('does not recover a composer-stuck report unless its exact turn has a canonical final', async () => {
+    await pair();
+    await events(PRIME, [openTurn('composer-final-proof'), endTurn('composer-final-proof', 'completed')]);
+    await recordFinalForTest(PRIME, 'composer-final-proof');
+    await events(PRIME, [{ kind: 'chat_error', time: Date.now(), turnId: 'some-other-turn', recoverable: true,
+      reason: 'composer_stuck_after_terminal', text: 'composer stuck' }]);
+    expect(await maintenance()).toBeNull();
   });
 
   /**
@@ -20145,7 +20155,7 @@ describe('worker brief on a computer with its own connector names', () => {
     await saveConfig({ ...previous, connectorSuffix: 'Windows VM' });
     try {
       expect(workerBriefForTests('worker-1', 'Check the tests'))
-        .toContain('Report to prime through the agents tool of Chat On Steroids Core (Windows VM) — ');
+        .toContain('Report to prime through the agents tool of Chat Marks Core (Windows VM) — ');
     } finally { await saveConfig(previous); }
   });
 });

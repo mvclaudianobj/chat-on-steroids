@@ -6511,6 +6511,36 @@ it.each([
   }
 });
 
+it.each([true, false])('reloads composer-stuck only when the same document freshly proves its exact terminal (%s)', async proveTerminal => {
+  const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}`, discarded: false, frozen: false };
+  const reload = vi.fn();
+  let terminalChecks = 0;
+  const call = vi.fn(async (url: string) => url === '/repairs/claim' ? { ok: true, data: { allowed: true } } : { ok: true });
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
+    conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1] ?? null,
+    createChatTab: vi.fn(), call,
+    tabReply: async (_id: number, message: { type: string }) => {
+      if (message.type === 'clf-repair-check') {
+        terminalChecks++;
+        return { safe: true, ...(terminalChecks >= 3 && proveTerminal ? { terminalConfirmed: true } : {}) };
+      }
+      return { ok: true };
+    },
+    chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
+    CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
+  });
+  await repair([{ conversationId, token: 'composer-stuck', reason: 'composer-stuck', terminalTurnId: 'provider-turn', requiresClaim: true }], {});
+  expect(terminalChecks).toBe(3);
+  expect(call.mock.calls.some(([url]) => url === '/repairs/claim')).toBe(true);
+  expect(reload).toHaveBeenCalledTimes(proveTerminal ? 1 : 0);
+  if (proveTerminal) expect(call.mock.calls.some(([url]) => String(url).includes('repairAction=reloaded'))).toBe(true);
+  else expect(call.mock.calls.some(([url]) => String(url).includes('repairFailed=') && String(url).includes('detail=turn'))).toBe(true);
+});
+
 it.each([true, false])('rejects another chat from the repair page check (streaming=%s)', async streaming => {
   const conversationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   const otherChat = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';

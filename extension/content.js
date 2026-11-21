@@ -14092,15 +14092,16 @@
     }).catch(() => undefined).finally(() => { decision.partialPublishing = false; });
   }
   /** Fresh exact terminal proof, shared by stuck-composer recovery and idle-tab retirement. */
-  async function confirmedProviderTerminal(recordedFinal = false) {
+  async function confirmedProviderTerminal(recordedFinal = false, expectedTurnId = null) {
     const terminal = fiberTerminalMessageId || (recordedFinal ? fiberTurnFor(currentAssistantTurn())?.endMessageId : null);
     const pageTurn = currentAssistantTurn();
     const observedEpoch = epoch;
     const observedConversation = conversationId;
-    if (generating || !terminal || !pageTurn) return false;
+    if (generating || !terminal || !pageTurn || (expectedTurnId && turnId !== expectedTurnId)) return false;
     const recovered = await refreshFiber({ pageTurnId: pageTurn.id, pageTurn: pageTurn.node || pageTurn.nodes?.[0], terminalProbe: terminal });
     return Boolean(recovered && alive && epoch === observedEpoch && conversationId === observedConversation &&
-      CLF_DOM.conversationId() === observedConversation && !generating && pendingTools === 0 &&
+      CLF_DOM.conversationId() === observedConversation && currentAssistantTurn()?.id === pageTurn.id &&
+      (!expectedTurnId || turnId === expectedTurnId) && !generating && pendingTools === 0 &&
       (recordedFinal || fiberTerminalMessageId === terminal) && fiberTurnFor(currentAssistantTurn())?.endMessageId === terminal);
   }
 
@@ -14208,14 +14209,17 @@
     await flush();
     const questionId = CLF_DOM.messages().filter(row => row.role === 'user').at(-1)?.id ?? null;
     const expected = message.expected;
+    const terminalConfirmed = message.terminalStuck === true && typeof message.terminalTurnId === 'string' &&
+      turnId === message.terminalTurnId && await confirmedProviderTerminal(true, message.terminalTurnId);
     // Which part moved since the first check, and for progress what moved it, so a refused
     // repair can say why instead of only "the page changed" (#1086).
     const changed = !expected ? null : expected.turnId !== turnId ? 'turn' : expected.questionId !== questionId ? 'question'
       : expected.revision !== turnProgressRevision ? 'progress' : null;
     return verdict([[!current(), 'page-changed'], [stopRequestedAt, 'stop-requested'], [pendingTools !== 0, 'tool-running'],
       [desktopInputBusy, 'sending'], [nativeBusy, 'page-busy'], [job?.busy, 'compaction'], [draft(), 'draft'],
-      [changed, 'changed']],
+      [changed, 'changed'], [message.terminalStuck === true && !terminalConfirmed, 'changed']],
     { revision: turnProgressRevision, turnId, questionId,
+      ...(terminalConfirmed ? { terminalConfirmed: true } : {}),
       ...(changed ? { changed, ...(changed === 'progress' && turnProgressSource ? { progressBy: turnProgressSource } : {}) } : {}) });
   }
 
@@ -14569,6 +14573,7 @@
           kind: 'chat_error',
           turnId,
           recoverable: true,
+          reason: 'composer_stuck_after_terminal',
           text: t(
             'content_delivery_composer_stuck',
             'ChatGPT finished its answer but its composer is still stuck on Stop. Recovering this page before delivering the queued message.'

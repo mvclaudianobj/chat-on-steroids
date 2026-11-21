@@ -3068,6 +3068,29 @@ describe('desktop input delivery and helper ownership', () => {
     expect(emitted(live.sent, 'chat_error')).toHaveLength(0);
   });
 
+  it('authorizes composer-stuck recovery only for the same freshly proven terminal turn', async () => {
+    live = await harness(`https://chatgpt.com/c/${chatA}`);
+    startGenerating(live.document);
+    assistantTurn(live.document, 'composer-terminal-turn', []);
+    live.hook.observe(); await settle();
+    await replyFiber([], [{ turnId: 'composer-terminal-turn', conversationId: chatA, endMessageId: 'composer-terminal-message', calls: [],
+      messages: [{ messageId: 'composer-terminal-message', stable: true, rawText: 'Finished.', renderedHtml: '<p>Finished.</p>' }], activities: [] }]);
+    await settle(); await live.hook.flush(); await settle();
+    expect(emitted(live.sent, 'turn_end').map(entry => entry.event)).toContainEqual(expect.objectContaining({ outcome: 'completed' }));
+    const check = (terminalTurnId: string) => live!.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA,
+      terminalStuck: true, terminalTurnId });
+    const appTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+    const ordinaryCheck = await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA });
+    expect(ordinaryCheck, JSON.stringify(ordinaryCheck)).toMatchObject({ safe: true });
+    const terminalCheck = await check(appTurnId);
+    expect(terminalCheck, JSON.stringify(terminalCheck)).toMatchObject({ safe: true, terminalConfirmed: true });
+    expect(await check('different-turn')).toMatchObject({ safe: false, why: 'changed' });
+    const composer = live.document.getElementById('prompt-textarea')!;
+    composer.textContent = 'Keep this draft';
+    expect(await check(appTurnId)).toMatchObject({ safe: false, why: 'draft' });
+    expect(composer.textContent).toBe('Keep this draft');
+  });
+
   function mountApprovalCard(document: Document): HTMLElement {
     const card = document.createElement('div');
     card.setAttribute('data-codex-approval-surface', 'true');

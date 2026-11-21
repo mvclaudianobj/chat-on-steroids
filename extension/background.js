@@ -1334,7 +1334,21 @@ function discover(force = false) {
       discoveryFailures = 0;
       discoveryRetryAt = 0;
     } else if (globalThis.__cosBrowserWorker) {
-      void refreshNativeSlotBinding();
+      // A dedicated listener can reject /hello while Electron is replacing its
+      // extension worker. The new worker receives a fresh native proof here;
+      // retry discovery immediately with that proof instead of leaving the
+      // popup in "Looking for app" until the exponential retry window expires.
+      void refreshNativeSlotBinding().then(refreshed => {
+        if (!refreshed) return;
+        // Keep the status pass non-blocking. `discoverNow` publishes the
+        // accepted port/token itself, so the next poll observes the result.
+        void discoverNow(true).then(rebound => {
+          if (rebound) {
+            discoveryFailures = 0;
+            discoveryRetryAt = 0;
+          }
+        });
+      });
       discoveryFailures = Math.min(discoveryFailures + 1, 7);
       discoveryRetryAt = Date.now() + Math.min(30_000, 500 * 2 ** (discoveryFailures - 1));
     }
@@ -4583,7 +4597,7 @@ function repairChangeDetail(latest) {
 }
 
 async function performBrowserRepairs(repairs, policy) {
-  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent } of repairs) {
+  for (const { conversationId, token, reason, focus, requiresClaim, continueFollows, suspended, ownSent, terminalTurnId } of repairs) {
     // Re-scanned per repair rather than reused from above. Earlier entries in this same batch
     // may have created a tab, and the scan has to be the state immediately before the action or
     // the duplicate rule below is deciding on a tab list that no longer exists.
@@ -4635,8 +4649,9 @@ async function performBrowserRepairs(repairs, policy) {
         // The exact texts the app sent into this chat by itself: one restored into the box is its own
         // leftover, not the person's draft (#2074).
         const own = Array.isArray(ownSent) ? { ownSent } : {};
+        const terminalFence = reason === 'composer-stuck' ? { terminalStuck: true, terminalTurnId } : {};
         const check = inspectTurn ? await tabReply(target.id,
-          { type: 'clf-repair-check', conversationId, draftOnly, ...own }, documentId ? { documentId } : undefined) : null;
+          { type: 'clf-repair-check', conversationId, draftOnly, ...terminalFence, ...own }, documentId ? { documentId } : undefined) : null;
         if (check?.cleared === 'own-sent') await call(`/status?repairCleared=${encodeURIComponent(token)}`);
         if (check?.safe === false) {
           // The repair stays handed for the next pass; the app logs once why the page held it.
@@ -4646,7 +4661,7 @@ async function performBrowserRepairs(repairs, policy) {
         const claim = await call('/repairs/claim', { method: 'POST', body: JSON.stringify({ token }) });
         if (!claim.ok || claim.data?.allowed !== true) continue;
         if (target && !suspended) {
-          const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, ...own,
+          const latest = inspectTurn ? await tabReply(target.id, { type: 'clf-repair-check', conversationId, draftOnly, ...terminalFence, ...own,
             ...(check?.safe === true ? { expected: { revision: check.revision, turnId: check.turnId, questionId: check.questionId } } : {}) },
             documentId ? { documentId } : undefined) : null;
           const tab = await chrome.tabs.get(target.id);
@@ -4703,7 +4718,7 @@ async function performBrowserRepairs(repairs, policy) {
           await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=other-chat`);
           continue;
         }
-        if (status?.ok === true && status.streaming === true &&
+        if (status?.ok === true && status.streaming === true && reason !== 'composer-stuck' &&
             (reason !== 'assistant-error' || status.assistantError === false)) {
           // Not a failure: ChatGPT is answering, and the app says so instead of "Reload failed".
           await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=streaming${status.approval === true ? '&approval=1' : ''}`);
@@ -4711,6 +4726,25 @@ async function performBrowserRepairs(repairs, policy) {
         }
         if (reason === 'assistant-error' && status?.ok === true && status.assistantError === false) {
           await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved`);
+          continue;
+        }
+      }
+      if (target && reason === 'composer-stuck') {
+        // A Stop button can remain visible after the provider's exact final is committed.
+        // The usual streaming veto is deliberately bypassed only after the same document
+        // re-proves that terminal and the normal draft/tool/epoch checks have passed.
+        if (documentId && tabDocuments[String(target.id)] !== documentId) {
+          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=new-document`);
+          continue;
+        }
+        const terminal = await tabReply(target.id,
+          { type: 'clf-repair-check', conversationId, terminalStuck: true, terminalTurnId,
+            ...(Array.isArray(ownSent) ? { ownSent } : {}) },
+          documentId ? { documentId } : undefined);
+        const tab = await chrome.tabs.get(target.id);
+        if (tab.pendingUrl || conversationForTab(tab) !== conversationId ||
+            tabDocuments[String(target.id)] !== documentId || terminal?.safe !== true || terminal.terminalConfirmed !== true) {
+          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=turn`);
           continue;
         }
       }

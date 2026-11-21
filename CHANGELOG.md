@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.18] — Release idle worker tabs and recover proven long-running work
+
+Allow settled sleeping workers with no pending work to release their browser tabs after the configured idle timeout. Worker history and identity remain available for reuse. File automatic compaction when a long-running turn starts, and when an exact MCP request proves it continued after a page-local Stop. Let an unattended Loop continue from its saved summary after its destination Send was dispatched but never acknowledged, without replaying that Send.
+
 ## [2.1.54.17] — Keep selected chats visible and settle completed turns correctly
 
 Keep the selected conversation in the chat list when it is outside the current page, and do not treat a re-emitted progress note as new work after its answer completed. Preserve the stricter composer fingerprint checks that protect unproven drafts.

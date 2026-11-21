@@ -2299,7 +2299,7 @@ export interface ChatObservation {
   fiberConversationId?: string;
   outcome?: TurnOutcome;
   /** Thinking failed closes input; stream_gone only files a recoverable transport episode. */
-  reason?: 'thinking_failed' | 'stream_gone';
+  reason?: 'thinking_failed' | 'stream_gone' | 'composer_stuck_after_terminal';
   /** On `turn_end`: a message sent into the running answer ended this turn and the response went on (#1301). */
   continued?: true;
   detail?: string;

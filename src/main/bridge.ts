@@ -2829,6 +2829,7 @@ function parseObservations(input: unknown): ChatObservation[] {
       observation.reason = 'thinking_failed';
     }
     if (kind === 'chat_error' && item['reason'] === 'stream_gone') observation.reason = 'stream_gone';
+    if (kind === 'chat_error' && item['reason'] === 'composer_stuck_after_terminal') observation.reason = 'composer_stuck_after_terminal';
     if (
       item['goalEligible'] === true &&
       kind === 'assistant_message' &&
@@ -3269,7 +3270,9 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   try {
     await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId, {
       token: entry.token, openedAt: entry.openedAt, from: entry.from, automaticRecovery: true,
-      ...(allowConfirmedMissingBrief ? { allowConfirmedMissingBriefAutomaticSource: true } : {})
+      ...(allowConfirmedMissingBrief ? { allowConfirmedMissingBriefAutomaticSource: true } : {}),
+      ...(current.destinationSend.state === 'dispatched-unresolved'
+        ? { allowSilentDestinationAutomaticRecovery: true } : {})
     });
     watch.continuedFromSaved = true;
     logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} ${why}; ` +
@@ -3721,6 +3724,8 @@ export interface SavedSummaryTicket {
   from: string;
   automaticRecovery?: boolean;
   allowConfirmedMissingBriefAutomaticSource?: boolean;
+  /** The exact automatic ticket's destination Send was dispatched but never acknowledged after its pickup budget. */
+  allowSilentDestinationAutomaticRecovery?: boolean;
 }
 const awaitingCompaction = (entry: ContinuationView | null): boolean =>
   !!entry && entry.state === 'awaiting-summary' && !entry.handoffId && entry.sourceSend.state === 'not-attempted'
@@ -3747,6 +3752,10 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
     // undelivered. For older pages with no pre-click message id, a confirmed hourly reload
     // without a brief is the only available proof. Keep the dispatch state until abort so a
     // positive ACK racing either proof can still win the lock.
+    const provenSilentDestination = ticket.automaticRecovery === true && ticket.allowSilentDestinationAutomaticRecovery === true &&
+      entry.automatic === true && !isAccountMigrationToken(entry.token) && entry.state === 'claimed' &&
+      entry.destinationSend.state === 'dispatched-unresolved';
+    if (provenSilentDestination) return true;
     return ticket.automaticRecovery === true && entry.automatic === true && !isAccountMigrationToken(entry.token) &&
       entry.state === 'awaiting-summary' && entry.handoffId === null && entry.sourceSend.state === 'dispatched-unresolved' &&
       (Number.isFinite(entry.sourceSend.undeliveredAt) ||
@@ -3792,6 +3801,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
       from: ticket.from,
       ...(ticket.automaticRecovery ? { allowProvenUndeliveredAutomaticSource: true } : {}),
       ...(ticket.allowConfirmedMissingBriefAutomaticSource ? { allowConfirmedMissingBriefAutomaticSource: true } : {}),
+      ...(ticket.allowSilentDestinationAutomaticRecovery ? { allowSilentDestinationAutomaticRecovery: true } : {}),
       historySeq: initial.historySeq,
       validate: current => lifecycle === bridgeLifecycleEpoch && current.conversationId === conversation &&
         current.chatIds.join('\u0000') === lineage && current.lastHandoffId === handoffId &&
@@ -5125,7 +5135,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     }
     if (allowed) {
       repair.claimed = true;
-      if (repair.reason === 'assistant-error' && repair.assistantSource)
+      if ((repair.reason === 'assistant-error' || repair.reason === 'composer-stuck') && repair.assistantSource)
         turnRepairSpent.set(conversationId, { sessionId: repair.sessionId, turnKey: repair.assistantSource.key, token, at: Date.now() });
       if (repair.attribution && repair.attribution.incident.firstAttemptAt === null)
         repair.attribution.incident.firstAttemptAt = Date.now();
@@ -5356,6 +5366,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       }
       const restartedTurn = result.activity.startedAt === undefined ? null : observations.find(observation =>
         observation.kind === 'turn_start' && observation.turnId && observation.time === result.activity.startedAt) ?? null;
+      if (restartedTurn?.turnId && result.sessionId)
+        void considerAutomaticCompaction(id, result.sessionId, undefined, undefined, restartedTurn.turnId);
       if (agent === PRIME_ID && restartedTurn?.turnId && result.sessionId) {
         // A fresh parent turn supersedes work left running by its previous turn. The new
         // user message is durably recorded first; then exact child turns receive Stop.
@@ -10335,9 +10347,13 @@ export async function cancelResumeNow(
     validate?: (summary: Readonly<SessionSummary>) => boolean;
     allowProvenUndeliveredAutomaticSource?: boolean;
     allowConfirmedMissingBriefAutomaticSource?: boolean;
+    allowSilentDestinationAutomaticRecovery?: boolean;
   }
 ): Promise<boolean> {
-  if (unresolvedDestinationForSession(sessionId)) return false;
+  const unresolvedDestination = unresolvedDestinationForSession(sessionId);
+  if (unresolvedDestination && !(expected?.allowSilentDestinationAutomaticRecovery === true &&
+      unresolvedDestination.token === expected.token && unresolvedDestination.from === expected.from &&
+      unresolvedDestination.automatic && unresolvedDestination.destinationSend.state === 'dispatched-unresolved')) return false;
   const current = continuationForSession(sessionId);
   if (expected && (current?.token !== expected.token || current.from !== expected.from)) return false;
   const token = expected?.token ?? sessionTokens.get(sessionId);
@@ -10354,7 +10370,8 @@ export async function cancelResumeNow(
       expected?.historySeq !== undefined && expected.validate
         ? { sessionId, from: expected.from, historySeq: expected.historySeq, validate: expected.validate,
             allowProvenUndeliveredAutomaticSource: expected.allowProvenUndeliveredAutomaticSource,
-            allowConfirmedMissingBriefAutomaticSource: expected.allowConfirmedMissingBriefAutomaticSource }
+            allowConfirmedMissingBriefAutomaticSource: expected.allowConfirmedMissingBriefAutomaticSource,
+            allowSilentDestinationAutomaticRecovery: expected.allowSilentDestinationAutomaticRecovery }
         : expected ? { sessionId, from: expected.from } : undefined);
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
@@ -11558,11 +11575,12 @@ async function completedCompactionTurnCurrent(conversationId: string, sessionId:
 }
 
 async function considerAutomaticCompaction(conversationId: string, sessionId: string, failedTurn?: string,
-  completedTurn?: string, activeMcpTurn?: string): Promise<void> {
+  completedTurn?: string, activeMcpTurn?: string,
+  postStopMcpProof?: { turnId: string; requestId: string; startedAt: number; reopened?: boolean }): Promise<void> {
   if (!getConfig().compaction.auto || compactionFilings.has(conversationId)) return;
   // A chat whose compaction stalled repeatedly is continued from the app's brief, not filed again.
   if (compactionRefileBlocked(conversationId)) return;
-  if (goalFencedChat(conversationId) || continuationForSession(sessionId) || stopRequestedFor(conversationId)) return;
+  if (goalFencedChat(conversationId) || continuationForSession(sessionId)) return;
   // Exact tool attribution already owns this grant and consumes it on final/Stop.
   // Re-read it after storage awaits, rather than carrying a stale boolean or
   // maintaining a second blind-page clock beside the existing activity owner.
@@ -11572,13 +11590,23 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
     return liveTurnIsCurrent(conversationId, now) || Boolean(grant?.sessionId === sessionId && grant.mcpBacked &&
       !grant.thinkingFailed && grant.evidenceAt <= now && grant.until > now);
   };
+  const postStopCallIsCurrent = (summary: SessionSummary | null): boolean => !!postStopMcpProof &&
+    !!summary && summary.conversationId === conversationId &&
+    (!summary.activeTurnId || summary.activeTurnId === postStopMcpProof.turnId) &&
+    (summary.lastTurnOutcome === 'stopped' || (summary.activeTurnId === postStopMcpProof.turnId && summary.lastTurnOutcome === null)) &&
+    (postStopMcpProof.reopened === true ||
+      (summary.lastTurnEndAt != null && postStopMcpProof.startedAt > summary.lastTurnEndAt)) &&
+    recordedRequestTurn(summary.requestTurns, postStopMcpProof.requestId, conversationId)?.turnId === postStopMcpProof.turnId &&
+    activeUntil.get(conversationId)?.sessionId === sessionId && activeUntil.get(conversationId)?.mcpBacked === true &&
+    activeUntil.get(conversationId)!.evidenceAt >= postStopMcpProof.startedAt;
   if (!failedTurn && !completedTurn && !hasCurrentWork()) return;
   compactionFilings.add(conversationId);
   try {
     const summary = await getSession(sessionId).catch(() => null);
     if (!summary || summary.conversationId !== conversationId || summary.endedAt !== null || summary.browserRecoveryDismissedAt !== undefined ||
+        (stopRequestedFor(conversationId) && !postStopCallIsCurrent(summary)) ||
         (activeMcpTurn && summary.activeTurnId !== activeMcpTurn) ||
-        (!failedTurn && !completedTurn && summary.lastTurnOutcome === 'stopped') ||
+        (!failedTurn && !completedTurn && summary.lastTurnOutcome === 'stopped' && !postStopCallIsCurrent(summary)) ||
         (completedTurn && summary.autoCompactionRefusal?.conversationId === conversationId && summary.autoCompactionRefusal.turnId === completedTurn) ||
         !autoCompactionReady(summary, hasCurrentWork() || !!completedTurn)) return;
     if (await conversationWasSuperseded(conversationId)) return;
@@ -11588,21 +11616,22 @@ async function considerAutomaticCompaction(conversationId: string, sessionId: st
     const current = await getSession(sessionId);
     if (!current || current.conversationId !== conversationId || current.endedAt !== null || current.browserRecoveryDismissedAt !== undefined ||
         (activeMcpTurn && current.activeTurnId !== activeMcpTurn) ||
-        (!failedTurn && !completedTurn && current.lastTurnOutcome === 'stopped') ||
+        (!failedTurn && !completedTurn && current.lastTurnOutcome === 'stopped' && !postStopCallIsCurrent(current)) ||
         (completedTurn && current.autoCompactionRefusal?.conversationId === conversationId && current.autoCompactionRefusal.turnId === completedTurn) ||
         !autoCompactionReady(current, hasCurrentWork() || !!completedTurn)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
     if (completedTurn && !await completedCompactionTurnCurrent(conversationId, sessionId, completedTurn)) return;
     if ((!failedTurn && !completedTurn && !hasCurrentWork()) || continuationForSession(sessionId) || goalFencedChat(conversationId) ||
-        stopRequestedFor(conversationId) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
+        (stopRequestedFor(conversationId) && !postStopCallIsCurrent(current)) || !getConfig().compaction.auto || !automaticCompactionAllowed(current)) return;
     // Final preflight: measure the durable source again immediately before opening the
     // recreate ticket. A new turn, a rebind or a config change during prior reads wins.
     const measured = await getSession(sessionId);
     const threshold = getConfig().compaction.autoTokens;
     if (!measured || measured.conversationId !== conversationId || measured.endedAt !== null ||
         (activeMcpTurn && measured.activeTurnId !== activeMcpTurn) ||
-        (!failedTurn && !completedTurn && measured.lastTurnOutcome === 'stopped') ||
+        (!failedTurn && !completedTurn && measured.lastTurnOutcome === 'stopped' && !postStopCallIsCurrent(measured)) ||
         measured.browserRecoveryDismissedAt !== undefined || measured.contextTokens < threshold ||
+        (stopRequestedFor(conversationId) && !postStopCallIsCurrent(measured)) ||
         (completedTurn && measured.activeTurnId) || !getConfig().compaction.auto ||
         !automaticCompactionAllowed(measured) || continuationForSession(sessionId)) return;
     if (failedTurn && !await failedCompactionTurnCurrent(conversationId, sessionId, failedTurn)) return;
@@ -11975,7 +12004,7 @@ async function sessionRecoveryCountdowns(sessionId: string, conversationId: stri
   const pendingRepair = repairsInFlight.get(conversationId);
   if (pendingRepair?.sessionId === sessionId && pendingRepair.state !== 'done' && workerRecoveryAllowed(conversationId) && departureAllowsRepair(session)) {
     // The action already holding the browser handout takes precedence over future watches.
-    if (pendingRepair.reason === 'assistant-error' && await assistantRepairCurrent(conversationId, pendingRepair))
+    if ((pendingRepair.reason === 'assistant-error' || pendingRepair.reason === 'composer-stuck') && await assistantRepairCurrent(conversationId, pendingRepair))
       return [{ kind: 'assistant-error', deadline: pendingRepair.notBefore }];
     if (pendingRepair.reason === 'unattributed' && await attributionRepairAllowed(pendingRepair, session))
       return [{ kind: 'unattributed', deadline: pendingRepair.notBefore }];
@@ -12124,7 +12153,7 @@ interface Repair {
   state: 'queued' | 'handed' | 'done';
   /** Stable identity of the failure/inactivity episode. A new activity stamp mints a new one. */
   episode: string;
-  reason: 'unattributed' | 'assistant-error' | 'no-tab' | 'silence' | 'goal' | 'compaction' | 'stalled';
+  reason: 'unattributed' | 'assistant-error' | 'composer-stuck' | 'no-tab' | 'silence' | 'goal' | 'compaction' | 'stalled';
   /** Cooldown boundary. The browser is never asked before this instant. */
   notBefore: number;
   /** The existing silence sweep wakes the extension when the global bucket refills. */
@@ -12159,7 +12188,7 @@ interface Repair {
  * broken turn never ends another one. `silence` and `no-tab` are about the conversation, are
  * cleared by ordinary activity, and are not in this set.
  */
-const TURN_SCOPED_REPAIRS: ReadonlySet<Repair['reason']> = new Set(['unattributed', 'assistant-error']);
+const TURN_SCOPED_REPAIRS: ReadonlySet<Repair['reason']> = new Set(['unattributed', 'assistant-error', 'composer-stuck']);
 
 const repairsInFlight = new Map<string, Repair>();
 /** Exact provider Retry-After deadline for conversation-history reads. It delays browser recovery; it never creates one. */
@@ -12334,7 +12363,7 @@ function retireInactiveWorkerRecovery(): void {
 }
 
 function repairNeedsClaim(repair: Repair): boolean {
-  return ['unattributed', 'assistant-error', 'silence', 'no-tab', 'stalled', 'goal', 'compaction'].includes(repair.reason);
+  return ['unattributed', 'assistant-error', 'composer-stuck', 'silence', 'no-tab', 'stalled', 'goal', 'compaction'].includes(repair.reason);
 }
 
 /** The queued phase belongs to one live ticket, never to an earlier failed attempt
@@ -12477,7 +12506,7 @@ export async function cancelAssistantRecovery(sessionId: string): Promise<boolea
   const conversationId = (await getSession(sessionId))?.conversationId;
   if (!conversationId) return false;
   const repair = repairsInFlight.get(conversationId);
-  if (!repair || repair.reason !== 'assistant-error' || repair.sessionId !== sessionId || repair.state === 'done' ||
+  if (!repair || (repair.reason !== 'assistant-error' && repair.reason !== 'composer-stuck') || repair.sessionId !== sessionId || repair.state === 'done' ||
       repair.claimed || !repair.assistantSource) return false;
   assistantRecoveryCancelled.set(conversationId, { sessionId, turnKey: repair.assistantSource.key });
   repairsInFlight.delete(conversationId);
@@ -12540,7 +12569,7 @@ async function assistantRepairSource(sessionId: string): Promise<NonNullable<Rep
 
 /** A queued or handed error can repair only the answer that originally earned it. */
 async function assistantRepairCurrent(conversationId: string, repair: Repair): Promise<boolean> {
-  if (repair.reason !== 'assistant-error') return true;
+  if (repair.reason !== 'assistant-error' && repair.reason !== 'composer-stuck') return true;
   const source = repair.assistantSource;
   if (!source) return false;
   const question = await readLatestUserMessage(repair.sessionId, source.turnId);
@@ -12729,7 +12758,7 @@ function queueBrowserRecovery(
   // The turn's one error reload, already spent. Checked before the episode and state guards
   // below because it outlives both: those forget a repair the moment its episode changes, and
   // the whole point here is that a *new* error on the same broken turn buys nothing.
-  if (reason === 'assistant-error') {
+  if (reason === 'assistant-error' || reason === 'composer-stuck') {
     const spent = turnRepairSpent.get(conversationId);
     if (!assistantSource) return false;
     if (assistantRecoveryCancelledFor(conversationId, sessionId, assistantSource.key)) return false;
@@ -12875,7 +12904,7 @@ const owedContinueDeps: OwedDeps = {
 function noteRecoveryActivity(conversationId: string): void {
   const held = repairsInFlight.get(conversationId);
   if (!held) return;
-  if (held.reason === 'unattributed' || held.reason === 'assistant-error') return;
+  if (held.reason === 'unattributed' || held.reason === 'assistant-error' || held.reason === 'composer-stuck') return;
   repairsInFlight.delete(conversationId);
 }
 
@@ -13201,6 +13230,8 @@ async function noteRecoveryObservations(
     if (item.reason === 'stream_gone' && (!sessionId || recorded?.conversationId !== conversationId ||
         !item.turnId || recorded.activeTurnId !== item.turnId ||
         await readCompletedFinal(sessionId, conversationId, item.turnId))) continue;
+    if (item.reason === 'composer_stuck_after_terminal' && (!sessionId || recorded?.conversationId !== conversationId ||
+        !item.turnId || !await readCompletedFinal(sessionId, conversationId, item.turnId))) continue;
     // Auto-compaction owns this chat's recovery clock until its ticket commits or is cancelled.
     // A native error inside a handoff is not permission for the ordinary two-minute response
     // watchdog to cut across the compaction's own pickup schedule. The failure is still the page
@@ -13226,6 +13257,14 @@ async function noteRecoveryObservations(
       if (!source || source.turnId !== item.turnId || source.completed || current?.conversationId !== conversationId ||
           current.activeTurnId !== item.turnId || (questionId && source.key !== `user:${questionId}`)) continue;
     }
+    if (item.reason === 'composer_stuck_after_terminal') {
+      // The extension only reports this after it proves the provider's exact terminal while
+      // the composer remains stuck on Stop. Revalidate that same turn after async source reads;
+      // a newer question or a final belonging to another turn cannot authorize a reload.
+      const current = await getSession(sessionId!);
+      if (!source || source.turnId !== item.turnId || !source.completed || current?.conversationId !== conversationId ||
+          supersededTurn(current, item.turnId) || !await readCompletedFinal(sessionId!, conversationId, item.turnId!)) continue;
+    }
     // One authored question owns the transport episode, whether fetch or its DOM card wins.
     const episode = `assistant-error:${source?.key ?? 'page'}`;
     // How many turns this chat will have finished once the broken turn is over. The turn that
@@ -13238,7 +13277,8 @@ async function noteRecoveryObservations(
     const endedTurns = (live?.endedTurns ?? 0) + (live?.activeTurnId ? 1 : 0);
     if (
       sessionId && source &&
-      queueBrowserRecovery(conversationId, sessionId, episode, 'assistant-error', endedTurns, now, source)
+      queueBrowserRecovery(conversationId, sessionId, episode,
+        item.reason === 'composer_stuck_after_terminal' ? 'composer-stuck' : 'assistant-error', endedTurns, now, source)
     ) {
       logInfo(`bridge: assistant transport failure — asking the browser to recover ${conversationId}`);
     }
@@ -13579,9 +13619,8 @@ async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
   const quietFor = (id: string, ms: number) => Date.now() - lastActivity.get(id)! >= ms;
   for (const [id, until] of idleTabCloseRequests) if (until <= Date.now() || !openConversations.has(id) || protectedChats.has(id)) idleTabCloseRequests.delete(id);
   const idlePages = available.filter(id =>
-    (!agentInfoForOwnedConversation(id) || agentInfoForOwnedConversation(id)?.role !== 'worker' ||
-      completedWorkers.has(id)) && ((idleCloseAfterMs !== null && quietFor(id, idleCloseAfterMs)) ||
-      (idleTabCloseRequests.has(id) && quietFor(id, 120_000))));
+    (idleCloseAfterMs !== null && quietFor(id, idleCloseAfterMs)) ||
+    (idleTabCloseRequests.has(id) && quietFor(id, 120_000)));
   // Slot 1 retains the legacy host page cap exactly as before. Secondary
   // slots may retire ONLY their own verified quiet app-owned pages above cap.
   const slotCap = slot === null || slot === 1 ? null : getSlotRoutingConfig(slot)?.tabsToKeepOpen ?? null;
@@ -14962,6 +15001,13 @@ function noteCallAttribution(
     noteOwedActivity(conversationId);
     grantActivity(conversationId, sessionId, continuingMcp ? Date.now() : pro ? Math.min(Date.now(), startedAt) : Date.now(), CHAT_SILENCE_MS,
       { turnId: sourceTurnId, model: pro ? 'pro' : previous?.model ?? 'unknown', mcpBacked: true });
+    // A page-local Stop does not erase a request already attributed to that exact turn.
+    // If the same request later produces a fresh tool result, that result is new work and
+    // may trigger compaction; historical calls and an unowned post-Stop request may not.
+    if (reopenedTurnId && filedSession?.activeTurnId === reopenedTurnId && requestId && callOwner?.turnId === reopenedTurnId) {
+      void considerAutomaticCompaction(conversationId, sessionId, undefined, undefined, undefined,
+        { turnId: reopenedTurnId, requestId, startedAt, reopened: true });
+    }
     // #1402: a long turn continues in a fresh one, right after this tool result. Pro thinks long on
     // purpose, and a worker's or helper's turn end is its report. Goal and Loop chats rotate too
     // (2.1.43): the rotated turn ends with no final answer, so they decide only at the fresh turn's
@@ -15029,7 +15075,7 @@ function noteCallAttribution(
     // interrupted. Waiting for the complete answer", each one deleting the reload that notice had
     // just asked for. That repair is retired by its own turn ending - see `retireSpentRepairs`.
     const repair = repairsInFlight.get(conversationId);
-    if (repair?.reason !== 'assistant-error' && (!repair?.attribution || !attributionRepairCurrent(repair, filedSession)))
+    if (repair?.reason !== 'assistant-error' && repair?.reason !== 'composer-stuck' && (!repair?.attribution || !attributionRepairCurrent(repair, filedSession)))
       repairsInFlight.delete(conversationId);
     return;
   }
@@ -15389,6 +15435,8 @@ async function takePendingRepairs(
         }
         repair.governorRetryAt = undefined;
         ready.push({ conversationId, token: repair.token, reason: repair.reason, focus: repair.reason === 'compaction',
+          ...(repair.reason === 'composer-stuck' && repair.assistantSource?.turnId
+            ? { terminalTurnId: repair.assistantSource.turnId } : {}),
           ...(ownSent.length ? { ownSent } : {}),
           ...(repairNeedsClaim(repair) ? { requiresClaim: true } : {}),
           ...(repair.reason === 'silence' && recoveryInputAllowed(repair.sessionId, conversationId) ? { continueFollows: true } : {}) });
@@ -15518,7 +15566,7 @@ async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'r
           CHAT_SILENCE_MS
         );
       }
-      if (repair.reason === 'assistant-error') {
+      if (repair.reason === 'assistant-error' || repair.reason === 'composer-stuck') {
         // The automatic Continue after this reload comes only through the silence watch, which needs
         // this chat's activity grant (#1086). Without one nothing follows, so say so.
         const watch = activeUntil.get(conversationId);
@@ -15629,7 +15677,7 @@ function repairChangeDetail(detail: string | null): string | null {
 }
 
 /** Repairs a still-loading tab only delays: the same episode retries after the navigation cooldown. */
-const NAVIGATION_RETRIED: ReadonlySet<string> = new Set(['assistant-error', 'no-tab', 'compaction']);
+const NAVIGATION_RETRIED: ReadonlySet<string> = new Set(['assistant-error', 'composer-stuck', 'no-tab', 'compaction']);
 
 async function failRepairAttempt(
   token: string,
@@ -15671,7 +15719,7 @@ async function failRepairAttempt(
         : `${action === 'reopened' ? 'Reopen' : action === 'resumed' ? 'Resume' : 'Reload'} failed while ${repairPurpose(repair).during}${repair.attribution ? '.' : '; will retry.'}`
     );
     if (repairsInFlight.get(conversationId) !== repair) return;
-    if (repair.reason === 'assistant-error' && turnRepairSpent.get(conversationId)?.token === token)
+    if ((repair.reason === 'assistant-error' || repair.reason === 'composer-stuck') && turnRepairSpent.get(conversationId)?.token === token)
       turnRepairSpent.delete(conversationId);
     if (why === 'changed' && changeDetail === 'navigating' && NAVIGATION_RETRIED.has(repair.reason)) {
       // Navigation is transient; keep the same repair episode and retry after the short navigation cooldown.
@@ -15704,6 +15752,7 @@ function repairReason(repair: Repair): string {
   return {
     unattributed: 'missing connector attribution',
     'assistant-error': 'an interrupted response',
+    'composer-stuck': 'a composer stuck after a confirmed answer',
     'no-tab': 'a missing browser tab',
     stalled: 'a suspended browser tab',
     silence: 'an unresponsive open turn',

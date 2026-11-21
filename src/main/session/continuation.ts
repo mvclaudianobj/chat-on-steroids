@@ -2687,6 +2687,8 @@ export async function abortContinuationNow(
     allowProvenUndeliveredAutomaticSource?: boolean;
     /** A confirmed hourly reload with no brief may retire an unresolved automatic source dispatch; ACK still races under this lock. */
     allowConfirmedMissingBriefAutomaticSource?: boolean;
+    /** Exact automatic Loop recovery may retire this ticket after its dispatched destination Send never reports back. */
+    allowSilentDestinationAutomaticRecovery?: boolean;
   }
 ): Promise<boolean> {
   return withCheckpointLock(token, async () => {
@@ -2704,8 +2706,12 @@ export async function abortContinuationNow(
     const confirmedMissingBriefAutomaticSource = expectedPreSend?.allowConfirmedMissingBriefAutomaticSource === true &&
       entry.automatic && entry.state === 'awaiting-summary' && entry.handoffId === null &&
       entry.sourceSend.state === 'dispatched-unresolved' && typeof entry.sourceSend.before !== 'string';
+    const silentDestinationAutomaticRecovery = expectedPreSend?.allowSilentDestinationAutomaticRecovery === true &&
+      entry.automatic && entry.state === 'claimed' && !!entry.handoffId &&
+      entry.destinationSend.state === 'dispatched-unresolved' &&
+      entry.destinationSend.conversationId === null && entry.destinationSend.messageId === null;
     if (expectedPreSend && (entry.sessionId !== expectedPreSend.sessionId ||
-        entry.from !== expectedPreSend.from || (!unsentSource && !provenUndeliveredAutomaticSource && !confirmedMissingBriefAutomaticSource) ||
+        entry.from !== expectedPreSend.from || (!unsentSource && !provenUndeliveredAutomaticSource && !confirmedMissingBriefAutomaticSource && !silentDestinationAutomaticRecovery) ||
         !isOpen(entry) || [...byToken.values()].some(other =>
           other.token !== token && other.sessionId === entry.sessionId && isOpen(other)))) return false;
     if (expectedPreSend?.historySeq !== undefined && expectedPreSend.validate) {
