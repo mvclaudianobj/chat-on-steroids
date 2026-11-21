@@ -211,7 +211,7 @@ it('retires only exact owner workers, including parked history, preserving their
   expect(ownedWorkerFleet(bOwner)[0]?.state).not.toBe('finished');
 });
 
-it('archives an exact owner fleet with a durable app-authored orphan stop, not touching foreign workers', async () => {
+it('keeps an unproven active worker pending while archiving idle owned workers only', async () => {
   const { appendEvent, readRecentEvents } = await import('../src/main/session/store.js');
   const run = spawn({ caller: prime, workers: [{ task: 'orphan' }, { task: 'idle' }] });
   const foreign = spawn({ caller: { conversationId: 'c-cleanup-other-prime' }, workers: [{ task: 'leave alone' }] });
@@ -231,15 +231,13 @@ it('archives an exact owner fleet with a durable app-authored orphan stop, not t
     vi.setSystemTime(Date.now() + 6 * 60_000);
     const result = await archiveAllOwnedWorkers({ conversationId: PRIME_CHAT });
     expect(result.workers).toBe(2);
-    expect(result.stoppedLocally).toBe(1);
-    expect(result.archived, JSON.stringify(result.pending)).toBe(2);
-    expect(result.pending).toEqual([]);
-    expect((await getSession(first.id))?.archivedAt).toBeDefined();
+    expect(result.stoppedLocally).toBe(0);
+    expect(result.archived, JSON.stringify(result.pending)).toBe(1);
+    expect(result.pending).toEqual([expect.objectContaining({ worker: 'worker-1', reason: 'Turn is not yet eligible for a safe local stop' })]);
+    expect((await getSession(first.id))?.archivedAt).toBeUndefined();
     expect((await getSession(second.id))?.archivedAt).toBeDefined();
     expect((await getSession(foreignSession.id))?.archivedAt).toBeUndefined();
-    expect((await readRecentEvents(first.id, 10)).filter(e => e.kind === 'turn_end')).toEqual([
-      expect.objectContaining({ source: 'app', outcome: 'stopped', turnId: 'ghost-1' })
-    ]);
+    expect((await readRecentEvents(first.id, 10)).filter(e => e.kind === 'turn_end')).toEqual([]);
     expect(workerPrimeOwner(other).primeConversationId).toBe('c-cleanup-other-prime');
   } finally { vi.useRealTimers(); }
 });

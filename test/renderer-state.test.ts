@@ -1880,7 +1880,7 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   await settle();
   const doc = mounted.window.document;
   const before = structuredClone(mounted.state.config);
-  for (const id of ['autoCompactTokens', 'contextWarningTokens', 'maWorkers', 'globalMaWorkers']) {
+  for (const id of ['autoCompactTokens', 'maWorkers', 'globalMaWorkers']) {
     const field = doc.getElementById(id) as HTMLInputElement;
     field.value = '   ';
     field.dispatchEvent(new mounted.window.Event('change'));
@@ -1894,7 +1894,7 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   expect(last.multiAgent.globalMaxWorkers ?? 0).toBe(before.multiAgent.globalMaxWorkers ?? 0);
   // The field shows the kept value again, not an empty box.
   expect((doc.getElementById('autoCompactTokens') as HTMLInputElement).value).toBe(String(before.compaction.autoTokens));
-  expect((doc.getElementById('contextWarningTokens') as HTMLInputElement).value).toBe(String(before.sessions.advisoryTokens));
+  expect(last.sessions.advisoryTokens).toBe(before.sessions.advisoryTokens);
 });
 
 it('draws the inbox when the layout changes before any chat is loaded, and the tree again when it changes back', async () => {
@@ -6150,12 +6150,8 @@ it('offers archiving retired worker chats, off by default, and saves it', async 
   archive.dispatchEvent(new w.Event('change', { bubbles: true }));
   await settle();
   expect(mounted.calls.at(-1)?.multiAgent.archiveWorkerChats).toBe(true);
-  const delay = w.document.getElementById('archiveWorkerDelayMinutes') as HTMLInputElement;
-  expect(delay.value).toBe('2');
-  delay.value = '17';
-  delay.dispatchEvent(new w.Event('change', { bubbles: true }));
-  await settle();
-  expect(mounted.calls.at(-1)?.multiAgent.archiveWorkerDelayMinutes).toBe(17);
+  expect(w.document.getElementById('archiveWorkerDelayMinutes')).toBeNull();
+  expect(mounted.calls.at(-1)?.multiAgent.archiveWorkerDelayMinutes).toBe(2);
 });
 
 describe('settings backup dialogs', () => {
@@ -6307,7 +6303,7 @@ describe('settings backup dialogs', () => {
     const review = doc.getElementById('importSettingsReview') as HTMLDetailsElement;
     expect([review.hidden, review.open]).toEqual([false, false]);
     expect([...doc.querySelectorAll('#importSettingsChanges li')].map(item => item.textContent))
-      .toEqual(['Workspace: 2 settings', 'Appearance: 2 settings', 'Agents & automation: 1 setting', 'General: 1 setting']);
+      .toEqual(['Workspace: 2 settings', 'Appearance: 2 settings', 'Agents: 1 setting', 'General: 1 setting']);
   });
 
   it('shows why a chosen file cannot be imported, and switches the language a backup brings', async () => {

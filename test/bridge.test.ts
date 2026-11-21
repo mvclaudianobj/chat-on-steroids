@@ -6080,7 +6080,7 @@ describe('delivering a bootstrap', () => {
    */
   it('names the chat it opened after the work, not after the bootstrap it typed', async () => {
     await pair();
-    const source = await createSession({ title: 'Harden the MCP workflows' });
+    const source = await createSession({ conversationId: 'c-compacted', title: 'Harden the MCP workflows' });
     const command = queueResume(source.id, await readyContinuation(source.id, 'carry on'))!;
     await redeem(command.id);
     const conversationId = 'cccccccc-dddd-eeee-ffff-000000000000';
@@ -6243,7 +6243,7 @@ describe('delivering a bootstrap', () => {
   /** A bootstrap that never reached a tab has no chat to name. */
   it('does not name anything for a failed acknowledgement', async () => {
     await pair();
-    const source = await createSession({ title: 'Never opened' });
+    const source = await createSession({ conversationId: 'c-compacted', title: 'Never opened' });
     const command = queueResume(source.id, await readyContinuation(source.id, 'carry on'))!;
     await redeem(command.id);
     const conversationId = 'dddddddd-eeee-ffff-0000-111111111111';
@@ -8971,7 +8971,7 @@ describe('delivering a bootstrap', () => {
 
   it('restores a resume when its continuation WAL is restored first', async () => {
     await pair();
-    const source = await createSession({ title: 'interrupted by a restart' });
+    const source = await createSession({ conversationId: 'c-compacted', title: 'interrupted by a restart' });
     const continuation = await readyContinuation(source.id, 'carry on');
     const command = queueResume(source.id, continuation)!;
     await waitForOpened(1);

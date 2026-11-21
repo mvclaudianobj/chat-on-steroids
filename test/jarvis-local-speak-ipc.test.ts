@@ -5,7 +5,7 @@ vi.mock('electron', () => ({
   app: { on: vi.fn(), getPath: () => '/tmp/marks-jarvis-test-uninstalled' },
   ipcMain: { handle: vi.fn((_channel: string, handler: typeof state.handler) => { state.handler = handler; }) }
 }));
-vi.mock('../src/main/platform.js', () => ({ requireMarksFeature: vi.fn() }));
+vi.mock('../src/main/platform.js', () => ({ requireMarksFeature: vi.fn(), capabilitiesForPlatform: vi.fn(caps => caps) }));
 vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelAccessBlocked: () => false }));
 vi.mock('../src/main/logger.js', () => ({ logInfo: vi.fn() }));
 const local = vi.hoisted(() => ({
