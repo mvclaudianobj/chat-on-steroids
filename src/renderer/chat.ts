@@ -2415,11 +2415,14 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   // The session list is the sidebar's primary content. A slow project catalog must not
   // keep chats hidden after sessions:list has already returned; reconcile projects as a
   // separate projection when that read finishes.
+  let sessionsPainted = false;
   const catalog = run(api.listProjects());
   void catalog.then(result => {
     if (!result || generation !== sessionsLoadGeneration) return;
     projects = result;
-    paintSessions();
+    // If the catalog wins the race, the sessions read below will paint both at once.
+    // Repainting here as well doubles project lookup work on a cold load.
+    if (sessionsPainted) paintSessions();
   }).catch(error => console.warn('Project catalog refresh unavailable', error));
   const list = await run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
   if (!list || generation !== sessionsLoadGeneration) return;
@@ -2507,6 +2510,7 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     requestSelectedTabFollow(null);
   }
   paintSessions();
+  sessionsPainted = true;
   chatSearch?.refresh();
   const row = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
