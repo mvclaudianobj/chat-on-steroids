@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.16] — Restore workers when turn identity is omitted
+
+Use the session store's synthetic sequence identity when a committed `turn_start` omits `turnId`, so the new worker turn still supersedes stale archive work.
+
 ## [2.1.54.15] — Prevent stale worker archives after a new turn
 
 Require explicit page-less proof before locally ending an orphan turn. A committed new worker turn supersedes a prior archive intent, and an archive finishing concurrently with new work is followed by a durable restore intent.

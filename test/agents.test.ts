@@ -138,7 +138,7 @@ const { makeTempDir, removeTempDir } = await import('./helpers.js');
 const { initCompanyStore } = await import('../src/main/company-store.js');
 const { initCompanyLocalGrants } = await import('../src/main/company-local-grants.js');
 const { initWorkerArchivePath, nextWorkerArchive, resetWorkerArchiveForTests, WORKER_ARCHIVE_LEASE_MS } = await import('../src/main/worker-archive.js');
-const { archiveAllOwnedWorkers, reconcileWorkerArchiveForTurnStart } = await import('../src/main/worker-cleanup.js');
+const { archiveAllOwnedWorkers, reconcileCommittedWorkerTurnStart } = await import('../src/main/worker-cleanup.js');
 
 let dir: string;
 
@@ -278,8 +278,8 @@ it('archives only the explicitly retired worker after its exact stopped turn is 
   expect((await getSession(target.id))?.archivedAt).toBeDefined();
   const claimedArchive = nextWorkerArchive(Date.now());
   expect(claimedArchive).toMatchObject({ conversationId, archive: true });
-  await appendEvent(target.id, { kind: 'turn_start', source: 'extension', turnId: 'later-turn', time: Date.now() });
-  expect(await reconcileWorkerArchiveForTurnStart(target.id, conversationId, 'later-turn')).toBe(true);
+  const noIdTurn = await appendEvent(target.id, { kind: 'turn_start', source: 'extension', time: Date.now() });
+  expect(await reconcileCommittedWorkerTurnStart(target.id, conversationId, noIdTurn)).toBe(true);
   expect(nextWorkerArchive(Date.now() + WORKER_ARCHIVE_LEASE_MS)).toMatchObject({ conversationId, archive: false });
   expect((await getSession(other.id))?.archivedAt).toBeUndefined();
   expect(await archiveRetiredWorkerAfterEnd(target.id, conversationId, 'different-turn')).toBe(false);

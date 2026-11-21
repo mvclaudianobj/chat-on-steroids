@@ -106,6 +106,13 @@ export async function reconcileWorkerArchiveForTurnStart(sessionId: string, conv
   return true;
 }
 
+/** Production observer entry point; mirrors the session store's synthetic turn identity. */
+export async function reconcileCommittedWorkerTurnStart(sessionId: string, conversationId: string | null,
+  event: { seq: number; turnId?: string }): Promise<boolean> {
+  if (!conversationId) return false;
+  return reconcileWorkerArchiveForTurnStart(sessionId, conversationId, event.turnId ?? `seq-${event.seq}`);
+}
+
 /** Recover explicit archive intents after a process restart, without touching live turns. */
 export async function reconcileRetiredWorkerArchives(): Promise<number> {
   let archived = 0;
