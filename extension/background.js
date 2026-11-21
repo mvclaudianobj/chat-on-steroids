@@ -3704,8 +3704,11 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     const conversationId = conversationForTab(tab);
     const reason = policy.closureReasons?.[conversationId];
     const breakerClose = reason === 'worker-loop-breaker';
-    if (!Number.isInteger(tab.id) || (tab.pinned && !breakerClose) || (tab.active && !breakerClose)) continue;
     const duplicate = keeper.get(conversationId) !== tab.id && remaining.some(other => other.id !== tab.id && conversationForTab(other) === conversationId);
+    // Selected pages veto ordinary closure. Exact retirement owns its terminal
+    // cleanup even when the retired worker's page is currently selected.
+    const terminalClose = retired.has(conversationId);
+    if (!Number.isInteger(tab.id) || (tab.pinned && !breakerClose) || (tab.active && !breakerClose && !terminalClose)) continue;
     // A queued input is an absolute keep-open fence, including while the wait
     // manager holds provider history. The wake path owns reopening after the wait.
     if (protectedChats.has(conversationId)) continue;
@@ -3723,7 +3726,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
     if (cancelledClaims.length && !cancelledDecisions.length) continue;
     try {
       const current = await chrome.tabs.get(tab.id);
-      if (current.pinned || current.active || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
+      if (current.pinned || (current.active && !breakerClose && !terminalClose) || (idlePage && reading(current)) || conversationFromUrl(current.url) !== conversationId || current.pendingUrl) continue;
 
       const proof = await tabReply(tab.id, { type: 'clf-tab-close-check', conversationId,
         ...(cancelledDecisions.length ? { cancelledDecisions } : {}) }, { documentId: source.documentId });
@@ -3739,7 +3742,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
       if (reason && (!Number.isSafeInteger(epoch) || epoch < 0)) continue;
       const removed = await serializeTab(tab.id, async () => {
         const latest = await chrome.tabs.get(tab.id);
-        if (latest.pinned || latest.active || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
+        if (latest.pinned || (latest.active && !breakerClose && !terminalClose) || (idlePage && reading(latest)) || latest.pendingUrl || conversationFromUrl(latest.url) !== conversationId || !ownsDocument(source) || journalCountForConversation(conversationId) > 0) return false;
         const receipt = reason ? await stageAutomaticTabClose(conversationId, reason, epoch, source, policy) : null;
         if (reason && !receipt) return false;
         try { await chrome.tabs.remove(tab.id); }

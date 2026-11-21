@@ -128,7 +128,7 @@ const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } = await import('../src/main/durable.js');
-const { createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
+const { appendEvent, createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
   '../src/main/session/store.js'
 );
 const { recordChatObservations, resetRecorderForTests } = await import('../src/main/session/recorder.js');
@@ -188,7 +188,7 @@ const PRIME_CHAT = 'c-prime';
 const prime: Caller = { conversationId: PRIME_CHAT };
 
 it('retires only exact owner workers, including parked history, preserving their identities and checkout metadata', async () => {
-  const { ownedWorkerFleet, retireOwnedWorkerFleet } = await import('../src/main/agents.js');
+  const { ownedWorkerFleet, ownerRetiredWorkerConversations, retireOwnedWorkerFleet } = await import('../src/main/agents.js');
   const cleanupOwner = { conversationId: PRIME_CHAT };
   const a = spawn({ caller: prime, workers: [{ task: 'first' }, { task: 'second' }] });
   const bOwner = { conversationId: 'c-unrelated-cleanup-prime' };
@@ -199,6 +199,7 @@ it('retires only exact owner workers, including parked history, preserving their
   expect(ownedWorkerFleet(cleanupOwner)).toHaveLength(2);
   expect(ownedWorkerFleet(bOwner)).toHaveLength(1);
   expect(retireOwnedWorkerFleet(cleanupOwner)).toBe(2);
+  expect(ownerRetiredWorkerConversations().sort()).toEqual(['c-cleanup-one', 'c-cleanup-two']);
   expect(ownedWorkerFleet(cleanupOwner).map(w => w.state)).toEqual(['finished', 'finished']);
   expect(ownedWorkerFleet(bOwner)[0]?.state).not.toBe('finished');
   const saved = JSON.parse(JSON.stringify(snapshotSwarm()));
@@ -206,6 +207,7 @@ it('retires only exact owner workers, including parked history, preserving their
   restoreSwarm(saved);
   expect(ownedWorkerFleet(cleanupOwner).map(w => w.conversationId).sort()).toEqual(['c-cleanup-one', 'c-cleanup-two']);
   expect(ownedWorkerFleet(cleanupOwner).every(w => w.state === 'finished')).toBe(true);
+  expect(ownerRetiredWorkerConversations().sort()).toEqual(['c-cleanup-one', 'c-cleanup-two']);
   expect(ownedWorkerFleet(bOwner)[0]?.state).not.toBe('finished');
 });
 
@@ -240,6 +242,44 @@ it('archives an exact owner fleet with a durable app-authored orphan stop, not t
     ]);
     expect(workerPrimeOwner(other).primeConversationId).toBe('c-cleanup-other-prime');
   } finally { vi.useRealTimers(); }
+});
+
+it('archives only the explicitly retired worker after its exact stopped turn is durably ended', async () => {
+  const { ownedWorkerFleet, retireOwnedWorkerFleet } = await import('../src/main/agents.js');
+  const { archiveRetiredWorkerAfterEnd } = await import('../src/main/worker-cleanup.js');
+  const cleanupPrimeConversation = 'c-cleanup-reconcile-prime';
+  const run = spawn({ caller: { conversationId: cleanupPrimeConversation }, workers: [
+    { task: 'stop then archive' }, { task: 'reject a mismatched parent session' }
+  ] });
+  const foreign = spawn({ caller: { conversationId: 'c-cleanup-reconcile-foreign-prime' }, workers: [{ task: 'leave live' }] });
+  const parent = await createSession({ conversationId: cleanupPrimeConversation });
+  const conversationId = 'dddddddd-1111-4222-8333-444444444444';
+  const misboundConversationId = 'dddddddd-1111-4222-8333-555555555555';
+  const foreignConversationId = 'eeeeeeee-1111-4222-8333-444444444444';
+  const wrongParent = await createSession({ conversationId: 'c-cleanup-reconcile-wrong-parent' });
+  bindConversation('worker-1', conversationId, run.runId);
+  bindConversation('worker-2', misboundConversationId, run.runId);
+  bindConversation('worker-1', foreignConversationId, foreign.runId);
+  const target = await createSession({ conversationId, origin: { kind: 'worker', fromSessionId: parent.id, agentId: 'worker-1', task: 'stop then archive' } });
+  const misbound = await createSession({ conversationId: misboundConversationId,
+    origin: { kind: 'worker', fromSessionId: wrongParent.id, agentId: 'worker-2', task: 'reject a mismatched parent session' } });
+  const other = await createSession({ conversationId: foreignConversationId, origin: { kind: 'worker', fromSessionId: parent.id, agentId: 'worker-1', task: 'leave live' } });
+
+  expect(retireOwnedWorkerFleet({ conversationId: cleanupPrimeConversation })).toBe(2);
+  expect(ownedWorkerFleet({ conversationId: cleanupPrimeConversation })).toMatchObject([
+    { conversationId, state: 'finished' }, { conversationId: misboundConversationId, state: 'finished' }
+  ]);
+  await appendEvent(target.id, { kind: 'turn_start', source: 'extension', turnId: 'native-stop-turn', time: Date.now() });
+  expect(await archiveRetiredWorkerAfterEnd(target.id, conversationId, 'native-stop-turn')).toBe(false);
+  expect((await getSession(target.id))?.archivedAt).toBeUndefined();
+  await appendEvent(target.id, { kind: 'turn_end', source: 'extension', turnId: 'native-stop-turn', outcome: 'stopped', time: Date.now() });
+
+  expect(await archiveRetiredWorkerAfterEnd(target.id, conversationId, 'native-stop-turn')).toBe(true);
+  expect((await getSession(target.id))?.archivedAt).toBeDefined();
+  expect((await getSession(other.id))?.archivedAt).toBeUndefined();
+  expect(await archiveRetiredWorkerAfterEnd(target.id, conversationId, 'different-turn')).toBe(false);
+  expect(await archiveRetiredWorkerAfterEnd(misbound.id, misboundConversationId)).toBe(false);
+  expect((await getSession(misbound.id))?.archivedAt).toBeUndefined();
 });
 
 it('returns an empty exact-caller status without creating a family or exposing another prime', () => {

@@ -6805,5 +6805,12 @@
   "What a chat edited": "チャットが編集した内容",
   "Review lists the files this chat changed and opens each recorded diff.": "レビューに、このチャットが変更したファイルが一覧表示され、記録された差分を開けます。",
   "Steered active turn": "実行中のターンを方向転換",
-  "Worked for {0}{1}s · steered": "作業済み · {0}{1}秒 · 方向転換"
+  "Worked for {0}{1}s · steered": "作業済み · {0}{1}秒 · 方向転換",
+  "Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release.": "Chat Marks 2.1.54では、エージェントのキューがより安全になり、ワーカーの整理機能と公式コミュニティ版が加わりました。",
+  "Safer agent queues": "エージェントキューの安全性を向上",
+  "Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.": "未送信の依頼は順序を保って送信前にまとめられ、確認済みのメッセージは再送されません。",
+  "End and archive workers": "ワーカーを終了してアーカイブ",
+  "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "各ワーカーの対象ターンが終了するまで待機し、未完了の整理があれば理由を表示します。",
+  "Chats ready at startup": "起動時にチャットを表示",
+  "Your saved conversations appear as soon as the app opens.": "アプリを開くと、保存済みの会話がすぐに表示されます。"
 }

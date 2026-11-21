@@ -702,6 +702,12 @@ export function readyForWake(conversationId: string, now = Date.now()): boolean 
   if (ledgerReadError) return false;
   const id = cleanId(conversationId);
   if (!id) return true;
+  const currentIntent = latestIntent.get(id);
+  if (currentIntent?.archive && currentIntent.sourceKey) {
+    // A durable owner/family archive has a causal source. A wake must publish a newer,
+    // fenced restore intent instead of downgrading that ledger entry to a legacy job.
+    requestWorkerArchiveRestore([id], now, `wake:${currentIntent.generation}:${id}`, currentIntent.sourceKey);
+  }
   const supersededArchive = archiveAgain.delete(id);
   const entry = entries.get(id);
   if (entry?.archive && !entry.leased) {

@@ -5416,6 +5416,9 @@ export function retireOwnedWorkerFleet(owner: { conversationId?: string; localOw
   const selected = ownedWorkerFleet(owner);
   if (!selected.length) return 0;
   const identities = new Set(selected.map(row => `${row.runId}:\u0000${row.id}`));
+  const familiesById = new Map(allFamilies().map(family => [familyKey(family), family]));
+  const retiredAt = Math.max(Date.now(), ...selected.map(row =>
+    (familiesById.get(row.runId)?.agents.get(row.id)?.info.ownerRetiredAt ?? 0) + 1));
   let changedCount = 0;
   for (const family of allFamilies()) {
     if ('runId' in family && unpublishedRuns.has(family)) continue;
@@ -5423,11 +5426,13 @@ export function retireOwnedWorkerFleet(owner: { conversationId?: string; localOw
     for (const agent of family.agents.values()) {
       if (!identities.has(`${runId}:\u0000${agent.info.id}`) || agent.info.role !== 'worker') continue;
       retireManagedWorktreeCleanupOffers([agent], 'cleared');
-      if (agent.info.state !== 'finished' || agent.info.revivable || agent.info.result === null || agent.queue.length > 0 ||
+      if (agent.info.state !== 'finished' || agent.info.revivable || agent.info.result === null || agent.info.ownerRetiredAt !== retiredAt ||
+          agent.queue.length > 0 ||
           agent.info.silenceParked || agent.info.detachedAt !== null) changedCount++;
       agent.info.state = 'finished';
       agent.info.revivable = false;
       agent.info.finishedAt ??= Date.now();
+      agent.info.ownerRetiredAt = retiredAt;
       agent.info.detachedAt = null;
       agent.info.silenceParked = false;
       agent.info.silenceRecoveryTurnId = null;
@@ -5439,6 +5444,30 @@ export function retireOwnedWorkerFleet(owner: { conversationId?: string; localOw
   }
   if (changedCount) changed();
   return changedCount;
+}
+
+/** Exact worker assignment marked by an explicit owner retirement request. */
+export function ownerRetiredWorkerForConversation(conversationId: string): {
+  agentId: string; runId: string; primeConversationId: string | null; retiredAt: number;
+} | null {
+  if (!conversationId) return null;
+  const matches = allFamilies().filter(owner => !unpublishedRuns.has(owner as Run))
+    .flatMap(owner => [...owner.agents.values()]
+      .filter(agent => agent.info.role === 'worker' && agent.info.conversationId === conversationId &&
+        Number.isFinite(agent.info.ownerRetiredAt) && (agent.info.ownerRetiredAt ?? 0) > 0 &&
+        agent.info.state === 'finished' && agent.info.revivable !== true && !unpublishedAgents.has(agent))
+      .map(agent => ({ agentId: agent.info.id, runId: familyKey(owner),
+        primeConversationId: owner.primeConversationId, retiredAt: agent.info.ownerRetiredAt! })));
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/** Retired conversations survive restart in the durable swarm snapshot. */
+export function ownerRetiredWorkerConversations(): string[] {
+  return [...new Set(allFamilies().filter(owner => !unpublishedRuns.has(owner as Run))
+    .flatMap(owner => [...owner.agents.values()].filter(agent => agent.info.role === 'worker' &&
+      !!agent.info.conversationId && Number.isFinite(agent.info.ownerRetiredAt) &&
+      (agent.info.ownerRetiredAt ?? 0) > 0 && agent.info.state === 'finished' && agent.info.revivable !== true &&
+      !unpublishedAgents.has(agent)).map(agent => agent.info.conversationId!)))];
 }
 
 export function agentConversation(id: string, runId?: string): string | null {
@@ -6414,6 +6443,8 @@ function deserializeAgents(entries: readonly SerializedAgent[], savedAt: number)
           Number.isFinite(entry.info.silenceRecoveryRequestOriginMax)
             ? entry.info.silenceRecoveryRequestOriginMax
             : null,
+        ownerRetiredAt: typeof entry.info.ownerRetiredAt === 'number' && Number.isFinite(entry.info.ownerRetiredAt) &&
+          entry.info.ownerRetiredAt > 0 ? entry.info.ownerRetiredAt : null,
         silenceParked: entry.info.silenceParked === true
       },
       queue: (Array.isArray(entry.queue) ? entry.queue : []).map((message) => {

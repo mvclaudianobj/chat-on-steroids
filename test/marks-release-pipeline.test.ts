@@ -44,6 +44,12 @@ it('makes the published file list exactly match the release planner and the pack
   expect(read('scripts/package-native-sources.mjs')).toContain('ChatMarks-Native-Sources.tar.gz');
 });
 
+it('runs the one complete release suite through the host memory and lock wrapper', () => {
+  const local = read('scripts/release-local.mjs');
+  expect(local).toContain("run('bash', [path.join(STATE, 'run-full-suite.sh'), ROOT])");
+  expect(local).not.toContain("['vitest', 'run'");
+});
+
 it('checks tag releases in CI; signing and publication belong to the local script', () => {
   const publish = loadYaml(read('.github/workflows/publish.yml')) as any;
   const workflow = loadYaml(read('.github/workflows/release.yml')) as any;

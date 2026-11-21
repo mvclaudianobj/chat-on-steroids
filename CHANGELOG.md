@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.14] — Complete worker cleanup and the 2.1.54 release
+
+Include the official Chat On Steroids v2.1.54 integration and the Chat Marks fixes. End and archive all workers now reports pending reasons, verifies the exact owning session, and resumes local/provider archiving only after that worker's exact turn ends. Replayed retirement intents are idempotent and do not override an acknowledged user restore.
+
 ## [2.1.54.13] — Reconcile queued agent instructions safely
 
 Fold only unoffered, unacknowledged control requests into one ordered delivery across Compact & Resume, send an idle queue without waiting for a future turn, and preserve the existing batch when its target chat becomes blocked. Add regressions for a real in-flight MCP call and for acknowledged batches remaining immutable.

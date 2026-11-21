@@ -1519,6 +1519,29 @@ it('offers a chat\'s actions in one menu, by kind of row, and opens it with a ri
   expect(doc.querySelector('.row-menu')).toBeNull();
 });
 
+it('shows the reason for each worker that remains pending after End and archive all', async () => {
+  const base = { startedAt: 1, updatedAt: 2, endedAt: null, events: 0, userMessages: 0, toolCalls: 0,
+    lastToolCallAt: null, processExitNonzero: 0, toolRejected: 0, toolInternalErrors: 0, errors: 0,
+    estimatedTokens: 0, contextTokens: 0, lastTurnOutcome: null, activeTurnId: null, agents: [], origin: null };
+  const chat = { ...base, id: 'cleanup-owner-session', title: 'Prime', conversationId: 'cleanup-owner-chat', chatIds: ['cleanup-owner-chat'] };
+  const archiveAllWorkers = vi.fn(async () => ({ ok: true as const, data: {
+    owner: 'cleanup-owner-chat', workers: 2, retired: 2, archived: 1, stoppedLocally: 0, stopRequested: 1,
+    pending: [{ worker: 'worker-2', reason: 'Native Stop requested or still in progress; archive after confirmed end' }],
+    dirtyWorktrees: []
+  } }));
+  const mounted = await mountChat({}, [], {
+    listSessions: async () => ({ ok: true, data: { sessions: [chat], activeId: null, pressure: [], blocked: [], trusted: [] } }),
+    archiveAllWorkers
+  });
+  const doc = mounted.window.document;
+  const row = doc.querySelector<HTMLElement>(`[data-id="${chat.id}"]`)!;
+  await waitFor(() => expect(row).not.toBeNull());
+  mounted.window.confirm = () => true;
+  rowMenuItem(row, 'archive-workers')!.click();
+  await waitFor(() => expect(archiveAllWorkers).toHaveBeenCalledWith(chat.id));
+  await waitFor(() => expect(doc.querySelector('.toast')?.textContent).toContain('worker-2: Native Stop requested or still in progress; archive after confirmed end'));
+});
+
 it('names a chat in place: Enter saves, Escape keeps the old name, empty restores ChatGPT\'s title, repaints keep the field (#1107)', async () => {
   const session = {
     id: 'rename-session-0001', title: 'ChatGPT title', conversationId: 'rename-conversation-0001', chatIds: ['rename-conversation-0001'],

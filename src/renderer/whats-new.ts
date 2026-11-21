@@ -14,6 +14,14 @@ interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.14': {
+    lead: () => t("Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release."),
+    highlights: [
+      { icon: 'i-chat', title: () => t("Safer agent queues"), text: () => t("Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.") },
+      { icon: 'i-agents', title: () => t("End and archive workers"), text: () => t("The app waits for each worker's exact turn to end and explains any cleanup still pending.") },
+      { icon: 'i-check-circle', title: () => t("Chats ready at startup"), text: () => t("Your saved conversations appear as soon as the app opens.") }
+    ]
+  },
   '2.1.54.1': {
     lead: () => t("Goal chats that don't stand idle, a tidier Settings, faster chat updates, and the files a chat edited."),
     highlights: [

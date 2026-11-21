@@ -2306,7 +2306,10 @@ async function archiveWorkersOf(sessionId: string): Promise<void> {
   if (!window.confirm(t('End and archive all workers in this chat? Their turns will be stopped; histories, reports and worktrees will be preserved.'))) return;
   const report = await run(api.archiveAllWorkers(sessionId));
   if (!report) return;
-  toast(t('{0} workers archived; {1} pending. No history or checkout was deleted.', [report.archived, report.pending.length]));
+  const pendingDetails = report.pending.map(({ worker, reason }) => `${worker}: ${reason}`).join('\n');
+  const message = [t('{0} workers archived; {1} pending. No history or checkout was deleted.', [report.archived, report.pending.length]),
+    pendingDetails].filter(Boolean).join('\n');
+  toast(message, pendingDetails ? { label: t('Details'), run: () => window.alert(pendingDetails) } : undefined);
   void refreshAll();
 }
 

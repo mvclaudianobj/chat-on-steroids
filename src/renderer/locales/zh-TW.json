@@ -6805,5 +6805,12 @@
   "What a chat edited": "聊天修改了什麼",
   "Review lists the files this chat changed and opens each recorded diff.": "審查會列出此聊天更改的檔案，並可開啟每筆已記錄的差異。",
   "Steered active turn": "已引導目前回合",
-  "Worked for {0}{1}s · steered": "已工作 {0}{1} 秒 · 已引導"
+  "Worked for {0}{1}s · steered": "已工作 {0}{1} 秒 · 已引導",
+  "Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release.": "Chat Marks 2.1.54 帶來更安全的代理佇列、工作者清理功能與官方社群版本。",
+  "Safer agent queues": "更安全的代理佇列",
+  "Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.": "待處理要求會依序保留，並在傳送前合併；已確認的訊息不會重複傳送。",
+  "End and archive workers": "結束並封存工作者",
+  "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "應用程式會等待每位工作者對應的回合確實結束，並說明尚待處理的清理事項。",
+  "Chats ready at startup": "啟動後立即顯示聊天",
+  "Your saved conversations appear as soon as the app opens.": "開啟應用程式後，已儲存的對話會立即顯示。"
 }

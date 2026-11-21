@@ -466,8 +466,8 @@ export async function releaseLocal(options) {
     });
     await stage(() => {
       run('npm', ['run', 'typecheck']);
-      // Local project Vitest wrapper enforces /tmp/marks-vitest-full.lock and <=6 workers.
-      run('npx', ['vitest', 'run', '--exclude', 'test/mcp-shutdown.test.ts', '--exclude', 'test/computer.test.ts']);
+      // The handoff wrapper serializes complete suites and caps workers for this host.
+      run('bash', [path.join(STATE, 'run-full-suite.sh'), ROOT]);
     });
     await stage(() => {
       prepareReleaseDir();

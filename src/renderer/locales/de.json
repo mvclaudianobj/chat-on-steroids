@@ -6892,5 +6892,12 @@
   "What a chat edited": "Was ein Chat geändert hat",
   "Review lists the files this chat changed and opens each recorded diff.": "Die Prüfung listet die Dateien, die dieser Chat geändert hat, und öffnet jeden aufgezeichneten Diff.",
   "Steered active turn": "Laufenden Durchlauf umgelenkt",
-  "Worked for {0}{1}s · steered": "Gearbeitet · {0}{1} s · umgelenkt"
+  "Worked for {0}{1}s · steered": "Gearbeitet · {0}{1} s · umgelenkt",
+  "Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release.": "Chat Marks 2.1.54 bringt sicherere Agentenwarteschlangen, Worker-Bereinigung und die offizielle Community-Version.",
+  "Safer agent queues": "Sichere Agentenwarteschlangen",
+  "Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.": "Offene Anfragen bleiben in Reihenfolge und werden vor der Zustellung gebündelt; bestätigte Nachrichten werden nie erneut gesendet.",
+  "End and archive workers": "Worker beenden und archivieren",
+  "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "Die App wartet auf das bestätigte Ende des jeweiligen Worker-Turns und erklärt noch ausstehende Bereinigungen.",
+  "Chats ready at startup": "Chats sofort nach dem Start",
+  "Your saved conversations appear as soon as the app opens.": "Deine gespeicherten Unterhaltungen erscheinen direkt beim Öffnen der App."
 }

@@ -6892,5 +6892,12 @@
   "What a chat edited": "Bir sohbetin düzenledikleri",
   "Review lists the files this chat changed and opens each recorded diff.": "İnceleme, bu sohbetin değiştirdiği dosyaları listeler ve kaydedilmiş her farkı açar.",
   "Steered active turn": "Etkin turu yönlendirdi",
-  "Worked for {0}{1}s · steered": "{0}{1} sn · Çalıştı · yönlendirildi"
+  "Worked for {0}{1}s · steered": "{0}{1} sn · Çalıştı · yönlendirildi",
+  "Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release.": "Chat Marks 2.1.54 daha güvenli ajan kuyrukları, worker temizliği ve topluluğun resmî sürümünü getiriyor.",
+  "Safer agent queues": "Daha güvenli ajan kuyrukları",
+  "Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.": "Bekleyen istekler sırasını koruyarak gönderimden önce birleştirilir; onaylanan mesajlar yeniden gönderilmez.",
+  "End and archive workers": "Worker’ları bitir ve arşivle",
+  "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "Uygulama her worker’ın ilgili turunun bitmesini bekler ve bekleyen temizliğin nedenini açıklar.",
+  "Chats ready at startup": "Sohbetler açılışta hazır",
+  "Your saved conversations appear as soon as the app opens.": "Kaydedilmiş konuşmalarınız uygulama açılır açılmaz görünür."
 }

@@ -1051,6 +1051,8 @@ export interface AgentInfo {
    */
   activatedAt: number | null;
   finishedAt: number | null;
+  /** Durable CEO intent to end and archive this exact worker conversation. */
+  ownerRetiredAt?: number | null;
   /** Current completion report; cleared when work resumes. Prior reports remain in history/inbox. */
   result: string | null;
   /** Durable ACK from the owning prime for the current completion report. */

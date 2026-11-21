@@ -7,6 +7,7 @@ import {
   loadWorkerArchive,
   nextWorkerArchive,
   onWorkerChatReady,
+  providerArchiveConfirmed,
   providerUnarchiveConfirmed,
   queueWorkerArchives,
   requestWorkerArchiveRestore,
@@ -215,6 +216,31 @@ it('keeps the family provider generation stable across a WAL replay and rejects 
   expect(providerUnarchiveConfirmed(A, undo)).toBe(true);
   requestWorkerArchiveRestore([A], now, undo, first);
   expect(nextWorkerArchive(now + 2 * WORKER_ARCHIVE_LEASE_MS)).toBeNull();
+  queueWorkerArchives([A], now + 3 * WORKER_ARCHIVE_LEASE_MS, 0, true, first);
+  expect(nextWorkerArchive(now + 3 * WORKER_ARCHIVE_LEASE_MS)).toBeNull();
+  expect(providerUnarchiveConfirmed(A, undo)).toBe(true);
+});
+
+it('keeps an owner-retirement archive fenced when the ordinary worker wake path restores it across restart', async () => {
+  const now = 1_800_000_000_000;
+  const archiveSource = 'owner-retired:1800000000000:run-123:worker-1';
+  queueWorkerArchives([A], now, 0, true, archiveSource);
+  const archive = nextWorkerArchive(now)!;
+  settleWorkerArchive(A, 'archived', now, archive);
+  expect(providerArchiveConfirmed(A, archiveSource)).toBe(true);
+
+  expect(readyForWake(A, now + 1)).toBe(false);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+  const restore = nextWorkerArchive(now + 2)!;
+  expect(restore).toMatchObject({ archive: false, sourceKey: `wake:${archive.generation}:${A}` });
+  settleWorkerArchive(A, 'unarchived', now + 2, restore);
+  await workerArchiveWritten();
+  await loadWorkerArchive();
+
+  queueWorkerArchives([A], now + 3, 0, true, archiveSource);
+  expect(providerUnarchiveConfirmed(A, restore.sourceKey)).toBe(true);
+  expect(nextWorkerArchive(now + 3)).toBeNull();
 });
 
 it('compensates a late predecessor ACK even after the successor ACK, and survives a crash with a leased job', async () => {

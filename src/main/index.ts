@@ -19,6 +19,7 @@ import { getConfig, initConfigPath, loadConfig } from './config.js';
 import { initConnectorProofPath, loadConnectorProof, notePluginInstalled } from './connector-proof.js';
 import { initWorkerArchivePath, loadWorkerArchive, queueWorkerArchives, workerArchiveFinishDelayMs } from './worker-archive.js';
 import { runCompletedWorkerArchiveSweep } from './worker-auto-archive.js';
+import { archiveRetiredWorkerAfterEnd, reconcileRetiredWorkerArchives } from './worker-cleanup.js';
 import { initBrowserProofPath, loadBrowserProof } from './browser-proof.js';
 import { enrolledPluginSurfaces } from './plugin-refresh.js';
 import {
@@ -76,7 +77,7 @@ import { recordApprovalDecision } from './approval-card-diagnostics.js';
 import { installMixedRuntime } from './mixed-mode/runtime-host.js';
 import { onSessionAutomationChange, sessionActiveTurnFor, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, initSessionStore, listSessions, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { flushSessions, getSession, initSessionStore, listSessions, onCommittedTurnEnd, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
 import { startProjectTaskPoolRuntime, stopProjectTaskPoolRuntime } from './project-task-pool-loop.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
@@ -1240,6 +1241,11 @@ void app.whenReady().then(async () => {
   // history; in the background, since startup does not wait on presentation.
   void archiveWorkerAssignments(savedSwarm);
   restoreSwarm(savedSwarm);
+  onCommittedTurnEnd((sessionId, conversationId, event) => {
+    if (conversationId) void trackAuthTask(archiveRetiredWorkerAfterEnd(sessionId, conversationId, event.turnId))
+      .catch(error => logWarn(`worker cleanup: turn-end archive reconciliation failed: ${String(error)}`));
+  });
+  void trackAuthTask(reconcileRetiredWorkerArchives()).catch(error => logWarn(`worker cleanup: startup archive reconciliation failed: ${String(error)}`));
   // Reconcile workers that finished before startup; finish callbacks are not replayed.
   void trackAuthTask(runCompletedWorkerArchiveSweep()).catch(error => logWarn(`worker archive: reconciliation failed: ${String(error)}`));
   setInterval(() => {

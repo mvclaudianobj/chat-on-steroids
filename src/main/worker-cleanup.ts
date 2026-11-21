@@ -2,7 +2,8 @@
  * Explicit owner-authorized retirement of a worker fleet. This is not Clear swarm:
  * the prime, worker recordings, broker reports and Git checkouts remain available.
  */
-import { ownedWorkerFleet, persistAgentAuthorityNow, retireOwnedWorkerFleet,
+import { ownedWorkerFleet, ownerRetiredWorkerConversations, ownerRetiredWorkerForConversation,
+  persistAgentAuthorityNow, retireOwnedWorkerFleet,
   managedWorktreeCleanupOffers } from './agents.js';
 import { sessionControlsFor, sessionInputActivity, stopSessionTurn } from './bridge.js';
 import { approvalWaitingChats } from './approval-wait.js';
@@ -14,7 +15,7 @@ import { revokeRemoteChat } from './remote/approval.js';
 import { cancelWorkerCommands } from './bridge.js';
 import { archiveSessionLocally } from './session/local-archive.js';
 import { cancelSessionInputs } from './session/input.js';
-import { appendEvent, findSessionByConversation, getSession } from './session/store.js';
+import { appendEvent, findSessionByConversation, getSession, readRecentEvents } from './session/store.js';
 import { queueWorkerArchives, workerArchiveWritten } from './worker-archive.js';
 import { listOfferedWorkerWorktrees } from './worktrees/index.js';
 
@@ -43,6 +44,58 @@ export interface WorkerCleanupReport {
   dirtyWorktrees: Array<{ runId: string; agentId: string; workspace: string }>;
 }
 
+const reconcilingRetiredWorkerChats = new Set<string>();
+
+/**
+ * Finish the local archive for a worker explicitly retired by its exact owner.
+ * A native turn-end receipt is required for the async Stop path; startup reconciliation
+ * calls this without a receipt only when the durable session is already idle.
+ */
+export async function archiveRetiredWorkerAfterEnd(sessionId: string, conversationId: string,
+  expectedTurnId?: string): Promise<boolean> {
+  if (!sessionId || !conversationId || reconcilingRetiredWorkerChats.has(conversationId)) return false;
+  const retirement = ownerRetiredWorkerForConversation(conversationId);
+  if (!retirement) return false;
+  reconcilingRetiredWorkerChats.add(conversationId);
+  try {
+    const session = await findSessionByConversation(conversationId, { requireUnique: true });
+    if (!session || session.id !== sessionId || session.conversationId !== conversationId ||
+        session.origin?.kind !== 'worker' || session.origin.agentId !== retirement.agentId ||
+        !retirement.primeConversationId || session.activeTurnId)
+      return false;
+    const parent = await findSessionByConversation(retirement.primeConversationId, { requireUnique: true });
+    if (!parent || parent.id !== session.origin.fromSessionId) return false;
+    if (expectedTurnId) {
+      const [latest] = await readRecentEvents(sessionId, 1, { kinds: ['turn_start', 'turn_end'] });
+      if (latest?.kind !== 'turn_end' || latest.turnId !== expectedTurnId) return false;
+    }
+    if (!session.archivedAt) await archiveSessionLocally(sessionId, true);
+    // A crash can occur after the local archive commit but before its provider job is queued.
+    // Reconcile the provider side even when the local session already carries archivedAt.
+    const sourceKey = `owner-retired:${retirement.retiredAt}:${retirement.runId}:${retirement.agentId}`;
+    queueWorkerArchives([conversationId], Date.now(), 0, true, sourceKey);
+    await workerArchiveWritten();
+    logInfo(`worker cleanup: archived explicitly retired worker ${retirement.agentId}, session ${sessionId}`);
+    return true;
+  } catch (error) {
+    logWarn(`worker cleanup: explicit archive still pending for ${conversationId}: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  } finally {
+    reconcilingRetiredWorkerChats.delete(conversationId);
+  }
+}
+
+/** Recover explicit archive intents after a process restart, without touching live turns. */
+export async function reconcileRetiredWorkerArchives(): Promise<number> {
+  let archived = 0;
+  for (const conversationId of ownerRetiredWorkerConversations()) {
+    const session = await findSessionByConversation(conversationId, { requireUnique: true }).catch(() => null);
+    if (!session?.origin || session.origin.kind !== 'worker') continue;
+    if (await archiveRetiredWorkerAfterEnd(session.id, conversationId)) archived++;
+  }
+  return archived;
+}
+
 /** Only the exact broker owner is allowed to batch-retire its workers. */
 export async function archiveAllOwnedWorkers(owner: WorkerCleanupOwner): Promise<WorkerCleanupReport> {
   if (Boolean(owner.conversationId) === Boolean(owner.localOwnerId))
@@ -66,8 +119,17 @@ export async function archiveAllOwnedWorkers(owner: WorkerCleanupOwner): Promise
       }
       const chatId = worker.conversationId;
       const session = await findSessionByConversation(chatId, { requireUnique: true });
-      if (!session || session.origin?.kind !== 'worker' || session.origin.agentId !== worker.id) {
+      const retirement = ownerRetiredWorkerForConversation(chatId);
+      if (!session || session.origin?.kind !== 'worker' || session.origin.agentId !== worker.id ||
+          !retirement || retirement.runId !== worker.runId || retirement.agentId !== worker.id ||
+          !retirement.primeConversationId) {
         report.pending.push({ worker: worker.id, reason: 'Worker session ownership cannot be verified' });
+        continue;
+      }
+      const parent = await findSessionByConversation(retirement.primeConversationId, { requireUnique: true });
+      if (!parent || parent.id !== session.origin.fromSessionId ||
+          (owner.conversationId && owner.conversationId !== retirement.primeConversationId)) {
+        report.pending.push({ worker: worker.id, reason: 'Worker does not belong to this exact owner session' });
         continue;
       }
       // Revoke authority only after verifying the exact session and worker provenance.
@@ -114,7 +176,8 @@ export async function archiveAllOwnedWorkers(owner: WorkerCleanupOwner): Promise
         await archiveSessionLocally(session.id, true);
         report.archived++;
         // Explicit user intent is independent of the automatic archive-on-finish preference.
-        queueWorkerArchives([chatId], Date.now(), 0, true);
+        const sourceKey = `owner-retired:${retirement.retiredAt}:${retirement.runId}:${retirement.agentId}`;
+        queueWorkerArchives([chatId], Date.now(), 0, true, sourceKey);
       } catch (error) {
         report.pending.push({ worker: worker.id, reason: error instanceof Error ? error.message : 'Local archive unavailable' });
       }

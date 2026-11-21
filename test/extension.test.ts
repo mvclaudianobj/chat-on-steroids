@@ -13,6 +13,8 @@ import vm from 'node:vm';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
+// @ts-expect-error Node ESM helper has no TypeScript declaration.
+const { productVersion } = await import('../scripts/release-version.mjs');
 
 let domSource = '';
 let backgroundSource = '';
@@ -35,9 +37,11 @@ describe('extension release metadata', () => {
     const manifest = JSON.parse(
       await fs.readFile(path.join(process.cwd(), 'extension', 'manifest.json'), 'utf8')
     ) as { version: string };
-    expect(pkg.version).toBe(APP_VERSION);
-    expect(lock.version).toBe(APP_VERSION);
-    expect(lock.packages?.['']?.version).toBe(APP_VERSION);
+    // npm stores the Marks revision as SemVer build metadata (+N); the app and
+    // extension use the corresponding four-part product version (.N).
+    expect(productVersion(pkg.version)).toBe(APP_VERSION);
+    expect(productVersion(lock.version)).toBe(APP_VERSION);
+    expect(productVersion(lock.packages?.['']?.version ?? '')).toBe(APP_VERSION);
     expect(manifest.version).toBe(APP_VERSION);
     expect(BRIDGE_PROTOCOL).toBe(15);
     expect(backgroundSource).toContain('const BRIDGE_PROTOCOL = 15;');
@@ -1340,8 +1344,8 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   it('hands a redeeming page this install\'s Core identity with its command', async () => {
     // A tab the app opened runs its command before its first status reply, so the command
     // carries what the page needs to mention this install's own Core rather than another's.
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
-    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
+    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
+    const ownCoreApp = { appId: 'asdk_app_win2222', name: 'Chat Marks Core (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names, ownCoreApp });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
@@ -1357,7 +1361,7 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
   });
 
   it('remembers the Core app a page lists under this install\'s name, and forgets it when it goes missing', async () => {
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
+    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
     const local = new FakeStorageArea({ port: 8765, token: 'paired-token', connectorNames: names });
     const worker = loadWorker({
       local, session: new FakeStorageArea(),
@@ -1367,7 +1371,7 @@ describe('this install\'s Core app for fresh tabs (#1086)', () => {
     await worker.registerTab(1);
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toBeNull();
     expect((await worker.send({ type: 'core_plugin', appId: 'asdk_app_win2222' }, 1)).ok).toBe(true);
-    const remembered = { appId: 'asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' };
+    const remembered = { appId: 'asdk_app_win2222', name: 'Chat Marks Core (Windows)' };
     expect((await worker.send({ type: 'status' }, 1)).ownCoreApp).toEqual(remembered);
     expect((await local.get(['ownCoreApp'])).ownCoreApp).toEqual(remembered);
     // The page's complete plugin list without this install's Core takes the sighting back.
@@ -3739,8 +3743,8 @@ describe('extension command delivery', () => {
     // The page identifies itself, because a command belongs to one page: a second tab on
     // the same marker is a different claimant and the app refuses it.
     expect(bodies).toEqual([
-      { id: 'cmd-1', client: 'page-1' },
-      { id: 'cmd-gone', client: 'page-1' }
+      { id: 'cmd-1', client: 'page-1', nativeDeliveryAck: true },
+      { id: 'cmd-gone', client: 'page-1', nativeDeliveryAck: true }
     ]);
   });
 
@@ -5849,8 +5853,8 @@ describe('extension observation journal', () => {
 
     await worker.send({ type: 'events', entries });
     const gaps = journalOf(session).filter((entry) => entry.gap === true && entry.event.kind === 'chat_error');
-    expect(gaps.some((entry) => entry.conversationId === chatA && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
-    expect(gaps.some((entry) => entry.conversationId === chatB && /observation\(s\).*lost/.test(entry.event.text))).toBe(true);
+    expect(gaps.some((entry) => entry.conversationId === chatA && /perdidas .*observações/.test(entry.event.text))).toBe(true);
+    expect(gaps.some((entry) => entry.conversationId === chatB && /perdidas .*observações/.test(entry.event.text))).toBe(true);
   });
 
   it('stays inside the journal byte budget under large observations', async () => {
@@ -6359,6 +6363,7 @@ it.each(['matching', 'wrong-document', 'unsafe-draft', 'newer-navigation', 'pinn
   const code = backgroundSource.slice(backgroundSource.indexOf('async function pruneManagedTabs('), backgroundSource.indexOf('\nfunction maintain(', backgroundSource.indexOf('async function pruneManagedTabs(')));
   const prune = vm.runInNewContext(`${code}\npruneManagedTabs`, {
     serializeTab: (_id: number, run: () => Promise<unknown>) => run(), tabRemovals: {}, persistLive: async () => undefined,
+    finishAutomaticTabClose: async () => undefined,
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': scenario === 'wrong-document' ? 'replacement' : 'doc' },
     tabEpochs: { '71': 0 }, ownsDocument: () => true, journalCountForConversation: () => 0,
@@ -6428,7 +6433,9 @@ it.each([
     cleanConversationId: (id: string) => id, conversationForTab: () => conversationId,
     conversationFromUrl: (url: string) => url.split('/c/')[1], tabDocuments: { '71': 'doc' },
     tabEpochs: { '71': 0 }, ownsDocument: (source: { tab: number }) => source.tab === 71,
-    journalCountForConversation: () => 0, tabReply: proof, chrome: { tabs: { get, remove } }
+    journalCountForConversation: () => 0, tabReply: proof, chrome: { tabs: { get, remove } },
+    finishAutomaticTabClose: async () => undefined,
+    console: { info: (..._args: unknown[]) => undefined }
   });
   const policy = { managedConversations: [conversationId], idleCloseAfterMs: 300_000,
     retiredConversations: scenario.retired ? [conversationId] : [],
@@ -6557,7 +6564,7 @@ it('replaces the usage observer of an open tab only once it is not streaming', a
 
 describe('this install\'s connector names', () => {
   const windows = {
-    core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)'
+    core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)'
   };
   const paired = { port: 8765, token: 'paired-token' };
   it('keeps the app\'s proven connector apps across a worker restart, drops malformed ones and hands them to pages', async () => {
@@ -6609,16 +6616,16 @@ describe('this install\'s connector names', () => {
     expect((await restarted.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
 
     for (const foreign of [
-      { ...windows, core: 'Chat On Steroids Backup' },
-      { ...windows, core: 'Chat On Steroids Desktop (Windows)' },
-      { ...windows, plugins: 'Chat On Steroids Plugins (Win/VM)' },
-      'Chat On Steroids Core'
+      { ...windows, core: 'Chat Marks Backup' },
+      { ...windows, core: 'Chat Marks Desktop (Windows)' },
+      { ...windows, plugins: 'Chat Marks Plugins (Win/VM)' },
+      'Chat Marks Core'
     ]) {
       names = foreign;
       await worker.fireAlarm();
       expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(windows);
     }
-    names = { core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' };
+    names = { core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' };
     await worker.fireAlarm();
     expect((await worker.send({ type: 'status' }) as any).connectorNames).toEqual(names);
   });

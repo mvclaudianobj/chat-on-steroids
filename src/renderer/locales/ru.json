@@ -7066,5 +7066,12 @@
   "What a chat edited": "Что изменил чат",
   "Review lists the files this chat changed and opens each recorded diff.": "Проверка показывает файлы, которые изменил этот чат, и открывает каждый записанный diff.",
   "Steered active turn": "Перенаправил активный ход",
-  "Worked for {0}{1}s · steered": "Завершил работу — {0}{1} с · перенаправлен"
+  "Worked for {0}{1}s · steered": "Завершил работу — {0}{1} с · перенаправлен",
+  "Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release.": "В Chat Marks 2.1.54 появились более безопасные очереди задач агентов, очистка воркеров и официальный выпуск сообщества.",
+  "Safer agent queues": "Безопаснее очереди задач агентов",
+  "Pending requests stay in order and are combined before delivery; acknowledged messages are never replayed.": "Ожидающие запросы сохраняют порядок и объединяются перед отправкой; подтверждённые сообщения не отправляются повторно.",
+  "End and archive workers": "Завершить и архивировать воркеров",
+  "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "Приложение ждёт завершения именно текущего хода каждого воркера и сообщает, если очистка ещё не закончена.",
+  "Chats ready at startup": "Чаты доступны сразу после запуска",
+  "Your saved conversations appear as soon as the app opens.": "Сохранённые переписки отображаются сразу после открытия приложения."
 }
