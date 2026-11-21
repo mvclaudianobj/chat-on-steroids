@@ -420,6 +420,8 @@ it.each(['catalog removal', 'delete action'])('cancels an unbound chat follow af
     w.document.querySelector<HTMLElement>(`${selector} [data-row-menu]`)!.click();
     w.document.querySelector<HTMLElement>('[data-row-action="remove"]')!.click();
   } else {
+    // A missing row on the bounded list is not deletion until its exact-id lookup confirms it.
+    (w as any).api.getSession = async () => ({ ok: false, error: 'Session not found' });
     sessions.splice(0);
     notifySession();
   }

@@ -265,6 +265,7 @@ import { ownCoreHint,
   reviewerHoldUntil,
   sleepSilentWorkers,
   notePageGenerating,
+  pageIsGenerating,
   occupiesSlot,
   sleepWorker,
   swarmState,
@@ -15365,6 +15366,9 @@ async function takePendingRepairs(
     const unclaimed = repair.reason !== 'unattributed' && repairNeedsClaim(repair) && repair.state === 'handed' && !repair.claimed;
     if (repair.state !== 'queued' && !unclaimed) continue;
     if (now < repair.notBefore) continue;
+    // A recovered answer owns the page until its next generating=0 observation (or its
+    // existing freshness window expires). Do not immediately hand the same reload back.
+    if (repair.awaitingStream && pageIsGenerating(conversationId, now)) continue;
     // Keep the due repair queued: skipping its incident candidate would spend the pass,
     // and marking it handed before this hold would leave nothing eligible after an answer.
     if (repair.reason === 'unattributed' && approvalCardWaiting(conversationId, now)) {
@@ -15722,6 +15726,7 @@ async function failRepairAttempt(
     // ChatGPT recovered by itself and is answering: the page keeps the reload for after the answer
     // instead of ending it. Nothing failed, so it is neither a warning nor a "Reload failed" row.
     const streaming = why === 'streaming';
+    if (streaming) notePageGenerating(conversationId, true);
     const heldByApproval = repair.reason === 'unattributed' && streaming && approval;
     if (heldByApproval) {
       // The pre-navigation page check can see the card before the next activity poll.

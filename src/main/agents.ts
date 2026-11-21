@@ -5049,6 +5049,12 @@ function pageStillGenerating(conversationId: string, since: number, now: number)
   return at !== undefined && now - at < PAGE_GENERATING_FRESH_MS && now - since < WORKER_THINKING_MAX_MS;
 }
 
+/** Current page observation used by bridge recovery to hold a retry while its answer is streaming. */
+export function pageIsGenerating(conversationId: string, now = Date.now()): boolean {
+  const at = pageGenerating.get(conversationId);
+  return at !== undefined && now >= at && now - at < PAGE_GENERATING_FRESH_MS;
+}
+
 export function sleepSilentWorkers(
   now = Date.now(),
   runId?: string,

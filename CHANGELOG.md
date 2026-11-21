@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.26] — Hold browser recovery while an answer resumes
+
+- Keep a recovery retry queued while the browser still reports the recovered answer as generating, then retry after the page reports that generation ended or its observation expires.
+
 ## [2.1.54.25] — Honor the selected slot through new-chat send
 
 - Wait for the native slot confirmation before admitting the first message of a new project chat. A cancellation cannot silently send it through Slot 1, and the one-shot picker resets after the selected-slot opening is admitted.

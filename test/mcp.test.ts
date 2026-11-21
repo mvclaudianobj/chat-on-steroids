@@ -995,7 +995,7 @@ describe('surface boundaries', () => {
       'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.'
     );
     expect(agentsTool.inputSchema.properties.run_id.description).toBe(
-      'Select your returned worker family when status lists several; never grants another caller’s workers.'
+      'The worker family must be listed by status and owned by the current caller; this field does not grant access to another caller’s workers.'
     );
     expect(agentsTool.inputSchema.properties.context.description).toBe(
       'spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.'

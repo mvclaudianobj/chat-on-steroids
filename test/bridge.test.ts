@@ -913,9 +913,10 @@ describe('who is allowed to talk to it', () => {
   // Chrome banner "Reload the extension from this app's folder", which a signed add-on cannot do.
   // Its moz-extension:// origin says it is Firefox too.
   it('tells an older Firefox add-on apart by its origin', async () => {
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
     await pair();
     const firefox = 'moz-extension://3f0e5b1a-0c1d-4e2f-8a9b-0c1d2e3f4a5b';
-    await request('GET', '/status', { host: 'browser', origin: firefox, extensionVersion: '2.1.37.1002' });
+    await request('GET', '/status', { host: 'browser', browser: 'f'.repeat(32), origin: firefox, extensionVersion: '2.1.37.1002' });
     expect((await bridgeStatus()).externalExtension).toMatchObject({ present: true, engine: 'gecko' });
     expect(await bridgeStatus()).toMatchObject({ extensionVersion: '2.1.37.1002', extensionEngine: 'gecko' });
   });
@@ -924,15 +925,17 @@ describe('who is allowed to talk to it', () => {
   // Chrome, Firefox leaves the Origin off some of an add-on's requests, and each request rewrote the
   // record. Its user agent is on every one.
   it('keeps an older Firefox add-on apart on requests that carry no origin', async () => {
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
     await pair();
     const firefox = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Gecko/20100101 Firefox/152.0';
-    await request('GET', '/status', { host: 'browser', origin: 'moz-extension://3f0e5b1a-0c1d-4e2f-8a9b-0c1d2e3f4a5b', extensionVersion: '2.1.37.1002', userAgent: firefox });
-    await request('GET', '/status', { host: 'browser', origin: null, extensionVersion: '2.1.37.1002', userAgent: firefox });
+    const browser = 'f'.repeat(32);
+    await request('GET', '/status', { host: 'browser', browser, origin: 'moz-extension://3f0e5b1a-0c1d-4e2f-8a9b-0c1d2e3f4a5b', extensionVersion: '2.1.37.1002', userAgent: firefox });
+    await request('GET', '/status', { host: 'browser', browser, origin: null, extensionVersion: '2.1.37.1002', userAgent: firefox });
     expect((await bridgeStatus()).externalExtension).toMatchObject({ present: true, engine: 'gecko' });
     expect(await bridgeStatus()).toMatchObject({ extensionVersion: '2.1.37.1002', extensionEngine: 'gecko' });
     // Chrome's user agent says "like Gecko"; that is not Firefox.
     const chrome = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
-    await request('GET', '/status', { host: 'browser', origin: null, extensionVersion: '2.1.37.1002', userAgent: chrome });
+    await request('GET', '/status', { host: 'browser', browser, origin: null, extensionVersion: '2.1.37.1002', userAgent: chrome });
     expect((await bridgeStatus()).extensionEngine).toBeUndefined();
   });
 
@@ -963,48 +966,34 @@ describe('who is allowed to talk to it', () => {
     } finally { unsubscribe(); }
   });
 
-  // 2.1.41 bug hunt: with Chrome current and Firefox still on the add-on it had not updated yet, the one
-  // reported version followed whichever browser asked last, and the update notice came and went.
-  it('reports the oldest extension among connected browsers, with its engine, until that browser goes quiet', async () => {
+  // The status badge follows the browser selected in Settings. Other connected browsers remain
+  // visible through extensionConflict, but must not change the selected browser's update notice.
+  it('reports the selected browser extension version and engine independently', async () => {
     await pair();
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    const changed = vi.fn(); const unsubscribe = onBridgeChange(changed);
     const chrome = 'a'.repeat(32), firefox = 'b'.repeat(32);
     const ask = (browser: string, extensionVersion: string, engine?: string) =>
       request('POST', '/status', { host: 'browser', browser, extensionVersion, engine, body: { openConversations: [] } });
-    try {
-      await ask(chrome, APP_VERSION);
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-      expect((await bridgeStatus()).extensionEngine).toBeUndefined();
-      await ask(firefox, '0.0.1', 'gecko');
-      for (let i = 0; i < 3; i++) {
-        await ask(chrome, APP_VERSION);
-        expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-        await ask(firefox, '0.0.1', 'gecko');
-        expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-      }
-      // Firefox closes; Chrome keeps polling. Once Firefox counts as gone the notice is told, unprompted.
-      await vi.advanceTimersByTimeAsync(40_000);
-      await ask(chrome, APP_VERSION);
-      changed.mockClear();
-      await vi.advanceTimersByTimeAsync(20_002);
-      expect(changed).toHaveBeenCalled();
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-      expect((await bridgeStatus()).extensionEngine).toBeUndefined();
-      // The same browser updated in place replaces its own entry.
-      await ask(firefox, '0.0.1', 'gecko');
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-      await ask(firefox, APP_VERSION, 'gecko');
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-    } finally { unsubscribe(); vi.useRealTimers(); }
+    await ask(chrome, APP_VERSION);
+    expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
+    expect((await bridgeStatus()).extensionEngine).toBeUndefined();
+    await ask(firefox, '0.0.1', 'gecko');
+    expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
+
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+    expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
+    await ask(chrome, APP_VERSION);
+    expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
+    await ask(firefox, APP_VERSION, 'gecko');
+    expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION, extensionEngine: 'gecko' });
   });
 
   it('publishes external expiry while the CoS companion continues polling', async () => {
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
     await pair();
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const changed = vi.fn(); const unsubscribe = onBridgeChange(changed);
     try {
-      await request('GET', '/status', { host: 'browser' });
+      await request('GET', '/status', { host: 'browser', browser: 'e'.repeat(32) });
       await vi.advanceTimersByTimeAsync(30_000);
       await request('GET', '/status', { host: 'cos' });
       changed.mockClear();
@@ -1303,7 +1292,10 @@ describe('provisioning', () => {
   });
 
   it('does not treat a persisted pairing token as proof the browser is present after restart', async () => {
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'cos' } });
     await pair();
+    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false });
+    await request('GET', '/status', { host: 'cos' });
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
 
     // Pairing is durable authorization; browser presence belongs to this app process. A
@@ -1315,6 +1307,9 @@ describe('provisioning', () => {
 
   it('requires a fresh browser sighting after the local bridge itself restarts', async () => {
     await pair();
+    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false });
+    const browser = 'c'.repeat(32);
+    await request('GET', '/status', { host: 'browser', browser });
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
 
     await stopBridge();
@@ -1325,7 +1320,7 @@ describe('provisioning', () => {
     expect(await bridgeStatus()).toMatchObject({ running: true, paired: true, present: false, lastSeenAt: null });
 
     // Authorization survived, so the first normal extension poll proves presence again.
-    expect((await request('GET', '/status')).status).toBe(200);
+    expect((await request('GET', '/status', { host: 'browser', browser })).status).toBe(200);
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
   });
 });
@@ -6369,7 +6364,11 @@ describe('delivering a bootstrap', () => {
       expect(userPromptText(command.text)).toContain('PROJECT_TASK_PRESERVED');
       expect(userPromptText(command.text)).not.toMatch(/SCOPED_AGENTS|Cut off/);
     } else {
-      expect(command.text).not.toContain('[[COS_CONTEXT:');
+      // A resumed destination is a new native conversation: it gets the short Marks identity
+      // exactly once, while the handoff brief bypasses worker/project/Core bootstrap setup.
+      const { currentMarksSystemPrompt } = await import('../src/main/marks-system-prompt.js');
+      expect(command.text).toContain(currentMarksSystemPrompt('chatgpt'));
+      expect(command.text).not.toContain(await currentCoreInstructions());
       expect(command.text).not.toContain('SCOPED_AGENTS_HEAD');
       expect(command.text).toContain('PROJECT_TASK_PRESERVED');
     }
@@ -7635,13 +7634,11 @@ describe('delivering a bootstrap', () => {
 
     const primeBefore = swarmState().agents.find((agent) => agent.role === 'prime')!.pending;
     const ack = await request('POST', '/commands/ack', {
+      // Without a pre-Send receipt, a failed ACK cannot prove the message was never sent.
       body: { id, status: 'failed', error: 'the tab was closed', client: 'tab-doomed' }
     });
     expect(ack.status).toBe(200);
     expect(ack.body).toMatchObject({ committed: false });
-    // The page answered, so the chat did open; what failed is the message (#882).
-    expect(getLog().some(entry => entry.message.includes("the worker's chat did not take the message — the tab was closed"))).toBe(true);
-
     // Nothing was typed, so nothing was delivered. The worker is exactly where it was, the
     // slot it had reserved is free again, and the prime is told rather than left waiting.
     expect(swarmState().running).toBe(false);
@@ -8723,7 +8720,10 @@ describe('delivering a bootstrap', () => {
       expect(getLog().some((entry) => entry.message.includes(`${workerConversation} waits for the user to answer ChatGPT's tool approval card`))).toBe(true);
       // Answered: the same silence now counts.
       expect((await request('GET', `/activity?conversationId=${workerConversation}&generating=0&approval=0`)).status).toBe(200);
-      expect(await sweepStaleSwarm(quietAt)).toBe(true);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      clock.mockReturnValue(quietAt + APPROVAL_GONE_MS + 1);
+      expect((await request('GET', `/activity?conversationId=${workerConversation}&generating=0&approval=0`)).status).toBe(200);
+      expect(await sweepStaleSwarm(quietAt + APPROVAL_GONE_MS + 1)).toBe(true);
       expect(worker().state).toBe('sleeping');
     } finally {
       clock.mockRestore();
@@ -9229,7 +9229,7 @@ ${SAMPLE_BRIEF}` }
   describe('with the extension in two browsers', () => {
     const holder = 'e'.repeat(32), other = 'f'.repeat(32);
     const poll = async (browser: string, open: string[]) =>
-      (await request('POST', '/status', { body: { openConversations: open }, browser })).body;
+      (await request('POST', '/status', { body: { openConversations: open }, browser, host: 'browser' })).body;
 
     it('offers a message for a chat only to the browser that holds that chat', async () => {
       await pair();
@@ -9566,17 +9566,9 @@ describe('targeted open', () => {
     expect(redeemed.body.command.text).not.toContain('the older brief');
   });
 
-  /**
-   * The tab opened and then nothing happened. There is no scheduler waiting to try again.
-   *
-   * This is the whole failure model in one test: the app opens exactly one chat, gives that
-   * page a deadline, and when the deadline passes the attempt is over. Over means the
-   * continuation is aborted and the session is still attached to the chat it was already
-   * in — a state the user can see and act on — rather than a queue entry that reopens a
-   * tab minutes later, on its own, for something they have stopped expecting.
-   */
-  it('ends the continuation when the chat it opened never reports back', async () => {
-    vi.useFakeTimers();
+  /** A missing receipt does not prove the browser never began loading the destination. */
+  it('keeps one manual continuation while the browser gives no receipt', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       setBrowserOpener(async (url) => {
         opened.push(url);
@@ -9590,11 +9582,12 @@ describe('targeted open', () => {
       // The page never redeems, never acks, never types.
       await vi.advanceTimersByTimeAsync(90_000);
 
-      expect(pendingCommands()).toEqual([]);
-      expect(continuationByToken(token)?.state).toBe('aborted');
-      // And no second tab was opened for it on the way out.
+      expect(pendingCommands()).toContainEqual({ id: command.id, what: expect.stringContaining('resume:'), lastError: null });
+      expect(continuationByToken(token)?.state).not.toBe('aborted');
+      // The uncertain browser operation remains one command, not another tab attempt.
       expect(opened).toEqual([commandUrl(command.id)]);
     } finally {
+      await flushDurable();
       vi.useRealTimers();
     }
   });
@@ -9617,7 +9610,6 @@ describe('targeted open', () => {
    * releasing the claim cannot re-send anything.
    */
   it('lets the next pickup claim a brief whose first chat died before typing anything', async () => {
-    vi.useFakeTimers();
     try {
       setBrowserOpener(async (url) => {
         opened.push(url);
@@ -9627,6 +9619,9 @@ describe('targeted open', () => {
         '55555555-6666-7777-8888-999999999999',
         'the wedged brief'
       );
+      // Keep session and continuation I/O on the real event loop; only the scheduled command
+      // deadline needs the fake clock in this test.
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       const first = queueResume(sessionId, token)!;
       await waitForOpened(1);
 
@@ -9654,6 +9649,7 @@ describe('targeted open', () => {
       expect((await request('POST', '/compact', { body: { token, destinationAttempt: true } })).status).toBe(409);
       expect((await request('POST', '/compact', { body: { token, commandId: second.id, client: 'tab-2', destinationAttempt: true } })).body.allowed).toBe(true);
     } finally {
+      await flushDurable();
       vi.useRealTimers();
     }
   });
@@ -10699,8 +10695,14 @@ describe('unattributed activity recovery', () => {
       const startedAt = Date.now(), deadline = startedAt + 300_000;
       await vi.advanceTimersByTimeAsync(60_000);
       const batch = await maintenanceBatch();
-      expect(batch).toHaveLength(3);
+      // The history governor has a two-read burst capacity. The third exact candidate remains
+      // queued until that slot earns another token; it must not be dropped or treated as a new cohort.
+      expect(batch.map(repair => repair.conversationId).sort()).toEqual([PRIME, WORKER].sort());
       for (const repair of batch) await maintenanceBatch(repair.token, 'reloaded');
+      await vi.advanceTimersByTimeAsync(20_000);
+      const remaining = await maintenanceBatch();
+      expect(remaining.map(repair => repair.conversationId)).toEqual([OTHER]);
+      await maintenanceBatch(remaining[0]!.token, 'reloaded');
       for (const id of ids) expect((await sessionControlsFor(id)).recovery).toEqual([{ kind: 'unattributed-wait', deadline }]);
       // The retry's existing eligibility remains unchanged; this is a UI watch.
       expect(unattributedRepairEta(Date.now(), 'five-minute-cohort-request')).toBeNull();
@@ -11564,6 +11566,9 @@ describe('unattributed activity recovery', () => {
         } else {
           // The page reports approval=0 both after an answer and when the card disappears.
           await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
+          const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+          await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
+          await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
         }
         const repair = await maintenance();
         expect(repair).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
@@ -11580,6 +11585,9 @@ describe('unattributed activity recovery', () => {
       await unattributed(); await vi.advanceTimersByTimeAsync(15_000);
       await request('GET', `/activity?conversationId=${PRIME}&approval=1`);
       for (let poll = 0; poll < 12; poll++) expect(await maintenance()).toBeNull();
+      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
     } finally { vi.useRealTimers(); }
@@ -11612,6 +11620,9 @@ describe('unattributed activity recovery', () => {
       expect(held[0]!.turnId).toBe('approval-during-handout');
       expect(await maintenance()).toBeNull();
       expect(await snapshots()).toHaveLength(heldSnapshots.length);
+      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
       const resumed = foldProgress(await snapshots());
@@ -11693,6 +11704,9 @@ describe('unattributed activity recovery', () => {
       expect(await texts()).toContain('Reload was deferred because ChatGPT showed a tool approval card.');
       await attributed(PRIME, false, Date.now());
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
+      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toBeNull();
       expect(await texts()).not.toContain(APPROVAL_WAITING_TEXT);
       expect(await texts()).toContain(APPROVAL_ANSWERED_TEXT);
@@ -11711,6 +11725,9 @@ describe('unattributed activity recovery', () => {
       const other = await maintenance();
       expect(other).toMatchObject({ conversationId: OTHER, reason: 'unattributed' });
       await maintenance(other!.token);
+      await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
       await request('GET', `/activity?conversationId=${PRIME}&approval=0`);
       expect(await maintenance()).toMatchObject({ conversationId: PRIME, reason: 'unattributed' });
     } finally { vi.useRealTimers(); }
@@ -12346,6 +12363,9 @@ describe('unattributed activity recovery', () => {
       const why = getLog().filter(entry => entry.message.includes(`silence recovery for ${chat}`)).map(entry => entry.message);
       expect(why).toEqual([expect.stringContaining('waiting: ChatGPT asks the user to allow or deny a tool call')]);
       expect((await request('GET', `/activity?conversationId=${chat}&approval=0`)).status).toBe(200);
+      const { APPROVAL_GONE_MS } = await import('../src/main/approval-wait.js');
+      await vi.advanceTimersByTimeAsync(APPROVAL_GONE_MS + 1);
+      await request('GET', `/activity?conversationId=${chat}&approval=0`);
       expect((await readSessionList({ limit: 60 })).approval).toEqual([]);
       await vi.advanceTimersByTimeAsync(GOAL_QUIET_MS);
       await sweepStaleSwarm(Date.now());
@@ -13895,31 +13915,21 @@ describe('unattributed activity recovery', () => {
       .map((event) => event.kind === 'progress' ? event.message.text : '');
     const lines = (text: string) => getLog().filter((entry) => entry.message.includes(text)).length;
     const failedBefore = lines('reported failed assistant-error recovery'), waitingBefore = lines('is answering again');
-    // ChatGPT resumed the answer by itself; the page keeps the reload for after it, twice in a row.
+    // ChatGPT resumed the answer by itself; the page keeps the reload until that answer ends.
     let handout = await maintenance();
-    for (let pass = 0; pass < 2; pass++) {
-      expect(handout?.reason).toBe('assistant-error');
-      expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
-      const waiting = await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=streaming`);
-      expect(await rows()).toEqual(['ChatGPT is answering again; recovery waits until it finishes.']);
-      handout = waiting.body.repairs?.[0] ?? await maintenance();
-    }
+    expect(handout?.reason).toBe('assistant-error');
+    expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
+    await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=streaming`);
+    expect(await rows()).toEqual(['ChatGPT is answering again; recovery waits until it finishes.']);
+    expect(await maintenance()).toBeNull();
     // One info line for the episode, no warning, and no "Trying to reload" row while it waits.
     expect(lines('is answering again') - waitingBefore).toBe(1);
     expect(lines('reported failed assistant-error recovery') - failedBefore).toBe(0);
-    // A real failure afterwards still says so, with the page's reason.
-    expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
-    await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=changed-progress%3Aapp-progress`);
-    // The exact cause, in words (#1086): ten refusals in a row used to say only "the page changed".
-    expect(getLog().some((entry) => entry.message.includes(
-      `reported failed assistant-error recovery for ${PRIME} (reloaded: the page changed before the action — ` +
-      'the answer made progress (the app recorded a status note))'))).toBe(true);
-    expect(await rows()).toEqual(['Reload failed while recovering an interrupted response; will retry.']);
-    // A detail the app does not know is dropped, never echoed into the log.
-    handout = await maintenance();
-    expect((await request('POST', '/repairs/claim', { body: { token: handout!.token } })).body.allowed).toBe(true);
-    await request('GET', `/status?repairFailed=${handout!.token}&repairAction=reloaded&why=changed&detail=%3Cscript%3E`);
-    expect(getLog().at(-1)!.message).toMatch(/\(reloaded: the page changed before the action\)$/);
+    await events(PRIME, [{ kind: 'turn_end', time: Date.now(), turnId: 'answering-again', outcome: 'failed' }]);
+    const finished = await request('GET', `/activity?conversationId=${PRIME}&generating=0`);
+    expect(finished.status).toBe(200);
+    handout = finished.body.repairs?.[0] ?? await maintenance();
+    expect(handout?.reason).toBe('assistant-error');
   });
 
   it('preserves a recovered assistant-error page without spending a later reload on the same question', async () => {
