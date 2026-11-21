@@ -16,6 +16,10 @@ function value(name, fallback) {
 const platform = normalizePlatform(value('platform', process.platform));
 const arches = value('arch', process.arch).split(',').map((item) => normalizeArch(item.trim()));
 const dirOnly = args.includes('--dir');
+const requestedTarget = value('target', undefined);
+if (requestedTarget !== undefined && (platform !== 'linux' || !['deb', 'AppImage'].includes(requestedTarget))) {
+  throw new Error('--target is supported only for Linux and must be deb or AppImage');
+}
 
 function run(command, commandArgs, env = process.env) {
   const result = spawnSync(command, commandArgs, { cwd: root, stdio: 'inherit', env });
@@ -47,6 +51,7 @@ for (const arch of arches) {
   const builderArgs = [
     path.join('node_modules', 'electron-builder', 'out', 'cli', 'cli.js'),
     PLATFORM_INFO[platform].builderFlag,
+    ...(requestedTarget ? [requestedTarget] : []),
     `--${arch}`,
     '--publish',
     'never'

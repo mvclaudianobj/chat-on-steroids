@@ -129,6 +129,11 @@ it('generates build/packaging gates without execution and refuses stale or dirty
   expect(results).toHaveLength(4);
   const pkg = releaseCommands({ ...opts, level: 'package', platform: process.platform, arch: 'x64' });
   expect(pkg.commands.at(-1)).toEqual([process.execPath, 'scripts/package.mjs', '--platform', process.platform, '--arch', 'x64']);
+  if (process.platform === 'linux') {
+    const deb = releaseCommands({ ...opts, level: 'package', platform: 'linux', arch: 'x64', target: 'deb' });
+    expect(deb.commands.at(-1)).toEqual([process.execPath, 'scripts/package.mjs', '--platform', 'linux', '--arch', 'x64', '--target', 'deb']);
+    expect(() => releaseCommands({ ...opts, level: 'package', platform: 'linux', target: 'zip' })).toThrow(/target deb or AppImage/);
+  }
   expect(() => releaseCommands({ ...opts, level: 'package', platform: process.platform === 'linux' ? 'win32' : 'linux' })).toThrow(/actual host/);
   expect(() => releaseCommands({ ...opts, tests: ['../../secret.test.ts'] })).toThrow(/explicit/);
   expect(() => releaseCommands({ ...opts, expectedHead: 'a'.repeat(40) })).toThrow(/pinned/);

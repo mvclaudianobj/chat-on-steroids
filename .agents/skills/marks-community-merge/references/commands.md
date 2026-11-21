@@ -69,7 +69,7 @@ node .agents/skills/marks-community-merge/scripts/local-release.mjs \
  # dependências transitivas e smoke rejeita os instaladores incompletos.
 npm ci --prefer-offline
 node .agents/skills/marks-community-merge/scripts/local-release.mjs \
-  --head <SHA_DO_COMMIT_INTEGRADO> --level package --platform linux --arch x64 --execute yes
+  --head <SHA_DO_COMMIT_INTEGRADO> --level package --platform linux --arch x64 --target deb --execute yes
 ```
 
-`--level check` executa apenas a auditoria das versões e typecheck (mais testes explicitamente escolhidos). `--level build` acrescenta `npm run build`. `--level package` acrescenta `node scripts/package.mjs`, que prepara recursos nativos por arquitetura e roda o smoke atual. Use a plataforma real do host. Em todas as modalidades, não criar tag, chamar workflow, publicar nem instalar automaticamente. A auditoria de versões exige release notes atuais e o workflow remoto é um gate posterior independente.
+`--level check` executa apenas a auditoria das versões e typecheck (mais testes explicitamente escolhidos). `--level build` acrescenta `npm run build`. `--level package` acrescenta `node scripts/package.mjs`, que prepara recursos nativos por arquitetura e roda o smoke atual. `--target deb` restringe uma validação Linux ao pacote `.deb`; sem `--target`, o electron-builder mantém os destinos oficiais configurados. Use a plataforma real do host. Em todas as modalidades, não criar tag, chamar workflow, publicar nem instalar automaticamente. A auditoria de versões exige release notes atuais e o workflow remoto é um gate posterior independente.

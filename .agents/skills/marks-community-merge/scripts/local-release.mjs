@@ -14,7 +14,7 @@ function git(repo, ...args) {
 }
 
 export function releaseCommands({ repo = REPO, expectedHead, level = 'check', platform = process.platform,
-  arch = process.arch, tests = [] } = {}) {
+  arch = process.arch, tests = [], target } = {}) {
   repo = path.resolve(repo);
   if (!SHA.test(expectedHead ?? '') || git(repo, 'rev-parse', '--verify', 'HEAD^{commit}') !== expectedHead)
     throw new Error('HEAD differs from the pinned release candidate commit');
@@ -23,6 +23,8 @@ export function releaseCommands({ repo = REPO, expectedHead, level = 'check', pl
   if (!['check', 'build', 'package'].includes(level)) throw new Error('Choose level check, build or package');
   if (!['linux', 'darwin', 'win32'].includes(platform)) throw new Error('Unknown packaging platform');
   if (!['x64', 'arm64'].includes(arch)) throw new Error('Choose arch x64 or arm64');
+  if (target !== undefined && (level !== 'package' || platform !== 'linux' || !['deb', 'AppImage'].includes(target)))
+    throw new Error('Choose target deb or AppImage for Linux package level');
   if (level === 'package' && platform !== process.platform)
     throw new Error('Native packaging must run on its actual host platform');
   if (level === 'package') {
@@ -48,7 +50,8 @@ export function releaseCommands({ repo = REPO, expectedHead, level = 'check', pl
     ...(tests.length ? [['npm', 'test', '--', '--run', ...tests]] : []),
     // package.mjs already runs electron-vite build, so do not run a second bundle first.
     ...(level === 'build' ? [['npm', 'run', 'build']] : []),
-    ...(level === 'package' ? [[process.execPath, 'scripts/package.mjs', '--platform', platform, '--arch', arch]] : [])
+    ...(level === 'package' ? [[process.execPath, 'scripts/package.mjs', '--platform', platform, '--arch', arch,
+      ...(target ? ['--target', target] : [])]] : [])
   ];
   return { repo, head: expectedHead, level, commands };
 }
@@ -70,7 +73,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const [key, value] = [args[i], args[i + 1]];
       if (!value) throw new Error(`Value required for ${key}`);
       if (key === '--test') options.tests.push(value);
-      else if (['--repo', '--head', '--level', '--platform', '--arch', '--execute'].includes(key)) {
+      else if (['--repo', '--head', '--level', '--platform', '--arch', '--target', '--execute'].includes(key)) {
         const name = key === '--head' ? 'expectedHead' : key.slice(2);
         if (name in options) throw new Error(`Duplicate option ${key}`);
         options[name] = value;
