@@ -13,6 +13,10 @@ the app refuses the extension and asks you to reload the matching copy.
 
 - Dedicated slot listener logs now identify whether a rejected browser belongs to the requested slot and whether its proof is current, in the rebind grace window, or mismatched. Browser IDs and proofs remain private.
 
+## [2.1.54.23] — Keep long High-reasoning Goal drafts alive
+
+- Give ChatGPT Goal/Loop helper drafts using High reasoning up to 12 minutes, matching the existing xhigh/max allowance. API backends and lower reasoning levels retain their existing timeout.
+
 ## [2.1.54.21] — Wake the browser after queuing recovery batches
 
 - Unattributed activity recovery now wakes the extension after all eligible repairs in a deadline batch have been queued.
