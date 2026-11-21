@@ -20336,6 +20336,57 @@ describe('a message the send check holds', () => {
   });
 });
 
+describe('input claim follows the chat slot through a move', () => {
+  it('releases a claim when its chat moves before the browser receives the text', async () => {
+    const input = await import('../src/main/session/input.js');
+    const store = await import('../src/main/session/store.js');
+    input.resetInputForTests();
+    await writeDurableNow('session-input', []);
+    const slot1Browser = '1111111111111111', slot2Browser = '2222222222222222';
+    const connections = new Map([[1, { slot: 1 as const, state: 'connected' as const, browserId: slot1Browser, seenAt: Date.now() }],
+      [2, { slot: 2 as const, state: 'connected' as const, browserId: slot2Browser, seenAt: Date.now() }]]);
+    const config = (slot: 1 | 2) => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome' as const,
+      profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => slot === 3 ? null : config(slot),
+      slotOfSession: id => store.slotOfSession(id), connection: slot => connections.get(slot as 1 | 2) ?? null });
+    let releaseHistory!: () => void;
+    let enteredHistory!: () => void;
+    const historyEntered = new Promise<void>(resolve => { enteredHistory = resolve; });
+    const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+    const ownUnsent = vi.spyOn(input, 'ownUnsentTexts').mockImplementation(async () => {
+      enteredHistory();
+      await historyGate;
+      return [];
+    });
+    try {
+      await pair();
+      const conversationId = randomUUID();
+      const session = await store.createSession({ slot: 1, conversationId });
+      const row = await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Only the new slot may receive this',
+        mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
+      const claim = request('POST', '/input/claim', { browser: slot1Browser,
+        body: { id: row.id, owner: '9:old-slot-page:0', conversationId } });
+      await historyEntered;
+      await store.moveSessionToSlot(session.id, 1, 2, conversationId);
+      releaseHistory();
+      const refused = await claim;
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('slot_browser_unverified');
+      expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
+      const successor = await request('POST', '/input/claim', { browser: slot2Browser,
+        body: { id: row.id, owner: '10:new-slot-page:0', conversationId } });
+      expect(successor.body.input).toMatchObject({ id: row.id, text: 'Only the new slot may receive this' });
+    } finally {
+      releaseHistory();
+      ownUnsent.mockRestore();
+      input.resetInputForTests();
+      await writeDurableNow('session-input', []);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+      resetSlotRoutingForTests();
+    }
+  });
+});
+
 /** A chat ChatGPT says it deleted (`conversation_deleted`, read by the page from ChatGPT's own answer). */
 describe('a chat deleted in ChatGPT', () => {
   it('ends only the messages still waiting for that chat, with the real reason', async () => {

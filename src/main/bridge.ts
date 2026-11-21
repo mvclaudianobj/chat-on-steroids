@@ -966,6 +966,35 @@ async function slotAllowsInput(browserId: string | null,
   return !!slot && browserAllowedInSlot(slot, browserId);
 }
 
+type InputSlotClaimAuthority = { sessionId: string; slot: ChatSlot; epoch: string; revision: number } | null;
+
+/** Snapshot the durable chat owner before an input claim. The text may only be
+ * disclosed to the same browser if that slot generation still owns the chat. */
+async function inputSlotClaimAuthority(browserId: string | null,
+  input: { id?: string; sessionId?: string | null; conversationId?: string | null } | null | undefined): Promise<InputSlotClaimAuthority | false> {
+  if (!slotRoutingReady()) return null;
+  if (!input) return false;
+  const own = input.sessionId ? await getSession(input.sessionId).catch(() => null) :
+    input.id ? await getSession(input.id).catch(() => null) : null;
+  const session = own ?? (input.conversationId
+    ? await findSessionByConversation(input.conversationId, { requireUnique: true }).catch(() => null) : null);
+  if (!session || (own && input.conversationId && session.conversationId && session.conversationId !== input.conversationId)) return false;
+  const authority = await slotAuthorityOfSession(session.id).catch(() => null);
+  const slot = await owningSlot(session.id);
+  if (!authority || slot === null || authority.slot !== slot || !browserAllowedInSlot(slot, browserId)) return false;
+  return { sessionId: session.id, slot, epoch: authority.epoch, revision: sessionSlotAuthorityRevision(session.id) };
+}
+
+async function inputSlotClaimStillCurrent(browserId: string | null, snapshot: InputSlotClaimAuthority): Promise<boolean> {
+  if (snapshot === null) return !slotRoutingReady();
+  if (!snapshot || !slotRoutingReady() || sessionSlotAuthorityRevision(snapshot.sessionId) !== snapshot.revision) return false;
+  const [authority, slot] = await Promise.all([
+    slotAuthorityOfSession(snapshot.sessionId).catch(() => null), owningSlot(snapshot.sessionId)
+  ]);
+  return !!authority && authority.slot === snapshot.slot && authority.epoch === snapshot.epoch && slot === snapshot.slot &&
+    sessionSlotAuthorityRevision(snapshot.sessionId) === snapshot.revision && browserAllowedInSlot(snapshot.slot, browserId);
+}
+
 /** Two service workers can share a persisted browserId and bearer token.
  * Only the current native Electron worker is given this volatile capability. */
 function currentEmbeddedHttpGenerationRefusal(req: http.IncomingMessage): { reason: string; slot: ChatSlot } | null {
@@ -4904,6 +4933,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const ownedInput = (await listInputs()).find(row => row.id === body.id);
     if (!await slotAllowsInput(browserOf(req), ownedInput))
       return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+    let slotClaimAuthority: InputSlotClaimAuthority = null;
+    if (route === '/input/claim') {
+      const authority = await inputSlotClaimAuthority(browserOf(req), ownedInput);
+      if (authority === false)
+        return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
+      slotClaimAuthority = authority;
+    }
     if (!currentEmbeddedHttpGeneration(req))
       return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
     if (route === '/input/attachment') {
@@ -5046,9 +5082,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
       const claimAuthority = embeddedHttpClaimAuthority(req);
       const input = await claimBrowserInput(body.id, body.owner, target, body.requiresAuthorization === true, claimAuthority);
-      if (!currentEmbeddedHttpGeneration(req)) {
-        if (input && claimAuthority)
-          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority.bindingId);
+      if (!currentEmbeddedHttpGeneration(req) ||
+          !(await inputSlotClaimStillCurrent(browserOf(req), slotClaimAuthority))) {
+        if (input)
+          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority?.bindingId);
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
       }
       if (input && !(await resumeNewChatBrowserAllowed(body.id, browserOf(req))))
@@ -5060,9 +5097,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       // This is the final async boundary before disclosure. If native custody
       // changed while own-unsent history was read, return the durable claim to
       // the queue; a successor can then collect it exactly once.
-      if (!currentEmbeddedHttpGeneration(req)) {
-        if (input && claimAuthority)
-          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority.bindingId);
+      if (!currentEmbeddedHttpGeneration(req) ||
+          !(await inputSlotClaimStillCurrent(browserOf(req), slotClaimAuthority))) {
+        if (input)
+          await releaseUnhandedBrowserInputClaim(body.id, body.owner, claimAuthority?.bindingId);
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(null) }, origin);
       }
       // The exact text this browser will type, kept until the page reports where it typed it; then

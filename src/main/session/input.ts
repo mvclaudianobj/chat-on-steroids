@@ -3086,7 +3086,7 @@ function releaseUnhandedClaimRows(current: InputEntry[], entry: InputEntry, bind
 }
 
 /** A response rejected after native rebind releases only the exact unhanded claim. */
-export function releaseUnhandedBrowserInputClaim(id: string, owner: string, bindingId: string): Promise<boolean> {
+export function releaseUnhandedBrowserInputClaim(id: string, owner: string, bindingId?: string): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const entry = current.find(row => row.id === id && unhandedBrowserClaim(row, owner, bindingId));
