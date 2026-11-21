@@ -76,7 +76,10 @@ it('starts workers owned by one unresolved request without inventing a conversat
   expect(broker.statusForCaller({ conversationId: 'unrelated-chat' }).state.agents).toEqual([]);
   expect(broker.bindConversation('worker-1', 'request-worker-chat', stage.runId)).toBe(true);
   broker.sendMessage(request, 'worker-1', 'Inspect only');
-  expect(broker.offerMessagesForConversation('request-worker-chat')?.messages[0]?.text).toBe('Inspect only');
+  // The bootstrap turn is still active. Preserve the prime's message for the next worker wake;
+  // exposing it in an MCP result would race the work already in progress.
+  expect(broker.offerMessagesForConversation('request-worker-chat')?.messages).toEqual([]);
+  expect(broker.pendingCount('worker-1', stage.runId)).toBe(1);
   broker.finishAgent({ conversationId: 'request-worker-chat' }, 'Parser reviewed');
   expect(broker.statusForCaller(request).state.agents.find(worker => worker.id === 'worker-1')?.result).toBe('Parser reviewed');
 });
@@ -119,7 +122,8 @@ it('keeps request ownership across restart, late proof and a subsequent request'
   expect(broker.statusForCaller(later).runId).toBe(spawned.runId);
   expect(broker.statusForCaller(later).self?.conversationId).toBe('request-prime-resolved');
   broker.sendMessage(later, 'worker-1', 'Continue');
-  expect(broker.offerMessagesForConversation('request-worker-restored')?.messages[0]?.text).toBe('Continue');
+  expect(broker.offerMessagesForConversation('request-worker-restored')?.messages).toEqual([]);
+  expect(broker.pendingCount('worker-1', spawned.runId)).toBe(1);
   expect(() => broker.sendMessage({ requestId: 'wfr_stranger' }, 'worker-1', 'Wrong owner')).toThrow();
 });
 
@@ -216,7 +220,8 @@ it('reattaches several request fleets beside an existing fleet without renaming 
   expect(() => broker.sendMessage(prime, 'worker-1', 'Ambiguous recipient')).toThrow(/run_id/);
   for (const [index, fleet] of [existing, a, b].entries()) {
     broker.sendMessage({ ...prime, runId: fleet.runId }, 'worker-1', `Only fleet ${index}`);
-    expect(broker.offerMessagesForConversation(`fleet-worker-${index}`)?.messages.map(message => message.text)).toEqual([`Only fleet ${index}`]);
+    expect(broker.offerMessagesForConversation(`fleet-worker-${index}`)?.messages).toEqual([]);
+    expect(broker.pendingCount('worker-1', fleet.runId)).toBe(1);
   }
   broker.restoreSwarm(broker.snapshotSwarm());
   expect(broker.agentFamiliesForCaller(prime)).toHaveLength(3);
@@ -279,7 +284,8 @@ it('recovers a pre-existing rogue worker fleet under its actual prime without pr
   expect(() => broker.spawn({ caller: { requestId: 'wfr_rogue_worker' }, workers: [{ task: 'Another descendant' }] })).toThrow(/worker/i);
   expect(() => broker.sendMessage({ requestId: 'wfr_rogue_worker', runId: rogue.runId }, 'worker-1', 'Impersonating prime')).toThrow();
   broker.sendMessage({ ...prime, runId: rogue.runId }, 'worker-1', 'Root owns the recovered fleet');
-  expect(broker.offerMessagesForConversation('rogue-descendant')?.messages[0]?.text).toBe('Root owns the recovered fleet');
+  expect(broker.offerMessagesForConversation('rogue-descendant')?.messages).toEqual([]);
+  expect(broker.pendingCount('worker-1', rogue.runId)).toBe(1);
 });
 
 it('corrects the in-flight caller role when late proof identifies a provisional prime as a worker', async () => {
@@ -302,7 +308,11 @@ it('corrects the in-flight caller role when late proof identifies a provisional 
   });
   expect(context.agent).toBe('worker-1');
   expect(context.caller.runId).toBeUndefined();
-  expect(JSON.stringify(result)).toContain('Keep your worker assignment');
+  // The exact request proof repairs the caller's worker role. Its existing active assignment
+  // must not be injected with a queued follow-up before that turn finishes.
+  expect(JSON.stringify(result)).toContain('Worker ownership recovered');
+  expect(JSON.stringify(result)).not.toContain('Keep your worker assignment');
+  expect(broker.pendingCount('worker-1', root.runId)).toBe(1);
 });
 
 it('automatically joins a handoff already open before the first fleet was attributable', async () => {

@@ -59,6 +59,7 @@ app.whenReady().then(async () => {
     webPreferences: { sandbox: true, offscreen: true, backgroundThrottling: false } });
   try {
     await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    await win.webContents.executeJavaScript("Object.defineProperty(navigator, 'languages', { value: ['en-US'] })");
     await win.webContents.executeJavaScript(code);
     const js = source => win.webContents.executeJavaScript(source);
     await js(`(() => {

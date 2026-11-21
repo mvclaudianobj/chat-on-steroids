@@ -1864,13 +1864,14 @@ model/effort, inserts the full text, uploads native files,
 rechecks composer and attachment nodes, crosses app authorization, then **rechecks again after
 every await before Send**. Native stable user-message and conversation identity establish
 acceptance. Composer insertion, button disappearance and a local “sent” variable do not.
-An occupied composer blocks delivery unless it holds this message's own text, or exactly one of the
-app's own unsent messages for that chat: `/input/claim` returns `ownUnsent` (`ownUnsentTexts`: claimed
-with `requiresAuthorization`, then failed or withdrawn before Send authorization, no images or
-attachments, not part of a combined companion claim, the last 24 h, at most 5, newest first; never the
-claimed message itself). The page re-reads it after model selection, where ChatGPT may restore it. The page compares with whitespace removed, also
-Markdown-unescaped, and replaces that text as a whole; edited or unlisted text stays the person's
-draft (#1922: a rotation continue left in the box refused every later message).
+An occupied composer blocks delivery unless the page can prove the exact text is app-owned. The
+current proof is a bounded `appDraftFingerprints` record (text hash and length plus compatible
+session, conversation and Project identity), saved only after the page reports that it typed the
+text. `/input/claim` may also return `ownUnsent` for older clients, but that list alone is not proof
+that the text reached the composer and does not authorize deleting it. The page rechecks the
+fingerprint after model selection, where ChatGPT may restore the draft. Edited text, an unlisted
+draft, and every attachment draft stay intact. This deliberately fails closed when the typing
+receipt is missing, even if it can leave an app-owned leftover for manual review (#1922).
 Browser repairs recognise one more leftover in an occupied composer (#2074): each repair offer
 carries `ownSent` (`ownSentResidue`: the app's own automatic sends in that chat that ChatGPT
 received, `automaticSendKind` with a `messageId`, as `{ text, messageId }`; no images, attachments or

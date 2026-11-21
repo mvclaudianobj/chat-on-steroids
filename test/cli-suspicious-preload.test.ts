@@ -38,8 +38,10 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   Object.assign(globalThis,{document:dom.window.document,Element:dom.window.Element});
   const actualAdd=dom.window.document.addEventListener.bind(dom.window.document);
   const clickListeners:EventListener[]=[];
+  const changeListeners:EventListener[]=[];
   vi.spyOn(dom.window.document,'addEventListener').mockImplementation((name,fn,options)=>{
     if(name==='click'&&options===true)clickListeners.push(fn as EventListener);
+    if(name==='change'&&options===true)changeListeners.push(fn as EventListener);
     actualAdd(name,fn,options);
   });
   vi.resetModules();
@@ -55,7 +57,7 @@ it('private preload handler accepts only a trusted click on the visible exact ac
   expect(clickListeners.length).toBeGreaterThanOrEqual(9);
   expect(clickListeners.some(listener=>String(listener).includes('#setupSlotDetails button[data-slot-save]'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('data-slot-move-session'))).toBe(true);
-  expect(clickListeners.some(listener=>String(listener).includes('#newChat'))).toBe(true);
+  expect(changeListeners.some(listener=>String(listener).includes('#newChatSlot'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('#resolveUncertainResume'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('data-approval-choice'))).toBe(true);
   expect(clickListeners.some(listener=>String(listener).includes('#companyRescueSeatTransfers'))).toBe(true);

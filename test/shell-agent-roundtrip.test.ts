@@ -158,7 +158,7 @@ async function callWhileIdentityCommits(conversationId: string, requestId: strin
   return reply;
 }
 
-it('delivers live messages, consumes their receipts, then wakes and reports from the same shell worker', async () => {
+it('queues a busy-worker message for its browser wake, consumes its receipt, then reports to the prime', async () => {
   const prime = randomUUID(), worker = randomUUID();
   let primeRequest = `wfr_${randomUUID()}`, workerRequest = `wfr_${randomUUID()}`;
   const spawned = await agents(primeRequest, { action: 'spawn', workers: [{ task: 'Read-only transport diagnostic' }] });
@@ -179,38 +179,44 @@ it('delivers live messages, consumes their receipts, then wakes and reports from
   const nested = await call(workerRequest, 'exec', { code: 'const status = await tools.agents({action:"status"}); text(status.structuredContent);' });
   expect(nested.isError, textOf(nested)).not.toBe(true);
   expect(textOf(nested)).toContain('worker-1');
-  expect(textOf(nested).match(/PRIME_TO_WORKER_RECEIVED/g)).toHaveLength(1);
+  // The worker is still in its bootstrap turn. The queued follow-up must wait for the
+  // browser-owned next-turn wake and must not be duplicated into a mid-turn tool result.
+  expect(textOf(nested)).not.toContain('PRIME_TO_WORKER_RECEIVED');
+  expect(broker.pendingCount('worker-1', run)).toBe(1);
   workerRequest = `wfr_${randomUUID()}`;
   await callWhileIdentityCommits(worker, workerRequest, { action: 'message', to: 'prime', text: 'WORKER_TO_PRIME_OK' });
-  expect(broker.pendingCount('worker-1', run)).toBe(0);
+  expect(broker.pendingCount('worker-1', run)).toBe(1);
   expect(textOf(await agents(primeRequest, { action: 'status' }))).toContain('WORKER_TO_PRIME_OK');
   await agents(primeRequest, { action: 'status' });
   expect(broker.pendingCount('prime', run)).toBe(0);
 
   await agents(workerRequest, { action: 'finish', result: 'EXACT_FIRST_REPORT' });
   expect(textOf(await agents(primeRequest, { action: 'status' }))).toContain('EXACT_FIRST_REPORT');
-  const wake = await agents(primeRequest, { action: 'message', to: 'worker-1', text: 'FORWARD_AFTER_WAKE_OK' });
-  const revivedRun = wake.structuredContent.run_id;
-  expect(wake.structuredContent.waking).toEqual(['worker-1']);
+  // Finishing the active turn releases the queued instruction into the browser-owned wake.
+  // Simulate the exact browser receipt, then prove the worker's next authenticated call consumes it.
+  const [revival] = broker.pendingWorkerRevivals();
+  expect(revival?.id).toBe('worker-1');
+  expect(revival?.text).toContain('PRIME_TO_WORKER_RECEIVED');
+  expect(broker.noteWorkerRevived('worker-1', worker, revival!.messageIds, null, run)).toBe(true);
+  const revivedRun = revival!.runId;
   const workerAfterWake = `wfr_${randomUUID()}`;
   await publishPage(worker, workerAfterWake, 'code');
   const woke = await agents(workerAfterWake, { action: 'status' });
   expect(woke.structuredContent.self).toBe('worker-1');
-  expect(textOf(woke)).toContain('FORWARD_AFTER_WAKE_OK');
-  await agents(workerAfterWake, { action: 'message', to: 'prime', text: 'RETURN_AFTER_WAKE_OK' });
+  expect(textOf(woke)).not.toContain('PRIME_TO_WORKER_RECEIVED');
   expect(broker.pendingCount('worker-1', revivedRun)).toBe(0);
+  await agents(workerAfterWake, { action: 'message', to: 'prime', text: 'RETURN_AFTER_WAKE_OK' });
   const returned = await agents(primeRequest, { action: 'status' });
   expect(textOf(returned)).toContain('RETURN_AFTER_WAKE_OK');
   const outsider = await call(`wfr_${randomUUID()}`, 'agents', { action: 'status', run_id: revivedRun });
   expect(outsider.isError).toBe(true);
-  expect(textOf(outsider)).not.toMatch(/RETURN_AFTER_WAKE_OK|FORWARD_AFTER_WAKE_OK/);
+  expect(textOf(outsider)).not.toMatch(/RETURN_AFTER_WAKE_OK|PRIME_TO_WORKER_RECEIVED/);
   await agents(workerAfterWake, { action: 'finish', result: 'EXACT_LAST_REPORT' });
   await agents(primeRequest, { action: 'status' });
   await agents(primeRequest, { action: 'status' });
   const childEvents = await readEvents(child!.id);
   const delivered = childEvents.filter(event => event.kind === 'agent_message');
   expect(delivered.filter(event => event.delivery === 'delivered' && event.message.text === 'PRIME_TO_WORKER_RECEIVED')).toHaveLength(1);
-  expect(delivered.filter(event => event.delivery === 'delivered' && event.message.text === 'FORWARD_AFTER_WAKE_OK')).toHaveLength(1);
   const parentEvents = await readEvents(parent!.id);
   expect(parentEvents.filter(event => event.kind === 'agent_message' && event.delivery === 'delivered' && event.message.text === 'WORKER_TO_PRIME_OK')).toHaveLength(1);
   expect(parentEvents.filter(event => event.kind === 'agent_message' && event.delivery === 'delivered' && event.message.text === 'RETURN_AFTER_WAKE_OK')).toHaveLength(1);

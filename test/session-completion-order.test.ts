@@ -394,6 +394,31 @@ describe('completed request ownership', () => {
     expect(await readCompletedFinal(id, chat, turn)).toBeNull();
   });
 
+  it('does not treat a new progress message after the final as an old note based only on its timestamp', async () => {
+    const began = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(began);
+    const opened = await recordChatObservations(chat, [
+      { kind: 'user_message', time: began, messageId: 'question', text: 'Inspect the source.' },
+      { kind: 'turn_start', time: began + 1, turnId: turn },
+      { kind: 'assistant_message', time: began + 5, turnId: turn, messageId: 'old-progress',
+        providerMessageId: '66666666-7777-4888-8999-000000000000', text: 'I’ll inspect', state: 'streaming', activeNow: true }
+    ]);
+    const id = opened.sessionId!;
+    clock.mockReturnValue(began + 20);
+    await recordChatObservations(chat, [
+      { kind: 'assistant_message', time: began + 20, turnId: turn, messageId: 'answer',
+        providerMessageId: '11111111-2222-4333-8444-555555555555', text: 'The source is checked.',
+        final: true, state: 'final', activeNow: true },
+      // This is a different provider message first observed after the answer. Its
+      // clock value is intentionally old to model provider/local timestamp skew.
+      { kind: 'assistant_message', time: began + 12, turnId: turn, messageId: 'new-progress',
+        providerMessageId: '77777777-8888-4999-8000-111111111111', text: 'A new operation started.',
+        state: 'streaming', activeNow: true },
+      { kind: 'turn_end', time: began + 21, turnId: turn, outcome: 'completed' }
+    ]);
+    expect(await readCompletedFinal(id, chat, turn)).toBeNull();
+  });
+
   it('still counts a progress note as work once the same request reopened its turn', async () => {
     // No native final: the same request calling tools after the end reopens the turn.
     const { id, began, clock } = await completed(false);

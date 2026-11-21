@@ -1,4 +1,5 @@
 import { currentLanguage, onLanguageChange, t, tn } from './i18n.js';
+import { initCardMenuDismissal } from './dom.js';
 import type { ScheduleRepeat, ScheduledRunListItem } from '../shared/schedule.js';
 
 type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
@@ -29,18 +30,18 @@ const dateTime = (instant: number): string => new Intl.DateTimeFormat(currentLan
   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
 }).format(new Date(instant));
 
-function repeatText(repeat: ScheduleRepeat): string {
+function repeatText(repeat: ScheduleRepeat, includeTime: boolean): string {
   if (repeat.kind === 'minutes') return tn('every {0} minute', 'every {0} minutes', repeat.every);
   if (repeat.kind === 'hours') return repeat.every === 1 ? t('every hour') : tn('every {0} hour', 'every {0} hours', repeat.every);
-  const at = repeat.at;
-  if (repeat.kind === 'daily') return t('every day at {0}', [at]);
-  if (repeat.kind === 'weekdays') return t('every weekday at {0}', [at]);
+  if (repeat.kind === 'daily') return includeTime ? t('every day at {0}', [repeat.at]) : t('Every day');
+  if (repeat.kind === 'weekdays') return includeTime ? t('every weekday at {0}', [repeat.at]) : t('Weekdays');
   const weekday = new Intl.DateTimeFormat(currentLanguage(), { weekday: 'long' }).format(new Date(2024, 0, 7 + repeat.day));
-  return t('every {0} at {1}', [weekday, at]);
+  return includeTime ? t('every {0} at {1}', [weekday, repeat.at]) : `${t('Every week')} · ${weekday}`;
 }
 
 /** A projection of scheduled-runs; this view never stores tasks or sends messages itself. */
 export function initScheduled(controller: ScheduledController): { refresh: () => Promise<void> } {
+  initCardMenuDismissal();
   const list = document.getElementById('scheduledList')!;
   const status = document.getElementById('scheduledStatus')!;
   const description = document.getElementById('scheduledDescription')!;
@@ -72,20 +73,25 @@ export function initScheduled(controller: ScheduledController): { refresh: () =>
       const title = element('h2', '', record.sessionTitle || t('Untitled chat'));
       const meta = element('p', 'scheduled-index-meta', record.paused ? t('Paused') :
         record.nextRunAt === null ? t('ended') : t('next {0}', [dateTime(record.nextRunAt)]));
-      meta.append(document.createTextNode(' · ' + repeatText(record.repeat)));
+      meta.append(document.createTextNode(' · ' + repeatText(record.repeat, record.paused || record.nextRunAt === null)));
       const body = element('div', 'scheduled-index-body');
       body.append(title, meta, element('p', 'scheduled-index-message', record.text));
       const actions = element('div', 'scheduled-index-actions');
-      actions.append(
-        button(t('Open chat'), () => controller.openChat(record.sessionId)),
+      const menu = element('details', 'plugin-menu scheduled-index-menu');
+      const summary = element('summary', 'btn', '•••');
+      summary.setAttribute('aria-label', t('Actions for {0}', [record.sessionTitle || t('Untitled chat')]));
+      const menuActions = element('div', 'plugin-menu-actions');
+      menuActions.append(
         button(record.paused ? t('Resume') : t('Pause'), () => void mutate(() => controller.pause(record.sessionId, !record.paused))),
         button(t('Run now'), () => void mutate(() => controller.runNow(record.sessionId)), 'btn btn-solid'),
         button(t('Delete'), () => {
           if (window.confirm(t('Delete the schedule for {0}?', [record.sessionTitle || t('Untitled chat')]))) {
             void mutate(() => controller.delete(record.sessionId));
           }
-        }, 'btn scheduled-index-delete')
+        }, 'btn plugin-destructive')
       );
+      menu.append(summary, menuActions);
+      actions.append(button(t('Open chat'), () => controller.openChat(record.sessionId)), menu);
       for (const action of actions.querySelectorAll('button')) action.disabled = busy;
       row.append(body, actions);
       list.append(row);

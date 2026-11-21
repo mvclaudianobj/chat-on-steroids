@@ -2426,8 +2426,17 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   }).catch(error => console.warn('Project catalog refresh unavailable', error));
   const list = await run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
   if (!list || generation !== sessionsLoadGeneration) return;
-  let fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
-  let fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
+  // A chat opened from Scheduled, a notification, or another surface may be outside the
+  // bounded newest page. Verify that exact selected id instead of dropping the selection.
+  const knownFallback = selectedId !== null && selectedCatalogFallback?.id === selectedId;
+  const localSelectedRow = selectedId === null ? undefined :
+    selectedCatalogFallback?.id === selectedId ? selectedCatalogFallback :
+      sessions.find(row => row.id === selectedId) ?? archivedSessions.find(row => row.id === selectedId);
+  // The old local page is only a cache: it can contain the selected chat even when a newer
+  // first page no longer does. Verify every selected id omitted by this response before replace.
+  let fallbackId = selectedId !== null && !list.sessions.some(row => row.id === selectedId) ? selectedId : null;
+  let fallbackToKeep = fallbackId ? localSelectedRow ?? (knownFallback ? selectedCatalogFallback : null) : null;
+  let preserveUnverifiedSelection = false;
   const present = new Set(list.sessions.map(row => row.id));
   if (fallbackId && !present.has(fallbackId)) {
     // A bounded page is not authoritative for a selected chat fetched from another
@@ -2438,17 +2447,22 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     try { verification = await api.getSession(fallbackId, { limit: 1 }); } catch { /* Keep the last known summary. */ }
     if (generation !== sessionsLoadGeneration) return;
     if (selectionGeneration !== fallbackSelectionGeneration) {
-      // The user may have selected another chat while the exact-id read was in flight.
-      // Rebase the fallback on the current selection; never apply the old result to it.
-      fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
-      fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
-    } else if (selectedId === fallbackId && selectedCatalogFallback?.id === fallbackId) {
-      if (verification?.ok && verification.data?.summary) {
+      // The selected chat changed while this exact-id read was in flight. Never use A's
+      // response to decide whether B exists; a later refresh can verify B under its own epoch.
+      return;
+    } else if (selectedId === fallbackId) {
+      if (verification?.ok && verification.data?.summary?.id === fallbackId) {
         fallbackToKeep = verification.data.summary;
         selectedCatalogFallback = fallbackToKeep;
       } else if (verification && !verification.ok && verification.error === 'Session not found') {
         fallbackToKeep = null;
         selectedCatalogFallback = null;
+      } else {
+        // A detail read may have supplied the missing summary while the exact lookup was
+        // pending. Reconcile after the await so this older catalog response cannot erase it.
+        fallbackToKeep = sessions.find(row => row.id === fallbackId) ?? fallbackToKeep;
+        if (fallbackToKeep) selectedCatalogFallback = fallbackToKeep;
+        preserveUnverifiedSelection = true;
       }
     } else fallbackToKeep = null;
   }
@@ -2479,6 +2493,8 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     sessions = list.sessions;
     sessionPageCursor = list.nextCursor ?? null;
   }
+  if (fallbackToKeep?.id === fallbackId && selectedId === fallbackId && !sessions.some(row => row.id === fallbackId))
+    mergeSessionRows([fallbackToKeep]);
   sessionTotal = typeof list.total === 'number' ? list.total : list.sessions.length;
   automationTotal = list.automationCount ?? list.sessions.filter(row => row.automation && ['active', 'paused'].includes(row.automation.status)).length;
   const globalCount = $('automationGlobalCount');
@@ -2498,7 +2514,7 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   } else {
     pressure = new Map(list.pressure.map((entry) => [entry.id, entry]));
   }
-  if (selectedId !== null && !sessions.some((s) => s.id === selectedId)) {
+  if (selectedId !== null && !sessions.some((s) => s.id === selectedId) && !preserveUnverifiedSelection) {
     if (!archivedSessions.some(s => s.id === selectedId)) {
       selectedId = null;
       detailFor = null;
@@ -4701,6 +4717,15 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
         $('timeline').removeAttribute('aria-busy');
       }
       return false;
+    }
+    // An externally opened chat may not be in the bounded catalog page. Its exact detail
+    // read is sufficient to publish the sidebar row, even if a concurrent catalog lookup
+    // failed transiently. Never admit a summary for another id or replace a newer row.
+    const detailSummary = detail.summary;
+    const currentSummary = sessions.find(row => row.id === wanted);
+    if (detailSummary?.id === wanted && !currentSummary) {
+      mergeSessionRows([detailSummary]);
+      selectedCatalogFallback = detailSummary;
     }
     // An empty older page is not navigation. Keep the live cursor and viewport intact.
     if (prepend && !detail.events.length) return true;

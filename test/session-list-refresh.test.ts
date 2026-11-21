@@ -499,6 +499,48 @@ describe('visible Chat refresh', () => {
 });
 
 describe('selected catalog fallback', () => {
+  it('preserves a locally selected row omitted by a refreshed first page when exact lookup is transiently unavailable', async () => {
+    const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+    dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+    const w = dom.window;
+    Object.assign(globalThis, {
+      window: w, document: w.document, HTMLElement: w.HTMLElement, Element: w.Element, Node: w.Node,
+      DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement, HTMLSelectElement: w.HTMLSelectElement,
+      HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+    });
+    if (!(w.HTMLElement.prototype as any).scrollIntoView) (w.HTMLElement.prototype as any).scrollIntoView = () => {};
+    const selected = summary('2026-08-25-eeeeeeee', 120_000, 1);
+    const initialPage = [selected, ...Array.from({ length: 59 }, (_, index) => summary(`2026-08-25-${index.toString(16).padStart(8, '0')}`, 100_000 - index, 0))];
+    const refreshedPage = Array.from({ length: 60 }, (_, index) => summary(`2026-08-26-${index.toString(16).padStart(8, '0')}`, 110_000 - index, 0));
+    const page = (sessions: any[]) => ({ sessions, activeId: null, pressure: [], blocked: [], approval: [], recoveryStopped: [], trusted: [], total: 61, nextCursor: null });
+    const ok = (data: any) => Promise.resolve({ ok: true as const, data });
+    let refresh = false, exactReads = 0;
+    const api: any = new Proxy({
+      listSessions: () => ok(page(refresh ? refreshedPage : initialPage)), listProjects: () => ok([]),
+      getSession: (id: string, options?: any) => {
+        if (refresh && id === selected.id && options?.limit === 1) { exactReads++; return Promise.resolve({ ok: false as const, error: 'Temporary IPC failure' }); }
+        return ok({ summary: selected, events: [note(1, 'Selected cached transcript')], total: 1, nextFrom: 2 });
+      },
+      getSwarm: () => ok({ running: false, runId: null, agents: [], maxWorkers: 2, pendingReports: 0 }),
+      onSessionChanged: () => () => undefined, onSwarmChanged: () => () => undefined
+    }, { get(target, prop) { return prop in target ? (target as any)[prop] : (..._args: any[]) => ok(null); } });
+    Object.defineProperty(w, 'api', { value: api, configurable: true });
+    const { chatVisible, initChat, selectChatSession } = await import('../src/renderer/chat.js');
+    initChat({ save: async () => true,
+      state: () => ({ config: { sessions: { record: true, limitTokens: 533000 }, compaction: { auto: true, autoTokens: 400000 }, ui: { developerMode: true } } }) as any });
+    chatVisible(true);
+    await vi.waitFor(() => expect(w.document.querySelectorAll('#sessionList .sess')).toHaveLength(60));
+    await selectChatSession(selected.id);
+    const selectedRow = () => w.document.querySelector<HTMLElement>(`#sessionList [data-id="${selected.id}"]`);
+    await vi.waitFor(() => expect(selectedRow()?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull());
+    refresh = true;
+    chatVisible(false); chatVisible(true);
+    await vi.waitFor(() => expect(exactReads).toBe(1));
+    await vi.waitFor(() => expect(selectedRow()?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull());
+    expect(w.document.getElementById('timeline')?.textContent).toContain('Selected cached transcript');
+    expect(w.document.querySelector('#sessionList .sess')?.getAttribute('data-id')).toBe(selected.id);
+  });
+
   it('survives overlapping paginated refreshes and is dropped only after confirmed deletion', async () => {
     const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
     dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
@@ -600,12 +642,158 @@ describe('selected catalog fallback', () => {
     await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(2));
     expect(selected()).not.toBeNull();
 
+    // A successful IPC envelope is still unusable if the returned row belongs to another id.
+    verificationReply = ok({ summary: { ...fallback, id: '2026-08-25-00000000' }, events: [], total: 0, nextFrom: 1 });
+    chatVisible(false); chatVisible(true);
+    await vi.waitFor(() => expect(firstPageReads).toBe(5));
+    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(3));
+    expect(selected()).not.toBeNull();
+    expect(row()?.dataset.id).toBe(fallback.id);
+
     // The main-process read returns this error only after a positive missing-directory check.
     verificationReply = { ok: false as const, error: 'Session not found' };
     chatVisible(false); chatVisible(true);
-    await vi.waitFor(() => expect(firstPageReads).toBe(5));
+    await vi.waitFor(() => expect(firstPageReads).toBe(6));
     await vi.waitFor(() => expect(row()).toBeNull());
     expect(w.document.getElementById('timeline')?.textContent).not.toContain('Fallback transcript');
+  });
+
+  it('does not apply an old fallback lookup to a newly selected external chat', async () => {
+    const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+    dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+    const w = dom.window;
+    Object.assign(globalThis, {
+      window: w, document: w.document, HTMLElement: w.HTMLElement, Element: w.Element, Node: w.Node,
+      DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement, HTMLSelectElement: w.HTMLSelectElement,
+      HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+    });
+    if (!(w.HTMLElement.prototype as any).scrollIntoView) (w.HTMLElement.prototype as any).scrollIntoView = () => {};
+    const firstPage = Array.from({ length: 60 }, (_, index) => summary(`2026-08-25-${index.toString(16).padStart(8, '0')}`, 100_000 - index, 0));
+    const a = summary('2026-08-25-ffffffff', 99_970, 0);
+    const b = summary('2026-08-26-ffffffff', 99_960, 0);
+    const pageOne = { sessions: firstPage, activeId: null, pressure: [], blocked: [], approval: [], recoveryStopped: [], trusted: [], total: 61, nextCursor: null };
+    const ok = (data: any) => Promise.resolve({ ok: true as const, data });
+    let opened = false, release!: (value: any) => void, gated = false;
+    const gate = new Promise<any>(resolve => { release = resolve; });
+    const getSession = vi.fn((id: string, options?: any) => {
+      if (opened && id === a.id && options?.limit === 1 && !gated) { gated = true; return gate; }
+      const selected = id === b.id ? b : a;
+      return ok({ summary: selected, events: [note(1, `${selected.id === b.id ? 'B' : 'A'} external transcript`)], total: 1, nextFrom: 2 });
+    });
+    const api: any = new Proxy({
+      listSessions: () => ok(pageOne), listProjects: () => ok([]), getSession,
+      getSwarm: () => ok({ running: false, runId: null, agents: [], maxWorkers: 2, pendingReports: 0 }),
+      onSessionChanged: () => () => undefined, onSwarmChanged: () => () => undefined
+    }, { get(target, prop) { return prop in target ? (target as any)[prop] : (..._args: any[]) => ok(null); } });
+    Object.defineProperty(w, 'api', { value: api, configurable: true });
+    const { chatVisible, initChat, openScheduledChat, selectedChatSession } = await import('../src/renderer/chat.js');
+    initChat({ save: async () => true,
+      state: () => ({ config: { sessions: { record: true, limitTokens: 533000 }, compaction: { auto: true, autoTokens: 400000 }, ui: { developerMode: true } } }) as any });
+    chatVisible(true);
+    await vi.waitFor(() => expect(w.document.querySelectorAll('#sessionList .sess')).toHaveLength(60));
+    openScheduledChat(a.id);
+    await vi.waitFor(() => expect(w.document.getElementById('timeline')?.textContent).toContain('A external transcript'));
+    opened = true;
+    chatVisible(false); chatVisible(true);
+    await vi.waitFor(() => expect(gated).toBe(true));
+    openScheduledChat(b.id);
+    await vi.waitFor(() => expect(w.document.getElementById('timeline')?.textContent).toContain('B external transcript'));
+    release({ ok: true, data: { summary: a, events: [], total: 0, nextFrom: 1 } });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(selectedChatSession()?.id).toBe(b.id);
+    const selectedRow = w.document.querySelector<HTMLElement>(`#sessionList [data-id="${b.id}"]`);
+    expect(selectedRow?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull();
+    expect(w.document.getElementById('timeline')?.textContent).toContain('B external transcript');
+    expect(w.document.getElementById('timeline')?.textContent).not.toContain('A external transcript');
+  });
+
+  it('publishes an exact selected detail row when a transient catalog lookup has no local summary', async () => {
+    const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+    dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+    const w = dom.window;
+    Object.assign(globalThis, {
+      window: w, document: w.document, HTMLElement: w.HTMLElement, Element: w.Element, Node: w.Node,
+      DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement, HTMLSelectElement: w.HTMLSelectElement,
+      HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+    });
+    if (!(w.HTMLElement.prototype as any).scrollIntoView) (w.HTMLElement.prototype as any).scrollIntoView = () => {};
+    const pageOne = Array.from({ length: 60 }, (_, index) => summary(`2026-08-25-${index.toString(16).padStart(8, '0')}`, 110_000 - index, 0));
+    const external = summary('2026-08-26-ffffffff', 120_000, 1);
+    const page = { sessions: pageOne, activeId: null, pressure: [], blocked: [], approval: [], recoveryStopped: [], trusted: [], total: 61, nextCursor: null };
+    const ok = (data: any) => Promise.resolve({ ok: true as const, data });
+    let releaseDetail!: (value: any) => void, exactLookups = 0;
+    const detailGate = new Promise<any>(resolve => { releaseDetail = resolve; });
+    const api: any = new Proxy({
+      listSessions: () => ok(page), listProjects: () => ok([]),
+      getSession: (id: string, options?: any) => {
+        if (id === external.id && options?.limit === 1) { exactLookups++; return Promise.resolve({ ok: false as const, error: 'Temporary IPC failure' }); }
+        if (id === external.id) return detailGate;
+        return ok({ summary: pageOne[0], events: [note(1, 'Page transcript')], total: 1, nextFrom: 2 });
+      },
+      getSwarm: () => ok({ running: false, runId: null, agents: [], maxWorkers: 2, pendingReports: 0 }),
+      onSessionChanged: () => () => undefined, onSwarmChanged: () => () => undefined
+    }, { get(target, prop) { return prop in target ? (target as any)[prop] : (..._args: any[]) => ok(null); } });
+    Object.defineProperty(w, 'api', { value: api, configurable: true });
+    const { chatVisible, initChat, openScheduledChat, selectedChatSession } = await import('../src/renderer/chat.js');
+    initChat({ save: async () => true,
+      state: () => ({ config: { sessions: { record: true, limitTokens: 533000 }, compaction: { auto: true, autoTokens: 400000 }, ui: { developerMode: true } } }) as any });
+    chatVisible(true);
+    await vi.waitFor(() => expect(w.document.querySelectorAll('#sessionList .sess')).toHaveLength(60));
+    openScheduledChat(external.id);
+    chatVisible(false); chatVisible(true);
+    await vi.waitFor(() => expect(exactLookups).toBe(1));
+    expect(selectedChatSession()?.id).toBe(external.id);
+    expect(w.document.querySelector(`#sessionList [data-id="${external.id}"]`)).toBeNull();
+    releaseDetail({ ok: true, data: { summary: external, events: [note(1, 'External transcript')], total: 1, nextFrom: 2 } });
+    await vi.waitFor(() => expect(w.document.getElementById('timeline')?.textContent).toContain('External transcript'));
+    const selectedRow = w.document.querySelector<HTMLElement>(`#sessionList [data-id="${external.id}"]`);
+    expect(selectedRow?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull();
+    expect(w.document.querySelector('#sessionList .sess')?.getAttribute('data-id')).toBe(external.id);
+  });
+
+  it('keeps a detail row published during a pending transient catalog lookup', async () => {
+    const html = await fs.readFile(path.join(process.cwd(), 'src', 'renderer', 'index.html'), 'utf8');
+    dom = new JSDOM(html, { url: 'https://local.test/', pretendToBeVisual: true });
+    const w = dom.window;
+    Object.assign(globalThis, {
+      window: w, document: w.document, HTMLElement: w.HTMLElement, Element: w.Element, Node: w.Node,
+      DocumentFragment: w.DocumentFragment, HTMLInputElement: w.HTMLInputElement, HTMLSelectElement: w.HTMLSelectElement,
+      HTMLTextAreaElement: w.HTMLTextAreaElement, HTMLButtonElement: w.HTMLButtonElement
+    });
+    if (!(w.HTMLElement.prototype as any).scrollIntoView) (w.HTMLElement.prototype as any).scrollIntoView = () => {};
+    const pageOne = Array.from({ length: 60 }, (_, index) => summary(`2026-08-25-${index.toString(16).padStart(8, '0')}`, 110_000 - index, 0));
+    const external = summary('2026-08-26-ffffffff', 120_000, 1);
+    const page = { sessions: pageOne, activeId: null, pressure: [], blocked: [], approval: [], recoveryStopped: [], trusted: [], total: 61, nextCursor: null };
+    const ok = (data: any) => Promise.resolve({ ok: true as const, data });
+    let releaseCatalog!: (value: any) => void, exactLookups = 0;
+    const catalogGate = new Promise<any>(resolve => { releaseCatalog = resolve; });
+    const api: any = new Proxy({
+      listSessions: () => ok(page), listProjects: () => ok([]),
+      getSession: (id: string, options?: any) => {
+        if (id === external.id && options?.limit === 1) { exactLookups++; return catalogGate; }
+        if (id === external.id) return ok({ summary: external, events: [note(1, 'External transcript')], total: 1, nextFrom: 2 });
+        return ok({ summary: pageOne[0], events: [note(1, 'Page transcript')], total: 1, nextFrom: 2 });
+      },
+      getSwarm: () => ok({ running: false, runId: null, agents: [], maxWorkers: 2, pendingReports: 0 }),
+      onSessionChanged: () => () => undefined, onSwarmChanged: () => () => undefined
+    }, { get(target, prop) { return prop in target ? (target as any)[prop] : (..._args: any[]) => ok(null); } });
+    Object.defineProperty(w, 'api', { value: api, configurable: true });
+    const { chatVisible, initChat, openScheduledChat, selectedChatSession } = await import('../src/renderer/chat.js');
+    initChat({ save: async () => true,
+      state: () => ({ config: { sessions: { record: true, limitTokens: 533000 }, compaction: { auto: true, autoTokens: 400000 }, ui: { developerMode: true } } }) as any });
+    chatVisible(true);
+    await vi.waitFor(() => expect(w.document.querySelectorAll('#sessionList .sess')).toHaveLength(60));
+    openScheduledChat(external.id);
+    chatVisible(false); chatVisible(true);
+    await vi.waitFor(() => expect(exactLookups).toBe(1));
+    await vi.waitFor(() => expect(w.document.getElementById('timeline')?.textContent).toContain('External transcript'));
+    const row = () => w.document.querySelector<HTMLElement>(`#sessionList [data-id="${external.id}"]`);
+    await vi.waitFor(() => expect(row()?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull());
+    expect(selectedChatSession()?.id).toBe(external.id);
+    releaseCatalog({ ok: false, error: 'Temporary IPC failure' });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(row()?.querySelector('.sess-top[aria-current="true"]')).not.toBeNull();
+    expect(w.document.getElementById('timeline')?.textContent).toContain('External transcript');
   });
 });
 
@@ -706,6 +894,8 @@ describe('scoped session change refresh', () => {
       deleteSession: (id: string) => { if (id === state.a.id) state.listed = false; return ok(true); },
       getSession: (id: string, options?: any) => {
         state.detailCalls.push({ id, options });
+        if (!state.listed && id === state.a.id && options?.limit === 1)
+          return Promise.resolve({ ok: false as const, error: 'Session not found' });
         const seq = 100 + state.detailCalls.length - 1;
         return ok({ summary: id === state.b.id ? state.b : state.a, events: [note(seq, `${id === state.b.id ? 'B' : 'A'} row ${state.detailCalls.length}`)], total: state.detailCalls.length, nextFrom: seq + 1 });
       },
@@ -761,7 +951,8 @@ describe('scoped session change refresh', () => {
     await publish();
     expect(w.document.getElementById('timeline')?.textContent).not.toContain('A row 1');
     expect(w.document.querySelector(`#sessionList [data-id="${state.a.id}"]`)).toBeNull();
-    expect(state.detailCalls).toHaveLength(1);
+    expect(state.detailCalls).toHaveLength(2);
+    expect(state.detailCalls[1]).toEqual({ id: state.a.id, options: { limit: 1 } });
   });
 
   it('paints an active-chat delta before the catalog refresh settles without duplicating the detail read', async () => {

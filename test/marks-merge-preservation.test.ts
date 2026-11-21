@@ -50,5 +50,5 @@ it('keeps the real-Electron Whats New fixture on the exact Marks release revisio
   const fixture = source('scripts/verify-whats-new.cjs');
   expect(fixture).toContain(`version=${appVersion}`);
   expect(fixture).toContain(`Version ${appVersion}`);
-  expect(fixture).toContain('/releases/tag/v2.1.54');
+  expect(fixture).toContain(`/releases/tag/v${appVersion}`);
 });

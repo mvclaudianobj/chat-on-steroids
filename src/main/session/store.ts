@@ -2414,9 +2414,19 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
       const own = turns?.[responseTurnId(turns, event.turnId)];
       return !!own && !!finalTurn && own !== finalTurn && own.endOrigin !== undefined && own.origin < finalTurn.origin;
     }
+    // A timestamp alone is not enough: a new note can be observed after the answer
+    // while carrying a provider timestamp from before the completion boundary.
+    // Treat it as a late snapshot only when this exact provider message was already
+    // present before the final answer.
+    const observedBeforeFinal = typeof event.origin === 'number' && event.origin <= seq;
     return nativeFinal && recent.some(end => end.kind === 'turn_end' && end.outcome === 'completed' &&
-sameTurn(end.turnId, finalTurnId) && end.seq < event.seq &&
-      !recent.some(start => start.kind === 'turn_start' && sameTurn(start.turnId, finalTurnId) && start.seq > end.seq && start.seq < event.seq));
+      sameTurn(end.turnId, finalTurnId) && (end.seq < event.seq ||
+        // An updated snapshot of a progress note can be assigned a new local sequence between
+        // the final and completed boundary while retaining its original provider timestamp.
+        // It is still the same pre-final note, not work that followed the answer.
+        (observedBeforeFinal && workSequence(event) > seq && event.time <= completedAt && workSequence(event) < end.seq)) &&
+      !recent.some(start => start.kind === 'turn_start' && sameTurn(start.turnId, finalTurnId) &&
+        start.seq > seq && start.seq < end.seq));
   };
   if (recent.some(event => {
     if (event === final || workSequence(event) <= seq || lateNote(event)) return false;

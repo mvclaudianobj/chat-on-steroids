@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.17] — Keep selected chats visible and settle completed turns correctly
+
+Keep the selected conversation in the chat list when it is outside the current page, and do not treat a re-emitted progress note as new work after its answer completed. Preserve the stricter composer fingerprint checks that protect unproven drafts.
+
 ## [2.1.54.16] — Restore workers when turn identity is omitted
 
 Use the session store's synthetic sequence identity when a committed `turn_start` omits `turnId`, so the new worker turn still supersedes stale archive work.

@@ -1387,7 +1387,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
       inputSchema: z.object({
         action: z.enum(['spawn', 'message', 'status', 'finish']).describe('Worker action: spawn, message, status or finish.'),
-        run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
+        run_id: z.string().uuid().optional().describe('The worker family must be listed by status and owned by the current caller; this field does not grant access to another caller’s workers.'),
         context: z
           .string()
           .max(4000)

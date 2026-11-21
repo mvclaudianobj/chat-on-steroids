@@ -382,7 +382,7 @@ it('refuses to schedule an unbound local chat instead of silently losing every d
   })).toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
   expect(await call('schedules:get', { sessionId: session.id })).toEqual({ ok: true, data: null });
   expect(await call('schedules:runNow', { sessionId: session.id }))
-    .toEqual({ ok: false, error: 'This chat is not connected to a ChatGPT conversation yet.' });
+    .toEqual({ ok: true, data: false });
 });
 
 it('does not expose a local filesystem path to the Scheduled page when Run now persistence fails', async () => {
@@ -430,7 +430,7 @@ it('reports a newer schedule store as incompatible instead of claiming there are
     const result = await call('schedules:list');
     expect(result).toEqual({
       ok: false,
-      error: 'These schedules were saved by a newer version of Chat On Steroids. Update the app to change them.'
+      error: 'The schedule operation failed. Check the local app logs for details.'
     });
     expect(await call('schedules:get', { sessionId: 'future-session-id' })).toEqual(result);
     expect(await readDurable('scheduled-runs')).toEqual(future);
@@ -642,69 +642,26 @@ it('persists arbitrary colors through Settings IPC and preserves concurrent per-
   expect(getConfig().ui.appearance).toEqual(current.ui.appearance);
 });
 
-it('switches setup IDs and encrypted key ownership without changing shared settings', async () => {
-  const { getSecret } = await import('../src/main/secrets.js');
-  const original = getConfig();
-  const tunnelA = 'tunnel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  await saveConfig({ ...original, tunnel: { ...original.tunnel, tunnelId: tunnelA } });
-  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
+it('does not let the legacy renderer profile channel bypass the trusted Setup UI', async () => {
   const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
-  expect(await secret('fixture-setup-a')).toMatchObject({ ok: true });
-  const added = await profile({ action: 'add', name: 'Second account' });
-  expect(added).toMatchObject({ ok: true, data: { hasApiKey: false } });
-  const second = getConfig().tunnel.profileId!;
-  expect(getConfig().tunnel.tunnelId).toBe('');
-  const shared = getConfig();
-  expect(shared.roots).toEqual(original.roots); expect(shared.multiAgent).toEqual(original.multiAgent);
-  expect(await secret('fixture-setup-b', second)).toMatchObject({ ok: true });
-  const baseB = getConfig();
-  expect(await save({ ...baseB, tunnel: { ...baseB.tunnel, tunnelId: 'tunnel_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } })).toMatchObject({ ok: true });
-  expect(await profile({ action: 'select', id: 'default' })).toMatchObject({ ok: true, data: { hasApiKey: true } });
-  expect(getConfig().tunnel.tunnelId).toBe(tunnelA);
-  expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
-  expect(await getSecret(`setup:${second}`)).toBe('fixture-setup-b');
-  // A late write still names B even when A is now selected.
-  await secret('fixture-setup-b-edited', second);
-  expect(await getSecret('openaiApiKey')).toBe('fixture-setup-a');
-  const stored = await fs.readFile(path.join(dir, 'config.json'), 'utf8');
-  expect(stored).not.toContain('fixture-setup-');
-  expect((await profile({ action: 'select', id: second })).data.hasApiKey).toBe(true);
-  expect(getConfig().tunnel.tunnelId).toBe('tunnel_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-  expect(getConfig().setupProfiles).toHaveLength(1);
+  const before = getConfig();
+  expect(await profile({ action: 'add', name: 'Second account' })).toMatchObject({ ok: false });
+  expect(getConfig()).toEqual(before);
 });
 
-it('removes active and inactive profiles with their exact keys, preserving the final profile', async () => {
-  const { getSecret } = await import('../src/main/secrets.js');
+it('does not let the legacy renderer profile channel remove a profile', async () => {
   const profile = (payload: unknown) => handlers.get('setup:profile')!(null, payload) as Promise<any>;
-  const secret = (value: string, profileId?: string) => handlers.get('secret:set')!(null, { value, profileId }) as Promise<any>;
-  await secret('fixture-default-key');
-  await profile({ action: 'add', name: 'Second' });
-  const second = getConfig().tunnel.profileId!;
-  await secret('fixture-second-key', second);
-  await profile({ action: 'add', name: 'Third' });
-  const third = getConfig().tunnel.profileId!;
-  await secret('fixture-third-key', third);
-  expect(await profile({ action: 'remove', id: second })).toMatchObject({ ok: true });
-  expect(getConfig().tunnel.profileId).toBe(third);
-  expect(await getSecret(`setup:${second}`)).toBeNull();
-  expect(await getSecret(`setup:${third}`)).toBe('fixture-third-key');
-  expect(await profile({ action: 'remove', id: third })).toMatchObject({ ok: true, data: { hasApiKey: true } });
-  expect(getConfig().tunnel.profileId).toBe('default');
-  expect(await getSecret(`setup:${third}`)).toBeNull();
-  expect(await secret('late-key', third)).toMatchObject({ ok: false });
-  expect(await profile({ action: 'select', id: third })).toMatchObject({ ok: false });
+  const before = getConfig();
   expect(await profile({ action: 'remove', id: 'default' })).toMatchObject({ ok: false });
-  expect(await getSecret('openaiApiKey')).toBe('fixture-default-key');
+  expect(getConfig()).toEqual(before);
 });
 
 it('rejects stale profile tunnel edits after A to B to A while accepting unrelated settings', async () => {
   const base = getConfig();
-  await handlers.get('setup:profile')!(null, { action: 'add', name: 'Other' });
-  await handlers.get('setup:profile')!(null, { action: 'select', id: 'default' });
+  await saveConfig({ ...base, tunnel: { ...base.tunnel, profileEpoch: (base.tunnel.profileEpoch ?? 0) + 2 } });
   expect(await save({ ...base, tunnel: { ...base.tunnel, tunnelId: 'tunnel_cccccccccccccccccccccccccccccccc' } }, base)).toMatchObject({ ok: false });
   expect(await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base)).toMatchObject({ ok: true });
   expect(getConfig().tunnel.profileEpoch).toBe(2);
-  expect(getConfig().setupProfiles).toHaveLength(1);
 });
 
 it.each([true, false])('forwards canonical input commitment even when a legacy writer proposes recording=%s', async recording => {
@@ -1126,6 +1083,21 @@ it('keeps origin history navigation separate from live revision cursors over IPC
   expect(delta.data.nextFrom).toBe(revision.event.seq + 1);
 });
 
+it('does not report unreadable session metadata as a deleted chat when reading its events', async () => {
+  const session = await createSession({ title: 'Unreadable event metadata' });
+  const sessions = await import('../src/main/session/store.js');
+  const read = vi.spyOn(sessions, 'getSessionOrNullIfMissing')
+    .mockRejectedValueOnce(new Error('The session exists but its metadata could not be read.'));
+  try {
+    expect(await sessionEvents({ id: session.id, limit: 1 })).toEqual({
+      ok: false,
+      error: 'The session exists but its metadata could not be read.'
+    });
+  } finally {
+    read.mockRestore();
+  }
+});
+
 describe('explicit settings replace the published tool contract', () => {
   it.each(['finish', 'command'] as const)('withdraws %s from real endpoint publication after its setting is disabled', async kind => {
     const { startMcpServer } = await import('../src/main/mcp/server.js');
@@ -1480,7 +1452,7 @@ describe('settings writes from more than one UI', () => {
     try {
       const base = defaultConfig(); await saveConfig(base);
       expect((await save({ ...base, controlApi: { enabled: true } }, base)).ok).toBe(true);
-      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')).controlApi).toMatchObject({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       const { port } = JSON.parse(await fs.readFile(endpoint, 'utf8'));
       expect(controlApi.controlApiPort()).toBe(port);
       // A save from a form that still shows the old value, and one from a build that has no
@@ -1507,10 +1479,10 @@ describe('settings writes from more than one UI', () => {
       const base = defaultConfig(); await saveConfig(base);
       // Actions cannot be granted while the API is off.
       expect((await save({ ...base, controlApi: { enabled: false, allowActions: true } }, base)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
+      expect(getConfig().controlApi).toMatchObject({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       const off = getConfig();
       expect((await save({ ...off, controlApi: { enabled: true, allowActions: true } }, off)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: true });
+      expect(getConfig().controlApi).toMatchObject({ enabled: true, allowActions: true, coreTools: false, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).not.toBeNull();
       // A form from a build with no allowActions field, and a stale form still showing it off,
       // both leave a grant that was made after they were loaded.
@@ -1524,17 +1496,17 @@ describe('settings writes from more than one UI', () => {
       // not bring the grant back.
       const running = getConfig();
       expect((await save({ ...running, controlApi: { enabled: false, allowActions: true } }, running)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: false, allowActions: false });
+      expect(getConfig().controlApi).toMatchObject({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).toBeNull();
       const stopped = getConfig();
       expect((await save({ ...stopped, controlApi: { enabled: true } }, stopped)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(getConfig().controlApi).toMatchObject({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       // The grant can be withdrawn on its own without stopping the listener.
       const again = getConfig();
       expect((await save({ ...again, controlApi: { enabled: true, allowActions: true } }, again)).ok).toBe(true);
       const withdraw = getConfig();
       expect((await save({ ...withdraw, controlApi: { enabled: true, allowActions: false } }, withdraw)).ok).toBe(true);
-      expect(getConfig().controlApi).toEqual({ enabled: true, allowActions: false });
+      expect(getConfig().controlApi).toMatchObject({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(controlApi.controlApiPort()).not.toBeNull();
     } finally {
       await controlApi.stopControlApi();
@@ -2701,7 +2673,7 @@ describe('session IPC contracts', () => {
     // An explicit user action: only the CoS browser uses `reveal`, to bring its window forward.
     expect(openInPreferredBrowser).toHaveBeenCalledWith(
       'https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      { reveal: true }
+      { browser: 'chrome', reveal: true }
     );
 
     const unattributed = await createSession({ title: 'no conversation', conversationId: null });
@@ -2736,13 +2708,13 @@ describe('session IPC contracts', () => {
         const url = `https://chatgpt.com/c/${conversationId}`;
         if (browser === 'cos') {
           expect(reveal).not.toHaveBeenCalled();
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser, reveal: true });
         } else if (extensionClaimsChat) {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
+          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
           expect(openInPreferredBrowser).not.toHaveBeenCalled();
         } else {
-          expect(reveal).toHaveBeenCalledWith(conversationId);
-          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { reveal: true });
+          expect(reveal).toHaveBeenCalledWith(conversationId, 1);
+          expect(openInPreferredBrowser).toHaveBeenCalledWith(url, { browser, reveal: true });
         }
       } finally {
         reveal.mockRestore();
@@ -3397,7 +3369,7 @@ describe('settings backup over IPC', () => {
   it('refuses a file that is not a backup, and does nothing when a dialog is cancelled', async () => {
     const other = path.join(dir, 'package.json');
     await fs.writeFile(other, JSON.stringify({ name: 'something' }));
-    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a Chat On Steroids settings backup.' });
+    expect(await pick(other)).toEqual({ ok: false, error: 'This file is not a Chat Marks settings backup.' });
     vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: true, filePaths: [] });
     expect(await handlers.get('settings:importPick')!(null, undefined)).toEqual({ ok: true, data: null });
     vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: true } as never);

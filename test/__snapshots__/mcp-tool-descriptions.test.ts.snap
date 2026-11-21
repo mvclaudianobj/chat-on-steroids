@@ -39,7 +39,7 @@ exports[`snapshots the published Core and Desktop tool and field descriptions 1`
       "schemaDescriptions": [],
     },
     {
-      "description": "Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response. Text is bounded at about 512.0 KB; images have a separate 4-image, 12.0 MB base64 budget and view_image per-file validation.",
+      "description": "Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response, so there is no need to pre-paginate it. Text is bounded at about 512.0 KB; images have a separate 4-image, 12.0 MB base64 budget and view_image per-file validation.",
       "name": "read",
       "schemaDescriptions": [
         "Paths use approved virtual roots in the form /<root>/...; no root is currently approved. Glob patterns are supported within approved roots.",
@@ -112,7 +112,7 @@ exports[`snapshots the published Core and Desktop tool and field descriptions 1`
       "name": "agents",
       "schemaDescriptions": [
         "Worker action: spawn, message, status or finish.",
-        "Worker family identifier returned by status; scoped to the current caller.",
+        "The worker family must be listed by status and owned by the current caller; this field does not grant access to another caller’s workers.",
         "spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.",
         "spawn: new worker definitions. Status includes sleeping workers eligible for revival.",
         "Short worker role label, shown to the user.",

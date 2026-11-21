@@ -275,11 +275,13 @@ async function harness(
       id: 'clf-extension-id',
       async sendMessage(message: Record<string, any>) {
         sent.push(message);
-        // The durable pre-Send fence. Most tests are not about it and get a permissive
+        // The durable pre-Send fences. Most tests are not about them and get a permissive
         // default, but a test that answers one of these shapes itself is answering it on
         // purpose and wins.
         const arming = message.sourceDispatch === true || message.destinationDispatch === true;
-        if (message.type === 'compact' && (arming || message.sourceAttempt === true || message.destinationAttempt === true)) {
+        const checkpoint = arming || message.sourceAttempt === true || message.destinationAttempt === true ||
+          message.destinationPreClick === true;
+        if (message.type === 'compact' && checkpoint) {
           const own: any = await reply.get('compact')?.(message);
           const spoke =
             own &&
@@ -1406,17 +1408,18 @@ describe('desktop input delivery and helper ownership', () => {
   /**
    * #1922: a fresh-turn rotation inserted its generic Continue, the composer changed before Send, and the
    * draft was kept. Every later message (other text) was then refused: "ChatGPT already contains an unsent
-   * draft". The app lists the texts it put into this chat that never reached Send; exactly one of those is
-   * its own leftover and is replaced. Edited, or not listed, it is still the person's draft.
+   * draft". A composer fingerprint proves the exact app text that was previously inserted; edited or
+   * unproven text remains protected as the person's draft.
    */
-  it.each(['listed', 'listed, kept escaped', 'not listed', 'edited'] as const)('replaces an earlier unsent message of its own only when it is %s', async kind => {
+  it.each(['fingerprinted', 'fingerprinted escaped', 'unproven', 'edited after fingerprint'] as const)('replaces an earlier unsent message only when it is %s', async kind => {
     const leftover = 'Continue with the next step of the task (step 2).';
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.fail || message.response
-        ? { ok: true } : { input: claimed(), ...(kind === 'not listed' ? {} : { ownUnsent: [leftover] }) } })
+        ? { ok: true } : { input: claimed(), ...(!kind.startsWith('fingerprinted') ? { ownUnsent: [leftover] } : {}) } })
     }, () => undefined, false, true);
-    live.document.querySelector('#prompt-textarea')!.textContent = kind === 'edited' ? `${leftover} And also this.`
-      : kind === 'listed, kept escaped' ? String.raw`Continue with the next step of the task \(step 2\).` : leftover;
+    const residue = kind === 'fingerprinted escaped' ? String.raw`Continue with the next step of the task \(step 2\).` : leftover;
+    if (kind.startsWith('fingerprinted') || kind === 'edited after fingerprint') await recordPriorAppInput(leftover);
+    live.document.querySelector('#prompt-textarea')!.textContent = kind === 'edited after fingerprint' ? `${leftover} And also this.` : residue;
     await settle();
     const sends = watchSend(live.document);
     let sentText = '';
@@ -1431,7 +1434,7 @@ describe('desktop input delivery and helper ownership', () => {
 
     const refused = live.sent.filter(message => message.type === 'desktop_input' && message.fail)
       .map(message => String(message.error));
-    if (kind.startsWith('listed')) {
+    if (kind === 'fingerprinted') {
       expect(refused.filter(error => /unsent draft|composer changed/.test(error))).toEqual([]);
       expect(sends()).toBe(1);
       // Replaced, never appended to: only the new message goes out.
@@ -2308,14 +2311,14 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' }],
+    ['the reported Core app', { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' }, { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' }],
     ['no report', null, null],
     ['an ambiguous report', { path: null, name: null }, null],
-    ['a malformed path', { path: 'https://evil.example/', name: 'Chat On Steroids Core' }, null]
+    ['a malformed path', { path: 'https://evil.example/', name: 'Chat Marks Core' }, null]
   ])('mentions %s on a desktop-delivered prompt (#861)', async (_case, report, expected) => {
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
+        core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2336,17 +2339,17 @@ describe('desktop input delivery and helper ownership', () => {
 
   it.each([
     ['its own suffixed Core among both computers\' Cores', [
-      { name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }
-    ], { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
-    ['nothing when only the other computer\'s Core is listed', [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' }], null],
-    ['nothing when its own name is ambiguous', [{ name: 'Chat On Steroids Core (Windows)', path: null }], null]
+      { name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }
+    ], { path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }],
+    ['nothing when only the other computer\'s Core is listed', [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' }], null],
+    ['nothing when its own name is ambiguous', [{ name: 'Chat Marks Core (Windows)', path: null }], null]
   ])('mentions %s on a computer with its own connector names', async (_case, candidates, expected) => {
     // One ChatGPT account on two computers: the page lists every Core, and this install mentions
     // the one with its own name, so its prompts reach its own tools and never the other computer.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2358,7 +2361,7 @@ describe('desktop input delivery and helper ownership', () => {
       live!.document.querySelector('#prompt-textarea')!.textContent = '';
     });
     const adapter = (live.window as any).CLF_DOM;
-    expect(adapter.connectorNames()).toEqual(['Chat On Steroids Core (Windows)', 'Chat On Steroids Desktop (Windows)', 'Chat On Steroids Plugins (Windows)']);
+    expect(adapter.connectorNames()).toEqual(['Chat Marks Core (Windows)', 'Chat Marks Desktop (Windows)', 'Chat Marks Plugins (Windows)']);
     const send = adapter.send;
     const mentions: unknown[] = [];
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
@@ -2367,10 +2370,10 @@ describe('desktop input delivery and helper ownership', () => {
   });
 
   it.each([
-    ['the remembered Core before the page lists its apps', 'Chat On Steroids Core (Windows)', null,
-      { path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }],
-    ['nothing when the remembered Core has another name', 'Chat On Steroids Core', null, null],
-    ['nothing once the page\'s complete list lacks this Core', 'Chat On Steroids Core (Windows)',
+    ['the remembered Core before the page lists its apps', 'Chat Marks Core (Windows)', null,
+      { path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }],
+    ['nothing when the remembered Core has another name', 'Chat Marks Core', null, null],
+    ['nothing once the page\'s complete list lacks this Core', 'Chat Marks Core (Windows)',
       { type: 'cos-core-mention', path: null, name: null, candidates: [], pluginList: true }, null]
   ] as const)('mentions %s in a fresh tab (#1086)', async (_case, rememberedName, pageList, expected) => {
     // A worker's fresh tab can send before its own plugin list arrives. Its first message then went
@@ -2378,7 +2381,7 @@ describe('desktop input delivery and helper ownership', () => {
     // the worker's calls to that computer's plain Core. Another tab's sighting stands in.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
+        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' },
         ownCoreApp: { appId: 'asdk_app_win2222', name: rememberedName } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
@@ -2412,8 +2415,8 @@ describe('desktop input delivery and helper ownership', () => {
     await settle();
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
+          { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     await settle();
     expect(asks).toEqual([]);
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
@@ -2435,9 +2438,9 @@ describe('desktop input delivery and helper ownership', () => {
     // computer's app. The app's proven Core id outranks it.
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' },
-        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'Chat On Steroids Core (Windows)' }], desktop: [], plugins: [] },
-        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'Chat On Steroids Core (Windows)' } }),
+        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' },
+        connectorApps: { core: [{ appId: 'asdk_app_win2222', linkId: 'link_w', name: 'Chat Marks Core (Windows)' }], desktop: [], plugins: [] },
+        ownCoreApp: { appId: 'asdk_app_mac1111', name: 'Chat Marks Core (Windows)' } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed() } })
     });
     await settle();
@@ -2501,69 +2504,69 @@ describe('desktop input delivery and helper ownership', () => {
   it('keeps the plain names for a status reply that carries foreign or malformed names', async () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Backup', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } })
+        core: 'Chat On Steroids Backup', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } })
     });
     await settle();
-    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['Chat On Steroids Core', 'Chat On Steroids Desktop', 'Chat On Steroids Plugins']);
+    expect((live.window as any).CLF_DOM.connectorNames()).toEqual(['Chat Marks Core', 'Chat Marks Desktop', 'Chat Marks Plugins']);
   });
 
   it.each([
     ['default remains Core', false, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
     ['opt-in selects this computer\'s Plugins', true, [
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' },
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, {}],
+      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' },
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, {}],
     // Without this computer's own Plugins app the message keeps Core: never another computer's
     // app, and never no app at all on an account that attaches apps only when mentioned (#861).
     ['opt-in never substitutes another computer\'s Plugins and keeps Core', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
     ['opt-in does not use ambiguous Plugins and keeps Core', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: null }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, {}],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: null }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, {}],
     ['opt-in with the Core mention off sends no app when Plugins is missing', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' }
     ], null, { mentionCore: false }],
     ['opt-in with the Core mention off still uses this computer\'s Plugins', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { mentionCore: false }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, { mentionCore: false }],
     ['Core-only default keeps Goal on Core', false, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Goal completion', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { finishOwner: 'goal-run' }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { finishOwner: 'goal-run' }],
     ['opt-in retains Core for Loop automation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'loop' }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { automation: 'loop' }],
     ['opt-in retains Core for Goal automation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { automation: 'goal' }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { automation: 'goal' }],
     // Live 2026-10-16: every ordinary message the app sends carries automation 'off'. Read as "an
     // automated send", it kept Core on all of them and the option never took effect.
     ['opt-in selects Plugins for an ordinary message with automation off', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' }, { automation: 'off' }],
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' }, { automation: 'off' }],
     ['opt-in retains Core for a fresh-turn rotation', true, [
-      { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' },
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, { purpose: 'rotation' }]
+      { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, { purpose: 'rotation' }]
   ] as const)('selects one managed-message app: %s', async (_case, preferPlugins, candidates, expected, extra) => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+        core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: (extra as { mentionCore?: boolean }).mentionCore ?? true, mentionPlugins: preferPlugins } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack ? { ok: true } : { input: claimed(Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'mentionCore'))) } })
@@ -2590,21 +2593,21 @@ describe('desktop input delivery and helper ownership', () => {
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['the proven app instead of a same-named different app', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_other_plugins' },
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
     ], { path: 'app://asdk_app_win_plugins', name: '作業用 Tools' }, true],
     ['Core when only a same-named different id is listed', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_other_plugins' }
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, true],
     ['Core when two proven Plugins apps are listed', [
-      { appId: 'asdk_app_win_plugins', name: 'Chat On Steroids Plugins (Windows)' },
+      { appId: 'asdk_app_win_plugins', name: 'Chat Marks Plugins (Windows)' },
       { appId: 'asdk_app_older_plugins', name: 'Older tools' }
     ], [
-      { name: 'Chat On Steroids Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
+      { name: 'Chat Marks Plugins (Windows)', path: 'app://asdk_app_win_plugins' },
       { name: 'Older tools', path: 'app://asdk_app_older_plugins' }
-    ], { path: 'app://asdk_app_win_core', name: 'Chat On Steroids Core (Windows)' }, true],
+    ], { path: 'app://asdk_app_win_core', name: 'Chat Marks Core (Windows)' }, true],
     ['nothing from default names before this installation names its apps', [], [
-      { name: 'Chat On Steroids Plugins', path: 'app://asdk_app_other_plugins' }
+      { name: 'Chat Marks Plugins', path: 'app://asdk_app_other_plugins' }
     ], null, false],
     ['a proven id before configured names arrive', [{ appId: 'asdk_app_win_plugins', name: 'Previous name' }], [
       { name: '作業用 Tools', path: 'app://asdk_app_win_plugins' }
@@ -2613,7 +2616,7 @@ describe('desktop input delivery and helper ownership', () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0,
         ...(namesKnown ? { connectorNames: {
-          core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } } : {}),
+          core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' } } : {}),
         connectorApps: { core: [], desktop: [], plugins } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null,
         userAnchors: [], mentionCore: true, mentionPlugins: true } }),
@@ -2623,7 +2626,7 @@ describe('desktop input delivery and helper ownership', () => {
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-core-mention', candidates: [
-        { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
+        { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win_core' }, ...candidates
       ], pluginList: true }
     }));
     let sentMentions: unknown[] = [];
@@ -2652,7 +2655,7 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('follows the mention setting when it is off: %s (#952)', async (_case, extra, expected) => {
     // Off is for accounts where ChatGPT reads the mention as "use this app now" and opens a plain
     // question with a probe call. Continue keeps it, Goal's helper never gets it.
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: false } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
@@ -2678,10 +2681,10 @@ describe('desktop input delivery and helper ownership', () => {
   ] as const)('leaves the Core mention off only where the app says so: %s', async (_case, extra, expected) => {
     // ChatGPT switches its own image tool off for a message that mentions an app, so the app marks
     // a person's request for a picture; every other message keeps the mention (setting on).
-    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat On Steroids Core' };
+    const core = { path: 'app://asdk_app_6aa5b6651c3c81919f03cb5dc38bf019', name: 'Chat Marks Core' };
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
-        core: 'Chat On Steroids Core', desktop: 'Chat On Steroids Desktop', plugins: 'Chat On Steroids Plugins' } }),
+        core: 'Chat Marks Core', desktop: 'Chat Marks Desktop', plugins: 'Chat Marks Plugins' } }),
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, activeTurnId: null, userAnchors: [], mentionCore: true } }),
       desktop_input: message => ({ ok: true, data: message.authorize || message.ack || message.response ? { ok: true } : { input: claimed({ ...extra }) } })
     });
@@ -2756,7 +2759,7 @@ describe('desktop input delivery and helper ownership', () => {
     expect(user.querySelector('[data-clf-prompt-hidden]')?.textContent).toBe(prompt.replaceAll('`', ''));
   });
 
-  it.each([false, true])('waits for composer hydration and replaces stale home text only in its owned fresh input tab (%s)', async (hasDraft) => {
+  it.each([false, true])('waits for composer hydration and preserves a user draft in a fresh input tab (%s)', async (hasDraft) => {
     live = await harness(`https://chatgpt.com/?cos-input=${inputId}`, {
       desktop_input: message => ({ ok: true, data: message.authorize ? { ok: true } : message.ack ? { ok: true } : { input: claimed() } })
     });
@@ -2778,8 +2781,9 @@ describe('desktop input delivery and helper ownership', () => {
     expect(live.sent.some(message => message.type === 'desktop_input')).toBe(false);
     composer.textContent = hasDraft ? 'Keep my draft' : '';
     parent.appendChild(composer);
-    expect(await sending).toEqual({ ok: true });
-    expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(1);
+    expect(await sending).toEqual({ ok: !hasDraft });
+    expect(live.sent.filter(message => message.type === 'desktop_input' && message.ack)).toHaveLength(hasDraft ? 0 : 1);
+    expect(composer.textContent).toBe(hasDraft ? 'Keep my draft' : '');
   });
 
   it.each(['ready', 'timeout', 'navigation'])('keeps input unclaimed behind a dialog until the same composer is visible (%s)', async outcome => {
@@ -3032,7 +3036,7 @@ describe('desktop input delivery and helper ownership', () => {
       live!.hook.observe();
     });
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: true });
-    expect(live.sent.filter(message => message.type === 'page_note')).toEqual([
+    expect(live.sent.filter(message => message.type === 'page_note' && message.note === 'announcement-closed')).toEqual([
       expect.objectContaining({ note: 'announcement-closed', heading: 'Premium seats just got better', conversationId: chatA })
     ]);
   });
@@ -3283,7 +3287,7 @@ describe('desktop input delivery and helper ownership', () => {
     expect(emitted(live!.sent, 'turn_end')).toEqual([]);
   });
 
-  it.each([false, true])('handles autosaved text hydrated during model selection only for an owned fresh input (%s)', async (fresh) => {
+  it.each([false, true])('preserves autosaved text hydrated during model selection (%s)', async (fresh) => {
     live = await harness(fresh ? `https://chatgpt.com/?cos-input=${inputId}` : `https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.authorize ? { ok: true } : message.ack || message.fail ? { ok: true } : { input: claimed() } })
     });
@@ -3299,19 +3303,20 @@ describe('desktop input delivery and helper ownership', () => {
       live!.hook.observe();
     });
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
-    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: fresh });
-    expect(sent).toHaveBeenCalledTimes(fresh ? 1 : 0);
-    if (!fresh) expect(composerText(live.document)).toBe('Restored old home draft');
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: fresh ? null : chatA })).toEqual({ ok: false });
+    expect(sent).not.toHaveBeenCalled();
+    expect(composerText(live.document)).toBe('Restored old home draft');
   });
 
-  // CodeRabbit on #2028: ChatGPT can restore the app's own listed leftover only while the model is being
-  // chosen (a slow machine); the empty composer seen at claim time must not decide it.
-  it('replaces its own listed leftover restored during model selection', async () => {
+  // ChatGPT can restore an app-owned leftover only while the model is being chosen (a slow machine).
+  // The fingerprint, rather than the empty composer seen at claim time, proves that residue belongs to us.
+  it('replaces its fingerprinted leftover restored during model selection', async () => {
     const leftover = 'Continue with the next step of the task.';
     live = await harness(`https://chatgpt.com/c/${chatA}`, {
       desktop_input: message => ({ ok: true, data: message.authorize ? { ok: true } : message.ack || message.fail ? { ok: true }
-        : { input: claimed(), ownUnsent: [leftover] } })
+        : { input: claimed() } })
     });
+    await recordPriorAppInput(leftover);
     (live.window as any).CLF_DOM.selectModelSettings = async () => {
       live!.document.querySelector('#prompt-textarea')!.textContent = leftover;
       return true;
@@ -3436,7 +3441,7 @@ describe('desktop input delivery and helper ownership', () => {
     const sent = vi.fn(); live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', sent);
     expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: chatA })).toEqual({ ok: false });
     expect(live.sent).toContainEqual(expect.objectContaining({ type: 'desktop_input', owner: 'input-owner', fail: true,
-      error: expect.stringContaining('already contains an unsent draft') }));
+      error: expect.stringContaining('unsent draft') }));
     expect(sent).not.toHaveBeenCalled();
     expect(attachment.isConnected).toBe(true);
   });
@@ -6596,7 +6601,7 @@ describe('the app-owned chronological stream', () => {
       ({ messageId, rawMessageId: messageId, stable: true, rawText, renderedHtml: '' }));
     section.setAttribute('data-clf-fiber-turn', '0');
     await replyFiber([{
-      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'Chat On Steroids Core', answered: true,
+      v: fiberVersion, index: 0, messageId: 'interim-native-X', tool: 'read', app: 'Chat Marks Core', answered: true,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId: 'interrupted-fold-page', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', messages,
       calls: [{ messageId: 'interim-native-X', requestId, tool: 'read', order: 0, answered: true }], activities: [],
@@ -7946,10 +7951,10 @@ describe('the app-owned chronological stream', () => {
     blocks[0]!.setAttribute('data-clf-fiber', '0');
     blocks[1]!.setAttribute('data-clf-fiber', '1');
     const rows = (secondAnswered: boolean) => [
-      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/Chat On Steroids Core/read_file',
-        app: 'Chat On Steroids Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
-      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/Chat On Steroids Core/exec_command',
-        app: 'Chat On Steroids Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+      { v: fiberVersion, index: 0, messageId: 'fiber-one', tool: 'read_file', path: '/Chat Marks Core/read_file',
+        app: 'Chat Marks Core', answered: true, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' },
+      { v: fiberVersion, index: 1, messageId: 'fiber-two', tool: 'exec_command', path: '/Chat Marks Core/exec_command',
+        app: 'Chat Marks Core', answered: secondAnswered, conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
     ];
     const turn = (secondAnswered: boolean) => ({
       turnId: 'page-live-call-gap',
@@ -7975,7 +7980,7 @@ describe('the app-owned chronological stream', () => {
   });
 
   it.each([
-    ['Chat On Steroids Plugins', true],
+    ['Chat Marks Plugins', true],
     ['Chat On Steroids Backup', false]
   ] as const)('suppresses only an answered exact supported connector block (%s)', async (app, hidden) => {
     live = await harness(undefined, { activity: () => ({ ok: true, data: {
@@ -8000,7 +8005,7 @@ describe('the app-owned chronological stream', () => {
 
   it.each([
     ['My tools', true, true],
-    ['Chat On Steroids Plugins', false, false]
+    ['Chat Marks Plugins', false, false]
   ] as const)('trusts fiber.js\'s own verdict for a connector row (%s, own %s)', async (app, own, hidden) => {
     // A connector renamed in ChatGPT is recognized by its app id in fiber.js (2026-10-11); a
     // same-named app that fiber.js proved foreign stays native.
@@ -8059,7 +8064,7 @@ describe('the app-owned chronological stream', () => {
     blocks.forEach((block, index) => block.setAttribute('data-clf-fiber', String(index)));
     const calls = ['read', secondTool].map((tool, index) => ({ messageId: `result-provider-${index}`, tool, order: index, requestId, answered: true }));
     await replyFiber(calls.map((call, index) => ({ v: fiberVersion, index, ...call, path: null,
-      app: 'Chat On Steroids Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
+      app: 'Chat Marks Core', resource: `/asdk_app_fixture/link_fixture/${call.tool}`,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' })), [{ turnId: 'result-only-page', calls }]);
     await live.hook.pullActivity(); live.hook.renderStreams();
     expect(overwriteRows(section, '[data-clf-call]')).toHaveLength(1);
@@ -9029,7 +9034,7 @@ describe('the app-owned chronological stream', () => {
     block.setAttribute('data-clf-fiber', '0');
     const bind = async (answered: boolean) => replyFiber([{
       v: fiberVersion, index: 0, messageId: 'fiber-moved-call', tool: 'read_file',
-      path: '/Chat On Steroids Core/read_file', app: 'Chat On Steroids Core', answered,
+      path: '/Chat Marks Core/read_file', app: 'Chat Marks Core', answered,
       conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     }], [{ turnId, calls: [{ messageId: 'fiber-moved-call', tool: 'read_file', order: 0,
       answered, requestId: 'wfr-app-stream' }] }]);
@@ -15922,7 +15927,7 @@ describe('the Compact & resume control', () => {
     expect(state({})).toMatchObject({ mode: 'idle', label: 'Compact', action: 'start' });
     expect(state({ disconnected: true })).toMatchObject({
       mode: 'off',
-      hint: 'Browser connection is disconnected in Chat On Steroids.',
+      hint: 'Browser connection is disconnected in Chat Marks.',
       action: 'none'
     });
     expect(state({ pressedAt: 900 })).toMatchObject({ mode: 'busy', label: 'Starting…', action: 'none' });
@@ -16250,14 +16255,13 @@ describe('the Compact & resume control', () => {
     expect(sends()).toBe(0);
     const compacts = live.sent.filter((message) => message.type === 'compact');
     expect(compacts[compacts.length - 1]).toMatchObject({ token: 'manual-occupied-editor', sourceLost: true,
-      sourceError: expect.stringContaining('A draft is already in ChatGPT') });
+      sourceError: expect.stringContaining('unsent draft') });
     expect(compacts.some(message => message.cancel)).toBe(false);
   });
 
-  it("replaces an earlier attempt's own unsent handoff request instead of refusing it as a user draft", async () => {
-    // Measured 2026-10-10: a cancelled attempt left "[[CLF-HANDOFF:<old>]]…" in the box, ChatGPT
-    // restored it on every load, and the next Compact & resume was refused as "a draft is already
-    // in ChatGPT".
+  it("preserves a marker-only handoff draft without fingerprint proof", async () => {
+    // A marker identifies the handoff format, not who owns the currently restored composer text.
+    // Keep it unless the exact app-authored text has a valid fingerprint.
     live = await harness(undefined, {
       activity: () => ({ ok: true, data: { entries: [], stream: [], nextSince: 0, pendingTools: 0, job: null } }),
       compact: (message) => ({
@@ -16274,17 +16278,15 @@ describe('the Compact & resume control', () => {
       })
     });
     live.hook.injectControl();
-    // The same instruction under the earlier attempt's marker; an edited one stays the person's
-    // draft ("preserves a stale COS handoff draft including user edits"). ChatGPT's editor keeps
-    // paragraphs as elements, so its text runs the marker straight into the instruction.
-    live.document.querySelector('#prompt-textarea')!.textContent = '[[CLF-HANDOFF:5WSsl9TgeKgVVLCILXp8cQ]]write the brief';
+    const priorDraft = '[[CLF-HANDOFF:5WSsl9TgeKgVVLCILXp8cQ]]write the brief';
+    live.document.querySelector('#prompt-textarea')!.textContent = priorDraft;
 
     await live.hook.startCompact();
 
     const compacts = live.sent.filter((message) => message.type === 'compact');
-    expect(compacts.some(message => typeof message.sourceError === 'string' && /A draft is already/.test(message.sourceError))).toBe(false);
-    expect(compacts.some(message => message.sourceDispatch === true)).toBe(true);
-    expect(composerText(live.document)).not.toContain('5WSsl9TgeKgVVLCILXp8cQ');
+    expect(compacts.some(message => typeof message.sourceError === 'string' && /unsent draft/.test(message.sourceError))).toBe(true);
+    expect(compacts.some(message => message.sourceDispatch === true)).toBe(false);
+    expect(composerText(live.document)).toBe(priorDraft);
   });
 
   it('durably retires an automatic ticket blocked by a persistent user draft without changing the draft', async () => {
@@ -16322,7 +16324,7 @@ describe('the Compact & resume control', () => {
     expect(compacts.some((message) => message.cancel === true)).toBe(false);
     expect(live.sent.some((message) => message.type === 'compact' && message.sourceAttempt === true)).toBe(false);
     expect(composerText(live.document)).toBe('draft that makes prompt insertion fail');
-    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('clear the message box');
+    expect(live.document.querySelector('.clf-pill-text')!.textContent).toContain('review it in ChatGPT');
   });
 
   it('keeps an automatic ticket recoverable when the composer itself is transiently missing', async () => {
@@ -17565,7 +17567,7 @@ describe('the fresh chat the app opened', () => {
     const statusHeld = new Promise((resolve) => {
       releaseStatus = () => resolve({ connected: true, paired: true, port: 8765, pending: 0 });
     });
-    const names = { core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' };
+    const names = { core: 'Chat Marks Core (Windows)', desktop: 'Chat Marks Desktop (Windows)', plugins: 'Chat Marks Plugins (Windows)' };
     let releaseRedeem: () => void = () => undefined;
     const redeemHeld = new Promise((resolve) => {
       releaseRedeem = () => resolve({
@@ -17593,12 +17595,12 @@ describe('the fresh chat the app opened', () => {
     adapter.send = (options: { mention?: unknown }) => { mentions.push(options.mention ?? null); return send({ ...options, mention: null }); };
     live.window.dispatchEvent(new live.window.MessageEvent('message', {
       source: live.window as unknown as Window, origin: 'https://chatgpt.com', data: { type: 'cos-core-mention', path: null, name: null,
-        candidates: [{ name: 'Chat On Steroids Core', path: 'app://asdk_app_mac1111' },
-          { name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
+        candidates: [{ name: 'Chat Marks Core', path: 'app://asdk_app_mac1111' },
+          { name: 'Chat Marks Core (Windows)', path: 'app://asdk_app_win2222' }], pluginList: true } }));
     releaseRedeem();
     await settle(200);
     await settle();
-    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'Chat On Steroids Core (Windows)' }]);
+    expect(mentions).toEqual([{ path: 'app://asdk_app_win2222', name: 'Chat Marks Core (Windows)' }]);
     releaseStatus();
     await settle();
   });
@@ -18160,7 +18162,7 @@ describe('the fresh chat the app opened', () => {
     await settle(600);
     expect(live.document.querySelector('[role="dialog"]')).toBeNull();
     expect(live.sent.filter(message => message.type === 'command_step').map(message => message.step)).toContain('sending');
-    expect(live.sent.filter(message => message.type === 'page_note')).toEqual([
+    expect(live.sent.filter(message => message.type === 'page_note' && message.note === 'announcement-closed')).toEqual([
       expect.objectContaining({ note: 'announcement-closed', heading: 'Premium seats just got better' })
     ]);
     // It pressed no button of the announcement: nothing was chosen.
@@ -19489,7 +19491,7 @@ describe('the fresh chat the app opened', () => {
     expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('');
   });
 
-  it.each([false, true])('overwrites a New Chat autosaved draft once and requires its worker receipt (received=%s)', async received => {
+  it.each([false, true])('preserves a New Chat user draft and does not ACK an unsent worker command (received=%s)', async received => {
     let sends = 0;
     live = await harness(
       'https://chatgpt.com/?clf=cmd-9',
@@ -19519,12 +19521,12 @@ describe('the fresh chat the app opened', () => {
       await settle(200);
     }
 
-    // The marked fresh tab belongs to this exact command, so ChatGPT's restored New Chat draft
-    // is stale page state rather than user work in an existing conversation. A second startup
-    // tick remains a no-op: replacing the draft is permission for one bootstrap, never two.
+    // The command owns the opening operation, but the visible draft has no proof that the app
+    // wrote it. Preserve the user's text and report failure so the unsafe command is retired.
     const acks = live.sent.filter((message) => message.type === 'ack');
-    expect(sends).toBe(1);
-    expect(acks.map((ack) => ack.status)).toEqual(received ? ['sent'] : []);
+    expect(sends).toBe(0);
+    expect(acks.map((message) => message.status)).toEqual(['failed']);
+    expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe('a draft the user was writing');
     expect(live.sent.filter((message) => message.type === 'redeem')).toHaveLength(1);
   });
 });
@@ -20911,7 +20913,7 @@ describe('one live isolated-world recorder per document', () => {
     live = await harness();
     await settle();
     const chat = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
-    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'Chat On Steroids Core' };
+    const sighting = { requestId: '11111111-2222-4333-8444-555555555555', appId: 'asdk_app_6ac261da', linkId: 'link_6ac26253', appName: 'Chat Marks Core' };
     const publish = (conversationId: string, sightings: unknown[]) => live!.window.dispatchEvent(new live!.window.MessageEvent('message', {
       source: live!.window as unknown as Window, origin: 'https://chatgpt.com',
       data: { type: 'cos-app-sighting', conversationId, sightings }
@@ -23168,7 +23170,7 @@ describe('the goal loop', () => {
    * and is sent on the same pull; the two-minute wait now only covers a composer that cannot be
    * written into at all.
    */
-  it('appends the reply after text already in the composer and sends it at once', async () => {
+  it('does not send a Goal reply over user text in the composer', async () => {
     let sends = () => 0;
     live = await harness(
       `https://chatgpt.com/c/${CHAT}`,
@@ -23186,11 +23188,11 @@ describe('the goal loop', () => {
 
     await live.hook.pullActivity();
     await settle();
-    expect(sends()).toBe(1);
-    // The accepted user message can race an activity pull carrying the same ready
-    // draft. Receipt replay is intentional; only the irreversible send is exactly once.
-    expect(acks(live).length).toBeGreaterThan(0);
-    expect(new Set(acks(live).map(message => `${message.conversationId}:${message.token}`)).size).toBe(1);
+    expect(sends()).toBe(0);
+    expect(composerText(live.document)).toBe('s');
+    // A generic composer draft is user-owned. The queued Goal reply must remain pending
+    // without an ACK until the page can safely send it.
+    expect(acks(live)).toHaveLength(0);
   });
 
   /**
@@ -23927,7 +23929,7 @@ describe('the goal loop', () => {
     expect(clicks).toBe(1);
   });
 
-  it('opens a New Chat on a goal, and writes its first message', async () => {
+  it('keeps a New Chat draft when opening a goal cannot prove app ownership', async () => {
     live = await harness('https://chatgpt.com/', {
       settings_get: () => ({
         ok: true,
@@ -23967,18 +23969,9 @@ describe('the goal loop', () => {
     const asked = live.sent.filter((message) => message.type === 'goal_open');
     expect(asked).toHaveLength(1);
     expect(asked[0]).toMatchObject({ text: 'rewrite the parser in rust' });
-    expect(composerText(live.document)).toBe('rewrite the parser in rust');
-    expect(sends()).toBe(1);
-
-    // And the goal is bound to the chat the moment ChatGPT names it, so the ordinary loop
-    // picks it up from the next turn onwards.
-    userTurn(live.document, 'accepted-goal-opening', 'rewrite the parser in rust', { sent: false });
-    live.window.history.replaceState({}, '', `/c/${CHAT}`);
-    live.hook.observe();
-    await settle();
-    const bound = live.sent.filter((message) => message.type === 'goal_objective');
-    expect(bound).toHaveLength(1);
-    expect(bound[0]).toMatchObject({ conversationId: CHAT, text: 'rewrite the parser in rust' });
+    expect(composerText(live.document)).toBe('autosaved stale New Chat draft');
+    expect(sends()).toBe(0);
+    expect(live.sent.filter((message) => message.type === 'goal_objective')).toEqual([]);
   });
 
   it('retries a rate-limited New Chat opening and sends the successful answer once', async () => {
@@ -24508,7 +24501,7 @@ describe('the goal loop', () => {
       expect(view.mode).toMatchObject({ value: '', note: 'waiting for the app', warn: false, disabled: true });
       expect(view.rows[0]).toMatchObject({ key: 'autoCompact', note: 'waiting for the app', disabled: true });
       expect(view.tip).toBe('Auto-compaction: waiting for the app\nGoal and Loop: waiting for the app');
-      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for Chat On Steroids to answer.' });
+      expect(view.objective).toMatchObject({ available: false, unavailable: 'Waiting for Chat Marks to answer.' });
       expect(JSON.stringify(view)).not.toMatch(/OpenRouter|API key/);
     });
 
@@ -25231,7 +25224,9 @@ describe('resume irreversible boundary audit', () => {
     let clicks = 0;
     live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
       redeem: () => ({ ok: true, command: { id: commandId, type: 'resume', text: `[[CLF-RESUME:${token}]] handoff`, agent: null } }),
-      compact: () => ({ ok: true, data: {} }), ack: () => ({ ok: true })
+      compact: message => message.destinationPreClick
+        ? { ok: true, data: { allowed: true } }
+        : { ok: true, data: {} }, ack: () => ({ ok: true })
     }, document => {
       document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
         clicks++;
@@ -25246,6 +25241,25 @@ describe('resume irreversible boundary audit', () => {
     userTurn(live.document, 'ambiguous-destination', 'provider response after the editor replacement', { sent: false });
     live.hook.observe(); await settle(200); await live.hook.flush();
     expect(emitted(live.sent, 'user_message')).toHaveLength(0);
+  });
+  it('does not click or ACK a resume when the destination pre-click fence refuses', async () => {
+    const commandId = 'cmd-resume-preclick-denied';
+    const token = '0123456789abcdef0123456789abcdef';
+    let clicks = 0;
+    live = await harness(`https://chatgpt.com/?clf=${commandId}`, {
+      redeem: () => ({ ok: true, command: { id: commandId, type: 'resume', text: `[[CLF-RESUME:${token}]] handoff`, agent: null } }),
+      compact: message => message.destinationAttempt ? { ok: true, data: { allowed: true } }
+        : message.destinationDispatch ? { ok: true, data: { armed: true } }
+          : message.destinationPreClick ? { ok: false, error: 'destination_send_preclick_denied' }
+            : { ok: true, data: {} },
+      ack: () => ({ ok: true })
+    }, document => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => { clicks++; });
+    });
+    await settle(200);
+    expect(live.sent.some(message => message.type === 'compact' && message.destinationPreClick)).toBe(true);
+    expect(clicks).toBe(0);
+    expect(live.sent.filter(message => message.type === 'ack' && message.status === 'sent')).toEqual([]);
   });
   it('does not ACK an unrelated route reached after submit cleared the fresh composer', async () => {
     const commandId = 'cmd-resume-route-after-send';
@@ -25884,7 +25898,7 @@ it.each([false, true])('opens the first turn of a prompt sent with an app mentio
     const node = live!.document.createElement('span');
     node.setAttribute('data-prompt-link-href', 'app://asdk_app_fixture');
     node.setAttribute('app-mention-path', 'app://asdk_app_fixture');
-    node.textContent = 'Chat On Steroids Core';
+    node.textContent = 'Chat Marks Core';
     parent.append(node);
   };
   if (chip) addChip(box);
