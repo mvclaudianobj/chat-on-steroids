@@ -23,6 +23,9 @@ const CHAT_MARKS_2_1_54: Release = {
 };
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.21': CHAT_MARKS_2_1_54,
+  '2.1.54.20': CHAT_MARKS_2_1_54,
+  '2.1.54.19': CHAT_MARKS_2_1_54,
   '2.1.54.18': CHAT_MARKS_2_1_54,
   '2.1.54.17': CHAT_MARKS_2_1_54,
   '2.1.54.16': CHAT_MARKS_2_1_54,

@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.21] — Wake the browser after queuing recovery batches
+
+- Unattributed activity recovery now wakes the extension after all eligible repairs in a deadline batch have been queued.
+
 ## [2.1.54.20] — Revoke stale browser claims after a slot move
 
 Recheck the durable slot and its move generation after a browser claims queued input and again immediately before returning its text. If the conversation moved meanwhile, release the unhanded claim back to the queue so only the newly owning browser can collect it.
