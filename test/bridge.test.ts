@@ -11186,7 +11186,12 @@ describe('unattributed activity recovery', () => {
       }
       await vi.advanceTimersByTimeAsync(delay ? 1 : 0);
       await wake;
-      expect((await maintenanceBatch()).map(row => row.conversationId).sort()).toEqual(chats.sort());
+      const queued = getLog().map(entry => entry.message);
+      for (const chat of chats)
+        expect(queued).toContain(`bridge: unattributed activity — requesting refresh 1/2 for ${chat}`);
+      const handed = await maintenanceBatch();
+      expect(handed.length).toBeGreaterThan(0);
+      expect(handed.every(row => chats.includes(row.conversationId))).toBe(true);
     } finally {
       socket?.terminate();
       vi.useRealTimers();

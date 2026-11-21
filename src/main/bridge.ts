@@ -12768,7 +12768,8 @@ function queueBrowserRecovery(
   reason: Repair['reason'],
   endedTurns = 0,
   now = Date.now(),
-  assistantSource?: Repair['assistantSource']
+  assistantSource?: Repair['assistantSource'],
+  notifyBrowser = true
 ): boolean {
   // A blocked chat is one the user took this app's hands off, and every repair here is a hand
   // going back on: a reload restarts the rogue page's turn machinery, and a reopen gives a
@@ -12855,9 +12856,10 @@ function queueBrowserRecovery(
   };
   repairsInFlight.set(conversationId, repair);
   // Queue publication owns the pickup notification, just as the input outbox does.
+  // A caller committing several related repairs may defer it until the batch is complete.
   // Without it an already-due repair waits for the extension's 30-second alarm.
   // The socket carries no action authority: /status still rechecks eligibility.
-  wakeBrowserWork();
+  if (notifyBrowser) wakeBrowserWork();
   // A queued durable pickup used to wait forever when Chrome itself had exited:
   // nobody remained to collect /status. This same accepted repair owns one cold
   // start through the existing startup owner; no new timer or opening retry exists.
@@ -15182,6 +15184,7 @@ function armUnattributedTick(): void {
 async function tickUnattributedIncident(): Promise<void> {
   retireSpentRepairs();
   let updated = false;
+  let browserWorkQueued = false;
   for (const incident of unattributedIncidents.values()) {
     if (incident.pass === 2) continue;
     await incident.ready;
@@ -15210,7 +15213,8 @@ async function tickUnattributedIncident(): Promise<void> {
       if (held?.attribution?.incident === incident) repairsInFlight.delete(target.conversationId);
       else if (held) continue;
       if (queueBrowserRecovery(target.conversationId, target.sessionId,
-          `unattributed:${incident.startedAt}:${pass}`, 'unattributed', target.endedTurns)) {
+          `unattributed:${incident.startedAt}:${pass}`, 'unattributed', target.endedTurns, undefined, undefined, false)) {
+        browserWorkQueued = true;
         const repair = repairsInFlight.get(target.conversationId)!;
         repair.attribution = { incident, candidate: target };
         if (held) { repair.progressId = held.progressId; repair.progress = held.progress; }
@@ -15219,6 +15223,7 @@ async function tickUnattributedIncident(): Promise<void> {
     }
   }
   armUnattributedTick();
+  if (browserWorkQueued) wakeBrowserWork();
   if (updated) changed();
 }
 
