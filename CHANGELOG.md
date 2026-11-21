@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.22] — Diagnose Slot 2 connection refusals safely
+
+- Dedicated slot listener logs now identify whether a rejected browser belongs to the requested slot and whether its proof is current, in the rebind grace window, or mismatched. Browser IDs and proofs remain private.
+
 ## [2.1.54.21] — Wake the browser after queuing recovery batches
 
 - Unattributed activity recovery now wakes the extension after all eligible repairs in a deadline batch have been queued.

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bindEmbeddedSlotBrowser, rebindEmbeddedSlotBrowser, successorEmbeddedBrowser,
-  clearEmbeddedSlotBrowser, embeddedSlotClaimProofMatches, nativeEmbeddedSlotBinding,
+  clearEmbeddedSlotBrowser, embeddedSlotClaimProofDiagnostic, embeddedSlotClaimProofMatches, nativeEmbeddedSlotBinding,
   nativeEmbeddedSlotClaimProof,
   resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
 import { nativeSlotRequestProof, observeNativeSlotRequest,
@@ -63,6 +63,8 @@ describe('main-owned slot provenance', () => {
       const current = nativeEmbeddedSlotClaimProof(2, browserA)!;
       expect(current).not.toBe(prior);
       expect(embeddedSlotClaimProofMatches(2, browserA, prior)).toBe(true);
+      expect(embeddedSlotClaimProofDiagnostic(2, browserA, prior))
+        .toEqual({ identityOwnerSlot: 2, proofMatch: 'grace' });
       expect(embeddedSlotClaimProofMatches(3, browserA, prior)).toBe(false);
 
       vi.advanceTimersByTime(2_001);
@@ -81,6 +83,25 @@ describe('main-owned slot provenance', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('classifies dedicated-listener refusals without exposing browser IDs or proofs', () => {
+    expect(bindEmbeddedSlotBrowser(1, browserA, true)).toBe(true);
+    expect(bindEmbeddedSlotBrowser(2, browserB, true)).toBe(true);
+    const proof1 = nativeEmbeddedSlotClaimProof(1, browserA)!;
+    const proof2 = nativeEmbeddedSlotClaimProof(2, browserB)!;
+    expect(embeddedSlotClaimProofDiagnostic(2, browserA, proof1))
+      .toEqual({ identityOwnerSlot: 1, proofMatch: 'mismatch' });
+    expect(embeddedSlotClaimProofDiagnostic(2, browserB, proof2))
+      .toEqual({ identityOwnerSlot: 2, proofMatch: 'current' });
+    expect(embeddedSlotClaimProofDiagnostic(2, browserB, proof1))
+      .toEqual({ identityOwnerSlot: 2, proofMatch: 'mismatch' });
+    expect(embeddedSlotClaimProofDiagnostic(2, 'cccccccccccccccc', proof2))
+      .toEqual({ identityOwnerSlot: 'unbound', proofMatch: 'mismatch' });
+    expect(JSON.stringify(embeddedSlotClaimProofDiagnostic(2, browserA, proof1)))
+      .not.toContain(browserA);
+    expect(JSON.stringify(embeddedSlotClaimProofDiagnostic(2, browserA, proof1)))
+      .not.toContain(proof1);
   });
 
   it('does not let the same provider request ID replay from a different slot, session or binding', () => {

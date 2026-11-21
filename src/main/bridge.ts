@@ -93,9 +93,9 @@ import { browserAllowedInSlot, getSlotRoutingConfig, owningSlot, slotRoutingRead
   installSlotRoutingBackend, resetSlotRoutingForTests } from './slot-routing.js';
 import type { ChatSlot } from '../shared/slots.js';
 import { mainText } from './main-texts.js';
-import { boundEmbeddedBrowser, embeddedBrowserBindingMatches, embeddedSlotClaimProofMatches,
+import { boundEmbeddedBrowser, embeddedBrowserBindingMatches, embeddedSlotClaimProofDiagnostic,
+  embeddedSlotClaimProofMatches, nativeEmbeddedSlotBinding,
   successorEmbeddedBrowser } from './cos-browser/slot-connection.js';
-import { nativeEmbeddedSlotBinding } from './cos-browser/slot-connection.js';
 import { observeNativeSlotRequest } from './slot-request-proof.js';
 import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 import { bridgePortSelection } from './bridge-ports.js';
@@ -4082,7 +4082,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   if (listenerSlot !== undefined && req.method !== 'OPTIONS') {
     const browser = browserOf(req);
     if (!browser || !embeddedSlotClaimProofMatches(listenerSlot, browser, req.headers['x-extension-slot-proof'])) {
-      logWarn(`bridge: dedicated slot listener refused method=${req.method ?? 'unknown'} route=${route} slot=${listenerSlot} browser-id=${browser ? 'present' : 'missing-or-invalid'} slot-proof=${typeof req.headers['x-extension-slot-proof'] === 'string' ? 'present' : 'missing'}`);
+      const proof = embeddedSlotClaimProofDiagnostic(listenerSlot, browser, req.headers['x-extension-slot-proof']);
+      logWarn(`bridge: dedicated slot listener refused method=${req.method ?? 'unknown'} route=${route} slot=${listenerSlot} identity-owner-slot=${proof.identityOwnerSlot} proof-match=${proof.proofMatch}`);
       return json(res, 403, { error: 'slot_port_proof_mismatch' }, originOf(req).origin);
     }
   }

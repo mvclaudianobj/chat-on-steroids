@@ -1,11 +1,11 @@
 appId: com.chatonsteroids.app
 productName: ChatMarks
 copyright: MIT licensed
-# Product revision 2.1.54.21; npm uses SemVer build metadata +21.
-buildVersion: 2.1.54.21
-buildNumber: '21'
+# Product revision 2.1.54.22; npm uses SemVer build metadata +22.
+buildVersion: 2.1.54.22
+buildNumber: '22'
 extraMetadata:
-  version: 2.1.54.21
+  version: 2.1.54.22
 
 directories:
   output: release

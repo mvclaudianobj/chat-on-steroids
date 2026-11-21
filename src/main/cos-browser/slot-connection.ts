@@ -112,15 +112,29 @@ export function nativeEmbeddedSlotClaimProof(slot: ChatSlot, browserId: string |
   return browserId && identities.get(slot) === browserId ? claimProofs.get(slot) ?? null : null;
 }
 
+/** Safe diagnostics for a dedicated listener refusal; never returns an ID or proof. */
+export function embeddedSlotClaimProofDiagnostic(slot: ChatSlot, browserId: string | null,
+  proof: unknown): { identityOwnerSlot: ChatSlot | 'unbound'; proofMatch: 'current' | 'grace' | 'mismatch' } {
+  const owner = browserId
+    ? [...identities].find(([, id]) => id === browserId)?.[0] ?? 'unbound'
+    : 'unbound';
+  if (owner !== slot || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof))
+    return { identityOwnerSlot: owner, proofMatch: 'mismatch' };
+  const current = claimProofs.get(slot);
+  if (current && timingSafeEqual(Buffer.from(current), Buffer.from(proof)))
+    return { identityOwnerSlot: owner, proofMatch: 'current' };
+  const previous = previousClaimProofs.get(slot);
+  if (previous?.browserId === browserId && previous.expiresAt > Date.now() &&
+      timingSafeEqual(Buffer.from(previous.proof), Buffer.from(proof)))
+    return { identityOwnerSlot: owner, proofMatch: 'grace' };
+  return { identityOwnerSlot: owner, proofMatch: 'mismatch' };
+}
+
 /** Public loopback traffic cannot register or rotate this proof, only present it. */
 export function embeddedSlotClaimProofMatches(slot: ChatSlot, browserId: string | null,
   proof: unknown): boolean {
-  const current = nativeEmbeddedSlotClaimProof(slot, browserId);
-  if (typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) return false;
-  if (current && timingSafeEqual(Buffer.from(current), Buffer.from(proof))) return true;
-  const previous = previousClaimProofs.get(slot);
-  return !!browserId && previous?.browserId === browserId && previous.expiresAt > Date.now() &&
-    timingSafeEqual(Buffer.from(previous.proof), Buffer.from(proof));
+  const diagnostic = embeddedSlotClaimProofDiagnostic(slot, browserId, proof);
+  return diagnostic.identityOwnerSlot === slot && diagnostic.proofMatch !== 'mismatch';
 }
 
 /** One native partition incarnation. Clearing/rebinding cannot resurrect its old authority. */
