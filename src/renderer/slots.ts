@@ -818,6 +818,12 @@ export function initSlots(api: SlotsApi, options: Options): {
     picker.value = detail?.ok && safeSlot(detail.slot) ? String(detail.slot) : '1';
     updatePickerHelp();
   });
+  document.addEventListener('slots:new-chat-consumed', event => {
+    const detail = (event as CustomEvent<{ slot?: number }>).detail;
+    if (!detail || typeof detail.slot !== 'number' || !safeSlot(detail.slot) || picker.value !== String(detail.slot)) return;
+    picker.value = '1';
+    updatePickerHelp();
+  });
   document.addEventListener('slots:move-result', event => {
     const detail = (event as CustomEvent<{ ok: boolean; error: string | null }>).detail;
     if (!detail?.ok) options.toast(detail?.error || t('Chat stayed in its original slot.'));

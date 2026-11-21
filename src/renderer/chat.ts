@@ -11330,6 +11330,11 @@ async function retryPlannedInput(entry: InputEntry): Promise<void> {
 function showAutoSkillReceipt(entry: Pick<InputEntry, 'autoSkills'>): void {
   if (entry.autoSkills?.length) toast(t('Auto-selected Skill: /{0}', [entry.autoSkills[0]!.id]));
 }
+
+function noteNewChatSlotConsumed(entry: Pick<InputEntry, 'openingSlot'>): void {
+  if (entry.openingSlot && entry.openingSlot !== 1)
+    document.dispatchEvent(new CustomEvent('slots:new-chat-consumed', { detail: { slot: entry.openingSlot } }));
+}
 /**
  * Stop for the turn and chat the window showed. What came of it is said only while that chat is still
  * the one in view: a reply that arrives after the person moved on belongs to the other chat (CodeRabbit on #2066).
@@ -11464,6 +11469,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
       if (retained) {
         pendingComposerInputs = [...pendingComposerInputs.filter(row => row.id !== id), retained];
         showAutoSkillReceipt(retained);
+        noteNewChatSlotConsumed(retained);
         await adoptAcceptedOpening(retained);
         return true;
       }
@@ -11485,6 +11491,7 @@ async function sendComposer(delivery?: 'finish' | 'auto' | 'after-turn', plan?: 
     inputQueueGeneration++;
     pendingComposerInputs = [...pendingComposerInputs.filter(row => row.id !== result.id), result];
     showAutoSkillReceipt(result);
+    noteNewChatSlotConsumed(result);
     if (sessionId === null && selectionGeneration === generation && pendingNewInput?.id === id && result.automation &&
         ($<HTMLSelectElement>('chatAutomation').value !== result.automation || openingLoopDelivery() !== result.loopAfterTurn))
       await run(api.setInputAutomation(result.id, $<HTMLSelectElement>('chatAutomation').value as InputAutomation, openingLoopDelivery()));

@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.25] — Honor the selected slot through new-chat send
+
+- Wait for the native slot confirmation before admitting the first message of a new project chat. A cancellation cannot silently send it through Slot 1, and the one-shot picker resets after the selected-slot opening is admitted.
+
 ## [2.1.54.24] — Align Goal timeout regression coverage
 
 - Update the browser-helper failure assertion to expect the 12-minute High-reasoning deadline shipped in .23. Preserve the existing API and lower-effort timeouts.

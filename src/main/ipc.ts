@@ -1433,8 +1433,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   });
   // A one-shot choice belongs to the exact CEO window that confirmed it.
   // Keep the CEO's slot authoritative through a refused send so a retry can
-  // never silently create the chat under Slot 1.
+  // never silently create the chat under Slot 1. A send racing the native
+  // confirmation waits for that decision instead of falling back to Slot 1.
   let selectedNewChatSlot: { slot: ChatSlot; window: BrowserWindow; claimedByInputId?: string } | null = null;
+  let pendingNewChatSlotChoice: { window: BrowserWindow; promise: Promise<boolean>; resolve: (confirmed: boolean) => void } | null = null;
   let newChatSlotChoiceVersion = 0;
   registerMarkspanelProtectedIpc('slots:chooseNewChat', async (event, payload: unknown) => {
     const window = event ? ownerFrame(event) : null;
@@ -1444,9 +1446,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // A cancelled later choice must not leave a previously authorized slot active.
     const choiceVersion = ++newChatSlotChoiceVersion;
     selectedNewChatSlot = null;
-    if (slot !== 1 && getConfig().ui.slots?.[slot]?.enabled !== true)
-      return { ok: false, error: 'Slot disabled' };
-    if (slot !== 1) {
+    const previousChoice = pendingNewChatSlotChoice;
+    pendingNewChatSlotChoice = null;
+    previousChoice?.resolve(false);
+    if (slot === 1) return { ok: true, data: { slot } };
+    let resolveChoice!: (confirmed: boolean) => void;
+    const choiceCompletion = new Promise<boolean>(resolve => { resolveChoice = resolve; });
+    const pendingChoice = { window, promise: choiceCompletion, resolve: resolveChoice };
+    pendingNewChatSlotChoice = pendingChoice;
+    let confirmed = false;
+    try {
+      if (getConfig().ui.slots?.[slot]?.enabled !== true)
+        return { ok: false, error: 'Slot disabled' };
       const decision = await dialog.showMessageBox(window, {
         type: 'question', title: mainText('Choose new chat slot (CEO)'),
         message: mainText('Use a separate browser slot for the next new chat?'),
@@ -1459,13 +1470,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if (decision.response !== 1 || ownerFrame(event) !== window ||
           choiceVersion !== newChatSlotChoiceVersion)
         return { ok: false, error: 'Cancelled' };
-    }
-    if (choiceVersion !== newChatSlotChoiceVersion)
-      return { ok: false, error: 'Slot choice superseded' };
-    if (slot !== 1) {
-      if (getConfiguredSlotBrowserConfig(slot as 2 | 3)?.browser === 'cos') {
+      if (choiceVersion !== newChatSlotChoiceVersion)
+        return { ok: false, error: 'Slot choice superseded' };
+      if (getConfiguredSlotBrowserConfig(slot)?.browser === 'cos') {
         try {
-          await openConfirmedSlotBrowser(slot as 2 | 3, () =>
+          await openConfirmedSlotBrowser(slot, () =>
             ownerFrame(event) === window && choiceVersion === newChatSlotChoiceVersion);
         } catch (error) {
           return { ok: false, error: error instanceof Error ? error.message : 'Selected slot browser could not be opened' };
@@ -1474,8 +1483,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if (ownerFrame(event) !== window || choiceVersion !== newChatSlotChoiceVersion)
         return { ok: false, error: 'Slot choice superseded' };
       selectedNewChatSlot = { slot, window };
+      confirmed = true;
+      return { ok: true, data: { slot } };
+    } finally {
+      if (pendingNewChatSlotChoice === pendingChoice) pendingNewChatSlotChoice = null;
+      pendingChoice.resolve(confirmed);
     }
-    return { ok: true, data: { slot } };
   });
   // Settings writes only from the isolated preload's trusted Save click.
   registerMarkspanelProtectedIpc(SLOTS_IPC.update, async (event, payload: unknown) => {
@@ -3918,6 +3931,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // an actual matching window frame can exercise the CEO-selected slot;
     // absent origin keeps the normal slot-1 opening instead of throwing.
     const sendingWindow = event ? ownerFrame(event) : null;
+    const pendingChoice = input.sessionId === null && sendingWindow &&
+      pendingNewChatSlotChoice?.window === sendingWindow ? pendingNewChatSlotChoice : null;
+    if (pendingChoice && !await pendingChoice.promise)
+      throw new Error('Cancelled');
+    if (pendingChoice && ownerFrame(event) !== sendingWindow)
+      throw new Error('Cancelled');
     const selected = input.sessionId === null && sendingWindow &&
       selectedNewChatSlot?.window === sendingWindow ? selectedNewChatSlot : null;
     const newChatSlot = selected?.slot ?? 1;
@@ -3939,6 +3958,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         selected.claimedByInputId = undefined;
       throw error;
     } finally {
+      if (selected && selected.claimedByInputId === input.id) selected.claimedByInputId = undefined;
       revokeOpeningSlotForNativeUi(input.id);
     }
   });

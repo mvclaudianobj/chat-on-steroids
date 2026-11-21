@@ -2973,19 +2973,42 @@ it('keeps the CEO-selected slot and project on a new-chat send from a project', 
   currentWindow = { isDestroyed: () => false, webContents: contents } as any;
   const event = { sender: contents, senderFrame: frame };
   try {
-    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
-    expect(await handlers.get('slots:chooseNewChat')!(event, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
     const { randomUUID } = await import('node:crypto');
     const id = randomUUID();
     const projectId = (await addProject(dir)).id;
-    const sent = await handlers.get('sessions:send')!(event, {
+    let confirm!: (result: { response: number }) => void;
+    vi.mocked(dialog.showMessageBox).mockImplementationOnce(() => new Promise(resolve => { confirm = resolve; }) as never);
+    const choosing = handlers.get('slots:chooseNewChat')!(event, { slot: 2 });
+    while (!confirm) await new Promise(resolve => setTimeout(resolve, 0));
+    let sendSettled = false;
+    const sending = (handlers.get('sessions:send')!(event, {
       id, sessionId: null, projectId, text: 'Project task on selected account', mode: 'auto',
       dueAt: Date.now(), model: null, reasoningEffort: null
-    });
+    }) as Promise<any>).finally(() => { sendSettled = true; });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sendSettled).toBe(false);
+    expect((await outbox.listInputs()).some(row => row.id === id)).toBe(false);
+    confirm({ response: 1 });
+    expect(await choosing).toMatchObject({ ok: true, data: { slot: 2 } });
+    const sent = await sending;
     expect(sent).toMatchObject({ ok: true, data: { id, openingSlot: 2, slot: 2, projectId } });
     expect((await outbox.listInputs()).find(row => row.id === id), JSON.stringify(sent)).toMatchObject({
       id, sessionId: id, projectId, openingSlot: 2
     });
+
+    const cancelledId = randomUUID();
+    let cancelConfirm!: (result: { response: number }) => void;
+    vi.mocked(dialog.showMessageBox).mockImplementationOnce(() => new Promise(resolve => { cancelConfirm = resolve; }) as never);
+    const cancelledChoice = handlers.get('slots:chooseNewChat')!(event, { slot: 2 });
+    while (!cancelConfirm) await new Promise(resolve => setTimeout(resolve, 0));
+    const cancelledSend = handlers.get('sessions:send')!(event, {
+      id: cancelledId, sessionId: null, projectId, text: 'Must not fall back to Slot 1', mode: 'auto',
+      dueAt: Date.now(), model: null, reasoningEffort: null
+    });
+    cancelConfirm({ response: 0 });
+    expect(await cancelledChoice).toMatchObject({ ok: false, error: 'Cancelled' });
+    expect(await cancelledSend).toMatchObject({ ok: false, error: 'Cancelled' });
+    expect((await outbox.listInputs()).some(row => row.id === cancelledId)).toBe(false);
   } finally {
     resetSlotRoutingForTests();
     await writeDurableNow('projects', []);

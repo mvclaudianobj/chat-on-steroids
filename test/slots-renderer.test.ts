@@ -677,6 +677,31 @@ describe('three-slot renderer controls', () => {
     expect(errors).toContain('Cancelled');
   });
 
+  it('resets a consumed one-shot slot while preserving a newer picker choice', async () => {
+    const { initSlots } = await import('../src/renderer/slots.js');
+    state.slots[2] = slot(2, true);
+    state.slots[3] = slot(3, true);
+    const view = initSlots(api as never, { toast: text => errors.push(text) });
+    await view.refresh();
+    const picker = document.getElementById('newChatSlot') as HTMLSelectElement;
+    picker.value = '2';
+    document.dispatchEvent(new dom.window.CustomEvent('slots:new-chat-result', {
+      detail: { ok: true, slot: 2 }
+    }));
+    expect(picker.value).toBe('2');
+
+    document.dispatchEvent(new dom.window.CustomEvent('slots:new-chat-consumed', {
+      detail: { slot: 2 }
+    }));
+    expect(picker.value).toBe('1');
+
+    picker.value = '3';
+    document.dispatchEvent(new dom.window.CustomEvent('slots:new-chat-consumed', {
+      detail: { slot: 2 }
+    }));
+    expect(picker.value).toBe('3');
+  });
+
   it('renders one Setup slot card at a time while keeping one-slot new-chat UI unchanged', async () => {
     const { initSlots } = await import('../src/renderer/slots.js');
     state.setup = { profiles: [{ id: 'default', name: 'Default', tunnelId: '',
