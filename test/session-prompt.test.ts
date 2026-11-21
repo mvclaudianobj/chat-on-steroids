@@ -163,6 +163,19 @@ it('reads only the linked folder, refreshes its contents, and leaves unfiled cha
   expect(await prepareSessionPrompt('Removed', { projectId: project.id })).toContain('Selected project directory: /work/project');
 });
 
+it('uses the opening project while its reserved session has not been materialized yet', async () => {
+  const projectPath = path.join(directory, 'resume-project');
+  await fs.mkdir(projectPath, { recursive: true });
+  const project = await addProject(projectPath);
+  await fs.writeFile(path.join(projectPath, 'AGENTS.md'), 'RESUME_PROJECT_RULE');
+  const scoped = await prepareSessionPrompt('COMPLETE_SAVED_BRIEF', {
+    sessionId: 'reserved-session-not-created', projectId: project.id, brainContext: true
+  });
+  expect(scoped).toContain('RESUME_PROJECT_RULE');
+  expect(scoped).toContain('Selected project directory: /work/resume-project');
+  expect(userPromptText(scoped)).toBe('COMPLETE_SAVED_BRIEF');
+});
+
 it('uses durable session ownership through resume and worker inheritance, never an unrelated selected project', async () => {
   await fs.mkdir(path.join(directory, 'one')); await fs.mkdir(path.join(directory, 'two'));
   const one = await addProject(path.join(directory, 'one')), two = await addProject(path.join(directory, 'two'));

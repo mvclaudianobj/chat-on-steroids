@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
+import { webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const source = readFileSync(new URL('../extension/chatgpt-dom.js', import.meta.url), 'utf8');
 interface DomApi {
   insertPrompt(text: string, mode?: boolean | 'append', failure?: (reason: string) => void): boolean;
-  enterProject(entry: { id: string; sourceConversationId: string }, current?: () => boolean,
+  enterProject(entry: { id: string; sourceConversationId: string; sessionId?: string }, current?: () => boolean,
     failure?: (reason: string) => void): Promise<boolean>;
   setConnectorApps(value: { core?: Array<{ appId: string; linkId: string | null; name: string | null }> } | null): boolean;
   composer(): HTMLElement | null;
@@ -27,6 +28,10 @@ interface DomApi {
   uploadImages(images: Array<{ name: string; dataUrl: string }>, current?: () => boolean, draft?: ReturnType<DomApi['captureComposerDraft']>, files?: File[]): Promise<boolean>;
   messages(): Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string | null }>;
   turns(): Array<{ id: string | null; role: string; node: HTMLElement; nodes: HTMLElement[] }>;
+  readAloudStatus(messageId: string, turnId?: string | null): Promise<string>;
+  stopReadAloud(messageId: string, turnId?: string | null): Promise<boolean>;
+  nativeReadAloudPlaybackState(messageId: string, turnId?: string | null): string;
+  rememberAppDraft(scope: string, text: string): Promise<boolean>;
   toolBlocks(turn: ReturnType<DomApi['turns']>[number]): HTMLElement[];
   hideActivity(turn: ReturnType<DomApi['turns']>[number], covered: HTMLElement[]): void;
   sidebarListsProject(id: string): boolean | null;
@@ -47,6 +52,20 @@ beforeEach(() => {
   button = document.querySelector('[data-testid="send-button"]')!;
 });
 afterEach(() => { dom.window.close(); vi.useRealTimers(); });
+async function rememberProjectDraft(scope: string, text: string, projectUrl: string): Promise<void> {
+  const prior = dom.window.location.href;
+  Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+  dom.reconfigure({ url: projectUrl });
+  expect(await api.rememberAppDraft(scope, text)).toBe(true);
+  dom.reconfigure({ url: prior });
+}
+async function rememberConversationDraft(scope: string, text: string, conversationId: string): Promise<void> {
+  const prior = dom.window.location.href;
+  Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+  dom.reconfigure({ url: `https://chatgpt.com/c/${conversationId}` });
+  expect(await api.rememberAppDraft(scope, text)).toBe(true);
+  dom.reconfigure({ url: prior });
+}
 function user(text: string) {
   const section = document.createElement('section');
   section.setAttribute('data-testid', 'conversation-turn-1');
@@ -228,7 +247,8 @@ describe('a workspace page kept mounted behind the current one', () => {
 });
 
 describe('native Project entry readiness', () => {
-  const entry = { id: 'g-p-11111111222233334444555555555555', sourceConversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' };
+  const entry = { id: 'g-p-11111111222233334444555555555555', sourceConversationId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    sessionId: '11111111-2222-4333-8444-555555555555' };
   const projectUrl = `https://chatgpt.com/g/${entry.id}-example/project`;
   function sourceLink(markup = `<a href="${projectUrl}"><span data-testid="project-folder-icon"></span>Project</a>`) {
     dom.reconfigure({ url: `https://chatgpt.com/c/${entry.sourceConversationId}` });
@@ -422,7 +442,7 @@ describe('native Project entry readiness', () => {
     box.textContent = '';
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(clicks).toBe(1);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-route');
@@ -460,7 +480,7 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(false);
     expect(clicks).toBe(3);
     expect(failure).toHaveBeenCalledWith(expect.stringMatching(/^transition-timeout:last=source-route/));
@@ -476,9 +496,9 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(false);
-    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=no-editor:clears=0:chips=0');
+    expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:missing');
   });
 
   // #2068: within one tab ChatGPT keeps the Project home's text after it was sent, so the next resume
@@ -508,7 +528,11 @@ describe('native Project entry readiness', () => {
     const link = sourceLink();
     box.textContent = '';
     // The previous resume, typed and sent from this page.
-    if (kind !== 'foreign') { expect(api.insertPrompt(brief, true)).toBe(true); box.textContent = ''; }
+    if (kind !== 'foreign') {
+      expect(api.insertPrompt(brief, true)).toBe(true);
+      await rememberProjectDraft('ticket:pTYR0VjLJ5Xtz2FHFqajqA', brief, projectUrl);
+      box.textContent = '';
+    }
     // A hard line break inside one paragraph: ChatGPT stores it as a backslash before the line feed.
     const left = kind === 'escaped' ? brief.replace(']]\n\n', ']]\\\n') : kind === 'edited' ? `${brief}\n\nAlso check the SMTP port.`
       : kind === 'person' ? 'Remember to ask about the SMTP port' : brief;
@@ -519,12 +543,12 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else {
       // What kept it is said in the reason (#2159): a person's words and a brief this page never typed are not the same thing.
-      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind === 'person' ? 'other' : 'brief-foreign'}:clears=0:chips=0`);
+      expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -557,19 +581,34 @@ describe('native Project entry readiness', () => {
     const link = sourceLink();
     box.textContent = '';
     // The first message, typed and sent from this page; ChatGPT keeps its text on the Project home.
-    if (kind === 'own') { expect(api.insertPrompt(typed, true)).toBe(true); box.textContent = ''; }
+    if (kind === 'own') {
+      expect(api.insertPrompt(typed, true)).toBe(true);
+      await rememberProjectDraft('session:11111111-2222-4333-8444-555555555555', typed, projectUrl);
+      box.textContent = '';
+    }
+    api.setConnectorApps({ core: [{ appId: 'asdk_app_6ac261da79588191af4e6096fadeeee2', linkId: null, name: 'Handoff Helper' }] });
     link.addEventListener('click', event => {
       event.preventDefault();
       dom.reconfigure({ url: projectUrl });
-      box.replaceChildren(...(typed + suffix).split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+      const paragraphs = (kind === 'own' && suffix === ' Chat On Steroids Core' ? typed : typed + suffix)
+        .split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; });
+      if (kind === 'own' && suffix === ' Chat On Steroids Core') {
+        const chip = document.createElement('span');
+        chip.setAttribute('app-mention-path', 'app://asdk_app_6ac261da79588191af4e6096fadeeee2');
+        chip.setAttribute('data-prompt-link-href', 'app://asdk_app_6ac261da79588191af4e6096fadeeee2');
+        chip.setAttribute('contenteditable', 'false');
+        chip.innerHTML = '<span class="Label">Handoff Helper</span>';
+        paragraphs.at(-1)!.append(document.createTextNode(' '), chip);
+      }
+      box.replaceChildren(...paragraphs);
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else {
-      expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=context-foreign:clears=0:chips=0');
+      expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -598,38 +637,42 @@ describe('native Project entry readiness', () => {
     };
     box.textContent = '';
     expect(api.insertPrompt(brief, true)).toBe(true);
+    await rememberProjectDraft('session:11111111-2222-4333-8444-555555555555', brief, projectUrl);
     box.textContent = '';
     // The page reloads: its memory of what it typed is gone, the stored fingerprint is not.
     dom.window.eval(source);
     api = (dom.window as unknown as { CLF_DOM: DomApi }).CLF_DOM;
     const put = () => box.replaceChildren(...brief.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
     const link = sourceLink();
+    let restored = 0;
     link.addEventListener('click', event => {
       event.preventDefault();
       dom.reconfigure({ url: projectUrl });
       put();
       // The source chat's turns are still on the page for a moment, and ChatGPT puts the draft back meanwhile.
       user('Earlier turn');
-      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') put(); }, 400 * index);
-      setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 400 * (restores + 1));
+      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') { put(); restored++; } }, 1_000 * index);
+      setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 1_000 * (restores + 1));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
-    expect(await entered).toBe(cleared);
+    await vi.advanceTimersByTimeAsync(30_001);
+    const result = await entered;
+    expect(result).toBe(cleared);
+    if (restores === 4) expect(restored).toBe(3);
     // The app knows this brief and still gave up: the reason says it was the limit on clears, not the recognition.
-    if (!cleared) expect(failure).toHaveBeenCalledWith('transition-timeout:last=composer-not-ready:draft=brief-own:clears=3:chips=0');
+    if (!cleared) expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
   });
 
   // #2159 (2.1.53, the reporter's Project home): the draft ChatGPT keeps ends with the connector mention as a chip that
   // names the app as it is called now. An app renamed in ChatGPT shows under a name the app does not list, but the
   // chip carries the app's id, and the app proved that id is its own. Another app's chip is not.
   it.each([
-    ['this installation\'s own app, renamed in ChatGPT', 'asdk_app_6ac261da79588191af4e6096fadeeee2', '', true, 'brief-own', 1],
-    ['an app that is not this installation\'s', 'asdk_app_00000000000000000000000000000000', '', false, 'brief-foreign', 1],
+    ['this installation\'s own app, renamed in ChatGPT', 'asdk_app_6ac261da79588191af4e6096fadeeee2', '', true],
+    ['an app that is not this installation\'s', 'asdk_app_00000000000000000000000000000000', '', false],
     // CodeRabbit on #2185: the foreign chip's label would pass for a connector name once the own chip is gone.
-    ['this installation\'s own app, renamed, and then another app named like a connector', 'asdk_app_6ac261da79588191af4e6096fadeeee2', 'Chat On Steroids Core', false, 'brief-foreign', 2]
-  ] as const)('on the Project home, clears a brief that ends with the mention chip of %s only when its id is the app\'s own', async (_name, chipId, foreignLabel, cleared, kind, chips) => {
+    ['this installation\'s own app, renamed, and then another app named like a connector', 'asdk_app_6ac261da79588191af4e6096fadeeee2', 'Chat On Steroids Core', false]
+  ] as const)('on the Project home, clears a brief that ends with the mention chip of %s only when its id is the app\'s own', async (_name, chipId, foreignLabel, cleared) => {
     const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
     const brief = resumeBootstrapText('# TASK — the original goal\n\nShip the mail service.', 'pTYR0VjLJ5Xtz2FHFqajqA');
     document.execCommand = (command: string, _ui?: boolean, value?: string) => {
@@ -648,6 +691,7 @@ describe('native Project entry readiness', () => {
     const link = sourceLink();
     box.textContent = '';
     expect(api.insertPrompt(brief, true)).toBe(true);
+    await rememberProjectDraft('session:11111111-2222-4333-8444-555555555555', brief, projectUrl);
     box.textContent = '';
     link.addEventListener('click', event => {
       event.preventDefault();
@@ -656,8 +700,9 @@ describe('native Project entry readiness', () => {
       const chip = document.createElement('span');
       chip.setAttribute('app-mention-path', `app://${chipId}`);
       chip.setAttribute('data-prompt-link-href', `app://${chipId}`);
+      chip.setAttribute('contenteditable', 'false');
       chip.innerHTML = '<span class="Label">Handoff Helper</span>';
-      paragraphs.at(-1)!.append(chip);
+      paragraphs.at(-1)!.append(document.createTextNode(' '), chip);
       if (foreignLabel) {
         const foreign = document.createElement('span');
         foreign.setAttribute('app-mention-path', 'app://asdk_app_00000000000000000000000000000000');
@@ -669,11 +714,11 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(cleared);
     if (cleared) expect(box.textContent).toBe('');
     else {
-      expect(failure).toHaveBeenCalledWith(`transition-timeout:last=composer-not-ready:draft=${kind}:clears=0:chips=${chips}`);
+      expect(failure).toHaveBeenCalledWith('composer-has-foreign-text');
       expect(box.textContent?.length).toBeGreaterThan(0);
     }
   });
@@ -688,7 +733,7 @@ describe('native Project entry readiness', () => {
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);
-    await vi.advanceTimersByTimeAsync(12_500);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(await entered).toBe(false);
     expect(failure).toHaveBeenCalledWith('transition-timeout:last=source-turns-remain');
   });
@@ -714,8 +759,10 @@ describe('native Project entry readiness', () => {
     const put = (text: string) => box.replaceChildren(...text.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
     box.textContent = '';
     expect(api.insertPrompt(brief, true)).toBe(true);
+    await rememberProjectDraft('ticket:pTYR0VjLJ5Xtz2FHFqajqA', brief, projectUrl);
     box.textContent = '';
     expect(api.insertPrompt(request, true)).toBe(true);
+    await rememberConversationDraft('session:11111111-2222-4333-8444-555555555555', request, entry.sourceConversationId);
     put(request);
     const link = sourceLink();
     // The Project link is not on the page yet, so the entry keeps waiting in the source chat while ChatGPT puts the
@@ -731,7 +778,7 @@ describe('native Project entry readiness', () => {
       put(brief);
     });
     const failure = vi.fn();
-    const entered = api.enterProject(entry, undefined, failure);
+    const entered = api.enterProject({ ...entry, sessionId: '11111111-2222-4333-8444-555555555555' }, undefined, failure);
     await vi.advanceTimersByTimeAsync(61_000);
     clearInterval(restore);
     const result = await entered;
@@ -767,6 +814,8 @@ describe('native Project entry readiness', () => {
     if (kind !== 'foreign') expect(api.insertPrompt(typed, true)).toBe(true);
     const left = kind === 'edited' ? `${typed}\n\nAlso list the open pull requests.` : typed;
     box.replaceChildren(...left.split(/\n\n/).map(part => { const p = document.createElement('p'); p.textContent = part; return p; }));
+    Object.defineProperty(dom.window.crypto, 'subtle', { configurable: true, value: webcrypto.subtle });
+    if (kind === 'own') expect(await api.rememberAppDraft('session:11111111-2222-4333-8444-555555555555', typed)).toBe(true);
     let clicks = 0;
     link.addEventListener('click', event => {
       event.preventDefault(); clicks++;
@@ -2198,5 +2247,81 @@ describe('whether ChatGPT\'s sidebar lists a Project (#1759)', () => {
   ])('cannot tell when %s', (_name, build) => {
     build();
     expect(api.sidebarListsProject(ours)).toBeNull();
+  });
+});
+
+describe('ChatGPT native Read aloud controls', () => {
+  const message = () => {
+    const owner = document.createElement('div');
+    owner.setAttribute('data-message-id', 'assistant-answer');
+    owner.setAttribute('data-message-author-role', 'assistant');
+    document.body.append(owner);
+    return owner;
+  };
+
+  it('confirms playback only after the exact message exposes Stop', async () => {
+    const owner = message();
+    const read = document.createElement('button');
+    read.dataset.testid = 'read-aloud-button';
+    read.addEventListener('click', () => {
+      const stop = document.createElement('button');
+      stop.dataset.testid = 'stop-reading-button';
+      owner.replaceChild(stop, read);
+    });
+    owner.append(read);
+
+    const result = api.readAloudStatus('assistant-answer');
+    await vi.advanceTimersByTimeAsync(100);
+
+    await expect(result).resolves.toBe('played');
+    expect(api.nativeReadAloudPlaybackState('assistant-answer')).toBe('playing');
+  });
+
+  it('does not treat a successful click as playback when the UI never enters the playing state', async () => {
+    vi.useRealTimers();
+    const owner = message();
+    const read = document.createElement('button');
+    read.dataset.testid = 'read-aloud-button';
+    owner.append(read);
+
+    await expect(api.readAloudStatus('assistant-answer')).resolves.toBe('unavailable');
+    expect(api.nativeReadAloudPlaybackState('assistant-answer')).toBe('unknown');
+  });
+
+  it('refuses Pause as a substitute for Stop', async () => {
+    const owner = message();
+    const pause = document.createElement('button');
+    pause.setAttribute('aria-label', 'Pause reading');
+    owner.append(pause);
+
+    await expect(api.stopReadAloud('assistant-answer')).resolves.toBe(false);
+    expect(api.nativeReadAloudPlaybackState('assistant-answer')).toBe('unknown');
+  });
+
+  it('reports Stop only after the exact message leaves its playing state', async () => {
+    vi.useFakeTimers();
+    const owner = message();
+    const stop = document.createElement('button');
+    stop.dataset.testid = 'stop-reading-button';
+    stop.addEventListener('click', () => setTimeout(() => stop.remove(), 150));
+    owner.append(stop);
+
+    const pending = api.stopReadAloud('assistant-answer');
+    await vi.advanceTimersByTimeAsync(200);
+    await expect(pending).resolves.toBe(true);
+    expect(api.nativeReadAloudPlaybackState('assistant-answer')).toBe('unknown');
+  });
+
+  it('keeps native Stop unconfirmed when the playback control remains after clicking', async () => {
+    vi.useFakeTimers();
+    const owner = message();
+    const stop = document.createElement('button');
+    stop.dataset.testid = 'stop-reading-button';
+    owner.append(stop);
+
+    const pending = api.stopReadAloud('assistant-answer');
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(pending).resolves.toBe(false);
+    expect(api.nativeReadAloudPlaybackState('assistant-answer')).toBe('playing');
   });
 });

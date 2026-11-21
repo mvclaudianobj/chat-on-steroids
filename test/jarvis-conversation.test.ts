@@ -12,7 +12,7 @@ const skeleton = `<!doctype html><html><body>
   <input id="jarvisEnabled" type="checkbox"><input id="jarvisConsent" type="checkbox">
   <select id="jarvisKey"><option value="F8">F8</option></select>
   <input id="jarvisLanguage"><input id="jarvisTts" type="checkbox">
-  <select id="jarvisTtsEngine"><option value="auto">Auto</option><option value="local">Local</option><option value="provider">Provider</option></select>
+  <select id="jarvisTtsEngine"><option value="auto">Auto</option><option value="local">Local</option><option value="provider">Provider</option><option value="chatgpt-native">ChatGPT native</option></select>
   <select id="jarvisLocalModel"><option value="base">Base</option><option value="small">Small</option></select><button id="jarvisLocalInstall"></button><p id="jarvisLocalStatus"></p>
   <select id="jarvisEngine"><option value="auto">auto</option><option value="cliproxy">CLIProxy</option></select>
   <select id="jarvisVoice"><option value="">System default</option></select>
@@ -29,7 +29,6 @@ const skeleton = `<!doctype html><html><body>
   <p id="jarvisActiveChat" role="status"></p><p id="jarvisReadiness" role="status"></p>
   <span id="jarvisModelInfo"></span><button id="jarvisGoToChat"></button><button id="jarvisSetupChat" hidden></button>
   <button id="jarvisTalk" hidden type="button" aria-pressed="false"></button><span id="jarvisStatus" hidden></span>
-  <button id="jarvisPauseSpeech" hidden type="button" aria-pressed="false"></button>
   <button id="jarvisRefreshAudio" type="button"></button>
   <button id="jarvisCreateCliProxyChat" hidden type="button"></button><button id="jarvisReturnChat" hidden type="button"></button>
   </body></html>`;
@@ -41,13 +40,14 @@ async function fixture(options: { tts?: boolean; continuous?: boolean; providerT
   selected?: { id: string; conversationId: string | null; engine?: string } | null; consent?: boolean; noAudioEngines?: boolean;
   g4f?: boolean; createFailure?: boolean; enabled?: boolean; noProvider?: boolean; providerUnavailable?: boolean; microphoneDenied?: boolean;
   deferredProviderStatus?: boolean; pagedSession?: boolean; noSystemVoices?: boolean; lateSlotOnly?: boolean;
-  pendingAudioPlay?: boolean; pauseAbortsAudioPlay?: boolean; audioPlayFailure?: 'AbortError' | 'NotAllowedError';
+  audioPlayFailure?: 'AbortError' | 'NotAllowedError';
   google?: boolean; language?: string; sttEngine?: 'auto' | 'local'; localStt?: boolean; localFails?: boolean;
-  routingMode?: 'off' | 'gemini-first' | 'g4f-first'; ttsEngine?: 'auto' | 'local' | 'provider'; localTts?: boolean;
+  routingMode?: 'off' | 'gemini-first' | 'g4f-first'; ttsEngine?: 'auto' | 'local' | 'provider' | 'chatgpt-native'; localTts?: boolean;
+  nativeOutcome?: string; nativeStatusOutcome?: string; nativeSpeakPending?: boolean;
   initialEvents?: unknown[]; initialTurns?: Record<string, { origin: number; time: number; questionId: string }> } = {}) {
   page = new JSDOM(skeleton, { url: 'https://local.test/' });
   const window = page.window;
-  window.localStorage.setItem('chat-marks.jarvis.settings.v1', JSON.stringify({ enabled: options.enabled !== false, engine: options.sttEngine ?? 'auto', ttsEngine: options.ttsEngine ?? 'auto', tts: options.tts ?? true, continuous: options.continuous ?? false, earcons: false,
+  window.localStorage.setItem('chat-marks.jarvis.settings.v1', JSON.stringify({ enabled: options.enabled !== false, engine: options.sttEngine ?? 'auto', ttsEngine: options.ttsEngine ?? 'provider', tts: options.tts ?? true, continuous: options.continuous ?? false, earcons: false,
     language: options.language ?? '', provider: options.noProvider ? { ...voice, baseUrl: '' }
       : options.google ? { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', sttMode: 'transcriptions', sttModel: 'gemini-3.5-transcribe', ttsModel: 'gemini-3.8-flash-tts', voice: 'Charon' }
       : options.g4f ? { baseUrl: 'https://g4f.space/v1', sttMode: 'chat-audio', sttModel: 'srv_synthetic:gemini', ttsModel: 'gpt-4o-mini-tts', voice: 'alloy' } : voice,
@@ -78,36 +78,22 @@ async function fixture(options: { tts?: boolean; continuous?: boolean; providerT
     stop() { this.state = 'inactive'; this.ondataavailable?.({ data: new Blob(['synthetic audio'], { type: 'audio/webm' }) }); this.onstop?.(); }
   }
   vi.stubGlobal('MediaRecorder', Recorder);
-  const players: { src: string; paused: boolean; finish: () => void; playAttempts: number; resolvePending: () => void }[] = [];
+  const players: { src: string; paused: boolean; finish: () => void; playAttempts: number }[] = [];
   const revokedUrls: string[] = [];
   class FakeAudio {
     onended: (() => void) | null = null;
     onerror: (() => void) | null = null;
     paused = true;
     playAttempts = 0;
-    private pending: { resolve: () => void; reject: (error: Error) => void } | null = null;
     constructor(readonly src: string) { players.push(this); }
     finish() { this.paused = true; this.onended?.(); }
-    resolvePending() {
-      const pending = this.pending; this.pending = null;
-      if (pending) { this.paused = false; pending.resolve(); }
-    }
     play(): Promise<void> {
       this.playAttempts++;
       if (options.audioPlayFailure) return Promise.reject(Object.assign(new Error('Synthetic audio playback failure'), { name: options.audioPlayFailure }));
-      if (options.pendingAudioPlay && this.playAttempts === 1) {
-        return new Promise<void>((resolve, reject) => { this.pending = { resolve, reject }; });
-      }
       this.paused = false;
       return Promise.resolve();
     }
-    pause() {
-      this.paused = true;
-      if (options.pauseAbortsAudioPlay && this.pending) {
-        const pending = this.pending; this.pending = null;
-        pending.reject(Object.assign(new Error('play() interrupted by pause()'), { name: 'AbortError' }));
-      }
-    }
+    pause() { this.paused = true; }
   }
   vi.stubGlobal('Audio', FakeAudio);
   let urls = 0;
@@ -122,6 +108,13 @@ async function fixture(options: { tts?: boolean; continuous?: boolean; providerT
   const speak = vi.fn(async (_voice: unknown, text: string, _routing?: unknown, _groupId?: string): Promise<{ ok: true; data: { mime: string; bytes: Uint8Array } } | { ok: false; error: string }> => ({ ok: true, data: { mime: 'audio/mpeg', bytes: new TextEncoder().encode(text) } }));
   const localSpeak = vi.fn(async (text: string): Promise<{ ok: true; data: { mime: string; bytes: Uint8Array } } | { ok: false; error: string }> => ({ ok: true, data: { mime: 'audio/wav', bytes: new TextEncoder().encode(text) } }));
   const speakCancel = vi.fn(async () => ({ ok: true as const, data: null }));
+  let finishNativeSpeak: (outcome: string) => void = () => undefined;
+  const nativeSpeak = vi.fn((): Promise<{ ok: true; data: { outcome: string } }> => options.nativeSpeakPending
+    ? new Promise(resolve => { finishNativeSpeak = outcome => resolve({ ok: true, data: { outcome } }); })
+    : Promise.resolve(options.nativeOutcome === 'absent' || options.nativeOutcome === 'unavailable' || options.nativeOutcome === 'refused'
+      ? ({ ok: true as const, data: { outcome: options.nativeOutcome } }) : ({ ok: true as const, data: { outcome: 'played' } })));
+  const nativeStop = vi.fn(async () => ({ ok: true as const, data: { outcome: 'stopped' } }));
+  const nativeStatus = vi.fn(async () => ({ ok: true as const, data: { outcome: options.nativeStatusOutcome ?? 'playing' } }));
   const trace = vi.fn(async (_entry: unknown) => ({ ok: true as const, data: null }));
   const routeStatus = vi.fn(async () => ({ ok: true as const, data: { g4f1: true, g4f2: false, error: null } }));
   const setKey = vi.fn(async () => ({ ok: true as const, data: true }));
@@ -144,6 +137,7 @@ async function fixture(options: { tts?: boolean; continuous?: boolean; providerT
       : options.providerUnavailable ? { ok: false as const, error: 'Vault unreadable' } : ({ ok: true as const, data: { models: [], stt: ['whisper-1'], tts: ['gpt-4o-mini-tts'], primary: !options.lateSlotOnly, fallback: !options.lateSlotOnly,
         fallback2: !!options.lateSlotOnly, fallback3: false, ffmpeg: true, error: options.lateSlotOnly ? 'earlier key slots unavailable' : null } }),
     jarvisLocalSpeak: localSpeak, jarvisTranscribe: transcribe, jarvisSpeak: speak, jarvisSpeakCancel: speakCancel, jarvisTrace: trace,
+    jarvisNativeSpeak: nativeSpeak, jarvisNativeStop: nativeStop, jarvisNativePlaybackStatus: nativeStatus,
     jarvisVoiceRouteStatus: routeStatus, jarvisVoiceSetKey: setKey,
     jarvisCancel: async () => ({ ok: true as const, data: null }),
     startDictation: vi.fn(), stopDictation: vi.fn(async () => ({ ok: true, data: undefined })), apiChatSend: send, sendInput,
@@ -201,7 +195,7 @@ async function fixture(options: { tts?: boolean; continuous?: boolean; providerT
   };
   const rejectProviderCheck = async (index: number) => { statusRejectors[index]?.(new Error('old provider unavailable')); await flush(); };
   return { element, hold, release, flush, stream, nativeEvents, switchTo, finishProviderCheck, rejectProviderCheck, statusResolvers,
-    transcribe, speak, localSpeak, speakCancel, trace, routeStatus, setKey, send, sendInput, players, revokedUrls, getUserMedia, tracks, createCliProxyChat, selectChat, openSettings, openChat, localInstall: api.jarvisLocalInstall };
+    transcribe, speak, localSpeak, speakCancel, nativeSpeak, finishNativeSpeak, nativeStop, nativeStatus, trace, routeStatus, setKey, send, sendInput, players, revokedUrls, getUserMedia, tracks, createCliProxyChat, selectChat, openSettings, openChat, localInstall: api.jarvisLocalInstall };
 }
 
 describe('Jarvis local settings', () => {
@@ -288,13 +282,13 @@ describe('Jarvis local settings', () => {
     expect(gates.at(-1)).toMatchObject({ reason: 'local', localSpeaks: true });
   });
   it('keeps the provider voice in Auto and falls back to Piper only without one', async () => {
-    const withProvider = await fixture({ localTts: true });
+    const withProvider = await fixture({ ttsEngine: 'auto', localTts: true });
     withProvider.hold(); await withProvider.flush(); withProvider.release(); await withProvider.flush();
     await withProvider.stream('Resposta pelo provedor.', true, true);
     await vi.waitFor(() => expect(withProvider.speak).toHaveBeenCalled());
     expect(withProvider.localSpeak).not.toHaveBeenCalled();
     page?.window.close();
-    const offline = await fixture({ localTts: true, noProvider: true, localStt: true });
+    const offline = await fixture({ ttsEngine: 'auto', localTts: true, noProvider: true, localStt: true });
     offline.hold(); await offline.flush(); offline.release(); await offline.flush();
     await offline.stream('Resposta offline pelo Piper.', true, true);
     await vi.waitFor(() => expect(offline.localSpeak).toHaveBeenCalled());
@@ -622,6 +616,102 @@ describe('Jarvis automatic voice for typed ChatGPT messages', () => {
     await f.nativeEvents([question('fourth', 13), answer('a4', 'fourth-turn', 'Nunca falar desligado.', 14), completed('fourth-turn', 15)], turns('fourth', 'fourth-turn', 14));
     expect(f.speak).toHaveBeenCalledTimes(3);
   });
+
+  it('uses ChatGPT native speech for a completed answer and returns to idle when native playback finishes', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const f = await fixture({ selected: chatA, ttsEngine: 'chatgpt-native', localTts: true, nativeStatusOutcome: 'finished' });
+    const q = question('native-q', 1);
+    const link = turns('native-q', 'native-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('native-answer', 'native-turn', 'Resposta para leitura nativa.', 3), completed('native-turn', 4)], link);
+    expect(f.nativeSpeak).toHaveBeenCalledWith(chatA.id, chatA.conversationId, 'native-answer', 'native-turn');
+    expect(f.localSpeak).not.toHaveBeenCalled();
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).toContain('Speaking');
+    await vi.advanceTimersByTimeAsync(1000); await f.flush();
+    expect(f.nativeStatus).toHaveBeenCalled();
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).not.toContain('Speaking');
+  });
+
+  it('keeps native playback visible until status proves it finished', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const f = await fixture({ selected: chatA, ttsEngine: 'chatgpt-native', localTts: true, nativeStatusOutcome: 'unknown' });
+    const q = question('native-unknown-q', 1);
+    const link = turns('native-unknown-q', 'native-unknown-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('native-unknown-answer', 'native-unknown-turn', 'Leitura sem confirmação final.', 3), completed('native-unknown-turn', 4)], link);
+    await vi.advanceTimersByTimeAsync(1000); await f.flush();
+    expect(f.nativeStatus).toHaveBeenCalledTimes(1);
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).toContain('Speaking');
+    await vi.advanceTimersByTimeAsync(1000); await f.flush();
+    expect(f.nativeStatus).toHaveBeenCalledTimes(2);
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).toContain('Speaking');
+    f.hold(); await f.flush();
+  });
+
+  it('stops a pending native play and does not start it after Stop', async () => {
+    const f = await fixture({ selected: chatA, ttsEngine: 'chatgpt-native', localTts: true, nativeSpeakPending: true });
+    const q = question('native-pending-q', 1);
+    const link = turns('native-pending-q', 'native-pending-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('native-pending-answer', 'native-pending-turn', 'Esta leitura será interrompida.', 3), completed('native-pending-turn', 4)], link);
+    await vi.waitFor(() => expect(f.nativeSpeak).toHaveBeenCalledOnce());
+    f.hold(); await f.flush();
+    expect(f.nativeStop).toHaveBeenCalledOnce();
+    expect(f.nativeStop).toHaveBeenCalledWith(chatA.id, chatA.conversationId, 'native-pending-answer');
+    f.finishNativeSpeak('played'); await f.flush();
+    expect(f.localSpeak).not.toHaveBeenCalled();
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).not.toContain('Speaking');
+  });
+
+  it('uses native Read aloud first in Auto for a proven ChatGPT answer', async () => {
+    const f = await fixture({ selected: chatA, ttsEngine: 'auto', localTts: true });
+    const q = question('auto-native-q', 1);
+    const link = turns('auto-native-q', 'auto-native-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('auto-native-answer', 'auto-native-turn', 'Resposta nativa no Auto.', 3), completed('auto-native-turn', 4)], link);
+    expect(f.nativeSpeak).toHaveBeenCalledWith(chatA.id, chatA.conversationId, 'auto-native-answer', 'auto-native-turn');
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(f.localSpeak).not.toHaveBeenCalled();
+  });
+
+  it('uses Piper, without provider TTS, when Auto native Read aloud is unavailable', async () => {
+    const f = await fixture({ selected: chatA, ttsEngine: 'auto', localTts: true, nativeOutcome: 'unavailable' });
+    const q = question('auto-native-fallback-q', 1);
+    const link = turns('auto-native-fallback-q', 'auto-native-fallback-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('auto-native-fallback-answer', 'auto-native-fallback-turn', 'Resposta de fallback Piper.', 3), completed('auto-native-fallback-turn', 4)], link);
+    await vi.waitFor(() => expect(f.localSpeak).toHaveBeenCalled());
+    expect(f.nativeSpeak).toHaveBeenCalledOnce();
+    expect(f.localSpeak.mock.calls.map(call => call[0]).join(' ')).toContain('Resposta de fallback Piper.');
+    expect(f.speak).not.toHaveBeenCalled();
+  });
+
+  it('falls back to local Piper when ChatGPT refuses native read aloud', async () => {
+    const f = await fixture({ selected: chatA, ttsEngine: 'chatgpt-native', localTts: true, nativeOutcome: 'absent' });
+    const q = question('native-fallback-q', 1);
+    const link = turns('native-fallback-q', 'native-fallback-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('native-fallback-answer', 'native-fallback-turn', 'Resposta para Piper.', 3), completed('native-fallback-turn', 4)], link);
+    await vi.waitFor(() => expect(f.localSpeak).toHaveBeenCalled());
+    expect(f.localSpeak.mock.calls.map(call => call[0]).join(' ')).toContain('Resposta para Piper.');
+    expect(f.nativeSpeak).toHaveBeenCalledOnce();
+  });
+
+  it('sends Stop to native read aloud when its exact turn is interrupted', async () => {
+    const f = await fixture({ selected: chatA, ttsEngine: 'chatgpt-native', localTts: true });
+    const q = question('native-stop-q', 1);
+    const link = turns('native-stop-q', 'native-stop-turn', 2);
+    const answerRow = answer('native-stop-answer', 'native-stop-turn', 'Resposta interrompida.', 3);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answerRow, completed('native-stop-turn', 4)], link);
+    expect(f.nativeSpeak).toHaveBeenCalledOnce();
+    expect(page!.window.document.getElementById('jarvisPauseSpeech')).toBeNull();
+    f.hold(); await f.flush();
+    expect(f.nativeStop).toHaveBeenCalledWith(chatA.id, chatA.conversationId, 'native-stop-answer');
+    expect(f.element<HTMLElement>('jarvisStatus').textContent).not.toContain('Speaking');
+  });
 });
 
 describe('Jarvis native GPT discovery and setup', () => {
@@ -696,72 +786,6 @@ describe('Jarvis native GPT discovery and setup', () => {
 
 describe('Jarvis native ChatGPT bridge ownership', () => {
   const normal = { id: 'native-chat-01', conversationId: 'chatgpt-realistic', engine: 'chatgpt' };
-  it('retains same conventional audio and native turn when pending play is paused before AbortError and resumed', async () => {
-    const f = await fixture({ selected: normal, pendingAudioPlay: true, pauseAbortsAudioPlay: true });
-    const focus = page!.window.document.activeElement;
-    const modal = vi.spyOn(page!.window, 'alert').mockImplementation(() => undefined);
-    f.hold(); await f.flush(); f.release(); await f.flush();
-    const [input] = f.sendInput.mock.calls[0]!;
-    await f.nativeEvents([
-      { kind:'user_message', messageId:'q', inputId:input.id, inputDelivery:'confirmed', seq:1 },
-      { kind:'assistant_message', messageId:'a', turnId:'same-turn', seq:2, final:true, message:{ text:'Conventional audio response.', chars:28, truncated:false } },
-      { kind:'turn_end', turnId:'same-turn', seq:3, outcome:'completed' }
-    ], { 'same-turn':{ origin:2,time:1,questionId:'q' } });
-    expect(f.players).toHaveLength(1);
-    const pause = f.element<HTMLButtonElement>('jarvisPauseSpeech');
-    pause.click(); pause.click(); await f.flush();
-    expect(f.players).toHaveLength(1);
-    expect(f.players[0]!.playAttempts).toBe(2);
-    expect(f.revokedUrls).toHaveLength(0);
-    expect(f.speak).toHaveBeenCalledTimes(1);
-    expect(f.sendInput).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-    expect(modal).not.toHaveBeenCalled();
-    expect(page!.window.document.activeElement).toBe(focus);
-    f.players[0]!.finish(); await f.flush();
-    expect(f.revokedUrls).toHaveLength(1);
-  });
-
-  it('resumes the same conventional Audio after the pause AbortError catch already settled, without replaying the native turn', async () => {
-    const f = await fixture({ selected: normal, pendingAudioPlay: true, pauseAbortsAudioPlay: true });
-    const focus = page!.window.document.activeElement;
-    const modal = vi.spyOn(page!.window, 'alert').mockImplementation(() => undefined);
-    f.hold(); await f.flush(); f.release(); await f.flush();
-    const [input] = f.sendInput.mock.calls[0]!;
-    await f.nativeEvents([
-      { kind: 'assistant_message', messageId: 'unrelated', turnId: 'foreign-turn', seq: 1,
-        message: { text: 'Foreign reply must stay silent.', chars: 31, truncated: false } },
-      { kind: 'user_message', messageId: 'native-question-late-resume', inputId: input.id, inputDelivery: 'confirmed', seq: 2 },
-      { kind: 'assistant_message', messageId: 'native-answer-late-resume', turnId: 'linked-native-turn', seq: 3, final: true,
-        message: { text: 'Same sentence after a delayed resume.', chars: 37, truncated: false } },
-      { kind: 'turn_end', turnId: 'linked-native-turn', seq: 4, outcome: 'completed' }
-    ], { 'linked-native-turn': { origin: 3, time: 100, questionId: 'native-question-late-resume' } });
-    expect(f.players).toHaveLength(1);
-    const original = f.players[0]!;
-    const originalUrl = original.src;
-    const pause = f.element<HTMLButtonElement>('jarvisPauseSpeech');
-    pause.click();
-    // Drain the rejected play() microtasks while still paused: Resume must happen only AFTER catch.
-    await f.flush();
-    expect(pause.getAttribute('aria-pressed')).toBe('true');
-    expect(original.playAttempts).toBe(1);
-    expect(f.revokedUrls).toEqual([]);
-    expect(f.players).toEqual([original]);
-    pause.click(); await f.flush();
-    expect(original.playAttempts).toBe(2);
-    expect(original.src).toBe(originalUrl);
-    expect(f.players).toEqual([original]);
-    expect(f.revokedUrls).toEqual([]);
-    expect(f.speak).toHaveBeenCalledTimes(1);
-    expect(f.sendInput).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-    expect(modal).not.toHaveBeenCalled();
-    expect(page!.window.document.activeElement).toBe(focus);
-    original.finish(); await f.flush();
-    expect(f.revokedUrls).toEqual([originalUrl]);
-    expect(f.speak).toHaveBeenCalledTimes(1);
-  });
-
   it('treats a genuine AbortError without Pause as a terminal playback attempt, with only bounded queue retries', async () => {
     const f = await fixture({ selected: normal, audioPlayFailure: 'AbortError' });
     const focus = page!.window.document.activeElement;
@@ -790,69 +814,8 @@ describe('Jarvis native ChatGPT bridge ownership', () => {
     expect(f.trace.mock.calls.some(([entry]) => (entry as { reason?: string }).reason === 'playback-failed')).toBe(true);
   });
 
-  it('stops a paused conventional audio before late play settle; a revoked epoch never resumes it', async () => {
-    const f = await fixture({ selected: normal, pendingAudioPlay:true, pauseAbortsAudioPlay:true });
-    f.hold(); await f.flush(); f.release(); await f.flush();
-    const [input] = f.sendInput.mock.calls[0]!;
-    await f.nativeEvents([
-      {kind:'user_message',messageId:'q-stop',inputId:input.id,inputDelivery:'confirmed',seq:1},
-      {kind:'assistant_message',messageId:'a-stop',turnId:'t-stop',seq:2,final:true,message:{text:'Stop this exact response.',chars:25,truncated:false}},
-      {kind:'turn_end',turnId:'t-stop',seq:3,outcome:'completed'}
-    ], {'t-stop':{origin:2,time:1,questionId:'q-stop'}});
-    const pause = f.element<HTMLButtonElement>('jarvisPauseSpeech');
-    expect(f.players).toHaveLength(1);
-    pause.click();
-    const consent = f.element<HTMLInputElement>('jarvisConsent');
-    consent.checked=false; consent.dispatchEvent(new page!.window.Event('change'));
-    await f.flush();
-    pause.click(); await f.flush();
-    expect(f.players[0]?.playAttempts).toBe(1);
-    expect(f.revokedUrls).toHaveLength(1);
-    expect(f.sendInput).toHaveBeenCalledTimes(1);
-  });
   const message = (turnId: string, text: string) => ({ kind: 'assistant_message', turnId, messageId: 'm-'+turnId,
     seq: 3, message: { text, truncated: false, chars: text.length }, final: false });
-
-  it('pauses and resumes only the linked native answer, without focus or modal, and revocation stops it permanently', async () => {
-    const f = await fixture({ selected: normal });
-    const dialogs = vi.spyOn(page!.window, 'alert').mockImplementation(() => undefined);
-    const focus = page!.window.document.activeElement;
-    f.hold(); await f.flush(); f.release(); await f.flush();
-    expect(f.sendInput).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-    const [input] = f.sendInput.mock.calls[0]!;
-    const text = 'A primeira frase exata. A segunda frase exata.';
-    await f.nativeEvents([
-      { kind: 'assistant_message', messageId: 'foreign', turnId: 'wrong', seq: 1,
-        message: { text: 'Never speak this other turn.', chars: 28, truncated: false } },
-      { kind: 'user_message', messageId: 'native-question', inputId: input.id, inputDelivery: 'confirmed', seq: 2 },
-      { kind: 'assistant_message', messageId: 'native-answer', turnId: 'right-turn', seq: 3, final: true,
-        message: { text, chars: text.length, truncated: false } },
-      { kind: 'turn_end', turnId: 'right-turn', seq: 4, outcome: 'completed' }
-    ], { 'right-turn': { questionId: 'native-question', origin: 3, time: 100 } });
-    expect(f.speak.mock.calls.map(call => call[1]).join(' ')).toContain('primeira frase');
-    expect(f.speak.mock.calls.map(call => call[1]).join(' ')).not.toContain('Never speak');
-    const pause = f.element<HTMLButtonElement>('jarvisPauseSpeech');
-    expect(pause.hidden).toBe(false);
-    expect(pause.textContent).toMatch(/Pause/i);
-    expect(f.players[0]?.paused).toBe(false);
-    pause.click(); await f.flush();
-    expect(f.players[0]?.paused).toBe(true);
-    expect(pause.getAttribute('aria-pressed')).toBe('true');
-    expect(f.speakCancel).not.toHaveBeenCalled();
-    pause.click(); await f.flush();
-    expect(f.players[0]?.paused).toBe(false);
-    expect(pause.getAttribute('aria-pressed')).toBe('false');
-    const consent = f.element<HTMLInputElement>('jarvisConsent');
-    consent.checked = false; consent.dispatchEvent(new page!.window.Event('change')); await f.flush();
-    expect(f.players[0]?.paused).toBe(true);
-    expect(pause.hidden).toBe(true);
-    pause.click(); await f.flush();
-    expect(f.players[0]?.paused).toBe(true);
-    expect(f.speak.mock.calls.map(call => call[1]).join(' ')).not.toContain('Never speak');
-    expect(dialogs).not.toHaveBeenCalled();
-    expect(page!.window.document.activeElement).toBe(focus);
-  });
 
   it('still calls provider TTS on a complete native voice reply while the credential status check is pending', async () => {
     const f = await fixture({ selected: normal, deferredProviderStatus: true });

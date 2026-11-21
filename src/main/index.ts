@@ -38,8 +38,7 @@ import {
 } from './connection.js';
 import { setSystemProxyResolver } from './tunnel/index.js';
 import { configureAppProxy, refreshAppProxy } from './app-proxy.js';
-import { openSessionChat, registerIpc, deleteRecordedSession } from './ipc.js';
-import { runArchiveRetentionSweep } from './session/archive-retention.js';
+import { openSessionChat, registerIpc } from './ipc.js';
 import { loadLocalArchiveFamilyState, reconcileArchivedFamilyProviderJobs } from './session/local-archive.js';
 import { getChatModels, restoreChatModels, startChatModelDiscovery } from './chat-models.js';
 import { flushLogBeforeExit, initLogFile, logError, logInfo, logWarn, onLog, snapshotLogOnCrash } from './logger.js';
@@ -1462,14 +1461,7 @@ void app.whenReady().then(async () => {
   // Company storage is initialized by registerIpc above; only start Company-bound
   // background work after that authority has a configured userData root.
   startProjectTaskPoolRuntime();
-  const archiveRetentionSweep = () => {
-    if (quitting || markspanelAccessBlocked() || windowActivation.isDisabled()) return;
-    void trackAuthTask(runArchiveRetentionSweep(async id => { if (markspanelAccessBlocked()) throw new Error('MarksPanel suspended'); await deleteRecordedSession(id); }))
-      .catch(error => logWarn(`archive retention: sweep failed: ${error instanceof Error ? error.message : String(error)}`));
-  };
-  archiveRetentionSweep();
   startDataBackupScheduler();
-  setInterval(archiveRetentionSweep, 6 * 60 * 60_000).unref();
   // Chats are restored here; the window, once enabled, can ask for its state before the pet overlay is ready.
   markStartup('restored');
   windowActivation.enable();

@@ -776,6 +776,67 @@ var CLF_DOM = (() => {
     }, []);
   }
 
+  function nativeReadAloudControl(messageId, stop = false, turnId = null, openOverflow = true) {
+    return safe(() => {
+      if (typeof messageId !== 'string' || !messageId || messageId.length > 180) return null;
+      let owners = [...document.querySelectorAll('[data-message-id][data-message-author-role="assistant"]')]
+        .filter(node => node.getAttribute('data-message-id') === messageId);
+      let scope = owners.length === 1 ? owners[0] : null;
+      if (typeof turnId === 'string' && turnId) {
+        const rows = messages().filter(row => row.role === 'assistant' && row.turnId === turnId);
+        if (rows.length === 1 && rows[0].id === messageId && rows[0].node) scope = rows[0].node;
+      }
+      if (!scope) return null;
+      const labels = stop ? /^(?:stop|stop reading|stop audio|stop playback|parar|parar leitura|interromper leitura|parar áudio)$/i
+        : /^(?:read aloud|ler em voz alta|vorlesen|lire à voix haute|leer en voz alta|leggi ad alta voce|朗讀|朗读|読み上げる|озвучить|sesli oku)$/i;
+      const matches = [...scope.querySelectorAll('button')].filter(button => {
+        if (!button.getClientRects().length || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+        if (button.getAttribute('data-testid') === (stop ? 'stop-reading-button' : 'read-aloud-button')) return true;
+        return [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent]
+          .some(value => labels.test(String(value || '').trim()));
+      });
+      if (matches.length === 1) return matches[0];
+      if (matches.length || stop || !openOverflow) return null;
+      const menus = [...scope.querySelectorAll('button')].filter(button => button.getClientRects().length && !button.disabled &&
+        (button.getAttribute('data-testid') === 'message-actions-menu-trigger' || /^(?:more|more actions|options|mais|mais opções|acciones)$/i.test(
+          [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].map(value => String(value || '').trim()).find(Boolean) || '')));
+      if (menus.length !== 1) return null;
+      menus[0].click();
+      const items = [...document.querySelectorAll('[role="menuitem"], button')].filter(button => button.getClientRects().length && !button.disabled &&
+        [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].some(value => labels.test(String(value || '').trim())));
+      return items.length === 1 ? items[0] : null;
+    }, null);
+  }
+  async function readAloudStatus(messageId, turnId = null) {
+    const button = nativeReadAloudControl(messageId, false, turnId);
+    if (!button) return 'absent';
+    try { button.click(); } catch { return 'refused'; }
+    // A successful click is only dispatch evidence. Report playback only after ChatGPT
+    // exposes its message-scoped Stop control; otherwise Jarvis must use its fallback.
+    const deadline = Date.now() + 2_000;
+    do {
+      if (nativeReadAloudControl(messageId, true, turnId, false)) return 'played';
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
+    return 'unavailable';
+  }
+  async function stopReadAloud(messageId, turnId = null) {
+    const button = nativeReadAloudControl(messageId, true, turnId);
+    if (!button) return false;
+    try { button.click(); } catch { return false; }
+    // A click only proves that the event was dispatched. Keep the page target
+    // available for retry until ChatGPT removes its message-scoped Stop control.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (!nativeReadAloudControl(messageId, true, turnId, false)) return true;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+  function nativeReadAloudPlaybackState(messageId, turnId = null) {
+    if (nativeReadAloudControl(messageId, true, turnId, false)) return 'playing';
+    return 'unknown';
+  }
+
   /**
    * The messages of exactly one turn.
    *
@@ -2683,7 +2744,10 @@ var CLF_DOM = (() => {
     tail.setEnd(box, box.childNodes.length);
     if (visibleComposerText(tail.toString())) return { candidates, mention: null };
     const label = (chip.textContent || '').trim();
-    if (!connectorNames().includes(label)) return { candidates, mention: null };
+    // A renamed native app chip retains its provider app id. Its visible label is
+    // presentation only; ownership comes from the exact app id learned from this install.
+    const appId = path.slice('app://'.length);
+    if (!ownApps.some(app => app.appId === appId)) return { candidates, mention: null };
     for (const separator of [' ', '\n', '\n\n']) {
       const suffix = separator + label;
       if (exact.endsWith(suffix)) candidates.push(exact.slice(0, -suffix.length));    }
@@ -4892,8 +4956,9 @@ var CLF_DOM = (() => {
       new URL(link.href, location.href).origin === location.origin &&
       projectHomeId(new URL(link.href, location.href).pathname) === entry.id);
     return new Promise(resolve => {
-      let clicked = false, done = false, lastObservation = 'source-not-ready', residueChecking = false, residueClears = 0;
-      let residueStableTicks = 0;
+      let clicked = false, done = false, lastObservation = 'source-not-ready', residueChecking = false;
+      let sourceResidueClears = 0, projectResidueClears = 0;
+      let residueStableTicks = 0, checkedSourceResidue = '';
       let checkedResidue = '';      // Where the source chat was when the link was clicked, and how many times its own route
       // rewrite has since taken that click away.
       let clickedPath = '', reclicks = 0;
@@ -4917,14 +4982,14 @@ var CLF_DOM = (() => {
           const box = composer();
           const draft = editorText(box);
           if (!draft) checkedResidue = '';
-          if (!residueChecking && residueClears < 3 && draft && draft !== checkedResidue) {
+          if (!residueChecking && projectResidueClears < 3 && draft && draft !== checkedResidue) {
             checkedResidue = draft;
             residueChecking = true;
             void clearResumeResidue(entry.sessionId,
               () => !done && stillCurrent() && projectHomeId() === entry.id).then(cleared => {
               residueChecking = false;
               if (cleared) {
-                residueClears++;
+                projectResidueClears++;
                 // Only the newly recognized first-message hydration requires
                 // a settle window. Legacy resume-brief cleanup stays immediate.
                 residueStableTicks = (FIRST_MESSAGE_RESIDUE.test(draft) ||
@@ -4935,6 +5000,13 @@ var CLF_DOM = (() => {
             }, () => { residueChecking = false; check(); });
           }
           if (residueChecking) return;
+          // Exhausting the bounded cleanup attempts is not evidence that the editor is safe.
+          // Keep the transition fail-closed while any draft remains; otherwise the caller could
+          // treat a Project home with an unclaimed prompt as ready and stack new text on top.
+          if (draft) {
+            lastObservation = 'composer-not-ready:has-text:residue-budget-exhausted';
+            return;
+          }
           if (!composer()?.isConnected || !composerSubmitReady()) {
             const why = composerNotReadyReason();
             lastObservation = why ? 'composer-not-ready:' + why : 'composer-not-ready';
@@ -4982,10 +5054,28 @@ var CLF_DOM = (() => {
         // actual editor is mounted and ready.
         const source = composer();
         if (!source?.isConnected || !composerSubmitReady() || hasComposerAttachments()) {
-          // The source chat's composer can hold the app's own text that ChatGPT put back as a draft (the handoff
-          // request it just sent): emptied like the Project home's, never a person's.
-          if (source?.isConnected && sourceResidueClears < 3 && clearResumeResidue()) { sourceResidueClears++; return check(); }
-          lastObservation = `source-not-ready:draft=${draftEvidence()}:clears=${sourceResidueClears}:chips=${mentionChipCount()}`;
+          const rawDraft = source?.isConnected ? editorText(source) : '';
+          // A source chat can restore the exact handoff text the app reported typing. Reuse the
+          // composer owner's full fingerprint check; a marker or similar-looking human draft
+          // never authorizes deletion. Try each distinct draft once, then leave it intact.
+          if (source?.isConnected && rawDraft && !residueChecking && sourceResidueClears < 3 && rawDraft !== checkedSourceResidue) {
+            checkedSourceResidue = rawDraft;
+            residueChecking = true;
+            void prepareAppComposer('session:' + entry.sessionId,
+              () => !done && stillCurrent() && conversationId() === entry.sourceConversationId).then(result => {
+              residueChecking = false;
+              if (result.ok && result.cleared > 0) {
+                sourceResidueClears++;
+                checkedSourceResidue = '';
+              }
+              check();
+            }, () => { residueChecking = false; check(); });
+            return;
+          }
+          const draftKind = !source?.isConnected ? 'no-editor' : hasComposerAttachments() ? 'attachments'
+            : visibleComposerText(rawDraft) === '' ? 'empty'
+              : /\[\[CLF-HANDOFF:[A-Za-z0-9_-]{8,64}\]\]/.test(rawDraft) ? 'handoff-foreign' : 'other';
+          lastObservation = `source-not-ready:draft=${draftKind}:clears=${sourceResidueClears}:chips=${hasComposerAttachments() ? 1 : 0}`;
           return;
         }
         const links = projectLinks();
@@ -5263,6 +5353,9 @@ var CLF_DOM = (() => {
     messages,
     firstQuestionPending,
     messagesIn,
+    readAloudStatus,
+    stopReadAloud,
+    nativeReadAloudPlaybackState,
     sectionSignature,
     generating,
     approvalWaiting,

@@ -64,49 +64,17 @@ describe('Jarvis sentence splitting for streamed answers', () => {
 });
 
 describe('Jarvis speech queue', () => {
-  it('pauses the current segment without cancelling its provider group and resumes in order', async () => {
-    const played: string[] = [];
-    const gates = new Map<string, ReturnType<typeof deferred>>();
-    const pause = vi.fn();
-    const resume = vi.fn();
-    const drained = vi.fn();
-    const queue = new JarvisSpeechQueue<string>({
-      synthesize: async text => text,
-      play: async text => { played.push(text); const gate = deferred(); gates.set(text, gate); await gate.promise; },
-      pause, resume
-    }, { drained });
-    queue.enqueue(['First.', 'Second.', 'Third.'], 'native-turn');
-    await vi.waitFor(() => expect(played).toEqual(['First.']));
-    queue.pause();
-    expect(queue.paused).toBe(true);
-    expect(pause).toHaveBeenCalledOnce();
-    gates.get('First.')!.resolve(); await tick();
-    expect(played).toEqual(['First.']);
-    expect(drained).not.toHaveBeenCalled();
-    queue.resume();
-    expect(queue.paused).toBe(false);
-    expect(resume).toHaveBeenCalledOnce();
-    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.']));
-    gates.get('Second.')!.resolve(); await tick();
-    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.', 'Third.']));
-    gates.get('Third.')!.resolve();
-    await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
-    expect(played).toEqual(['First.', 'Second.', 'Third.']);
-  });
-
-  it('revokes a paused generation and cannot resume stale synthesis after stop', async () => {
+  it('revokes a pending generation and cannot play stale synthesis after stop', async () => {
     const late = deferred();
     const played: string[] = [];
     const queue = new JarvisSpeechQueue<string>({
       synthesize: async text => { if (text === 'Old.') await late.promise; return text; },
       play: async (text, signal) => { played.push(text); await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })); },
-      pause: vi.fn(), resume: vi.fn()
     });
     queue.enqueue(['Old.']); await tick();
-    queue.pause(); expect(queue.paused).toBe(true);
-    queue.stop(); expect(queue.paused).toBe(false);
+    queue.stop();
     late.resolve(); await tick();
-    queue.resume(); await tick();
+    await tick();
     expect(played).toEqual([]);
     queue.enqueue(['New.']);
     await vi.waitFor(() => expect(played).toEqual(['New.']));

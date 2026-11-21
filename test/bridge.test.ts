@@ -21,6 +21,7 @@ import { currentCoreInstructions } from '../src/main/mcp/instructions.js';
 import { browserControl } from '../src/main/browser-control.js';
 import { cosSignInTransfer } from '../src/main/cos-browser/sign-in-transfer.js';
 import { foldProgress, type SessionEvent } from '../src/shared/session.js';
+import type { ChatSlot, SlotConfig, SlotConnection } from '../src/shared/slots.js';
 import type { ContinuationSnapshot } from '../src/main/session/continuation.js';
 import type { SwarmSnapshot } from '../src/main/agents.js';
 import type { Config } from '../src/shared/types.js';
@@ -70,8 +71,11 @@ const { initSecretsPath, resetSecretsCacheForTests, setSecret } = await import('
 const {
   bridgePort,
   bridgeStatus,
+  requestJarvisNativePlayback,
   companionDiagnostics,
   browserPickupContext,
+  chatTabObserved,
+  openWaitingChatInBackground,
   recoveryStoppedChats,
   recoveryInputAllowed,
   sessionControlsFor,
@@ -206,6 +210,8 @@ const {
 const { makeTempDir, removeTempDir, SAMPLE_BRIEF, faultGate } = await import('./helpers.js');
 const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { getLog } = await import('../src/main/logger.js');
+const { installSlotRoutingBackend } = await import('../src/main/slot-routing.js');
+const { probeByObservation } = await import('../src/main/recovery-coordinator.js');
 const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
@@ -548,6 +554,38 @@ describe('explicit CoS sign-in transfer over the paired bridge', () => {
 });
 
 describe('direct browser control over the paired bridge', () => {
+  it('retains Jarvis playback custody when native Stop is refused, allowing status and retry', async () => {
+    await pair();
+    const browser = randomUUID().replaceAll('-', '');
+    const conversationId = randomUUID();
+    const session = await createSession({ conversationId });
+    const messageId = `assistant-${randomUUID()}`;
+    const documentId = 'jarvis-document-1';
+    const tabId = 41;
+    await request('POST', '/status', { host: 'browser', browser,
+      body: { openConversations: [conversationId], jarvisConversations: [conversationId] } });
+
+    const acknowledge = async (action: 'play' | 'stop' | 'status', outcome: string) => {
+      const pending = requestJarvisNativePlayback({ action, sessionId: session.id, conversationId, messageId });
+      let requestId = '';
+      await vi.waitFor(async () => {
+        const status = await request('GET', '/status', { host: 'browser', browser });
+        requestId = status.body.jarvisPlaybackRequests?.find((row: { action: string }) => row.action === action)?.id ?? '';
+        expect(requestId).toBeTruthy();
+      });
+      const ack = await request('POST', '/jarvis/playback/ack', { host: 'browser', browser,
+        body: { id: requestId, conversationId, messageId, tabId, documentId, outcome } });
+      expect(ack.status).toBe(200);
+      return pending;
+    };
+
+    await expect(acknowledge('play', 'played')).resolves.toMatchObject({ outcome: 'played' });
+    await expect(acknowledge('stop', 'refused')).resolves.toMatchObject({ outcome: 'refused' });
+    await expect(acknowledge('status', 'playing')).resolves.toMatchObject({ outcome: 'playing' });
+    await expect(acknowledge('stop', 'stopped')).resolves.toMatchObject({ outcome: 'stopped' });
+    await expect(requestJarvisNativePlayback({ action: 'status', sessionId: session.id, conversationId, messageId })).resolves.toBeNull();
+  });
+
   it('recovers request-owned browser tabs only from exact server-side correlation, including a resumed session', async () => {
     browserControl.reset(); await pair();
     const browserId = randomUUID(), conversationId = randomUUID(), foreignChat = randomUUID();
@@ -3269,7 +3307,7 @@ describe('automatic compaction', () => {
         // Without Goal or Loop the gate says why it did not move the chat. A blocked chat is held before it:
         // no compaction repair is offered for it at all, so its ticket only waits.
         if (automation === 'off') expect(getLog().some(entry =>
-          entry.message.includes(`${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+          entry.message.includes(`compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
         else expect(continuationForSession(session.id)?.token).toBe(ticket);
         return;
       }
@@ -3316,7 +3354,7 @@ describe('automatic compaction', () => {
       }
       if (automation !== 'loop') {
         expect(continued).toBe(false);
-        expect(getLog().some(entry => entry.message.includes(`${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+        expect(getLog().some(entry => entry.message.includes(`compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
         return;
       }
       expect(continued).toBe(true);
@@ -3343,7 +3381,7 @@ describe('automatic compaction', () => {
       const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
       const ticket = filed.body.token as string;
       expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } })).body.allowed).toBe(true);
-      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true } })).body.armed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true, before: `m-${chatB}` } })).body.armed).toBe(true);
       const repairFor = async () => {
         await sweepStaleSwarm(Date.now());
         return ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string; token: string }> | undefined)
@@ -3408,7 +3446,7 @@ describe('automatic compaction', () => {
         expect(continuationForSession(sessionId)).toMatchObject({ state: 'awaiting-chat' });
       } else {
         expect(continuationByToken(ticket)?.state).toBe('claimed');
-        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(`${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(`compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
       }
     } finally { vi.useRealTimers(); }
   });
@@ -3574,7 +3612,7 @@ describe('automatic compaction', () => {
 
   // CodeRabbit on #2189 (third round): a receipt that arrives after the five-minute sweep that re-armed the hour still
   // belongs to its reload; the saved summary follows five minutes after it, not never.
-  it('continues from the saved summary after an hourly reload that was confirmed late', async () => {
+  it('keeps a late source ACK after an hourly reload instead of replacing its ticket', async () => {
     vi.useFakeTimers();
     try {
       await pair();
@@ -3591,7 +3629,7 @@ describe('automatic compaction', () => {
       const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
       const ticket = filed.body.token as string;
       expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } })).body.allowed).toBe(true);
-      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true } })).body.armed).toBe(true);
+      expect((await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true, before: `m-${chatB}` } })).body.armed).toBe(true);
       const repairFor = async () => {
         await sweepStaleSwarm(Date.now());
         return ((await request('GET', '/status')).body.repairs as Array<{ conversationId: string; reason: string; token: string }> | undefined)
@@ -3616,14 +3654,145 @@ describe('automatic compaction', () => {
       await sweepStaleSwarm(Date.now());
       expect(continuationForSession(session.id)?.token, 'replaced before the receipt').toBe(ticket);
       await request('GET', `/status?repaired=${encodeURIComponent(hourly!.token)}&repairAction=reloaded`);
-      let continued = false;
-      for (let pass = 0; pass < 6 && !continued; pass++) {
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect(continuationForSession(session.id)?.token, 'reload receipt alone must not retire a dispatched source Send').toBe(ticket);
+      expect(continuationForSession(session.id)?.sourceSend.state).toBe('dispatched-unresolved');
+      const lateAck = await request('POST', '/compact', { body: {
+        conversationId: chatB, token: ticket, sourceMessageId: 'late-source-after-reload'
+      } });
+      expect(lateAck.status).toBe(200);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-after-reload' });
+      for (let pass = 0; pass < 6; pass++) {
         await vi.advanceTimersByTimeAsync(5 * 60_000);
         await sweepStaleSwarm(Date.now());
-        const now = continuationForSession(session.id);
-        continued = !!now && now.token !== ticket && now.state === 'awaiting-chat';
       }
-      expect(continued, 'the late receipt was lost').toBe(true);
+      expect(continuationForSession(session.id)?.token).toBe(ticket);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-after-reload' });
+      expect(continuationByToken(ticket)?.state).toBe('awaiting-summary');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a dispatched source Send behind the unattended recovery authorization', async () => {
+    await pair();
+    const chatA = randomUUID(), chatB = randomUUID();
+    const session = await createSession({ conversationId: chatA });
+    const first = await openContinuationNow(session.id, chatA);
+    await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+    expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+    expect(await commitContinuation(first.token, chatB)).toBe(true);
+    await setSessionAutomation(session.id, 'loop');
+    await request('POST', '/events', { body: { conversationId: chatB, events: [
+      { kind: 'user_message', time: Date.now(), text: 'keep going', messageId: `m-${chatB}` }
+    ] } });
+    const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+    const ticket = filed.body.token as string;
+    await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } });
+    await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true, before: `m-${chatB}` } });
+    const waiting = continuationForSession(session.id)!;
+    expect(waiting).toMatchObject({ state: 'awaiting-summary', sourceSend: { state: 'dispatched-unresolved' } });
+
+    await expect(resumeFromSavedSummary(session.id, (await findSessionByConversation(chatB))!.lastHandoffId!, {
+      token: waiting.token, openedAt: waiting.openedAt, from: waiting.from
+    })).rejects.toThrow('conversation_changed');
+    await expect(resumeFromSavedSummary(session.id, (await findSessionByConversation(chatB))!.lastHandoffId!, {
+      token: waiting.token, openedAt: waiting.openedAt, from: waiting.from, automaticRecovery: true
+    })).rejects.toThrow('conversation_changed');
+    expect(continuationForSession(session.id)).toMatchObject({
+      token: waiting.token, state: 'awaiting-summary', sourceSend: { state: 'dispatched-unresolved' }
+    });
+    const lateAck = await request('POST', '/compact', { body: {
+      conversationId: chatB, token: ticket, sourceMessageId: 'late-source-message'
+    } });
+    expect(lateAck.status).toBe(200);
+    expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-message' });
+    await expect(resumeFromSavedSummary(session.id, (await findSessionByConversation(chatB))!.lastHandoffId!, {
+      token: waiting.token, openedAt: waiting.openedAt, from: waiting.from, automaticRecovery: true
+    })).rejects.toThrow('conversation_changed');
+    expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-message' });
+  });
+
+  it('lets a late positive source ACK beat a prior undelivered observation', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      const before = `m-${chatB}`;
+      await request('POST', '/events', { body: { conversationId: chatB, events: [
+        { kind: 'user_message', time: Date.now(), text: 'keep going', messageId: before }
+      ] } });
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const ticket = filed.body.token as string;
+      await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } });
+      await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true, before } });
+      const waiting = continuationForSession(session.id)!;
+      await vi.advanceTimersByTimeAsync(15_001);
+      const released = await request('POST', '/compact', { body: {
+        conversationId: chatB, token: ticket, sourceUndelivered: true,
+        newestUserMessage: before, documentSince: Date.now()
+      } });
+      expect(released.status).toBe(200);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'dispatched-unresolved', undeliveredAt: expect.any(Number) });
+      const persisted = await readDurable<ContinuationSnapshot>(CONTINUATIONS_STATE);
+      expect(persisted?.entries.find(entry => entry.token === ticket)?.sourceSend).toMatchObject({
+        state: 'dispatched-unresolved', undeliveredAt: expect.any(Number)
+      });
+      await restoreContinuations(persisted);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({
+        state: 'dispatched-unresolved', undeliveredAt: expect.any(Number)
+      });
+      const lateAck = await request('POST', '/compact', { body: {
+        conversationId: chatB, token: ticket, sourceMessageId: 'late-source-after-negative-observation'
+      } });
+      expect(lateAck.status).toBe(200);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-after-negative-observation' });
+      const saved = (await findSessionByConversation(chatB))!.lastHandoffId!;
+      await expect(resumeFromSavedSummary(session.id, saved, {
+        token: waiting.token, openedAt: waiting.openedAt, from: waiting.from, automaticRecovery: true
+      })).rejects.toThrow('conversation_changed');
+      expect(continuationByToken(ticket)?.state).toBe('awaiting-summary');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('allows automatic saved-summary recovery after a durable undelivered proof', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const chatA = randomUUID(), chatB = randomUUID();
+      const session = await createSession({ conversationId: chatA });
+      const first = await openContinuationNow(session.id, chatA);
+      await attachSummary(first.token, 'TASK\n\nKeep auditing the fleet manager and fix what the audit finds.\n'.repeat(4));
+      expect(await claimContinuationNow(first.token, 'page-b')).not.toBeNull();
+      expect(await commitContinuation(first.token, chatB)).toBe(true);
+      await setSessionAutomation(session.id, 'loop');
+      const before = `m-${chatB}`;
+      await request('POST', '/events', { body: { conversationId: chatB, events: [
+        { kind: 'user_message', time: Date.now(), text: 'keep going', messageId: before }
+      ] } });
+      const filed = await request('POST', '/compact', { body: { conversationId: chatB, ticket: true, automatic: true } });
+      const ticket = filed.body.token as string;
+      await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceAttempt: true } });
+      await request('POST', '/compact', { body: { conversationId: chatB, token: ticket, sourceDispatch: true, before } });
+      const waiting = continuationForSession(session.id)!;
+      await vi.advanceTimersByTimeAsync(15_001);
+      const released = await request('POST', '/compact', { body: {
+        conversationId: chatB, token: ticket, sourceUndelivered: true,
+        newestUserMessage: before, documentSince: Date.now()
+      } });
+      expect(released.status).toBe(200);
+      expect(continuationForSession(session.id)?.sourceSend).toMatchObject({ state: 'dispatched-unresolved', undeliveredAt: expect.any(Number) });
+      const saved = (await findSessionByConversation(chatB))!.lastHandoffId!;
+      await expect(resumeFromSavedSummary(session.id, saved, {
+        token: waiting.token, openedAt: waiting.openedAt, from: waiting.from, automaticRecovery: true
+      })).resolves.toBeTruthy();
+      expect(continuationByToken(ticket)?.state).toBe('aborted');
+      expect(continuationForSession(session.id)).toMatchObject({ state: 'awaiting-chat' });
     } finally { vi.useRealTimers(); }
   });
 
@@ -5046,7 +5215,7 @@ describe('releasing a handoff click ChatGPT never received', () => {
   const undelivered = (conversationId: string, token: string, newestUserMessage: string, documentSince: number) =>
     request('POST', '/compact', { body: { conversationId, token, sourceUndelivered: true, newestUserMessage, documentSince } });
 
-  it('hands the click back once a later idle document still shows the pre-click newest message, and allows one new Send', async () => {
+  it('records a negative observation without clearing the dispatch fence, so a late positive ACK can still win', async () => {
     vi.useFakeTimers();
     try {
       const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ad01';
@@ -5055,8 +5224,10 @@ describe('releasing a handoff click ChatGPT never received', () => {
       await vi.advanceTimersByTimeAsync(20_000);
       const released = await undelivered(conversationId, token, 'm-before', dispatchedAt + 10_000);
       expect(released.status).toBe(200);
-      expect(continuationByToken(token)?.sourceSend.state).toBe('attempted-unresolved');
-      expect((await request('POST', '/compact', { body: { conversationId, token, sourceDispatch: true, before: 'm-before' } })).body.armed).toBe(true);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'dispatched-unresolved', undeliveredAt: expect.any(Number) });
+      const lateAck = await request('POST', '/compact', { body: { conversationId, token, sourceMessageId: 'late-source-message' } });
+      expect(lateAck.status).toBe(200);
+      expect(continuationByToken(token)?.sourceSend).toMatchObject({ state: 'sent', messageId: 'late-source-message' });
     } finally {
       vi.useRealTimers();
     }
@@ -10710,12 +10881,13 @@ describe('unattributed activity recovery', () => {
    */
   async function maintenanceBatch(
     repaired?: string,
-    repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved'
+    repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved',
+    browser?: string
   ): Promise<Array<{ conversationId: string; token: string; reason: string }>> {
     const path = repaired
       ? `/status?repaired=${encodeURIComponent(repaired)}${repairAction ? `&repairAction=${repairAction}` : ''}`
       : '/status';
-    const reply = await request('GET', path);
+    const reply = await request('GET', path, { browser });
     expect(reply.status).toBe(200);
     return reply.body.repairs ?? [];
   }
@@ -10729,9 +10901,10 @@ describe('unattributed activity recovery', () => {
    */
   async function maintenance(
     repaired?: string,
-    repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved'
+    repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved',
+    browser?: string
   ): Promise<{ conversationId: string; token: string; reason: string } | null> {
-    const batch = await maintenanceBatch(repaired, repairAction);
+    const batch = await maintenanceBatch(repaired, repairAction, browser);
     expect(batch.length).toBeLessThanOrEqual(1);
     return batch[0] ?? null;
   }
@@ -12769,6 +12942,17 @@ describe('unattributed activity recovery', () => {
   });
 
   it('closes a no-tab repair without a reload when the browser finds the chat open again (#864)', async () => {
+    const slot1Browser = '1111111111111111';
+    const slot2Browser = '2222222222222222';
+    let workerSessionId: string | null = null;
+    const slotConfig = (slot: ChatSlot): SlotConfig => ({ slot, enabled: slot !== 3, label: `Slot ${slot}`,
+      browser: 'chrome', profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10,
+      historyReadBudgetPerMinute: 2 });
+    const connections = new Map<ChatSlot, SlotConnection>([
+      [1, { slot: 1, state: 'connected', browserId: slot1Browser, seenAt: Date.now() }],
+      [2, { slot: 2, state: 'connected', browserId: slot2Browser, seenAt: Date.now() }],
+      [3, { slot: 3, state: 'disconnected', browserId: null, seenAt: null }]
+    ]);
     await pair();
     spawn({ workers: [{ task: 'audit' }], caller: { conversationId: PRIME } });
     const bootstrap = await redeem();
@@ -12777,15 +12961,34 @@ describe('unattributed activity recovery', () => {
     });
     await events(WORKER, [openTurn('turn-worker-gone'), endTurn('turn-worker-gone', 'completed')]);
     await request('POST', '/closed', { body: { conversationId: WORKER } });
-    const handout = await maintenance();
+    const session = (await findSessionByConversation(WORKER, { requireUnique: true }))!;
+    workerSessionId = session.id;
+    installSlotRoutingBackend({ getSlotConfig: slotConfig,
+      slotOfSession: async id => id === workerSessionId ? 2 : 1,
+      connection: slot => connections.get(slot) ?? null });
+    const handout = await maintenance(undefined, undefined, slot2Browser);
     expect(handout!.reason).toBe('no-tab');
+    const repairRows = async () => foldProgress((await readEvents(session.id, { kinds: ['progress'] })).filter(
+      (event): event is Extract<SessionEvent, { kind: 'progress' }> => event.kind === 'progress' && !!event.progressId?.startsWith('browser-repair:')
+    )).filter((row): row is Extract<SessionEvent, { kind: 'progress' }> => row.kind === 'progress');
+    expect((await repairRows()).some(row => row.kind === 'progress' && row.message.text.startsWith('Trying to reload chat'))).toBe(true);
     const priorLogs = new Set(getLog());
 
     // By the time the browser acted, a wake had opened the chat's tab itself; it was left alone.
-    expect(await maintenance(handout!.token, 'present')).toBeNull();
+    expect(await maintenance(handout!.token, 'present', slot2Browser)).toBeNull();
+    expect(chatTabObserved(WORKER)).toBe(true);
+    await expect(openWaitingChatInBackground(WORKER, workerSessionId!, Date.now() + 1, 2)).resolves.toBe(true);
+    await expect(probeByObservation({ tabOpen: chatTabObserved, limitSeen: () => false, sleep: async () => {},
+      now: Date.now, settleMs: 0 }, WORKER, Date.now())).resolves.toBe('ok');
     const fresh = getLog().filter(entry => !priorLogs.has(entry)).map(entry => entry.message);
     expect(fresh).toContain(`bridge: ${WORKER} was already open again; the browser left its tab as it was`);
+    expect(fresh).toContain(`recovery: ${WORKER} is already observed in slot 2; probing history without opening another tab`);
     expect(fresh.some(message => message.includes('confirmed no-tab recovery'))).toBe(false);
+    expect((await repairRows()).some(row => row.kind === 'progress' && row.message.text === 'Chat was already open; no reload was needed.')).toBe(true);
+    expect(await maintenance(undefined, undefined, slot2Browser)).toBeNull();
+    // An observation from slot 2 cannot satisfy a wake attributed to slot 1.
+    await openWaitingChatInBackground(WORKER, workerSessionId!, Date.now() + 2, 1);
+    expect((await maintenance(undefined, undefined, slot2Browser))?.reason).toBe('no-tab');
   });
 
   it('reopens the chat of a prime whose run ended long ago', async () => {
@@ -18474,19 +18677,30 @@ describe('the goal loop over the bridge', () => {
       input.configureInputDelivery({ applyAutomation: async () => {}, changed: () => {}, recoveryAllowed: recoveryInputAllowed });
       await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
       await pair();
+      const recordedAt = Date.now() - 120_000;
       await request('POST', '/events', { body: { conversationId: chat, events: [
-        { kind: 'user_message', time: Date.now(), text: 'previous task', messageId: `${eventPrefix}-user` },
-        { kind: 'turn_start', time: Date.now(), turnId: `${eventPrefix}-turn` },
-        { kind: 'turn_end', time: Date.now(), turnId: `${eventPrefix}-turn`, outcome: 'completed' }
+        { kind: 'user_message', time: recordedAt, text: 'previous task', messageId: `${eventPrefix}-user` },
+        { kind: 'turn_start', time: recordedAt, turnId: `${eventPrefix}-turn` },
+        { kind: 'turn_end', time: recordedAt, turnId: `${eventPrefix}-turn`, outcome: 'completed' }
       ] } });
       const session = (await findSessionByConversation(chat, { requireUnique: true }))!;
       const row = await input.enqueueInput({ id, sessionId: session.id, text: 'safe retry', mode: 'auto',
         dueAt: Date.now(), model: 'gpt-5.6-sol', reasoningEffort: null });
       const seeded = await input.listInputs();
-      await writeDurableNow('session-input', seeded.map(entry => entry.id === id ? { ...entry, state: 'failed' as const,
-        error: 'Not sent: the browser did not pick up this message within 60 seconds.',
-        pickupFailedAt: Date.now() - 120_000 } : entry));
+      const queuedAt = Date.now() - 61_000;
+      await writeDurableNow('session-input', seeded.map(entry => entry.id === id ? { ...entry, state: 'queued' as const,
+        transportIntent: 'browser' as const, createdAt: queuedAt, dueAt: queuedAt,
+        error: undefined, pickupFailedAt: undefined } : entry));
       input.resetInputForTests();
+
+      // Load the persisted queued row through the real expiry path; the previous version of this
+      // test seeded the already-failed state and skipped the 60-second liveness transition.
+      expect((await input.listInputs()).find(entry => entry.id === id)).toMatchObject({
+        id, text: row.text, state: 'failed', pickupFailedAt: expect.any(Number),
+        error: 'Not sent: the browser did not pick up this message within 60 seconds.'
+      });
+      input.resetInputForTests();
+      vi.setSystemTime(Date.now() + 120_000);
 
       await stopBridge();
       resetBridgeForTests(); // Process restart: durable session/outbox remain; ephemeral activity does not.

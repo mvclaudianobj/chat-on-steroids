@@ -869,6 +869,12 @@ const api = {
   jarvisCancel: () => call<null>('jarvis:audio', { action: 'cancel' }),
   jarvisStudioVoices: () => call<import('../main/voice-studio.js').StudioVoice[]>('jarvis:audio', { action: 'studio-voices' }),
   jarvisStudioSpeak: (text: string, voice: string) => call<{ mime: string; bytes: Uint8Array }>('jarvis:audio', { action: 'studio-speak', text, voice }),
+  jarvisNativeSpeak: (sessionId: string, conversationId: string, messageId: string, turnId?: string) =>
+    call<{ outcome: 'played' | 'absent' | 'unavailable' | 'refused' }>('jarvis:audio', { action: 'native-play', sessionId, conversationId, messageId, turnId }),
+  jarvisNativeStop: (sessionId: string, conversationId: string, messageId: string) =>
+    call<{ outcome: 'stopped' | 'refused' }>('jarvis:audio', { action: 'native-stop', sessionId, conversationId, messageId }),
+  jarvisNativePlaybackStatus: (sessionId: string, conversationId: string, messageId: string) =>
+    call<{ outcome: 'playing' | 'finished' | 'unknown' | 'unavailable' | 'refused' }>('jarvis:audio', { action: 'native-status', sessionId, conversationId, messageId }),
   /** Jarvis J3: the voice provider's catalog and whether its Vault K keys exist (never their values). */
   jarvisVoiceStatus: (voice: import('../shared/jarvis-voice.js').JarvisVoiceConfig) => call<import('../main/jarvis-voice.js').JarvisVoiceStatus>('jarvis:audio', { action: 'voice-status', voice }),
   jarvisVoiceSetKey: (slot: import('../shared/jarvis-voice.js').JarvisVoiceKeySlot, baseUrl: string, value: string, password: string) => call<boolean>('jarvis:audio', { action: 'voice-key', slot, baseUrl, value, password }),

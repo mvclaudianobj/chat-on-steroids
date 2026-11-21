@@ -2409,9 +2409,17 @@ function requestSelectedTabFollow(id: string | null): void {
  */
 async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
   const generation = ++sessionsLoadGeneration;
-  const [list, catalog] = await Promise.all([run(api.listSessions({ limit: SESSION_PAGE_SIZE })), run(api.listProjects())]);
+  // The session list is the sidebar's primary content. A slow project catalog must not
+  // keep chats hidden after sessions:list has already returned; reconcile projects as a
+  // separate projection when that read finishes.
+  const catalog = run(api.listProjects());
+  void catalog.then(result => {
+    if (!result || generation !== sessionsLoadGeneration) return;
+    projects = result;
+    paintSessions();
+  }).catch(error => console.warn('Project catalog refresh unavailable', error));
+  const list = await run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
   if (!list || generation !== sessionsLoadGeneration) return;
-  if (catalog) projects = catalog;
   let fallbackId = selectedCatalogFallback?.id === selectedId ? selectedId : null;
   let fallbackToKeep = fallbackId ? selectedCatalogFallback : null;
   const present = new Set(list.sessions.map(row => row.id));
@@ -9902,7 +9910,9 @@ export function chatSettingsPatch(current: Config): {
     if (!Number.isFinite(raw)) return fallback;
     return Math.min(max, Math.max(min, Math.round(raw)));
   };
-  const warningThreshold = number('contextWarningTokens', current.sessions.advisoryTokens, 10_000, 4_000_000);
+  const warningThreshold = document.getElementById('contextWarningTokens')
+    ? number('contextWarningTokens', current.sessions.advisoryTokens, 10_000, 4_000_000)
+    : current.sessions.advisoryTokens;
   const compactionThreshold = number('autoCompactTokens', current.compaction.autoTokens, 10_000, 4_000_000);
   return {
     sessions: {
@@ -9930,7 +9940,7 @@ export function chatSettingsPatch(current: Config): {
       defaultReasoning: $<HTMLSelectElement>('workerReasoning').value as Config['multiAgent']['defaultReasoning'],
       // The exposure switch lives with every other ChatGPT tool switch, on Home. Settings owns
       // the per-family worker limit and the optional broker-wide admission cap below.
-      enabled: $<HTMLInputElement>('homeMaEnabled').checked,
+      enabled: document.getElementById('homeMaEnabled') ? $<HTMLInputElement>('homeMaEnabled').checked : current.multiAgent.enabled,
       maxWorkers: number('maWorkers', current.multiAgent.maxWorkers, 1, 8),
       globalMaxWorkers: number('globalMaWorkers', current.multiAgent.globalMaxWorkers ?? 0, 0, 64),
       chatsAtOnce: Math.min(10, Math.max(0, Number.parseInt($<HTMLSelectElement>('chatsAtOnce').value, 10) || 0)),
@@ -9941,16 +9951,14 @@ export function chatSettingsPatch(current: Config): {
       autoWorktrees: $<HTMLInputElement>('autoWorktrees').checked,
       endSleepingWorkerProcesses: $<HTMLInputElement>('endSleepingWorkerProcesses').checked,
       archiveWorkerChats: $<HTMLInputElement>('archiveWorkerChats').checked,
-      archiveWorkerDelayMinutes: number('archiveWorkerDelayMinutes', current.multiAgent.archiveWorkerDelayMinutes ?? 2, 1, 1440)
+      archiveWorkerDelayMinutes: document.getElementById('archiveWorkerDelayMinutes')
+        ? number('archiveWorkerDelayMinutes', current.multiAgent.archiveWorkerDelayMinutes ?? 2, 1, 1440)
+        : current.multiAgent.archiveWorkerDelayMinutes ?? 2
     },
     goal: {
       enabled: current.goal.enabled, mode: current.goal.mode,
-      loopIntervalMinutes: $<HTMLSelectElement>('goalLoopInterval').value === 'custom'
-        ? number('goalLoopIntervalCustom', current.goal.loopIntervalMinutes ?? 0, 1, 60)
-        : Number($<HTMLSelectElement>('goalLoopInterval').value),
-      idleReactivationMinutes: $<HTMLSelectElement>('goalIdleReactivation').value === 'custom'
-        ? number('goalIdleReactivationCustom', current.goal.idleReactivationMinutes ?? 720, 1, 168) * 60
-        : Number($<HTMLSelectElement>('goalIdleReactivation').value),
+      loopIntervalMinutes: current.goal.loopIntervalMinutes ?? 0,
+      idleReactivationMinutes: current.goal.idleReactivationMinutes ?? 720,
       includeToolCalls: $<HTMLInputElement>('goalIncludeToolCalls').checked,
       backend: $<HTMLSelectElement>('goalBackend').value as Config['goal']['backend'],
       loopBackend: $<HTMLSelectElement>('loopBackend').value as Config['goal']['loopBackend'],
@@ -10127,22 +10135,6 @@ function applyChatChecked(input: HTMLInputElement, value: boolean, previous: boo
 function applyGoal(state: AppState, previous?: Config): void {
   const { config } = state;
   applyChatChecked($<HTMLInputElement>('goalIncludeToolCalls'), config.goal.includeToolCalls === true, previous?.goal.includeToolCalls);
-  const loopInterval = config.goal.loopIntervalMinutes ?? 0;
-  const loopIntervalPresets = [0, 1, 5, 10, 15, 30, 45, 60];
-  const loopIntervalSelect = $<HTMLSelectElement>('goalLoopInterval');
-  applyChatValue(loopIntervalSelect, loopIntervalPresets.includes(loopInterval) ? String(loopInterval) : 'custom',
-    previous?.goal.loopIntervalMinutes === undefined ? undefined : String(previous.goal.loopIntervalMinutes));
-  applyChatValue($<HTMLInputElement>('goalLoopIntervalCustom'), String(loopIntervalPresets.includes(loopInterval) ? '' : loopInterval),
-    previous?.goal.loopIntervalMinutes === undefined ? undefined : String(previous.goal.loopIntervalMinutes));
-  $('goalLoopIntervalCustom').hidden = loopIntervalSelect.value !== 'custom';
-  const idleWindow = config.goal.idleReactivationMinutes ?? 720;
-  const idlePresets = [60, 240, 720, 1440, 2880, 4320, 10080];
-  const idleSelect = $<HTMLSelectElement>('goalIdleReactivation');
-  applyChatValue(idleSelect, idlePresets.includes(idleWindow) ? String(idleWindow) : 'custom',
-    previous?.goal.idleReactivationMinutes === undefined ? undefined : String(previous.goal.idleReactivationMinutes));
-  applyChatValue($<HTMLInputElement>('goalIdleReactivationCustom'), String(idlePresets.includes(idleWindow) ? '' : idleWindow / 60),
-    previous?.goal.idleReactivationMinutes === undefined ? undefined : String(previous.goal.idleReactivationMinutes / 60));
-  $('goalIdleReactivationCustom').hidden = idleSelect.value !== 'custom';
   const automation = $<HTMLSelectElement>('chatAutomation');
   automation.disabled = false;
   ui(automation, 'title', () => t("Continue this chat automatically"));
@@ -10204,14 +10196,6 @@ function applyGoal(state: AppState, previous?: Config): void {
 }
 
 function wireGoal(save: () => Promise<boolean>): void {
-  $('goalLoopInterval').addEventListener('change', () => {
-    $('goalLoopIntervalCustom').hidden = $<HTMLSelectElement>('goalLoopInterval').value !== 'custom';
-    if (!$('goalLoopIntervalCustom').hidden) $<HTMLInputElement>('goalLoopIntervalCustom').focus();
-  });
-  $('goalIdleReactivation').addEventListener('change', () => {
-    $('goalIdleReactivationCustom').hidden = $<HTMLSelectElement>('goalIdleReactivation').value !== 'custom';
-    if (!$('goalIdleReactivationCustom').hidden) $<HTMLInputElement>('goalIdleReactivationCustom').focus();
-  });
   $<HTMLTextAreaElement>('handoffPrompt').maxLength = MAX_HANDOFF_PROMPT_CHARS;
   $('handoffPromptEdit').addEventListener('click', () => {
     const panel = $('handoffPromptPanel');
@@ -10411,23 +10395,18 @@ const CHAT_INPUTS = [
   'finishTool', 'finishHoldOnStop', 'finishLeadMinutes', 'rotateTurnMinutes', 'rotateStopFallback', 'localAppUsage', 'claudeNativeLoopDefault', 'defaultChatModel', 'defaultChatReasoning', 'workerModel', 'workerReasoning', 'autoSelectSkills', 'backgroundChats', 'backgroundPlacement', 'browserOnly', 'autoRefreshPlugins',
   'goalBackend',
   'loopBackend',
-  'goalLoopInterval', 'goalLoopIntervalCustom',
-  'goalIdleReactivation', 'goalIdleReactivationCustom',
   'helperModel', 'helperReasoning',
   'goalReviewer',
   'autoCompact',
   'autoCompactTokens',
-  'contextWarningTokens',
   'maWorkers', 'globalMaWorkers', 'chatsAtOnce',
   'allowUnattributedCalls',
   'strictChatAllowlist',
   'recoverAgentTabs',
-  'closeIdleTabsMinutes',
   'waitForSubAgents',
   'autoWorktrees',
   'endSleepingWorkerProcesses',
   'archiveWorkerChats',
-  'archiveWorkerDelayMinutes',
   'autoContinue',
   'customContinue',
   'goalProvider',
@@ -10501,7 +10480,8 @@ function queuedWaitReason(entry: InputEntry): 'send-check' | 'extension' | 'tool
 export function chatApply(state: AppState, previous?: Config): void {
   const { config, bridge } = state;
   const closed = state.closedTabCounts;
-  $('closedTabCounts').textContent = t('Tabs closed: {0}', [
+  const closedTabCounts = document.getElementById('closedTabCounts');
+  if (closedTabCounts) closedTabCounts.textContent = t('Tabs closed: {0}', [
     (closed?.archived ?? 0) + (closed?.workerFinished ?? 0) + (closed?.idle ?? 0)
   ]);
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
@@ -10516,11 +10496,6 @@ export function chatApply(state: AppState, previous?: Config): void {
   paintContextMeter(sessions.find(session => session.id === selectedId) ?? null, config, confirmedComposerModel());
 
   applyChatChecked($<HTMLInputElement>('autoCompact'), config.compaction.auto, previous?.compaction.auto);
-  applyChatValue(
-    $<HTMLInputElement>('contextWarningTokens'),
-    String(config.sessions.advisoryTokens),
-    previous?.sessions.advisoryTokens
-  );
   applyChatValue(
     $<HTMLInputElement>('autoCompactTokens'),
     String(config.compaction.autoTokens),
@@ -10568,18 +10543,6 @@ export function chatApply(state: AppState, previous?: Config): void {
     config.multiAgent.recoverAgentTabs,
     previous?.multiAgent.recoverAgentTabs
   );
-  // A delay set outside the menu (the file, an earlier version) must survive: with no matching option the
-  // select fell back to its first one and the next save wrote that back (10 minutes became 30, 2026-11-03).
-  const idleSelect = $<HTMLSelectElement>('closeIdleTabsMinutes');
-  const idleWanted = config.ui.closeIdleTabsMinutes === null ? 'never' : String(config.ui.closeIdleTabsMinutes ?? 30);
-  if (![...idleSelect.options].some(option => option.value === idleWanted)) {
-    const option = document.createElement('option');
-    option.value = idleWanted; option.textContent = t('{0} minutes', [idleWanted]);
-    idleSelect.insertBefore(option, idleSelect.options[0] ?? null);
-  }
-  applyChatValue($<HTMLSelectElement>('closeIdleTabsMinutes'),
-    config.ui.closeIdleTabsMinutes === null ? 'never' : String(config.ui.closeIdleTabsMinutes ?? 30),
-    previous ? (previous.ui.closeIdleTabsMinutes === null ? 'never' : String(previous.ui.closeIdleTabsMinutes ?? 30)) : undefined);
   applyChatChecked(
     $<HTMLInputElement>('waitForSubAgents'),
     config.multiAgent.waitForSubAgents === true,
@@ -10599,11 +10562,6 @@ export function chatApply(state: AppState, previous?: Config): void {
     $<HTMLInputElement>('archiveWorkerChats'),
     config.multiAgent.archiveWorkerChats === true,
     previous?.multiAgent.archiveWorkerChats
-  );
-  applyChatValue(
-    $<HTMLInputElement>('archiveWorkerDelayMinutes'),
-    String(config.multiAgent.archiveWorkerDelayMinutes ?? 2),
-    previous?.multiAgent.archiveWorkerDelayMinutes === undefined ? undefined : String(previous.multiAgent.archiveWorkerDelayMinutes)
   );
 
   // The model and reasoning selects are painted by applyChatModels above, which resolves a saved

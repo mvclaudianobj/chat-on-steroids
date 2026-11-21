@@ -155,7 +155,8 @@ export async function installRecovery(): Promise<void> {
       : undefined,
     // The tab policy releases the tab of every waiting chat on the browser's next status poll.
     closeTab: async () => undefined,
-    openBackground: async (conversationId, entry) => openWaitingChatInBackground(conversationId, entry.sessionId, entry.wakeAt),
+    openBackground: async (conversationId, entry) =>
+      openWaitingChatInBackground(conversationId, entry.sessionId, entry.wakeAt, entry.slot),
     probe: (conversationId, since) => probeByObservation({
       tabOpen: chatTabObserved, limitSeen: historyLimitSeenSince, now: Date.now,
       sleep: ms => new Promise(resolve => setTimeout(resolve, ms))

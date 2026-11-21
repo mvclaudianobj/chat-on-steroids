@@ -6,7 +6,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { flushDurable, initDurableStore, readDurable, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
 import {
-  fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, queuedInputOfferBlocker,
+  fileSilenceInput, deferSilenceInput, revokeSilenceInputs, pendingQueuedPickups, inputBeforeGoal, inputArgs, acknowledgeBrowserInput, cancelInput, claimBrowserInput, completeBrowserDecision, deliveryProof, enqueueInput, enqueuePreparedOpening, requeueNeverOfferedResumeOpening, queuedInputOfferBlocker,
   failBrowserInput, listInputs, offerToolInput as offerToolInputBatch, acknowledgeToolInput, pendingBrowserInputs, requestBrowserDecision, resetInputForTests, configureInputDelivery,
   authorizeBrowserHelperRetry, pausedBrowserHelpers, hasEligibleToolInput, editQueuedInput, reorderQueuedInputs, setInputAutomation, authorizeBrowserInput, sessionInputPolicy, retryUnclaimedInput,
   noteInputStartupError, fileRotationInput, failBranchInput, BRANCH_ERRORS, holdInputForSendCheck, ownUnsentTexts, noteInputHeld, withdrawOwnContinuesAfterStop, fileRotationContinueAfterStop
@@ -101,6 +101,57 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
+  it('rejects an oversized fully prepared opening before any outbox row or session is created', async () => {
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
+      prepareText: entry => `${entry.text}x` });
+    const full = 'x'.repeat(96_000);
+    await expect(enqueuePreparedOpening(input({ sessionId: null, text: full })))
+      .rejects.toThrow('Prepared message exceeds the delivery limit');
+    expect(await listInputs()).toEqual([]);
+    expect(openings.size).toBe(0);
+  });
+
+  it('rejects a multibyte prepared opening over the 128 KiB envelope before admission', async () => {
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
+      prepareText: entry => entry.text });
+    const unicode = '漢'.repeat(48_000);
+    expect(unicode.length).toBeLessThan(96_000);
+    expect(Buffer.byteLength(unicode, 'utf8')).toBeGreaterThan(128_000);
+    await expect(enqueuePreparedOpening(input({ sessionId: null, text: unicode })))
+      .rejects.toThrow('Prepared message exceeds the delivery limit');
+    expect(await listInputs()).toEqual([]);
+    expect(openings.size).toBe(0);
+  });
+
+  it('freezes one successful prepared opening and does not prepare it again at browser claim', async () => {
+    const prepareText = vi.fn(async (entry: Readonly<InputEntry>) => `${entry.text}\nCore and project instructions`);
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed, prepareText });
+    const row = await enqueuePreparedOpening(input({ sessionId: null, text: 'Complete saved resume brief' }));
+    expect(prepareText).toHaveBeenCalledTimes(1);
+    expect(row.deliveryText).toBe('Complete saved resume brief\nCore and project instructions');
+    const claimed = await claimBrowserInput(row.id, 'resume-page', null, true);
+    expect(claimed?.deliveryText).toBe(row.deliveryText);
+    expect(prepareText).toHaveBeenCalledTimes(1);
+    expect((await listInputs()).find(entry => entry.id === row.id)?.deliveryText).toBe(row.deliveryText);
+  });
+
+  it('refreshes only a never-offered failed resume opening under the same id', async () => {
+    let overflow = true;
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
+      prepareText: entry => overflow ? `${entry.text}x` : entry.text });
+    const row = await enqueueInput(input({ sessionId: null, text: 'x'.repeat(96_000) }));
+    await expect(claimBrowserInput(row.id, 'resume-page', null, true)).rejects.toThrow('delivery limit');
+    const failed = (await listInputs()).find(entry => entry.id === row.id)!;
+    expect(failed).toMatchObject({ state: 'failed', owner: null });
+    await expect(requeueNeverOfferedResumeOpening(row.id, true)).rejects.toThrow('delivery limit');
+    expect((await listInputs()).find(entry => entry.id === row.id)).toEqual(failed);
+    configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
+      prepareText: entry => entry.text });
+    const retried = await requeueNeverOfferedResumeOpening(row.id, true);
+    expect(retried).toMatchObject({ id: row.id, state: 'queued', deliveryText: row.text });
+    expect((await listInputs()).map(entry => entry.id)).toEqual([row.id]);
+  });
+
   it('treats a missing durable outbox as an empty first-run queue', async () => {
     expect(await listInputs()).toEqual([]);
     expect(await enqueueInput(input())).toMatchObject({ state: 'queued' });

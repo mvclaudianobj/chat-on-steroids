@@ -1105,6 +1105,53 @@ function openingHeldElsewhere(inputId: string, browser: string | null): boolean 
 /** The chats each browser reported open in its last maintenance pass. */
 const browserChats = new Map<string, ReadonlySet<string>>();
 
+// Jarvis native read-aloud is read-only and can target a retained source chat after
+// Compact & Resume; keep its tab observations separate from current-chat work custody.
+const browserJarvisChats = new Map<string, ReadonlySet<string>>();
+type JarvisPlaybackAction = 'play' | 'stop' | 'status';
+type JarvisPlaybackOutcome = 'played' | 'absent' | 'unavailable' | 'refused' | 'stopped' | 'playing' | 'finished' | 'unknown';
+type JarvisPlaybackRequest = {
+  id: string; action: JarvisPlaybackAction; sessionId: string; conversationId: string; messageId: string; turnId?: string;
+  slot: ChatSlot; browserId: string; tabId: number | null; documentId: string | null;
+  resolve: (result: { outcome: JarvisPlaybackOutcome } | null) => void; timer: ReturnType<typeof setTimeout>;
+};
+const jarvisPlaybackRequests = new Map<string, JarvisPlaybackRequest>();
+const jarvisNativePlaybackOwners = new Map<string, { conversationId: string; messageId: string; slot: ChatSlot;
+  browserId: string; tabId: number; documentId: string }>();
+
+/** Route a short-lived request only through a browser proven to own this session's slot. */
+export async function requestJarvisNativePlayback(input: {
+  action: JarvisPlaybackAction; sessionId: string; conversationId: string; messageId: string; turnId?: string
+}): Promise<{ outcome: JarvisPlaybackOutcome } | null> {
+  if (!/^[a-zA-Z0-9-]{8,64}$/.test(input.sessionId) || !conversationId(input.conversationId) ||
+      !/^[a-zA-Z0-9:_-]{1,180}$/.test(input.messageId)) return null;
+  const session = await findSessionByConversation(input.conversationId, { includeHistorical: true, requireUnique: true }).catch(() => null);
+  if (!session || session.id !== input.sessionId || !session.chatIds.includes(input.conversationId)) return null;
+  const ownerSlot = await owningSlot(session.id);
+  const slot = ownerSlot ?? (slotRoutingReady() ? null : 1);
+  if (!slot) return null;
+  const active = jarvisNativePlaybackOwners.get(input.sessionId);
+  let browserId: string | null = null;
+  let tabId: number | null = null;
+  let documentId: string | null = null;
+  if (input.action === 'stop' || input.action === 'status') {
+    if (!active || active.conversationId !== input.conversationId || active.messageId !== input.messageId ||
+        active.slot !== slot || !browserAllowedInSlot(slot, active.browserId)) return null;
+    browserId = active.browserId; tabId = active.tabId; documentId = active.documentId;
+  } else {
+    const holders = [...browserJarvisChats].filter(([browser, chats]) => chats.has(input.conversationId) &&
+      Date.now() - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS && browserAllowedInSlot(slot, browser)).map(([browser]) => browser);
+    if (holders.length !== 1) return null;
+    browserId = holders[0]!;
+  }
+  const id = randomUUID();
+  return new Promise(resolve => {
+    const timer = setTimeout(() => { jarvisPlaybackRequests.delete(id); resolve(null); }, input.action === 'play' ? 20_000 : 4500);
+    jarvisPlaybackRequests.set(id, { id, ...input, slot, browserId: browserId!, tabId, documentId, resolve, timer });
+    wakeBrowserWork();
+  });
+}
+
 /** The browsers that reported this chat open and are still polling. */
 function chatHolders(conversationId: string): string[] {
   const now = Date.now();
@@ -3192,8 +3239,10 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
  * not unattended, has no usable summary, or the reopen is refused; the ordinary backoff then goes on.
  */
 async function continueStuckFromSavedSummary(entry: { token: string; sessionId: string; from: string; openedAt: number }, watch: { continuedFromSaved?: boolean },
-  why = 'never reached ChatGPT'): Promise<boolean> {
-  watch.continuedFromSaved = true;
+  why = 'never reached ChatGPT', allowConfirmedMissingBrief = false): Promise<boolean> {
+  const current = continuationByToken(entry.token);
+  if (!current || current.sessionId !== entry.sessionId || current.from !== entry.from || current.openedAt !== entry.openedAt)
+    return false;
   // Unattended means Goal or Loop on and the chat not blocked (a block keeps the switch's state; CodeRabbit on #2019).
   const unattended = (): boolean => !goalBlockReason(entry.from) && goalArmedFor(entry.from) && goalSwitchFor(entry.from).enabled;
   // Each refusal says why, once per ticket (this runs once per ticket; CodeRabbit on #2019).
@@ -3203,6 +3252,12 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   };
   const attended = (): string => goalBlockReason(entry.from) ? 'the chat is blocked' : 'Goal and Loop are off for this chat';
   if (!unattended()) return skip(attended());
+  // A reload receipt only proves the page was refreshed. A source prompt that crossed the Send
+  // fence stays live until its marked message is recorded or the reloaded page proves it absent.
+  if (current.sourceSend.state === 'sent' ||
+      (current.sourceSend.state === 'dispatched-unresolved' && !Number.isFinite(current.sourceSend.undeliveredAt) &&
+        !(allowConfirmedMissingBrief && typeof current.sourceSend.before !== 'string')))
+    return skip('the source Send is still unresolved');
   const session = await getSession(entry.sessionId).catch(() => null);
   if (!session) return skip('its session could not be read');
   if (session.conversationId !== entry.from) return skip('the session has moved to another chat');
@@ -3212,7 +3267,11 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   if (!await savedSummaryUsable(entry.sessionId, session.lastHandoffId)) return skip(`saved summary ${session.lastHandoffId} is empty or unusable`);
   if (!unattended()) return skip(attended());
   try {
-    await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId, { token: entry.token, openedAt: entry.openedAt, from: entry.from });
+    await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId, {
+      token: entry.token, openedAt: entry.openedAt, from: entry.from, automaticRecovery: true,
+      ...(allowConfirmedMissingBrief ? { allowConfirmedMissingBriefAutomaticSource: true } : {})
+    });
+    watch.continuedFromSaved = true;
     logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} ${why}; ` +
       `the ${goalSwitchFor(entry.from).mode} chat continues in a new chat from saved summary ${session.lastHandoffId}`);
     return true;
@@ -3656,7 +3715,13 @@ export async function compactSession(sessionId: string): Promise<SessionControls
   }
 }
 /** The exact waiting Compact & Resume ticket a saved-summary request was made for (offer, or the unattended caller). */
-export interface SavedSummaryTicket { token: string; openedAt: number; from: string }
+export interface SavedSummaryTicket {
+  token: string;
+  openedAt: number;
+  from: string;
+  automaticRecovery?: boolean;
+  allowConfirmedMissingBriefAutomaticSource?: boolean;
+}
 const awaitingCompaction = (entry: ContinuationView | null): boolean =>
   !!entry && entry.state === 'awaiting-summary' && !entry.handoffId && entry.sourceSend.state === 'not-attempted'
   && !isAccountMigrationToken(entry.token);
@@ -3675,8 +3740,18 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
     lineage: summary.chatIds.join('\u0000')
   }));
   const lineage = initial.lineage;
-  const sameTicket = (entry: ContinuationView | null): boolean => !!entry && !!ticket && entry.token === ticket.token
-    && entry.openedAt === ticket.openedAt && entry.from === ticket.from && awaitingCompaction(entry);
+  const sameTicket = (entry: ContinuationView | null): boolean => {
+    if (!entry || !ticket || entry.token !== ticket.token || entry.openedAt !== ticket.openedAt || entry.from !== ticket.from) return false;
+    if (awaitingCompaction(entry)) return true;
+    // The unattended path may retire an automatic source request after a page proved it
+    // undelivered. For older pages with no pre-click message id, a confirmed hourly reload
+    // without a brief is the only available proof. Keep the dispatch state until abort so a
+    // positive ACK racing either proof can still win the lock.
+    return ticket.automaticRecovery === true && entry.automatic === true && !isAccountMigrationToken(entry.token) &&
+      entry.state === 'awaiting-summary' && entry.handoffId === null && entry.sourceSend.state === 'dispatched-unresolved' &&
+      (Number.isFinite(entry.sourceSend.undeliveredAt) ||
+        (ticket.allowConfirmedMissingBriefAutomaticSource === true && typeof entry.sourceSend.before !== 'string'));
+  };
   if (observed && !sameTicket(observed)) throw new Error('conversation_changed');
   if (!observed && ticket) throw new Error('conversation_changed');
   const conversation = await controlledConversation(sessionId);
@@ -3715,6 +3790,8 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
     if (!await cancelResumeNow(sessionId, {
       token: ticket.token,
       from: ticket.from,
+      ...(ticket.automaticRecovery ? { allowProvenUndeliveredAutomaticSource: true } : {}),
+      ...(ticket.allowConfirmedMissingBriefAutomaticSource ? { allowConfirmedMissingBriefAutomaticSource: true } : {}),
       historySeq: initial.historySeq,
       validate: current => lifecycle === bridgeLifecycleEpoch && current.conversationId === conversation &&
         current.chatIds.join('\u0000') === lineage && current.lastHandoffId === handoffId &&
@@ -3797,12 +3874,25 @@ export function observedChatTabCount(): number {
   return seen.size;
 }
 /**
- * The wait manager's wake: open the chat's tab through the ordinary no-tab recovery (it honours
- * the background-chats setting, never steals focus on its own, and every recovery fence applies).
+ * The wait manager's wake: reuse a fresh observation from this chat's assigned browser when it
+ * already proves the tab is open. The history probe still runs; a provider limit reschedules the
+ * wait without manufacturing another no-tab repair for the same page.
  */
-export function openWaitingChatInBackground(conversationId: string, sessionId: string, wakeAt: number): boolean {
+export async function openWaitingChatInBackground(conversationId: string, sessionId: string, wakeAt: number,
+  slot: ChatSlot): Promise<boolean> {
   releaseAutomaticallyClosedConversation(conversationId);
   explicitTabReopenConversations.add(conversationId);
+  const now = Date.now();
+  for (const [browserId, observation] of browserTabObservations) {
+    const seenAt = browserSeenAt.get(browserId) ?? 0;
+    if (observation.generation !== tabObservationGeneration || observation.slot !== slot ||
+        observedSlotForTabPolicy(browserId) !== slot || !observation.open.has(conversationId) ||
+        now - observation.observedAt < 0 || now - observation.observedAt >= BROWSER_PRESENT_MS ||
+        now - seenAt < 0 || now - seenAt >= BROWSER_PRESENT_MS) continue;
+    if (!await slotAllowsSession(browserId, sessionId, conversationId)) continue;
+    logInfo(`recovery: ${conversationId} is already observed in slot ${slot}; probing history without opening another tab`);
+    return true;
+  }
   return queueBrowserRecovery(conversationId, sessionId, `no-tab:history-wait:${wakeAt}`, 'no-tab');
 }
 /** Account migration's fence: a running turn, local tool or native approval card on the current chat. */
@@ -4375,15 +4465,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   if (route === '/status') {
     const live = liveConversations();
     let openConversations: string[] = [];
+    let jarvisConversations: string[] = [];
     let stalledConversations: string[] = [];
     let revealRequested = false;
     let imageExportRequested = false;
     if (req.method === 'POST') {
-      const body = await readBody(req) as { openConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
+      const body = await readBody(req) as { openConversations?: unknown; jarvisConversations?: unknown; stalledConversations?: unknown; updateHold?: unknown; canReveal?: unknown; canExportImages?: unknown; chatGptSignedIn?: unknown; chatgptAccess?: unknown };
       if (!Array.isArray(body?.openConversations) || body.openConversations.length > 10_000 || body.openConversations.some(id => !conversationId(id))) {
         return json(res, 400, { error: 'invalid_open_conversations' }, origin);
       }
       openConversations = body.openConversations as string[];
+      if (body.jarvisConversations !== undefined && (!Array.isArray(body.jarvisConversations) || body.jarvisConversations.length > 10_000 ||
+          body.jarvisConversations.some(id => !conversationId(id)))) return json(res, 400, { error: 'invalid_jarvis_conversations' }, origin);
+      jarvisConversations = (body.jarvisConversations ?? []) as string[];
       if (body.stalledConversations !== undefined &&
           (!Array.isArray(body.stalledConversations) || body.stalledConversations.length > 10_000 || body.stalledConversations.some(id => !conversationId(id)))) {
         return json(res, 400, { error: 'invalid_stalled_conversations' }, origin);
@@ -4403,6 +4497,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const browserId = browserOf(req);
     const approved = await Promise.all(openConversations.map(id => slotAllowsSession(browserId, null, id)));
     const openSet = new Set(openConversations.filter((_, index) => approved[index]));
+    const approvedJarvis = await Promise.all(jarvisConversations.map(async id => {
+      const session = await findSessionByConversation(id, { includeHistorical: true, requireUnique: true }).catch(() => null);
+      if (!session || !session.chatIds.includes(id)) return false;
+      const slot = await owningSlot(session.id);
+      return slot !== null && browserAllowedInSlot(slot, browserId);
+    }));
+    const jarvisOpenSet = new Set(jarvisConversations.filter((_, index) => approvedJarvis[index]));
     const ownedLive = (await Promise.all(live.map(async row =>
       await slotAllowsSession(browserId, row.sessionId, row.conversationId) ? row : null)))
       .filter((row): row is NonNullable<typeof row> => row !== null);
@@ -4435,7 +4536,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const action = repairAction === 'reloaded' || repairAction === 'reopened' || repairAction === 'resumed' ||
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
     if (repaired) {
-      await confirmRepair(repaired.slice(0, 64), action);
+      await confirmRepair(repaired.slice(0, 64), action, browserId);
     } else if (repairFailed) {
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
@@ -4450,7 +4551,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const inputRows = await listInputs();
     const browser = browserId;
     if (browser) browserSeenAt.set(browser, Date.now());
-    if (browser && req.method === 'POST') browserChats.set(browser, openSet);
+    if (browser && req.method === 'POST') {
+      browserChats.set(browser, openSet);
+      browserJarvisChats.set(browser, jarvisOpenSet);
+    }
     const canReveal = req.method === 'POST' && revealRequested;
     if (canReveal) revealBrowsers.set(browser ?? '', Date.now());
     const follow = canReveal ? takeFollow(browser) : null;
@@ -4521,6 +4625,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         browserOnly: getConfig().ui.browserOnly === true,
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
+        jarvisPlaybackRequests: [...jarvisPlaybackRequests.values()].filter(row => row.browserId === browser &&
+          browserAllowedInSlot(row.slot, browser) && (row.action === 'play' || (row.tabId !== null && row.documentId !== null)))
+          .map(({ id, action, sessionId, conversationId, messageId, turnId, tabId, documentId }) =>
+            ({ id, action, sessionId, conversationId, messageId, ...(turnId ? { turnId } : {}), ...(tabId !== null ? { tabId } : {}),
+              ...(documentId !== null ? { documentId } : {}) })),
         commands: slotRoutingReady()
           ? commands.filter(row => row.slot && browserAllowedInSlot(row.slot, browser)).length
           : commands.length,
@@ -4555,6 +4664,48 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       },
       origin
     );
+  }
+
+  if (route === '/jarvis/playback/ack' && req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try { body = await readBody(req) as Record<string, unknown>; }
+    catch (err) { if ((err as Error).message === 'body_too_large') return tooLarge(res, origin); return json(res, 400, { error: 'bad_request' }, origin); }
+    const id = typeof body['id'] === 'string' ? body['id'] : '';
+    const browser = browserOf(req);
+    const request = jarvisPlaybackRequests.get(id);
+    const tabId = Number.isSafeInteger(body['tabId']) ? body['tabId'] as number : null;
+    const documentId = typeof body['documentId'] === 'string' && body['documentId'].length <= 128 ? body['documentId'] : null;
+    const outcome = body['outcome'];
+    const pageUnavailable = request?.action === 'play' && tabId === -1 && documentId === 'unknown' &&
+      (outcome === 'unavailable' || outcome === 'refused');
+    const reason = typeof body['reason'] === 'string' && /^[a-zA-Z0-9:._-]{1,100}$/.test(body['reason']) ? body['reason'] : null;
+    if (!request || !browser || request.browserId !== browser || !browserAllowedInSlot(request.slot, browser) ||
+        body['conversationId'] !== request.conversationId || body['messageId'] !== request.messageId ||
+        (!pageUnavailable && (tabId === null || !documentId)) ||
+        (request.action === 'play' && !['played', 'absent', 'unavailable', 'refused'].includes(String(outcome))) ||
+        (request.action === 'stop' && !['stopped', 'refused'].includes(String(outcome))) ||
+        (request.action === 'status' && !['playing', 'finished', 'unknown', 'unavailable', 'refused'].includes(String(outcome))) ||
+        (!pageUnavailable && request.tabId !== null && request.tabId !== tabId) ||
+        (!pageUnavailable && request.documentId !== null && request.documentId !== documentId))
+      return json(res, 409, { error: 'jarvis_playback_stale' }, origin);
+    const current = await findSessionByConversation(request.conversationId, { includeHistorical: true, requireUnique: true }).catch(() => null);
+    const currentSlot = current?.id === request.sessionId ? await owningSlot(request.sessionId) : null;
+    if (!current || current.id !== request.sessionId || !current.chatIds.includes(request.conversationId) ||
+        (slotRoutingReady() && (currentSlot !== request.slot || observedSlotForTabPolicy(browser) !== request.slot)))
+      return json(res, 409, { error: 'jarvis_playback_owner_changed' }, origin);
+    clearTimeout(request.timer);
+    jarvisPlaybackRequests.delete(id);
+    if (outcome === 'unavailable' || outcome === 'refused')
+      logWarn(`jarvis: native playback ${outcome} reason=${reason ?? 'not-reported'} sessionId=${request.sessionId} slot=${request.slot} action=${request.action} tab=${tabId}`);
+    if (request.action === 'play' && outcome === 'played') {
+      jarvisNativePlaybackOwners.set(request.sessionId, { conversationId: request.conversationId, messageId: request.messageId,
+        slot: request.slot, browserId: browser, tabId, documentId });
+    } else if ((request.action === 'stop' && outcome === 'stopped') ||
+        (request.action === 'status' && outcome === 'finished')) {
+      jarvisNativePlaybackOwners.delete(request.sessionId);
+    }
+    request.resolve({ outcome: outcome as JarvisPlaybackOutcome });
+    return json(res, 200, { ok: true }, origin);
   }
 
   // ChatGPT's own plugin list names the Core plugin: it is created in this account. The id is only
@@ -10182,6 +10333,8 @@ export async function cancelResumeNow(
     from: string;
     historySeq?: number;
     validate?: (summary: Readonly<SessionSummary>) => boolean;
+    allowProvenUndeliveredAutomaticSource?: boolean;
+    allowConfirmedMissingBriefAutomaticSource?: boolean;
   }
 ): Promise<boolean> {
   if (unresolvedDestinationForSession(sessionId)) return false;
@@ -10199,7 +10352,9 @@ export async function cancelResumeNow(
   if (entry && entry.state !== 'aborted') {
     aborted = await abortContinuationNow(entry.token, 'cancelled',
       expected?.historySeq !== undefined && expected.validate
-        ? { sessionId, from: expected.from, historySeq: expected.historySeq, validate: expected.validate }
+        ? { sessionId, from: expected.from, historySeq: expected.historySeq, validate: expected.validate,
+            allowProvenUndeliveredAutomaticSource: expected.allowProvenUndeliveredAutomaticSource,
+            allowConfirmedMissingBriefAutomaticSource: expected.allowConfirmedMissingBriefAutomaticSource }
         : expected ? { sessionId, from: expected.from } : undefined);
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;
@@ -13222,8 +13377,8 @@ function noticeRefusal(key: string, message: string): void {
 
 /**
  * Idle app-owned pages are a reusable resource, independent of durable chat/worker life.
- * Two minutes gives follow-ups a warm page; the CEO's configurable thirty-minute
- * default releases an unused ordinary renderer (or Never keeps it indefinitely).
+ * Two minutes gives follow-ups a warm page; the five-minute default releases an unused
+ * ordinary renderer (or Never keeps it indefinitely).
  * The extension still proves the exact document has no draft or generation before closing.
  */
 async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
@@ -13232,8 +13387,9 @@ async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
   // pendingBrowserInputs() could make the latter newer while the former stays stale.
   const policyRevision = tabPolicyRevision;
   const summaries = await listUsageSessions();
+  const supersededSources = new Set(supersededSourceConversations());
   const openConversations = slot === 1 && legacySingleSlotTabPolicy() ? visible
-    : visibleConversationsForSlot(summaries, visible, slot);
+    : visibleConversationsForSlot(summaries, visible, slot, supersededSources);
   const closeIdleMinutes: number | null = slot ? getSlotRoutingConfig(slot)?.closeIdleTabsMinutes ?? null : null;
   const idleCloseAfterMs = closeIdleMinutes === null ? null : closeIdleMinutes * 60_000;
   // Existing cached metadata is the ownership index; never scan transcripts per browser poll.
@@ -14378,7 +14534,8 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
               watch.nextAt = confirmedAt + schedule.every;
               continue;
             }
-            if (await continueStuckFromSavedSummary(entry, watch, 'was asked for its brief but never produced one')) continue;
+            if (await continueStuckFromSavedSummary(entry, watch,
+              'was asked for its brief but never produced one', true)) continue;
           }
           // Otherwise the hourly reload was never confirmed (still queued, claimed without a receipt, or its offer
           // lapsed): nothing was collected, and the ticket tries again in an hour rather than replacing the chat.
@@ -15278,14 +15435,32 @@ function attributionRepairCurrent(repair: Repair, session: SessionSummary | null
  * this app is no longer waiting on - an older turn's, or one already re-queued - matches
  * nothing and closes nothing, which is the only safe reading of it.
  */
-async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null): Promise<void> {
+async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null,
+  browserId: string | null): Promise<void> {
   for (const [conversationId, repair] of repairsInFlight) {
     if (repair.state === 'handed' && repair.token === token) {
       if (!compactionRepairCurrent(conversationId, repair)) { repairsInFlight.delete(conversationId); return; }
       if (action === 'present') {
         // The chat had a tab again by the time the browser acted, usually the one a worker wake
         // just opened. Nothing was reloaded, so nothing is waiting to come back (#864).
+        // This receipt is also a positive tab observation. Without it, history-wait's probe can
+        // keep seeing the chat as absent and queue another no-tab repair every minute, even though
+        // this exact browser just proved the tab exists.
+        const observedSlot = observedSlotForTabPolicy(browserId);
+        if (browserId && observedSlot !== null && await slotAllowsSession(browserId, repair.sessionId, conversationId)) {
+          const previous = browserTabObservations.get(browserId);
+          const open = previous?.slot === observedSlot && previous.generation === tabObservationGeneration
+            ? new Set(previous.open)
+            : new Set<string>();
+          open.add(conversationId);
+          browserTabObservations.set(browserId, {
+            generation: tabObservationGeneration,
+            sequence: previous?.generation === tabObservationGeneration ? previous.sequence + 1 : 1,
+            observedAt: Date.now(), open, slot: observedSlot
+          });
+        }
         logInfo(`bridge: ${conversationId} was already open again; the browser left its tab as it was`);
+        await updateRepairProgress(conversationId, repair, 'Chat was already open; no reload was needed.');
         repair.state = 'done';
         repairsInFlight.delete(conversationId);
         return;
@@ -17096,6 +17271,9 @@ export function workerBriefForTests(agent: string, task: string): string {
 export function resetBridgeForTests(): void {
   commandTransitionWaitObserverForTests = null;
   resetSlotRoutingForTests();
+  for (const request of jarvisPlaybackRequests.values()) { clearTimeout(request.timer); request.resolve(null); }
+  jarvisPlaybackRequests.clear();
+  jarvisNativePlaybackOwners.clear();
   resetHistoryTelemetryForTests();
   commandDeliveryInFlight.clear();
   resetApprovalWaits();
@@ -17150,6 +17328,7 @@ export function resetBridgeForTests(): void {
   lastSeenAt = null;
   browserSeenAt.clear();
   browserChats.clear();
+  browserJarvisChats.clear();
   revealBrowsers.clear();
   imageExportBrowsers.clear();
   for (const entry of pendingReveals.splice(0)) entry.settle(false);

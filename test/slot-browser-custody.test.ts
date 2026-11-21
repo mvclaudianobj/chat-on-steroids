@@ -45,4 +45,28 @@ describe('slot browser tab custody', () => {
     expect(visibleConversationsForSlot(rows, new Set(['legacy']), 1)).toEqual(new Set(['legacy']));
     expect(visibleConversationsForSlot(rows, new Set(['legacy']), 2)).toEqual(new Set());
   });
+
+  it('keeps a committed Compact & Resume source under its session slot for tab retirement', () => {
+    const retiredSource = 'source-chat';
+    const destination = 'resumed-chat';
+    const rows = [{ conversationId: destination, slot: 2 as const,
+      committedResumeHandoffBySource: { [retiredSource]: { to: destination, handoffId: 'handoff-1' } } }];
+    const visible = new Set([retiredSource, destination]);
+    const retired = new Set([retiredSource]);
+
+    expect(visibleConversationsForSlot(rows, visible, 2, retired)).toEqual(new Set([retiredSource, destination]));
+    expect(visibleConversationsForSlot(rows, visible, 1, retired)).toEqual(new Set());
+    expect(visibleConversationsForSlot(rows, visible, 2)).toEqual(new Set([destination]));
+  });
+
+  it('fails closed when a historical source has conflicting slot owners', () => {
+    const source = 'source-chat';
+    const retired = new Set([source]);
+    const rows = [
+      { conversationId: 'resumed-one', slot: 1 as const, committedResumeHandoffBySource: { [source]: {} } },
+      { conversationId: 'resumed-two', slot: 2 as const, committedResumeHandoffBySource: { [source]: {} } },
+    ];
+    expect(visibleConversationsForSlot(rows, new Set([source]), 1, retired)).toEqual(new Set());
+    expect(visibleConversationsForSlot(rows, new Set([source]), 2, retired)).toEqual(new Set());
+  });
 });

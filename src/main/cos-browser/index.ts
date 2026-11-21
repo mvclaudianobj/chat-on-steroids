@@ -31,7 +31,7 @@ export const cosBrowser = new CosBrowser({
 
 cosBrowser.setTabPolicy({
   max: () => getSlotRoutingConfig(1)?.tabsToKeepOpen ?? 16,
-  idleMs: () => Math.max(120_000, (getSlotRoutingConfig(1)?.closeIdleTabsMinutes ?? 30) * 60_000),
+  idleMs: () => Math.max(120_000, (getSlotRoutingConfig(1)?.closeIdleTabsMinutes ?? 5) * 60_000),
   workIdle: async () => {
     if (liveConversations().some(chat => chat.generating || chat.activeTurnId) ||
         approvalWaitingChats().length > 0 || runningToolCalls(null) > 0 ||
@@ -81,7 +81,7 @@ export async function openConfirmedSlotBrowser(slot: 2 | 3, stillAllowed: () => 
     });
     browser.setTabPolicy({
       max: () => getSlotRoutingConfig(slot)?.tabsToKeepOpen ?? 16,
-      idleMs: () => Math.max(120_000, (getSlotRoutingConfig(slot)?.closeIdleTabsMinutes ?? 30) * 60_000),
+      idleMs: () => Math.max(120_000, (getSlotRoutingConfig(slot)?.closeIdleTabsMinutes ?? 5) * 60_000),
       workIdle: async () => {
         if (liveConversations().some(chat => chat.generating || chat.activeTurnId) ||
             approvalWaitingChats().length > 0 || runningToolCalls(null) > 0 ||

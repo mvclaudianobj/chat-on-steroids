@@ -26,7 +26,7 @@ import {
 const KEY = 'chat-marks.jarvis.settings.v1';
 type Engine = 'provider' | 'cliproxy' | 'local' | 'windows' | 'voice-studio';
 type EngineChoice = 'auto' | Engine;
-type TtsEngine = 'auto' | 'provider' | 'local' | 'system' | 'voice-studio';
+type TtsEngine = 'auto' | 'provider' | 'local' | 'system' | 'voice-studio' | 'chatgpt-native';
 export type JarvisPhase = 'idle' | 'listening' | 'stopping' | 'transcribing' | 'thinking' | 'speaking';
 type Preferences = {
   enabled: boolean; key: 'F8' | 'F9' | 'F10' | 'F11'; language: string; tts: boolean; voice: string; engine: EngineChoice; audioModel: string;
@@ -54,7 +54,7 @@ export function parseJarvisPreferences(value: unknown): Preferences {
     voice: typeof data.voice === 'string' ? data.voice.slice(0, 120) : '',
     engine,
     audioModel: typeof data.audioModel === 'string' && /^[\w./-]{0,128}$/.test(data.audioModel) ? data.audioModel : '',
-    ttsEngine: data.ttsEngine === 'provider' || data.ttsEngine === 'local' || data.ttsEngine === 'system' || data.ttsEngine === 'voice-studio' ? data.ttsEngine : 'auto',
+    ttsEngine: data.ttsEngine === 'provider' || data.ttsEngine === 'local' || data.ttsEngine === 'system' || data.ttsEngine === 'voice-studio' || data.ttsEngine === 'chatgpt-native' ? data.ttsEngine : 'auto',
     studioVoice: typeof data.studioVoice === 'string' && /^[a-zA-Z0-9][\w.:-]{0,127}$/.test(data.studioVoice) ? data.studioVoice : '',
     studioStt: data.studioStt === true,
     continuous: data.continuous === true,
@@ -82,7 +82,6 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const maybe = <T extends HTMLElement>(id: string): T | null => document.getElementById(id) as T | null;
   const button = find<HTMLButtonElement>('jarvisTalk');
-  const pauseSpeech = maybe<HTMLButtonElement>('jarvisPauseSpeech');
   const status = find<HTMLElement>('jarvisSettingsStatus');
   const targetLabel = maybe<HTMLElement>('jarvisActiveChat');
   const readiness = maybe<HTMLElement>('jarvisReadiness');
@@ -239,6 +238,11 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   // A native outbox acceptance is NOT a ChatGPT turn. Only the browser's recorded
   // user_message with this exact inputId can bind the resulting assistant turn.
   let nativePending: { sessionId: string; inputId: string; generation: number } | null = null;
+  let nativePlayback: { sessionId: string; conversationId: string; messageId: string; turnId?: string } | null = null;
+  let nativePoll: ReturnType<typeof setTimeout> | null = null;
+  let nativePlaybackRequestEpoch = 0;
+  let nativePlaybackPending = false;
+  let nativePlaybackRequestTarget: { sessionId: string; conversationId: string; messageId: string } | null = null;
   let nativeDeadline: ReturnType<typeof setTimeout> | null = null;
   let answerDone = false;
   let resumeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -353,6 +357,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   let provider: ProviderCapability = { checked: false, primary: false, fallback: false, ffmpeg: false, stt: [], tts: [], error: null };
   let providerCheckGeneration = 0;
   let providerStatusConfig: string | null = null;
+  let nativeFallbackSpeech = false;
   let media: { recorder: MediaRecorder; stream: MediaStream; chunks: Blob[]; bytes: number; id: number; mode: Engine } | null = null;
   // An explicit offline choice is a privacy boundary: never send its audio to a
   // remote fallback when whisper.cpp is unavailable or returns no speech.
@@ -370,17 +375,28 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   // completed answer; the main process owns the definitive credential check.
   const providerSpeaks = (): boolean => jarvisVoiceTtsReady(preferences.provider) && typeof api.jarvisSpeak === 'function' &&
     (preferences.ttsEngine === 'provider' || preferences.ttsEngine === 'auto');
+  const usesNativeVoice = (sessionId: string, conversationId: string | null): boolean => {
+    if (preferences.ttsEngine === 'chatgpt-native') return true;
+    const chat = selected();
+    return preferences.ttsEngine === 'auto' && !!conversationId && chat?.engine === 'chatgpt' &&
+      chat.id === sessionId && chat.conversationId === conversationId;
+  };
+  const nativeVoiceSelected = (): boolean => {
+    const chat = selected();
+    return preferences.ttsEngine === 'chatgpt-native' ||
+      (preferences.ttsEngine === 'auto' && chat?.engine === 'chatgpt' && !!chat.conversationId);
+  };
   const localSpeaks = (): boolean => localVoice && typeof api.jarvisLocalSpeak === 'function' &&
-    (preferences.ttsEngine === 'local' || preferences.ttsEngine === 'auto');
-  /** Same order as the speech queue: an explicit Local choice, or Auto without a provider voice, uses Piper. */
-  const piperFirst = (): boolean => localSpeaks() && (preferences.ttsEngine === 'local' || !providerSpeaks());
+    (preferences.ttsEngine === 'local' || preferences.ttsEngine === 'auto' || preferences.ttsEngine === 'chatgpt-native');
+  /** Explicit Local, native fallback, or Auto without a provider voice uses Piper. */
+  const piperFirst = (): boolean => localSpeaks() && (nativeFallbackSpeech || preferences.ttsEngine === 'local' || preferences.ttsEngine === 'chatgpt-native' || !providerSpeaks());
   const gateReason = (): JarvisTrace['reason'] => !preferences.tts ? 'tts-disabled'
     : preferences.ttsEngine === 'voice-studio' && studioReady && !!preferences.studioVoice ? 'provider'
       : piperFirst() ? 'local' : providerSpeaks() ? 'provider' : systemSpeech() ? 'system' : 'unavailable';
-  const speaks = (): boolean => preferences.tts && ((preferences.ttsEngine === 'voice-studio' && studioReady && !!preferences.studioVoice) || providerSpeaks() || localSpeaks() || systemSpeech());
+  const speaks = (): boolean => preferences.tts && (nativeVoiceSelected() || (preferences.ttsEngine === 'voice-studio' && studioReady && !!preferences.studioVoice) || providerSpeaks() || localSpeaks() || systemSpeech());
   const traceGate = (reason: JarvisTrace['reason'], sessionId?: string, turnId?: string): void => {
     trace('gate', { reason, sessionId, turnId, enabled: preferences.enabled, tts: preferences.tts,
-      consented, target: !!eligible(), engine: preferences.ttsEngine === 'voice-studio' ? 'provider' : preferences.ttsEngine,
+      consented, target: !!eligible(), engine: preferences.ttsEngine === 'voice-studio' ? 'provider' : preferences.ttsEngine === 'chatgpt-native' ? 'local' : preferences.ttsEngine,
       providerReady: jarvisVoiceTtsReady(preferences.provider), providerChecked: provider.checked,
       providerSpeaks: providerSpeaks(), localSpeaks: localSpeaks(), systemSpeech: systemSpeech() });
   };
@@ -446,10 +462,6 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       [sample.first ?? '—', sample.meanGap ?? '—', sample.played, sample.failures, sample.queuePeak]);
   };
 
-  let activeAudio: HTMLAudioElement | null = null;
-  let pauseConventionalAudio: (() => void) | null = null;
-  let resumeConventionalAudio: (() => void) | null = null;
-  let activeStream: JarvisProgressiveAudio | null = null;
   const speech = new JarvisSpeechQueue<Playable>({
     synthesize: async (text, signal, groupId) => {
       if (preferences.ttsEngine === 'voice-studio' && preferences.studioVoice && studioReady && api.jarvisStudioSpeak) {
@@ -507,15 +519,12 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       trace('decision', { reason: systemSpeech() ? 'system' : 'unavailable' });
       return { kind: 'system', text };
     },
-    pause: () => { activeStream?.pause(); if (pauseConventionalAudio) pauseConventionalAudio(); else activeAudio?.pause(); if (systemSpeechApi()) speechSynthesis.pause(); },
-    resume: () => { activeStream?.resume(); resumeConventionalAudio?.(); if (systemSpeechApi()) speechSynthesis.resume(); },
     play: (item, signal) => new Promise<void>((resolve, reject) => {
       const metric = playbackMetric;
       if (item.kind === 'stream') {
-        activeStream = item.player;
         void item.player.play(signal, () => recordFirstPlaying(metric))
           .then(() => { if (!signal.aborted) recordEnded(metric); resolve(); }, reject)
-          .finally(() => { if (activeStream === item.player) activeStream = null; item.player.cancel(); liveStreams.delete(item.player); });
+          .finally(() => { item.player.cancel(); liveStreams.delete(item.player); });
         return;
       }
       if (signal.aborted) { if (item.kind === 'audio') URL.revokeObjectURL(item.url); resolve(); return; }
@@ -533,47 +542,24 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         return;
       }
       const audio = new Audio(item.url);
-      activeAudio = audio;
       let settled = false;
-      let playPending = false;
-      let pausedPending = false;
       const done = (error?: unknown): void => {
         if (settled) return;
         settled = true;
-        if (activeAudio === audio) { activeAudio = null; pauseConventionalAudio = null; resumeConventionalAudio = null; }
         audio.onended = audio.onerror = audio.onplaying = null;
         URL.revokeObjectURL(item.url);
         if (error) reject(error); else resolve();
       };
-      const start = (): void => {
-        if (settled || signal.aborted || speech.paused || playPending) return;
-        playPending = true;
-        void audio.play().then(() => {
-          playPending = false;
-          pausedPending = false;
-          if (settled || signal.aborted) return;
-          if (speech.paused) audio.pause();
-        }).catch(error => {
-          playPending = false;
-          if (settled || signal.aborted) return;
-          const expectedPause = pausedPending && (error as { name?: string })?.name === 'AbortError';
-          pausedPending = false;
-          if (!expectedPause) { done(error); return; }
-          // Resume may have arrived before this rejection settled: retry the same Audio/URL once the old play promise is done.
-          start();
-        });
-      };
-      pauseConventionalAudio = () => { if (playPending) pausedPending = true; audio.pause(); };
-      resumeConventionalAudio = () => { start(); };
       audio.onplaying = () => recordFirstPlaying(metric);
       audio.onended = () => { if (!signal.aborted) recordEnded(metric); done(); };
       audio.onerror = () => done(new Error('Audio playback failed'));
       signal.addEventListener('abort', () => { audio.pause(); done(); }, { once: true });
-      start();
+      void audio.play().catch(error => { if (!signal.aborted) done(error); });
     })
   }, {
-    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); paintSpeechPause(); },
+    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); },
     drained: () => {
+      nativeFallbackSpeech = false;
       if (manualAnswer) { manualAnswer = null; manualState(); }
       publishPlayback(); if (answerDone) turnComplete();
     },
@@ -584,25 +570,29 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       if (!detail.retrying) status.textContent = t('Jarvis could not speak part of the answer.');
     }
   });
-  const paintSpeechPause = (): void => {
-    if (!pauseSpeech) return;
-    pauseSpeech.hidden = !speech.speaking;
-    pauseSpeech.setAttribute('aria-pressed', String(speech.paused));
-    pauseSpeech.textContent = t(speech.paused ? 'Resume' : 'Pause');
-  };
-  pauseSpeech?.addEventListener('click', () => {
-    if (!speech.speaking) return;
-    if (speech.paused) speech.resume(); else speech.pause();
-    paintSpeechPause();
-  });
   /** Barge-in or cancel: stop the voice now, wherever it comes from. */
   const silence = (reason: JarvisTrace['reason']): void => {
+    nativePlaybackRequestEpoch++;
+    const pendingTarget = nativePlaybackRequestTarget;
+    nativePlaybackRequestTarget = null;
+    nativePlaybackPending = false;
+    if (pendingTarget) {
+      const nativeApi = api as AppApi & { jarvisNativeStop?: (sessionId: string, conversationId: string, messageId: string) => Promise<{ ok: boolean }> };
+      void nativeApi.jarvisNativeStop?.(pendingTarget.sessionId, pendingTarget.conversationId, pendingTarget.messageId).catch(() => undefined);
+    }
+    if (nativePlayback) {
+      const active = nativePlayback;
+      nativePlayback = null;
+      if (nativePoll) { clearTimeout(nativePoll); nativePoll = null; }
+      const nativeApi = api as AppApi & { jarvisNativeStop?: (sessionId: string, conversationId: string, messageId: string) => Promise<{ ok: boolean }> };
+      void nativeApi.jarvisNativeStop?.(active.sessionId, active.conversationId, active.messageId).catch(() => undefined);
+    }
     if (manualAnswer) { manualAnswer = null; manualState(); }
     if (speech.speaking || speech.queued || liveStreams.size) trace('cancel', { reason });
     speechGroup = null;
     playbackMetric = null;
+    nativeFallbackSpeech = false;
     speech.stop();
-    paintSpeechPause();
     for (const stream of liveStreams) stream.cancel();
     liveStreams.clear();
     void api.jarvisSpeakCancel?.().catch(() => undefined);
@@ -624,6 +614,58 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   });
   const clearNativeDeadline = (): void => {
     if (nativeDeadline) { clearTimeout(nativeDeadline); nativeDeadline = null; }
+  };
+  const nativeApi = api as AppApi & {
+    jarvisNativeSpeak?: (sessionId: string, conversationId: string, messageId: string, turnId?: string) => Promise<{ ok: boolean; data?: { outcome: string } }>;
+    jarvisNativeStop?: (sessionId: string, conversationId: string, messageId: string) => Promise<{ ok: boolean }>;
+    jarvisNativePlaybackStatus?: (sessionId: string, conversationId: string, messageId: string) => Promise<{ ok: boolean; data?: { outcome: string } }>;
+  };
+  const pollNativePlayback = (active: NonNullable<typeof nativePlayback>): void => {
+    if (nativePlayback !== active || !nativeApi.jarvisNativePlaybackStatus) return;
+    nativePoll = setTimeout(() => {
+      nativePoll = null;
+      if (nativePlayback !== active || selected()?.id !== active.sessionId || selected()?.conversationId !== active.conversationId) return;
+      void nativeApi.jarvisNativePlaybackStatus!(active.sessionId, active.conversationId, active.messageId).then(reply => {
+        if (nativePlayback !== active) return;
+        const outcome = reply.ok ? reply.data?.outcome : 'unavailable';
+        if (outcome === 'finished') {
+          nativePlayback = null;
+          if (phase === 'speaking') turnComplete();
+        } else pollNativePlayback(active);
+      }).catch(() => {
+        if (nativePlayback === active) pollNativePlayback(active);
+      });
+    }, 1000);
+  };
+  const tryNativePlayback = async (sessionId: string, conversationId: string | null, messageId: string | undefined, turnId?: string): Promise<'played' | 'failed' | 'cancelled'> => {
+    if (!conversationId || !messageId || !nativeApi.jarvisNativeSpeak || !usesNativeVoice(sessionId, conversationId)) return 'failed';
+    const previous = nativePlayback;
+    if (previous) void nativeApi.jarvisNativeStop?.(previous.sessionId, previous.conversationId, previous.messageId).catch(() => undefined);
+    nativePlayback = null;
+    if (nativePoll) { clearTimeout(nativePoll); nativePoll = null; }
+    const requestEpoch = ++nativePlaybackRequestEpoch;
+    nativePlaybackPending = true;
+    nativePlaybackRequestTarget = { sessionId, conversationId, messageId };
+    const reply = await nativeApi.jarvisNativeSpeak(sessionId, conversationId, messageId, turnId).catch(() => null);
+    const cancelled = requestEpoch !== nativePlaybackRequestEpoch;
+    if (requestEpoch === nativePlaybackRequestEpoch) {
+      nativePlaybackPending = false;
+      nativePlaybackRequestTarget = null;
+    }
+    if (cancelled || !usesNativeVoice(sessionId, conversationId) || selected()?.id !== sessionId || selected()?.conversationId !== conversationId) {
+      if (reply?.ok && reply.data?.outcome === 'played') void nativeApi.jarvisNativeStop?.(sessionId, conversationId, messageId).catch(() => undefined);
+      return 'cancelled';
+    }
+    if (!reply?.ok || reply.data?.outcome !== 'played') return 'failed';
+    nativePlayback = { sessionId, conversationId, messageId, ...(turnId ? { turnId } : {}) };
+    setPhase('speaking');
+    pollNativePlayback(nativePlayback);
+    return 'played';
+  };
+  const enqueuePiperFallback = (sentences: string[], groupId: string | undefined): void => {
+    if (!localSpeaks()) return;
+    nativeFallbackSpeech = true;
+    speech.enqueue(sentences, groupId);
   };
 
   const fillList = (id: string, values: readonly string[]): void => {
@@ -887,7 +929,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     return last;
   }
   function start(options: { handsFree?: boolean } = {}): void {
-    if (phase === 'speaking' || phase === 'thinking' || answer || nativePending) {
+    if (phase === 'speaking' || phase === 'thinking' || answer || nativePending || nativePlaybackPending) {
       // Barge-in: the person talks over Jarvis, so its voice stops at once.
       answer = null; nativePending = null; clearNativeDeadline(); answerDone = false; silence('new-turn');
       if (phase === 'speaking' || phase === 'thinking') phase = 'idle';
@@ -1032,6 +1074,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
 
   /** After a spoken answer, continuous conversation listens again; otherwise Jarvis waits. */
   function turnComplete(): void {
+    if (nativePlayback) return;
     answerDone = false;
     if (phase === 'thinking' || phase === 'speaking') setPhase('idle');
     if (!preferences.continuous || !preferences.enabled || !consented || running || !eligible() || !recorderAvailable) return;
@@ -1080,7 +1123,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         responseTurnId(turns, event.turnId) === turnId);
       if (terminal && terminal.kind === 'turn_end' && terminal.outcome !== 'completed') {
         // A stopped/failed turn cannot continue speech from buffered partials.
-        if (watch.streaming?.turnId === turnId) silence(terminal.outcome === 'stopped' ? 'user-stop' : 'failed');
+        if (watch.streaming?.turnId === turnId || (nativePlayback?.sessionId === watch.sessionId && nativePlayback.conversationId === watch.conversationId))
+          silence(terminal.outcome === 'stopped' ? 'user-stop' : 'failed');
         watch.pending.delete(questionId);
         watch.streaming = null;
         watch.spoken.add(key);
@@ -1094,6 +1138,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       const text = [...messages.values()].map(event => event.message.text).join('\n\n');
       if (!text.trim()) continue;
       if (watch.streaming?.turnId !== turnId && (speech.speaking || speech.queued)) silence('new-turn');
+      if (nativePlayback && (nativePlayback.sessionId !== watch.sessionId || nativePlayback.conversationId !== watch.conversationId ||
+          nativePlayback.messageId !== [...messages.values()].at(-1)?.messageId)) silence('new-turn');
       if (!watch.streaming || watch.streaming.questionId !== questionId || watch.streaming.turnId !== turnId) {
         watch.streaming = { questionId, turnId, splitter: new JarvisStreamingSplitter(), spokenChars: 0, snapshot: '' };
       }
@@ -1103,7 +1149,9 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       if (streaming.snapshot && !text.startsWith(streaming.snapshot)) continue;
       streaming.snapshot = text;
       const complete = !!terminal;
-      const sentences = complete ? streaming.splitter.finish(text) : streaming.splitter.push(text);
+      const nativeVoice = usesNativeVoice(watch.sessionId, watch.conversationId);
+      const sentences = nativeVoice ? (complete ? streaming.splitter.finish(text) : [])
+        : complete ? streaming.splitter.finish(text) : streaming.splitter.push(text);
       const bounded = sentences.filter(sentence => {
         streaming.spokenChars += sentence.length;
         return streaming.spokenChars <= MAX_SPOKEN;
@@ -1111,7 +1159,14 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       if (speaks() && bounded.length) {
         activateSpeechGroup(watch.sessionId, turnId);
         playbackMetric?.queued(bounded.length + speech.queued);
-        speech.enqueue(bounded, speechGroup?.id);
+        if (nativeVoice && complete) {
+          const lastMessage = [...messages.values()].at(-1);
+          void tryNativePlayback(watch.sessionId, watch.conversationId, lastMessage?.messageId, lastMessage?.turnId).then(result => {
+            if (result === 'failed' && usesNativeVoice(watch.sessionId, watch.conversationId) && localSpeaks() && watch === typedWatch &&
+                selected()?.id === watch.sessionId && selected()?.conversationId === watch.conversationId)
+              enqueuePiperFallback(bounded, speechGroup?.id);
+          });
+        } else if (!nativeVoice) speech.enqueue(bounded, speechGroup?.id);
       }
       if (complete) {
         watch.spoken.add(key);
@@ -1208,21 +1263,32 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         const text = [...messages.values()].map(event => event.message.text).join('\n\n');
         traceGate(gateReason(), sessionId, current.turnId);
         if (speaks()) {
-          const sentences = (ended ? current.splitter.finish(text) : current.splitter.push(text)).filter(sentence => {
+          const conversationId = selected()?.id === sessionId ? selected()?.conversationId ?? null : null;
+          const nativeVoice = usesNativeVoice(sessionId, conversationId);
+          const sentences = (nativeVoice ? (ended ? current.splitter.finish(text) : [])
+            : ended ? current.splitter.finish(text) : current.splitter.push(text)).filter(sentence => {
             current.spoken += sentence.length;
             return current.spoken <= MAX_SPOKEN;
           });
+          const lastMessage = [...messages.values()].at(-1);
           if (sentences.length) activateSpeechGroup(current.sessionId, current.turnId);
           if (sentences.length) playbackMetric?.queued(sentences.length + speech.queued);
           trace('decision', { reason: sentences.length ? 'accepted' : text ? 'empty-sentences' : 'no-text', sessionId, turnId: current.turnId });
-          speech.enqueue(sentences, speechGroup?.id);
+          if (nativeVoice && ended && lastMessage?.messageId && sentences.length) {
+            const result = await tryNativePlayback(sessionId, conversationId, lastMessage.messageId, lastMessage.turnId);
+            if (result === 'failed' && usesNativeVoice(sessionId, conversationId) && selected()?.id === sessionId &&
+                selected()?.conversationId === conversationId && localSpeaks()) {
+              trace('decision', { reason: 'failed', sessionId, turnId: current.turnId });
+              enqueuePiperFallback(sentences, speechGroup?.id);
+            }
+          } else if (!nativeVoice) speech.enqueue(sentences, speechGroup?.id);
         } else {
           trace('decision', { reason: !preferences.tts ? 'tts-disabled' : 'unavailable', sessionId, turnId: current.turnId });
         }
         if (ended) {
           answer = null;
           answerDone = true;
-          if (!speech.speaking && !speech.queued) turnComplete();
+          if (!speech.speaking && !speech.queued && !nativePlayback) turnComplete();
         }
       } while (readAgain);
     } catch { trace('wait', { reason: 'error' }); /* the next session change retries */ }

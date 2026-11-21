@@ -948,7 +948,7 @@ export async function openSessionChat(id: string, owner?: BrowserWindow | null):
   if (!(await revealChatInBrowser(conversationId, slot))) await openInPreferredBrowser(url, { browser, reveal: true });
 }
 
-// Shared by explicit deletion and archive expiration. One fence covers outbox,
+// Shared by explicit user deletion. One fence covers outbox,
 // trust, recorder identity, persistent history and external grants.
 const deletingSessionIds = new Set<string>();
 export async function deleteRecordedSession(id: string): Promise<boolean> {

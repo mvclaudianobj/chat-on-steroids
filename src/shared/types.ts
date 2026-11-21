@@ -230,9 +230,9 @@ export interface UiPrefs {
   startAtLogin?: boolean;
   /** A notification when a chat finishes a turn while the window is in the background. Missing means on. */
   turnNotifications?: boolean;
-  /** Days without activity after local archive before safe deletion; 0 disables it. */
+  /** Legacy archive undo window in days; 0 means no expiry. Archived history is never auto-deleted. */
   archiveRetentionDays?: number;
-  /** Last renderer-confirmed pin set. Retention stays paused until this authority is initialized. */
+  /** Last renderer-confirmed pinned session set, retained for migration compatibility. */
   archiveRetentionPins?: string[];
   archiveRetentionPinsReady?: boolean;
   /** #1802: a short sound when a chat needs you, something failed or a chat finished in the background. Missing means off. */

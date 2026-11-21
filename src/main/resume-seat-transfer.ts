@@ -120,7 +120,7 @@ export function registerResumeSeatTransferIpc(getWindow: () => BrowserWindow | n
         type: 'warning', title: mainText('Archive migrated sources (CEO)'),
         message: mainText('Archive only the selected completed source chats and idle workers?'),
         detail: summary + '\n\n' +
-          mainText('Archive uses the normal worker-family transaction, preserves history and 30-day retention. B is never resent. Unproven migrations risk duplicate work.'),
+          mainText('Archive uses the normal worker-family transaction; history remains until you delete it. B is never resent. Unproven migrations risk duplicate work.'),
         buttons: [mainText('Keep rescue blocked'), mainText('Archive selected chats (I confirm)')],
         defaultId: 0, cancelId: 0, noLink: true
       });

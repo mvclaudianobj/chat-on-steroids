@@ -317,6 +317,8 @@
   }
 
   let conversationId = null;
+  const jarvisNativePlaybackTargets = new Map();
+  const jarvisPlaybackTargetKey = (session, conversation, message) => `${session}:${conversation}:${message}`;
   /** Chats ChatGPT said it deleted (`cos-conversation-deleted`, below). The same text is in src/shared/chat-error.ts. */
   const CONVERSATION_DELETED = 'This chat was deleted in ChatGPT. Start a new chat to continue.';
   const deletedConversations = new Set();
@@ -15341,7 +15343,7 @@
 
   /** Popup commands target this tab directly; no bridge credential is involved. */
   if (globalThis.chrome && chrome.runtime && chrome.runtime.onMessage) {
-    const runtimeMessage = (message, _sender, sendResponse) => {
+    const runtimeMessage = (message, sender, sendResponse) => {
       // Recorder takeover revokes every browser-facing control channel, not only observation.
       // A predecessor left registered in this same isolated world can otherwise win a ping or
       // revival response race against its successor even though sendToWorker() is already inert.
@@ -15357,6 +15359,63 @@
       if (message.type === 'clf-stop-turn') {
         void stopAppTurn(message).then(ok => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
         return true;
+      }
+      if (message.type === 'clf-jarvis-native-playback') {
+        const id = typeof message.id === 'string' && /^[0-9a-f-]{36}$/i.test(message.id) ? message.id : '';
+        const conversation = typeof message.conversationId === 'string' ? message.conversationId : '';
+        const messageId = typeof message.messageId === 'string' && /^[a-zA-Z0-9:_-]{1,180}$/.test(message.messageId) ? message.messageId : '';
+        const turnId = typeof message.turnId === 'string' && /^[a-zA-Z0-9:_-]{1,256}$/.test(message.turnId) ? message.turnId : null;
+        const action = message.action;
+        const subframe = window !== window.top || (sender?.frameId !== undefined && sender.frameId !== 0);
+        if (sender?.id !== chrome.runtime.id || subframe || !id || !conversation || !messageId ||
+            !['play', 'stop', 'status'].includes(action) || CLF_DOM.conversationId() !== conversation) {
+          sendResponse({ ok: false, outcome: 'refused' });
+          return false;
+        }
+        const rows = CLF_DOM.messages();
+        const assistants = rows.filter(row => row.role === 'assistant');
+        const exact = [...assistants].reverse().find(row => row.id === messageId);
+        if (action === 'play' && !exact) { sendResponse({ ok: true, outcome: 'refused' }); return false; }
+        const key = jarvisPlaybackTargetKey(message.sessionId, conversation, messageId);
+        let outcome;
+        if (action === 'play') {
+          void Promise.resolve(CLF_DOM.readAloudStatus(exact.id, exact.turnId)).then(result => {
+            if (!alive || CLF_DOM.conversationId() !== conversation ||
+                !CLF_DOM.messages().some(row => row.role === 'assistant' && row.id === exact.id && row.turnId === exact.turnId)) {
+              sendResponse({ ok: false, outcome: 'refused' });
+              return;
+            }
+            if (result === 'played') {
+              jarvisNativePlaybackTargets.delete(key);
+              jarvisNativePlaybackTargets.set(key, { messageId: exact.id, turnId: exact.turnId ?? null, observedPlaying: true });
+              while (jarvisNativePlaybackTargets.size > 16) jarvisNativePlaybackTargets.delete(jarvisNativePlaybackTargets.keys().next().value);
+            }
+            sendResponse({ ok: true, outcome: result });
+          }).catch(() => sendResponse({ ok: true, outcome: 'unavailable' }));
+          return true;
+        } else {
+          const prior = jarvisNativePlaybackTargets.get(key);
+          if (!prior) outcome = action === 'stop' ? 'refused' : 'unknown';
+          else if (action === 'stop') {
+            void Promise.resolve(CLF_DOM.stopReadAloud(prior.messageId, prior.turnId)).then(stopped => {
+              if (!alive || CLF_DOM.conversationId() !== conversation) {
+                sendResponse({ ok: false, outcome: 'refused' });
+                return;
+              }
+              if (stopped) jarvisNativePlaybackTargets.delete(key);
+              sendResponse({ ok: true, outcome: stopped ? 'stopped' : 'refused' });
+            }).catch(() => sendResponse({ ok: true, outcome: 'refused' }));
+            return true;
+          }
+          else {
+            const state = CLF_DOM.nativeReadAloudPlaybackState(prior.messageId, prior.turnId);
+            if (state === 'playing') prior.observedPlaying = true;
+            outcome = state === 'playing' ? 'playing' : prior.observedPlaying ? 'finished' : 'unknown';
+          }
+          if (action === 'status' && outcome === 'finished') jarvisNativePlaybackTargets.delete(key);
+        }
+        sendResponse({ ok: true, outcome });
+        return false;
       }
       if (message.type === 'clf-model-catalog') {
         void inspectAppModelCatalog(message).then(result => sendResponse({ ok: result === true,

@@ -644,6 +644,155 @@ describe('sending', () => {
     expect((await outbox()).find(row => row.id === allowed.body.input.id)).toMatchObject({ directTurn: { id: 'turn-live' } });
   });
 
+  it('folds an unoffered idle after-turn control queue into one immediate, idempotent batch', async () => {
+    const firstId = randomUUID(), nextId = randomUUID();
+    const sessionId = await makeSession('Idle queued control chat', 'chat-idle-control-queue');
+    await input.enqueueInput({ id: firstId, sessionId, text: 'First instruction', mode: 'after-turn',
+      controlQueued: true, dueAt: Date.now(), model: null, reasoningEffort: null });
+    expect((await outbox())[0]).toMatchObject({ state: 'queued', mode: 'after-turn' });
+    expect((await outbox())[0]?.queuedTurn).toBeUndefined();
+
+    // API agents don't necessarily choose a composer delivery mode; an existing durable control
+    // queue still owns these instructions and should be folded into one send while the chat is idle.
+    const request = sendBody({ id: nextId, sessionId, text: 'Second instruction' });
+    const accepted = await post('/v1/inputs', request);
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.requestId).toBe(nextId);
+    expect(accepted.body.input.id).toBe(firstId);
+    expect(accepted.body.input.mode).toBe('auto');
+
+    const [head] = await outbox();
+    expect(await outbox()).toHaveLength(1);
+    if (!head) throw new Error('the control queue did not retain its head');
+    expect(head).toMatchObject({ id: firstId, state: 'queued', mode: 'auto', controlQueued: true,
+      controlQueueParts: [{ id: firstId, text: 'First instruction' }, { id: nextId, text: 'Second instruction' }] });
+    expect(head.text).toBe('Queued instruction 1:\nFirst instruction\n\nQueued instruction 2:\nSecond instruction');
+    expect((await input.pendingBrowserInputs()).filter(row => row.id === firstId)).toHaveLength(1);
+
+    const replay = await post('/v1/inputs', request);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toMatchObject({ replayed: true, requestId: nextId, input: { id: firstId } });
+    expect(await outbox()).toHaveLength(1);
+  });
+
+  it('does not append to a queued control batch after its chat is blocked', async () => {
+    const firstId = randomUUID();
+    const sessionId = await makeSession('Blocked queued control chat', 'chat-blocked-control-queue');
+    const original = 'Previously accepted instruction';
+    await seed([row({ id: firstId, sessionId, conversationId: 'chat-blocked-control-queue',
+      text: `Queued instruction 1:\n${original}`, mode: 'auto', controlQueued: true,
+      controlQueueParts: [{ id: firstId, text: original }] })]);
+    setChatBlocked('chat-blocked-control-queue', true);
+    try {
+      const refused = await post('/v1/inputs', sendBody({ sessionId, text: 'Must not be appended' }));
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toBe('chat_blocked');
+      expect(await outbox()).toMatchObject([{ id: firstId, controlQueueParts: [{ id: firstId, text: original }] }]);
+      expect(await outbox()).toHaveLength(1);
+    } finally {
+      setChatBlocked('chat-blocked-control-queue', false);
+    }
+  });
+
+  it('keeps an acknowledged control batch immutable when a later instruction arrives', async () => {
+    const firstId = randomUUID(), nextId = randomUUID();
+    const sessionId = await makeSession('Acknowledged control queue', 'chat-acknowledged-control-queue');
+    await input.enqueueInput({ id: firstId, sessionId, text: 'First instruction', mode: 'auto',
+      controlQueued: true, dueAt: Date.now(), model: null, reasoningEffort: null });
+    expect(await input.claimBrowserInput(firstId, 'native-page', 'chat-acknowledged-control-queue', true)).not.toBeNull();
+    expect(await input.authorizeBrowserInput(firstId, 'native-page', 'chat-acknowledged-control-queue')).toBe(true);
+    expect(await input.acknowledgeBrowserInput(firstId, 'native-page', 'chat-acknowledged-control-queue', 'native-first')).toBe(true);
+
+    const accepted = await post('/v1/inputs', sendBody({ id: nextId, sessionId, text: 'Second instruction' }));
+    expect(accepted.status).toBe(202);
+    expect(accepted.body.input.id).toBe(nextId);
+    const rows = await outbox();
+    expect(rows).toHaveLength(2);
+    expect(rows.find(item => item.id === firstId)).toMatchObject({ state: 'sent', messageId: 'native-first',
+      controlQueueParts: [{ id: firstId, text: 'First instruction' }] });
+    expect(rows.find(item => item.id === nextId)).toMatchObject({ state: 'queued', text: 'Second instruction' });
+    expect(rows.find(item => item.id === nextId)).not.toHaveProperty('controlQueueParts');
+  });
+
+  it('folds worker requests while a real attributed MCP tool call is still running', async () => {
+    const { emptyEvidence, trackInFlight } = await import('../src/main/mcp/call-context.js');
+    const sessionId = await makeSession('Worker call busy without a turn id', 'chat-worker-call-busy');
+    const firstId = randomUUID(), secondId = randomUUID();
+    let release = (): void => {};
+    let entered = (): void => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const running = new Promise<void>(resolve => { entered = resolve; });
+    const toolCall = trackInFlight({ startedAt: Date.now(), transportKey: null, agent: 'worker-1', outcome: null,
+      evidence: emptyEvidence(),
+      caller: { transportKey: null, requestId: 'request-worker-busy', conversationId: 'chat-worker-call-busy', sessionId } },
+    async () => { entered(); await held; });
+    try {
+      await running;
+      for (const [id, text] of [[firstId, 'Review the patch'], [secondId, 'Run the focused tests']] as const) {
+        const accepted = await post('/v1/inputs', sendBody({ id, sessionId, text }));
+        expect(accepted.status).toBe(202);
+      }
+      expect(await outbox()).toMatchObject([{ id: firstId, sessionId, state: 'queued', mode: 'after-turn',
+        controlQueueParts: [{ id: firstId, text: 'Review the patch' }, { id: secondId, text: 'Run the focused tests' }] }]);
+      expect(await outbox()).toHaveLength(1);
+    } finally {
+      release();
+      await toolCall;
+    }
+  });
+
+  it('folds a mixed stale control queue while a tool call keeps the browser boundary busy', async () => {
+    const firstId = randomUUID(), secondId = randomUUID(), secondPartId = randomUUID(), nextId = randomUUID();
+    const sessionId = await makeSession('Busy queued control chat', 'chat-current-control-queue');
+    const policy = vi.spyOn(input, 'sessionInputPolicy').mockResolvedValue({
+      queueAtFinish: false, canInject: false, injectionTurnId: null, directTurn: null,
+      browserAllowed: false, settled: false
+    });
+    const firstText = 'Instruction from before Compact & Resume';
+    const secondText = 'Second earlier instruction';
+    const thirdText = 'Third earlier instruction';
+    try {
+      await seed([
+        row({ id: firstId, sessionId, text: `Queued instruction 1:\n${firstText}`, mode: 'auto', controlQueued: true,
+          controlQueueParts: [{ id: firstId, text: firstText }], conversationId: 'chat-before-resume', dueAt: 1 }),
+        row({ id: secondId, sessionId,
+          text: `Queued instruction 1:\n${secondText}\n\nQueued instruction 2:\n${thirdText}`,
+          mode: 'after-turn', controlQueued: true,
+          controlQueueParts: [{ id: secondId, text: secondText }, { id: secondPartId, text: thirdText }],
+          conversationId: 'chat-current-control-queue', dueAt: 2 })
+      ]);
+
+      const request = sendBody({ id: nextId, sessionId, text: 'New CEO instruction' });
+      const accepted = await post('/v1/inputs', request);
+      expect(accepted.status).toBe(202);
+      expect(accepted.body.requestId).toBe(nextId);
+      expect(accepted.body.input.id).toBe(firstId);
+      expect(accepted.body.input.mode).toBe('after-turn');
+
+      const queued = await outbox();
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).toMatchObject({ id: firstId, sessionId, conversationId: 'chat-current-control-queue',
+        state: 'queued', owner: null, mode: 'after-turn', controlQueued: true,
+        controlQueueParts: [
+          { id: firstId, text: firstText }, { id: secondId, text: secondText },
+          { id: secondPartId, text: thirdText }, { id: nextId, text: 'New CEO instruction' }
+        ] });
+      expect(queued[0]?.text).toBe([
+        `Queued instruction 1:\n${firstText}`,
+        `Queued instruction 2:\n${secondText}`,
+        `Queued instruction 3:\n${thirdText}`,
+        'Queued instruction 4:\nNew CEO instruction'
+      ].join('\n\n'));
+
+      const replay = await post('/v1/inputs', request);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toMatchObject({ replayed: true, requestId: nextId, input: { id: firstId } });
+      expect(await outbox()).toHaveLength(1);
+    } finally {
+      policy.mockRestore();
+    }
+  });
+
   it('queues three Goal requests as one durable ordered browser delivery, retaining the batch behind a native draft', async () => {
     const goal = await import('../src/main/goal.js');
     const armed = vi.spyOn(goal, 'goalArmedFor').mockReturnValue(true);

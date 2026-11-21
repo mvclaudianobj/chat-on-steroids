@@ -955,7 +955,7 @@ export function retryUnclaimedInput(id: string): Promise<InputEntry | null> {
  * This is deliberately narrower than the general browser retry: no owner,
  * claim, offer, authorization or provider conversation may have existed. An
  * ambiguous or explicitly cancelled delivery is NEVER replayed automatically. */
-export function requeueNeverOfferedResumeOpening(id: string): Promise<InputEntry | null> {
+export function requeueNeverOfferedResumeOpening(id: string, refreshPreparedText = false): Promise<InputEntry | null> {
   return serial(async () => {
     const current = await load();
     const row = current.find(entry => entry.id === id);
@@ -968,8 +968,13 @@ export function requeueNeverOfferedResumeOpening(id: string): Promise<InputEntry
     const session = await getSession(id);
     if (!session || session.conversationId || session.archivedAt || session.endedAt != null ||
         (session.projectId ?? null) !== (row.projectId ?? null)) return null;
-    const next: InputEntry = { ...row, state: 'queued', owner: null,
+    const retry: InputEntry = { ...row, state: 'queued', owner: null,
+      ...(refreshPreparedText ? { deliveryText: undefined } : {}),
       error: undefined, pickupFailedAt: undefined, pickupRetryCount: undefined };
+    // Only the proven never-offered retry may refresh this frozen opening. On
+    // overflow, leave the old row intact and failed; never create another B.
+    if (refreshPreparedText && !deliveryHooks?.prepareText) throw new Error('Input delivery is not ready');
+    const next = refreshPreparedText ? await prepare(retry) : retry;
     await commit(current.map(entry => entry.id === id ? next : entry));
     logInfo(`input ${id}: safely requeued the identical never-offered Compact & Resume opening`);
     return next;
@@ -1070,7 +1075,7 @@ function append(current: InputEntry[], entry: InputEntry, stackDirect = false): 
     } else if (positioned.length) entry = { ...entry, queueOrder: Math.max(...positioned.map(row => row.queueOrder!)) + 1 };
   }
   // Admission is per durable session. Native composer custody stays with each claim.
-  if (!stackDirect && !entry.scheduled && entry.purpose !== 'decision' && !queuedFollowup(entry) && current.some(row => row.sessionId === entry.sessionId && row.purpose !== 'decision' &&
+  if (!stackDirect && !entry.scheduled && entry.purpose !== 'decision' && !entry.controlQueued && !queuedFollowup(entry) && current.some(row => row.sessionId === entry.sessionId && row.purpose !== 'decision' &&
       !(row.scheduled && row.state === 'queued') &&
       !(!entry.finishOwner && row.finishOwner && row.state === 'tool') &&
       (!queuedFollowup(row) || row.state === 'browser') && ['queued', 'browser', 'tool'].includes(row.state))) {
@@ -1331,6 +1336,14 @@ export function withdrawUnsentRotation(id: string): Promise<'queued' | 'browser'
 }
 
 export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwner'], options: InputCommitOptions = {}): Promise<InputEntry> {
+  return enqueueInputInternal(raw, finishOwner, options, false);
+}
+/** Internal Compact & Resume path: prepare the exact opening before its outbox row is committed. */
+export function enqueuePreparedOpening(raw: InputArgs): Promise<InputEntry> {
+  return enqueueInputInternal(raw, undefined, {}, true);
+}
+function enqueueInputInternal(raw: InputArgs, finishOwner: InputEntry['finishOwner'] | undefined,
+  options: InputCommitOptions, prepareOpeningBeforeCommit: boolean): Promise<InputEntry> {
   return serial(async () => {
     const input = inputArgs.parse(raw);
     const localId = input.sessionId ?? input.id;
@@ -1375,9 +1388,47 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
       if (!input.sessionId || (input.mode !== 'after-turn' && input.mode !== 'auto') || input.delivery || input.attachments?.length || input.images?.length ||
           finishOwner || input.stages?.length) throw new Error('A control queue needs an existing chat and plain text');
       const session = await getSession(input.sessionId);
+      const pending = ordered(current).filter(row => row.sessionId === input.sessionId && row.purpose !== 'decision' &&
+        ['queued', 'browser', 'tool'].includes(row.state));
+      // A stale control queue can survive a committed Compact & Resume, or wait
+      // behind an in-flight tool call. Fold it only while every part is provably
+      // unoffered and unanchored; claimed or authorized sends remain immutable.
+      const foldableBatch = pending.length > 0 && pending.every(row =>
+        row.controlQueued && row.state === 'queued' && row.owner === null && row.offeredAt === undefined &&
+        row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && row.messageId === undefined &&
+        row.claimBindingId === undefined && row.queuedTurn === undefined && row.directTurn === undefined &&
+        row.finishOwner === undefined && row.completedTurnId === undefined && row.silenceBoundary === undefined &&
+        (row.mode === 'auto' || row.mode === 'after-turn') && row.model === input.model &&
+        row.reasoningEffort === input.reasoningEffort);
+      if (foldableBatch && session?.conversationId) {
+        const routed = await Promise.all(pending.map(row => target(row).catch(() => null)));
+        if (routed.every(conversationId => conversationId === session.conversationId)) {
+          const parts = [...pending.flatMap(row => row.controlQueueParts ?? [{ id: row.id, text: row.text }]),
+            { id: input.id, text: input.text }];
+          const text = controlQueueText(parts);
+          const head = pending[0]!;
+          const updated: InputEntry = { ...head, mode: input.mode, conversationId: session.conversationId,
+            owner: null, state: 'queued', dueAt: Math.min(head.dueAt, input.dueAt), text, controlQueueParts: parts,
+            queuedTurn: undefined, error: undefined, deliveryText: undefined };
+          if (parts.length <= 64 && inputArgs.shape.text.safeParse(text).success &&
+              Buffer.byteLength(JSON.stringify(updated)) < 900_000) {
+            const removed = new Set(pending.slice(1).map(row => row.id));
+            await commit(current.filter(row => !removed.has(row.id)).map(row => row === head ? updated : row));
+            return { ...updated };
+          }
+        }
+      }
       const last = ordered(current).filter(row => row.sessionId === input.sessionId &&
         row.purpose !== 'decision' && !terminal(row)).at(-1);
-      if (last?.controlQueued && last.state === 'queued' && last.owner === null && last.offeredAt === undefined &&
+      // This compatibility path can append to older control-queue rows that were not
+      // eligible for a full fold. Re-prove the destination before mutating them: the
+      // main fold may have declined because the chat became blocked or was rebound.
+      let lastStillTargetsCurrent = false;
+      if (last?.controlQueued && session?.conversationId) {
+        try { lastStillTargetsCurrent = await target(last) === session.conversationId; }
+        catch { /* The ordinary enqueue path below returns the authoritative refusal. */ }
+      }
+      if (lastStillTargetsCurrent && last?.controlQueued && last.state === 'queued' && last.owner === null && last.offeredAt === undefined &&
           last.mode === input.mode && last.conversationId === session?.conversationId && last.model === input.model &&
           last.reasoningEffort === input.reasoningEffort && (last.controlQueueParts?.length ?? 0) < 64) {
         const parts = [...last.controlQueueParts!, { id: input.id, text: input.text }];
@@ -1489,6 +1540,20 @@ export function enqueueInput(raw: InputArgs, finishOwner?: InputEntry['finishOwn
     if (!input.sessionId) {
       entry.opening = true;
       entry.sessionId = input.id;
+    }
+    if (prepareOpeningBeforeCommit) {
+      if (!entry.opening || entry.sessionId !== entry.id || entry.conversationId || entry.state !== 'queued')
+        throw new Error('Prepared delivery is only available for a fresh desktop opening');
+      if (!deliveryHooks?.prepareText) throw new Error('Input delivery is not ready');
+      const projectBefore = entry.projectId ? await projectWorkspace(entry.projectId) : null;
+      // The completed prompt is frozen with the same row that will own its Send.
+      // If prompt composition fails, no failed outbox row or browser opening exists.
+      Object.assign(entry, await prepare(entry));
+      const projectAfter = entry.projectId ? await projectWorkspace(entry.projectId) : null;
+      const reserved = await getSession(entry.sessionId);
+      if (projectBefore?.real !== projectAfter?.real ||
+          (reserved && (reserved.projectId ?? null) !== (entry.projectId ?? null)))
+        throw new Error('The opening project changed while preparing its message');
     }
     if (input.branch || (requestedSession?.origin?.branchOf && !requestedSession.conversationId))
       await assertBranchSource(input, requestedSession, retryOpening);

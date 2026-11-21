@@ -4,7 +4,7 @@ import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
 import { getSlotRoutingConfig, owningSlot, slotConnection, slotRoutingReady } from '../slot-routing.js';
-import { enqueueInput, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
+import { enqueueInput, enqueuePreparedOpening, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
 
 async function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
   const ownerSlot = await owningSlot(entry.sessionId ?? entry.id);
@@ -94,12 +94,12 @@ async function startAcceptedInput(entry: InputEntry, controller: AbortController
     if (starting.get(entry.id) === controller) starting.delete(entry.id);
   }
 }
-export async function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
+async function sendDesktopInputWith(input: InputArgs, enqueue: (input: InputArgs) => Promise<InputEntry>): Promise<InputEntry> {
   if (stopped) throw new Error('The app is shutting down');
-  if (input.mode === 'finish' || starting.has(input.id)) return enqueueInput(input);
+  if (input.mode === 'finish' || starting.has(input.id)) return enqueue(input);
   const controller = new AbortController(); starting.set(input.id, controller);
   try {
-    const entry = await enqueueInput(input);
+    const entry = await enqueue(input);
     // A later control request may have joined this still-unclaimed durable row.
     // Only the original row owns browser startup; the new request needs no second wake.
     if (entry.id !== input.id) { starting.delete(input.id); return entry; }
@@ -115,15 +115,22 @@ export async function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
     throw error;
   }
 }
+export function sendDesktopInput(input: InputArgs): Promise<InputEntry> {
+  return sendDesktopInputWith(input, enqueueInput);
+}
+/** Compact & Resume only: exact prompt validation precedes durable outbox admission. */
+export function sendPreparedDesktopOpening(input: InputArgs): Promise<InputEntry> {
+  return sendDesktopInputWith(input, enqueuePreparedOpening);
+}
 /** No second B is created: the existing local opening and its outbox UUID are
  * resumed only if their durable row proves it was never offered to a browser. */
-export async function retryNeverOfferedResumeOpening(id: string): Promise<InputEntry | null> {
+export async function retryNeverOfferedResumeOpening(id: string, refreshPreparedText = false): Promise<InputEntry | null> {
   if (stopped || starting.has(id)) return null;
   const controller = new AbortController();
   starting.set(id, controller);
   let admitted = false;
   try {
-    const entry = await requeueNeverOfferedResumeOpening(id);
+    const entry = await requeueNeverOfferedResumeOpening(id, refreshPreparedText);
     if (!entry) return null;
     admitted = true;
     void startAcceptedInput(entry, controller).catch(() => undefined);

@@ -102,7 +102,7 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
 
 it('finds settings on every settings page by name, description and section, never a row its page hides', () => {
   const entries = collectSettings(document);
-  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage', 'approvals', 'brain', 'jarvis', 'modules', 'notifications', 'remote-hosts']));
+  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'cluster', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage', 'approvals', 'brain', 'jarvis', 'modules', 'notifications', 'remote-hosts']));
   const [finish] = searchSettings(entries, '  SESSION FINISH  ', 'en');
   expect([finish!.title, finish!.page, finish!.section, finish!.tab]).toEqual(['Session finish', 'Goal & Loop', 'Keep the turn open', 'agents-goal']);
   expect(finish!.target.contains(document.getElementById('finishTool'))).toBe(true);
@@ -129,6 +129,18 @@ it('shows each Settings page exactly once in navigation', () => {
   const tabs = [...document.querySelectorAll<HTMLButtonElement>('#tabs button[data-tab]')]
     .map(button => button.dataset.tab!);
   expect(new Set(tabs).size).toBe(tabs.length);
+});
+
+it('exposes Cluster as its own Settings tab and panel, separate from Appearance', () => {
+  const tab = document.querySelector<HTMLButtonElement>('#tabs button[data-tab="cluster"]');
+  const panel = document.querySelector<HTMLElement>('.panel[data-panel="cluster"]');
+  const appearance = document.querySelector<HTMLElement>('.panel[data-panel="appearance"]');
+  expect(tab?.textContent).toContain('Cluster');
+  expect(panel).not.toBeNull();
+  expect(panel?.querySelector('#clusterSection #clusterSettings #clusterIdentity')).not.toBeNull();
+  expect(appearance?.querySelector('#clusterSection')).toBeNull();
+  expect(document.querySelectorAll('[data-panel="cluster"]')).toHaveLength(1);
+  expect(document.querySelectorAll('#tabs [data-tab="cluster"]')).toHaveLength(1);
 });
 
 it('splits Agents into five pages, each block on exactly one, each page with one title and no setting lost', async () => {
@@ -187,6 +199,11 @@ it('titles every settings page the same way, Activity included', () => {
   // The log card's own label is for screen readers only, so the title is not shown twice.
   expect(activity.querySelector('.card > h2 > .sr-only')?.textContent).toBe('Activity');
   expect(activity.querySelector('#fullFeed')?.closest('.activity-content')).not.toBeNull();
+});
+
+it('does not offer automatic deletion of archived chat history', () => {
+  expect(document.getElementById('archiveRetentionDays')).toBeNull();
+  expect(document.body.textContent).not.toContain('Delete archived chats after');
 });
 
 it('limits the existing tool-detail preference to handoff briefs', () => {

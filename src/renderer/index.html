@@ -62,6 +62,7 @@
           <i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i><span translate="no">CLIProxyAPI</span>
         </button>
         <button data-tab="appearance" type="button"><i class="ico ph ph-sun" aria-hidden="true"></i>Appearance</button>
+        <button data-tab="cluster" type="button"><i class="ico ph ph-git-branch" aria-hidden="true"></i>Cluster</button>
         <div class="tabs-group" role="group" aria-labelledby="tabsAgentsLabel">
           <span class="tabs-group-label" id="tabsAgentsLabel">Agents</span>
           <button data-tab="agents-goal" type="button"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i>Goal &amp; Loop</button>
@@ -268,7 +269,6 @@
                 <label class="setting"><span class="setting-text"><b>Show message times</b><em>The time above each message. Point at a time for the full date.</em></span><input id="showMessageTimes" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Notify when a chat finishes</b><em>A notification when a chat's answer is done while this window is in the background. Workers and chats with Goal or Loop on don't notify.</em></span><input id="turnNotifications" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Play sounds</b><em>For chats that need you, failures and finished chats. Follows the quiet hours below.</em></span><input id="soundCues" type="checkbox" /></label>
-                <label class="setting"><span class="setting-text"><b>Delete archived chats after</b><em>Automatically delete locally archived chats that have not been used for this long. Active chats, pinned chats, workers and Company employees are protected. Deletion also cancels pending messages and revokes grants.</em></span><select id="archiveRetentionDays"><option value="0">Off</option><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option></select></label>
                 <label class="setting"><span class="setting-text"><b>Prompt do Chat Marks</b><em>Identidade e instruções curtas ao iniciar ou retomar um chat.</em></span><input id="marksSystemPromptEnabled" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Como quer ser chamado</b><em>Deixe vazio para tratamento neutro.</em></span><input id="marksPreferredName" type="text" maxlength="80" autocomplete="off" placeholder="Senhor Marcos" translate="no" /></label>
                 <div class="setting"><span class="setting-text"><b>Prévia do prompt</b><em>Mostra o texto exato da variante ChatGPT conforme as configurações salvas.</em></span><button id="marksPromptPreviewButton" class="btn" type="button">Ver prompt</button></div>
@@ -347,15 +347,6 @@
                 <div class="setting"><span class="setting-text"><b>Sign out from MarksPanel</b><em>Clears the encrypted local login and closes Chat Marks. You will authenticate on the next start.</em></span><button id="marksPanelLogout" type="button" class="btn">Sign out</button></div>
               </div>
             </section>
-            <section class="appearance-section" id="clusterSection">
-              <header class="settings-section-head"><div><h2>Cluster identity</h2><p>Local installation identity. Cluster networking and enrollment remain disabled in this phase.</p></div></header>
-              <div class="settings-surface pane appearance-settings-card" id="clusterSettings">
-                <div class="setting"><span class="setting-text"><b>Installation ID</b><em>Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><code id="clusterIdentity"></code></div>
-                <label class="setting"><span class="setting-text"><b>Installation nickname</b><em>Optional local name shown to future cluster controls.</em></span><input id="clusterNickname" type="text" maxlength="80" autocomplete="off" spellcheck="false" /></label>
-                <button type="button" class="btn" id="clusterSave">Save cluster identity</button>
-                <p id="clusterStatus" role="status" aria-live="polite"></p>
-              </div>
-            </section>
             <section class="appearance-section" id="aboutSection">
               <header class="settings-section-head"><div><h2>About</h2><p>The versions of this installation, for a support message.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
@@ -365,10 +356,6 @@
                 <div class="setting" id="aboutBuildRow" hidden><span class="setting-text"><b>Build</b></span><code id="aboutBuild"></code></div>
                 <div class="setting"><span class="setting-text"><b>Support information</b><em>Copies these versions and your platform.</em></span><button class="btn" id="aboutCopy" type="button">Copy</button></div>
               </div>
-            </section>
-            <section class="appearance-section" id="platformCompatibility">
-              <header class="settings-section-head"><div><h2>Marks feature compatibility</h2><p>Availability depends on your operating system and Linux distribution. Experimental features require confirmation when enabled.</p></div></header>
-              <div class="settings-surface pane"><p class="muted" id="marksPlatformHost"></p><div class="marks-platform-list" id="marksCompatibilityList" role="list"></div></div>
             </section>
             <section class="appearance-section" id="marksVault">
               <header class="settings-section-head"><div><h2>Chat Marks Vault</h2><p>Encrypted secrets: your master password is required only for recovery and administration. Chats never receive secret values.</p></div></header>
@@ -405,6 +392,23 @@
           </div>
         </section>
 
+        <section class="panel appearance-panel scroll" data-panel="cluster" aria-labelledby="clusterTitle">
+          <div class="appearance-content settings-page-content">
+            <header class="settings-page-head appearance-page-head">
+              <div><h1 id="clusterTitle">Cluster</h1><p>Local installation identity and cluster settings.</p></div>
+            </header>
+            <section class="appearance-section" id="clusterSection">
+              <header class="settings-section-head"><div><h2>Cluster identity</h2><p>Local installation identity. Cluster networking and enrollment remain disabled in this phase.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card" id="clusterSettings">
+                <div class="setting"><span class="setting-text"><b>Installation ID</b><em>Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><code id="clusterIdentity"></code></div>
+                <label class="setting"><span class="setting-text"><b>Installation nickname</b><em>Optional local name shown to future cluster controls.</em></span><input id="clusterNickname" type="text" maxlength="80" autocomplete="off" spellcheck="false" /></label>
+                <button type="button" class="btn" id="clusterSave">Save cluster identity</button>
+                <p id="clusterStatus" role="status" aria-live="polite"></p>
+              </div>
+            </section>
+          </div>
+        </section>
+
         <!-- Chat Marks: H1a local-first Brain, independent of remote providers and imported history. -->
         <section class="panel appearance-panel jarvis-panel scroll" data-panel="jarvis" aria-labelledby="jarvisTitle">
           <div class="appearance-content settings-page-content">
@@ -424,7 +428,7 @@
                 <label class="setting"><span class="setting-text"><b>Speech language</b><em>Optional language code (for example pt-BR). Windows must have its speech language installed; also sets the spoken reply language.</em></span><input id="jarvisLanguage" type="text" maxlength="35" placeholder="System default" /></label>
                 <label class="setting"><span class="setting-text"><b>Chat model</b><em>Jarvis uses the model of the selected ChatGPT or CLIProxy conversation. The voice provider supplies STT/TTS, not the chat model.</em></span><span id="jarvisModelInfo">Select a ChatGPT conversation</span></label>
                 <label class="setting"><span class="setting-text"><b>Speak replies</b><em>Off by default. Jarvis starts speaking while the answer is still being written, one sentence at a time.</em></span><input id="jarvisTts" type="checkbox" /></label>
-                <label class="setting"><span class="setting-text"><b>Speech engine</b><em>Choose your local Piper voice or an online provider.</em></span><select id="jarvisTtsEngine"><option value="auto">Provider when configured, otherwise local Piper or system voice</option><option value="provider">Voice provider</option><option value="local">Local Piper (offline)</option><option value="system">System voice</option></select></label>
+                <label class="setting"><span class="setting-text"><b>Speech engine</b><em>Use ChatGPT's voice first in linked chats; use local Piper if native playback is unavailable.</em></span><select id="jarvisTtsEngine"><option value="auto">Auto: ChatGPT first when linked; Piper if unavailable</option><option value="provider">Voice provider</option><option value="local">Local Piper (offline)</option><option value="system">System voice</option><option value="chatgpt-native">ChatGPT voice, with Piper fallback</option></select></label>
                 <label class="setting"><span class="setting-text"><b>VoiceStudio cloned voice</b><em>Install and start VoiceStudio in Settings → Modules; choose a voice already authorized there. Audio stays on this computer.</em></span><select id="jarvisStudioVoice"><option value="">Choose a local voice</option></select></label>
                 <button type="button" class="btn" id="jarvisStudioRefresh">Refresh VoiceStudio voices</button>
                 <label class="setting"><span class="setting-text"><b>Voice</b><em>Choose a voice installed in your operating system.</em></span><select id="jarvisVoice"><option value="">System default</option></select></label>
@@ -1839,6 +1843,7 @@
 
                   <div id="swarmList"></div>
                   <div class="step-actions">
+                    <button class="btn" id="swarmArchiveAll" type="button" disabled>Archive all workers</button>
                     <button class="btn" id="swarmReset" type="button">Clear workers</button>
                   </div>
                 </div>
@@ -2021,7 +2026,7 @@
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
                   <button class="composer-dictation-button" id="dictationButton" type="button" aria-label="Start dictation" aria-pressed="false" aria-describedby="dictationStatus" data-state="idle" title="Start dictation" hidden disabled><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button>
-                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisPauseSpeech" type="button" class="btn jarvis-chat-action" aria-pressed="false" hidden>Pause</button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
+                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
                 </div>
                 <div class="context-meter" id="contextMeter">
                   <span id="contextMeterNotice" class="sr-only" role="status" aria-live="polite"></span>

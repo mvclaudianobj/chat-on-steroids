@@ -26,10 +26,30 @@ describe('three local slots contract and migration', () => {
     expect(CHAT_SLOTS).toEqual([1, 2, 3]);
     expect(Object.keys(slots)).toEqual(['1', '2', '3']);
     expect(slots[1].slot).toBe(1);
+    expect(slots[1].closeIdleTabsMinutes).toBe(5);
     expect(slots[2]).toMatchObject({ slot: 2, browser: 'chrome', tabsToKeepOpen: null });
     expect(slots[3]).toMatchObject({ slot: 3, browser: 'chrome', tabsToKeepOpen: null });
+    expect(slots[2].closeIdleTabsMinutes).toBe(5);
+    expect(slots[3].closeIdleTabsMinutes).toBe(5);
     expect(slots[2]).not.toHaveProperty('profileId');
     expect(slots[3]).not.toHaveProperty('profileId');
+  });
+
+  it('uses five minutes when idle-close settings are absent and preserves an explicit delay', async () => {
+    const legacy = defaultConfig();
+    delete legacy.ui.slots;
+    delete legacy.ui.closeIdleTabsMinutes;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy));
+    expect((await loadConfig()).ui.slots![1].closeIdleTabsMinutes).toBe(5);
+
+    const chosen = defaultConfig();
+    chosen.ui.closeIdleTabsMinutes = 30;
+    chosen.ui.slots![1].closeIdleTabsMinutes = 30;
+    chosen.ui.slots![2].closeIdleTabsMinutes = 30;
+    await saveConfig(chosen);
+    const reloaded = await loadConfig();
+    expect(reloaded.ui.slots![1].closeIdleTabsMinutes).toBe(30);
+    expect(reloaded.ui.slots![2].closeIdleTabsMinutes).toBe(30);
   });
 
   it('migrates a legacy config exactly into slot 1 without copying browser identity to 2/3', async () => {

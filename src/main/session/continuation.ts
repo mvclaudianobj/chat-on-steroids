@@ -168,6 +168,8 @@ export interface ContinuationSendCheckpoint {
    */
   before?: string | null;
   dispatchedAt?: number;
+  /** The reloaded page proved this exact dispatch absent; a later positive ACK still wins until abort. */
+  undeliveredAt?: number;
 }
 
 /** How long after the armed click a document may prove that ChatGPT never received it. */
@@ -1334,8 +1336,9 @@ export async function dispatchContinuationSourceSendNow(token: string, before?: 
  * nothing on screen (measured 2026-10-10: a manual Compact & resume stayed `awaiting-summary` across
  * an app restart and three pickups). The proof is ChatGPT's own history: a document loaded after
  * the click, once ChatGPT is idle, shows the marked prompt as the newest user message if it was
- * accepted. Still showing the very message that was newest before the click means it was not,
- * so the fence returns to `attempted-unresolved` and the next Send is the first one.
+ * accepted. Still showing the very message that was newest before the click records a negative
+ * observation without clearing the dispatch fence: a positive ACK can still win until the ticket
+ * is durably aborted or a separately authorized retry begins.
  */
 export async function releaseUndeliveredSourceDispatchNow(
   token: string, newestUserMessage: string | null, documentSince: number
@@ -1347,10 +1350,12 @@ export async function releaseUndeliveredSourceDispatchNow(
     if (send.state !== 'dispatched-unresolved' || typeof send.before !== 'string' || !send.before ||
         typeof send.dispatchedAt !== 'number' || newestUserMessage !== send.before ||
         !(documentSince > send.dispatchedAt) || Date.now() - send.dispatchedAt < SOURCE_UNDELIVERED_AFTER_MS) return null;
-    await transitionNow(entry, (current) => ({
-      ...current,
-      sourceSend: { state: 'attempted-unresolved', messageId: null }
-    }));
+    if (typeof send.undeliveredAt !== 'number') {
+      await transitionNow(entry, current => ({
+        ...current,
+        sourceSend: { ...send, undeliveredAt: Date.now() }
+      }));
+    }
     return { ...entry.sourceSend };
   });
 }
@@ -2678,18 +2683,29 @@ export async function abortContinuationNow(
     from: string;
     historySeq?: number;
     validate?: (summary: Readonly<SessionSummary>) => boolean;
+    /** The unattended saved-summary path may retire only its exact source request proven undelivered. */
+    allowProvenUndeliveredAutomaticSource?: boolean;
+    /** A confirmed hourly reload with no brief may retire an unresolved automatic source dispatch; ACK still races under this lock. */
+    allowConfirmedMissingBriefAutomaticSource?: boolean;
   }
 ): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
     if (entry.state === 'committed' || entry.state === 'aborted') return false;
-    // A saved-summary override may retire only the exact unsent source ticket. The
-    // source Send can start while the caller is reading the saved summary or awaiting
-    // this checkpoint lock; once it starts, this override no longer owns cancellation.
+    // A user-visible saved-summary override may retire only an unsent source ticket.
+    // The unattended recovery path may additionally retire an exact automatic ticket after
+    // the reloaded page proves that ChatGPT never accepted the source prompt.
+    const unsentSource = entry.state === 'awaiting-summary' && entry.handoffId === null &&
+      entry.sourceSend.state === 'not-attempted';
+    const provenUndeliveredAutomaticSource = expectedPreSend?.allowProvenUndeliveredAutomaticSource === true &&
+      entry.automatic && entry.state === 'awaiting-summary' && entry.handoffId === null &&
+      entry.sourceSend.state === 'dispatched-unresolved' && Number.isFinite(entry.sourceSend.undeliveredAt);
+    const confirmedMissingBriefAutomaticSource = expectedPreSend?.allowConfirmedMissingBriefAutomaticSource === true &&
+      entry.automatic && entry.state === 'awaiting-summary' && entry.handoffId === null &&
+      entry.sourceSend.state === 'dispatched-unresolved' && typeof entry.sourceSend.before !== 'string';
     if (expectedPreSend && (entry.sessionId !== expectedPreSend.sessionId ||
-        entry.from !== expectedPreSend.from || entry.state !== 'awaiting-summary' ||
-        entry.handoffId !== null || entry.sourceSend.state !== 'not-attempted' ||
+        entry.from !== expectedPreSend.from || (!unsentSource && !provenUndeliveredAutomaticSource && !confirmedMissingBriefAutomaticSource) ||
         !isOpen(entry) || [...byToken.values()].some(other =>
           other.token !== token && other.sessionId === entry.sessionId && isOpen(other)))) return false;
     if (expectedPreSend?.historySeq !== undefined && expectedPreSend.validate) {
@@ -2821,9 +2837,10 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
               state: raw.sourceSend.state as ContinuationSendState,
               messageId:
                 typeof raw.sourceSend.messageId === 'string' ? raw.sourceSend.messageId.slice(0, 200) : null,
-              ...(raw.sourceSend.state === 'dispatched-unresolved' && typeof raw.sourceSend.before === 'string' &&
-                Number.isFinite(raw.sourceSend.dispatchedAt)
-                ? { before: raw.sourceSend.before.slice(0, 200), dispatchedAt: Number(raw.sourceSend.dispatchedAt) } : {})
+              ...(typeof raw.sourceSend.before === 'string' && Number.isFinite(raw.sourceSend.dispatchedAt)
+                ? { before: raw.sourceSend.before.slice(0, 200), dispatchedAt: Number(raw.sourceSend.dispatchedAt),
+                    ...(Number.isFinite(raw.sourceSend.undeliveredAt) && Number(raw.sourceSend.undeliveredAt) > Number(raw.sourceSend.dispatchedAt)
+                      ? { undeliveredAt: Number(raw.sourceSend.undeliveredAt) } : {}) } : {})
             }
           : {
               // The retired `armed` flag was raised around the click, not before it, so it

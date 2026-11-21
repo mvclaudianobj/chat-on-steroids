@@ -904,7 +904,7 @@ describe('surface boundaries', () => {
     everything();
     const names = toolNames(await core('tools/list'));
     // find is absent because exec_command is present — they are mutually exclusive.
-    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'save_image', 'update_plan', 'usage', 'user_request_status', 'view_image', 'write_stdin']);
+    expect(names).toEqual(['agents', 'apply_patch', 'ask_user_to_run', 'exec', 'exec_command', 'read', 'remote_exec', 'save_image', 'update_plan', 'usage', 'user_request_status', 'vault_use', 'view_image', 'write_stdin']);
     for (const name of surfaceDefinition('desktop').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -964,7 +964,7 @@ describe('surface boundaries', () => {
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     const worker = agentsTool.inputSchema.properties.workers.items;
 
-    expect(Object.keys(worker.properties).sort()).toEqual(['label', 'model', 'reasoning_effort', 'task']);
+    expect(Object.keys(worker.properties).sort()).toEqual(['label', 'model', 'reasoning_effort', 'task', 'temporary_chat']);
     // Only `task` is required: omitting both keeps exactly the previous behaviour, which is
     // the account default, or whatever the user chose in settings.
     expect(worker.required).toEqual(['task']);
@@ -998,45 +998,44 @@ describe('surface boundaries', () => {
       'Select your returned worker family when status lists several; never grants another caller’s workers.'
     );
     expect(agentsTool.inputSchema.properties.context.description).toBe(
-      'spawn: shared instructions prepended to every task, e.g. repo, conventions, edit limits and validation.'
+      'spawn: shared context for worker tasks, including repository, conventions, edit limits and validation.'
     );
-    expect(agentsTool.inputSchema.properties.workers.description).toBe(
-      'spawn: fresh workers; status lists sleeping workers that message can revive instead.'
-    );
+    expect(agentsTool.inputSchema.properties.workers.description).toContain('new worker definitions');
+    expect(agentsTool.inputSchema.properties.workers.description).toContain('sleeping workers');
     expect(agentsTool.inputSchema.properties.messages.description).toBe(
-      'message: atomic batch for several recipients in one call.'
+      'message: atomic batch of messages for multiple recipients.'
     );
     expect(agentsTool.inputSchema.properties.to.description).toBe(
-      'message: one recipient; messaging a sleeping worker wakes it.'
+      'message: one worker recipient; sleeping workers are revived on message.'
     );
     expect(agentsTool.inputSchema.properties.result.description).toBe(
-      'finish: factual handoff under RESULT / CHANGES / VALIDATION / BLOCKERS.'
+      'finish: worker report, conventionally organized as RESULT / CHANGES / VALIDATION / BLOCKERS.'
     );
     const targetRun = agentsTool.inputSchema.properties.target_run_id;
     expect(targetRun.description).toBe(
-      'message: existing prime run id; prime-only, no worker/status access.'
+      'message: existing prime run identifier, available to prime callers.'
     );
     expect(targetRun).toMatchObject({ type: 'string', minLength: 1, maxLength: 36 });
     const worker = agentsTool.inputSchema.properties.workers.items;
     // The prime is asked to name every worker: the Sub-agents list shows that name, or a generic "Worker 2".
-    expect(worker.properties.label.description).toBe('Name its job in 1-3 words, e.g. "Tests"; shown to the user.');
+    expect(worker.properties.label.description).toBe('Short worker role label, shown to the user.');
     expect(worker.properties.task.description).toBe(
-      'This worker\'s job: objective, relevant files, constraints and expected handoff.'
+      'Worker task objective, scope, files, constraints and expected handoff.'
     );
     expect(worker.properties.model.description).toBe(
-      'Only for a model the user asked for; app settings supply the default. An exact account-observed model id or provider alias. Invalid overrides return observed ids before opening; the browser checks availability before Send.'
+      'Optional exact model id or provider alias; app settings supply the default.'
     );
     expect(worker.properties.reasoning_effort.description).toBe(
-      'Only for an effort the user asked for; app settings supply the default. Selects reasoning only, never a model.'
+      'Optional reasoning effort; app settings supply the default. This field does not select a model.'
     );
     const targetRunOverhead = Buffer.byteLength(
       `,"target_run_id":${JSON.stringify(agentsTool.inputSchema.properties.target_run_id)}`,
       'utf8'
     );
-    expect(targetRunOverhead).toBe(148);
+    expect(targetRunOverhead).toBe(147);
     // A sleeping worker woken for new work can be renamed for it (the Sub-agents list shows the name).
     const revivalLabel = agentsTool.inputSchema.properties.messages.items.properties.label;
-    expect(revivalLabel.description).toBe('New job name when waking.');
+    expect(revivalLabel.description).toBe('Label for revived worker.');
     expect(Buffer.byteLength(`,"label":${JSON.stringify(revivalLabel)}`, 'utf8')).toBe(97);
   });
 
@@ -1062,7 +1061,7 @@ describe('surface boundaries', () => {
   it('advertises exactly Desktop’s tools on Desktop, with nothing from Core', async () => {
     everything();
     const names = toolNames(await desktop('tools/list'));
-    expect(names).toEqual([...BROWSER_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : process.platform === 'darwin' ? ['computer', 'exec', 'observe'] : ['exec'])].sort());
+    expect(names).toEqual([...BROWSER_TOOLS, ...(IS_WINDOWS ? [...WINDOWS_COMPUTER_METHODS, 'read_clipboard', 'write_clipboard', 'exec'] : process.platform === 'darwin' ? ['computer', 'exec', 'observe'] : ['exec', 'read_clipboard', 'write_clipboard'])].sort());
     for (const name of surfaceDefinition('core').tools.filter(name => name !== 'exec')) expect(names, name).not.toContain(name);
   });
 
@@ -1142,7 +1141,7 @@ describe('surface boundaries', () => {
       'delete_directory',
       'run_command',
       'run_powershell',
-      ...(!IS_WINDOWS ? ['launch_app', 'list_windows', 'read_clipboard', 'write_clipboard'] : ['observe', 'computer']),
+      ...(!IS_WINDOWS ? ['launch_app', 'list_windows'] : ['observe', 'computer']),
       'open_url',
       'process',
       'screenshot',
@@ -1236,7 +1235,7 @@ describe('surface boundaries', () => {
     const refusal = JSON.stringify(reply.body.result?.content);
     expect(refusal).toContain('could not tell which chat this save_image call came from');
     // It names the Core that answered, so a call sent to another computer's Core says so (#1097).
-    expect(refusal).toContain('Chat On Steroids Core could not tell');
+    expect(refusal).toContain('Chat Marks Core could not tell');
     expect(refusal).toContain('If the chat belongs to another computer');
     expect(refusal).toContain('calling it from an exec step is fine');
     expect(refusal).not.toMatch(/not from inside a/);
@@ -1248,8 +1247,8 @@ describe('surface boundaries', () => {
     const desktopTools = toolList(await desktop('tools/list'));
 
     // Each populated surface includes code mode; find and the shell exec pair remain exclusive.
-    expect(coreTools).toHaveLength(12);
-    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 1));
+    expect(coreTools).toHaveLength(14);
+    expect(desktopTools).toHaveLength(BROWSER_TOOLS.length + (IS_WINDOWS ? 16 : process.platform === 'darwin' ? 3 : 3));
 
     // And the size, which is what a discovery pull actually costs the model on every
     // conversation that touches the connector. The ceilings sit just above what the
@@ -1312,7 +1311,7 @@ describe('surface boundaries', () => {
   it('describes both surfaces well enough for a user to set them up and a model to find them', () => {
     for (const surface of SURFACE_LIST) {
       expect(surface.serverName, surface.id).toMatch(/^chat-on-steroids-/);
-      expect(surface.connectorName, surface.id).toContain('Chat On Steroids');
+      expect(surface.connectorName, surface.id).toContain('Chat Marks');
       expect(surface.cardSummary.length, surface.id).toBeGreaterThan(20);
       // The description is the only thing the model has before discovery, so it has to
       // carry real vocabulary rather than a label.
@@ -1363,7 +1362,8 @@ describe('2025-era clients', () => {
     });
     const instructions: string = reply.body.result.instructions ?? '';
     expect(instructions).toContain('/workspace');
-    expect(instructions).toContain('start_line/end_line range applies to every file the call reads');
+    const readDescription = toolList(await core('tools/list')).find(tool => tool.name === 'read')?.description ?? '';
+    expect(readDescription).toContain('start_line/end_line ranges apply to every file the call resolves to');
     if (IS_WINDOWS) {
       // The Windows glob gap, taught once here because it is what most shell retries were for.
       expect(instructions).toContain('PowerShell does not expand * or ? for native programs');
@@ -1373,12 +1373,12 @@ describe('2025-era clients', () => {
     }
     // Progress guidance lives once at server level rather than bloating every tool description.
     expect(instructions).toContain('more than 60 seconds during ongoing work');
-    // The two round-trip levers the recorded sessions actually pay for. Both are instructions
-    // rather than tool descriptions because they are about *how many calls to make*, which is a
-    // decision taken before any one tool's schema is read.
-    expect(instructions).toContain('exec_command cmds');
-    expect(instructions).toContain('Read whole files for orientation');
-    expect(instructions).toContain('look for AGENTS.md');
+    // Command batching is described at the command tool boundary; broader orientation stays
+    // in server instructions so the model can decide which surface/tool to inspect.
+    const commandTool = toolList(await core('tools/list')).find(tool => tool.name === 'exec_command')!;
+    expect(commandTool.inputSchema.properties.cmds.description).toContain('Runs sequentially in one shell session');
+    expect(instructions).toContain('# Core connector');
+    expect(instructions).toContain('Approved roots:');
     expect(instructions).not.toContain('/workspace/src/main.ts');
     expect(instructions).not.toMatch(/functions\.|request_user_input|approval auto-review/);
     expect(instructions).toContain('/skills/<id>/SKILL.md');
@@ -1387,7 +1387,7 @@ describe('2025-era clients', () => {
     expect(instructions).toContain(
       'Enabled in Core: ' +
       'browse=on search=on read=on metadata=on create=off edit=off move=off delete=off command=on; ' +
-      'read-only=off; plans=off; workers=off.'
+      'read-only=off; task plans=off; worker tools=off.'
     );
     expect(instructions).not.toContain(approved);
     // Budget the actual native-platform payload, including the full Skills catalogue.
@@ -1411,7 +1411,7 @@ describe('2025-era clients', () => {
 
   it('keeps full Skills metadata in the platform-native instructions budget', () => {
     const catalog = skillCatalogInstructions();
-    const extraCatalog = `${catalog}\n${'- test Skill metadata '.repeat(250)}`;
+    const extraCatalog = `${catalog}\n${'x'.repeat(CORE_INSTRUCTIONS_BUDGET + 1)}`;
     const native = serverInstructions(ctx, 'core', process.platform, catalog);
     const expanded = serverInstructions(ctx, 'core', process.platform, extraCatalog);
     expect(expanded.length - native.length).toBe(extraCatalog.length - catalog.length);
@@ -1616,22 +1616,12 @@ describe('capability gating', () => {
 
   it('teaches primes to reuse sleeping workers before spawning replacements', async () => {
     ctx.agentTools = true;
-    const initialized = await core('initialize', {
-      protocolVersion: '2025-06-18',
-      capabilities: {},
-      clientInfo: { name: 'test-client', version: '1.0.0' }
-    });
-    const instructions: string = initialized.body.result.instructions ?? '';
-    expect(instructions).toMatch(/Reuse\s+a sleeping worker for related follow-up work before spawning a replacement/);
-    expect(instructions).toContain('Only terminal workers whose context is full need replacing');
-    expect(instructions).toContain('Reports arrive only with tool results; they do not restart an idle prime');
-    expect(instructions).toContain('do not claim delegated verification is complete before reading its report');
-
     const tools = await core('tools/list');
     const agentsDescription = (tools.body.result.tools as Array<{ name: string; description?: string }>).find(
       (tool) => tool.name === 'agents'
     )?.description;
     expect(agentsDescription).toContain('A suitable sleeping worker is reused with message, not respawned');
+    expect(agentsDescription).toContain('Reports arrive with tool results, not by restarting an idle prime');
     expect(agentsDescription).toContain('one call before a final answer collects them');
     // Facts about the tool, not orders to whoever reads the description.
     expect(agentsDescription).not.toMatch(/\b(Never|Do not|Omit|Use status once)\b/);
@@ -1643,11 +1633,6 @@ describe('capability gating', () => {
   // to confirm. Every text the classifier reads about agents is a fact, and none speaks of confirming.
   it('words everything about agents as facts, with no orders and nothing about confirming', async () => {
     ctx.agentTools = true;
-    const initialized = await core('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-client', version: '1.0.0' } });
-    const instructions: string = initialized.body.result.instructions ?? '';
-    const workers = instructions.slice(instructions.indexOf('# Workers'));
-    expect(workers).toContain('# Workers');
-    expect(workers).not.toMatch(/confirm/i);
     const agentsTool = toolList(await core('tools/list')).find((tool) => tool.name === 'agents')!;
     const texts: string[] = [agentsTool.description];
     const collect = (node: unknown): void => {
@@ -1846,7 +1831,7 @@ describe('desktop capabilities', () => {
   it('publishes only the clipboard read tool and composition with clipboard-read permission alone', async () => {
     ctx.readOnly = false;
     ctx.caps = withCaps({ clipboardRead: true });
-    expect(toolNames(await desktop('tools/list'))).toEqual(IS_WINDOWS ? ['exec', 'read_clipboard'] : process.platform === 'darwin' ? ['computer', 'exec'] : []);
+    expect(toolNames(await desktop('tools/list'))).toEqual(IS_WINDOWS ? ['exec', 'read_clipboard'] : process.platform === 'darwin' ? ['computer', 'exec'] : ['exec', 'read_clipboard']);
   });
 
   it('marks observing read-only and control destructive', async () => {
@@ -2170,7 +2155,7 @@ describe('sandbox enforcement through the tool layer', () => {
     });
     const instructions: string = reply.body.result.instructions ?? '';
     expect(instructions).toContain('/workspace');
-    expect(instructions).toContain('local tools are read-only');
+    expect(instructions).toContain('The current Core capability set is read-only.');
   });
 
   /**
@@ -2329,7 +2314,7 @@ describe('bounded output', () => {
 
     const readTool = toolList(await core('tools/list')).find((tool) => tool.name === 'read')!;
     expect(String(readTool.description)).toMatch(/1,500-line source file/i);
-    expect(String(readTool.description)).toMatch(/do not pre-paginate/i);
+    expect(String(readTool.description)).toMatch(/no need to pre-paginate/i);
 
     const reply = await core('tools/call', {
       name: 'read',

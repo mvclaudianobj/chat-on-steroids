@@ -250,6 +250,7 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   }
 
   let queued = false;
+  let busy = false;
   if (body.sessionId === undefined) {
     if (projectId !== undefined && !(await getProject(projectId))) throw new RequestError(404, 'project_not_found');
     // The new chat is filed under the message id; a chat already there (an API chat this id created) is not reopened.
@@ -263,10 +264,14 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     // A send into an answer being written ends that part of the turn: ChatGPT continues with the
     // message. That is a decision for the caller, not a default.
     const policy = await sessionInputPolicy(body.sessionId);
-    const busy = !!session.activeTurnId || !!policy.directTurn || policy.canInject;
+    // A tool call can still own this chat while its native turn id is momentarily
+    // absent. If the browser is not allowed to send, keep control work queued.
+    busy = !!session.activeTurnId || !!policy.directTurn || policy.canInject || !policy.browserAllowed;
     const pending = (await listInputs()).filter(row => row.sessionId === session.id &&
       ['queued', 'browser', 'tool'].includes(row.state));
-    queued = body.interrupt !== true && (body.delivery === 'queue' || (busy && body.delivery !== 'immediate'));
+    const existingControlQueue = pending.length > 0 && pending.every(row => row.controlQueued);
+    queued = body.interrupt !== true && (body.delivery === 'queue' ||
+      ((busy || existingControlQueue) && body.delivery !== 'immediate'));
     // Instructions arriving while a chat works belong after that turn, even when Goal/Loop is off.
     // This preserves every accepted request and lets the outbox concatenate control messages.
     // An idle chat with no outstanding delivery is a safe boundary. With a claimed
@@ -287,7 +292,10 @@ async function send(rawBody: unknown): Promise<ActionReply> {
     ...(body.temporaryChat === true ? { temporaryChat: true as const } : {}),
     ...(body.title !== undefined ? { openingTitle: body.title } : {}),
     text,
-    mode: queued ? 'after-turn' : 'auto',
+    // Queue preserves order even when an earlier row is pending, but only a live
+    // turn gives this instruction an after-turn boundary. An idle chat must not
+    // wait for a future turn that its own queued row prevents Goal/Loop from starting.
+    mode: queued && busy ? 'after-turn' : 'auto',
     dueAt: Date.now(),
     ...(queued || body.delivery === 'queue' ? { controlQueued: true as const } : {}),
     ...selection,

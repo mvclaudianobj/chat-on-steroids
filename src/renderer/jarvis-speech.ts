@@ -57,9 +57,6 @@ export interface SpeechBackend<T> {
   synthesize(text: string, signal: AbortSignal, groupId?: string): Promise<T>;
   /** Resolve when playback ends or the signal aborts. */
   play(item: T, signal: AbortSignal): Promise<void>;
-  /** Suspend/resume only playback, never the underlying turn or synthesis receipt. */
-  pause?(): void;
-  resume?(): void;
 }
 
 export interface SpeechQueueEvents {
@@ -88,46 +85,11 @@ export class JarvisSpeechQueue<T> {
   private prefetched: (SpeechSegment & { audio: Promise<Synthesis<T>> })[] = [];
   private controller = new AbortController();
   private active = false;
-  private suspended = false;
-  private readonly resumeWaiters = new Set<() => void>();
 
   constructor(private readonly backend: SpeechBackend<T>, private readonly events: SpeechQueueEvents = {}) {}
 
   get speaking(): boolean { return this.active; }
   get queued(): number { return this.pending.length + this.prefetched.length; }
-  get paused(): boolean { return this.suspended; }
-
-  pause(): void {
-    if (this.suspended || !this.active) return;
-    this.suspended = true;
-    this.backend.pause?.();
-  }
-
-  resume(): void {
-    if (!this.suspended) return;
-    this.suspended = false;
-    this.backend.resume?.();
-    this.wake();
-  }
-
-  private wake(): void {
-    for (const resolve of this.resumeWaiters) resolve();
-    this.resumeWaiters.clear();
-  }
-
-  private async waitUntilResumed(signal: AbortSignal): Promise<void> {
-    if (!this.suspended || signal.aborted) return;
-    await new Promise<void>(resolve => {
-      const done = (): void => {
-        this.resumeWaiters.delete(done);
-        signal.removeEventListener('abort', done);
-        resolve();
-      };
-      this.resumeWaiters.add(done);
-      signal.addEventListener('abort', done, { once: true });
-      if (!this.suspended || signal.aborted) done();
-    });
-  }
 
   enqueue(sentences: readonly string[], groupId?: string): void {
     const clean = sentences.map(sentence => sentence.trim()).filter(Boolean);
@@ -139,12 +101,10 @@ export class JarvisSpeechQueue<T> {
   /** Barge-in: silence now, drop the queue and abort synthesis and playback in flight. */
   stop(): void {
     this.generation++;
-    this.suspended = false;
     this.nextSegment = 0;
     this.pending = [];
     this.prefetched = [];
     this.controller.abort();
-    this.wake();
     this.controller = new AbortController();
     if (this.active) { this.active = false; this.events.speaking?.(false); }
   }
@@ -196,8 +156,6 @@ export class JarvisSpeechQueue<T> {
         if (!result.ok) failed = { stage: 'synthesize', error: result.error };
         else {
           try {
-            await this.waitUntilResumed(signal);
-            if (generation !== this.generation || signal.aborted) return;
             await this.backend.play(result.audio, signal);
           }
           catch (error) { failed = { stage: 'play', error }; }
@@ -210,8 +168,6 @@ export class JarvisSpeechQueue<T> {
       }
     }
     if (generation !== this.generation) return;
-    await this.waitUntilResumed(signal);
-    if (generation !== this.generation || signal.aborted) return;
     this.active = false;
     this.events.speaking?.(false);
     this.events.drained?.();

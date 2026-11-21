@@ -106,7 +106,7 @@ export const MAIN_TEXTS = [
   'Existing Company bindings',
   'Workers to archive',
   'Pending source outbox',
-  'Archive uses the normal worker-family transaction, preserves history and 30-day retention. B is never resent. Unproven migrations risk duplicate work.',
+  'Archive uses the normal worker-family transaction; history remains until you delete it. B is never resent. Unproven migrations risk duplicate work.',
   'Archive selected chats (I confirm)',
   'Chat Marks — close unproven rescue (CEO)',
   'Close this old rescue without proof that B answered?',

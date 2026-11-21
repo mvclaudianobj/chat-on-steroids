@@ -28,7 +28,7 @@ const RELEASES: Readonly<Record<string, Release>> = {
     highlights: [
       { icon: 'i-retry', title: () => t("Restore Project drafts safely"), text: () => t("Compact & Resume clears the exact first message restored by a Project home, up to 3 times. Text you added stays untouched, and resume stops safely.") },
       { icon: 'i-check-circle', title: () => t("Close a stuck rescue"), text: () => t("A rescue without proof of sending can block compaction. Only your click and native confirmation can safely close that rescue.") },
-      { icon: 'i-folder', title: () => t("Archive migrated source"), text: () => t("Select migrated source chats in a batch: your click and native confirmation archive them with idle or finished workers and safely handle old pending messages. Active workers block this; archives follow 30-day retention.") }
+      { icon: 'i-folder', title: () => t("Archive migrated source"), text: () => t("Select migrated source chats in a batch: your click and native confirmation archive them with idle or finished workers and safely handle old pending messages. Active workers block this; archived source chats stay in history until you delete them.") }
     ]
   },
   '2.1.53.1': {
@@ -179,7 +179,7 @@ const RELEASES: Readonly<Record<string, Release>> = {
   '2.1.51.6': {
     lead: () => t("Jarvis speech, session imports and faster long chats."),
     highlights: [
-      { icon: 'i-speaker', title: () => t("Listen and pause Jarvis"), text: () => t("Listen to an answer from the timeline and pause or resume speech while it plays.") },
+      { icon: 'i-speaker', title: () => t("Listen to answers with Jarvis"), text: () => t("Listen to a timeline answer and stop playback with another click.") },
       { icon: 'i-folder', title: () => t("Import sessions and restore chat actions"), text: () => t("Preview and import local sessions; use the chat menu for Compact & Resume and other actions.") },
       { icon: 'i-bolt', title: () => t("Mixed Mode and chat performance"), text: () => t("Configure engine handoffs and reduce unnecessary work while long chats update.") }
     ]

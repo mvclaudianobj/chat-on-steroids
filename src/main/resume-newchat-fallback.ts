@@ -15,6 +15,7 @@ import { archiveAnsweredResumeSourceLocally } from './session/local-archive.js';
 import { providerArchiveConfirmed, providerUnarchiveConfirmed, queueWorkerArchives,
   requestWorkerArchiveRestore, workerArchiveIntentAfter, workerArchiveWritten } from './worker-archive.js';
 import { resumeBootstrapText } from './session/handoff.js';
+import { MAX_CHATGPT_MESSAGE_CHARS } from '../shared/user-prompt.js';
 import { logInfo, logWarn } from './logger.js';
 import { onSessionChange } from './session/recorder.js';
 import type { CompanySnapshot } from '../shared/company.js';
@@ -793,7 +794,7 @@ async function releaseOrphanedReservations(jobs: Fallback[]): Promise<void> {
 async function admit(job: Fallback): Promise<boolean> {
   // start-input imports bridge to wake the browser. A static bridge -> fallback
   // -> start-input -> bridge cycle would initialize IPC schemas prematurely.
-  const { sendDesktopInput } = await import('./session/start-input.js');
+  const { sendPreparedDesktopOpening, retryNeverOfferedResumeOpening } = await import('./session/start-input.js');
   const brief = await savedBriefForNewChat(job.sourceSessionId, job.handoffId);
   const source = await getSession(job.sourceSessionId);
   if (!brief || !source || source.conversationId !== job.sourceConversationId ||
@@ -801,17 +802,27 @@ async function admit(job: Fallback): Promise<boolean> {
       (source.projectId ?? null) !== job.projectId ||
       !(await recreationSourceQuiet(job.sourceSessionId, job.sourceConversationId, job.handoffId))) return false;
   const text = resumeBootstrapText(brief);
-  if (text.length > 64_000) {
-    logWarn(`resume new-chat fallback: saved briefing exceeds outbox limit for ${job.sourceSessionId}`);
+  if (text.length > MAX_CHATGPT_MESSAGE_CHARS) {
+    logWarn(`resume new-chat fallback: saved briefing exceeds ChatGPT message limit for ${job.sourceSessionId}`);
     return false;
   }
   const previous = (await listInputs()).find(row => row.id === job.inputId);
-  const entry = previous && neverOfferedFailedOpening(previous, job.inputId)
-    ? await (await import('./session/start-input.js')).retryNeverOfferedResumeOpening(job.inputId)
-    : await sendDesktopInput({ id: job.inputId, sessionId: null,
-      ...(job.projectId ? { projectId: job.projectId } : {}),
-      text, mode: 'auto', dueAt: job.acceptedAt, model: null, reasoningEffort: null,
-      authoredSource: 'text' });
+  if (previous && neverOfferedFailedOpening(previous, job.inputId) && previous.text !== text) {
+    logWarn(`resume new-chat fallback: refusing to change the saved brief for never-offered opening ${job.inputId}`);
+    return false;
+  }
+  let entry: InputEntry | null;
+  try {
+    entry = previous && neverOfferedFailedOpening(previous, job.inputId)
+      ? await retryNeverOfferedResumeOpening(job.inputId, true)
+      : await sendPreparedDesktopOpening({ id: job.inputId, sessionId: null,
+        ...(job.projectId ? { projectId: job.projectId } : {}),
+        text, mode: 'auto', dueAt: job.acceptedAt, model: null, reasoningEffort: null,
+        authoredSource: 'text' });
+  } catch (error) {
+    logWarn(`resume new-chat fallback: could not prepare complete opening for ${job.sourceSessionId}: ${(error as Error).message}`);
+    return false;
+  }
   if (!entry || entry.id !== job.inputId || entry.state === 'failed' || entry.state === 'cancelled') return false;
   const created = await getSession(job.inputId);
   if (!created || (created.projectId ?? null) !== job.projectId)

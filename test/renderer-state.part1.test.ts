@@ -1221,14 +1221,15 @@ it('marks a collapsed chat whose sub-agent needs you, over its own spinner, in t
   expect(marks('parent').map(mark => mark.className)).toEqual(['session-status is-active']);
 });
 
-it('keeps a number setting as it was when its field is left empty', async () => {
+it('keeps visible number settings when their fields are left empty and preserves the hidden warning threshold', async () => {
   // Number('') is 0: an emptied threshold field was saved as its 10,000-token minimum, so every
-  // chat would compact almost at once, and an emptied worker limit fell to 1.
+  // chat would compact almost at once, and an emptied worker limit fell to 1. The warning
+  // threshold is no longer editable on this screen, so its saved value must survive other saves.
   const mounted = await mountChat();
   await settle();
   const doc = mounted.window.document;
   const before = structuredClone(mounted.state.config);
-  for (const id of ['autoCompactTokens', 'contextWarningTokens', 'maWorkers', 'globalMaWorkers']) {
+  for (const id of ['autoCompactTokens', 'maWorkers', 'globalMaWorkers']) {
     const field = doc.getElementById(id) as HTMLInputElement;
     field.value = '   ';
     field.dispatchEvent(new mounted.window.Event('change'));
@@ -1240,9 +1241,9 @@ it('keeps a number setting as it was when its field is left empty', async () => 
   expect(last.sessions.advisoryTokens).toBe(before.sessions.advisoryTokens);
   expect(last.multiAgent.maxWorkers).toBe(before.multiAgent.maxWorkers);
   expect(last.multiAgent.globalMaxWorkers ?? 0).toBe(before.multiAgent.globalMaxWorkers ?? 0);
-  // The field shows the kept value again, not an empty box.
+  expect(doc.getElementById('contextWarningTokens')).toBeNull();
+  // The visible field shows the kept value again, not an empty box.
   expect((doc.getElementById('autoCompactTokens') as HTMLInputElement).value).toBe(String(before.compaction.autoTokens));
-  expect((doc.getElementById('contextWarningTokens') as HTMLInputElement).value).toBe(String(before.sessions.advisoryTokens));
 });
 
 it('autosaves a 400000 compact threshold from Settings instead of reverting it on repaint', async () => {
@@ -1857,6 +1858,21 @@ it('keeps project keyboard focus across activity repaint without taking composer
   chatVisible(false); chatVisible(true);
   await settle();
   expect(wholeListReads()).toBe(reads + 1);
+});
+
+it('shows the first chat page without waiting for the project catalog', async () => {
+  const { session, project } = projectSidebarFixture();
+  let finishCatalog!: (value: { ok: true; data: Array<typeof project> }) => void;
+  const listProjects = () => new Promise<{ ok: true; data: Array<typeof project> }>(resolve => { finishCatalog = resolve; });
+  const mounted = await mountChat({}, [], {
+    listProjects,
+    listSessions: async () => ({ ok: true, data: { sessions: [session], activeId: null, pressure: [], blocked: [] } })
+  });
+  const doc = mounted.window.document;
+  await waitFor(() => expect(doc.querySelector(`[data-id="${session.id}"]`)).not.toBeNull());
+  expect(doc.querySelector(`[data-project-id="${project.id}"] .project-name`)?.textContent).toBe('Unavailable project');
+  finishCatalog({ ok: true, data: [project] });
+  await waitFor(() => expect(doc.querySelector(`[data-project-id="${project.id}"] .project-name`)?.textContent).toBe(project.name));
 });
 
 // Adapted from @Haz4rdovisk's #345: typed Setup values used to reach the app only on blur, so a

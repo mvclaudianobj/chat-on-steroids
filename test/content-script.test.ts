@@ -188,7 +188,7 @@ interface Harness {
   /** Answers, keyed by message type. */
   reply: Map<string, (message: Record<string, any>) => unknown>;
   /** Sends one popup/background message to the content script's runtime listener. */
-  runtimeMessage(message: Record<string, any>): Promise<unknown>;
+  runtimeMessage(message: Record<string, any>, sender?: Record<string, any>): Promise<unknown>;
   /** Browser-extension listeners still owned by live recorder instances in this document. */
   listenerCounts(): { runtime: number; storage: number };
   /** Invoke document capture listeners with native trust; jsdom only dispatches synthetic clicks. */
@@ -400,11 +400,11 @@ async function harness(
     hook,
     sent,
     reply,
-    runtimeMessage: (message) =>
+    runtimeMessage: (message, sender = {}) =>
       new Promise((resolve) => {
         if (!runtimeListener) return resolve(undefined);
         let answered = false;
-        const async = runtimeListener(message, {}, (value) => {
+        const async = runtimeListener(message, sender, (value) => {
           answered = true;
           resolve(value);
         });
@@ -26993,5 +26993,74 @@ describe('reconciling discarded streaming assistant messages via turn_messages',
       messageIds: ['msg-appr-keep'],
       settled: true
     });
+  });
+
+  it('refuses Jarvis Read aloud when the exact assistant message is absent instead of substituting the latest answer', async () => {
+    live = await harness();
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const read = vi.spyOn(live.window.CLF_DOM, 'readAloudStatus').mockReturnValue('played');
+    vi.spyOn(live.window.CLF_DOM, 'messages').mockReturnValue([
+      { role: 'assistant', id: 'different-latest-answer', turnId: 'different-turn' }
+    ] as any);
+    const result = await live.runtimeMessage({ type: 'clf-jarvis-native-playback', action: 'play',
+      id: '11111111-2222-4333-8444-555555555555', sessionId: '11111111-2222-4333-8444-555555555555',
+      conversationId, messageId: 'requested-answer' }, { id: 'clf-extension-id', frameId: 0 });
+    expect(result).toEqual({ ok: true, outcome: 'refused' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('returns unavailable when a click does not produce confirmed native playback', async () => {
+    live = await harness();
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    vi.spyOn(live.window.CLF_DOM, 'readAloudStatus').mockResolvedValue('unavailable');
+    vi.spyOn(live.window.CLF_DOM, 'messages').mockReturnValue([
+      { role: 'assistant', id: 'requested-answer', turnId: 'requested-turn' }
+    ] as any);
+    const result = await live.runtimeMessage({ type: 'clf-jarvis-native-playback', action: 'play',
+      id: '11111111-2222-4333-8444-555555555555', sessionId: '22222222-3333-4444-8555-666666666666',
+      conversationId, messageId: 'requested-answer', turnId: 'requested-turn' }, { id: 'clf-extension-id', frameId: 0 });
+    expect(result).toEqual({ ok: true, outcome: 'unavailable' });
+  });
+
+  it('reports finished only after a playing state was actually observed', async () => {
+    live = await harness();
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    vi.spyOn(live.window.CLF_DOM, 'readAloudStatus').mockResolvedValue('played');
+    vi.spyOn(live.window.CLF_DOM, 'nativeReadAloudPlaybackState').mockReturnValue('unknown');
+    vi.spyOn(live.window.CLF_DOM, 'messages').mockReturnValue([
+      { role: 'assistant', id: 'requested-answer', turnId: 'requested-turn' }
+    ] as any);
+    const request = { type: 'clf-jarvis-native-playback', id: '11111111-2222-4333-8444-555555555555',
+      sessionId: '22222222-3333-4444-8555-666666666666', conversationId, messageId: 'requested-answer',
+      turnId: 'requested-turn' };
+    expect(await live.runtimeMessage({ ...request, action: 'play' }, { id: 'clf-extension-id', frameId: 0 }))
+      .toEqual({ ok: true, outcome: 'played' });
+    expect(await live.runtimeMessage({ ...request, id: '33333333-4444-4555-8666-777777777777', action: 'status' },
+      { id: 'clf-extension-id', frameId: 0 })).toEqual({ ok: true, outcome: 'finished' });
+  });
+
+  it('retains the native playback target after Stop is refused so status and retry still work', async () => {
+    live = await harness();
+    const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    vi.spyOn(live.window.CLF_DOM, 'readAloudStatus').mockResolvedValue('played');
+    vi.spyOn(live.window.CLF_DOM, 'messages').mockReturnValue([
+      { role: 'assistant', id: 'requested-answer', turnId: 'requested-turn' }
+    ] as any);
+    const request = { type: 'clf-jarvis-native-playback', id: '11111111-2222-4333-8444-555555555555',
+      sessionId: '22222222-3333-4444-8555-666666666666', conversationId, messageId: 'requested-answer',
+      turnId: 'requested-turn' };
+    const sender = { id: 'clf-extension-id', frameId: 0 };
+    await expect(live.runtimeMessage({ ...request, action: 'play' }, sender)).resolves.toEqual({ ok: true, outcome: 'played' });
+    const stop = vi.spyOn(live.window.CLF_DOM, 'stopReadAloud').mockResolvedValue(false);
+    await expect(live.runtimeMessage({ ...request, id: '33333333-4444-4555-8666-777777777777', action: 'stop' }, sender))
+      .resolves.toEqual({ ok: true, outcome: 'refused' });
+    vi.spyOn(live.window.CLF_DOM, 'nativeReadAloudPlaybackState').mockReturnValue('playing');
+    await expect(live.runtimeMessage({ ...request, id: '44444444-5555-4666-8777-888888888888', action: 'status' }, sender))
+      .resolves.toEqual({ ok: true, outcome: 'playing' });
+    stop.mockResolvedValue(true);
+    await expect(live.runtimeMessage({ ...request, id: '55555555-6666-4777-8888-999999999999', action: 'stop' }, sender))
+      .resolves.toEqual({ ok: true, outcome: 'stopped' });
+    await expect(live.runtimeMessage({ ...request, id: '66666666-7777-4888-9999-aaaaaaaaaaaa', action: 'status' }, sender))
+      .resolves.toEqual({ ok: true, outcome: 'unknown' });
   });
 });

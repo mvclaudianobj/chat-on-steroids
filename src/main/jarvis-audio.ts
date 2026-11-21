@@ -20,6 +20,7 @@ import { logInfo } from './logger.js';
 import { jarvisLocalStatus, installJarvisLocal, speakJarvisLocal, transcribeJarvisLocal, listPiperVoices, savePiperVoiceSettings, installPiperVoice } from './jarvis-local.js';
 import { PIPER_PT_BR_VOICES, type PiperVoiceId } from '../shared/jarvis-piper-voices.js';
 import { voiceStudio } from './voice-studio.js';
+import { requestJarvisNativePlayback } from './bridge.js';
 
 const audio = z.object({ action: z.literal('transcribe'), engine: z.enum(['cliproxy', 'local', 'provider', 'voice-studio']), model: z.string().max(128),
   language: z.string().max(35), mime: z.enum(['audio/webm', 'audio/ogg', 'audio/mp4']), bytes: z.instanceof(Uint8Array).refine(b => b.length > 0 && b.length <= 12_000_000),
@@ -44,6 +45,9 @@ const localVoiceSave = z.object({ action: z.literal('local-voice-save'), setting
 const localVoiceInstall = z.object({ action: z.literal('local-voice-install'), voice: piperVoiceId }).strict();
 const localVoicePreview = z.object({ action: z.literal('local-voice-preview'), settings: piperSettings }).strict();
 const studioSpeak = z.object({ action: z.literal('studio-speak'), text: z.string().min(1).max(4000), voice: z.string().min(1).max(128) }).strict();
+const nativePlayback = z.object({ action: z.enum(['native-play', 'native-stop', 'native-status']), sessionId: z.string().min(8).max(64).regex(/^[a-zA-Z0-9-]+$/),
+  conversationId: z.string().regex(/^[0-9a-f-]{8,64}$/i), messageId: z.string().min(1).max(180).regex(/^[a-zA-Z0-9:_-]+$/),
+  turnId: z.string().min(1).max(256).regex(/^[a-zA-Z0-9:_-]+$/).optional() }).strict();
 const trace = z.object({ action: z.literal('trace'),
   step: z.enum(['send', 'receipt', 'observed', 'gate', 'decision', 'speak-call', 'speak-result', 'wait', 'cancel', 'session-change', 'provider-status']),
   reason: z.enum(['accepted', 'rejected', 'not-selected', 'not-eligible', 'not-confirmed', 'no-link', 'ambiguous-link', 'no-text', 'empty-sentences', 'tts-disabled', 'provider', 'local', 'system', 'unavailable', 'stream', 'audio', 'success', 'failed', 'aborted', 'stale', 'error', 'complete', 'partial', 'synthesis-failed', 'playback-failed', 'new-turn', 'chat-switch', 'jarvis-disabled', 'microphone-revoked', 'user-stop', 'focus-lost', 'window-close']).optional(),
@@ -197,6 +201,12 @@ export function registerJarvisAudioIpc(getWindow: () => BrowserWindow | null): v
       if (action === 'cancel') { active?.abort(); active = null; return { ok: true, data: null }; }
       if (action === 'speak-cancel') { for (const controller of speaking) controller.abort(); speaking.clear(); return { ok: true, data: null }; }
       if (action === 'studio-voices') return { ok: true, data: await voiceStudio.voices() };
+      if (action === 'native-play' || action === 'native-stop' || action === 'native-status') {
+        const input = nativePlayback.parse(payload);
+        const result = await requestJarvisNativePlayback({ action: action === 'native-play' ? 'play' : action === 'native-stop' ? 'stop' : 'status',
+          sessionId: input.sessionId, conversationId: input.conversationId, messageId: input.messageId, turnId: input.turnId });
+        return result ? { ok: true, data: result } : { ok: false, error: 'ChatGPT native voice is unavailable for this exact chat.' };
+      }
       if (action === 'studio-speak') {
         const input = studioSpeak.parse(payload);
         const controller = new AbortController();

@@ -33,11 +33,18 @@ export function desktopControlInstructions(mode: 'safe' | 'complete'): string {
   return `Nesta conversa, o controle do desktop está ativo no modo ${mode === 'safe' ? 'Seguro' : 'Completo'}. Você deve chamar diretamente as ferramentas do conector Chat Marks Desktop: comece com linux_observe para obter a janela e o frame atual; use os dados dessa observação ao chamar linux_act; depois confira o receipt, o novo frame_id e a imagem retornada antes de decidir a próxima ação. Não peça ao CEO para executar essas ferramentas e não substitua interação visual por shell, exec ou scripts. Se as ferramentas Desktop não estiverem disponíveis, pare e peça para ativar o conector Chat Marks Desktop neste chat. Para desenho X11, linux_act aceita brush_stroke com caminho multiponto, duration_ms e sample_interval_ms. Um lote sequence aceita até 6 ações, waits de até 2 segundos cada e até 45 segundos de duração declarada de desenho/entrada (não é limite de wall-clock do processamento), retornando recibo, novo frame_id e imagem após cada ação. A geometria da janela é revalidada antes do envio e depois de cada captura; se a janela mover/redimensionar, o frame fica inválido e é preciso chamar linux_observe de novo. Compare cada imagem com o resultado esperado antes de continuar; se divergir, faltar imagem, houver receipt refused/unknown, Stop ou revogação, pare e observe novamente. Nunca repita automaticamente uma ação unknown. Wayland não admite entrada física XTest nem pressão de caneta. As referências, frames e controle pertencem a esta conversa; resultados de shell não representam interação física.`;
 }
 
-const promptFolder = (scope: PromptScope) => scope.sessionId ? getSessionProject(scope.sessionId)
-  : scope.projectId ? projectWorkspace(scope.projectId) : Promise.resolve(null);
+const promptFolder = async (scope: PromptScope) => {
+  if (scope.sessionId) {
+    const session = await getSession(scope.sessionId);
+    if (session) return getSessionProject(scope.sessionId);
+  }
+  return scope.projectId ? projectWorkspace(scope.projectId) : null;
+};
 /** The related folders of this chat's project (#1689), read when the message is prepared, so never stale. */
-const scopeProject = async (scope: PromptScope): Promise<string | null> =>
-  (scope.sessionId ? (await getSession(scope.sessionId))?.projectId : scope.projectId) ?? null;
+const scopeProject = async (scope: PromptScope): Promise<string | null> => {
+  const session = scope.sessionId ? await getSession(scope.sessionId) : null;
+  return session ? session.projectId ?? null : scope.projectId ?? null;
+};
 const relatedFolders = async (scope: PromptScope): Promise<string[]> => {
   const project = await scopeProject(scope);
   const related = await relatedFolderContext(project);
@@ -55,8 +62,7 @@ export function relatedFoldersLine(related: readonly string[]): string {
 async function projectInstructions(scope: PromptScope): Promise<ProjectInstructions | null> {
   if (!scope.sessionId && !scope.projectId) return null;
   // Existing sessions own their project; a caller-provided project cannot replace that binding.
-  const folder = scope.sessionId ? await getSessionProject(scope.sessionId)
-    : await projectWorkspace(scope.projectId!);
+  const folder = await promptFolder(scope);
   if (!folder) return null;
   const directoryOnly = { directory: folder.virtual, text: '', truncated: false };
   if (!effectiveCapabilities(getConfig()).read) return directoryOnly;
@@ -83,14 +89,14 @@ async function projectInstructions(scope: PromptScope): Promise<ProjectInstructi
     const text = new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, budget), { stream: bytes > budget });
     if (text.includes('\0')) throw new Error('AGENTS.md must be a UTF-8 text file');
     // Permission/path changes during the asynchronous read cannot publish another folder's text.
-    const current = scope.sessionId ? await getSessionProject(scope.sessionId) : await projectWorkspace(scope.projectId!);
+    const current = await promptFolder(scope);
     const checked = await resolvePath(getConfig().roots, filename, where);
     if (!current || current.real !== folder.real || checked.real !== resolved.real || !effectiveCapabilities(getConfig()).read)
       throw new Error('Project instructions changed location or permission while being read');
     return { directory: current.virtual, text: text.trim() ? text : '', truncated: bytes > budget };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      const current = scope.sessionId ? await getSessionProject(scope.sessionId) : await projectWorkspace(scope.projectId!);
+      const current = await promptFolder(scope);
       if (current?.real === folder.real) return { ...directoryOnly, directory: current.virtual };
     }
     // Do not expose native filesystem paths through the browser bridge's error response.

@@ -20,6 +20,7 @@ describe('Jarvis ChatGPT-native Settings and composer UX contract', () => {
     const setup = document.getElementById('jarvisSetupChat') as HTMLButtonElement | null;
     expect(setup?.type).toBe('button');
     expect(setup?.getAttribute('aria-describedby')).toBe('jarvisStatus');
+    expect(document.querySelector('#jarvisTtsEngine option[value="chatgpt-native"]')?.textContent).toMatch(/Piper fallback/);
   });
   it('keeps route setup localized in all 12 shipped catalogs', () => {
     const keys = ['Jarvis with ChatGPT normal', 'Set up Jarvis', 'Selected ChatGPT conversation: {0}',

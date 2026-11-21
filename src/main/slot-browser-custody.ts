@@ -26,17 +26,25 @@ export function legacySingleSlotTabPolicy(): boolean {
 
 /** Exact owner of an already mapped conversation, or null if ambiguous. */
 export function visibleConversationsForSlot(
-  rows: readonly { conversationId?: string | null; slot?: ChatSlot | null }[],
-  visible: ReadonlySet<string>, slot: ChatSlot | null
+  rows: readonly { conversationId?: string | null; slot?: ChatSlot | null;
+    committedResumeHandoffBySource?: Record<string, unknown> }[],
+  visible: ReadonlySet<string>, slot: ChatSlot | null,
+  supersededSources: ReadonlySet<string> = new Set()
 ): Set<string> {
   if (slot === null) return new Set();
   const seen = new Map<string, ChatSlot | null>();
   for (const row of rows) {
-    if (!row.conversationId || !visible.has(row.conversationId)) continue;
     const candidate = row.slot === undefined ? 1 : row.slot;
-    const prior = seen.get(row.conversationId);
-    if (prior !== undefined && prior !== candidate) seen.set(row.conversationId, null);
-    else if (prior === undefined) seen.set(row.conversationId, candidate);
+    const owned = new Set<string>();
+    if (row.conversationId) owned.add(row.conversationId);
+    for (const source of Object.keys(row.committedResumeHandoffBySource ?? {}))
+      if (supersededSources.has(source)) owned.add(source);
+    for (const id of owned) {
+      if (!visible.has(id)) continue;
+      const prior = seen.get(id);
+      if (prior !== undefined && prior !== candidate) seen.set(id, null);
+      else if (prior === undefined) seen.set(id, candidate);
+    }
   }
   return new Set([...seen].filter(([, owner]) => owner === slot).map(([id]) => id));
 }

@@ -123,7 +123,7 @@ function migrateFamilyLedger(saved: FamilyArchiveLedger): FamilyArchiveLedger {
       providerArchiveSourceKey: batch.providerArchiveSourceKey ?? `family:${batch.id}:archive`,
       providerRestoreSourceKey: batch.providerRestoreSourceKey ?? `family:${batch.id}:restore`,
       undoUntil: batch.undoUntil === undefined
-        ? (archiveUndoDays() === 0 ? null : batch.createdAt + Math.max(DEFAULT_UNDO_DAYS, archiveUndoDays()) * 86_400_000)
+        ? familyArchiveUndoUntil(batch.createdAt, archiveUndoDays())
         : batch.undoUntil };
   });
   return { version: 1, nextSequence: Math.max(saved.nextSequence ?? 1, next), batches };
@@ -150,6 +150,11 @@ export function committedOwnerFamilyArchiveReceipt(ownerSessionId: string,
 }
 
 function archiveUndoDays(): number { return getConfig().ui.archiveRetentionDays ?? DEFAULT_UNDO_DAYS; }
+
+/** Legacy archiveRetentionDays remains the undo-window preference after automatic deletion is removed. */
+export function familyArchiveUndoUntil(createdAt: number, undoDays: number): number | null {
+  return undoDays === 0 ? null : createdAt + Math.max(DEFAULT_UNDO_DAYS, undoDays) * 86_400_000;
+}
 
 async function withOwnerOperation<T>(ownerConversationId: string, operation: () => Promise<T>): Promise<T> {
   const previous = ownerOperations.get(ownerConversationId) ?? Promise.resolve();
@@ -391,7 +396,7 @@ export async function loadLocalArchiveFamilyState(): Promise<boolean> {
     familyLedgerReady = true;
   } catch (error) {
     familyLedgerError = error instanceof Error ? error.message : String(error);
-    logWarn(`owner archive: family receipt unavailable; owner archive and retention are fail-closed (${familyLedgerError})`);
+    logWarn(`owner archive: family receipt unavailable; owner archive is fail-closed (${familyLedgerError})`);
     return false;
   }
   for (const batch of [...familyLedger.batches]) {
@@ -409,7 +414,7 @@ export async function loadLocalArchiveFamilyState(): Promise<boolean> {
   catch (error) {
     familyLedgerReady = false;
     familyLedgerError = error instanceof Error ? error.message : String(error);
-    logWarn(`owner archive: migrated/recovered family receipt could not be persisted; archive and retention remain fail-closed (${familyLedgerError})`);
+    logWarn(`owner archive: migrated/recovered family receipt could not be persisted; owner archive remains fail-closed (${familyLedgerError})`);
     return false;
   }
   return true;
@@ -445,15 +450,6 @@ export async function reconcileArchivedFamilyProviderJobs(): Promise<void> {
       logWarn(`owner archive: provider ${batch.state === 'undone' ? 'restore' : 'archive'} remains queued for retry (${batch.id}): ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-}
-
-/** Retention must not delete a session while its family archive remains reversible/recoverable. */
-export function isSessionProtectedByArchiveFamilyUndo(sessionId: string, now = Date.now()): boolean {
-  if (!familyLedgerReady) return familyLedgerError !== null;
-  return familyLedger.batches.some(batch =>
-    ['applying', 'rolling-back', 'committed', 'restoring', 'recovery-required'].includes(batch.state) &&
-    (batch.state !== 'committed' || batch.undoUntil === null || now <= batch.undoUntil) &&
-    batch.items.some(item => item.sessionId === sessionId));
 }
 
 async function archiveOwnedFamily(ownerSessionId: string, assertAuthorized: () => void = () => undefined): Promise<SessionSummary> {
@@ -559,9 +555,9 @@ async function archiveOwnedFamily(ownerSessionId: string, assertAuthorized: () =
       const createdAt = Date.now();
       const undoDays = archiveUndoDays();
       if (!Number.isInteger(undoDays) || undoDays < 0 || undoDays > 3650)
-        throw new Error('Archive retention settings are invalid; owner family archive is blocked');
+        throw new Error('Archive undo settings are invalid; owner family archive is blocked');
       batch = { id: randomUUID(), ownerSessionId, ownerConversationId, createdAt,
-        sequence: familyLedger.nextSequence++, undoUntil: undoDays === 0 ? null : createdAt + Math.max(DEFAULT_UNDO_DAYS, undoDays) * 86_400_000,
+        sequence: familyLedger.nextSequence++, undoUntil: familyArchiveUndoUntil(createdAt, undoDays),
         state: 'applying',
         items, providerPending: false, providerRestorePending: false };
       familyLedger.batches.push(batch);
@@ -644,7 +640,7 @@ async function restoreOwnedFamily(ownerSessionId: string, assertAuthorized: () =
     return null; // Undo is complete; a later explicit unarchive is an owner-only action.
   }
   if (batch.undoUntil !== null && Date.now() > batch.undoUntil)
-    throw new Error('The owner-family Undo window has expired; archived history is now governed by the configured retention policy');
+    throw new Error('The owner-family Undo window has expired; the archived history remains until explicit deletion');
   return withOwnerOperation(batch.ownerConversationId, async () => {
     assertAuthorized();
     const reservation = reserveOwnedWorkerArchive(batch.ownerConversationId);

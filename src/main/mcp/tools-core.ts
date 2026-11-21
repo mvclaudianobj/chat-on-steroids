@@ -408,7 +408,7 @@ export function registerCoreTools(reg: SurfaceRegistrar, brainAudience: 'core' |
       toolDeclaration('read', () => ({
         title: 'Read files and folders',
         description:
-          'Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response. Text is bounded at about ' + formatBytes(MAX_READ_BYTES) + '; images have a separate ' + MAX_READ_IMAGES + '-image, ' + formatBytes(MAX_READ_IMAGE_BYTES) + ' base64 budget and view_image per-file validation.',
+          'Returns information from one or more filesystem paths. Folders are listed one level deep; text files are returned as numbered lines; PNG, JPEG, GIF and WebP files are returned as images. Other file types return metadata and a decode status. Paths support * ? and ** glob patterns. Result headers contain size, timestamps and line count; line-number prefixes are display metadata. Roots may be a parent of the project and workdir. start_line/end_line ranges apply to every file the call resolves to; per-path ranges use path:12-40 or path:12 syntax. A typical 1,500-line source file fits the default read response, so there is no need to pre-paginate it. Text is bounded at about ' + formatBytes(MAX_READ_BYTES) + '; images have a separate ' + MAX_READ_IMAGES + '-image, ' + formatBytes(MAX_READ_IMAGE_BYTES) + ' base64 budget and view_image per-file validation.',
         inputSchema: z
           .object({
             paths: z
@@ -1387,7 +1387,7 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
         'status: your active, sleeping/revivable and terminal workers, incl. parked families, and pending reports; one call before a final answer collects them. Repeated polling adds nothing. finish: records the report, then normally sleeps.',
       inputSchema: z.object({
         action: z.enum(['spawn', 'message', 'status', 'finish']).describe('Worker action: spawn, message, status or finish.'),
-        run_id: z.string().uuid().optional().describe('Worker family identifier returned by status; scoped to the current caller.'),
+        run_id: z.string().uuid().optional().describe('Select your returned worker family when status lists several; never grants another caller’s workers.'),
         context: z
           .string()
           .max(4000)

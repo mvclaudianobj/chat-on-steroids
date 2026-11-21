@@ -4365,11 +4365,13 @@ async function maintainOnce() {
   const chatgptAccess = typeof chrome.permissions?.contains === 'function'
     ? await chrome.permissions.contains({ origins: ['https://chatgpt.com/*'] }).catch(() => undefined) : undefined;
   if (intent !== connectionEpoch || !token || disconnected) return;
-  const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, stalledConversations, canReveal: true, canExportImages: true,
+  const jarvisConversations = [...new Set(observedTabs.map(conversationForTab).filter(Boolean))];
+  const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations, jarvisConversations, stalledConversations, canReveal: true, canExportImages: true,
     chatGptSignedIn: chatGptSignedInState, ...(typeof chatgptAccess === 'boolean' ? { chatgptAccess } : {}),
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (!reply.ok || !reply.data) { await renderingLeases(() => activeTabs?.revoke()); return; }
+  void runJarvisPlaybackRequests(reply.data.jarvisPlaybackRequests, observedTabs).catch(() => undefined);
   await rememberBackgroundPlacement(reply.data.backgroundPlacement);
   const liveChats = new Set(Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : []);
   const liveOpenings = new Set(Array.isArray(reply.data.inputOpeningIds) ? reply.data.inputOpeningIds : []);
@@ -6632,6 +6634,81 @@ const CHATGPT_TAB_URLS = ['https://chatgpt.com/*', 'https://chat.openai.com/*'];
 const PAGE_RECORDER_VERSION = 22;
 
 let deferredRecoveryWork = null;
+const jarvisPlaybackInFlight = new Set();
+const JARVIS_PLAYBACK_READY_MS = 15_000;
+const JARVIS_PLAYBACK_POLL_MS = 125;
+
+async function focusJarvisPlaybackTab(tab) {
+  if (!Number.isSafeInteger(tab?.id)) return;
+  await chrome.tabs.update(tab.id, { active: true }).catch(() => undefined);
+  if (Number.isInteger(tab.windowId)) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+}
+
+async function waitForJarvisPlaybackDocument(tabId, conversationId) {
+  const deadline = Date.now() + JARVIS_PLAYBACK_READY_MS;
+  do {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || tab.incognito === true || tab.discarded === true || tab.frozen === true || conversationForTab(tab) !== conversationId) return null;
+    const documentId = tabDocuments[String(tabId)];
+    if (documentId && tab.status === 'complete') return { tab, documentId };
+    await new Promise(resolve => setTimeout(resolve, JARVIS_PLAYBACK_POLL_MS));
+  } while (Date.now() < deadline);
+  return null;
+}
+
+/** Deliver only to the exact observed ChatGPT tab/document and return the page's receipt. */
+async function runJarvisPlaybackRequests(requests, tabs) {
+  if (!Array.isArray(requests)) return;
+  for (const request of requests.slice(0, 8)) {
+    if (!request || !/^[0-9a-f-]{36}$/i.test(String(request.id || '')) || !cleanConversationId(request.conversationId) ||
+        typeof request.sessionId !== 'string' || typeof request.messageId !== 'string' ||
+        !['play', 'stop', 'status'].includes(request.action) || jarvisPlaybackInFlight.has(request.id)) continue;
+    jarvisPlaybackInFlight.add(request.id);
+    void (async () => {
+      let target = null, documentId = null, outcome = 'unavailable', reason = null;
+      try {
+        if (request.action === 'stop' || request.action === 'status') {
+          if (!Number.isSafeInteger(request.tabId) || typeof request.documentId !== 'string') return;
+          target = tabs.find(tab => tab.id === request.tabId) || await chrome.tabs.get(request.tabId).catch(() => null);
+          documentId = request.documentId;
+          if (!target || tabDocuments[String(target.id)] !== documentId || conversationForTab(target) !== request.conversationId) return;
+        } else {
+          const matches = tabs.filter(tab => !tab.incognito && conversationForTab(tab) === request.conversationId);
+          if (matches.length > 1) outcome = 'refused';
+          else if (matches.length === 1) target = matches[0];
+          else { outcome = 'refused'; reason = 'conversation-tab-not-observed'; }
+        }
+        if (target && request.action === 'play') {
+          if (target.discarded === true || target.frozen === true) await chrome.tabs.reload(target.id).catch(() => undefined);
+          await focusJarvisPlaybackTab(target);
+          const ready = await waitForJarvisPlaybackDocument(target.id, request.conversationId);
+          if (ready) { target = ready.tab; documentId = ready.documentId; outcome = 'pending'; }
+          else { outcome = 'unavailable'; reason = 'document-timeout'; }
+        }
+        if (target && documentId && (request.action !== 'play' || outcome === 'pending')) {
+          const reply = await chrome.tabs.sendMessage(target.id, {
+            type: 'clf-jarvis-native-playback', id: request.id, action: request.action,
+            sessionId: request.sessionId, conversationId: request.conversationId, messageId: request.messageId,
+            ...(typeof request.turnId === 'string' ? { turnId: request.turnId } : {})
+          }, { documentId });
+          const latest = await chrome.tabs.get(target.id).catch(() => null);
+          if (latest && tabDocuments[String(target.id)] === documentId && conversationForTab(latest) === request.conversationId &&
+              reply?.ok === true && ['played', 'absent', 'unavailable', 'refused', 'stopped', 'playing', 'finished', 'unknown'].includes(reply.outcome)) outcome = reply.outcome;
+          else { outcome = request.action === 'stop' ? 'refused' : 'unavailable'; reason = 'content-reply-invalid-or-document-replaced'; }
+        }
+        await call('/jarvis/playback/ack', { method: 'POST', body: JSON.stringify({ id: request.id,
+          conversationId: request.conversationId, messageId: request.messageId, tabId: target?.id ?? -1,
+          documentId: documentId || 'unknown', outcome, ...(reason ? { reason } : {}) }) });
+      } catch (error) {
+        outcome = request.action === 'stop' ? 'refused' : 'unavailable';
+        reason = `exception:${error && typeof error.name === 'string' ? error.name : 'UnknownError'}`;
+        await call('/jarvis/playback/ack', { method: 'POST', body: JSON.stringify({ id: request.id,
+          conversationId: request.conversationId, messageId: request.messageId, tabId: target?.id ?? -1,
+          documentId: documentId || 'unknown', outcome, reason }) }).catch(() => undefined);
+      } finally { jarvisPlaybackInFlight.delete(request.id); }
+    })();
+  }
+}
 
 function clearDeferredRevivalOffersForTab(tabId) {
   if (!Number.isInteger(tabId)) return;

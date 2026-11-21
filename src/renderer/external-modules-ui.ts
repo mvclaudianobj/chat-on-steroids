@@ -16,7 +16,7 @@ export function createExternalModulesUi(api: AppApi, parent: Element): { refresh
     title.textContent = id === 'twindesk' ? 'TwinDesk' : id === 'voice-studio' ? t('VoiceStudio · Voice studio') : id === 'mesh-llm' ? 'Mesh-LLM (local)' : 'Firefox VPN';
     const explanation = document.createElement('p');
     explanation.textContent = id === 'voice-studio'
-      ? t('Standalone AGPL-3.0 module for local voice cloning, TTS and STT. Requires Git, Bun, Python/uv and approximately 10 GB. Tested on Linux; other platforms are experimental.')
+      ? t('Standalone AGPL-3.0 module for local voice cloning, TTS and STT. Requires Git, Bun, Python/uv and approximately 10 GB. Tested on Linux; support on other platforms has not been verified.')
       : id === 'mesh-llm' ? 'Apache-2.0. Modelo GGUF em um nó; API local em 127.0.0.1:9337. Supply chain ainda não atestada: ações de execução permanecem bloqueadas.'
       : id === 'twindesk' ? 'Acesso visual remoto assistido. O aplicativo separado exige pareamento próprio; nenhum dispositivo recebe acesso ao Chat Marks automaticamente.'
       : 'VPN e proxy independentes. O aplicativo separado gerencia contas, DNS, conexões e rotas; o Chat Marks não modifica a rede.';

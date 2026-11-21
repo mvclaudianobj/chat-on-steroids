@@ -9,6 +9,42 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.13] — Reconcile queued agent instructions safely
+
+Fold only unoffered, unacknowledged control requests into one ordered delivery across Compact & Resume, send an idle queue without waiting for a future turn, and preserve the existing batch when its target chat becomes blocked. Add regressions for a real in-flight MCP call and for acknowledged batches remaining immutable.
+
+## [2.1.54.12] — Prepare the integrated recovery candidate
+
+Package the reviewed Chat Marks and community changes for local validation, including bounded same-message recovery after an unclaimed browser delivery and the accumulated Jarvis, Cluster, archive and startup fixes.
+
+## [2.1.54.11] — Release idle API queues and resume Loop
+
+Fold safe, unclaimed control-API instructions waiting on a nonexistent future turn into one immediate queue batch when the chat is idle. Preserve every instruction ID and text for replay safety.
+
+## [2.1.54.10] — Stop repeated recovery when a tab is already open
+
+A browser confirmation that a chat is already open now refreshes the exact slot-owned tab observation, allowing history-wait recovery to settle instead of repeatedly reopening the same chat.
+
+## [2.1.54.9] — Make Jarvis Auto native-first and remove experimental Settings copy
+
+Clarify native-first Jarvis Auto behavior in all shipped languages, remove the obsolete platform compatibility panel and experimental confirmation prompts, and retain disabling for features the host cannot provide.
+
+## [2.1.54.8] — Validate resume delivery and restore native Jarvis speech
+
+Validate the complete Compact & Resume prompt and transport byte envelope before admitting a destination opening. Jarvis Auto now tries ChatGPT native Read aloud first and falls back to Piper; playback stays bound to the exact answer and turn, Stop targets that playback, and an unknown status remains visible until completion is confirmed.
+
+## [2.1.54.4] — Restore chat list loading on startup
+
+Complete renderer initialization, preserve saved preferences for controls absent from the current screen, and draw chats as soon as the sessions API responds without waiting for the project catalog.
+
+## [2.1.54.6] — Resume fallback respects the message limit
+
+Allow saved Compact & Resume briefs up to the shared 96,000-character message limit in the outbox-backed fallback. The 64,000-character guard incorrectly rejected valid handoffs before admission.
+
+## [2.1.54.7] — Retire superseded resume tabs in their owning slot
+
+Include committed Compact & Resume source conversations in slot-scoped tab custody so their existing close policy can release old browser tabs after the handoff.
+
 ## [2.1.54.3] — Keep the app icon and give new chats the new logo
 
 Restore the established application, launcher and extension icon. The new artwork now appears only in the center of an empty new chat at three times its previous size.

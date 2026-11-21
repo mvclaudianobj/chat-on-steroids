@@ -1118,7 +1118,9 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     },
     ui: {
       ...previous.ui,
-      closeIdleTabsMinutes: $<HTMLSelectElement>('closeIdleTabsMinutes').value === 'never' ? null : Number($<HTMLSelectElement>('closeIdleTabsMinutes').value),
+      closeIdleTabsMinutes: document.getElementById('closeIdleTabsMinutes')
+        ? ($<HTMLSelectElement>('closeIdleTabsMinutes').value === 'never' ? null : Number($<HTMLSelectElement>('closeIdleTabsMinutes').value))
+        : previous.ui.closeIdleTabsMinutes,
       defaultChatModel: $<HTMLSelectElement>('defaultChatModel').value || undefined,
       defaultChatReasoning: ($<HTMLSelectElement>('defaultChatReasoning').value || undefined) as Config['ui']['defaultChatReasoning'],
       chatBrowser: $<HTMLSelectElement>('chatBrowser').value as ChatBrowser,
@@ -1144,7 +1146,6 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       autoConnect: $<HTMLInputElement>('autoConnect').checked,
       startAtLogin: $<HTMLInputElement>('startAtLogin').checked,
       turnNotifications: $<HTMLInputElement>('turnNotifications').checked,
-      archiveRetentionDays: Number($<HTMLSelectElement>('archiveRetentionDays').value),
       marksSystemPromptEnabled: $<HTMLInputElement>('marksSystemPromptEnabled').checked,
       marksPreferredName: $<HTMLInputElement>('marksPreferredName').value.trim() || undefined,
       sounds: $<HTMLInputElement>('soundCues').checked,
@@ -2260,15 +2261,6 @@ function apply(next: AppState, passive = false): void {
   $<HTMLInputElement>('startAtLogin').disabled = next.loginStartupAvailable !== true;
   applyChecked($<HTMLInputElement>('startAtLogin'), config.ui.startAtLogin === true, previousState?.config.ui.startAtLogin);
   applyChecked($<HTMLInputElement>('turnNotifications'), config.ui.turnNotifications !== false, previousState ? previousState.config.ui.turnNotifications !== false : undefined);
-  const retention = $<HTMLSelectElement>('archiveRetentionDays');
-  const retentionDays = String(config.ui.archiveRetentionDays ?? 30);
-  if (![...retention.options].some(option => option.value === retentionDays)) {
-    retention.querySelector('option[data-configured]')?.remove();
-    const option = document.createElement('option');
-    option.value = retentionDays; option.textContent = t('{0} days', [retentionDays]); option.dataset.configured = '';
-    retention.add(option);
-  }
-  applyValue(retention, retentionDays, previousState ? String(previousState.config.ui.archiveRetentionDays ?? 30) : undefined);
   applyChecked($<HTMLInputElement>('marksSystemPromptEnabled'), config.ui.marksSystemPromptEnabled !== false, previousState ? previousState.config.ui.marksSystemPromptEnabled !== false : undefined);
   applyValue($<HTMLInputElement>('marksPreferredName'), config.ui.marksPreferredName ?? '', previousState?.config.ui.marksPreferredName ?? '');
   $('marksPromptPreview').hidden = true;
@@ -2547,8 +2539,6 @@ function apply(next: AppState, passive = false): void {
 
   aboutText = paintAbout(next);
   chatApply(next, previousState?.config);
-  const marksHost = next.marksHost;
-  if (marksHost) $('marksPlatformHost').textContent = [marksHost.os, marksHost.distroId, marksHost.distroVersion, marksHost.session].filter(Boolean).join(' · ');
   paintMarksCompatibility(next.marksCompatibility);
 
   applying = false;
@@ -3444,7 +3434,6 @@ for (const id of [
   'followUp',
   'enterSends',
   'turnNotifications',
-  'archiveRetentionDays',
   'marksSystemPromptEnabled',
   'marksPreferredName',
   'soundCues',

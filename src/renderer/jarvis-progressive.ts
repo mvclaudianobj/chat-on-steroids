@@ -18,8 +18,6 @@ export class JarvisProgressiveAudio {
   private playing = false;
   private playbackRequested = false;
   private playbackStarting = false;
-  private playInterruptedByPause = false;
-  private pausedForUser = false;
   private source: MediaSource | null = null;
   private buffer: SourceBuffer | null = null;
   private audio: HTMLAudioElement | null = null;
@@ -96,20 +94,6 @@ export class JarvisProgressiveAudio {
     });
   }
 
-  /** The stream keeps buffering while paused, but never starts a new play() until resumed. */
-  pause(): void {
-    if (this.stopped || this.pausedForUser) return;
-    this.pausedForUser = true;
-    if (this.playbackStarting) this.playInterruptedByPause = true;
-    this.audio?.pause();
-  }
-
-  resume(): void {
-    if (this.stopped || !this.pausedForUser) return;
-    this.pausedForUser = false;
-    this.startPlayback();
-  }
-
   /** Silences immediately and forgets late network chunks, even for prefetched sentences. */
   cancel(): void {
     if (this.stopped) return;
@@ -117,7 +101,6 @@ export class JarvisProgressiveAudio {
     this.detachAbort?.();
     this.detachAbort = null;
     this.playbackStarting = false;
-    this.playInterruptedByPause = false;
     this.unsubscribe();
     this.received.length = 0;
     if (this.audio) {
@@ -180,20 +163,15 @@ export class JarvisProgressiveAudio {
   }
 
   private startPlayback(): void {
-    if (!this.audio || this.stopped || this.pausedForUser || !this.playbackRequested || !this.audio.paused || this.playbackStarting) return;
+    if (!this.audio || this.stopped || !this.playbackRequested || !this.audio.paused || this.playbackStarting) return;
     this.playbackStarting = true;
     void this.audio.play()
       .then(() => {
         this.playbackStarting = false;
-        this.playInterruptedByPause = false;
-        if (this.pausedForUser) this.audio?.pause();
       })
       .catch(error => {
         this.playbackStarting = false;
-        const pausedAbort = this.playInterruptedByPause && error?.name === 'AbortError';
-        this.playInterruptedByPause = false;
         if (this.stopped) return;
-        if (pausedAbort) { this.startPlayback(); return; }
         this.fail(error);
       });
   }

@@ -15,6 +15,36 @@ it.each(languages.filter(locale => locale !== 'en'))('translates the lost-openin
   expect(catalogs[locale]?.[key]).not.toBe(key);
 });
 
+it('keeps compatibility warnings out of Settings while retaining unavailable-feature enforcement', async () => {
+  const html = readFileSync('src/renderer/index.html', 'utf8');
+  expect(html).not.toContain('platformCompatibility');
+  expect(html).not.toContain('Experimental');
+  const { MARKS_FEATURES } = await import('../src/shared/marks-platform-compat.js');
+  const compatibility = Object.fromEntries(Object.keys(MARKS_FEATURES).map(feature => [feature, {
+    name: feature, status: 'experimental', reason: 'unverified', verifiedOn: ''
+  }])) as import('../src/shared/marks-platform-compat.js').MarksCompatibility;
+  compatibility['jarvis-tts'].status = 'unavailable';
+  const confirm = vi.spyOn(window, 'confirm');
+  const { paintMarksCompatibility } = await import('../src/renderer/platform-compat-ui.js');
+  paintMarksCompatibility(compatibility);
+  expect((document.getElementById('jarvisTts') as HTMLInputElement).disabled).toBe(true);
+  expect((document.getElementById('jarvisContinuous') as HTMLInputElement).disabled).toBe(false);
+  document.getElementById('jarvisContinuous')?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+  expect(confirm).not.toHaveBeenCalled();
+  expect(document.querySelector('.marks-platform-badge')).toBeNull();
+});
+
+it('describes native-first Jarvis Auto speech in every shipped locale', () => {
+  const html = readFileSync('src/renderer/index.html', 'utf8');
+  const key = 'Auto: ChatGPT first when linked; Piper if unavailable';
+  expect(html).toContain(key);
+  expect(html).not.toContain('Provider when configured, otherwise local Piper or system voice');
+  for (const locale of languages.filter(locale => locale !== 'en')) {
+    expect(catalogs[locale]?.[key], `${locale} translation`).toBeTruthy();
+    expect(catalogs[locale]?.[key]).not.toBe(key);
+  }
+});
+
 let dom: JSDOM;
 beforeEach(() => {
   vi.resetModules();

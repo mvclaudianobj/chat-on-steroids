@@ -10,6 +10,7 @@ const state = vi.hoisted(() => ({
     chatIds: ['chat-A'], retiredChatAt: {} as Record<string, number>,
     committedResumeHandoffBySource: {} as Record<string, { to: string; handoffId: string; retiredAt: number }>,
     lastCommittedResumeHandoffId: null as string | null },
+  brief: 'Full recorded original briefing',
   destination: null as null | { id: string; conversationId: string | null; projectId: string | null; archivedAt?: number },
   rows: [] as Array<{ id: string; state: string; conversationId: string | null; sessionId?: string; opening?: boolean;
     messageId?: string; owner?: string | null; offeredAt?: number; sendAuthorizedAt?: number;
@@ -22,6 +23,7 @@ const state = vi.hoisted(() => ({
   answerReads: 0,
   rebindDuringAnswer: false,
   sent: [] as Array<Record<string, unknown>>,
+  prepareFailure: null as string | null,
   archives: [] as string[],
   providerQueue: [] as string[],
   providerAck: false,
@@ -69,7 +71,7 @@ vi.mock('../src/main/session/store.js', () => ({
   renameSession: async (id: string, title: string) => { state.titles.push([id, title]); }
 }));
 vi.mock('../src/main/session/continuation.js', () => ({
-  savedBriefForNewChat: async () => 'Full recorded original briefing',
+  savedBriefForNewChat: async () => state.brief,
   sourceAdvancedAfterHandoff: async () => state.verifiedNewWork,
   recreationSourceQuiet: async () => state.quiet
 }));
@@ -78,18 +80,20 @@ vi.mock('../src/main/session/handoff.js', () => ({
   resumeBootstrapText: (summary: string) => `COMPANY_WORKERS_PREAMBLE\n${summary}`
 }));
 vi.mock('../src/main/session/start-input.js', () => ({
-  sendDesktopInput: async (entry: Record<string, unknown>) => {
+  sendPreparedDesktopOpening: async (entry: Record<string, unknown>) => {
+    if (state.prepareFailure) throw new Error(state.prepareFailure);
     state.sent.push(entry);
     const id = String(entry.id);
     state.destination = { id, conversationId: null, projectId: String(entry.projectId) };
     state.rows = [{ id, sessionId: id, opening: true, state: 'queued', conversationId: null }];
     return { id, state: 'queued' };
   },
-  retryNeverOfferedResumeOpening: async (id: string) => {
+  retryNeverOfferedResumeOpening: async (id: string, refreshPreparedText?: boolean) => {
+    if (state.prepareFailure) throw new Error(state.prepareFailure);
     const row = state.rows.find(entry => entry.id === id);
     if (!row || row.state !== 'failed') return null;
     row.state = 'queued';
-    state.sent.push({ id, retry: true });
+    state.sent.push({ id, retry: true, refreshPreparedText });
     return row;
   }
 }));
@@ -181,6 +185,8 @@ beforeEach(() => {
   state.source.committedResumeHandoffBySource = {};
   state.source.lastCommittedResumeHandoffId = null;
   state.source.lastHandoffId = 'handoff-1';
+  state.brief = 'Full recorded original briefing';
+  state.prepareFailure = null;
   state.source.contextTokens = 0;
   state.source.updatedAt = 100;
   state.source.archivedAt = undefined;
@@ -210,6 +216,25 @@ const durableCompanyUndo = (id: string, answerId: string): void => {
 };
 
 describe('outbox-backed Compact & Resume fallback', () => {
+  it('admits a complete saved brief above 64k when it fits the shared ChatGPT message limit', async () => {
+    state.brief = 'B'.repeat(70_000);
+    expect(await start()).toBe(true);
+    expect(state.sent).toHaveLength(1);
+    expect(state.sent[0]).toMatchObject({
+      id: expect.any(String),
+      text: `COMPANY_WORKERS_PREAMBLE\n${state.brief}`
+    });
+    expect(state.sent[0]?.text).toHaveLength(70_000 + 'COMPANY_WORKERS_PREAMBLE\n'.length);
+  });
+
+  it('does not admit an outbox opening when the complete prepared prompt exceeds the limit', async () => {
+    state.prepareFailure = 'The message and main instructions exceed the delivery limit (maximum 96,000 characters).';
+    expect(await start()).toBe(false);
+    expect(state.sent).toEqual([]);
+    expect(state.rows).toEqual([]);
+    expect(state.destination).toBeNull();
+  });
+
   it('P1: an admitted A with uncertain Send still blocks while A is current, even with pruned input', async () => {
     expect(await start()).toBe(true);
     state.destination = null;
@@ -1184,13 +1209,14 @@ describe('outbox-backed Compact & Resume fallback', () => {
     }] });
     state.destination = { id: inputId, conversationId: null, projectId: state.source.projectId };
     state.rows = [{ id: inputId, sessionId: inputId, state: 'failed', conversationId: null,
-      opening: true, transportIntent: 'browser', owner: null } as typeof state.rows[number]];
+      text: 'COMPANY_WORKERS_PREAMBLE\nFull recorded original briefing', opening: true,
+      transportIntent: 'browser', owner: null } as typeof state.rows[number]];
     vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
     try {
       expect(await resumeNewChatFallbackReserved('failed-before-offer')).toBe(false);
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'failed-before-offer', 'aaaaaaaaaaaaaaaa')).toBe(true);
-      expect(state.sent).toEqual([{ id: inputId, retry: true }]);
+      expect(state.sent).toEqual([{ id: inputId, retry: true, refreshPreparedText: true }]);
       await persistResumeSourceBrowser('third-ticket', 'aaaaaaaaaaaaaaaa');
       expect(await startResumeNewChatFallback('source-session', 'chat-A', 'handoff-1',
         'third-ticket', 'aaaaaaaaaaaaaaaa')).toBe(false);
