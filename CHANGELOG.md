@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.24] — Align Goal timeout regression coverage
+
+- Update the browser-helper failure assertion to expect the 12-minute High-reasoning deadline shipped in .23. Preserve the existing API and lower-effort timeouts.
+
 ## [2.1.54.23] — Keep long High-reasoning Goal drafts alive
 
 - Give ChatGPT Goal/Loop helper drafts using High reasoning up to 12 minutes, matching the existing xhigh/max allowance. API backends and lower reasoning levels retain their existing timeout.

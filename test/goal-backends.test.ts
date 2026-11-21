@@ -334,7 +334,7 @@ describe('Goal decision backends', () => {
       await vi.advanceTimersByTimeAsync(goal.goalRequestTimeoutMs('chatgpt'));
       expect(await settled(id)).toMatchObject({ stage: 'failed' });
       // The log names the limit that ended it, so a timeout shows which deadline applied.
-      expect(warnings.some(line => line.includes(`goal: draft for ${id} failed — timeout_or_cancelled (the 5-minute limit for the chatgpt helper at high reasoning)`))).toBe(true);
+      expect(warnings.some(line => line.includes(`goal: draft for ${id} failed — timeout_or_cancelled (the 12-minute limit for the chatgpt helper at high reasoning)`))).toBe(true);
       full = (browser.request.mock.calls[0]?.[0] as string).length;
       expect(full).toBeGreaterThan(60_000);
 
