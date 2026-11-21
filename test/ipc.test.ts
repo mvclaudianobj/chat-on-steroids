@@ -2872,12 +2872,21 @@ describe('renderer pushes after the window is gone', () => {
       }
     } as unknown as import('electron').BrowserWindow;
 
-    registerIpc(
-      () => destroyed,
-      () => {}
-    );
-    expect(() => logInfo('teardown progress written after the window went away')).not.toThrow();
-    expect(touchedWebContents).toBe(false);
+    try {
+      registerIpc(
+        () => destroyed,
+        () => {}
+      );
+      expect(() => logInfo('teardown progress written after the window went away')).not.toThrow();
+      expect(touchedWebContents).toBe(false);
+    } finally {
+      // Registration captures its window provider. Restore the suite's live
+      // provider so later protected IPC tests do not inherit this destroyed window.
+      registerIpc(
+        () => currentWindow as any,
+        () => { quitToInstallCalls += 1; }
+      );
+    }
   });
 });
 
