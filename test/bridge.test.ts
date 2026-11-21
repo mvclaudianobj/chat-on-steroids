@@ -3411,14 +3411,13 @@ describe('automatic compaction', () => {
 
   // 2026-11-14 (#2184, Goal chat at 1M tokens, 2.1.53): the brief was written and the new chat's Send was dispatched, but
   // the chat never reported back; the browser attempt was released and the ticket stayed claimed. A dispatched send is
-  // never replayed, no pickup counted it, and the Goal chat stood idle until the ticket expired six hours later. After the
-  // opening pickups a quiet send like this goes on from the saved summary, as a request that never produced one does.
+  // ambiguous, so automatic recovery must not send the same brief in a second chat.
   it.each([
-    ['loop', 'dispatched-unresolved', true],
+    ['loop', 'dispatched-unresolved', false],
     ['off', 'dispatched-unresolved', false],
     // A destination that reported its first message exists and has the brief: it is not replaced.
     ['loop', 'sent', false]
-  ] as const)('continues a %s chat from its saved summary when the new chat it opened never reports back (send %s)', async (automation, sendState, continues) => {
+  ] as const)('does not duplicate a %s chat when the new chat it opened never reports back (send %s)', async (automation, sendState, continues) => {
     vi.useFakeTimers();
     try {
       await pair();
@@ -3448,7 +3447,8 @@ describe('automatic compaction', () => {
         expect(continuationForSession(sessionId)).toMatchObject({ state: 'awaiting-chat' });
       } else {
         expect(continuationByToken(ticket)?.state).toBe('claimed');
-        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(`compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: Goal and Loop are off for this chat`))).toBe(true);
+        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(
+          `compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: ${automation === 'loop' ? 'the destination Send is still unresolved' : 'Goal and Loop are off for this chat'}`))).toBe(true);
       }
     } finally { vi.useRealTimers(); }
   });

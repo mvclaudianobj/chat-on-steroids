@@ -3253,6 +3253,10 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   };
   const attended = (): string => goalBlockReason(entry.from) ? 'the chat is blocked' : 'Goal and Loop are off for this chat';
   if (!unattended()) return skip(attended());
+  // After Send was dispatched, missing ACK is ambiguous. Starting from the same summary could
+  // run the user's work twice, so unattended recovery must leave this ticket unresolved.
+  if (current.destinationSend.state === 'dispatched-unresolved')
+    return skip('the destination Send is still unresolved');
   // A reload receipt only proves the page was refreshed. A source prompt that crossed the Send
   // fence stays live until its marked message is recorded or the reloaded page proves it absent.
   if (current.sourceSend.state === 'sent' ||
@@ -3270,9 +3274,7 @@ async function continueStuckFromSavedSummary(entry: { token: string; sessionId: 
   try {
     await resumeFromSavedSummary(entry.sessionId, session.lastHandoffId, {
       token: entry.token, openedAt: entry.openedAt, from: entry.from, automaticRecovery: true,
-      ...(allowConfirmedMissingBrief ? { allowConfirmedMissingBriefAutomaticSource: true } : {}),
-      ...(current.destinationSend.state === 'dispatched-unresolved'
-        ? { allowSilentDestinationAutomaticRecovery: true } : {})
+      ...(allowConfirmedMissingBrief ? { allowConfirmedMissingBriefAutomaticSource: true } : {})
     });
     watch.continuedFromSaved = true;
     logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} ${why}; ` +
@@ -3724,8 +3726,6 @@ export interface SavedSummaryTicket {
   from: string;
   automaticRecovery?: boolean;
   allowConfirmedMissingBriefAutomaticSource?: boolean;
-  /** The exact automatic ticket's destination Send was dispatched but never acknowledged after its pickup budget. */
-  allowSilentDestinationAutomaticRecovery?: boolean;
 }
 const awaitingCompaction = (entry: ContinuationView | null): boolean =>
   !!entry && entry.state === 'awaiting-summary' && !entry.handoffId && entry.sourceSend.state === 'not-attempted'
@@ -3748,14 +3748,6 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   const sameTicket = (entry: ContinuationView | null): boolean => {
     if (!entry || !ticket || entry.token !== ticket.token || entry.openedAt !== ticket.openedAt || entry.from !== ticket.from) return false;
     if (awaitingCompaction(entry)) return true;
-    // The unattended path may retire an automatic source request after a page proved it
-    // undelivered. For older pages with no pre-click message id, a confirmed hourly reload
-    // without a brief is the only available proof. Keep the dispatch state until abort so a
-    // positive ACK racing either proof can still win the lock.
-    const provenSilentDestination = ticket.automaticRecovery === true && ticket.allowSilentDestinationAutomaticRecovery === true &&
-      entry.automatic === true && !isAccountMigrationToken(entry.token) && entry.state === 'claimed' &&
-      entry.destinationSend.state === 'dispatched-unresolved';
-    if (provenSilentDestination) return true;
     return ticket.automaticRecovery === true && entry.automatic === true && !isAccountMigrationToken(entry.token) &&
       entry.state === 'awaiting-summary' && entry.handoffId === null && entry.sourceSend.state === 'dispatched-unresolved' &&
       (Number.isFinite(entry.sourceSend.undeliveredAt) ||
@@ -3801,7 +3793,6 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
       from: ticket.from,
       ...(ticket.automaticRecovery ? { allowProvenUndeliveredAutomaticSource: true } : {}),
       ...(ticket.allowConfirmedMissingBriefAutomaticSource ? { allowConfirmedMissingBriefAutomaticSource: true } : {}),
-      ...(ticket.allowSilentDestinationAutomaticRecovery ? { allowSilentDestinationAutomaticRecovery: true } : {}),
       historySeq: initial.historySeq,
       validate: current => lifecycle === bridgeLifecycleEpoch && current.conversationId === conversation &&
         current.chatIds.join('\u0000') === lineage && current.lastHandoffId === handoffId &&
@@ -10347,13 +10338,10 @@ export async function cancelResumeNow(
     validate?: (summary: Readonly<SessionSummary>) => boolean;
     allowProvenUndeliveredAutomaticSource?: boolean;
     allowConfirmedMissingBriefAutomaticSource?: boolean;
-    allowSilentDestinationAutomaticRecovery?: boolean;
   }
 ): Promise<boolean> {
   const unresolvedDestination = unresolvedDestinationForSession(sessionId);
-  if (unresolvedDestination && !(expected?.allowSilentDestinationAutomaticRecovery === true &&
-      unresolvedDestination.token === expected.token && unresolvedDestination.from === expected.from &&
-      unresolvedDestination.automatic && unresolvedDestination.destinationSend.state === 'dispatched-unresolved')) return false;
+  if (unresolvedDestination) return false;
   const current = continuationForSession(sessionId);
   if (expected && (current?.token !== expected.token || current.from !== expected.from)) return false;
   const token = expected?.token ?? sessionTokens.get(sessionId);
@@ -10370,8 +10358,7 @@ export async function cancelResumeNow(
       expected?.historySeq !== undefined && expected.validate
         ? { sessionId, from: expected.from, historySeq: expected.historySeq, validate: expected.validate,
             allowProvenUndeliveredAutomaticSource: expected.allowProvenUndeliveredAutomaticSource,
-            allowConfirmedMissingBriefAutomaticSource: expected.allowConfirmedMissingBriefAutomaticSource,
-            allowSilentDestinationAutomaticRecovery: expected.allowSilentDestinationAutomaticRecovery }
+            allowConfirmedMissingBriefAutomaticSource: expected.allowConfirmedMissingBriefAutomaticSource }
         : expected ? { sessionId, from: expected.from } : undefined);
     const afterAbort = continuationByToken(entry.token);
     if (!aborted && (afterAbort?.state === 'committing' || afterAbort?.state === 'committed')) return false;

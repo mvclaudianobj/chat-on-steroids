@@ -2910,6 +2910,82 @@ describe('Stop IPC exact session and turn authority', () => {
   });
 });
 
+it('requires native CEO consent before moving a linked chat to another slot', async () => {
+  const source = await createSession({ title: 'Move linked chat', slot: 2, conversationId: 'move-linked-chat' });
+  const frame = {};
+  const contents = { mainFrame: frame, send: vi.fn() };
+  currentWindow = { isDestroyed: () => false, webContents: contents } as any;
+  const event = { sender: contents, senderFrame: frame };
+  const move = () => handlers.get('slots:moveSession')!(event, { sessionId: source.id, slot: 1 }) as Promise<any>;
+  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 0 } as never);
+  expect(await move()).toMatchObject({ ok: false, error: 'Cancelled' });
+  expect((await getSession(source.id))?.slot).toBe(2);
+  expect(dialog.showMessageBox).toHaveBeenCalledWith(currentWindow,
+    expect.objectContaining({ title: 'Move chat to browser slot (CEO)', buttons: ['Cancel', 'Move linked chat'] }));
+
+  vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
+  expect(await move()).toMatchObject({ ok: true, data: { moved: true, slot: 1 } });
+  expect((await getSession(source.id))?.slot).toBe(1);
+
+  const changed = await createSession({ title: 'Changed during move confirmation', slot: 2, conversationId: 'move-confirmation-before' });
+  vi.mocked(dialog.showMessageBox).mockImplementationOnce(async () => {
+    expect(await rebindSession(changed.id, 'move-confirmation-before', 'move-confirmation-after')).toBe(true);
+    return { response: 1 } as never;
+  });
+  expect(await handlers.get('slots:moveSession')!(event, { sessionId: changed.id, slot: 1 }))
+    .toMatchObject({ ok: false, error: 'Session changed before the chat could move' });
+  expect(await getSession(changed.id)).toMatchObject({ slot: 2, conversationId: 'move-confirmation-after' });
+});
+
+it('keeps the CEO-selected slot and project on a new-chat send from a project', async () => {
+  const { getSlotConfig } = await import('../src/main/config.js');
+  const { installSlotRoutingBackend, resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+  const { addProject } = await import('../src/main/projects.js');
+  const outbox = await import('../src/main/session/input.js');
+  const original = await outbox.listInputs();
+  await writeDurableNow('session-input', []);
+  outbox.resetInputForTests();
+  const initial = getConfig();
+  const slot2 = { ...getSlotConfig(2), enabled: true, browser: 'chrome' as const, setupProfileId: 'project-slot-2' };
+  await saveConfig({ ...initial, roots: [...initial.roots, { name: 'ipc-project-test', path: dir }],
+    setupProfiles: [...(initial.setupProfiles ?? []), { id: 'project-slot-2', name: 'Project Slot 2',
+      tunnelId: 'slot2-test-tunnel', desktopTunnelId: '', pluginsTunnelId: '' }],
+    ui: { ...initial.ui, slots: { 1: getSlotConfig(1), 2: slot2, 3: getSlotConfig(3) } }
+  });
+  installSlotRoutingBackend({
+    getSlotConfig: slot => slot === 2 ? slot2 : getSlotConfig(slot),
+    slotOfSession: async () => null,
+    connection: slot => slot === 2
+      ? { slot, state: 'connected', browserId: 'project-slot2-browser', seenAt: Date.now() }
+      : { slot, state: 'disconnected', browserId: null, seenAt: null }
+  });
+  const frame = {};
+  const contents = { mainFrame: frame, send: vi.fn() };
+  currentWindow = { isDestroyed: () => false, webContents: contents } as any;
+  const event = { sender: contents, senderFrame: frame };
+  try {
+    vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
+    expect(await handlers.get('slots:chooseNewChat')!(event, { slot: 2 })).toMatchObject({ ok: true, data: { slot: 2 } });
+    const { randomUUID } = await import('node:crypto');
+    const id = randomUUID();
+    const projectId = (await addProject(dir)).id;
+    const sent = await handlers.get('sessions:send')!(event, {
+      id, sessionId: null, projectId, text: 'Project task on selected account', mode: 'auto',
+      dueAt: Date.now(), model: null, reasoningEffort: null
+    });
+    expect(sent).toMatchObject({ ok: true, data: { id, openingSlot: 2, slot: 2, projectId } });
+    expect((await outbox.listInputs()).find(row => row.id === id), JSON.stringify(sent)).toMatchObject({
+      id, sessionId: id, projectId, openingSlot: 2
+    });
+  } finally {
+    resetSlotRoutingForTests();
+    await writeDurableNow('projects', []);
+    await saveConfig(initial);
+    await writeDurableNow('session-input', original);
+    outbox.resetInputForTests();
+  }
+});
+
 it('saves a diagnostics report through the renderer channel without personal details', async () => {
   const { flushLogFile, initLogFile, logInfo } = await import('../src/main/logger.js');
   const home = path.join(dir, 'home-jane');

@@ -1566,8 +1566,21 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
     const from = source.slot ?? 1;
     if (from === target) return { ok: true, data: { moved: false, slot: from } };
-    if (source.conversationId)
-      return { ok: false, error: 'A linked conversation stays with its original browser account. Moving it to another slot could open a different account, so the chat remains in its original slot.' };
+    if (source.conversationId) {
+      const decision = await dialog.showMessageBox(window, {
+        type: 'warning', title: mainText('Move chat to browser slot (CEO)'),
+        message: mainText('Move this linked conversation to another browser slot?'),
+        detail: [`Slot ${from} → ${target}.`, mainText('A slot is not proof of the signed-in ChatGPT account. Verify this conversation in the destination yourself.')].join(' '),
+        buttons: [mainText('Cancel'), mainText('Move linked chat')], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (decision.response !== 1 || ownerFrame(event) !== window)
+        return { ok: false, error: 'Cancelled' };
+    }
+    const current = await getSession(source.id);
+    if (!current || current.slot !== source.slot || current.conversationId !== source.conversationId ||
+        current.activeTurnId || current.origin?.kind === 'worker' || current.origin?.kind === 'helper')
+      return { ok: false, error: 'Session changed before the chat could move' };
+    if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
     if (ownerFrame(event) !== window || (target !== 1 && getConfig().ui.slots?.[target]?.enabled !== true))
       return { ok: false, error: 'Slot changed before the chat could move' };
     if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };

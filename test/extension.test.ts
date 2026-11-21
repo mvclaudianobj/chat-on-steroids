@@ -535,6 +535,8 @@ function loadWorker(options: {
   debuggerApi?: Record<string, unknown>;
   /** Chrome's tab-group API with these groups; omitted, the browser has none. */
   tabGroups?: Array<{ id: number; windowId: number; title?: string; collapsed?: boolean }>;
+  /** Native slot binding owned by the built-in browser partition. */
+  cosWorker?: { call(name: string, args: unknown[]): Promise<unknown> };
   clock?: { Date?: DateConstructor; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout };
   WebSocket?: unknown;
 }): WorkerHarness {
@@ -673,6 +675,7 @@ function loadWorker(options: {
     ...(options.WebSocket ? { WebSocket: options.WebSocket } : {}),
     ...(options.clock?.Date ? { Date: options.clock.Date } : {}),
     chrome,
+    ...(options.cosWorker ? { __cosBrowserWorker: options.cosWorker } : {}),
     fetch,
     AbortController,
     setTimeout: options.clock?.setTimeout ?? setTimeout,
@@ -808,6 +811,40 @@ function loadWorker(options: {
     }
   };
 }
+
+it('rebinds the built-in Slot 2 extension after a stale proof and retries only port 8766', async () => {
+  const slotCalls: Array<{ name: string; args: unknown[] }> = [];
+  const fetches: Array<{ url: string; headers: Record<string, string> }> = [];
+  const cosWorker = { call: vi.fn(async (name: string, args: unknown[]) => {
+    slotCalls.push({ name, args });
+    if (name !== 'app.slotBinding') throw new Error(`unexpected native call ${name}`);
+    const incarnation = slotCalls.filter(row => row.name === 'app.slotBinding').length;
+    return { proof: (incarnation === 1 ? 'A' : 'B').repeat(43), bridgePort: 8766, slot: 2 };
+  }) };
+  let helloCount = 0;
+  const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    if (input.endsWith('/hello')) {
+      fetches.push({ url: input, headers });
+      helloCount++;
+      return helloCount <= 2 ? response(403, {}) : response(200, { app: 'chat-on-steroids', paired: true });
+    }
+    if (input.endsWith('/status')) return response(200, { ok: true, repairs: [] });
+    return response(404, {});
+  });
+  const worker = loadWorker({ local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+    session: new FakeStorageArea(), fetch, cosWorker });
+  const settle = async () => { for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  await worker.sendPopup({ type: 'status' });
+  await settle();
+  const recovered = await worker.sendPopup({ type: 'status' });
+  expect(recovered.connected).toBe(true);
+  expect(slotCalls.filter(row => row.name === 'app.slotBinding')).toHaveLength(2);
+  expect(fetches.map(row => new URL(row.url).port)).toEqual(['8766', '8766', '8766']);
+  expect(fetches[0]?.headers['x-extension-slot-proof']).toBe('A'.repeat(43));
+  expect(fetches.at(-1)?.headers['x-extension-slot-proof']).toBe('B'.repeat(43));
+  expect(fetches.every(row => row.url.startsWith('http://127.0.0.1:8766/'))).toBe(true);
+});
 
 describe('popup-only ChatGPT session transfer', () => {
   const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';

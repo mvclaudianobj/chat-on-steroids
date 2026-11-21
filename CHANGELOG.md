@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.19] — Keep browser slots and continuation ownership exact
+
+Keep the CEO-selected browser slot on the first message of a new project chat. Require native confirmation before moving a linked chat, then revalidate its ownership before committing. Refresh the built-in Slot 2 extension's native proof after a stale listener response and retry only its dedicated port. Do not start a second Compact & Resume destination while the first Send remains unresolved.
+
 ## [2.1.54.18] — Release idle worker tabs and recover proven long-running work
 
 Allow settled sleeping workers with no pending work to release their browser tabs after the configured idle timeout. Worker history and identity remain available for reuse. File automatic compaction when a long-running turn starts, and when an exact MCP request proves it continued after a page-local Stop. Let an unattended Loop continue from its saved summary after its destination Send was dispatched but never acknowledged, without replaying that Send.

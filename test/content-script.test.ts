@@ -3071,24 +3071,53 @@ describe('desktop input delivery and helper ownership', () => {
   it('authorizes composer-stuck recovery only for the same freshly proven terminal turn', async () => {
     live = await harness(`https://chatgpt.com/c/${chatA}`);
     startGenerating(live.document);
-    assistantTurn(live.document, 'composer-terminal-turn', []);
+    const section = assistantTurn(live.document, 'composer-terminal-turn', []);
+    prose(live.document, section, 'composer-terminal-message', 'Finished.');
+    section.setAttribute('data-clf-fiber-turn', '0');
+    section.querySelector('.markdown')!.setAttribute('data-clf-fiber-message', '0:0:composer-terminal-message');
+    const terminalTurn = { turnId: 'composer-terminal-turn', conversationId: chatA, endMessageId: 'composer-terminal-message', calls: [],
+      messages: [{ messageId: 'composer-terminal-message', rawMessageId: 'composer-terminal-message', role: 'assistant', stable: true,
+        rawText: 'Finished.', renderedHtml: '<p>Finished.</p>' }], messagesComplete: true, activities: [] };
+    const onAsk = (event: MessageEvent) => {
+      const data = event.data as any;
+      if (data?.source !== 'clf-fiber-ask') return;
+      const nonce = data.nonce;
+      section.setAttribute('data-clf-fiber-turn', `${nonce}:0`);
+      section.querySelector('.markdown')!.setAttribute('data-clf-fiber-message', `${nonce}:0:composer-terminal-message`);
+      live!.window.dispatchEvent(new live!.window.MessageEvent('message', { source: live!.window as unknown as Window, data: {
+        source: 'clf-fiber-reply', nonce, scanToken: nonce, v: fiberVersion, scanOk: true, rows: [], turns: [{ index: 0, ...terminalTurn }]
+      } }));
+    };
     live.hook.observe(); await settle();
-    await replyFiber([], [{ turnId: 'composer-terminal-turn', conversationId: chatA, endMessageId: 'composer-terminal-message', calls: [],
-      messages: [{ messageId: 'composer-terminal-message', stable: true, rawText: 'Finished.', renderedHtml: '<p>Finished.</p>' }], activities: [] }]);
-    await settle(); await live.hook.flush(); await settle();
-    expect(emitted(live.sent, 'turn_end').map(entry => entry.event)).toContainEqual(expect.objectContaining({ outcome: 'completed' }));
-    const check = (terminalTurnId: string) => live!.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA,
-      terminalStuck: true, terminalTurnId });
-    const appTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
-    const ordinaryCheck = await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA });
-    expect(ordinaryCheck, JSON.stringify(ordinaryCheck)).toMatchObject({ safe: true });
-    const terminalCheck = await check(appTurnId);
-    expect(terminalCheck, JSON.stringify(terminalCheck)).toMatchObject({ safe: true, terminalConfirmed: true });
-    expect(await check('different-turn')).toMatchObject({ safe: false, why: 'changed' });
-    const composer = live.document.getElementById('prompt-textarea')!;
-    composer.textContent = 'Keep this draft';
-    expect(await check(appTurnId)).toMatchObject({ safe: false, why: 'draft' });
-    expect(composer.textContent).toBe('Keep this draft');
+    await replyFiber([], [{ index: 0, ...terminalTurn }]);
+    live.window.addEventListener('message', onAsk);
+    try {
+      await live.hook.flush();
+      await settleTurn(live); await live.hook.flush();
+      expect(emitted(live.sent, 'turn_end').map(entry => entry.event)).toContainEqual(expect.objectContaining({ outcome: 'completed' }));
+      // ChatGPT can leave a stale Stop control mounted after the app recorded this exact final.
+      const staleStop = live.document.createElement('button');
+      staleStop.setAttribute('data-testid', 'stop-button');
+      live.document.querySelector('[data-testid="composer-trailing-actions"]')!.append(staleStop);
+      const check = (terminalTurnId: string) => live!.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA,
+        terminalStuck: true, terminalTurnId });
+      const appTurnId = emitted(live.sent, 'turn_start').at(-1)!.event.turnId as string;
+      const ordinaryCheck = await live.runtimeMessage({ type: 'clf-repair-check', conversationId: chatA });
+      expect(ordinaryCheck, JSON.stringify(ordinaryCheck)).toMatchObject({ safe: true });
+      // This harness makes window timeouts immediate. A fresh Fiber round-trip must get one
+      // event-loop turn to answer before its bounded timeout, just as replyFiber() does.
+      const instantTimeout = live.window.setTimeout;
+      live.window.setTimeout = globalThis.setTimeout as typeof live.window.setTimeout;
+      let terminalCheck;
+      try { terminalCheck = await check(appTurnId); }
+      finally { live.window.setTimeout = instantTimeout; }
+      expect(terminalCheck, JSON.stringify(terminalCheck)).toMatchObject({ safe: true, terminalConfirmed: true });
+      expect(await check('different-turn')).toMatchObject({ safe: false, why: 'changed' });
+      const composer = live.document.getElementById('prompt-textarea')!;
+      composer.textContent = 'Keep this draft';
+      expect(await check(appTurnId)).toMatchObject({ safe: false, why: 'draft' });
+      expect(composer.textContent).toBe('Keep this draft');
+    } finally { live.window.removeEventListener('message', onAsk); }
   });
 
   function mountApprovalCard(document: Document): HTMLElement {
