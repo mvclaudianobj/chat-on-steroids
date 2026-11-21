@@ -9,6 +9,15 @@ describe('explicit worker cleanup orphan fence', () => {
       activeTurnId: null, heldTurnId: null, pageless: true
     }, { possible: false }, false, now)).toBe(true);
   });
+  it('never locally ends an old turn unless the controls prove the chat is page-less', () => {
+    const summary = { activeTurnId: 'orphan', updatedAt: old };
+    expect(orphanWorkerTurnEligible(summary, {
+      activeTurnId: null, heldTurnId: null, pageless: false
+    }, { possible: false }, false, now)).toBe(false);
+    expect(orphanWorkerTurnEligible(summary, {
+      activeTurnId: null, heldTurnId: null
+    }, { possible: false }, false, now)).toBe(false);
+  });
   it('refuses fresh turns and every possible live owner', () => {
     const summary = { activeTurnId: 'turn', updatedAt: old };
     const controls = { activeTurnId: null, heldTurnId: null, pageless: true };

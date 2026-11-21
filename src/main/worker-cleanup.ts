@@ -16,7 +16,7 @@ import { cancelWorkerCommands } from './bridge.js';
 import { archiveSessionLocally } from './session/local-archive.js';
 import { cancelSessionInputs } from './session/input.js';
 import { appendEvent, findSessionByConversation, getSession, readRecentEvents } from './session/store.js';
-import { queueWorkerArchives, workerArchiveWritten } from './worker-archive.js';
+import { queueWorkerArchives, readyForWake, workerArchiveWritten } from './worker-archive.js';
 import { listOfferedWorkerWorktrees } from './worktrees/index.js';
 
 /** A page-less recorded start needs five minutes of silence before local stop is justified. */
@@ -27,7 +27,7 @@ export function orphanWorkerTurnEligible(
   controls: { activeTurnId?: string | null; heldTurnId?: string | null; pageless?: boolean },
   activity: { possible: boolean }, approvalWaiting: boolean, now = Date.now()
 ): boolean {
-  return Boolean(summary.activeTurnId &&
+  return Boolean(summary.activeTurnId && controls.pageless === true &&
     !controls.activeTurnId && !controls.heldTurnId && !activity.possible && !approvalWaiting &&
     now - Math.max(summary.updatedAt, summary.lastToolCallAt ?? 0, summary.finishTurn?.startedAt ?? 0) >= WORKER_ORPHAN_MIN_AGE_MS);
 }
@@ -75,6 +75,16 @@ export async function archiveRetiredWorkerAfterEnd(sessionId: string, conversati
     const sourceKey = `owner-retired:${retirement.retiredAt}:${retirement.runId}:${retirement.agentId}`;
     queueWorkerArchives([conversationId], Date.now(), 0, true, sourceKey);
     await workerArchiveWritten();
+    // A new turn can arrive after the initial end check and before the archive intent is
+    // written. Recheck after the durable intent; if it is already live, readyForWake creates
+    // a newer restore intent. A later turn_start is handled by the committed-start observer.
+    const latest = await getSession(sessionId);
+    if (latest?.conversationId === conversationId && latest.activeTurnId) {
+      readyForWake(conversationId);
+      await workerArchiveWritten();
+      logInfo(`worker cleanup: cancelled stale archive intent for active worker ${retirement.agentId}, session ${sessionId}`);
+      return false;
+    }
     logInfo(`worker cleanup: archived explicitly retired worker ${retirement.agentId}, session ${sessionId}`);
     return true;
   } catch (error) {
@@ -83,6 +93,17 @@ export async function archiveRetiredWorkerAfterEnd(sessionId: string, conversati
   } finally {
     reconcilingRetiredWorkerChats.delete(conversationId);
   }
+}
+
+/** A newly committed worker turn supersedes any archive intent left by its prior turn. */
+export async function reconcileWorkerArchiveForTurnStart(sessionId: string, conversationId: string,
+  turnId: string): Promise<boolean> {
+  const session = await getSession(sessionId);
+  if (!session || session.conversationId !== conversationId || session.origin?.kind !== 'worker' ||
+      session.activeTurnId !== turnId) return false;
+  readyForWake(conversationId);
+  await workerArchiveWritten();
+  return true;
 }
 
 /** Recover explicit archive intents after a process restart, without touching live turns. */

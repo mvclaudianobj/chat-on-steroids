@@ -1456,6 +1456,11 @@ export function appendEvent(sessionId: string, event: NewSessionEvent): Promise<
         for (const listener of committedTurnListeners) {
           await committedObserver(() => listener(sessionId, conversationId, committed), 'turn_end');
         }
+      } else if (committed.kind === 'turn_start') {
+        const conversationId = entry.summary.conversationId;
+        for (const listener of committedTurnStartListeners) {
+          await committedObserver(() => listener(sessionId, conversationId, committed), 'turn_start');
+        }
       }
       return committed;
     });
@@ -1468,6 +1473,14 @@ const committedTurnListeners = new Set<(sessionId: string, conversationId: strin
 export function onCommittedTurnEnd(listener: (sessionId: string, conversationId: string | null, event: CommittedTurnEnd) => void | Promise<void>): () => void {
   committedTurnListeners.add(listener);
   return () => { committedTurnListeners.delete(listener); };
+}
+
+type CommittedTurnStart = Extract<SessionEvent, { kind: 'turn_start' }>;
+const committedTurnStartListeners = new Set<(sessionId: string, conversationId: string | null, event: CommittedTurnStart) => void | Promise<void>>();
+/** A committed, live turn start only; restore and historical reads never fire these listeners. */
+export function onCommittedTurnStart(listener: (sessionId: string, conversationId: string | null, event: CommittedTurnStart) => void | Promise<void>): () => void {
+  committedTurnStartListeners.add(listener);
+  return () => { committedTurnStartListeners.delete(listener); };
 }
 
 /**

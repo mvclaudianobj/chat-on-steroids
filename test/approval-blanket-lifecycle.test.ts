@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendEvent, createSession, endSession, getSession, initSessionStore, onCommittedTurnEnd, readRecentEvents,
+import { appendEvent, createSession, endSession, getSession, initSessionStore, onCommittedTurnEnd, onCommittedTurnStart, readRecentEvents,
   onSessionEnded, onSessionRebound, onSessionReopening, rebindSession, reopenSession,
   resetSessionStoreForTests } from '../src/main/session/store.js';
 import { approvalBlanketFor, authorizeApprovalBlanketOnce, grantApprovalBlanket, initApprovalBlanket,
@@ -107,6 +107,23 @@ describe('approval lifecycle durable barriers', () => {
     const gate = deferred(); let acknowledged = false;
     disposers.push(onCommittedTurnEnd(async () => { gate.enter(); await gate.held; }));
     const pending = appendEvent(session.id, { kind: 'turn_end', turnId: 'task-1', outcome: 'completed', time: Date.now(), source: 'app' });
+    void pending.then(() => { acknowledged = true; });
+    await gate.entered;
+    expect(acknowledged).toBe(false);
+    gate.release(); await pending;
+    expect(acknowledged).toBe(true);
+  });
+
+  it('awaits observers of an exact committed turn_start before acknowledging append', async () => {
+    const session = await createSession({ conversationId });
+    const gate = deferred(); let acknowledged = false;
+    disposers.push(onCommittedTurnStart(async (id, chatId, event) => {
+      expect(id).toBe(session.id);
+      expect(chatId).toBe(conversationId);
+      expect(event.turnId).toBe('new-turn');
+      gate.enter(); await gate.held;
+    }));
+    const pending = appendEvent(session.id, { kind: 'turn_start', turnId: 'new-turn', time: Date.now(), source: 'extension' });
     void pending.then(() => { acknowledged = true; });
     await gate.entered;
     expect(acknowledged).toBe(false);

@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.15] — Prevent stale worker archives after a new turn
+
+Require explicit page-less proof before locally ending an orphan turn. A committed new worker turn supersedes a prior archive intent, and an archive finishing concurrently with new work is followed by a durable restore intent.
+
 ## [2.1.54.14] — Complete worker cleanup and the 2.1.54 release
 
 Include the official Chat On Steroids v2.1.54 integration and the Chat Marks fixes. End and archive all workers now reports pending reasons, verifies the exact owning session, and resumes local/provider archiving only after that worker's exact turn ends. Replayed retirement intents are idempotent and do not override an acknowledged user restore.
