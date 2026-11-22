@@ -65,7 +65,9 @@ async function readCatalog(forWrite = false): Promise<Catalog> {
   const slotCurrent: Partial<Record<ChatSlot, string>> = {};
   for (const slot of [1, 2, 3] as const) {
     const value = currentRaw[String(slot)];
-    if (typeof value === 'string' && /^[0-9a-f]{16}$/.test(value)) slotCurrent[slot] = value;
+    // Empty is the valid hash for a personal workspace; dropping it made every
+    // unchanged personal-account report look like a workspace transition.
+    if (typeof value === 'string' && (value === '' || /^[0-9a-f]{16}$/.test(value))) slotCurrent[slot] = value;
   }
   if (!slotCurrent[1] && current) slotCurrent[1] = current;
   const entries: Entry[] = [];
@@ -130,14 +132,18 @@ export function noteChatgptProjects(reported: ReadonlyArray<{ id: unknown; name:
         accounts: { ...previous.accounts, ...(account ? { [slot]: account } : {}) }, projects: previous.entries });
       return true;
     }
-    const next = [...seen, ...previous.entries.filter(entry => entry.slot !== slot || !seen.some(other => other.id === entry.id))].slice(0, MAX_PROJECTS * 3);
+    const next = [...seen.slice(0, MAX_PROJECTS), ...previous.entries.filter(entry => entry.slot !== slot || !seen.some(other => other.id === entry.id))];
+    // Bound each account independently; a large sidebar from one slot must not
+    // consume the catalog capacity reserved for the other two accounts.
+    const bounded = ([1, 2, 3] as const).flatMap(ownerSlot =>
+      next.filter(entry => entry.slot === ownerSlot).slice(0, MAX_PROJECTS));
     const slotCurrent = { ...previous.slotCurrent, [slot]: space };
     const shape = (catalog: Catalog) => JSON.stringify([catalog.slotCurrent, catalog.entries.map(entry => [entry.id, entry.name, entry.space, entry.slot])]);
-    const changed = shape({ ...previous, current: slot === 1 ? space : previous.current, slotCurrent, entries: next }) !== shape(previous);
+    const changed = shape({ ...previous, current: slot === 1 ? space : previous.current, slotCurrent, entries: bounded }) !== shape(previous);
     const stale = seen.some(entry => (previous.entries.find(other => other.id === entry.id && other.slot === slot)?.seenAt ?? 0) < now - REFRESH_MS);
     if (!changed && !stale && !account) return false;
     await writeDurableNow(CHATGPT_PROJECT_CATALOG, { version: 1, current: slot === 1 ? space : previous.current, slotCurrent,
-      accounts: { ...previous.accounts, ...(account ? { [slot]: account } : {}) }, projects: next });
+      accounts: { ...previous.accounts, ...(account ? { [slot]: account } : {}) }, projects: bounded });
     return changed;
   });
   writes = operation.catch(() => undefined);

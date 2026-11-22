@@ -2919,7 +2919,22 @@ describe('Stop IPC exact session and turn authority', () => {
   });
 });
 
-it('requires native CEO consent before moving a linked chat to another slot', async () => {
+it('requires native CEO consent and a durable migration before moving a linked chat to another slot', async () => {
+  const { getSlotConfig } = await import('../src/main/config.js');
+  const { installSlotRoutingBackend, resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+  const initial = getConfig();
+  const slot1 = { ...getSlotConfig(1), browser: 'chrome' as const };
+  const slot2 = { ...getSlotConfig(2), enabled: true, browser: 'chrome' as const, setupProfileId: 'move-test-slot-2' };
+  await saveConfig({ ...initial,
+    setupProfiles: [...(initial.setupProfiles ?? []), { id: 'move-test-slot-2', name: 'Move test slot 2',
+      tunnelId: 'move-test-tunnel', desktopTunnelId: '', pluginsTunnelId: '' }],
+    ui: { ...initial.ui, slots: { 1: slot1, 2: slot2, 3: getSlotConfig(3) } }
+  });
+  installSlotRoutingBackend({
+    getSlotConfig: slot => slot === 1 ? slot1 : slot === 2 ? slot2 : getSlotConfig(3),
+    slotOfSession: async () => null,
+    connection: slot => ({ slot, state: 'connected', browserId: `move-test-slot-${slot}`, seenAt: Date.now() })
+  });
   const source = await createSession({ title: 'Move linked chat', slot: 2, conversationId: 'move-linked-chat' });
   const frame = {};
   const contents = { mainFrame: frame, send: vi.fn() };
@@ -2933,8 +2948,9 @@ it('requires native CEO consent before moving a linked chat to another slot', as
     expect.objectContaining({ title: 'Move chat to browser slot (CEO)', buttons: ['Cancel', 'Move linked chat'] }));
 
   vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({ response: 1 } as never);
-  expect(await move()).toMatchObject({ ok: true, data: { moved: true, slot: 1 } });
-  expect((await getSession(source.id))?.slot).toBe(1);
+  const moved = await move();
+  expect(moved).toMatchObject({ ok: false, error: 'The durable slot migration could not be opened; the original chat remains in its slot' });
+  expect((await getSession(source.id))?.slot).toBe(2);
 
   const changed = await createSession({ title: 'Changed during move confirmation', slot: 2, conversationId: 'move-confirmation-before' });
   vi.mocked(dialog.showMessageBox).mockImplementationOnce(async () => {
@@ -2944,6 +2960,8 @@ it('requires native CEO consent before moving a linked chat to another slot', as
   expect(await handlers.get('slots:moveSession')!(event, { sessionId: changed.id, slot: 1 }))
     .toMatchObject({ ok: false, error: 'Session changed before the chat could move' });
   expect(await getSession(changed.id)).toMatchObject({ slot: 2, conversationId: 'move-confirmation-after' });
+  resetSlotRoutingForTests();
+  await saveConfig(initial);
 });
 
 it('keeps the CEO-selected slot and project on a new-chat send from a project', async () => {

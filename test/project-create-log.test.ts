@@ -41,10 +41,10 @@ it('logs each step of creating a ChatGPT Project, by project id and never by nam
   const steps = logged.filter(line => line.includes(project.id));
   expect(steps).toEqual([
     `projects: project ${project.id} asks for a new ChatGPT Project`,
-    `projects: project ${project.id}'s ChatGPT Project went from requested to claimed`,
-    `projects: project ${project.id}'s ChatGPT Project went from claimed to creating`,
-    `projects: project ${project.id}'s ChatGPT Project went from creating to uncertain: ChatGPT did not show the new Project in time`,
-    `projects: project ${project.id}'s ChatGPT Project went from uncertain to requested`
+    `projects: project ${project.id}'s slot 1 ChatGPT Project went from requested to claimed`,
+    `projects: project ${project.id}'s slot 1 ChatGPT Project went from claimed to creating`,
+    `projects: project ${project.id}'s slot 1 ChatGPT Project went from creating to uncertain: ChatGPT did not show the new Project in time`,
+    `projects: project ${project.id}'s slot 1 ChatGPT Project went from uncertain to requested`
   ]);
   expect(logged.join('\n')).not.toContain('Kunden');
 });

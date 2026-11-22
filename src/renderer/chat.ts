@@ -683,7 +683,9 @@ async function retryChatgptProject(id: string): Promise<void> {
   retryingChatgptProject.add(id);
   try {
     const selected = selectedId ? sessions.find(row => row.id === selectedId && row.projectId === id) : undefined;
-    const updated = await run(api.retryChatgptProject(id, selected?.id));
+    const updated = await run(selected
+      ? api.retryChatgptProject(id, selected.id)
+      : api.retryChatgptProject(id));
     if (!updated) return;
     ++sessionsLoadGeneration;
     projects = projects.map(row => row.id === id ? updated : row);
