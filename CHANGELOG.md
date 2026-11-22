@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.27] — Keep Slot 2 extension connected without its MCP key
+
+- Keep the dedicated Browser Bridge available when a secondary Setup API key is missing. Slot MCP remains visibly unavailable until its own key is saved.
+
 ## [2.1.54.26] — Hold browser recovery while an answer resumes
 
 - Keep a recovery retry queued while the browser still reports the recovered answer as generating, then retry after the page reports that generation ended or its observation expires.

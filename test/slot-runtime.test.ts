@@ -265,11 +265,17 @@ it('runs the generation test automatically on the first current plugin ingress',
   expect(fixtures.accountProbes).toHaveBeenCalledExactlyOnceWith(2);
 });
 
-it('cleans a Slot 2 listener after missing key so a later Slot 2 retry succeeds', async () => {
+it('keeps the Slot 2 Browser Bridge reachable when its MCP key is missing', async () => {
   fixtures.secret = null;
-  await expect(startIsolatedSecondarySlot(2)).rejects.toThrow(/core transport unavailable/);
-  expect(fixtures.listenersStopped).toBe(1);
+  await startIsolatedSecondarySlot(2);
+  expect(fixtures.listenersStopped).toBe(0);
   expect(fixtures.starts).toHaveLength(0);
+  expect(getSecondarySlotConnectionState(2).tunnels.core).toMatchObject({
+    state: 'error', detail: 'Slot API key unavailable'
+  });
+  expect(await secondarySlotRoutes(fixtures.config)[0]!.admit('core')).toBe(false);
+
+  await stopIsolatedSecondarySlot(2);
   fixtures.secret = 'slot-two-only-secret';
   await startIsolatedSecondarySlot(2);
   expect(fixtures.listenersStarted).toHaveLength(2);

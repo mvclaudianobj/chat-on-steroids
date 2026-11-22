@@ -309,8 +309,16 @@ export async function startIsolatedSecondarySlot(slot: SecondarySlot, current = 
   slotEndpoints.set(slot, endpoint);
   try {
     await connectSecondarySlot(slot, endpoint);
-    if (!current() || ['off', 'error'].includes(getSecondarySlotConnectionState(slot).tunnels.core.state)) {
-      const reason = getSecondarySlotConnectionState(slot).tunnels.core.detail || 'Core tunnel unavailable';
+    const core = getSecondarySlotConnectionState(slot).tunnels.core;
+    if (core.state === 'error' && core.detail === 'Slot API key unavailable') {
+      // The per-slot Browser Bridge also carries native extension presence and
+      // browser work. A missing OpenAI credential disables only the MCP tunnel;
+      // taking down the bridge strands the embedded extension at “Looking for app”.
+      // Keep the slot visibly degraded and let the user repair the key in Setup.
+      return;
+    }
+    if (!current() || ['off', 'error'].includes(core.state)) {
+      const reason = core.detail || 'Core tunnel unavailable';
       await stopIsolatedSecondarySlot(slot);
       surface(slot, 'core', 'error', reason);
       throw new Error('Secondary Slot core transport unavailable');
