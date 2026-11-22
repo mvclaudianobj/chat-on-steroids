@@ -667,7 +667,9 @@ const chatgptProjectPicker = createChatgptProjectPicker({
 
 async function unlinkChatgptProjectOf(id: string): Promise<void> {
   const selected = selectedId ? sessions.find(row => row.id === selectedId && row.projectId === id) : undefined;
-  const updated = await run(api.unlinkChatgptProject(id, selected?.id));
+  const updated = await run(selected
+    ? api.unlinkChatgptProject(id, selected.id)
+    : api.unlinkChatgptProject(id));
   if (!updated) return;
   ++sessionsLoadGeneration;
   projects = projects.map(row => row.id === updated.id ? updated : row);
