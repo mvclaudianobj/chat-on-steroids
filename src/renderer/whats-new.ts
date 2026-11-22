@@ -22,7 +22,15 @@ const CHAT_MARKS_2_1_54: Release = {
   ]
 };
 
+const CHAT_MARKS_2_1_54_28: Release = {
+  lead: () => t("Automatic Debian updates work again for Chat Marks installations."),
+  highlights: [
+    { icon: 'i-retry', title: () => t("Restore automatic Debian update detection"), text: () => t("The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.") }
+  ]
+};
+
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.28': CHAT_MARKS_2_1_54_28,
   '2.1.54.22': CHAT_MARKS_2_1_54,
   '2.1.54.21': CHAT_MARKS_2_1_54,
   '2.1.54.20': CHAT_MARKS_2_1_54,

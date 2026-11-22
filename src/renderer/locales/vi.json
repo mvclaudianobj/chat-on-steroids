@@ -6812,5 +6812,8 @@
   "End and archive workers": "Kết thúc và lưu trữ worker",
   "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "Ứng dụng chờ đúng lượt của từng worker kết thúc và giải thích mọi việc dọn dẹp còn chờ xử lý.",
   "Chats ready at startup": "Sẵn sàng các cuộc trò chuyện khi mở ứng dụng",
-  "Your saved conversations appear as soon as the app opens.": "Các cuộc trò chuyện đã lưu xuất hiện ngay khi ứng dụng mở."
+  "Your saved conversations appear as soon as the app opens.": "Các cuộc trò chuyện đã lưu xuất hiện ngay khi ứng dụng mở.",
+  "Automatic Debian updates work again for Chat Marks installations.": "Cập nhật Debian tự động hoạt động trở lại với các bản cài đặt Chat Marks.",
+  "Restore automatic Debian update detection": "Khôi phục phát hiện cập nhật Debian tự động",
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Trình cập nhật hiện nhận diện gói chat-marks đã cài đặt và vẫn tương thích với tên gói cũ chat-on-steroids."
 }

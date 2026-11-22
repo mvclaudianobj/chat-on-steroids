@@ -6812,5 +6812,8 @@
   "End and archive workers": "워커 종료 및 보관",
   "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "각 워커의 해당 턴이 끝날 때까지 기다리고, 정리가 남아 있으면 이유를 설명합니다.",
   "Chats ready at startup": "시작할 때 채팅 표시",
-  "Your saved conversations appear as soon as the app opens.": "앱을 열면 저장된 대화가 바로 표시됩니다."
+  "Your saved conversations appear as soon as the app opens.": "앱을 열면 저장된 대화가 바로 표시됩니다.",
+  "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks 설치에서 Debian 자동 업데이트가 다시 작동합니다.",
+  "Restore automatic Debian update detection": "Debian 자동 업데이트 감지 복구",
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "업데이터가 설치된 chat-marks 패키지를 인식하며 이전 이름인 chat-on-steroids와의 호환성도 유지합니다."
 }

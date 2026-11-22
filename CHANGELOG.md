@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.28] — Restore automatic Debian update detection
+
+- Recognize the current `chat-marks` Debian package while retaining compatibility with the legacy `chat-on-steroids` package, so the updater can stage the release owned by the running executable.
+
 ## [2.1.54.27] — Keep Slot 2 extension connected without its MCP key
 
 - Keep the dedicated Browser Bridge available when a secondary Setup API key is missing. Slot MCP remains visibly unavailable until its own key is saved.

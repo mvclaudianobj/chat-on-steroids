@@ -85,8 +85,9 @@ export const STALE_CHECK_MS = 10 * 60_000;
  * link — they are simply not updated for.
  *
  * `APPIMAGE` identifies an AppImage runtime. Without it, require dpkg to prove the exact
- * running executable belongs to the installed chat-on-steroids package: a generic Linux
- * tarball, Snap or development build must never ask root to install a Debian update.
+ * running executable belongs to an installed Chat Marks Debian package. The old package name
+ * remains accepted for upgraded systems; a generic Linux tarball, Snap or development build
+ * must never ask root to install a Debian update.
  *
  * An unpackaged run — `electron-vite dev`, or a maintainer's working tree — is not an
  * installation. Its version is whatever the source says, so it reads as out of date the moment a
@@ -97,12 +98,20 @@ export const STALE_CHECK_MS = 10 * 60_000;
 export function installedDebBinary(executable: string = process.execPath): boolean {
   if (process.platform !== 'linux') return false;
   try {
-    const status = execFileSync('/usr/bin/dpkg-query', ['--show', '--showformat=${Status}', 'chat-on-steroids'],
-      { encoding: 'utf8', timeout: 5000 });
-    if (status.trim() !== 'install ok installed') return false;
     const owner = execFileSync('/usr/bin/dpkg-query', ['--search', '--', realpathSync(executable)],
       { encoding: 'utf8', timeout: 5000 });
-    return owner.split('\n').some(line => /^(?:chat-marks|chat-on-steroids)(?::[a-z0-9-]+)?:\s/.test(line));
+    const packages = new Set(owner.split('\n').flatMap(line => {
+      const match = /^(chat-marks|chat-on-steroids)(?::[a-z0-9-]+)?:\s/.exec(line);
+      return match ? [match[1]!] : [];
+    }));
+    for (const packageName of packages) {
+      try {
+        const status = execFileSync('/usr/bin/dpkg-query', ['--show', '--showformat=${Status}', packageName],
+          { encoding: 'utf8', timeout: 5000 });
+        if (status.trim() === 'install ok installed') return true;
+      } catch { /* This executable is not owned by an installed supported package. */ }
+    }
+    return false;
   } catch {
     return false;
   }

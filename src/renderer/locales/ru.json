@@ -7073,5 +7073,8 @@
   "End and archive workers": "Завершить и архивировать воркеров",
   "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "Приложение ждёт завершения именно текущего хода каждого воркера и сообщает, если очистка ещё не закончена.",
   "Chats ready at startup": "Чаты доступны сразу после запуска",
-  "Your saved conversations appear as soon as the app opens.": "Сохранённые переписки отображаются сразу после открытия приложения."
+  "Your saved conversations appear as soon as the app opens.": "Сохранённые переписки отображаются сразу после открытия приложения.",
+  "Automatic Debian updates work again for Chat Marks installations.": "Автоматические обновления Debian снова работают в установках Chat Marks.",
+  "Restore automatic Debian update detection": "Восстановить автоматическое обнаружение обновлений Debian",
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Обновлятор теперь распознаёт установленный пакет chat-marks и сохраняет совместимость со старым именем chat-on-steroids."
 }

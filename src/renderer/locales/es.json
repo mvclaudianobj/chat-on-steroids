@@ -6986,5 +6986,8 @@
   "End and archive workers": "Finalizar y archivar workers",
   "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "La aplicación espera a que termine el turno exacto de cada worker y explica cualquier tarea de limpieza pendiente.",
   "Chats ready at startup": "Chats listos al iniciar",
-  "Your saved conversations appear as soon as the app opens.": "Tus conversaciones guardadas aparecen en cuanto se abre la aplicación."
+  "Your saved conversations appear as soon as the app opens.": "Tus conversaciones guardadas aparecen en cuanto se abre la aplicación.",
+  "Automatic Debian updates work again for Chat Marks installations.": "Las actualizaciones automáticas de Debian vuelven a funcionar en las instalaciones de Chat Marks.",
+  "Restore automatic Debian update detection": "Restaurar la detección automática de actualizaciones de Debian",
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "El actualizador ahora reconoce el paquete instalado chat-marks y mantiene la compatibilidad con el nombre antiguo chat-on-steroids."
 }

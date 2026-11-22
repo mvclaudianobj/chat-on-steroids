@@ -26,7 +26,7 @@ const spawnOptions: Array<Record<string, unknown> | undefined> = [];
 const elevation: { exitCode: number | 'held'; finish: ((code: number) => void) | null } = { exitCode: 0, finish: null };
 /** What icacls answers when the app repeats the installer's access grant: an exit code, or a spawn error. */
 const icacls: { calls: Array<{ file: string; args: string[] }>; result: number | string | null } = { calls: [], result: null };
-const dpkg = { installed: true, owner: 'chat-on-steroids: /usr/bin/node', calls: [] as string[][] };
+const dpkg = { installed: true, owner: 'chat-marks: /usr/bin/node', calls: [] as string[][] };
 const cleanupFault = vi.hoisted(() => ({ file: '' }));
 const cacheBoundary = vi.hoisted(() => ({ after: async (_operation: string, _file: string): Promise<void> => undefined }));
 vi.mock('node:fs/promises', async importOriginal => {
@@ -210,7 +210,7 @@ beforeEach(() => {
   resetUpdateForTests();
   setDebPackageProofForTests(() => true);
   dpkg.installed = true;
-  dpkg.owner = 'chat-on-steroids: /usr/bin/node';
+  dpkg.owner = 'chat-marks: /usr/bin/node';
   dpkg.calls.length = 0;
 });
 
@@ -574,12 +574,25 @@ describe('which installations update themselves', () => {
     await asPlatform('linux', undefined, async () => {
       dpkg.installed = false;
       expect(stagedArtifact('linux', 'x64', undefined, true)).toBeNull();
-      expect(dpkg.calls).toEqual([['--show', '--showformat=${Status}', 'chat-on-steroids']]);
+      expect(dpkg.calls).toEqual([
+        ['--search', '--', expectedBinary],
+        ['--show', '--showformat=${Status}', 'chat-marks']
+      ]);
       dpkg.calls.length = 0;
       dpkg.installed = true;
       dpkg.owner = 'another-package: /usr/bin/node';
       expect(stagedArtifact('linux', 'x64', undefined, true)).toBeNull();
-      expect(dpkg.calls[1]).toMatchObject(['--search', '--', expect.any(String)]);
+      expect(dpkg.calls).toEqual([['--search', '--', expectedBinary]]);
+      dpkg.owner = `chat-marks: ${expectedBinary}`;
+      expect(stagedArtifact('linux', 'x64', undefined, true)).toMatchObject({ kind: 'deb' });
+      dpkg.calls.length = 0;
+      github();
+      await checkForUpdates();
+      expect(updateStatus()).toMatchObject({ stage: 'ready', latest: NEXT, error: null });
+      expect(dpkg.calls).toEqual([
+        ['--search', '--', expectedBinary],
+        ['--show', '--showformat=${Status}', 'chat-marks']
+      ]);
       dpkg.owner = `chat-on-steroids: ${expectedBinary}`;
       expect(stagedArtifact('linux', 'x64', undefined, true)).toMatchObject({ kind: 'deb' });
       // APPIMAGE remains authoritative even if dpkg has no record for the executable.
@@ -589,7 +602,10 @@ describe('which installations update themselves', () => {
       github();
       await checkForUpdates();
       expect(updateStatus()).toMatchObject({ stage: 'idle', latest: NEXT });
-      expect(dpkg.calls).toHaveLength(1);
+      expect(dpkg.calls).toEqual([
+        ['--search', '--', expectedBinary],
+        ['--show', '--showformat=${Status}', 'chat-on-steroids']
+      ]);
     });
   });
 

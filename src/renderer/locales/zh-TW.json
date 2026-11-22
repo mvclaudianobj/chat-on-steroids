@@ -6812,5 +6812,8 @@
   "End and archive workers": "結束並封存工作者",
   "The app waits for each worker's exact turn to end and explains any cleanup still pending.": "應用程式會等待每位工作者對應的回合確實結束，並說明尚待處理的清理事項。",
   "Chats ready at startup": "啟動後立即顯示聊天",
-  "Your saved conversations appear as soon as the app opens.": "開啟應用程式後，已儲存的對話會立即顯示。"
+  "Your saved conversations appear as soon as the app opens.": "開啟應用程式後，已儲存的對話會立即顯示。",
+  "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks 安裝中的 Debian 自動更新已恢復。",
+  "Restore automatic Debian update detection": "還原 Debian 自動更新偵測",
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "更新程式現在可辨識已安裝的 chat-marks 套件，並繼續相容舊套件名稱 chat-on-steroids。"
 }
