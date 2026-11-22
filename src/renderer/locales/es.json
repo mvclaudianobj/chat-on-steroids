@@ -6989,5 +6989,20 @@
   "Your saved conversations appear as soon as the app opens.": "Tus conversaciones guardadas aparecen en cuanto se abre la aplicación.",
   "Automatic Debian updates work again for Chat Marks installations.": "Las actualizaciones automáticas de Debian vuelven a funcionar en las instalaciones de Chat Marks.",
   "Restore automatic Debian update detection": "Restaurar la detección automática de actualizaciones de Debian",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "El actualizador ahora reconoce el paquete instalado chat-marks y mantiene la compatibilidad con el nombre antiguo chat-on-steroids."
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "El actualizador ahora reconoce el paquete instalado chat-marks y mantiene la compatibilidad con el nombre antiguo chat-on-steroids.",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "Migración del chat iniciada; el original permanece hasta que se confirme la continuación en el destino.",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "Migración de chats, control del descanso más seguro y mensajes directos a coordinadores por WhatsApp.",
+  "Move chats between account slots": "Mover chats entre cuentas",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "Continúa en la cuenta de destino con un resumen del historial guardado; si hace falta, primero se crea allí el proyecto nativo.",
+  "Let the computer sleep when idle": "Permitir que el equipo suspenda cuando esté inactivo",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "Mantener activo ahora es opcional y libera el bloqueo al terminar el trabajo, vencer la sesión o cerrarse la aplicación.",
+  "Message your coordinator on WhatsApp": "Escribir al coordinador por WhatsApp",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "Usa /msg coo-ext; las respuestas vuelven cuando la aplicación confirma la entrega y la finalización. Las aprobaciones en lote aún requieren confirmación nativa.",
+  "This browser account is not verified for the selected slot": "Esta cuenta del navegador no está verificada para el slot seleccionado",
+  "The saved ChatGPT Project belongs to a different account in this slot": "El proyecto de ChatGPT guardado pertenece a otra cuenta en este slot",
+  "The target slot account is not currently verified": "La cuenta del slot de destino no está verificada actualmente",
+  "The target ChatGPT Project is already being created or cannot be linked": "El proyecto de ChatGPT de destino ya se está creando o no se puede vincular",
+  "Select a chat belonging to this local project first.": "Selecciona primero un chat que pertenezca a este proyecto local.",
+  "The selected chat slot is not verified.": "El slot del chat seleccionado no está verificado.",
+  "The selected chat no longer exists.": "El chat seleccionado ya no existe."
 }

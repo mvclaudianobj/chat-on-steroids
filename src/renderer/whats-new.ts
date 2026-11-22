@@ -29,7 +29,17 @@ const CHAT_MARKS_2_1_54_28: Release = {
   ]
 };
 
+const CHAT_MARKS_2_1_54_29: Release = {
+  lead: () => t("Chat migration, safer sleep control, and direct coordinator messages on WhatsApp."),
+  highlights: [
+    { icon: 'i-browser', title: () => t("Move chats between account slots"), text: () => t("Continue in the destination account from a saved-history brief; create its native project first when needed.") },
+    { icon: 'i-monitor', title: () => t("Let the computer sleep when idle"), text: () => t("Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.") },
+    { icon: 'i-chat', title: () => t("Message your coordinator on WhatsApp"), text: () => t("Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.") }
+  ]
+};
+
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.29': CHAT_MARKS_2_1_54_29,
   '2.1.54.28': CHAT_MARKS_2_1_54_28,
   '2.1.54.22': CHAT_MARKS_2_1_54,
   '2.1.54.21': CHAT_MARKS_2_1_54,

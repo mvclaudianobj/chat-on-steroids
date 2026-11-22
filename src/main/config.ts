@@ -579,7 +579,9 @@ const configSchema = z.object({
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
     claudeNativeLoopDefault: z.boolean().optional().default(false).catch(false),
-    keepAwake: z.boolean().optional().default(true),
+    // Sleeping is the operating-system default. Keep Awake is an explicit opt-in while work runs;
+    // preserve an existing saved choice, but do not infer consent from an omitted legacy field.
+    keepAwake: z.boolean().optional().default(false),
     keepScreenAwake: z.boolean().optional().default(false),
     privacyScreenshots: z.boolean().optional().default(false),
     // Phone notifications through ntfy. Each field repairs on its own, so a damaged one never
@@ -847,7 +849,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-      ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 5 }), closeIdleTabsMinutes: 5, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, secondarySlotBridgePortMigrationVersion: SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+      ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 5 }), closeIdleTabsMinutes: 5, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: false, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, secondarySlotBridgePortMigrationVersion: SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },

@@ -1,3 +1,5 @@
+import type { ChatSlot } from './slots.js';
+
 export const PROJECT_COLORS = ['blue', 'green', 'amber', 'purple', 'rose', 'teal'] as const;
 export type ProjectColor = typeof PROJECT_COLORS[number];
 
@@ -22,11 +24,18 @@ export interface LocalProject {
    * this existed have one; it grants no filesystem permission.
    */
   chatgpt?: ChatgptProjectLink;
+  /** Slot 2/3 links are fenced to the opaque account hash reported by that slot's proved browser. */
+  chatgptSlots?: Partial<Record<Exclude<ChatSlot, 1>, { accountHash: string; link: ChatgptProjectLink }>>;
   /**
    * Related folders (#1689): other approved folders this work also uses, by their approved folder's
    * path. Context for ChatGPT only: they never change the working directory and grant no access.
    */
   relatedFolders?: string[];
+}
+
+/** Legacy `chatgpt` belongs only to slot 1; secondary links never fall back across accounts. */
+export function chatgptProjectLink(project: LocalProject, slot: ChatSlot = 1): ChatgptProjectLink | undefined {
+  return slot === 1 ? project.chatgpt : project.chatgptSlots?.[slot]?.link;
 }
 
 /** A related folder as the dialog shows it; unavailable ones are left out of what ChatGPT is told. */

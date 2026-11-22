@@ -6815,5 +6815,20 @@
   "Your saved conversations appear as soon as the app opens.": "アプリを開くと、保存済みの会話がすぐに表示されます。",
   "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks のインストールで Debian の自動更新が再び機能します。",
   "Restore automatic Debian update detection": "Debian 自動更新の検出を復元",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "更新機能がインストール済みの chat-marks パッケージを認識し、旧名 chat-on-steroids との互換性も維持します。"
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "更新機能がインストール済みの chat-marks パッケージを認識し、旧名 chat-on-steroids との互換性も維持します。",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "チャットの移行を開始しました。移行先での再開が確認されるまで、元のチャットは元のスロットに残ります。",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "チャットの移行、より安全なスリープ制御、WhatsAppでのコーディネーターへの直接連絡。",
+  "Move chats between account slots": "アカウントスロット間でチャットを移動",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "保存済み履歴の要約を使って移行先アカウントで続行します。必要な場合は先にネイティブプロジェクトを作成します。",
+  "Let the computer sleep when idle": "アイドル時にコンピューターをスリープさせる",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "「起動状態を維持」はオプトインになり、作業終了、セッション期限切れ、アプリ終了時に保持を解除します。",
+  "Message your coordinator on WhatsApp": "WhatsAppでコーディネーターに連絡",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "/msg coo-ext を使用すると、アプリが配信と完了を確認した後に返信が戻ります。一括承認には引き続きネイティブ確認が必要です。",
+  "This browser account is not verified for the selected slot": "選択したスロットでこのブラウザーアカウントを確認できません",
+  "The saved ChatGPT Project belongs to a different account in this slot": "保存済みのChatGPTプロジェクトはこのスロットの別アカウントに属しています",
+  "The target slot account is not currently verified": "移行先スロットのアカウントを現在確認できません",
+  "The target ChatGPT Project is already being created or cannot be linked": "移行先のChatGPTプロジェクトは作成中か、リンクできません",
+  "Select a chat belonging to this local project first.": "まずこのローカルプロジェクトに属するチャットを選択してください。",
+  "The selected chat slot is not verified.": "選択したチャットのスロットを確認できません。",
+  "The selected chat no longer exists.": "選択したチャットはもう存在しません。"
 }

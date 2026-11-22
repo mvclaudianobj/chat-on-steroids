@@ -6902,5 +6902,20 @@
   "Your saved conversations appear as soon as the app opens.": "Kaydedilmiş konuşmalarınız uygulama açılır açılmaz görünür.",
   "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks kurulumlarında Debian otomatik güncellemeleri yeniden çalışıyor.",
   "Restore automatic Debian update detection": "Debian otomatik güncelleme algılamasını geri yükle",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Güncelleyici artık yüklü chat-marks paketini tanıyor ve eski chat-on-steroids paket adıyla uyumluluğu koruyor."
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Güncelleyici artık yüklü chat-marks paketini tanıyor ve eski chat-on-steroids paket adıyla uyumluluğu koruyor.",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "Sohbet taşıması başladı; hedefte devam ettiği doğrulanana kadar özgün sohbet mevcut slotunda kalır.",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "Sohbet taşıma, daha güvenli uyku denetimi ve WhatsApp üzerinden koordinatörlere doğrudan mesaj.",
+  "Move chats between account slots": "Sohbetleri hesap slotları arasında taşı",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "Kaydedilmiş geçmiş özetiyle hedef hesapta devam et; gerekiyorsa önce yerel projeyi oluştur.",
+  "Let the computer sleep when idle": "Boştayken bilgisayarın uyumasına izin ver",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "Uyanık tutma artık isteğe bağlıdır; iş bittiğinde, oturum süresi dolduğunda veya uygulama kapandığında engeli kaldırır.",
+  "Message your coordinator on WhatsApp": "WhatsApp üzerinden koordinatöre mesaj gönder",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "/msg coo-ext kullan; uygulama teslimatı ve tamamlanmayı doğrulayınca yanıt döner. Toplu onaylar yine yerel onay gerektirir.",
+  "This browser account is not verified for the selected slot": "Bu tarayıcı hesabı seçilen slot için doğrulanmadı",
+  "The saved ChatGPT Project belongs to a different account in this slot": "Kaydedilmiş ChatGPT projesi bu slotta başka bir hesaba ait",
+  "The target slot account is not currently verified": "Hedef slot hesabı şu anda doğrulanmış değil",
+  "The target ChatGPT Project is already being created or cannot be linked": "Hedef ChatGPT projesi zaten oluşturuluyor veya bağlanamıyor",
+  "Select a chat belonging to this local project first.": "Önce bu yerel projeye ait bir sohbet seçin.",
+  "The selected chat slot is not verified.": "Seçilen sohbetin slotu doğrulanmadı.",
+  "The selected chat no longer exists.": "Seçilen sohbet artık mevcut değil."
 }

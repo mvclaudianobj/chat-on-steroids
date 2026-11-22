@@ -180,6 +180,46 @@ export interface ContinuationDestinationCheckpoint extends ContinuationSendCheck
   conversationId: string | null;
 }
 
+export interface SlotMigrationProof {
+  slot: import('../../shared/slots.js').ChatSlot;
+  accountHash: string;
+  bindingEpoch: number;
+}
+export interface SlotMigrationBinding {
+  id: string;
+  source: SlotMigrationProof;
+  target: SlotMigrationProof;
+  localProjectId: string | null;
+  projectReady: boolean;
+}
+let currentSlotMigrationProof: ((slot: import('../../shared/slots.js').ChatSlot) => SlotMigrationProof | null | Promise<SlotMigrationProof | null>) | null = null;
+export function configureSlotMigrationProofReader(
+  reader: (slot: import('../../shared/slots.js').ChatSlot) => SlotMigrationProof | null | Promise<SlotMigrationProof | null>
+): void { currentSlotMigrationProof = reader; }
+function validSlotMigration(value: unknown): value is SlotMigrationBinding {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Partial<SlotMigrationBinding>;
+  const proof = (item: unknown): item is SlotMigrationProof => !!item && typeof item === 'object' &&
+    [1, 2, 3].includes((item as SlotMigrationProof).slot) &&
+    /^[a-f0-9]{16,64}$/i.test((item as SlotMigrationProof).accountHash) &&
+    Number.isSafeInteger((item as SlotMigrationProof).bindingEpoch) && (item as SlotMigrationProof).bindingEpoch >= 0;
+  return typeof row.id === 'string' && /^[a-f0-9-]{36}$/i.test(row.id) && proof(row.source) && proof(row.target) &&
+    row.source.slot !== row.target.slot &&
+    (row.localProjectId === null || typeof row.localProjectId === 'string' && /^[a-f0-9-]{36}$/i.test(row.localProjectId)) &&
+    typeof row.projectReady === 'boolean';
+}
+function sameSlotMigrationProof(actual: SlotMigrationProof | null | undefined, expected: SlotMigrationProof): boolean {
+  return !!actual && actual.slot === expected.slot && actual.accountHash === expected.accountHash &&
+    actual.bindingEpoch === expected.bindingEpoch;
+}
+export async function slotMigrationProofsCurrent(binding: SlotMigrationBinding): Promise<boolean> {
+  if (!validSlotMigration(binding) || !currentSlotMigrationProof) return false;
+  const [source, target] = await Promise.all([
+    currentSlotMigrationProof(binding.source.slot), currentSlotMigrationProof(binding.target.slot)
+  ]);
+  return sameSlotMigrationProof(source, binding.source) && sameSlotMigrationProof(target, binding.target);
+}
+
 /**
  * True while the fence still proves no prompt was submitted, so the prompt may be handed to
  * another document. Both states it covers are written before a composer is submitted; every
@@ -294,6 +334,10 @@ interface Continuation {
   project: string | null;
   /** Session slot frozen while A still owns it; B cannot supply another slot. */
   sourceSlot: import('../../shared/slots.js').ChatSlot | null;
+  /** Slot B must be opened in; equals sourceSlot for ordinary Compact & Resume. */
+  targetSlot: import('../../shared/slots.js').ChatSlot | null;
+  /** Explicit, CEO-confirmed cross-slot migration. Its checkpoint is carried in this WAL. */
+  slotMigration: SlotMigrationBinding | null;
   sourceSend: ContinuationSendCheckpoint;
   destinationSend: ContinuationDestinationCheckpoint;
   error: string | null;
@@ -398,6 +442,9 @@ interface ContinuationRecord {
   project?: string | null;
   /** Older WALs predate slot isolation; absence cannot authorize a secondary slot. */
   sourceSlot?: import('../../shared/slots.js').ChatSlot | null;
+  /** Absent in pre-slot-migration WALs; treated as sourceSlot. */
+  targetSlot?: import('../../shared/slots.js').ChatSlot | null;
+  slotMigration?: SlotMigrationBinding | null;
   state: ContinuationState;
   summary: string;
   handoffId: string | null;
@@ -441,6 +488,8 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     askedAt: entry.askedAt,
     project: entry.project,
     sourceSlot: entry.sourceSlot,
+    targetSlot: entry.targetSlot,
+    slotMigration: entry.slotMigration ? structuredClone(entry.slotMigration) : null,
     state: entry.state,
     summary: entry.summary.slice(0, 512 * 1024),
     handoffId: entry.handoffId,
@@ -507,6 +556,9 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.project = normalizeProjectId(record.project);
   entry.sourceSlot = record.sourceSlot === 1 || record.sourceSlot === 2 || record.sourceSlot === 3
     ? record.sourceSlot : null;
+  entry.targetSlot = record.targetSlot === 1 || record.targetSlot === 2 || record.targetSlot === 3
+    ? record.targetSlot : entry.sourceSlot;
+  entry.slotMigration = validSlotMigration(record.slotMigration) ? structuredClone(record.slotMigration) : null;
   entry.requestedModel = requestedModel(record.requestedModel);
   // Never let a durable read move the deadline backwards: a snapshot written before this field
   // existed reports nothing, and reading that as "last touched when it opened" would expire a
@@ -625,6 +677,10 @@ export interface ContinuationView {
   askedAt: number | null;
   /** The Project the replacement chat belongs in, or null for the site root. */
   project: string | null;
+  /** Slot B must use; null is legacy/unbound and cannot authorize cross-slot delivery. */
+  targetSlot: import('../../shared/slots.js').ChatSlot | null;
+  /** Cross-slot migration proof and whether its target native Project is ready. */
+  slotMigration: SlotMigrationBinding | null;
   sourceSend: ContinuationSendCheckpoint;
   destinationSend: ContinuationDestinationCheckpoint;
 }
@@ -650,6 +706,8 @@ const view = (entry: Continuation): ContinuationView => ({
   recreatedFrom: entry.recreatedFrom,
   askedAt: entry.askedAt,
   project: entry.project,
+  targetSlot: entry.targetSlot,
+  slotMigration: entry.slotMigration ? structuredClone(entry.slotMigration) : null,
   sourceSend: { ...entry.sourceSend },
   destinationSend: { ...entry.destinationSend }
 });
@@ -1102,6 +1160,8 @@ function makeContinuation(
     principalHold: false,
     project,
     sourceSlot: null,
+    targetSlot: null,
+    slotMigration: null,
     openedAt: Date.now(),
     touchedAt: Date.now(),
     sourceProgress: 0,
@@ -1138,7 +1198,9 @@ export async function openContinuationNow(
   project: string | null = null,
   migrationCorrelation: AccountMigrationCorrelation | null = null,
   recreatedFrom: string | null = null,
-  reusedHandoffId: string | null = null
+  reusedHandoffId: string | null = null,
+  targetSlot: import('../../shared/slots.js').ChatSlot | null = null,
+  slotMigration: SlotMigrationBinding | null = null
 ): Promise<ContinuationView> {
   if (migrationCorrelation || accountMigrationPrincipalBlocked(sessionId, fromConversationId)) throw new Error('principal_unknown');
   sweep();
@@ -1174,6 +1236,9 @@ export async function openContinuationNow(
       }
       return view(again);
     }
+    if (slotMigration && (!validSlotMigration(slotMigration) || slotMigration.target.slot !== targetSlot ||
+        slotMigration.source.slot !== ((await getSession(sessionId))?.slot ?? 1) ||
+        !await slotMigrationProofsCurrent(slotMigration))) throw new Error('slot_migration_proof_invalid');
     const entry = makeContinuation(sessionId, fromConversationId, automatic, normalizeProjectId(project), migrationCorrelation, recreatedFrom, reusedHandoffId);
     const source = await getSession(sessionId);
     // Freeze the durable owner before the WAL is published; the model and the
@@ -1182,6 +1247,9 @@ export async function openContinuationNow(
         (source.slot !== undefined && source.slot !== 1 && source.slot !== 2 && source.slot !== 3))
       throw new Error('source_slot_unverified');
     entry.sourceSlot = source.slot ?? 1;
+    entry.targetSlot = targetSlot ?? entry.sourceSlot;
+    if (![1, 2, 3].includes(entry.targetSlot)) throw new Error('target_slot_unverified');
+    entry.slotMigration = slotMigration ? structuredClone(slotMigration) : null;
     if (recreatedFrom) {
       const previous = byToken.get(recreatedFrom);
       if (!previous?.handoffId || source?.activeTurnId ||
@@ -1424,7 +1492,8 @@ export async function beginContinuationDestinationSendNow(
 ): Promise<{ allowed: boolean; checkpoint: ContinuationDestinationCheckpoint } | null> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || principalUnknown(entry) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary' ||
+    if (!entry || principalUnknown(entry) || (entry.slotMigration && (!entry.slotMigration.projectReady ||
+        !await slotMigrationProofsCurrent(entry.slotMigration))) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary' ||
         !await reusedSummaryStillFresh(entry)) return null;
     if (entry.destinationSend.state === 'attempted-unresolved') {
       return { allowed: true, checkpoint: { ...entry.destinationSend } };
@@ -1447,7 +1516,8 @@ export async function beginContinuationDestinationSendNow(
 export async function dispatchContinuationDestinationSendNow(token: string): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || principalUnknown(entry) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary' ||
+    if (!entry || principalUnknown(entry) || (entry.slotMigration && (!entry.slotMigration.projectReady ||
+        !await slotMigrationProofsCurrent(entry.slotMigration))) || !isOpen(entry) || !entry.handoffId || entry.state === 'awaiting-summary' ||
         !await reusedSummaryStillFresh(entry)) return false;
     if (entry.destinationSend.state !== 'attempted-unresolved') return false;
     await transitionNow(entry, (current) => ({
@@ -1964,20 +2034,27 @@ export async function openLocalBriefContinuationNow(
   sessionId: string,
   fromConversationId: string,
   brief: string,
-  project: string | null = null
+  project: string | null = null,
+  targetSlot: import('../../shared/slots.js').ChatSlot | null = null,
+  slotMigration: SlotMigrationBinding | null = null
 ): Promise<ContinuationView | null> {
   sweep();
   const text = brief.trim();
   if (!text) return null;
   const session = await getSession(sessionId);
   if (!session || session.conversationId !== fromConversationId) return null;
+  if (slotMigration) {
+    if (!validSlotMigration(slotMigration) || (session.slot ?? 1) !== slotMigration.source.slot ||
+        !await slotMigrationProofsCurrent(slotMigration)) return null;
+  }
   if (accountMigrationPrincipalBlocked(sessionId, fromConversationId)) return null;
   if (openingBySession.has(sessionId) || [...byToken.values()].some((entry) => entry.sessionId === sessionId && isOpen(entry))) return null;
   let opened: ContinuationView;
-  try { opened = await openContinuationNow(sessionId, fromConversationId, false, project); }
+  try { opened = await openContinuationNow(sessionId, fromConversationId, false, project, null, null, null, targetSlot, slotMigration); }
   catch { return null; }
   const entry = byToken.get(opened.token);
-  if (!entry || opened.state !== 'awaiting-summary' || entry.migrationCorrelation) return null;
+  if (!entry || opened.state !== 'awaiting-summary' || entry.migrationCorrelation ||
+      (slotMigration && JSON.stringify(entry.slotMigration) !== JSON.stringify(slotMigration))) return null;
   const marked = await withCheckpointLock(entry.token, async () => {
     if (!isOpen(entry) || entry.state !== 'awaiting-summary' || entry.sourceSend.state !== 'not-attempted') return false;
     await transitionNow(entry, (current) => ({ ...current, sourceSend: { state: 'sent', messageId: null } }));
@@ -1991,6 +2068,31 @@ export async function openLocalBriefContinuationNow(
   }
   logInfo(`continuation ${entry.token.slice(0, 8)} opened from an app-written brief for session ${sessionId} as ${handoff.id}`);
   return view(entry);
+}
+
+/** The target Project is now verified in the exact account-bound slot; release the held resume. */
+export async function completeSlotMigrationProject(token: string, projectId: string, accountHash: string): Promise<boolean> {
+  const entry = byToken.get(token);
+  if (!entry?.slotMigration || !validSlotMigration(entry.slotMigration) ||
+      entry.slotMigration.target.accountHash !== accountHash || !normalizeProjectId(projectId) ||
+      entry.state !== 'awaiting-chat' || entry.claimedBy !== null) return false;
+  if (!await slotMigrationProofsCurrent(entry.slotMigration)) return false;
+  if (entry.slotMigration.projectReady) return entry.project === normalizeProjectId(projectId);
+  await transitionNow(entry, current => ({
+    ...current,
+    project: normalizeProjectId(projectId),
+    slotMigration: { ...current.slotMigration!, projectReady: true }
+  }));
+  return true;
+}
+
+/** Exact continuations held on a native Project creation; the request must match slot, account and project. */
+export function slotMigrationsWaitingForProject(slot: import('../../shared/slots.js').ChatSlot,
+  localProjectId: string, accountHash: string): ContinuationView[] {
+  return [...byToken.values()].filter(entry => entry.state === 'awaiting-chat' && entry.slotMigration &&
+    !entry.slotMigration.projectReady && entry.targetSlot === slot &&
+    entry.slotMigration.localProjectId === localProjectId && entry.slotMigration.target.accountHash === accountHash)
+    .map(view);
 }
 
 /**
@@ -2215,7 +2317,9 @@ export async function claimContinuationNow(
   sweep();
   // A retry by the current claimant is read-only while its commit owns the write.
   const committing = byToken.get(token);
-  if (committing && !principalUnknown(committing) && commitLocks.has(token) && isOpen(committing) && committing.claimedBy === claimant) {
+  if (committing && !principalUnknown(committing) &&
+      (!committing.slotMigration || (committing.slotMigration.projectReady && await slotMigrationProofsCurrent(committing.slotMigration))) &&
+      commitLocks.has(token) && isOpen(committing) && committing.claimedBy === claimant) {
     if (commitAllowed && !commitAllowed()) return null;
     const fresh = await reusedSummaryStillFresh(committing);
     return fresh && (!commitAllowed || commitAllowed()) ? { summary: committing.summary } : null;
@@ -2223,7 +2327,8 @@ export async function claimContinuationNow(
   let obsolete = false;
   const claimed = await withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
-    if (!entry || principalUnknown(entry) || !isOpen(entry) || (commitAllowed && !commitAllowed())) return null;
+    if (!entry || principalUnknown(entry) || (entry.slotMigration && (!entry.slotMigration.projectReady ||
+        !await slotMigrationProofsCurrent(entry.slotMigration))) || !isOpen(entry) || (commitAllowed && !commitAllowed())) return null;
     if (entry.state === 'awaiting-summary') return null;
     if (!await reusedSummaryStillFresh(entry)) { obsolete = true; return null; }
     if (commitAllowed && !commitAllowed()) return null;
@@ -2344,7 +2449,8 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
   if (!session) return { status: 'rejected', reason: 'the local session no longer exists' };
   // A previous-version WAL without a slot witness is only compatible with the
   // historical Slot 1, never authority to migrate a Slot 2/3 session.
-  if ((session.slot ?? 1) !== (entry.sourceSlot ?? 1))
+  const committedHere = session.conversationId === toConversationId;
+  if ((session.slot ?? 1) !== (committedHere ? entry.targetSlot ?? entry.sourceSlot ?? 1 : entry.sourceSlot ?? 1))
     return { status: 'rejected', reason: 'source_slot_changed' };
 
   if (session.conversationId === toConversationId) {
@@ -2432,7 +2538,7 @@ async function reconcileCommitting(entry: Continuation, toConversationId: string
   let moved = false;
   try {
     moved = await rebindSession(entry.sessionId, entry.from, toConversationId,
-      entry.handoffId ?? undefined, sourceFence, entry.sourceSlot ?? 1);
+      entry.handoffId ?? undefined, sourceFence, entry.sourceSlot ?? 1, entry.targetSlot ?? entry.sourceSlot ?? 1);
   } catch (err) {
     logWarn(`continuation ${entry.token.slice(0, 8)} rebind threw: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -2566,6 +2672,8 @@ export async function commitContinuationResult(
   // closes the tiny concurrent-ACK window without reintroducing mutation-before-await.
   const work = withCheckpointLock<ContinuationCommitResult>(token, async (): Promise<ContinuationCommitResult> => {
     if (principalUnknown(entry)) return { status: 'rejected', reason: 'principal_unknown' };
+    if (entry.slotMigration && (!entry.slotMigration.projectReady || !await slotMigrationProofsCurrent(entry.slotMigration)))
+      return { status: 'rejected', reason: 'slot_migration_proof_changed' };
     const fence = continuationAdmissionFence;
     if (!fence) return commitContinuationUnlocked(entry, toConversationId);
     // The durable admission belongs to the entire transition (including awaits), not
@@ -2802,6 +2910,11 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       principalHold: raw.principalHold === true ||
         (raw.migrationCorrelation != null && (!isAccountMigrationCorrelation(raw.migrationCorrelation) ||
           raw.migrationCorrelation.owner !== raw.sessionId || raw.migrationCorrelation.origin !== raw.from)) ||
+        (raw.slotMigration != null && !validSlotMigration(raw.slotMigration)) ||
+        (raw.targetSlot !== undefined && raw.targetSlot !== null && raw.targetSlot !== 1 && raw.targetSlot !== 2 && raw.targetSlot !== 3) ||
+        (raw.sourceSlot !== undefined && raw.sourceSlot !== null && raw.sourceSlot !== 1 && raw.sourceSlot !== 2 && raw.sourceSlot !== 3) ||
+        (raw.targetSlot !== undefined && raw.sourceSlot !== undefined && raw.targetSlot !== raw.sourceSlot &&
+          !validSlotMigration(raw.slotMigration)) ||
         // Before migrationCorrelation existed, the app supplied a source brief without
         // any authored ChatGPT message. An awaiting-summary app-sent source is ambiguous,
         // never authorization to promote it into a normal source prompt after ledger loss.
@@ -2811,6 +2924,9 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       openedAt: raw.openedAt,
       project: normalizeProjectId(raw.project),
       sourceSlot: raw.sourceSlot === 1 || raw.sourceSlot === 2 || raw.sourceSlot === 3 ? raw.sourceSlot : null,
+      targetSlot: raw.targetSlot === 1 || raw.targetSlot === 2 || raw.targetSlot === 3 ? raw.targetSlot :
+        (raw.sourceSlot === 1 || raw.sourceSlot === 2 || raw.sourceSlot === 3 ? raw.sourceSlot : null),
+      slotMigration: validSlotMigration(raw.slotMigration) ? structuredClone(raw.slotMigration) : null,
       // Older snapshots have no touch stamp; the open time is the honest floor for them.
       sourceProgress: Number.isSafeInteger(raw.sourceProgress) && raw.sourceProgress! >= 0 && raw.sourceProgress! <= 4_000_000 ? raw.sourceProgress! : 0,
       touchedAt: Number.isFinite(raw.touchedAt) && raw.touchedAt! >= raw.openedAt && raw.touchedAt! <= now ? Number(raw.touchedAt) : raw.openedAt,
@@ -3027,6 +3143,7 @@ export function resetContinuationsForTests(): void {
   checkpointLocks.clear();
   recoveryHooks = {};
   continuationAdmissionFence = null;
+  currentSlotMigrationProof = null;
   // The gate is part of this module's state even though it lives next door, and a claim
   // outlives a cleared transaction by RESUME_CLAIM_WINDOW_MS. Left behind, it makes the
   // *next* test's unrelated new chat wait for a replacement that will never come.

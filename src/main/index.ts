@@ -14,7 +14,7 @@ import { requestSessionFinishGoal, setFinishNotifier } from './session/finish.js
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { app, Notification, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, nativeTheme, net, powerMonitor, powerSaveBlocker, screen, session } from 'electron';
-import { createKeepAwake, installKeepAwake } from './keep-awake.js';
+import { createKeepAwake, disposeKeepAwake, installKeepAwake } from './keep-awake.js';
 import { getConfig, initConfigPath, loadConfig } from './config.js';
 import { initConnectorProofPath, loadConnectorProof, notePluginInstalled } from './connector-proof.js';
 import { initWorkerArchivePath, loadWorkerArchive, queueWorkerArchives, workerArchiveFinishDelayMs } from './worker-archive.js';
@@ -77,7 +77,7 @@ import { recordApprovalDecision } from './approval-card-diagnostics.js';
 import { installMixedRuntime } from './mixed-mode/runtime-host.js';
 import { onSessionAutomationChange, sessionActiveTurnFor, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
-import { flushSessions, getSession, initSessionStore, listSessions, onCommittedTurnEnd, onCommittedTurnStart, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
+import { findSessionByConversation, flushSessions, getSession, initSessionStore, listSessions, onCommittedTurnEnd, onCommittedTurnStart, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
 import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
 import { startProjectTaskPoolRuntime, stopProjectTaskPoolRuntime } from './project-task-pool-loop.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
@@ -137,7 +137,10 @@ import { initCluster } from './cluster.js';
 import { bindControlNativeConsent } from './control-native-consent.js';
 import { startMobilePanel, type MobilePanelInstance } from './mobile-panel.js';
 import { getCompany } from './company-store.js';
+import { resolveCompanyRole } from '../shared/company.js';
 import { approvalCardView, approvalWaitingChats, requestApprovalAnswer, approvalDecisionStatus, setApprovalRetryObserver } from './approval-wait.js';
+import { applyApprovalBatch, batchStillCurrent, eligibleApprovalBatch, type BatchCandidate } from './approval-safe-batch.js';
+import { wakeApprovalConversation } from './browser-wake.js';
 import { restoreRequestCorrelations } from './session/correlation.js';
 import { restoreBlockedChats } from './session/blocked-chats.js';
 import { restoreTrustedChats } from './session/trusted-chats.js';
@@ -165,8 +168,10 @@ import {
   CONTINUATIONS_STATE,
   restoreContinuations,
   setContinuationRecoveryHooks,
+  configureSlotMigrationProofReader,
   type ContinuationSnapshot
 } from './session/continuation.js';
+import { slotMigrationProofForSlot } from './chatgpt-project-catalog.js';
 import { runShutdownSequence, suspendProtectedRuntime } from './shutdown.js';
 import { startAgentRuntimeGc, stopAgentRuntimeGc } from './runtime-gc.js';
 import { restoreManagedWorktrees } from './worktrees/index.js';
@@ -918,6 +923,7 @@ void app.whenReady().then(async () => {
   // Restore/recovery and all bridge sends must see the same durable slot owner.
   // This is earlier than the first startBridge(), including IPC-triggered starts.
   installProductionSlotRouting();
+  configureSlotMigrationProofReader(slotMigrationProofForSlot);
   markStartup('config');
   // The login page opens before the ordinary renderer CSP/permissions setup.
   // It never requires OS permissions; deny them before creating that window.
@@ -1386,6 +1392,18 @@ void app.whenReady().then(async () => {
     sessions: async () => (await listSessions()).filter(item => !item.archivedAt && item.conversationId).map(item => ({
       id: item.id, title: item.title, conversationId: item.conversationId, updatedAt: item.updatedAt
     })),
+    coordinatorSession: async () => {
+      const company = await getCompany().catch(() => null);
+      if (!company || company.demo) return null;
+      const assignedSeat = resolveCompanyRole(company.company.roleAssignments, 'marks-coo', Date.now());
+      const id = company.chatBindings['marks-coo'] ??
+        (assignedSeat ? company.confirmedChatBindings[assignedSeat]?.sessionId : undefined);
+      if (!id) return null;
+      const session = await getSession(id);
+      if (!session?.conversationId || session.archivedAt ||
+          (company.chatBindings['marks-coo'] !== id && (!assignedSeat || company.confirmedChatBindings[assignedSeat]?.sessionId !== id))) return null;
+      return { id: session.id, title: session.title, conversationId: session.conversationId, updatedAt: session.updatedAt };
+    },
     active: async () => activeSessionId(),
     sendText: (number, text) => markspanelAccessBlocked() ? Promise.reject(new Error('MarksPanel suspended')) : trackAuthTask(sendWhatsAppWeb(number, text)),
     deliveryStatus: getWhatsAppWebDeliveryStatus,
@@ -1412,6 +1430,49 @@ void app.whenReady().then(async () => {
       if (result.ok) void recordApprovalDecision(conversationId, cardId, { origin: 'desktop', route: 'ceo-click',
         decision: choice === 'allow' ? 'approved' : 'declined', reason: 'ceo', by: 'ceo' }).catch(() => undefined);
       return result.ok ? { ok: true } : { ok: false, error: result.error };
+    },
+    approveSafeBatch: async (sessionId, sender) => {
+      const authorized = async (): Promise<boolean> => {
+        if (markspanelAccessBlocked()) return false;
+        const channel = (await notificationSettings()).channels['whatsapp-web'];
+        return !markspanelAccessBlocked() && channel.enabled && channel.config.duplex === 'on' && channel.destinations.includes(sender);
+      };
+      if (!await authorized()) return null;
+      const collect = async (): Promise<BatchCandidate[]> => {
+        const rows = await Promise.all(approvalWaitingChats().slice(0, 100).map(async conversationId => {
+          const session = await findSessionByConversation(conversationId, { requireUnique: true }).catch(() => null);
+          const card = approvalCardView(conversationId);
+          if (session?.id !== sessionId || session.endedAt !== null || !card) return null;
+          const { answer: _answer, ...facts } = card;
+          return { sessionId, conversationId, card: facts } satisfies BatchCandidate;
+        }));
+        return eligibleApprovalBatch(rows.filter((row): row is BatchCandidate => row !== null));
+      };
+      const before = await collect();
+      const owner = window;
+      if (before.length < 2 || !owner || owner.isDestroyed()) return null;
+      const consent = await dialog.showMessageBox(owner, {
+        type: 'warning', title: mainText('Approve all safe requests?'),
+        message: mainText('Approve the pending safe tool requests?'),
+        detail: `${before.length}\nSomente solicitações completas, rotineiras e não suspeitas entram; os demais cartões permanecem pendentes.`,
+        buttons: [mainText('Cancel'), mainText('Confirm')], defaultId: 0, cancelId: 0, noLink: true
+      });
+      if (consent.response !== 1 || owner.isDestroyed() || window !== owner) return null;
+      if (!await authorized()) return null;
+      const after = await collect();
+      if (window !== owner || owner.isDestroyed()) return null;
+      const current = batchStillCurrent(before, after);
+      if (current.length < 2) return null;
+      const approved = applyApprovalBatch(current, () => window === owner && !owner.isDestroyed(),
+        approvalCardView, row => {
+          const receipt = requestApprovalAnswer(row.conversationId, row.card.id, 'allow');
+          if (!receipt.ok) return false;
+          void recordApprovalDecision(row.conversationId, row.card.id, { origin: 'desktop', route: 'ceo-click',
+            decision: 'approved', reason: 'batch', by: 'ceo' }).catch(() => undefined);
+          wakeApprovalConversation(row.conversationId);
+          return true;
+        });
+      return { approved, excluded: before.length - approved };
     },
     latest: async sessionId => {
       const session = await getSession(sessionId);
@@ -1654,6 +1715,8 @@ app.on('before-quit', () => {
   stopMarkspanelMonitor?.();
   stopMarkspanelMonitor = null;
   if (!ownsAppRuntime(hasSingleInstanceLock)) return;
+  // Do not keep the OS awake while bounded shutdown drains the app's owners.
+  disposeKeepAwake();
   // Covers explicit sign-out, ordinary quit, and other terminal exit paths.
   // Do not wait for the bounded shutdown to start before aborting CLI children.
   abortPublishedCliInstallations();
@@ -1689,6 +1752,7 @@ app.on('will-quit', (event) => {
   // allowed to exit normally: preventing that quit and flushing/stopping the primary's shared
   // stores from a process that never initialized or owns them is both a hang and data race.
   if (!ownsAppRuntime(hasSingleInstanceLock)) return;
+  disposeKeepAwake();
   if (shutdownComplete) return;
   event.preventDefault();
   if (shutdownStarted) return;

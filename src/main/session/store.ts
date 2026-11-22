@@ -4732,7 +4732,9 @@ export async function rebindSession(
   committedResumeHandoffId?: string,
   sourceFence?: { events: number; handoffId: string },
   /** Frozen at A's continuation open, never selected by the B browser/model. */
-  expectedSourceSlot?: import('../../shared/slots.js').ChatSlot
+  expectedSourceSlot?: import('../../shared/slots.js').ChatSlot,
+  /** Continuation's durable target. Ordinary resumes pass the source slot. */
+  targetSlot?: import('../../shared/slots.js').ChatSlot
 ): Promise<boolean> {
   if (!toConversationId || fromConversationId === toConversationId) return false;
   if (committedResumeHandoffId !== undefined && !/^[0-9a-z-]{8,64}$/i.test(committedResumeHandoffId)) return false;
@@ -4764,6 +4766,7 @@ export async function rebindSession(
     const staged: SessionSummary = {
       ...entry.summary,
       conversationId: toConversationId,
+      ...(targetSlot !== undefined ? { slot: targetSlot } : {}),
       retiredChatAt: fromConversationId ? { ...entry.summary.retiredChatAt, [fromConversationId]: retiredAt } : entry.summary.retiredChatAt,
       chatIds: entry.summary.chatIds.includes(toConversationId)
         ? [...entry.summary.chatIds]

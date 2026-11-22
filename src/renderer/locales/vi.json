@@ -6815,5 +6815,20 @@
   "Your saved conversations appear as soon as the app opens.": "Các cuộc trò chuyện đã lưu xuất hiện ngay khi ứng dụng mở.",
   "Automatic Debian updates work again for Chat Marks installations.": "Cập nhật Debian tự động hoạt động trở lại với các bản cài đặt Chat Marks.",
   "Restore automatic Debian update detection": "Khôi phục phát hiện cập nhật Debian tự động",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Trình cập nhật hiện nhận diện gói chat-marks đã cài đặt và vẫn tương thích với tên gói cũ chat-on-steroids."
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Trình cập nhật hiện nhận diện gói chat-marks đã cài đặt và vẫn tương thích với tên gói cũ chat-on-steroids.",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "Đã bắt đầu di chuyển cuộc trò chuyện; cuộc trò chuyện gốc vẫn ở slot hiện tại cho đến khi xác nhận tiếp tục ở đích.",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "Di chuyển cuộc trò chuyện, kiểm soát chế độ ngủ an toàn hơn và nhắn trực tiếp cho điều phối viên qua WhatsApp.",
+  "Move chats between account slots": "Di chuyển cuộc trò chuyện giữa các tài khoản",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "Tiếp tục ở tài khoản đích với bản tóm tắt lịch sử đã lưu; nếu cần, tạo dự án gốc ở đó trước.",
+  "Let the computer sleep when idle": "Cho phép máy tính ngủ khi không hoạt động",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "Tính năng giữ máy luôn thức nay là tùy chọn và sẽ nhả khóa khi công việc kết thúc, phiên hết hạn hoặc ứng dụng đóng.",
+  "Message your coordinator on WhatsApp": "Nhắn cho điều phối viên qua WhatsApp",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "Dùng /msg coo-ext; câu trả lời sẽ gửi lại khi ứng dụng xác nhận đã nhận và hoàn tất. Duyệt hàng loạt vẫn cần xác nhận gốc.",
+  "This browser account is not verified for the selected slot": "Tài khoản trình duyệt này chưa được xác minh cho slot đã chọn",
+  "The saved ChatGPT Project belongs to a different account in this slot": "Dự án ChatGPT đã lưu thuộc tài khoản khác trong slot này",
+  "The target slot account is not currently verified": "Tài khoản của slot đích hiện chưa được xác minh",
+  "The target ChatGPT Project is already being created or cannot be linked": "Dự án ChatGPT đích đang được tạo hoặc không thể liên kết",
+  "Select a chat belonging to this local project first.": "Trước tiên hãy chọn cuộc trò chuyện thuộc dự án cục bộ này.",
+  "The selected chat slot is not verified.": "Slot của cuộc trò chuyện đã chọn chưa được xác minh.",
+  "The selected chat no longer exists.": "Cuộc trò chuyện đã chọn không còn tồn tại."
 }

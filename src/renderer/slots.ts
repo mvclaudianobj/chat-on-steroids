@@ -825,9 +825,11 @@ export function initSlots(api: SlotsApi, options: Options): {
     updatePickerHelp();
   });
   document.addEventListener('slots:move-result', event => {
-    const detail = (event as CustomEvent<{ ok: boolean; error: string | null }>).detail;
+    const detail = (event as CustomEvent<{ ok: boolean; error: string | null; migration?: boolean }>).detail;
     if (!detail?.ok) options.toast(detail?.error || t('Chat stayed in its original slot.'));
-    else { options.toast(t('Chat slot updated.')); void refresh(); }
+    else { options.toast(t(detail.migration
+      ? 'Chat migration started; the original stays until the destination resume is confirmed.'
+      : 'Chat slot updated.')); void refresh(); }
   });
   window.addEventListener('jarvis:selection', () => { syncNotice(); void refresh(); });
   onLanguageChange(() => {

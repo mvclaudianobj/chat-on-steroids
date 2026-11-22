@@ -27,7 +27,8 @@ async function picker(anchor: HTMLElement | null) {
   };
   const onNotice = vi.fn(), onError = vi.fn(), onUpdated = vi.fn();
   const { createChatgptProjectPicker } = await import('../src/renderer/chatgpt-project-picker.js');
-  const created = createChatgptProjectPicker({ api: api as any, anchor: () => anchor, onUpdated, onError, onNotice });
+  const created = createChatgptProjectPicker({ api: api as any, anchor: () => anchor,
+    selectedSessionId: () => undefined, selectedSlot: () => 1, onUpdated, onError, onNotice });
   await created.hasChoices();
   return { api, created, onNotice, onError, onUpdated };
 }

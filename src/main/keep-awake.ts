@@ -36,17 +36,33 @@ export function createKeepAwake(options: { sessions: () => Promise<readonly Sess
   let running: Promise<void> | null = null;
   let again = false;
   let disposed = false;
-  const release = () => { if (hold !== null) { options.blocker.stop(hold); hold = null; holdKind = null; } };
+  const release = () => {
+    if (hold === null) return;
+    const id = hold;
+    try {
+      options.blocker.stop(id);
+      hold = null;
+      holdKind = null;
+    } catch { /* keep the exact handle so the next refresh/shutdown can retry */ }
+  };
   const once = async (): Promise<void> => {
     if (timer) { clearTimeout(timer); timer = null; }
-    const { awake, nextAt } = options.enabled() ? keepAwakeState(await options.sessions(), Date.now()) : { awake: false, nextAt: null };
+    let state: { awake: boolean; nextAt: number | null };
+    try {
+      state = options.enabled() ? keepAwakeState(await options.sessions(), Date.now()) : { awake: false, nextAt: null };
+    } catch {
+      // A failed read cannot prove that work is still active. Release the OS hold so
+      // a stale session snapshot never prevents suspend indefinitely.
+      release();
+      return;
+    }
     if (disposed) return;
     const kind: KeepAwakeKind = options.screen?.() === true ? 'screen' : 'computer';
-    if (awake && hold !== null && holdKind !== kind) release();
-    if (awake && hold === null) { hold = options.blocker.start(kind); holdKind = kind; }
-    else if (!awake) release();
-    if (nextAt !== null) {
-      timer = setTimeout(() => { void refresh(); }, Math.max(1_000, nextAt - Date.now() + 100));
+    if (state.awake && hold !== null && holdKind !== kind) release();
+    if (state.awake && hold === null) { hold = options.blocker.start(kind); holdKind = kind; }
+    else if (!state.awake) release();
+    if (state.nextAt !== null) {
+      timer = setTimeout(() => { void refresh(); }, Math.max(1_000, state.nextAt - Date.now() + 100));
       timer.unref?.();
     }
   };
@@ -74,3 +90,7 @@ let installed: ReturnType<typeof createKeepAwake> | null = null;
 /** The app's one instance, so a settings change applies at once. */
 export function installKeepAwake(instance: ReturnType<typeof createKeepAwake>): void { installed = instance; }
 export function refreshKeepAwake(): void { void installed?.refresh(); }
+/** Release the process-wide OS hold on every terminal application shutdown path. */
+export function disposeKeepAwake(): void {
+  installed?.dispose();
+}

@@ -85,6 +85,8 @@ const {
   recreationSourceQuiet,
   failResumeOpeningNow,
   openLocalBriefContinuationNow,
+  configureSlotMigrationProofReader,
+  completeSlotMigrationProject,
   adoptLocalBriefForOpenTicketNow,
   openAccountMigrationNow,
   releaseUndeliveredSourceDispatchNow,
@@ -3155,6 +3157,34 @@ describe('continuing from an app-written brief (history wait fast path, compacti
     expect(await commitContinuation(opened!.token, CHAT_B)).toBe(true);
     expect(await attachedChat(session.id)).toBe(CHAT_B);
     expect((await getSession(session.id))?.chatIds).toEqual([CHAT_A, CHAT_B]);
+  });
+
+  it('holds a cross-slot resume until the exact target project is confirmed, then commits the new slot', async () => {
+    const session = await createSession({ title: 'move slot', conversationId: CHAT_A, slot: 2 });
+    const source = { slot: 2 as const, accountHash: 'aaaaaaaaaaaaaaaa', bindingEpoch: 21 };
+    const target = { slot: 3 as const, accountHash: 'bbbbbbbbbbbbbbbb', bindingEpoch: 32 };
+    let current: Partial<Record<1 | 2 | 3, typeof source | typeof target>> = { 2: source, 3: target };
+    configureSlotMigrationProofReader(slot => current[slot] ?? null);
+    const migration = { id: '12345678-1234-4234-9234-123456789abc', source, target,
+      localProjectId: '22345678-1234-4234-9234-123456789abc', projectReady: false };
+    const opened = await openLocalBriefContinuationNow(session.id, CHAT_A, LOCAL_BRIEF, null, 3, migration);
+    expect(opened).toMatchObject({ targetSlot: 3, slotMigration: migration, state: 'awaiting-chat' });
+    // A pending native project means the app may have written a durable brief, but no destination
+    // browser can claim or submit it until the exact slot/account project ACK arrives.
+    expect(await claimContinuationNow(opened!.token, 'target-page')).toBeNull();
+    expect(await beginContinuationDestinationSendNow(opened!.token)).toBeNull();
+    const nativeProjectId = `g-p-${'c'.repeat(32)}`;
+    expect(await completeSlotMigrationProject(opened!.token, nativeProjectId, 'cccccccccccccccc')).toBe(false);
+    current = { 2: source, 3: { ...target, bindingEpoch: 33 } };
+    expect(await completeSlotMigrationProject(opened!.token, nativeProjectId, target.accountHash)).toBe(false);
+    current = { 2: source, 3: target };
+    expect(await completeSlotMigrationProject(opened!.token, nativeProjectId, target.accountHash)).toBe(true);
+    expect(await completeSlotMigrationProject(opened!.token, nativeProjectId, target.accountHash)).toBe(true);
+    const claim = await claimContinuationNow(opened!.token, 'target-page');
+    expect(claim?.summary).toContain('APP BRIEF');
+    expect(await commitContinuation(opened!.token, CHAT_B)).toBe(true);
+    expect(await attachedChat(session.id)).toBe(CHAT_B);
+    expect((await getSession(session.id))?.slot).toBe(3);
   });
 
   it('refuses while any other continuation owns the session, so the community path cannot double it', async () => {

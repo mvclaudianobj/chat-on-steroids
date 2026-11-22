@@ -406,6 +406,16 @@ async function pair(): Promise<string> {
   return token;
 }
 
+function installVerifiedSlotOneBrowser(): string {
+  const browserId = 'verifiedslotonebrowser0001';
+  const slotConfig: SlotConfig = { slot: 1, enabled: true, label: 'Slot 1', browser: 'chrome',
+    profileId: 'verified-profile-1', tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 };
+  installSlotRoutingBackend({ getSlotConfig: slot => slot === 1 ? slotConfig : null,
+    slotOfSession: async () => 1,
+    connection: slot => slot === 1 ? { slot: 1, state: 'connected', browserId, seenAt: Date.now() } : null });
+  return browserId;
+}
+
 beforeAll(async () => {
   dir = await makeTempDir('clf-bridge-');
   initConfigPath(dir);
@@ -435,6 +445,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   recoveryBrowserWake.mockClear();
+  const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+  resetSlotRoutingForTests();
   vi.mocked(safeStorage.isAsyncEncryptionAvailable).mockResolvedValue(true);
   // A test that writes its own config is not allowed to leak it into the next one.
   await saveConfig(suiteConfig);
@@ -6377,16 +6389,17 @@ describe('delivering a bootstrap', () => {
 
   it('records the Projects a ChatGPT page lists and refuses anything else (#1756)', async () => {
     const { chatgptProjectChoices } = await import('../src/main/chatgpt-project-catalog.js');
+    const browser = installVerifiedSlotOneBrowser();
     await pair();
     const listed = `g-p-${'f'.repeat(32)}`;
-    const sent = await request('POST', '/chatgpt-projects', { body: { projects: [{ id: listed, name: 'From the sidebar' }, { id: '../x', name: 'Bad' }] } });
+    const sent = await request('POST', '/chatgpt-projects', { browser, body: { projects: [{ id: listed, name: 'From the sidebar' }, { id: '../x', name: 'Bad' }] } });
     expect(sent.body).toMatchObject({ ok: true, changed: true });
     expect((await chatgptProjectChoices()).map(choice => choice.id)).toEqual([listed]);
-    expect((await request('POST', '/chatgpt-projects', { body: { projects: 'nope' } })).status).toBe(400);
-    expect((await request('POST', '/chatgpt-projects', { body: { projects: [{ id: listed, name: 'From the sidebar' }] } })).body).toMatchObject({ ok: true, changed: false });
+    expect((await request('POST', '/chatgpt-projects', { browser, body: { projects: 'nope' } })).status).toBe(400);
+    expect((await request('POST', '/chatgpt-projects', { browser, body: { projects: [{ id: listed, name: 'From the sidebar' }] } })).body).toMatchObject({ ok: true });
     // The same Project id reported from a workspace: the choices follow the workspace in use.
     const team = `g-p-${'e'.repeat(32)}`;
-    expect((await request('POST', '/chatgpt-projects', { body: { projects: [{ id: team, name: 'Team' }], workspace: 'team-account-0001' } })).body).toMatchObject({ ok: true, changed: true });
+    expect((await request('POST', '/chatgpt-projects', { browser, body: { projects: [{ id: team, name: 'Team' }], workspace: 'team-account-0001' } })).body).toMatchObject({ ok: true, changed: true });
     expect((await chatgptProjectChoices()).map(choice => choice.id)).toEqual([team]);
     expect((await request('POST', '/chatgpt-projects', { auth: null, body: { projects: [] } })).status).toBe(401);
   });
@@ -13001,6 +13014,7 @@ describe('unattributed activity recovery', () => {
     installSlotRoutingBackend({ getSlotConfig: slotConfig,
       slotOfSession: async id => id === workerSessionId ? 2 : 1,
       connection: slot => connections.get(slot) ?? null });
+    try {
     const handout = await maintenance(undefined, undefined, slot2Browser);
     expect(handout!.reason).toBe('no-tab');
     const repairRows = async () => foldProgress((await readEvents(session.id, { kinds: ['progress'] })).filter(
@@ -13024,6 +13038,10 @@ describe('unattributed activity recovery', () => {
     // An observation from slot 2 cannot satisfy a wake attributed to slot 1.
     await openWaitingChatInBackground(WORKER, workerSessionId!, Date.now() + 2, 1);
     expect((await maintenance(undefined, undefined, slot2Browser))?.reason).toBe('no-tab');
+    } finally {
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
+      resetSlotRoutingForTests();
+    }
   });
 
   it('reopens the chat of a prime whose run ended long ago', async () => {
@@ -18770,6 +18788,68 @@ describe('the goal loop over the bridge', () => {
     }
   });
 
+  it('does not let one stalled browser-open wait block retries for other timed-out messages', async () => {
+    vi.useFakeTimers();
+    const input = await import('../src/main/session/input.js');
+    input.resetInputForTests();
+    const before = getConfig();
+    const chats = [randomUUID(), randomUUID()];
+    const ids: string[] = [randomUUID(), randomUUID()];
+    let releaseFirst!: () => void;
+    const firstWake = new Promise<void>(resolve => { releaseFirst = resolve; });
+    recoveryBrowserWake.mockImplementationOnce(async () => firstWake);
+    try {
+      await writeDurableNow('session-input', []);
+      input.configureInputDelivery({ applyAutomation: async () => {}, changed: () => {}, recoveryAllowed: recoveryInputAllowed });
+      await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
+      await pair();
+      for (let index = 0; index < chats.length; index++) {
+        const chat = chats[index]!;
+        const at = Date.now() - 120_000;
+        await request('POST', '/events', { body: { conversationId: chat, events: [
+          { kind: 'user_message', time: at, text: `previous task ${index}`, messageId: `stall-wake-${index}-user` },
+          { kind: 'turn_start', time: at, turnId: `stall-wake-${index}-turn` },
+          { kind: 'turn_end', time: at, turnId: `stall-wake-${index}-turn`, outcome: 'completed' }
+        ] } });
+        const session = (await findSessionByConversation(chat, { requireUnique: true }))!;
+        await input.enqueueInput({ id: ids[index]!, sessionId: session.id, text: `retry ${index}`,
+          mode: 'auto', dueAt: Date.now(), model: 'gpt-5.6-sol', reasoningEffort: null });
+      }
+      const staleAt = Date.now() - 61_000;
+      const rows = await input.listInputs();
+      await writeDurableNow('session-input', rows.map(entry => ids.includes(entry.id) ? {
+        ...entry, state: 'failed' as const, transportIntent: 'browser' as const,
+        error: 'Not sent: the browser did not pick up this message within 60 seconds.',
+        createdAt: staleAt, pickupFailedAt: staleAt
+      } : entry));
+      input.resetInputForTests();
+      vi.setSystemTime(Date.now() + 120_000);
+      await stopBridge();
+      resetBridgeForTests();
+      const port = await startBridge();
+      expect(port).not.toBeNull();
+      base = `http://127.0.0.1:${port}`;
+      await vi.waitFor(async () => {
+        const current = await input.listInputs();
+        expect(ids.every(id => current.some(entry => entry.id === id && entry.state === 'queued' && entry.pickupRetryCount === 1))).toBe(true);
+        expect(recoveryBrowserWake).toHaveBeenCalledTimes(2);
+      }, { timeout: 5_000, interval: 10 });
+    } finally {
+      releaseFirst();
+      if (bridgePort() === null) {
+        const port = await startBridge();
+        if (port !== null) base = `http://127.0.0.1:${port}`;
+      }
+      recoveryBrowserWake.mockReset();
+      recoveryBrowserWake.mockImplementation(async () => {});
+      await saveConfig(before);
+      await writeDurableNow('session-input', []);
+      input.configureInputDelivery(null as never);
+      input.resetInputForTests();
+      vi.useRealTimers();
+    }
+  });
+
   it('shares the durable retry budget when a queued input gives its source turn back to Goal', async () => {
     vi.useFakeTimers();
     const input = await import('../src/main/session/input.js');
@@ -20265,6 +20345,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
   }
 
   it('keeps browser status available without declaring project creation complete when its catalog cannot be read', async () => {
+    const browser = installVerifiedSlotOneBrowser();
     await pair();
     const project = await newProject('unavailable-catalog');
     const fs = await import('node:fs/promises');
@@ -20277,29 +20358,30 @@ describe('native ChatGPT Project for a new CoS project', () => {
     await fs.writeFile(file, '{"unfinished":');
     try {
       // A protocol-14 companion would mistake null for completion and drop its helper owner.
-      expect((await request('POST', '/status', { protocol: 14, body: { openConversations: [] } })).status).toBe(426);
-      const status = await request('POST', '/status', { body: { openConversations: [] } });
+      expect((await request('POST', '/status', { browser, protocol: 14, body: { openConversations: [] } })).status).toBe(426);
+      const status = await request('POST', '/status', { browser, body: { openConversations: [] } });
       expect(status.status).toBe(200);
       expect(status.body).toMatchObject({ ok: true, projectCreateRequests: null });
       expect(Array.isArray(status.body.stopTurns)).toBe(true);
       expect(Array.isArray(status.body.inputs)).toBe(true);
       expect(status.body.inputs).toContainEqual(expect.objectContaining({ id: unrelated.id }));
       expect(status.body.inputs).not.toContainEqual(expect.objectContaining({ id: projectInput.id }));
-      const pending = await request('POST', '/project-create', { body: { action: 'pending' } });
+      const pending = await request('POST', '/project-create', { browser, body: { action: 'pending' } });
       expect(pending.status).toBe(200);
       expect(pending.body.requests).toBeNull();
       expect(await fs.readFile(file, 'utf8')).toBe('{"unfinished":');
     } finally { await fs.writeFile(file, saved); }
-    const recovered = await request('POST', '/status', { body: { openConversations: [] } });
+    const recovered = await request('POST', '/status', { browser, body: { openConversations: [] } });
     expect(recovered.body.projectCreateRequests).toContainEqual(expect.objectContaining({ projectId: project.id, state: 'requested' }));
   });
 
   it('lets only the page that claimed and armed it report the Project id', async () => {
+    const browser = installVerifiedSlotOneBrowser();
     await pair();
     const project = await newProject('native-route');
     const id = (project.chatgpt as { requestId: string }).requestId;
-    const create = (body: Record<string, unknown>) => request('POST', '/project-create', { body: { id, ...body } });
-    const pending = async () => ((await request('POST', '/status', { body: { openConversations: [] } })).body.projectCreateRequests as Array<{ id: string }>)
+    const create = (body: Record<string, unknown>) => request('POST', '/project-create', { browser, body: { id, ...body } });
+    const pending = async () => ((await request('POST', '/status', { browser, body: { openConversations: [] } })).body.projectCreateRequests as Array<{ id: string }>)
       .filter(row => row.id === id);
     expect(await pending()).toEqual([expect.objectContaining({ id, projectId: project.id, state: 'requested' })]);
     expect((await create({ action: 'claim', client: 'doc-a' })).body.ok).toBe(true);
@@ -20311,6 +20393,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
   });
 
   it("claims a new chat of a linked project only from that Project's page, never from the root", async () => {
+    const browser = installVerifiedSlotOneBrowser();
     await pair();
     const input = await import('../src/main/session/input.js');
     input.resetInputForTests();
@@ -20318,13 +20401,13 @@ describe('native ChatGPT Project for a new CoS project', () => {
     const project = await newProject('native-claim');
     const id = (project.chatgpt as { requestId: string }).requestId;
     const row = await input.enqueueInput({ id: randomUUID(), projectId: project.id, sessionId: null, text: 'Start here', mode: 'auto', dueAt: Date.now(), model: null, reasoningEffort: null });
-    const claim = (body: Record<string, unknown>) => request('POST', '/input/claim', { body: { id: row.id, owner: '9:page:0', conversationId: null, ...body } });
+    const claim = (body: Record<string, unknown>) => request('POST', '/input/claim', { browser, body: { id: row.id, owner: '9:page:0', conversationId: null, ...body } });
     // Not yet created: no page may take it, wherever it is.
     expect((await claim({ project: nativeId })).body.input).toBeNull();
-    await request('POST', '/project-create', { body: { id, action: 'claim', client: 'doc' } });
-    await request('POST', '/project-create', { body: { id, action: 'arm', client: 'doc' } });
-    await request('POST', '/project-create', { body: { id, action: 'done', client: 'doc', chatgptId: nativeId } });
-    const offered = ((await request('POST', '/status', { body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
+    await request('POST', '/project-create', { browser, body: { id, action: 'claim', client: 'doc' } });
+    await request('POST', '/project-create', { browser, body: { id, action: 'arm', client: 'doc' } });
+    await request('POST', '/project-create', { browser, body: { id, action: 'done', client: 'doc', chatgptId: nativeId } });
+    const offered = ((await request('POST', '/status', { browser, body: { openConversations: [] } })).body.inputs as Array<{ id: string; project?: string }>)
       .find(entry => entry.id === row.id);
     expect(offered).toMatchObject({ project: nativeId });
     expect((await claim({})).body.input).toBeNull();

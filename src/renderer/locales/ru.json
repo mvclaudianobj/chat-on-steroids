@@ -7076,5 +7076,20 @@
   "Your saved conversations appear as soon as the app opens.": "Сохранённые переписки отображаются сразу после открытия приложения.",
   "Automatic Debian updates work again for Chat Marks installations.": "Автоматические обновления Debian снова работают в установках Chat Marks.",
   "Restore automatic Debian update detection": "Восстановить автоматическое обнаружение обновлений Debian",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Обновлятор теперь распознаёт установленный пакет chat-marks и сохраняет совместимость со старым именем chat-on-steroids."
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "Обновлятор теперь распознаёт установленный пакет chat-marks и сохраняет совместимость со старым именем chat-on-steroids.",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "Перенос чата начат; исходный чат останется в своём слоте до подтверждения продолжения в целевом.",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "Перенос чатов, безопасное управление сном и прямые сообщения координаторам в WhatsApp.",
+  "Move chats between account slots": "Перемещайте чаты между слотами аккаунтов",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "Продолжайте в целевом аккаунте по краткому изложению сохранённой истории; при необходимости сначала создаётся нативный проект.",
+  "Let the computer sleep when idle": "Разрешать компьютеру засыпать без работы",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "Функция «Не отключать сон» теперь включается по желанию и снимает блокировку по завершении работы, истечении сессии или закрытии приложения.",
+  "Message your coordinator on WhatsApp": "Пишите координатору в WhatsApp",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "Используйте /msg coo-ext; ответ вернётся после подтверждения доставки и завершения приложением. Для массового одобрения по-прежнему нужно нативное подтверждение.",
+  "This browser account is not verified for the selected slot": "Аккаунт браузера не подтверждён для выбранного слота",
+  "The saved ChatGPT Project belongs to a different account in this slot": "Сохранённый проект ChatGPT в этом слоте принадлежит другому аккаунту",
+  "The target slot account is not currently verified": "Аккаунт целевого слота сейчас не подтверждён",
+  "The target ChatGPT Project is already being created or cannot be linked": "Проект ChatGPT для целевого слота уже создаётся или не может быть связан",
+  "Select a chat belonging to this local project first.": "Сначала выберите чат, относящийся к этому локальному проекту.",
+  "The selected chat slot is not verified.": "Слот выбранного чата не подтверждён.",
+  "The selected chat no longer exists.": "Выбранный чат больше не существует."
 }

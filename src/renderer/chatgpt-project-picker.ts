@@ -1,5 +1,6 @@
 import type { AppApi } from '../preload/index.js';
-import type { ChatgptProjectChoice, LocalProject } from '../shared/projects.js';
+import { chatgptProjectLink, type ChatgptProjectChoice, type LocalProject } from '../shared/projects.js';
+import type { ChatSlot } from '../shared/slots.js';
 import { icon } from './dom.js';
 import { t } from './i18n.js';
 import { createSearchPopup, type SearchPopup, type SearchPopupChoice } from './search-popup.js';
@@ -15,6 +16,8 @@ type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
  */
 export function createChatgptProjectPicker(deps: {
   api: Pick<AppApi, 'chatgptProjectChoices' | 'linkChatgptProject' | 'createChatgptProject'>;
+  selectedSessionId: (projectId?: string) => string | undefined;
+  selectedSlot: (projectId: string) => ChatSlot;
   anchor: (projectId: string) => HTMLElement | null;
   onUpdated: (project: LocalProject) => void;
   onError: (message: string) => void;
@@ -24,7 +27,7 @@ export function createChatgptProjectPicker(deps: {
   let popup: SearchPopup | null = null;
 
   const load = async (): Promise<ChatgptProjectChoice[]> => {
-    const reply = await deps.api.chatgptProjectChoices();
+    const reply = await deps.api.chatgptProjectChoices(deps.selectedSessionId());
     if (!reply.ok) throw new Error(reply.error);
     choices = Array.isArray(reply.data) ? reply.data : [];
     return choices;
@@ -47,7 +50,9 @@ export function createChatgptProjectPicker(deps: {
       }
       let decided = false;
       const decide = (work: () => Promise<Reply<LocalProject>>) => { decided = true; void settle(work()); };
-      const link = project.chatgpt;
+      const slot = deps.selectedSlot(project.id);
+      const sessionId = deps.selectedSessionId(project.id);
+      const link = chatgptProjectLink(project, slot);
       // A new one in place of a linked or failed one only from the menu; never over a creation in flight.
       const replaceable = !link || link.state === 'linked' || link.state === 'failed' || link.state === 'uncertain';
       const fresh: SearchPopupChoice[] = replaceable ? [{
@@ -57,7 +62,9 @@ export function createChatgptProjectPicker(deps: {
         lead: icon('i-plus'),
         // Its label holds the local project's name, so a search for a Project with that name also matches it.
         fallback: true,
-        pick: () => decide(() => deps.api.createChatgptProject(project.id, link ? { replace: true } : {}))
+        pick: () => decide(() => sessionId
+          ? deps.api.createChatgptProject(project.id, link ? { replace: true } : {}, sessionId)
+          : deps.api.createChatgptProject(project.id, link ? { replace: true } : {}))
       }] : [];
       popup = createSearchPopup({
         trigger: () => deps.anchor(project.id),
@@ -75,7 +82,9 @@ export function createChatgptProjectPicker(deps: {
             selected: choice.linkedTo?.id === project.id,
             disabled: !!elsewhere,
             ...(elsewhere ? { hint: t('Linked to {0}', [elsewhere.name]) } : {}),
-            pick: () => decide(() => deps.api.linkChatgptProject(project.id, choice.id))
+            pick: () => decide(() => sessionId
+              ? deps.api.linkChatgptProject(project.id, choice.id, sessionId)
+              : deps.api.linkChatgptProject(project.id, choice.id))
           } satisfies SearchPopupChoice;
         })],
         empty: () => t('No ChatGPT Project matches'),

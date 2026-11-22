@@ -13,8 +13,9 @@ import { workspaceForChat } from './workspace.js';
 import { chatGroupsState, movedChatGroup, placeMovedChat } from './chat-groups.js';
 import type { ChatGroupsState } from '../shared/chat-groups.js';
 import { logInfo, logWarn } from './logger.js';
-import { isListedChatgptProject } from './chatgpt-project-catalog.js';
-import { CHATGPT_PROJECT_ID, MAX_RELATED_FOLDERS, PROJECT_COLORS, type ChatgptProjectLink, type LocalProject, type ProjectColor, type RelatedFolderView } from '../shared/projects.js';
+import { CHATGPT_PROJECT_ID, MAX_RELATED_FOLDERS, PROJECT_COLORS, chatgptProjectLink, type ChatgptProjectLink, type LocalProject, type ProjectColor, type RelatedFolderView } from '../shared/projects.js';
+import { chatgptAccountForSlot, isListedChatgptProject } from './chatgpt-project-catalog.js';
+import type { ChatSlot } from '../shared/slots.js';
 
 const at = z.number().finite().nonnegative();
 const requestId = z.string().uuid();
@@ -31,6 +32,10 @@ const projectSchema = z.object({
   color: z.enum(PROJECT_COLORS).optional(),
   createdAt: z.number().finite().nonnegative(), ungrouped: z.boolean().optional(), secretsShieldOff: z.boolean().optional(),
   chatgpt: chatgptSchema.optional(),
+  chatgptSlots: z.object({
+    2: z.object({ accountHash: z.string().regex(/^[0-9a-f]{16}$/), link: chatgptSchema }).strict().optional(),
+    3: z.object({ accountHash: z.string().regex(/^[0-9a-f]{16}$/), link: chatgptSchema }).strict().optional()
+  }).strict().optional(),
   remoteProfile: z.object({ profileId: z.string().uuid(), folder: z.string().min(1).max(4096) }).strict().optional(),
   remote: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).optional(), path: z.string().min(1).max(4096), profileId: z.string().uuid().optional() }).optional(),
   relatedFolders: z.array(z.string().min(1).max(32768)).max(MAX_RELATED_FOLDERS).optional().catch(undefined)
@@ -276,24 +281,32 @@ export function setProjectColor(projectId: string, color: ProjectColor | null): 
  * Project ChatGPT recently listed, never one another listed CoS project holds, and never over a
  * creation in flight: none yet, a `failed` or `uncertain` one, or a mistaken link may be replaced.
  */
-export function linkChatgptProject(projectId: string, chatgptId: string): Promise<LocalProject> {
+export function linkChatgptProject(projectId: string, chatgptId: string, slot: ChatSlot = 1): Promise<LocalProject> {
   const operation = mutations.then(async () => {
     z.string().uuid().parse(projectId);
     if (!CHATGPT_PROJECT_ID.test(chatgptId)) throw new Error('That is not a ChatGPT Project');
     const projects = await listProjects();
     const project = projects.find(row => row.id === projectId && !row.ungrouped);
     if (!project) throw new Error('Project not found');
-    const link = project.chatgpt;
+    const link = chatgptProjectLink(project, slot);
+    const account = slot === 1 ? null : await chatgptAccountForSlot(slot);
+    if (slot !== 1 && !account) throw new Error('This browser account is not verified for the selected slot');
     if (link?.state === 'linked' && link.id === chatgptId) return project;
     const refuse = (why: string, message: string): never => {
       logInfo(`projects: project ${projectId}: link to the ChatGPT Project ${chatgptId} refused (${why})`);
       throw new Error(message);
     };
     if (link && link.state !== 'linked' && link.state !== 'failed' && link.state !== 'uncertain') refuse('its ChatGPT Project is being created', 'Its ChatGPT Project is being created');
-    if (!(await isListedChatgptProject(chatgptId))) refuse('not listed for this account', 'That Project is not one ChatGPT lists for this account');
-    const owner = projects.find(row => !row.ungrouped && row.id !== projectId && row.chatgpt?.state === 'linked' && row.chatgpt.id === chatgptId);
+    if (!(await isListedChatgptProject(chatgptId, Date.now(), slot))) refuse('not listed for this account', 'That Project is not one ChatGPT lists for this account');
+    const owner = projects.find(row => {
+      const candidate = chatgptProjectLink(row, slot);
+      return !row.ungrouped && row.id !== projectId && candidate?.state === 'linked' && candidate.id === chatgptId &&
+        (slot === 1 || row.chatgptSlots?.[slot as 2 | 3]?.accountHash === account?.accountHash);
+    });
     if (owner) refuse('already linked to another project', 'That ChatGPT Project is already linked to another project');
-    const updated: LocalProject = { ...project, chatgpt: { state: 'linked', id: chatgptId, updatedAt: Date.now() } };
+    const linked: ChatgptProjectLink = { state: 'linked', id: chatgptId, updatedAt: Date.now() };
+    const updated: LocalProject = slot === 1 ? { ...project, chatgpt: linked } : { ...project,
+      chatgptSlots: { ...project.chatgptSlots, [slot]: { accountHash: account!.accountHash, link: linked } } };
     await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
     logInfo(`projects: project ${projectId} linked to the existing ChatGPT Project ${chatgptId}`);
     return updated;
@@ -307,16 +320,24 @@ export function linkChatgptProject(projectId: string, chatgptId: string): Promis
  * unless `replace` asks for a new one in place of a linked, failed or uncertain one (never over a
  * creation in flight).
  */
-export function createChatgptProjectFor(projectId: string, options: { replace?: boolean } = {}): Promise<LocalProject> {
+export function createChatgptProjectFor(projectId: string, options: { replace?: boolean; slot?: ChatSlot } = {}): Promise<LocalProject> {
   const operation = mutations.then(async () => {
+    const slot = options.slot ?? 1;
     z.string().uuid().parse(projectId);
     const projects = await listProjects();
     const project = projects.find(row => row.id === projectId && !row.ungrouped);
     if (!project) throw new Error('Project not found');
-    const link = project.chatgpt;
+    const account = slot === 1 ? null : await chatgptAccountForSlot(slot);
+    if (slot !== 1 && !account) throw new Error('This browser account is not verified for the selected slot');
+    const link = chatgptProjectLink(project, slot);
+    if (slot !== 1 && project.chatgptSlots?.[slot as 2 | 3] &&
+        project.chatgptSlots[slot as 2 | 3]!.accountHash !== account!.accountHash)
+      throw new Error('The saved ChatGPT Project belongs to a different account in this slot');
     if (link && !options.replace) return project;
     if (link && link.state !== 'linked' && link.state !== 'failed' && link.state !== 'uncertain') throw new Error('Its ChatGPT Project is being created');
-    const updated: LocalProject = { ...project, chatgpt: { state: 'requested', requestId: randomUUID(), updatedAt: Date.now() } };
+    const requested: ChatgptProjectLink = { state: 'requested', requestId: randomUUID(), updatedAt: Date.now() };
+    const updated: LocalProject = slot === 1 ? { ...project, chatgpt: requested } : { ...project,
+      chatgptSlots: { ...project.chatgptSlots, [slot]: { accountHash: account!.accountHash, link: requested } } };
     if (link) logInfo(`projects: project ${projectId} asks for a new ChatGPT Project in place of its previous one`);
     await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
     return updated;
@@ -330,16 +351,18 @@ export function createChatgptProjectFor(projectId: string, options: { replace?: 
  * ChatGPT Project until another is chosen. Nothing in ChatGPT changes; the Project and its chats
  * stay there. Never while a new one is being created.
  */
-export function unlinkChatgptProject(projectId: string): Promise<LocalProject> {
+export function unlinkChatgptProject(projectId: string, slot: ChatSlot = 1): Promise<LocalProject> {
   const operation = mutations.then(async () => {
     z.string().uuid().parse(projectId);
     const projects = await listProjects();
     const project = projects.find(row => row.id === projectId && !row.ungrouped);
     if (!project) throw new Error('Project not found');
-    const link = project.chatgpt;
+    const link = chatgptProjectLink(project, slot);
     if (!link) return project;
     if (link.state !== 'linked' && link.state !== 'failed' && link.state !== 'uncertain') throw new Error('Its ChatGPT Project is being created');
-    const { chatgpt: _, ...updated } = project;
+    let updated: LocalProject;
+    if (slot === 1) { const { chatgpt: _, ...rest } = project; updated = rest; }
+    else { const slots = { ...project.chatgptSlots }; delete slots[slot]; updated = { ...project, ...(Object.keys(slots).length ? { chatgptSlots: slots } : {}) }; if (!Object.keys(slots).length) delete (updated as { chatgptSlots?: unknown }).chatgptSlots; }
     await writeDurableNow('projects', projects.map(row => row.id === projectId ? updated : row));
     logInfo(`projects: project ${projectId} no longer uses a ChatGPT Project (the Project stays in ChatGPT)`);
     return updated;
@@ -652,20 +675,32 @@ export function onProjectLinkChange(listener: () => void): () => void {
 }
 
 function updateChatgptLink(match: (link: ChatgptProjectLink, project: LocalProject) => boolean,
-  next: (link: ChatgptProjectLink, now: number) => ChatgptProjectLink | null): Promise<LocalProject | null> {
+  next: (link: ChatgptProjectLink, now: number) => ChatgptProjectLink | null, slot: ChatSlot = 1,
+  accountHash?: string): Promise<LocalProject | null> {
   const operation = mutations.then(async () => {
+    if (slot !== 1) {
+      const proof = await chatgptAccountForSlot(slot);
+      if (!proof || proof.accountHash !== accountHash) return null;
+    }
     const projects = await listProjects();
-    const project = projects.find(row => row.chatgpt && match(row.chatgpt, row));
-    if (!project?.chatgpt) return null;
-    const changed = next(project.chatgpt, Date.now());
+    const project = projects.find(row => {
+      const link = chatgptProjectLink(row, slot);
+      return !!link && (slot === 1 || row.chatgptSlots?.[slot as 2 | 3]?.accountHash === accountHash) && match(link, row);
+    });
+    const current = project && chatgptProjectLink(project, slot);
+    if (!project || !current) return null;
+    const changed = next(current, Date.now());
     if (!changed) return null;
-    const updated: LocalProject = { ...project, chatgpt: changed };
+    let updated: LocalProject;
+    if (slot === 1) updated = { ...project, chatgpt: changed };
+    else updated = { ...project, chatgptSlots: { ...project.chatgptSlots,
+      [slot]: { accountHash: accountHash!, link: changed } } };
     await writeDurableNow('projects', projects.map(row => row.id === project.id ? updated : row));
     // Every step, so a Project that never appeared shows where it stopped (#1759); ids only, no names.
     // A page reports the error text: one line, no control characters, so it can never split or forge a line.
     // eslint-disable-next-line no-control-regex
     const why = 'error' in changed ? `: ${changed.error.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)}` : '';
-    logInfo(`projects: project ${project.id}'s ChatGPT Project went from ${project.chatgpt.state} to ${changed.state}${why}`);
+    logInfo(`projects: project ${project.id}'s slot ${slot} ChatGPT Project went from ${current.state} to ${changed.state}${why}`);
     for (const listener of linkListeners) { try { listener(); } catch { /* presentation only */ } }
     return updated;
   });
@@ -675,6 +710,43 @@ function updateChatgptLink(match: (link: ChatgptProjectLink, project: LocalProje
 const forRequest = (id: string) => (link: ChatgptProjectLink) => 'requestId' in link && link.requestId === id;
 const claimLapsed = (link: ChatgptProjectLink, now: number) => link.state === 'claimed' && now - link.updatedAt >= PROJECT_CREATE_CLAIM_MS;
 
+/** Exact native Project link for a session, fenced by its local project and slot account. */
+export async function chatgptProjectLinkForProject(projectId: string, slot: ChatSlot): Promise<{
+  localProjectId: string; accountHash: string | null; link: ChatgptProjectLink | null
+} | null> {
+  const project = await getProject(projectId);
+  if (!project || project.ungrouped) return null;
+  if (slot === 1) return { localProjectId: project.id, accountHash: null, link: chatgptProjectLink(project, slot) ?? null };
+  const proof = await chatgptAccountForSlot(slot);
+  if (!proof) return { localProjectId: project.id, accountHash: null, link: null };
+  const saved = project.chatgptSlots?.[slot];
+  return { localProjectId: project.id, accountHash: proof.accountHash,
+    link: saved?.accountHash === proof.accountHash ? saved.link : null };
+}
+
+export async function chatgptProjectLinkForSession(sessionId: string, slot: ChatSlot): Promise<{
+  localProjectId: string; accountHash: string | null; link: ChatgptProjectLink | null
+} | null> {
+  const session = await getSession(sessionId);
+  if (!session?.projectId) return null;
+  return chatgptProjectLinkForProject(session.projectId, slot);
+}
+
+/** Ensure the session's local project has a native Project in this exact slot account. */
+export async function ensureChatgptProjectForSession(sessionId: string, slot: ChatSlot): Promise<
+  { state: 'none' } | { state: 'linked'; localProjectId: string; projectId: string; accountHash: string | null } |
+  { state: 'pending'; localProjectId: string; requestId: string; accountHash: string | null }> {
+  const binding = await chatgptProjectLinkForSession(sessionId, slot);
+  if (!binding) return { state: 'none' };
+  if (slot !== 1 && !binding.accountHash) throw new Error('The target slot account is not currently verified');
+  if (binding.link?.state === 'linked') return { state: 'linked', localProjectId: binding.localProjectId,
+    projectId: binding.link.id, accountHash: binding.accountHash };
+  const project = await createChatgptProjectFor(binding.localProjectId, { slot });
+  const link = chatgptProjectLink(project, slot);
+  if (link?.state !== 'requested') throw new Error('The target ChatGPT Project is already being created or cannot be linked');
+  return { state: 'pending', localProjectId: project.id, requestId: link.requestId, accountHash: binding.accountHash };
+}
+
 /**
  * Native ChatGPT Projects still to create, for the browser to pick up.
  *
@@ -683,16 +755,20 @@ const claimLapsed = (link: ChatgptProjectLink, now: number) => link.state === 'c
  * Null means unavailable, not completed: browser status must still deliver unrelated work while
  * the browser retains its existing project-create owner until this catalog can be read again.
  */
-export async function pendingProjectCreates(): Promise<Array<{ id: string; projectId: string; name: string; state: 'requested' | 'claimed' | 'creating' }> | null> {
+export async function pendingProjectCreates(slot: ChatSlot = 1): Promise<Array<{ id: string; projectId: string; name: string; state: 'requested' | 'claimed' | 'creating'; slot: ChatSlot; accountHash: string | null }> | null> {
   try {
     await expireArmedProjectCreates();
+    const account = slot === 1 ? null : await chatgptAccountForSlot(slot);
+    if (slot !== 1 && !account) return [];
     // In-progress ones are listed too, so the browser keeps the tab doing them; only `requested`
     // (or a claim that lapsed) is offered to a page again.
     return (await listProjects()).flatMap(project => {
-      const link = project.chatgpt;
+      const link = chatgptProjectLink(project, slot);
+      const accountHash = slot === 1 ? null : project.chatgptSlots?.[slot as 2 | 3]?.accountHash ?? null;
+      if (slot !== 1 && accountHash !== account?.accountHash) return [];
       if (project.ungrouped || !link || !['requested', 'claimed', 'creating'].includes(link.state)) return [];
       const state = link.state === 'claimed' && claimLapsed(link, Date.now()) ? 'requested' : link.state as 'requested' | 'claimed' | 'creating';
-      return [{ id: (link as { requestId: string }).requestId, projectId: project.id, name: project.name, state }];
+      return [{ id: (link as { requestId: string }).requestId, projectId: project.id, name: project.name, state, slot, accountHash }];
     });
   } catch {
     // Catalog reads and failed durable writes already log their refusal without saved content.
@@ -710,13 +786,13 @@ let armedSweep: NodeJS.Timeout | null = null;
 export async function expireArmedProjectCreates(): Promise<void> {
   const now = Date.now();
   let next = Infinity;
-  for (const project of await listProjects()) {
-    const link = project.chatgpt;
+  for (const project of await listProjects()) for (const slot of [1, 2, 3] as const) {
+    const link = chatgptProjectLink(project, slot);
     if (link?.state !== 'creating') continue;
+    const accountHash = slot === 1 ? undefined : project.chatgptSlots?.[slot]?.accountHash;
     if (now - link.updatedAt >= PROJECT_CREATE_ARMED_MS) {
-      // Only the very arm this pass saw: a newer one has its own window.
       await updateChatgptLink(forRequest(link.requestId), (current, at) => current.state === 'creating' && current.updatedAt === link.updatedAt
-        ? { state: 'uncertain', requestId: current.requestId, error: 'ChatGPT did not show the new Project in time', updatedAt: at } : null);
+        ? { state: 'uncertain', requestId: current.requestId, error: 'ChatGPT did not show the new Project in time', updatedAt: at } : null, slot, accountHash);
     } else next = Math.min(next, link.updatedAt + PROJECT_CREATE_ARMED_MS);
   }
   if (armedSweep) clearTimeout(armedSweep);
@@ -728,41 +804,44 @@ export async function expireArmedProjectCreates(): Promise<void> {
 }
 
 /** One page takes the request before touching ChatGPT; nothing exists remotely yet. */
-export async function claimProjectCreate(id: string, owner: string): Promise<boolean> {
+export async function claimProjectCreate(id: string, owner: string, slot: ChatSlot = 1, accountHash?: string): Promise<boolean> {
   return !!await updateChatgptLink(forRequest(id), (link, now) =>
     link.state === 'requested' || (link.state === 'claimed' && (link.owner === owner || claimLapsed(link, now)))
-      ? { state: 'claimed', requestId: id, owner, updatedAt: now } : null);
+      ? { state: 'claimed', requestId: id, owner, updatedAt: now } : null, slot, accountHash);
 }
 
 /** Written before the click that creates the Project: from here it may exist without our knowing its id. */
-export async function armProjectCreate(id: string, owner: string): Promise<boolean> {
+export async function armProjectCreate(id: string, owner: string, slot: ChatSlot = 1, accountHash?: string): Promise<boolean> {
   const armed = !!await updateChatgptLink(forRequest(id), (link, now) =>
     link.state === 'claimed' && link.owner === owner && !claimLapsed(link, now)
-      ? { state: 'creating', requestId: id, owner, updatedAt: now } : null);
+      ? { state: 'creating', requestId: id, owner, updatedAt: now } : null, slot, accountHash);
   if (armed) await expireArmedProjectCreates();
   return armed;
 }
 
 /** The id ChatGPT showed on the new Project's own page, from the page that created it. */
-export async function completeProjectCreate(id: string, owner: string, chatgptId: string): Promise<boolean> {
+export async function completeProjectCreate(id: string, owner: string, chatgptId: string, slot: ChatSlot = 1, accountHash?: string): Promise<boolean> {
   if (!CHATGPT_PROJECT_ID.test(chatgptId)) return false;
   return !!await updateChatgptLink(forRequest(id), (link, now) =>
-    link.state === 'creating' && link.owner === owner ? { state: 'linked', id: chatgptId, updatedAt: now } : null);
+    link.state === 'creating' && link.owner === owner ? { state: 'linked', id: chatgptId, updatedAt: now } : null, slot, accountHash);
 }
 
 /** Before the click nothing was created and the request simply failed; after it, it is uncertain. */
-export async function failProjectCreate(id: string, owner: string, error: string): Promise<boolean> {
+export async function failProjectCreate(id: string, owner: string, error: string, slot: ChatSlot = 1, accountHash?: string): Promise<boolean> {
   const why = error.slice(0, 500) || 'unknown error';
   return !!await updateChatgptLink(forRequest(id), (link, now) =>
     link.state === 'claimed' && link.owner === owner ? { state: 'failed', requestId: id, error: why, updatedAt: now }
-      : link.state === 'creating' && link.owner === owner ? { state: 'uncertain', requestId: id, error: why, updatedAt: now } : null);
+      : link.state === 'creating' && link.owner === owner ? { state: 'uncertain', requestId: id, error: why, updatedAt: now } : null, slot, accountHash);
 }
 
 /** The person asks again after a failed or uncertain creation; uncertain may leave a second Project. */
-export async function retryProjectCreate(projectId: string): Promise<LocalProject | null> {
+export async function retryProjectCreate(projectId: string, slot: ChatSlot = 1): Promise<LocalProject | null> {
   z.string().uuid().parse(projectId);
+  const account = slot === 1 ? null : await chatgptAccountForSlot(slot);
+  if (slot !== 1 && !account) return null;
   return updateChatgptLink((_link, project) => project.id === projectId, (link, now) =>
-    link.state === 'failed' || link.state === 'uncertain' ? { state: 'requested', requestId: randomUUID(), updatedAt: now } : null);
+    link.state === 'failed' || link.state === 'uncertain' ? { state: 'requested', requestId: randomUUID(), updatedAt: now } : null,
+    slot, account?.accountHash);
 }
 
 /**
@@ -770,7 +849,7 @@ export async function retryProjectCreate(projectId: string): Promise<LocalProjec
  * (measured 2026-10-10: a deleted Project's page redirects there). The link becomes `failed`, so the
  * chat waiting for it says so and Retry creates a new Project; nothing is recreated on its own.
  */
-export async function markProjectGone(projectId: string, chatgptId: string): Promise<boolean> {
+export async function markProjectGone(projectId: string, chatgptId: string, slot: ChatSlot = 1, accountHash?: string): Promise<boolean> {
   return !!await updateChatgptLink((link, project) => project.id === projectId && link.state === 'linked' && link.id === chatgptId,
-    (_link, now) => ({ state: 'failed', requestId: randomUUID(), error: 'ChatGPT no longer opens this Project', updatedAt: now }));
+    (_link, now) => ({ state: 'failed', requestId: randomUUID(), error: 'ChatGPT no longer opens this Project', updatedAt: now }), slot, accountHash);
 }

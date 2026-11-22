@@ -31,10 +31,14 @@ export interface WhatsAppDuplexDeps {
   /** Whitelisted E.164 numbers (digits only); empty disables inbound completely. */
   allowed(): Promise<string[]>;
   sessions(): Promise<DuplexSession[]>;
+  /** CEO-bound COO identity; the display name/title is never used as a lookup. */
+  coordinatorSession?(): Promise<DuplexSession | null>;
   active(): Promise<string | null>;
   sendText(number: string, text: string): Promise<void>;
   send(sessionId: string, text: string): Promise<{ id: string; state: string }>;
   approvals(): DuplexApproval[];
+  /** Bulk approval always reaches the existing native CEO confirmation owner. */
+  approveSafeBatch?(sessionId: string, sender: string): Promise<{ approved: number; excluded: number } | null>;
   /** Page observation only; never proof of an actual host grant. */
   approvalStatus?(conversationId: string, cardId: string): 'pending' | 'clicked' | 'dismissed' | 'allowed' | 'waiting-second-step' | 'needs-ceo' | 'not_confirmed' | 'card_changed' | 'unavailable' | 'already_pressed' | 'expired' | 'revoked' | null;
   answer(conversationId: string, cardId: string, choice: 'allow' | 'deny'): { ok: true } | { ok: false; error: string };
@@ -248,11 +252,48 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
         // A slash names a command outright; without one, only an exact command shape does.
         const normalized = command?.startsWith('/') || slashlessCommand(word, arg) ? '/' + word : '';
         if (['/menu', '/ajuda', '/help', '/start'].includes(normalized)) {
-          await respond(sender, 'Chat Marks · WhatsApp\n/chats — listar conversas\n/ativo — mostrar conversa selecionada\n/usar 1 — selecionar conversa\n/usar ativo — seguir chat ativo no computador\n/estado — consultar confirmação de entrega\n/aprovacoes — solicitações pendentes\n/aprovar 1 ou /negar 1 — decisão para cartão exato\naprovar CÓDIGO ou negar CÓDIGO — responde o cartão do aviso (10 min)\nA barra é opcional nos comandos.\nEnvie uma mensagem normal para conversar.');
+          await respond(sender, 'Chat Marks · WhatsApp\n/chats — listar conversas\n/ativo — mostrar conversa selecionada\n/usar 1 — selecionar conversa\n/usar ativo — seguir chat ativo no computador\n/estado — consultar confirmação de entrega\n/aprovacoes — solicitações pendentes\n/aprovar 1 ou /negar 1 — decisão para cartão exato\n/aprovar todos — solicita aprovação segura da sessão (confirmação nativa no computador)\n/msg coo-ext <instrução> — falar com o COO vinculado pelo CEO\naprovar CÓDIGO ou negar CÓDIGO — responde o cartão do aviso (10 min)\nA barra é opcional nos comandos.\nEnvie uma mensagem normal para conversar.');
           return;
         }
         if (normalized === '/chats') {
           await respond(sender, sessions.length ? 'Conversas:\n' + sessions.map((session, index) => `${index + 1}. ${clip(session.title, 90)}`).join('\n') + '\nUse /usar NUMERO.' : 'Nenhuma conversa ChatGPT disponível.');
+          return;
+        }
+        if (normalized === '/msg') {
+          const match = /^coo-ext\s+([\s\S]+)$/iu.exec(arg);
+          if (!match || !deps.coordinatorSession) {
+            await respond(sender, 'Use /msg coo-ext <instrução>. O encaminhamento exige um COO vinculado pelo CEO.');
+            return;
+          }
+          const coordinator = await deps.coordinatorSession();
+          if (!coordinator?.conversationId || !sessions.some(session => session.id === coordinator.id)) {
+            await respond(sender, 'Não há um chat de COO confirmado e disponível. Nada foi encaminhado.');
+            return;
+          }
+          if (match[1]!.length > 4000) { await respond(sender, 'Instrução longa demais para o canal (máximo 4000 caracteres).'); return; }
+          const existing = state.pending[sender];
+          if (existing && Date.now() - existing.at < PENDING_MS) {
+            await respond(sender, 'Você já possui uma mensagem aguardando confirmação ou resposta. Aguarde antes de enviar outra.');
+            return;
+          }
+          if (existing) { delete state.pending[sender]; await commit(state); }
+          const before = await deps.latest(coordinator.id).catch(() => null);
+          if (!await authorized(sender)) return;
+          const [currentCoordinator, currentSessions] = await Promise.all([
+            deps.coordinatorSession(), available()
+          ]);
+          if (!currentCoordinator || currentCoordinator.id !== coordinator.id ||
+              currentCoordinator.conversationId !== coordinator.conversationId ||
+              !currentSessions.some(session => session.id === coordinator.id &&
+                session.conversationId === coordinator.conversationId)) {
+            await respond(sender, 'O vínculo do COO mudou antes do envio. Nada foi encaminhado; tente novamente.');
+            return;
+          }
+          if (!await authorized(sender)) return;
+          const entry = await deps.send(coordinator.id, match[1]!.trim());
+          state.pending[sender] = { sessionId: coordinator.id, before: before?.id ?? null, queuedId: entry.id, at: Date.now() };
+          await commit(state);
+          await respond(sender, `Instrução enfileirada para o COO confirmado pelo CEO (${entry.state}). A resposta será enviada aqui quando o app confirmar a entrega e a conclusão.`);
           return;
         }
         if (normalized === '/usar') {
@@ -340,6 +381,15 @@ export function createWhatsAppDuplex(deps: WhatsAppDuplexDeps): {
           rememberCards(state, sender, selected, cards);
           await commit(state);
           await respond(sender, cards.length ? displayCards(selected, cards) : 'Nenhuma aprovação pendente no chat selecionado.');
+          return;
+        }
+        if (normalized === '/aprovar' && commandWord(arg) === 'todos') {
+          if (!selected) { await respond(sender, 'Selecione um chat antes: /chats'); return; }
+          if (!deps.approveSafeBatch) { await respond(sender, 'A aprovação em lote não está disponível neste app. Nada foi decidido.'); return; }
+          const result = await deps.approveSafeBatch(selected.id, sender);
+          await respond(sender, result
+            ? `${result.approved} decisão(ões) de aprovação segura registrada(s) pelo app após confirmação nativa no computador; o ChatGPT ainda precisa confirmar cada solicitação. ${result.excluded} mudou ou deixou de ser elegível.`
+            : 'A aprovação em lote foi cancelada, recusada ou não havia cartões elegíveis. Nada foi decidido.');
           return;
         }
         if (normalized === '/aprovar' || normalized === '/negar') {

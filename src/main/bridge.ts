@@ -38,7 +38,7 @@ import { callHoldOpen, holdCalls } from './rotation-hold.js';
 import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh } from './plugin-refresh.js';
 import { attachBrowserWake, wakeActivityWork, wakeBrowserWork } from './browser-wake.js';
 import { noteRouteExistingChatSend, tunnelRouteSettling } from './tunnel/route-settle.js';
-import { noteChatgptProjects } from './chatgpt-project-catalog.js';
+import { chatgptAccountForSlot, slotMigrationProofForSlot, noteChatgptProjects } from './chatgpt-project-catalog.js';
 import { appDraftFingerprints, loadAppDraftFingerprints, noteHandoutTyped, rememberHandout } from './app-draft-fingerprints.js';
 import { armProjectCreate, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, markProjectGone, pendingProjectCreates } from './projects.js';
 import { wakeBrowserUrl } from './browser-startup.js';
@@ -320,6 +320,9 @@ import {
   openAccountMigrationNow,
   openLocalBriefContinuationNow,
   adoptLocalBriefForOpenTicketNow,
+  completeSlotMigrationProject,
+  slotMigrationsWaitingForProject,
+  type SlotMigrationBinding,
   savedSummaryUsable,
   releaseContinuationDestinationSendNow,
   failResumeOpeningNow,
@@ -539,7 +542,7 @@ type CommandSpec =
    * move happened. Keyed by session, because compacting the same chat twice is one job whose
    * brief got newer — not two fresh chats, which is what keying on the handoff produced.
    */
-  | { type: 'resume'; sessionId: string; token: string; sourceBrowserId?: string }
+  | { type: 'resume'; sessionId: string; token: string; sourceBrowserId?: string; targetSlot?: ChatSlot }
   | { type: 'stop'; sessionId: string; conversationId: string; turnId: string; userMessageId?: string;
     /** Asked for a turn the page holds after the app stopped counting it as work (`heldTurnId`). */
     held?: true;
@@ -3878,6 +3881,46 @@ export async function openLocalBriefResume(sessionId: string, from: string, brie
   changed();
   return opened.token;
 }
+/** Opens a durable app-written resume in an explicitly CEO-selected destination slot. */
+export async function openSlotMigrationResume(
+  sessionId: string, from: string, brief: string, project: string | null,
+  targetSlot: ChatSlot, migration: SlotMigrationBinding
+): Promise<{ token: string; queued: boolean } | null> {
+  const opened = await openLocalBriefContinuationNow(sessionId, from, brief, project, targetSlot, migration);
+  if (!opened) return null;
+  if (!migration.projectReady) {
+    changed();
+    return { token: opened.token, queued: false };
+  }
+  const command = queueResumeCommand(sessionId, opened.token, null, targetSlot);
+  if (!command) {
+    await abortContinuationNow(opened.token, 'the destination slot or its browser binding changed before resume delivery');
+    return null;
+  }
+  await deliver();
+  changed();
+  return { token: opened.token, queued: true };
+}
+/** Release migrations whose exact target Project was already linked or just acknowledged. */
+export async function resumeSlotMigrationsForProject(
+  slot: import('../shared/slots.js').ChatSlot, localProjectId: string, projectId: string
+): Promise<number> {
+  const proof = await slotMigrationProofForSlot(slot);
+  if (!proof) return 0;
+  const waiting = slotMigrationsWaitingForProject(slot, localProjectId, proof.accountHash);
+  let released = 0;
+  for (const ticket of waiting) {
+    const current = await slotMigrationProofForSlot(slot);
+    if (!current || current.accountHash !== proof.accountHash || current.bindingEpoch !== proof.bindingEpoch ||
+        ticket.targetSlot !== slot || !ticket.slotMigration || ticket.slotMigration.target.bindingEpoch !== current.bindingEpoch)
+      continue;
+    if (!await completeSlotMigrationProject(ticket.token, projectId, current.accountHash)) continue;
+    if (!queueResumeCommand(ticket.sessionId, ticket.token, null, slot)) continue;
+    released++;
+  }
+  if (released) await deliver();
+  return released;
+}
 /** A Compact & Resume still waiting for the model's brief takes the app's own brief instead. */
 export async function adoptLocalBriefResume(sessionId: string, token: string, brief: string): Promise<boolean> {
   const adopted = await adoptLocalBriefForOpenTicketNow(sessionId, token, brief);
@@ -4388,7 +4431,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     if (!Array.isArray(body?.['projects']) || body['projects'].length > 400) return json(res, 400, { error: 'bad_request' }, origin);
-    const changed = await noteChatgptProjects(body['projects'] as Array<{ id: unknown; name: unknown }>, Date.now(), body['workspace']);
+    const browserId = browserOf(req);
+    const slot = slotRoutingReady() ? observedSlotForTabPolicy(browserId) : 1;
+    if (!slot || !browserAllowedInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    const changed = await noteChatgptProjects(body['projects'] as Array<{ id: unknown; name: unknown }>, Date.now(), body['workspace'], slot, browserId);
     return json(res, 200, { ok: true, changed }, origin);
   }
   if (route === '/models' && req.method === 'POST') {
@@ -4424,24 +4470,43 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   if (route === '/project-create' && req.method === 'POST') {
     const raw = await readBody(req);
     const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-    if (body.action === 'pending') return json(res, 200, { requests: await pendingProjectCreates() }, origin);
+    const browserId = browserOf(req);
+    const slot = slotRoutingReady() ? observedSlotForTabPolicy(browserId) : 1;
+    if (!slot || !browserAllowedInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    const accountProof = await chatgptAccountForSlot(slot);
+    if (slot !== 1 && !accountProof) return json(res, 409, { error: 'slot_account_unverified' }, origin);
+    const accountHash = accountProof?.accountHash;
+    if (body.slot !== undefined && body.slot !== slot) return json(res, 409, { error: 'wrong_slot' }, origin);
+    if (body.action === 'pending') return json(res, 200, { requests: await pendingProjectCreates(slot) }, origin);
     // A new chat's tab for a linked Project landed on ChatGPT's home: that Project is gone.
     if (body.action === 'gone') {
       const entry = typeof body.inputId === 'string' ? (await listInputs()).find(row => row.id === body.inputId) : undefined;
-      const ok = !!entry?.projectId && typeof body.chatgptId === 'string' && await markProjectGone(entry.projectId, body.chatgptId);
+      const ownerSlot = entry?.sessionId ? await owningSlot(entry.sessionId) : null;
+      const ok = !!entry?.projectId && ownerSlot === slot && typeof body.chatgptId === 'string' &&
+        await markProjectGone(entry.projectId, body.chatgptId, slot, accountHash);
       if (ok) logWarn('bridge: ChatGPT no longer opens a linked native Project; its project shows Retry');
       return json(res, ok ? 200 : 409, { ok }, origin);
     }
     if (typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(body.id) ||
         typeof body.client !== 'string' || !body.client || body.client.length > 64) return json(res, 400, { error: 'invalid_request' }, origin);
     const client = body.client;
+    const requestBefore = body.action === 'done'
+      ? (await pendingProjectCreates(slot))?.find(row => row.id === body.id) ?? null : null;
     let ok = false;
-    if (body.action === 'claim') ok = await claimProjectCreate(body.id, client);
-    else if (body.action === 'arm') ok = await armProjectCreate(body.id, client);
-    else if (body.action === 'done' && typeof body.chatgptId === 'string') ok = await completeProjectCreate(body.id, client, body.chatgptId);
-    else if (body.action === 'fail' && typeof body.error === 'string') ok = await failProjectCreate(body.id, client, body.error.slice(0, 500));
+    if (body.action === 'claim') ok = await claimProjectCreate(body.id, client, slot, accountHash);
+    else if (body.action === 'arm') ok = await armProjectCreate(body.id, client, slot, accountHash);
+    else if (body.action === 'done' && typeof body.chatgptId === 'string') ok = await completeProjectCreate(body.id, client, body.chatgptId, slot, accountHash);
+    else if (body.action === 'fail' && typeof body.error === 'string') ok = await failProjectCreate(body.id, client, body.error.slice(0, 500), slot, accountHash);
     if (ok) {
-      if (body.action === 'done') logInfo(`bridge: created the native ChatGPT Project for a new CoS project`);
+      if (body.action === 'done') {
+        logInfo(`bridge: created the native ChatGPT Project for slot ${slot}`);
+        const currentProof = await chatgptAccountForSlot(slot);
+        const requestMatches = !!requestBefore && requestBefore.slot === slot &&
+          (slot === 1 ? requestBefore.accountHash === null : requestBefore.accountHash === accountHash);
+        if (typeof body.chatgptId === 'string' && requestBefore && requestMatches && currentProof &&
+            (slot === 1 || currentProof.accountHash === accountHash))
+          await resumeSlotMigrationsForProject(slot, requestBefore.projectId, body.chatgptId);
+      }
       if (body.action === 'fail') logWarn(`bridge: native ChatGPT Project creation failed — ${String(body.error).slice(0, 200)}`);
       changed();
     }
@@ -4626,7 +4691,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
           [surface, apps.map(({ appId, linkId, name }) => ({ appId, linkId, name }))])),
         pluginRefreshRequests: otherBrowser ? [] : (await authorizedPluginRefreshPublications(getConfig().ui.autoRefreshPlugins === true)).map(({ surface, schemaId, connectorName }) => ({ surface, schemaId, connectorName })),
         browserPreferenceRequest: pendingBrowserPreferenceRequest(),
-        projectCreateRequests: otherBrowser || slotRoutingReady() ? [] : await pendingProjectCreates(),
+        projectCreateRequests: !takesWork || !observedSlotForTabPolicy(browser)
+          ? [] : await pendingProjectCreates(observedSlotForTabPolicy(browser)!),
         inputOpeningIds: ownedInputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
         // The ones being sent right now (handed to a browser), not those that only wait in the queue:
         // only these hold the extension's self-update (a blocked chat can keep a queued one for hours).
@@ -9375,12 +9441,14 @@ function retryUnclaimedBrowserInputs(): Promise<void> {
         return !!session && session.conversationId === row.conversationId && latest?.state === 'queued' &&
           latest.pickupRetryCount === 1 && latest.sendAuthorizedAt === undefined && latest.deliveredAt === undefined;
       };
-      try {
-        await wakeBrowserUrl(`https://chatgpt.com/c/${encodeURIComponent(row.conversationId)}`, false,
-          getConfig().ui.backgroundChats === true, { current: stillOwned });
-      } catch (error) {
+      // Opening a tab can wait on extension/browser state. Keep that wait outside
+      // the sweep's single-flight lock so one wedged wake cannot suppress every
+      // later maintenance pass (the durable row and same-row retry limit are the
+      // authority; this wake is only a best-effort nudge).
+      void wakeBrowserUrl(`https://chatgpt.com/c/${encodeURIComponent(row.conversationId)}`, false,
+        getConfig().ui.backgroundChats === true, { current: stillOwned }).catch(error => {
         logWarn(`recovered browser input ${row.id} remains queued because its chat could not be opened: ${error instanceof Error ? error.message : String(error)}`);
-      }
+      });
     }
   })();
   unclaimedInputSweep = pass;
@@ -10543,13 +10611,19 @@ export function queueResume(sessionId: string, token: string): BridgeCommand | n
   if (entry?.openingRetryAt !== null && entry?.openingRetryAt !== undefined &&
       entry.openingRetryAt > Date.now()) return null;
   const command = queueResumeCommand(sessionId, token);
+  if (!command) return null;
   void deliver();
   return describe(command, null);
 }
 
 /** Source-page browser affinity survives all pre-Send retries in this process. */
 const resumeSourceBrowserByToken = new Map<string, string>();
-function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: string | null = null): Command {
+function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: string | null = null, targetSlot?: ChatSlot): Command | null {
+  const continuation = continuationByToken(token);
+  const migration = continuation?.slotMigration;
+  const resolvedTarget = targetSlot ?? continuation?.targetSlot ?? undefined;
+  if (migration && (!migration.projectReady || !resolvedTarget || resolvedTarget !== migration.target.slot)) return null;
+  if (resolvedTarget && (![1, 2, 3].includes(resolvedTarget) || (continuation?.targetSlot && continuation.targetSlot !== resolvedTarget))) return null;
   rememberToken(sessionId, token);
   if (sourceBrowserId) {
     resumeSourceBrowserByToken.set(token, sourceBrowserId);
@@ -10561,7 +10635,7 @@ function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: s
   const existing = commands.find(command => command.spec.type === 'resume' && command.spec.token === token);
   const pinned = resumeSourceBrowserByToken.get(token) ??
     (existing?.spec.type === 'resume' ? existing.spec.sourceBrowserId : undefined);
-  const command = queue({ type: 'resume', sessionId, token, ...(pinned ? { sourceBrowserId: pinned } : {}) });
+  const command = queue({ type: 'resume', sessionId, token, ...(pinned ? { sourceBrowserId: pinned } : {}), ...(resolvedTarget ? { targetSlot: resolvedTarget } : {}) });
   changed();
   return command;
 }
@@ -10631,7 +10705,17 @@ export function observedExternalSlotConnection(slot: ChatSlot): import('../share
 
 async function commandOwnerSlot(command: Command): Promise<ChatSlot | null> {
   if (!slotRoutingReady()) return 1; // Legacy commands need no new owner lookup.
-  if (command.spec.type === 'resume' || command.spec.type === 'stop')
+  if (command.spec.type === 'resume') {
+    const continuation = continuationByToken(command.spec.token);
+    if (continuation?.slotMigration && (!continuation.slotMigration.projectReady ||
+        command.spec.targetSlot !== continuation.slotMigration.target.slot)) return null;
+    if (command.spec.targetSlot !== undefined) {
+      if (continuation?.targetSlot !== command.spec.targetSlot) return null;
+      return command.spec.targetSlot;
+    }
+    return owningSlot(command.spec.sessionId);
+  }
+  if (command.spec.type === 'stop')
     return owningSlot(command.spec.sessionId);
   const home = command.spec.type === 'worker'
     ? primeConversation(command.spec.runId)
@@ -17037,7 +17121,11 @@ function restoredCommandSpec(version: number, raw: Partial<CommandSpec>): Comman
     const resume = raw as Extract<CommandSpec, { type: 'resume' }>;
     const continuation = continuationByToken(resume.token);
     if (!continuation || continuation.sessionId !== resume.sessionId || continuation.state === 'aborted') return null;
+    if (resume.targetSlot !== undefined && ![1, 2, 3].includes(resume.targetSlot)) return null;
+    if (continuation.slotMigration && (!continuation.slotMigration.projectReady ||
+        resume.targetSlot !== continuation.slotMigration.target.slot)) return null;
     return { type: 'resume', sessionId: resume.sessionId, token: resume.token,
+      ...(resume.targetSlot === 1 || resume.targetSlot === 2 || resume.targetSlot === 3 ? { targetSlot: resume.targetSlot } : {}),
       ...(typeof resume.sourceBrowserId === 'string' && /^[a-z0-9]{16,64}$/.test(resume.sourceBrowserId)
         ? { sourceBrowserId: resume.sourceBrowserId } : {}) };
   }

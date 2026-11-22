@@ -152,8 +152,8 @@ import { applySettings, connect, disconnect, getSlotConnectionState, getStatus, 
 import { effectiveCapabilities, getConfig, updateConfig, MAX_MCP_INSTRUCTIONS_CHARS, browserBridgePortSchema, settingsRecovered } from './config.js';
 import { currentMarksSystemPrompt } from './marks-system-prompt.js';
 import { UI_LANGUAGES } from '../shared/ui-language.js';
-import { CHATGPT_PROJECT_ID, PROJECT_COLORS } from '../shared/projects.js';
-import { chatgptProjectChoices } from './chatgpt-project-catalog.js';
+import { CHATGPT_PROJECT_ID, PROJECT_COLORS, chatgptProjectLink } from '../shared/projects.js';
+import { chatgptProjectChoices, slotMigrationProofForSlot } from './chatgpt-project-catalog.js';
 import { bridgePortSelection } from './bridge-ports.js';
 import { clearAllGoalSwitches, draftTaskPlan, listGoalModels, MODEL_PAGE_SIZE, retireGoalDrafts, goalBackendFor, goalSwitchFor, setGoalSwitchNow, setGoalReplyActiveNow, setGoalObjectiveNow } from './goal.js';
 import { forgetExposedSurface } from './mcp/server.js';
@@ -175,7 +175,7 @@ import type { WorkerWorktreeCleanupOffer } from '../shared/session.js';
 import { unifiedExecManager } from './codex/manager.js';
 import { inFlightToolCalls } from './mcp/call-context.js';
 import { RESERVED_ROOT_NAMES, uniqueRootName, validateNewRoot, SandboxError, resolvePath } from './sandbox.js';
-import { addProject, addRemoteProject, createChatgptProjectFor, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, removeProject, renameProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, relatedFolderViews, setRelatedFolders } from './projects.js';
+import { addProject, addRemoteProject, createChatgptProjectFor, ensureChatgptProjectForSession, chatgptProjectLinkForSession, linkChatgptProject, unlinkChatgptProject, expireArmedProjectCreates, getSessionProject, listProjects, localProjectPath, moveChatWithGroup, onProjectLinkChange, projectWorkspace, removeProject, renameProject, retryProjectCreate, setProjectColor, setProjectSecretsShieldOff, relatedFolderViews, setRelatedFolders } from './projects.js';
 import { createProjectEntry, listProjectDirectory, previewProjectFile, projectFileTarget, renameProjectEntry, revalidateProjectFileTarget, saveProjectTextFile, serverFileSnapshot } from './project-files.js';
 import { ProjectFileWatchSet } from './project-file-watcher.js';
 import { ProjectGitWatchSet, readProjectGitDiff, readProjectGitSnapshot } from './project-git.js';
@@ -208,6 +208,8 @@ import {
   onBridgeChange,
   startBridge,
   stopBridge,
+  openSlotMigrationResume,
+  resumeSlotMigrationsForProject,
   sweepStaleSwarm,
   unpair,
   followChatInBackground,
@@ -283,6 +285,8 @@ import { additionalSlotBrowserRunning, loadCosBrowser, loadedCosBrowser, openAdd
   openConfirmedSlotBrowser, syncCosBrowser } from './cos-browser/selection.js';
 import { historyTelemetrySnapshot } from './history-telemetry.js';
 import { snapshotContinuations } from './session/continuation.js';
+import { durableRecoveryBrief } from './session/handoff.js';
+import type { SlotMigrationBinding } from './session/continuation.js';
 import { onConnectorProofChange } from './connector-proof.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
 import { openInPreferredBrowser } from './browser.js';
@@ -1590,7 +1594,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         return { ok: false, error: 'Cancelled' };
     }
     const current = await getSession(source.id);
-    if (!current || current.slot !== source.slot || current.conversationId !== source.conversationId ||
+    if (!current || current.slot !== source.slot || current.projectId !== source.projectId || current.conversationId !== source.conversationId ||
         current.activeTurnId || current.origin?.kind === 'worker' || current.origin?.kind === 'helper')
       return { ok: false, error: 'Session changed before the chat could move' };
     if (await hasUnsentInput()) return { ok: false, error: 'Pending messages prevent moving this chat' };
@@ -1600,9 +1604,56 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // The UI and permission authority must still own the move after its async
     // outbox check and while the session-store operation waits in its queue.
     requireMarkspanelAccess();
-    await moveSessionToSlot(source.id, from, target, source.conversationId, requireMarkspanelAccess);
+    if (snapshotContinuations().entries.some(entry => entry.sessionId === source.id &&
+        !['committed', 'aborted'].includes(entry.state)))
+      return { ok: false, error: 'Another resume or migration already owns this session' };
+    if (!source.conversationId) {
+      await moveSessionToSlot(source.id, from, target, source.conversationId, requireMarkspanelAccess);
+      push('session:changed');
+      return { ok: true, data: { moved: true, slot: target } };
+    }
+
+    // A linked provider conversation belongs to its signed-in account. Moving slots therefore
+    // creates a new provider chat through the durable resume transaction; never rebind the old id.
+    const [sourceProof, targetProof] = await Promise.all([
+      slotMigrationProofForSlot(from), slotMigrationProofForSlot(target)
+    ]);
+    if (!sourceProof || !targetProof || sourceProof.slot !== from || targetProof.slot !== target)
+      return { ok: false, error: 'The source or destination browser account is not currently verified' };
+    let localProjectId = source.projectId ?? null;
+    let nativeProjectId: string | null = null;
+    let projectReady = !localProjectId;
+    if (localProjectId) {
+      const project = await ensureChatgptProjectForSession(source.id, target);
+      if (project.state === 'none' || project.localProjectId !== localProjectId)
+        return { ok: false, error: 'The local project could not be prepared in the destination slot' };
+      if (project.state === 'linked') {
+        nativeProjectId = project.projectId;
+        projectReady = true;
+      }
+    }
+    const binding: SlotMigrationBinding = {
+      id: randomUUID(), source: sourceProof, target: targetProof, localProjectId, projectReady
+    };
+    const brief = await durableRecoveryBrief(source.id, {
+      heading: 'Continue this Chat Marks session after an account-slot migration.',
+      extra: `The CEO moved this work from browser slot ${from} to slot ${target}. This is a different ChatGPT account boundary: continue from this durable history and the latest unfinished user request; do not restart completed work or assume the old conversation exists in this account. Keep work in the destination native Project when one is specified.`,
+      files: true, scale: 0.45
+    });
+    const opened = await openSlotMigrationResume(source.id, source.conversationId, brief,
+      nativeProjectId, target, binding);
+    if (!opened) return { ok: false, error: 'The durable slot migration could not be opened; the original chat remains in its slot' };
+
+    // Project creation may have completed between the initial lookup and durable ticket creation.
+    // Reconcile the exact target link now so its ACK cannot be lost in that race.
+    if (!projectReady && localProjectId) {
+      const link = await chatgptProjectLinkForSession(source.id, target);
+      if (link?.link?.state === 'linked')
+        await resumeSlotMigrationsForProject(target, localProjectId, link.link.id);
+      else wakeBrowserWork();
+    }
     push('session:changed');
-    return { ok: true, data: { moved: true, slot: target } };
+    return { ok: true, data: { moved: true, slot: target, migration: true, waitingForProject: !projectReady } };
   });
   // No renderer-facing AppApi method. An isolated-preload isTrusted click is
   // followed by native CEO consent; both the exact token and WAL are rechecked.
@@ -3001,9 +3052,25 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     if (project.chatgpt?.state === 'requested') wakeBrowserWork();
     return project;
   });
+  const projectActionSlot = async (projectId: string, sessionId?: string): Promise<ChatSlot> => {
+    if (!sessionId) return 1;
+    const session = await getSessionOrNullIfMissing(sessionId);
+    if (!session || session.projectId !== projectId) throw new Error('Select a chat belonging to this local project first.');
+    const slot = await owningSlot(sessionId);
+    if (slot === null) throw new Error('The selected chat slot is not verified.');
+    return slot;
+  };
+  const selectedSessionSlot = async (sessionId?: string): Promise<ChatSlot> => {
+    if (!sessionId) return 1;
+    if (!await getSessionOrNullIfMissing(sessionId)) throw new Error('The selected chat no longer exists.');
+    const slot = await owningSlot(sessionId);
+    if (slot === null) throw new Error('The selected chat slot is not verified.');
+    return slot;
+  };
   handle('projects:chatgpt-retry', async payload => {
-    const { id } = z.object({ id: z.string().uuid() }).strict().parse(payload);
-    const project = await retryProjectCreate(id);
+    const { id, sessionId } = z.object({ id: z.string().uuid(), sessionId: z.string().min(8).max(64).optional() }).strict().parse(payload);
+    const slot = await projectActionSlot(id, sessionId);
+    const project = await retryProjectCreate(id, slot);
     if (project) wakeBrowserWork();
     push('session:changed');
     return project;
@@ -3052,24 +3119,28 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return removed;
   });
   // Linking a project to a ChatGPT Project the account already has (#1756).
-  handle('projects:chatgpt-choices', async () => chatgptProjectChoices());
+  handle('projects:chatgpt-choices', async payload => {
+    const { sessionId } = z.object({ sessionId: z.string().min(8).max(64).optional() }).strict().parse(payload ?? {});
+    return chatgptProjectChoices(Date.now(), await selectedSessionSlot(sessionId));
+  });
   handle('projects:chatgpt-link', async payload => {
-    const { id, chatgptId } = z.object({ id: z.string().uuid(), chatgptId: z.string().regex(CHATGPT_PROJECT_ID) }).strict().parse(payload);
-    const project = await linkChatgptProject(id, chatgptId);
+    const { id, chatgptId, sessionId } = z.object({ id: z.string().uuid(), chatgptId: z.string().regex(CHATGPT_PROJECT_ID), sessionId: z.string().min(8).max(64).optional() }).strict().parse(payload);
+    const project = await linkChatgptProject(id, chatgptId, await projectActionSlot(id, sessionId));
     push('session:changed');
     return project;
   });
   handle('projects:chatgpt-create', async payload => {
-    const { id, replace } = z.object({ id: z.string().uuid(), replace: z.boolean().optional() }).strict().parse(payload);
-    const project = await createChatgptProjectFor(id, { replace: replace === true });
-    if (project.chatgpt?.state === 'requested') wakeBrowserWork();
+    const { id, replace, sessionId } = z.object({ id: z.string().uuid(), replace: z.boolean().optional(), sessionId: z.string().min(8).max(64).optional() }).strict().parse(payload);
+    const slot = await projectActionSlot(id, sessionId);
+    const project = await createChatgptProjectFor(id, { replace: replace === true, slot });
+    if (chatgptProjectLink(project, slot)?.state === 'requested') wakeBrowserWork();
     push('session:changed');
     return project;
   });
   // Unlinking leaves the ChatGPT Project and its chats in ChatGPT; the project's new chats start outside it.
   handle('projects:chatgpt-unlink', async payload => {
-    const { id } = z.object({ id: z.string().uuid() }).strict().parse(payload);
-    const project = await unlinkChatgptProject(id);
+    const { id, sessionId } = z.object({ id: z.string().uuid(), sessionId: z.string().min(8).max(64).optional() }).strict().parse(payload);
+    const project = await unlinkChatgptProject(id, await projectActionSlot(id, sessionId));
     push('session:changed');
     return project;
   });

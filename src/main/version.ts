@@ -12,7 +12,7 @@
  * extension does nothing" into a diagnosable mismatch.
  */
 
-export const APP_VERSION = '2.1.54.28';
+export const APP_VERSION = '2.1.54.29';
 
 /** Injected by the build (`electron.vite.config.ts`); absent in tests and in a build with no Git checkout. */
 declare const __BUILD_COMMIT__: string | undefined;

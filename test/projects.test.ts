@@ -7,10 +7,13 @@ import { bindBrowserInputProject, claimBrowserInput, enqueueInput, listInputs, p
 import { defaultConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests, writeDurableNow } from '../src/main/durable.js';
 import { createSession, getSession, initSessionStore, moveSessionProject, rebindSession, resetSessionStoreForTests, setSessionOrigin } from '../src/main/session/store.js';
-import { addProject, armProjectCreate, assignSessionProject, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, getSessionProject, inheritSessionProject, listProjects, markProjectGone, moveChatToProject, moveChatWithGroup, pendingProjectCreates, PROJECT_CREATE_ARMED_MS, PROJECT_CREATE_CLAIM_MS, projectWorkspace, removeProject, retryProjectCreate, sessionSecretsShieldOff, setProjectColor, setProjectSecretsShieldOff } from '../src/main/projects.js';
+import { addProject, armProjectCreate, assignSessionProject, bindChatToLinkedProject, chatgptProjectLinkForSession, claimProjectCreate, completeProjectCreate, createChatgptProjectFor, failProjectCreate, getProject, getSessionProject, inheritSessionProject, linkChatgptProject, listProjects, markProjectGone, moveChatToProject, moveChatWithGroup, pendingProjectCreates, PROJECT_CREATE_ARMED_MS, PROJECT_CREATE_CLAIM_MS, projectWorkspace, removeProject, retryProjectCreate, sessionSecretsShieldOff, setProjectColor, setProjectSecretsShieldOff } from '../src/main/projects.js';
 import { validateNewRoot } from '../src/main/sandbox.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import { onLog } from '../src/main/logger.js';
+import { chatgptAccountForSlot, noteChatgptProjects } from '../src/main/chatgpt-project-catalog.js';
+import { installSlotRoutingBackend, resetSlotRoutingForTests } from '../src/main/slot-routing.js';
+import type { ChatSlot, SlotConfig, SlotConnection } from '../src/shared/slots.js';
 
 let directory: string, approved: string;
 beforeEach(async () => {
@@ -25,7 +28,7 @@ beforeEach(async () => {
   initConfigPath(directory); initDurableStore(directory); initSessionStore(directory);
   await saveConfig({ ...defaultConfig(), roots: [{ name: 'work', path: approved }] });
 });
-afterEach(async () => { resetSessionStoreForTests(); resetDurableForTests(); await fs.rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { resetSlotRoutingForTests(); resetSessionStoreForTests(); resetDurableForTests(); await fs.rm(directory, { recursive: true, force: true }); });
 
 it('persists one project per canonical directory and validates approved directories', async () => {
   const [one, again] = await Promise.all([addProject(path.join(approved, 'first')), addProject(path.join(approved, 'first'))]);
@@ -237,7 +240,8 @@ const nativeId = `g-p-${'a'.repeat(32)}`;
 it('requests a native ChatGPT Project only for a project created here, not for an existing or restored one', async () => {
   const project = await addProject(path.join(approved, 'first'));
   expect(project.chatgpt).toMatchObject({ state: 'requested' });
-  expect(await pendingProjectCreates()).toEqual([{ id: (project.chatgpt as { requestId: string }).requestId, projectId: project.id, name: 'first', state: 'requested' }]);
+  expect(await pendingProjectCreates()).toEqual([{ id: (project.chatgpt as { requestId: string }).requestId,
+    projectId: project.id, name: 'first', state: 'requested', slot: 1, accountHash: null }]);
   // An older catalog row has none, and restoring an ungrouped one does not invent one.
   const { chatgpt: _, ...legacy } = project;
   await removeProject(project.id);
@@ -259,6 +263,62 @@ it('links only the id the creating page reports after arming, and only from that
   expect(await completeProjectCreate(id, 'page-a', nativeId)).toBe(true);
   expect((await getProject(project.id))?.chatgpt).toMatchObject({ state: 'linked', id: nativeId });
   expect(await pendingProjectCreates()).toEqual([]);
+});
+
+it('keeps native Project links, offers, and create ACKs isolated to the proved slot', async () => {
+  const configs: Partial<Record<ChatSlot, SlotConfig>> = {
+    1: { slot: 1, label: 'Primary', browser: 'chrome', tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 3 },
+    2: { slot: 2, enabled: true, label: 'Second', browser: 'chrome', profileId: randomUUID(), tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 3 }
+  };
+  const connections: Partial<Record<ChatSlot, SlotConnection>> = {
+    1: { slot: 1, state: 'connected', browserId: 'browser-one', seenAt: Date.now() },
+    2: { slot: 2, state: 'connected', browserId: 'browser-two', seenAt: Date.now() }
+  };
+  installSlotRoutingBackend({
+    getSlotConfig: slot => configs[slot] ?? null,
+    slotOfSession: async () => 1,
+    connection: slot => connections[slot] ?? { slot, state: 'disconnected', browserId: null, seenAt: null }
+  });
+  const oneId = `g-p-${'1'.repeat(32)}`, twoId = `g-p-${'2'.repeat(32)}`;
+  await noteChatgptProjects([{ id: oneId, name: 'Account one project' }], Date.now(), 'workspace-one', 1, 'browser-one');
+  await noteChatgptProjects([{ id: twoId, name: 'Account two project' }], Date.now(), 'workspace-two', 2, 'browser-two');
+  const project = await addProject(path.join(approved, 'first'), { chatgpt: 'later' });
+  await linkChatgptProject(project.id, oneId, 1);
+  const secondPending = await createChatgptProjectFor(project.id, { slot: 2 });
+  const secondReq = secondPending.chatgptSlots?.[2]?.link;
+  expect(secondReq).toMatchObject({ state: 'requested' });
+  const secondRequestId = (secondReq as { requestId: string }).requestId;
+  expect(await pendingProjectCreates(1)).toEqual([]);
+  expect(await pendingProjectCreates(2)).toMatchObject([{ id: secondRequestId, projectId: project.id, slot: 2 }]);
+  const accountHash = (await chatgptAccountForSlot(2))?.accountHash;
+  expect(accountHash).toMatch(/^[0-9a-f]{16}$/);
+  expect(await claimProjectCreate(secondRequestId, 'browser-two-page', 1)).toBe(false);
+  expect(await claimProjectCreate(secondRequestId, 'browser-two-page', 2, accountHash!)).toBe(true);
+  expect(await armProjectCreate(secondRequestId, 'browser-two-page', 1)).toBe(false);
+  expect(await armProjectCreate(secondRequestId, 'browser-two-page', 2, accountHash)).toBe(true);
+  expect(await completeProjectCreate(secondRequestId, 'browser-two-page', twoId, 1)).toBe(false);
+  expect(await completeProjectCreate(secondRequestId, 'browser-two-page', twoId, 2, accountHash)).toBe(true);
+  const session = await createSession({ title: 'Slot links' });
+  await assignSessionProject(session.id, project.id);
+  expect(await chatgptProjectLinkForSession(session.id, 1)).toMatchObject({ link: { state: 'linked', id: oneId } });
+  expect(await chatgptProjectLinkForSession(session.id, 2)).toMatchObject({ link: { state: 'linked', id: twoId } });
+  connections[2] = { slot: 2, state: 'connected', browserId: 'browser-one', seenAt: Date.now() };
+  expect(await pendingProjectCreates(2)).toEqual([]);
+});
+
+it('proves a personal slot from its live browser binding without waiting for a project-list refresh', async () => {
+  installSlotRoutingBackend({
+    getSlotConfig: slot => slot === 2 ? { slot: 2, enabled: true, label: 'Second', browser: 'chrome', profileId: randomUUID(), tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 3 } : null,
+    slotOfSession: async () => 2,
+    connection: slot => slot === 2
+      ? { slot: 2, state: 'connected', browserId: 'personal-slot-browser', seenAt: Date.now() }
+      : { slot, state: 'disconnected', browserId: null, seenAt: null }
+  });
+  // Personal ChatGPT accounts can have no `_account` workspace cookie or listed Projects.
+  // Slot custody is still proved by the live, uniquely bound browser connection.
+  const proof = await chatgptAccountForSlot(2);
+  expect(proof?.accountHash).toMatch(/^[0-9a-f]{16}$/);
+  expect(proof?.observedAt).toBeTypeOf('number');
 });
 
 it('fails plainly before the click, but leaves an armed creation uncertain and never retries it on its own', async () => {

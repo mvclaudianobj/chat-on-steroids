@@ -646,6 +646,14 @@ async function syncRemoteMirror(projectId: string, direction: 'pull' | 'push'): 
 
 const chatgptProjectPicker = createChatgptProjectPicker({
   api,
+  selectedSessionId: projectId => {
+    const selected = selectedId ? sessions.find(row => row.id === selectedId) : undefined;
+    return selected && (!projectId || selected.projectId === projectId) ? selected.id : undefined;
+  },
+  selectedSlot: projectId => {
+    const selected = selectedId ? sessions.find(row => row.id === selectedId && row.projectId === projectId) : undefined;
+    return selected?.slot ?? 1;
+  },
   anchor: id => rowMenuButton(`project:${id}`),
   onUpdated: updated => {
     ++sessionsLoadGeneration;
@@ -658,7 +666,8 @@ const chatgptProjectPicker = createChatgptProjectPicker({
 });
 
 async function unlinkChatgptProjectOf(id: string): Promise<void> {
-  const updated = await run(api.unlinkChatgptProject(id));
+  const selected = selectedId ? sessions.find(row => row.id === selectedId && row.projectId === id) : undefined;
+  const updated = await run(api.unlinkChatgptProject(id, selected?.id));
   if (!updated) return;
   ++sessionsLoadGeneration;
   projects = projects.map(row => row.id === updated.id ? updated : row);
@@ -671,7 +680,8 @@ async function retryChatgptProject(id: string): Promise<void> {
   if (retryingChatgptProject.has(id)) return;
   retryingChatgptProject.add(id);
   try {
-    const updated = await run(api.retryChatgptProject(id));
+    const selected = selectedId ? sessions.find(row => row.id === selectedId && row.projectId === id) : undefined;
+    const updated = await run(api.retryChatgptProject(id, selected?.id));
     if (!updated) return;
     ++sessionsLoadGeneration;
     projects = projects.map(row => row.id === id ? updated : row);

@@ -9,6 +9,13 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.29] — Migrate chats safely and let idle computers sleep
+
+- Moving a linked chat now opens a durable continuation in the CEO-selected destination slot. The saved-history brief explains the migration; an unlinked native project is created in that slot before the first resume is sent. The original session stays put until the destination confirms the new conversation.
+- Keep Awake is opt-in for new or missing settings. Existing saved choices remain unchanged; the OS hold is released when work finishes or expires, on authoritative-read errors, and at shutdown.
+- WhatsApp adds `/msg coo-ext` for the exact CEO-bound coordinator and `/aprovar todos` through the existing native CEO confirmation. Replies require app-confirmed delivery and completion.
+- Recovery of a proven pre-Send timeout retries the same outbox entry without waiting on a potentially stalled browser-open operation, so other recoveries continue.
+
 ## [2.1.54.28] — Restore automatic Debian update detection
 
 - Recognize the current `chat-marks` Debian package while retaining compatibility with the legacy `chat-on-steroids` package, so the updater can stage the release owned by the running executable.

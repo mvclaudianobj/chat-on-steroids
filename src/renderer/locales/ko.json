@@ -6815,5 +6815,20 @@
   "Your saved conversations appear as soon as the app opens.": "앱을 열면 저장된 대화가 바로 표시됩니다.",
   "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks 설치에서 Debian 자동 업데이트가 다시 작동합니다.",
   "Restore automatic Debian update detection": "Debian 자동 업데이트 감지 복구",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "업데이터가 설치된 chat-marks 패키지를 인식하며 이전 이름인 chat-on-steroids와의 호환성도 유지합니다."
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "업데이터가 설치된 chat-marks 패키지를 인식하며 이전 이름인 chat-on-steroids와의 호환성도 유지합니다.",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "채팅 마이그레이션을 시작했습니다. 대상 슬롯에서 이어서 진행이 확인될 때까지 원본은 기존 슬롯에 유지됩니다.",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "채팅 마이그레이션, 안전한 절전 제어, WhatsApp에서 코디네이터에게 직접 메시지 보내기.",
+  "Move chats between account slots": "계정 슬롯 간 채팅 이동",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "저장된 기록 요약을 사용해 대상 계정에서 이어갑니다. 필요한 경우 대상의 네이티브 프로젝트를 먼저 만듭니다.",
+  "Let the computer sleep when idle": "유휴 상태에서는 컴퓨터 절전 허용",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "계속 켜두기는 이제 선택 사항이며 작업 종료, 세션 만료 또는 앱 종료 시 유지 상태를 해제합니다.",
+  "Message your coordinator on WhatsApp": "WhatsApp으로 코디네이터에게 메시지 보내기",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "/msg coo-ext를 사용하세요. 앱이 전달과 완료를 확인하면 답장이 돌아옵니다. 일괄 승인은 계속 네이티브 확인이 필요합니다.",
+  "This browser account is not verified for the selected slot": "선택한 슬롯에서 이 브라우저 계정을 확인할 수 없습니다",
+  "The saved ChatGPT Project belongs to a different account in this slot": "저장된 ChatGPT 프로젝트가 이 슬롯의 다른 계정에 속합니다",
+  "The target slot account is not currently verified": "현재 대상 슬롯 계정을 확인할 수 없습니다",
+  "The target ChatGPT Project is already being created or cannot be linked": "대상 ChatGPT 프로젝트가 이미 생성 중이거나 연결할 수 없습니다",
+  "Select a chat belonging to this local project first.": "먼저 이 로컬 프로젝트에 속한 채팅을 선택하세요.",
+  "The selected chat slot is not verified.": "선택한 채팅의 슬롯을 확인할 수 없습니다.",
+  "The selected chat no longer exists.": "선택한 채팅이 더 이상 존재하지 않습니다."
 }

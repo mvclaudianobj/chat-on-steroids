@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { createKeepAwake, keepAwakeState } from '../src/main/keep-awake.js';
+import { createKeepAwake, disposeKeepAwake, installKeepAwake, keepAwakeState } from '../src/main/keep-awake.js';
 import type { SessionSummary } from '../src/shared/session.js';
 
 // Codex's "Prevent sleep while running": a computer that sleeps in the middle of a long run stops
@@ -48,6 +48,64 @@ it('holds the system awake only while work runs, and lets go when it is switched
   await awake.refresh();
   awake.dispose();
   expect(held.size).toBe(0);
+});
+
+it('releases the operating-system hold when the authoritative session read fails', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(NOW);
+  let fail = false;
+  const held = new Set<number>();
+  const blocker = { start: vi.fn(() => { held.add(1); return 1; }), stop: vi.fn((id: number) => { held.delete(id); }) };
+  const awake = createKeepAwake({
+    sessions: async () => { if (fail) throw new Error('session store unavailable'); return [chat('a', NOW + 60_000)]; },
+    enabled: () => true,
+    blocker
+  });
+
+  await awake.refresh();
+  expect(held.size).toBe(1);
+  fail = true;
+  await awake.refresh();
+  expect(held.size).toBe(0);
+  expect(blocker.stop).toHaveBeenCalledOnce();
+  awake.dispose();
+  expect(blocker.stop).toHaveBeenCalledOnce();
+});
+
+it('releases the installed operating-system hold on application shutdown', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(NOW);
+  const held = new Set<number>();
+  const blocker = { start: vi.fn(() => { held.add(7); return 7; }), stop: vi.fn((id: number) => { held.delete(id); }) };
+  const awake = createKeepAwake({ sessions: async () => [chat('a', NOW + 60_000)], enabled: () => true, blocker });
+  installKeepAwake(awake);
+  await awake.refresh();
+  expect(held.size).toBe(1);
+  disposeKeepAwake();
+  expect(held.size).toBe(0);
+  expect(blocker.stop).toHaveBeenCalledOnce();
+  disposeKeepAwake();
+  expect(blocker.stop).toHaveBeenCalledOnce();
+});
+
+it('retains a failed OS release handle so shutdown can retry it', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.setSystemTime(NOW);
+  const held = new Set<number>();
+  const blocker = { start: vi.fn(() => { held.add(9); return 9; }), stop: vi.fn((id: number) => {
+    if (blocker.stop.mock.calls.length === 1) throw new Error('transient stop failure');
+    held.delete(id);
+  }) };
+  const awake = createKeepAwake({ sessions: async () => [chat('a', NOW + 60_000)], enabled: () => true, blocker });
+  installKeepAwake(awake);
+  await awake.refresh();
+  await awake.refresh();
+  expect(blocker.stop).not.toHaveBeenCalled();
+  awake.dispose();
+  expect(held.size).toBe(1);
+  disposeKeepAwake();
+  expect(held.size).toBe(0);
+  expect(blocker.stop).toHaveBeenCalledTimes(2);
 });
 
 // Some Windows laptops (Modern Standby) go to standby once the screen turns off, whatever the app

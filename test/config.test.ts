@@ -59,6 +59,17 @@ describe('browser bridge port config', () => {
 });
 
 describe('settings migration', () => {
+  it('defaults Keep Awake off when absent and preserves an explicit saved choice', async () => {
+    expect(defaultConfig().ui.keepAwake).toBe(false);
+    const legacy = defaultConfig();
+    delete legacy.ui.keepAwake;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
+    expect((await loadConfig()).ui.keepAwake).toBe(false);
+
+    await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, keepAwake: true } });
+    expect((await loadConfig()).ui.keepAwake).toBe(true);
+  });
+
   it('migrates legacy secondary bridge defaults once and persists the migration marker', async () => {
     const legacy = structuredClone(defaultConfig());
     delete legacy.ui.secondarySlotBridgePortMigrationVersion;

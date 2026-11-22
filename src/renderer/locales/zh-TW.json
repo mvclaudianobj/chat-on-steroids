@@ -6815,5 +6815,20 @@
   "Your saved conversations appear as soon as the app opens.": "開啟應用程式後，已儲存的對話會立即顯示。",
   "Automatic Debian updates work again for Chat Marks installations.": "Chat Marks 安裝中的 Debian 自動更新已恢復。",
   "Restore automatic Debian update detection": "還原 Debian 自動更新偵測",
-  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "更新程式現在可辨識已安裝的 chat-marks 套件，並繼續相容舊套件名稱 chat-on-steroids。"
+  "The updater now recognizes the installed chat-marks package and keeps compatibility with the old chat-on-steroids package name.": "更新程式現在可辨識已安裝的 chat-marks 套件，並繼續相容舊套件名稱 chat-on-steroids。",
+  "Chat migration started; the original stays until the destination resume is confirmed.": "聊天遷移已開始；在目標位置確認繼續之前，原聊天會保留在目前的插槽。",
+  "Chat migration, safer sleep control, and direct coordinator messages on WhatsApp.": "聊天遷移、更安全的睡眠控制，以及透過 WhatsApp 直接聯絡協調員。",
+  "Move chats between account slots": "在帳戶插槽間遷移聊天",
+  "Continue in the destination account from a saved-history brief; create its native project first when needed.": "使用已儲存歷史記錄的摘要在目標帳戶繼續；如有需要，會先在目標帳戶建立原生專案。",
+  "Let the computer sleep when idle": "閒置時允許電腦進入睡眠",
+  "Keep Awake is now opt-in and releases its hold when work ends, the session expires, or the app shuts down.": "保持喚醒現在為選擇性功能，並會在工作結束、工作階段到期或應用程式關閉時解除睡眠鎖定。",
+  "Message your coordinator on WhatsApp": "透過 WhatsApp 聯絡協調員",
+  "Use /msg coo-ext; replies return after the app confirms delivery and completion. Bulk approvals still require native confirmation.": "使用 /msg coo-ext；應用程式確認送達並完成後才會回傳答覆。批次核准仍需原生確認。",
+  "This browser account is not verified for the selected slot": "此瀏覽器帳戶尚未通過所選插槽的驗證",
+  "The saved ChatGPT Project belongs to a different account in this slot": "已儲存的 ChatGPT 專案在此插槽屬於另一個帳戶",
+  "The target slot account is not currently verified": "目前無法驗證目標插槽帳戶",
+  "The target ChatGPT Project is already being created or cannot be linked": "目標 ChatGPT 專案已在建立中或無法連結",
+  "Select a chat belonging to this local project first.": "請先選取屬於此本機專案的聊天。",
+  "The selected chat slot is not verified.": "所選聊天的插槽尚未驗證。",
+  "The selected chat no longer exists.": "所選聊天已不存在。"
 }

@@ -29,6 +29,70 @@ function setup(enabled = true) {
   return { duplex, sendText, send, answer, setLatest: (value: { id: string; text: string; seq: number }) => { latest = value; }, setDelivery: (value: number | null) => { deliverySeq = value; }, setCards: (value: typeof cards) => { cards = value; }, getState: () => state };
 }
 describe('WhatsApp bidirectional owner-only routing', () => {
+  it('routes /msg coo-ext only to the exact CEO-bound coordinator and relays its completed reply', async () => {
+    let state: unknown = null;
+    let latest: { id: string; text: string; seq: number } | null = { id: 'coo-before', text: 'old', seq: 1 };
+    const coo = { id: 'coo-session-123', title: 'marks-coo', conversationId: 'coo-chat', updatedAt: 10 };
+    const sessionsWithCoo = [...sessions, coo];
+    const send = vi.fn(async (sessionId: string, text: string) => ({ id: `${sessionId}:${text}`, state: 'queued' }));
+    const sendText = vi.fn(async (_number: string, _text: string) => undefined);
+    const app = createWhatsAppDuplex({
+      allowed: async () => [sender], sessions: async () => sessionsWithCoo, coordinatorSession: async () => coo,
+      active: async () => sessions[0]!.id, sendText, send, approvals: () => [],
+      answer: () => ({ ok: false as const, error: 'none' }), latest: async () => latest,
+      delivered: async () => 5, load: async () => state, save: async value => { state = structuredClone(value); }
+    });
+    await app.incoming(sender, 'msg-coo-1', '/msg coo-ext verifique o estado da publicação');
+    expect(send).toHaveBeenCalledWith(coo.id, 'verifique o estado da publicação');
+    expect(sendText.mock.calls[0]![1]).toContain('enfileirada para o COO');
+    sendText.mockClear();
+    latest = { id: 'coo-after', text: 'Publicação confirmada.', seq: 8 };
+    await app.changed([coo.id]);
+    expect(sendText).toHaveBeenCalledOnce();
+    expect(sendText.mock.calls[0]![1]).toContain('Publicação confirmada.');
+    await app.incoming(sender, 'msg-coo-1', '/msg coo-ext duplicada');
+    expect(send).toHaveBeenCalledOnce();
+  });
+  it('does not route /msg coo-ext if the CEO binding changes while the status read is pending', async () => {
+    let state: unknown = null;
+    const coo = { id: 'coo-session-123', title: 'marks-coo', conversationId: 'coo-chat', updatedAt: 10 };
+    let current: typeof coo | null = coo;
+    let release!: (value: { id: string; text: string; seq: number } | null) => void;
+    const waiting = new Promise<{ id: string; text: string; seq: number } | null>(resolve => { release = resolve; });
+    let markStarted!: () => void;
+    const latestStarted = new Promise<void>(resolve => { markStarted = resolve; });
+    const send = vi.fn(async () => ({ id: 'queued', state: 'queued' }));
+    const sendText = vi.fn(async (_number: string, _text: string) => undefined);
+    const app = createWhatsAppDuplex({
+      allowed: async () => [sender], sessions: async () => [...sessions, coo], coordinatorSession: async () => current,
+      active: async () => sessions[0]!.id, sendText, send, approvals: () => [],
+      answer: () => ({ ok: false as const, error: 'none' }), latest: async () => { markStarted(); return waiting; },
+      delivered: async () => null, load: async () => state, save: async value => { state = structuredClone(value); }
+    });
+    const incoming = app.incoming(sender, 'msg-coo-stale-binding', '/msg coo-ext tarefa');
+    await latestStarted;
+    current = null;
+    release(null);
+    await incoming;
+    expect(send).not.toHaveBeenCalled();
+    expect(sendText.mock.calls.at(-1)?.[1]).toContain('vínculo do COO mudou');
+  });
+  it('requires the existing native confirmation owner for a WhatsApp safe-batch request', async () => {
+    let state: unknown = null;
+    const approveSafeBatch = vi.fn(async (_sessionId: string) => ({ approved: 2, excluded: 1 }));
+    const sendText = vi.fn(async (_number: string, _text: string) => undefined);
+    const app = createWhatsAppDuplex({
+      allowed: async () => [sender], sessions: async () => sessions, active: async () => sessions[0]!.id,
+      sendText, send: async () => ({ id: 'x', state: 'queued' }), approvals: () => [], approveSafeBatch,
+      answer: () => ({ ok: false as const, error: 'none' }), latest: async () => null, delivered: async () => null,
+      load: async () => state, save: async value => { state = structuredClone(value); }
+    });
+    await app.incoming(sender, 'approve-all-1', '/aprovar todos');
+    expect(approveSafeBatch).toHaveBeenCalledWith(sessions[0]!.id, sender);
+    expect(sendText.mock.calls[0]![1]).toContain('2 decisão(ões) de aprovação segura registrada(s)');
+    await app.incoming(sender, 'approve-all-1', '/aprovar todos');
+    expect(approveSafeBatch).toHaveBeenCalledOnce();
+  });
   it('reports only the allowlisted sender\'s latest outgoing delivery phase via /estado', async () => {
     const sent = vi.fn(async (_number: string, _text: string) => undefined);
     const duplex = createWhatsAppDuplex({
