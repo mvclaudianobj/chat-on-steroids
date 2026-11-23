@@ -18843,7 +18843,7 @@ describe('the goal loop over the bridge', () => {
   });
 
   /** A missing page pickup gets a durable, visible stop instead of an endless reload loop. */
-  it('shows queued pickup as stopped after three reloads, keeps retrying every 15 to 60 minutes, and preserves the original input', async () => {
+  it('retries a stopped queued pickup until its 60-minute queue lifetime ends', async () => {
     vi.useFakeTimers();
     const input = await import('../src/main/session/input.js');
     const { resetInputForTests, enqueueInput } = input;
@@ -18913,22 +18913,23 @@ describe('the goal loop over the bridge', () => {
       await vi.advanceTimersByTimeAsync(14 * 60_000);
       await sweepStaleSwarm(Date.now());
       expect((await request('GET', '/status')).body.repairs?.some((repair: { conversationId: string }) => repair.conversationId === chat)).toBe(false);
-      // The slow retry after 15 minutes, then the next after 30 more.
-      for (const [minutes, attempts] of [[1, 4], [30, 5]] as const) {
-        await vi.advanceTimersByTimeAsync(minutes * 60_000);
-        await sweepStaleSwarm(Date.now());
-        const slow = (await request('GET', '/status')).body.repairs?.find((repair: { conversationId: string }) => repair.conversationId === chat);
-        expect(slow).toMatchObject({ reason: 'goal' });
-        await request('GET', `/status?repaired=${slow.token}&repairAction=reloaded`);
-        expect((await input.listInputs()).find(entry => entry.id === row!.id)?.pickupRecovery).toMatchObject({ attempts, stoppedAt });
-        expect(getLog().some(entry => entry.message.includes(`uncollected in ${chat} — reload ${attempts} (slow retry)`))).toBe(true);
-      }
-      expect(recoveryBrowserWake).toHaveBeenCalledTimes(5);
+      // The first slow retry is still allowed; the next one would be after the 60-minute limit.
+      await vi.advanceTimersByTimeAsync(1 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      const slow = (await request('GET', '/status')).body.repairs?.find((repair: { conversationId: string }) => repair.conversationId === chat);
+      expect(slow).toMatchObject({ reason: 'goal' });
+      await request('GET', `/status?repaired=${slow.token}&repairAction=reloaded`);
+      expect((await input.listInputs()).find(entry => entry.id === row!.id)?.pickupRecovery).toMatchObject({ attempts: 4, stoppedAt });
+      expect(getLog().some(entry => entry.message.includes(`uncollected in ${chat} — reload 4 (slow retry)`))).toBe(true);
+      expect(recoveryBrowserWake).toHaveBeenCalledTimes(4);
       expect(getLog().filter(entry => entry.message.includes(`has not collected the step in ${chat} after 3 reloads; the chat shows as stopped, and the app keeps trying`))).toHaveLength(1);
       expect((await sessionControlsFor(session.id)).recovery).toContainEqual(expect.objectContaining({ kind: 'pickup-stopped', next: 'queue' }));
       expect((await readSessionList({ limit: 60 })).recoveryStopped).toEqual([chat]);
-      // The person acting on it ends it: the countdown and the list agree it is gone.
-      expect(await input.cancelInput(row!.id)).toBe(true);
+      // At exactly one hour without completion, an unclaimed row is removed and cannot be revived.
+      await vi.advanceTimersByTimeAsync(28 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect((await input.listInputs()).some(entry => entry.id === row!.id)).toBe(false);
+      expect((await request('GET', '/status')).body.repairs?.some((repair: { conversationId: string }) => repair.conversationId === chat)).toBe(false);
       expect((await sessionControlsFor(session.id)).recovery?.some(entry => entry.kind === 'pickup-stopped')).toBe(false);
       expect((await readSessionList({ limit: 60 })).recoveryStopped).toEqual([]);
     } finally {
@@ -19398,12 +19399,13 @@ describe('the goal loop over the bridge', () => {
       expect((await request('GET', '/status')).body.repairs).toEqual([expect.objectContaining({ conversationId: chat, reason: 'goal' })]);
       // Still retrying: the chat says so, not that it stopped.
       expect((await sessionControlsFor(session!.id)).recovery?.find(entry => entry.kind === 'pickup-stopped')).not.toHaveProperty('exhausted');
-      // The pickup's 12-hour window still bounds it, and then the chat says it has stopped (#1971).
-      await vi.advanceTimersByTimeAsync(12 * 60 * 60_000);
+      // The old queued message is deleted when its 60-minute pending lifetime expires.
+      await vi.advanceTimersByTimeAsync(28 * 60_000);
       await sweepStaleSwarm(Date.now());
       expect((await request('GET', '/status')).body.repairs).toEqual([]);
-      expect((await sessionControlsFor(session!.id)).recovery?.find(entry => entry.kind === 'pickup-stopped')).toMatchObject({ exhausted: true });
-      expect(await cancelInput(id)).toBe(true);
+      expect((await listInputs()).some(item => item.id === id)).toBe(false);
+      expect((await sessionControlsFor(session!.id)).recovery?.find(entry => entry.kind === 'pickup-stopped')).toBeUndefined();
+      expect(await cancelInput(id)).toBe(false);
     } finally {
       await writeDurableNow('session-input', []);
       resetInputForTests();
