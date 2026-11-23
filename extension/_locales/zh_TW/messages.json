@@ -1255,5 +1255,8 @@
   },
   "popup_slot_selection_help": {
     "message": "選擇指派給此瀏覽器設定檔的槽位。Chat Marks 會要求你核准連線。"
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "此槽位尚未允許 Chrome 擴充功能。在 Chat Marks 中開啟「設定 → 槽位」，啟用「允許此槽位使用 Chrome 擴充功能」，儲存後重新連線。"
   }
 }

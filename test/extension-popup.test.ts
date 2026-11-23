@@ -44,6 +44,13 @@ it('declares Chrome locale placeholders and loads the shared i18n helper before 
   expect((popup!.window as any).CLF_I18N.t('missing_key', 'Port $1', 8765)).toBe('Port 8765');
 });
 
+it('explains how to enable a Chrome extension for a built-in browser slot', () => {
+  const document = openPopup();
+  (popup!.window as any).paintAlert({ pairError: { error: 'external_browser_not_enabled' } }, null);
+  expect(document.querySelector('#alert')?.textContent).toContain('Settings → Slots');
+  expect(document.querySelector('#alert')?.textContent).toContain('Allow Chrome extension on this slot');
+});
+
 it('uses chrome.i18n for static and dynamic popup text in a non-English locale', () => {
   const document = openPopup({
     popup_section_session_capture: 'Oturum kaydı',

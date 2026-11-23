@@ -1357,5 +1357,8 @@
   },
   "popup_slot_selection_help": {
     "message": "Escolha o slot deste perfil do navegador. O Chat Marks pedirá a sua aprovação para ligar."
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "Este slot ainda não permite a extensão do Chrome. No Chat Marks, abra Definições → Slots, ative “Permitir a extensão do Chrome neste slot”, guarde e volte a ligar."
   }
 }

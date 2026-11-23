@@ -1255,5 +1255,8 @@
   },
   "popup_slot_selection_help": {
     "message": "Chọn slot được gán cho hồ sơ trình duyệt này. Chat Marks sẽ yêu cầu bạn phê duyệt kết nối."
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "Slot này chưa cho phép tiện ích Chrome. Trong Chat Marks, mở Cài đặt → Slot, bật “Cho phép tiện ích Chrome trên slot này”, lưu rồi kết nối lại."
   }
 }

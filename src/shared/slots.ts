@@ -12,6 +12,8 @@ export interface SlotConfig {
   enabled?: boolean;
   label: string;
   browser: SlotBrowser;
+  /** Allow a separately paired external extension profile alongside the built-in COS browser. */
+  externalBrowserEnabled?: boolean;
   /** Opaque main-owned browser profile/partition identifier; never a credential. */
   profileId?: string;
   /** Existing Setup profile identity, independent of browser profileId and encrypted key storage. */
@@ -92,6 +94,8 @@ export interface SlotSetupDiagnostics {
 export interface SlotsSnapshot {
   slots: Record<ChatSlot, SlotConfig>;
   connections: Record<ChatSlot, SlotConnection>;
+  /** External extension connection, separate from the slot's configured primary browser. */
+  externalConnections?: Partial<Record<2 | 3, SlotConnection>>;
   /** Read-only non-secret Setup/Plugins projection, provided only to the owner window. */
   setup?: {
     profiles: Array<{
@@ -111,6 +115,11 @@ export interface SlotsSnapshot {
       secretFields?: Array<{ key: string; label: string;
         savedBySlot: Partial<Record<2 | 3, boolean | null>> }> }>;
   };
+}
+
+/** External profiles are the primary browser unless the built-in COS owns the slot. */
+export function slotAllowsExternalBrowser(config: SlotConfig | null | undefined): boolean {
+  return !!config && (config.browser !== 'cos' || config.externalBrowserEnabled === true);
 }
 
 export interface MoveSessionToSlotRequest {

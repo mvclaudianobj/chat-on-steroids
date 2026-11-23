@@ -387,6 +387,8 @@ function paintAlert(status, info) {
       ? t('popup_slot_approval_declined', 'Approval was declined or not completed. Press Connect to try again.')
       : pairError && pairError.error === 'slot_not_selected'
         ? t('popup_slot_not_selected', 'Choose a slot before connecting.')
+      : pairError && pairError.error === 'external_browser_not_enabled'
+        ? t('popup_external_browser_not_enabled', "This slot does not allow the Chrome extension yet. In Chat Marks, open Settings → Slots, enable ‘Allow Chrome extension on this slot’, save, then reconnect.")
       : pairError && pairError.error === 'browser_profile_assigned_to_another_slot'
         ? t('popup_slot_profile_assigned_elsewhere', 'This Chrome profile is already assigned to another slot. Disconnect it in Chat Marks Settings before choosing a different slot.')
       : pairError && pairError.message

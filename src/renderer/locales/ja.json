@@ -6867,5 +6867,15 @@
   "Revoke external browser profile": "外部ブラウザープロファイルを取り消す",
   "External browser could not be disconnected": "外部ブラウザーを切断できませんでした",
   "External browser profile revoked": "外部ブラウザープロファイルを取り消しました",
-  "Cancelled and removed after remaining pending for more than 60 minutes.": "60分を超えて未完了のまま保留されたため、キャンセルしてキューから削除しました。"
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "60分を超えて未完了のまま保留されたため、キャンセルしてキューから削除しました。",
+  "Allow Chrome extension on this slot": "このスロットで Chrome 拡張機能を許可",
+  "This pairs a separate Chrome extension profile alongside the built-in browser. Each connection has its own authorization.": "内蔵ブラウザーと併用する別の Chrome 拡張機能プロファイルをペアリングします。接続ごとに個別の認証が必要です。",
+  "External browser connected": "外部ブラウザーに接続済み",
+  "External browser disconnected": "外部ブラウザー未接続",
+  "This also revokes the paired external browser profile for this slot.": "このスロットにペアリングされた外部ブラウザープロファイルも解除します。",
+  "Use the built-in browser and Chrome extension side by side in one slot.": "Use the built-in browser and Chrome extension side by side in one slot.",
+  "Pair Chrome alongside the built-in browser": "Pair Chrome alongside the built-in browser",
+  "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.": "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.",
+  "See why Chrome cannot connect": "See why Chrome cannot connect",
+  "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible.": "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible."
 }

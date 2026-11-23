@@ -1263,6 +1263,13 @@ async function hello(candidate) {
         if (refusal?.error === 'slot_port_proof_mismatch')
           return { slotProofRefusal: refusal.error };
       }
+      if (!globalThis.__cosBrowserWorker && response.status === 403) {
+        const refusal = await response.json().catch(() => null);
+        if (refusal?.error === 'external_browser_not_configured_for_slot') {
+          pairingError = { error: 'external_browser_not_enabled' };
+          return { externalBrowserNotEnabled: true };
+        }
+      }
       return null;
     }
     const body = await response.json();
@@ -1462,6 +1469,7 @@ async function discoverNow(force, anyInstance = false) {
     if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol, instance: appInstance };
     attemptedCandidates.add(port);
     const body = await helloForDiscovery(port);
+    if (body?.externalBrowserNotEnabled) return null;
     if (body && matches(body)) {
       if (body.disconnected === true) await latchAppDisconnect();
       const found = acceptPort(port, body);
@@ -1478,6 +1486,7 @@ async function discoverNow(force, anyInstance = false) {
     if (attemptedCandidates.has(candidate)) continue;
     attemptedCandidates.add(candidate);
     const body = await helloForDiscovery(candidate);
+    if (body?.externalBrowserNotEnabled) return null;
     if (!body) continue;
     if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;
     // Another app instance (an installed app beside `npm run dev`): not ours, keep looking.

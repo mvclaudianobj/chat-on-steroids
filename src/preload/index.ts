@@ -310,6 +310,7 @@ if (typeof document !== 'undefined') document.addEventListener('click', event =>
   const payload = {
     slot, label: value('label')?.value.trim() ?? '',
     browser: value('browser')?.value ?? 'cos',
+    externalBrowserEnabled: (value('externalBrowserEnabled') as HTMLInputElement | null)?.checked === true,
     ...(profileId ? { profileId } : {}),
     tabsToKeepOpen: optionalNumber('tabsToKeepOpen'),
     closeIdleTabsMinutes: optionalNumber('closeIdleTabsMinutes'),

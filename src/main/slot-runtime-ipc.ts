@@ -2,6 +2,7 @@
 import { dialog, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { SLOTS_IPC } from '../shared/slots.js';
+import { slotAllowsExternalBrowser } from '../shared/slots.js';
 import { getSlotConnectionState, connectSlot, disconnectSlot, testSlot, onSlotRuntimeChanged } from './connection.js';
 import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { getConfig } from './config.js';
@@ -119,7 +120,7 @@ export function registerSlotRuntimeIpc(getWindow: () => BrowserWindow | null, is
     if (!window || !request.success) return { ok: false, error: 'Window or slot not authorized' };
     const { slot } = request.data;
     const before = getConfig().ui.slots?.[slot];
-    if (!before || before.browser === 'cos') return { ok: false, error: 'This slot has no external browser pairing' };
+    if (!slotAllowsExternalBrowser(before)) return { ok: false, error: 'This slot has no external browser pairing' };
     const decision = await dialog.showMessageBox(window, {
       type: 'warning', title: mainText('Disconnect external browser · Slot {0}').replace('{0}', String(slot)),
       message: mainText('Revoke this Chrome profile from slot {0}?').replace('{0}', String(slot)),

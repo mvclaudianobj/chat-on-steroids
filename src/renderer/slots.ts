@@ -4,7 +4,7 @@
  * Connection observations never establish a ChatGPT account identity.
  */
 import type { AppApi } from '../preload/index.js';
-import { CHAT_SLOTS, type ChatSlot, type SlotConfig, type SlotsSnapshot } from '../shared/slots.js';
+import { CHAT_SLOTS, slotAllowsExternalBrowser, type ChatSlot, type SlotConfig, type SlotsSnapshot } from '../shared/slots.js';
 import { onLanguageChange, t } from './i18n.js';
 import { mountSecondarySetupWizard, secondarySlotBrowserStatusText, updateSecondarySetupRuntime, updateSecondarySlotBrowserStatus, type SlotRuntimeState } from './slot-setup-wizard.js';
 
@@ -97,7 +97,7 @@ export function initSlots(api: SlotsApi, options: Options): {
   }
   function paintRuntime(slot: ChatSlot, terminal?: { action: 'connect' | 'disconnect' | 'test' | 'activate'; ok: boolean; error?: string | null }): void {
     const wizard = runtimeWizard(slot);
-    if (snapshot) paintConnectionBadges(snapshot.connections);
+    if (snapshot) paintConnectionBadges(snapshot.connections, snapshot.externalConnections);
     const oldTimer = expiryTimers.get(slot);
     if (oldTimer) { clearTimeout(oldTimer); expiryTimers.delete(slot); }
     if (!wizard) return;
@@ -191,6 +191,15 @@ export function initSlots(api: SlotsApi, options: Options): {
       state.setAttribute('role', 'status');
       head.append(name, state);
       const form = make('div', 'slot-settings-fields');
+      const external = slot === 1 ? undefined : snapshot.externalConnections?.[slot];
+      if (slot !== 1 && slotAllowsExternalBrowser(config)) {
+        const externalState = make('span', 'slot-connection-state');
+        externalState.dataset.externalConnection = String(slot);
+        externalState.dataset.connection = external?.state ?? 'disconnected';
+        externalState.textContent = t(external?.state === 'connected' ? 'External browser connected' : 'External browser disconnected');
+        externalState.setAttribute('role', 'status');
+        head.append(externalState);
+      }
       form.append(
         labelRow(t('Slot label'), textInput('label', config.label, 60)),
         labelRow(t('Browser'), (() => {
@@ -213,6 +222,15 @@ export function initSlots(api: SlotsApi, options: Options): {
         const enabled = make('input'); enabled.type = 'checkbox'; enabled.dataset.slotField = 'enabled';
         enabled.checked = config.enabled === true;
         form.prepend(labelRow(t('Enable this slot (CEO only)'), enabled));
+        if (config.browser === 'cos') {
+          const allowExternal = make('input'); allowExternal.type = 'checkbox';
+          allowExternal.dataset.slotField = 'externalBrowserEnabled';
+          allowExternal.checked = config.externalBrowserEnabled === true;
+          form.append(labelRow(t('Allow Chrome extension on this slot'), allowExternal));
+          const externalHelp = make('p', 'slot-settings-note');
+          externalHelp.textContent = t('This pairs a separate Chrome extension profile alongside the built-in browser. Each connection has its own authorization.');
+          form.append(externalHelp);
+        }
       }
       const save = make('button', 'btn btn-solid'); save.type = 'button';
       save.dataset.slotSave = String(slot);
@@ -223,7 +241,7 @@ export function initSlots(api: SlotsApi, options: Options): {
           t('Create a Setup profile and select it in Setup → Slot {0} before enabling.', [slot]) : '');
       card.append(head, form, note, save);
       const revokeExternal = api.slotsRevokeExternal;
-      if (config.browser !== 'cos' && revokeExternal) {
+      if ((config.browser !== 'cos' || config.externalBrowserEnabled === true) && revokeExternal) {
         const revoke = make('button', 'btn'); revoke.type = 'button';
         revoke.textContent = t('Revoke external browser profile');
         revoke.addEventListener('click', async () => {
@@ -637,7 +655,7 @@ export function initSlots(api: SlotsApi, options: Options): {
     if (valid) void refreshBrowserStatus(slot as ChatSlot);
   }
 
-  function paintConnectionBadges(connections: SlotsSnapshot['connections']): void {
+  function paintConnectionBadges(connections: SlotsSnapshot['connections'], externalConnections?: SlotsSnapshot['externalConnections']): void {
     for (const summary of setupDetails?.querySelectorAll<HTMLElement>('[data-slot-connection-summary]') ?? []) {
       const slot = Number(summary.dataset.slotConnectionSummary);
       if (!safeSlot(slot)) continue;
@@ -645,6 +663,13 @@ export function initSlots(api: SlotsApi, options: Options): {
         connections[slot].seenAt === null ? t('Connection not verified') : t('Disconnected');
     }
     for (const badge of setupDetails?.querySelectorAll<HTMLElement>('[data-slot-card] .slot-connection-state') ?? []) {
+      if (badge.dataset.externalConnection) {
+        const external = externalConnections?.[Number(badge.dataset.externalConnection) as 2 | 3];
+        const label = t(external?.state === 'connected' ? 'External browser connected' : 'External browser disconnected');
+        badge.dataset.connection = external?.state ?? 'disconnected';
+        badge.textContent = label;
+        continue;
+      }
       const slot = Number(badge.closest<HTMLElement>('[data-slot-card]')?.dataset.slotCard);
       if (!safeSlot(slot)) continue;
       const connection = connections[slot];
@@ -706,12 +731,14 @@ export function initSlots(api: SlotsApi, options: Options): {
     }
     const values: Record<string, string | boolean> = {
       label: after.label, browser: after.browser, profileId: after.profileId ?? '',
+      externalBrowserEnabled: after.externalBrowserEnabled === true,
       enabled: after.enabled === true, tabsToKeepOpen: after.tabsToKeepOpen === null ? '' : String(after.tabsToKeepOpen),
       closeIdleTabsMinutes: after.closeIdleTabsMinutes === null ? '' : String(after.closeIdleTabsMinutes),
       historyReadBudgetPerMinute: after.historyReadBudgetPerMinute === null ? '' : String(after.historyReadBudgetPerMinute)
     };
     const old: Record<string, string | boolean> = {
       label: before.label, browser: before.browser, profileId: before.profileId ?? '',
+      externalBrowserEnabled: before.externalBrowserEnabled === true,
       enabled: before.enabled === true, tabsToKeepOpen: before.tabsToKeepOpen === null ? '' : String(before.tabsToKeepOpen),
       closeIdleTabsMinutes: before.closeIdleTabsMinutes === null ? '' : String(before.closeIdleTabsMinutes),
       historyReadBudgetPerMinute: before.historyReadBudgetPerMinute === null ? '' : String(before.historyReadBudgetPerMinute)
@@ -773,7 +800,7 @@ export function initSlots(api: SlotsApi, options: Options): {
     if (!previous) { render(); return; }
     syncConfigured(next.slots);
     syncNotice();
-    paintConnectionBadges(next.connections);
+    paintConnectionBadges(next.connections, next.externalConnections);
     const selected = selectedSetupSlot;
     const structural = previous.slots[selected].setupProfileId !== next.slots[selected].setupProfileId ||
       Boolean(previous.setup) !== Boolean(next.setup) ||

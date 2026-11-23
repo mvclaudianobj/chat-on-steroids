@@ -7041,5 +7041,15 @@
   "Revoke external browser profile": "Révoquer le profil du navigateur externe",
   "External browser could not be disconnected": "Impossible de déconnecter le navigateur externe",
   "External browser profile revoked": "Profil de navigateur externe révoqué",
-  "Cancelled and removed after remaining pending for more than 60 minutes.": "Annulé et supprimé de la file après plus de 60 minutes en attente."
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Annulé et supprimé de la file après plus de 60 minutes en attente.",
+  "Allow Chrome extension on this slot": "Autoriser l’extension Chrome sur ce slot",
+  "This pairs a separate Chrome extension profile alongside the built-in browser. Each connection has its own authorization.": "Associe un profil distinct de l’extension Chrome au navigateur intégré. Chaque connexion possède sa propre autorisation.",
+  "External browser connected": "Navigateur externe connecté",
+  "External browser disconnected": "Navigateur externe déconnecté",
+  "This also revokes the paired external browser profile for this slot.": "Cela révoque également le profil de navigateur externe associé à ce slot.",
+  "Use the built-in browser and Chrome extension side by side in one slot.": "Use the built-in browser and Chrome extension side by side in one slot.",
+  "Pair Chrome alongside the built-in browser": "Pair Chrome alongside the built-in browser",
+  "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.": "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.",
+  "See why Chrome cannot connect": "See why Chrome cannot connect",
+  "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible.": "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible."
 }

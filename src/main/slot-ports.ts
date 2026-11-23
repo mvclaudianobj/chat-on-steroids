@@ -1,5 +1,5 @@
 import type { Config } from '../shared/types.js';
-import type { SlotConfig } from '../shared/slots.js';
+import { slotAllowsExternalBrowser, type SlotConfig } from '../shared/slots.js';
 import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
 
 export type SecondarySlot = 2 | 3;
@@ -25,7 +25,7 @@ export function secondarySlotPortCandidates(config: Config, slot: SecondarySlot,
   // External extension profiles deliberately use one discoverable port per slot.
   // If it is occupied, startup must report that conflict instead of advertising a
   // slot the extension cannot reach or silently moving to a private fallback port.
-  if (kind === 'bridgePort' && own?.browser && own.browser !== 'cos') return [externalBrowserBridgePort(slot)];
+  if (kind === 'bridgePort' && slotAllowsExternalBrowser(own)) return [externalBrowserBridgePort(slot)];
   const preferred = own?.[kind] ?? defaultSecondarySlotPorts(slot)[kind];
   // The primary Auto listener binds before a secondary listener and rejects
   // collisions at listen(); keep the documented adjacent defaults available.

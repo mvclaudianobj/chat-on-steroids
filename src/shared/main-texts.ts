@@ -10,6 +10,7 @@
  * text without a published translation is shown as written.
  */
 export const MAIN_TEXTS = [
+  'This also revokes the paired external browser profile for this slot.',
   'Workspace account verified',
   'Plugins initialized',
   'Chat and worker state restored',

@@ -70,6 +70,7 @@ const slotConfigSchema = z.object({
   enabled: z.boolean().optional(),
   label: z.string().trim().min(1).max(60),
   browser: z.enum(CHAT_BROWSERS),
+  externalBrowserEnabled: z.boolean().optional(),
   profileId: z.string().trim().min(1).max(128).regex(/^[a-zA-Z0-9._:-]+$/).optional(),
   setupProfileId: z.string().min(1).max(64).optional(),
   bridgePort: z.number().int().min(1024).max(65535).optional(),

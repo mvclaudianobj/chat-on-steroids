@@ -13,6 +13,14 @@ import { primaryShortcut } from './shortcuts.js';
 interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
+const CHAT_MARKS_2_1_54_33: Release = {
+  lead: () => t('Use the built-in browser and Chrome extension side by side in one slot.'),
+  highlights: [
+    { icon: 'i-browser', title: () => t('Pair Chrome alongside the built-in browser'), text: () => t('Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.') },
+    { icon: 'i-lock', title: () => t('See why Chrome cannot connect'), text: () => t('The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible.') }
+  ]
+};
+
 const CHAT_MARKS_2_1_54_31: Release = {
   lead: () => t("Three independent account slots, slot-aware browser tools, and cross-slot session reading."),
   highlights: [
@@ -57,6 +65,7 @@ const CHAT_MARKS_2_1_54_30: Release = {
 };
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.33': CHAT_MARKS_2_1_54_33,
   '2.1.54.31': CHAT_MARKS_2_1_54_31,
   '2.1.54.30': CHAT_MARKS_2_1_54_30,
   '2.1.54.29': CHAT_MARKS_2_1_54_29,

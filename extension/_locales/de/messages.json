@@ -1306,5 +1306,8 @@
   },
   "popup_slot_selection_help": {
     "message": "Wähle den Slot für dieses Browserprofil. Chat Marks fragt dich, ob du die Verbindung freigeben möchtest."
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "Dieser Slot erlaubt die Chrome-Erweiterung noch nicht. Öffne in Chat Marks Einstellungen → Slots, aktiviere „Chrome-Erweiterung für diesen Slot zulassen“, speichere und verbinde erneut."
   }
 }

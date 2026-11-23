@@ -6867,5 +6867,15 @@
   "Revoke external browser profile": "撤销外部浏览器配置文件",
   "External browser could not be disconnected": "无法断开外部浏览器",
   "External browser profile revoked": "已撤销外部浏览器配置文件",
-  "Cancelled and removed after remaining pending for more than 60 minutes.": "等待超过 60 分钟仍未完成，已取消并从队列中移除。"
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "等待超过 60 分钟仍未完成，已取消并从队列中移除。",
+  "Allow Chrome extension on this slot": "允许此槽位使用 Chrome 扩展程序",
+  "This pairs a separate Chrome extension profile alongside the built-in browser. Each connection has its own authorization.": "将独立的 Chrome 扩展程序配置文件与内置浏览器配对使用。每个连接都需要单独授权。",
+  "External browser connected": "外部浏览器已连接",
+  "External browser disconnected": "外部浏览器未连接",
+  "This also revokes the paired external browser profile for this slot.": "同时撤销此槽位已配对的外部浏览器配置文件。",
+  "Use the built-in browser and Chrome extension side by side in one slot.": "Use the built-in browser and Chrome extension side by side in one slot.",
+  "Pair Chrome alongside the built-in browser": "Pair Chrome alongside the built-in browser",
+  "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.": "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.",
+  "See why Chrome cannot connect": "See why Chrome cannot connect",
+  "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible.": "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible."
 }

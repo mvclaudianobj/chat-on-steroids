@@ -1306,5 +1306,8 @@
   },
   "popup_slot_selection_help": {
     "message": "Choose the slot assigned to this browser profile. Chat Marks will ask you to approve the connection."
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "This slot does not allow the Chrome extension yet. In Chat Marks, open Settings → Slots, enable “Allow Chrome extension on this slot”, save, then reconnect."
   }
 }

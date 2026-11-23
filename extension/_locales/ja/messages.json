@@ -1255,5 +1255,8 @@
   },
   "popup_slot_selection_help": {
     "message": "このブラウザープロファイルに割り当てられたスロットを選択してください。Chat Marks が接続の承認を求めます。"
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "このスロットではまだ Chrome 拡張機能が許可されていません。Chat Marks の「設定 → スロット」で「このスロットで Chrome 拡張機能を許可」を有効にして保存し、再接続してください。"
   }
 }

@@ -148,6 +148,13 @@ export function noteExternalBrowserSeen(slot: ChatSlot, browserId: string): void
 export function authenticatedExternalBrowserSeenAt(slot: ChatSlot, browserId: string): number | null {
   return seen.get(`${slot}:${browserId}`) ?? null;
 }
+/** Recent authenticated presence plus the exact encrypted profile binding. */
+export function externalBrowserSlotConnected(slot: ChatSlot, browserId: string): boolean {
+  const seenAt = authenticatedExternalBrowserSeenAt(slot, browserId);
+  const binding = activeBindings.get(slot);
+  return !!binding && binding.browserId === browserId && binding.generation === externalBrowserAuthorizationGeneration(slot) &&
+    seenAt !== null && Date.now() - seenAt >= 0 && Date.now() - seenAt < 30_000;
+}
 export async function externalBrowserConnection(slot: ChatSlot): Promise<SlotConnection> {
   const browserId = await externalBrowserId(slot);
   const seenAt = browserId ? seen.get(`${slot}:${browserId}`) ?? null : null;

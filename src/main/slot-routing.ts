@@ -8,8 +8,9 @@
  */
 import { getConfig } from './config.js';
 import { getSession } from './session/store.js';
-import { CHAT_SLOTS, type ChatSlot, type SlotConfig, type SlotConnection } from '../shared/slots.js';
+import { CHAT_SLOTS, slotAllowsExternalBrowser, type ChatSlot, type SlotConfig, type SlotConnection } from '../shared/slots.js';
 import { embeddedBrowserBindingMatches } from './cos-browser/slot-connection.js';
+import { externalBrowserSlotConnected } from './external-browser-slot.js';
 
 export interface SlotRoutingBackend {
   getSlotConfig(slot: ChatSlot): SlotConfig | null;
@@ -100,8 +101,14 @@ export function browserAllowedInSlot(slot: ChatSlot, browserId: string | null): 
   if (!browserId || !getSlotRoutingConfig(slot)) return false;
   // A configured embedded browser must be bound by that partition's native
   // worker IPC. A spoofed HTTP browserId alone is insufficient.
-  if (installed && getSlotRoutingConfig(slot)?.browser === 'cos' &&
-      !embeddedBrowserBindingMatches(slot, browserId)) return false;
+  const config = getSlotRoutingConfig(slot);
+  if (installed && config?.browser === 'cos') {
+    if (embeddedBrowserBindingMatches(slot, browserId)) return true;
+    if (!slotAllowsExternalBrowser(config) || !externalBrowserSlotConnected(slot, browserId)) return false;
+    const duplicate = CHAT_SLOTS.some(candidate => candidate !== slot &&
+      (embeddedBrowserBindingMatches(candidate, browserId) || externalBrowserSlotConnected(candidate, browserId)));
+    return !duplicate;
+  }
   if (!installed) {
     // Once non-default profiles are configured, no browser may be guessed
     // using the global choice. A host must supply observed connection proof.

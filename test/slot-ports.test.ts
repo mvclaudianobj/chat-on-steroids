@@ -39,6 +39,17 @@ describe('dedicated secondary slot ports', () => {
     expect(secondarySlotPortCandidates(current, 2, 'bridgePort')).toEqual([8766]);
   });
 
+  it('keeps a separately opted-in Chrome extension on the slot port beside the built-in browser', () => {
+    const current = config({
+      2: { slot: 2, label: '2', browser: 'cos', externalBrowserEnabled: true, bridgePort: 48_761, mcpPort: 49_760,
+        tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 },
+      3: { slot: 3, label: '3', browser: 'cos', externalBrowserEnabled: false, bridgePort: 48_762, mcpPort: 49_761,
+        tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 }
+    });
+    expect(secondarySlotPortCandidates(current, 2, 'bridgePort')).toEqual([8766]);
+    expect(secondarySlotPortCandidates(current, 3, 'bridgePort')[0]).toBe(48_762);
+  });
+
   it('skips the primary port when the user fixed it to the slot default', () => {
     const current = { ...config(undefined), ui: { browserBridgePort: 8766 } } as Config;
     expect(secondarySlotPortCandidates(current, 2, 'bridgePort')[0]).not.toBe(8766);

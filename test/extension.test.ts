@@ -849,6 +849,15 @@ it('renews a refused built-in Slot 2 proof immediately and retries only port 876
   expect(fetches.every(row => row.url.startsWith('http://127.0.0.1:8766/'))).toBe(true);
 });
 
+it('reports that an external Chrome profile needs explicit Slot 2 authorization', async () => {
+  const fetch = vi.fn(async (_input: string) => response(403, { error: 'external_browser_not_configured_for_slot' }));
+  const worker = loadWorker({ local: new FakeStorageArea({ requestedSlot: 2 }), session: new FakeStorageArea(), fetch });
+  const status = await worker.sendPopup({ type: 'status' });
+  expect(status.connected).toBe(false);
+  expect(status.pairError).toEqual({ error: 'external_browser_not_enabled' });
+  expect(fetch.mock.calls.map(call => new URL(String(call[0])).port)).toEqual(['8766']);
+});
+
 it('defaults an external profile without a slot to Slot 1, then honors an explicit Slot 2', async () => {
   const local = new FakeStorageArea({ port: 8765, token: 'old-profile-token' });
   const session = new FakeStorageArea();

@@ -524,7 +524,8 @@ export function mainTexts(): Record<MainText, string> {
     'Disconnect external browser · Slot {0}': t('Disconnect external browser · Slot {0}'),
     'Revoke this Chrome profile from slot {0}?': t('Revoke this Chrome profile from slot {0}?'),
     'This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.': t('This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.'),
-    'Revoke profile': t('Revoke profile')
+    'Revoke profile': t('Revoke profile'),
+    'This also revokes the paired external browser profile for this slot.': t('This also revokes the paired external browser profile for this slot.')
   };
 }
 

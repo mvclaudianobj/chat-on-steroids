@@ -167,6 +167,8 @@ import { answerUserRequest, clearProjectNote, findSessionByConversation, getSess
 import { moveSessionToSlot } from './session/store.js';
 import { CHAT_SLOTS, SLOTS_IPC, SLOT_SETUP_STEPS, type ChatSlot, type SlotSetupStepStatus, type SlotsSnapshot } from '../shared/slots.js';
 import { getConfiguredSlotBrowserConfig, getSlotRoutingConfig, owningSlot, slotConnection } from './slot-routing.js';
+import { revokeExternalBrowser } from './external-browser-slot.js';
+import { browserControl } from './browser-control.js';
 import { deleteSchedule, listScheduleItems, listSchedules, runScheduleNow, safeFailureReason, saveSchedule, scheduleRepeatSchema, setSchedulePaused } from './scheduled-runs.js';
 import { formatLogAsJson, formatLogForClipboard, getLog, logInfo, logWarn, onLog } from './logger.js';
 import { markStartup } from './startup-timing.js';
@@ -215,7 +217,9 @@ import {
   unpair,
   followChatInBackground,
   browserPickupContext,
-  notifyBrowserActivity
+  notifyBrowserActivity,
+  observedExternalSlotConnection,
+  revokeSlotBrowserWake
 } from './bridge.js';
 import { automaticClosedTabCounts } from './bridge.js';
 import { forgetHistoryGovernorConversation } from './bridge.js';
@@ -1058,6 +1062,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     slot: z.union([z.literal(1), z.literal(2), z.literal(3)]),
     label: z.string().trim().min(1).max(60),
     browser: z.enum(CHAT_BROWSERS),
+    externalBrowserEnabled: z.boolean().optional(),
     profileId: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._:-]+$/).optional(),
     tabsToKeepOpen: z.number().int().min(1).max(50).nullable(),
     closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable(),
@@ -1107,7 +1112,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   };
   const slotsSnapshot = (): SlotsSnapshot => ({
     slots: Object.fromEntries(CHAT_SLOTS.map(slot => [slot, { ...getConfig().ui.slots![slot] }])) as SlotsSnapshot['slots'],
-    connections: Object.fromEntries(CHAT_SLOTS.map(slot => [slot, slotConnection(slot)])) as SlotsSnapshot['connections']
+    connections: Object.fromEntries(CHAT_SLOTS.map(slot => [slot, slotConnection(slot)])) as SlotsSnapshot['connections'],
+    externalConnections: { 2: observedExternalSlotConnection(2), 3: observedExternalSlotConnection(3) }
   });
   handle(SLOTS_IPC.get, async (_payload, event) => {
     if (!ownerFrame(event)) throw new Error('Window not authorized');
@@ -1520,11 +1526,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       (before.enabled === true && choice.enabled !== true) ||
       (before.profileId !== choice.profileId && before.profileId !== undefined) ||
       before.vaultResetPending === true);
+    const revokingExternal = choice.slot !== 1 && before.externalBrowserEnabled === true &&
+      choice.externalBrowserEnabled !== true;
     const decision = await dialog.showMessageBox(window, {
       type: 'question', title: mainText('Edit browser slot (CEO)'),
       message: mainText('Apply these browser slot settings?'),
       detail: `Slot ${choice.slot}: ${choice.label} · ${choice.browser} · ${choice.enabled === true || choice.slot === 1 ? 'enabled' : 'disabled'}` +
-        (retiring ? '\n' + mainText('Disabling this slot will revoke approvals and permanently delete its slot API key, plugin secrets and private plugin data. Other slots are unchanged.') : ''),
+        (retiring ? '\n' + mainText('Disabling this slot will revoke approvals and permanently delete its slot API key, plugin secrets and private plugin data. Other slots are unchanged.') : '') +
+        (revokingExternal ? '\n' + mainText('This also revokes the paired external browser profile for this slot.') : ''),
       buttons: [mainText('Cancel'), mainText('Apply slot settings')],
       defaultId: 0, cancelId: 0, noLink: true
     });
@@ -1538,7 +1547,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if (choice.slot !== 1 && before.enabled === true && before.profileId !== choice.profileId)
         throw new Error('Disable this slot before changing its browser profile');
       const shouldRetire = retiring;
-      const updated = await updateConfig(config => {
+      await updateConfig(config => {
       // A queued settings transaction may start after the initial recheck.
       requireMarkspanelAccess();
       if (ownerFrame(event) !== window)
@@ -1555,6 +1564,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       } };
       return { ...config, ui: { ...config.ui, slots } };
       }, async () => {
+        if (revokingExternal) {
+          const slot = choice.slot as 2 | 3;
+          revokeSlotBrowserWake(slot);
+          try { await revokeExternalBrowser(slot); }
+          finally { revokeSlotBrowserWake(slot); }
+          browserControl.revokeSlot(slot);
+        }
         if (shouldRetire && choice.slot !== 1) {
           const slot = choice.slot as 2 | 3;
           const committed = getConfig().ui.slots?.[slot];
@@ -1576,7 +1592,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         });
       }
       push('state:changed', await buildState());
-      return { ok: true, data: { slots: updated.ui.slots!, connections: slotsSnapshot().connections } satisfies SlotsSnapshot };
+      return { ok: true, data: slotsSnapshot() };
     } catch (error) { return { ok: false, error: slotFailure(error,
       { slot: choice.slot, enabled: choice.slot === 1 || choice.enabled === true }) }; }
   });

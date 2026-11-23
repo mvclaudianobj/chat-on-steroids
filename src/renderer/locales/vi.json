@@ -6867,5 +6867,15 @@
   "Revoke external browser profile": "Thu hồi hồ sơ trình duyệt bên ngoài",
   "External browser could not be disconnected": "Không thể ngắt kết nối trình duyệt bên ngoài",
   "External browser profile revoked": "Đã thu hồi hồ sơ trình duyệt bên ngoài",
-  "Cancelled and removed after remaining pending for more than 60 minutes.": "Đã hủy và xóa khỏi hàng đợi sau hơn 60 phút chưa hoàn tất."
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Đã hủy và xóa khỏi hàng đợi sau hơn 60 phút chưa hoàn tất.",
+  "Allow Chrome extension on this slot": "Cho phép tiện ích Chrome trên slot này",
+  "This pairs a separate Chrome extension profile alongside the built-in browser. Each connection has its own authorization.": "Ghép nối một hồ sơ tiện ích Chrome riêng bên cạnh trình duyệt tích hợp. Mỗi kết nối có quyền riêng.",
+  "External browser connected": "Đã kết nối trình duyệt bên ngoài",
+  "External browser disconnected": "Trình duyệt bên ngoài đã ngắt kết nối",
+  "This also revokes the paired external browser profile for this slot.": "Thao tác này cũng thu hồi hồ sơ trình duyệt bên ngoài đã ghép nối với slot này.",
+  "Use the built-in browser and Chrome extension side by side in one slot.": "Use the built-in browser and Chrome extension side by side in one slot.",
+  "Pair Chrome alongside the built-in browser": "Pair Chrome alongside the built-in browser",
+  "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.": "Enable the external extension for a slot in Settings → Slots; each browser keeps a separate authorization.",
+  "See why Chrome cannot connect": "See why Chrome cannot connect",
+  "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible.": "The extension now explains when a slot needs explicit authorization instead of only showing App inaccessible."
 }

@@ -1306,5 +1306,8 @@
   },
   "popup_slot_selection_help": {
     "message": "Bu tarayıcı profiline atanmış yuvayı seçin. Chat Marks bağlantı için onayınızı isteyecek."
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "Bu slotta Chrome uzantısına henüz izin verilmiyor. Chat Marks’ta Ayarlar → Slotlar’ı açın, “Bu slota Chrome uzantısına izin ver” seçeneğini etkinleştirip kaydedin ve yeniden bağlanın."
   }
 }

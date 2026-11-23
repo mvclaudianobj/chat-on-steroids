@@ -9,6 +9,11 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.33] — Pair Chrome with the built-in browser
+
+- Add a per-slot opt-in for a separately paired Chrome extension beside the built-in browser.
+- Keep native browser proof and external browser credentials separate; display the external connection state and provide a setup-specific popup error.
+
 ## [2.1.54.32] — Recover slot-specific browser connections
 
 - Default extension profiles without a saved slot to Slot 1; keep explicit Slot 2 and Slot 3 selections on their own ports.

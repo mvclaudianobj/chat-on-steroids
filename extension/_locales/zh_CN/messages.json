@@ -1255,5 +1255,8 @@
   },
   "popup_slot_selection_help": {
     "message": "选择分配给此浏览器配置文件的槽位。Chat Marks 会请求你批准连接。"
+  },
+  "popup_external_browser_not_enabled": {
+    "message": "此槽位尚未允许 Chrome 扩展程序。在 Chat Marks 中打开“设置 → 槽位”，启用“允许此槽位使用 Chrome 扩展程序”，保存后重新连接。"
   }
 }
