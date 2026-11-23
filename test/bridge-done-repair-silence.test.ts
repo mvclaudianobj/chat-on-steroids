@@ -140,8 +140,10 @@ beforeAll(async () => {
   initSessionStore(dir);
   initDurableStore(dir);
   const config = defaultConfig();
+  const slots = { ...config.ui.slots!, 1: { ...config.ui.slots![1], browser: 'cos' as const } };
   await saveConfig({
     ...config,
+    ui: { ...config.ui, slots },
     sessions: { ...config.sessions, record: true },
     // A plain chat is recovered on silence only when the user turned that on.
     multiAgent: { ...config.multiAgent, enabled: true, recoverAgentTabs: true }
