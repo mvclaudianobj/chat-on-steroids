@@ -41,9 +41,7 @@ async function post(route: string, body: unknown) {
 beforeAll(async () => {
   directory = await makeTempDir('clf-completion-integration-');
   initConfigPath(directory); initSecretsPath(directory); initDurableStore(directory); initSessionStore(directory);
-  const config = defaultConfig();
-  const slots = { ...config.ui.slots!, 1: { ...config.ui.slots![1], browser: 'cos' as const } };
-  await saveConfig({ ...config, ui: { ...config.ui, slots } });
+  await saveConfig(defaultConfig());
   registerIpc(() => ({ isDestroyed: () => false, webContents: { send: pushed } }) as never, () => undefined);
   await startBridge();
   const paired = await post('/pair', {});
@@ -54,9 +52,7 @@ beforeEach(async () => {
   await writeDurableNow('session-input', []);
   await writeDurableNow('plugin-refresh', []);
   goal.resetGoalStateForTests(); input.resetInputForTests(); pushed.mockClear();
-  const config = defaultConfig();
-  const slots = { ...config.ui.slots!, 1: { ...config.ui.slots![1], browser: 'cos' as const } };
-  await saveConfig({ ...config, ui: { ...config.ui, slots }, goal: { ...config.goal, enabled: false } });
+  await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: false } });
 });
 afterAll(async () => {
   await stopBridge(); await flushDurable(); resetSessionStoreForTests(); resetDurableForTests();

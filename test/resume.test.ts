@@ -155,10 +155,9 @@ beforeAll(async () => {
   initSessionStore(dir);
   initDurableStore(dir);
   const baseConfig = defaultConfig();
-  const slots = { ...baseConfig.ui.slots!, 1: { ...baseConfig.ui.slots![1], browser: 'cos' as const } };
-  await saveConfig({ ...baseConfig, ui: { ...baseConfig.ui, slots }, sessions: { ...baseConfig.sessions, record: true } });
+  await saveConfig({ ...baseConfig, sessions: { ...baseConfig.sessions, record: true } });
   const port = await startBridge();
-  expect(port, 'no ephemeral loopback port was available for the embedded browser fixture').not.toBeNull();
+  expect(port, 'no loopback port in 8765-8769 was free').not.toBeNull();
   base = `http://127.0.0.1:${port}`;
 });
 

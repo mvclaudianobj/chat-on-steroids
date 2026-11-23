@@ -9,6 +9,12 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.32] — Recover slot-specific browser connections
+
+- Default extension profiles without a saved slot to Slot 1; keep explicit Slot 2 and Slot 3 selections on their own ports.
+- Renew a rejected native Slot 2/3 proof and retry discovery once on that slot's assigned listener.
+- Route browser tools using the verified session slot.
+
 ## [2.1.54.31] — Keep account slots and browser tools independent
 
 - Route companion-extension browser tools through the selected account slot's own bridge and fixed port, with explicit profile pairing and revocation.

@@ -384,7 +384,13 @@ function load() {
 async function loadOnce() {
   const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'requestedSlot', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
   port = typeof stored.port === 'number' ? stored.port : null;
-  requestedSlot = stored.requestedSlot === 1 || stored.requestedSlot === 2 || stored.requestedSlot === 3 ? stored.requestedSlot : null;
+  // An omitted slot is the legacy/default account, Slot 1. Malformed saved
+  // values stay unselected; a bad identity must not silently route to another slot.
+  const savedSlot = stored.requestedSlot;
+  requestedSlot = savedSlot === undefined || savedSlot === null ? 1
+    : savedSlot === 1 || savedSlot === 2 || savedSlot === 3 ? savedSlot : null;
+  if (savedSlot === undefined || savedSlot === null)
+    await chrome.storage.local.set({ requestedSlot });
   connectorNames = cleanConnectorNames(stored.connectorNames);
   setBackgroundPlacement(stored.backgroundPlacement);
   ownCoreApp = cleanOwnCoreApp(stored.ownCoreApp);
@@ -1248,12 +1254,33 @@ async function hello(candidate) {
       cache: 'no-store',
       headers: versionHeaders()
     }, HELLO_TIMEOUT_MS);
-    if (!response.ok) return null;
+    if (!response.ok) {
+      // The dedicated embedded-slot listener distinguishes a stale native proof
+      // from an app that is absent. Preserve only these fixed error codes so
+      // discovery can renew custody and retry this same slot once.
+      if (globalThis.__cosBrowserWorker && response.status === 403) {
+        const refusal = await response.json().catch(() => null);
+        if (refusal?.error === 'slot_port_proof_mismatch')
+          return { slotProofRefusal: refusal.error };
+      }
+      return null;
+    }
     const body = await response.json();
     return body && body.app === 'chat-on-steroids' ? body : null;
   } catch {
     return null;
   }
+}
+
+/** A stale embedded proof is renewed natively, then retried once on its assigned listener. */
+async function helloForDiscovery(candidate) {
+  let body = await hello(candidate);
+  if (!body?.slotProofRefusal || !globalThis.__cosBrowserWorker) return body;
+  const slot = nativeSlotNumber;
+  if ((slot !== 2 && slot !== 3) || candidate !== nativeBridgePort) return null;
+  if (!await refreshNativeSlotBinding() || nativeSlotNumber !== slot || nativeBridgePort !== candidate) return null;
+  body = await hello(candidate);
+  return body?.slotProofRefusal ? null : body;
 }
 
 /**
@@ -1338,21 +1365,6 @@ function discover(force = false) {
       discoveryFailures = 0;
       discoveryRetryAt = 0;
     } else if (globalThis.__cosBrowserWorker) {
-      // A dedicated listener can reject /hello while Electron is replacing its
-      // extension worker. The new worker receives a fresh native proof here;
-      // retry discovery immediately with that proof instead of leaving the
-      // popup in "Looking for app" until the exponential retry window expires.
-      void refreshNativeSlotBinding().then(refreshed => {
-        if (!refreshed) return;
-        // Keep the status pass non-blocking. `discoverNow` publishes the
-        // accepted port/token itself, so the next poll observes the result.
-        void discoverNow(true).then(rebound => {
-          if (rebound) {
-            discoveryFailures = 0;
-            discoveryRetryAt = 0;
-          }
-        });
-      });
       discoveryFailures = Math.min(discoveryFailures + 1, 7);
       discoveryRetryAt = Date.now() + Math.min(30_000, 500 * 2 ** (discoveryFailures - 1));
     }
@@ -1445,9 +1457,11 @@ async function discoverNow(force, anyInstance = false) {
   };
   // The CoS copy never leaves its own app, even on an explicit Connect.
   const fallbackAllowed = anyInstance && !cosAppInstance;
+  const attemptedCandidates = new Set();
   if (port !== null && !force) {
     if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol, instance: appInstance };
-    const body = await hello(port);
+    attemptedCandidates.add(port);
+    const body = await helloForDiscovery(port);
     if (body && matches(body)) {
       if (body.disconnected === true) await latchAppDisconnect();
       const found = acceptPort(port, body);
@@ -1461,7 +1475,9 @@ async function discoverNow(force, anyInstance = false) {
       ? (Number.isInteger(nativeBridgePort) ? [nativeBridgePort] : []) : PORTS) : [fixedPort];
   if (!globalThis.__cosBrowserWorker && !Number.isInteger(fixedPort)) return null;
   for (const candidate of candidates) {
-    const body = await hello(candidate);
+    if (attemptedCandidates.has(candidate)) continue;
+    attemptedCandidates.add(candidate);
+    const body = await helloForDiscovery(candidate);
     if (!body) continue;
     if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;
     // Another app instance (an installed app beside `npm run dev`): not ours, keep looking.

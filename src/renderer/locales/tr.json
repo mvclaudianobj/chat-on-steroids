@@ -6953,5 +6953,6 @@
   "Revoke profile": "Profili kaldır",
   "Revoke external browser profile": "Harici tarayıcı profilinin erişimini kaldır",
   "External browser could not be disconnected": "Harici tarayıcı bağlantısı kesilemedi",
-  "External browser profile revoked": "Harici tarayıcı profilinin erişimi kaldırıldı"
+  "External browser profile revoked": "Harici tarayıcı profilinin erişimi kaldırıldı",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "60 dakika boyunca tamamlanmadan beklediği için iptal edildi ve kuyruktan kaldırıldı."
 }

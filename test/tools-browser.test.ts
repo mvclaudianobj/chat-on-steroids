@@ -102,6 +102,19 @@ describe('Desktop browser invocation boundary',()=>{
     expect((await reg.call('browser_tabs',{action:'list'})).content[0].text).toContain('SLOT_REQUIRED');
     expect(state.execute).not.toHaveBeenCalled();
   });
+  it('routes each browser request from its exact session slot without a model-supplied slot',async()=>{
+    const reg=registrar();
+    state.caller={sessionId:'slot-two-session',conversationId:'slot-two-chat'};state.slot=2;
+    await reg.call('browser_tabs',{action:'list'});
+    expect(state.execute.mock.calls[0]!.slice(2,4)).toEqual(['session:slot-two-session','slot-two-chat']);
+    expect(state.execute.mock.calls[0]![5]).toBe(2);
+    expect(reg.tools.get('browser_tabs')!.schema.safeParse({action:'list',slot:1}).success).toBe(false);
+
+    state.caller={sessionId:'slot-three-session',conversationId:'slot-three-chat'};state.slot=3;
+    await reg.call('browser_tabs',{action:'list'});
+    expect(state.execute.mock.calls[1]!.slice(2,4)).toEqual(['session:slot-three-session','slot-three-chat']);
+    expect(state.execute.mock.calls[1]![5]).toBe(3);
+  });
   it('retains exact session ownership and refuses superseded or blocked caller execution',async()=>{
     state.caller={sessionId:'session-a',conversationId:'chat-a'};
     await registrar().call('browser_tabs',{action:'attach',tabId});

@@ -589,9 +589,11 @@ it('trusts a strict CoS opening through the configured session-policy fence only
 });
 
 it('saves port choices, merges stale snapshots and serializes concurrent port edits', async () => {
+  const ports = await import('../src/main/bridge-ports.js');
   const bridge = await import('../src/main/bridge.js');
   const bridgePortOverride = process.env.CLF_BRIDGE_PORTS;
   delete process.env.CLF_BRIDGE_PORTS;
+  const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [0], overridden: false });
   try {
     const original = getConfig();
     const slots = { ...original.ui.slots!, 1: { ...original.ui.slots![1], browser: 'cos' as const } };
@@ -604,6 +606,7 @@ it('saves port choices, merges stale snapshots and serializes concurrent port ed
     expect(getConfig().ui).toMatchObject({ browserBridgePort: 8769, theme: 'light' });
     expect(bridge.bridgePort()).toBe(active);
   } finally {
+    selection.mockRestore();
     if (bridgePortOverride === undefined) delete process.env.CLF_BRIDGE_PORTS;
     else process.env.CLF_BRIDGE_PORTS = bridgePortOverride;
   }
@@ -753,8 +756,9 @@ it('publishes the owning session when delivered input history is revised in plac
   const send = vi.fn();
   currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents: { send } };
   const owners = () => send.mock.calls.filter(([channel, change]) => channel === 'session:changed' && change?.sessionIds?.includes(session.id));
-  const row = { id, sessionId: session.id, text: 'Revised fixture', mode: 'auto', model: null, reasoningEffort: null, dueAt: 100,
-    createdAt: 100, owner: 'request', conversationId: 'input-revision-owner', offeredAt: 200, historyRecorded: false };
+  const now = Date.now();
+  const row = { id, sessionId: session.id, text: 'Revised fixture', mode: 'auto', model: null, reasoningEffort: null, dueAt: now,
+    createdAt: now, owner: 'request', conversationId: 'input-revision-owner', offeredAt: now, historyRecorded: false };
   try {
     await writeDurableNow('session-input', [{ ...row, state: 'tool' }]);
     input.resetInputForTests();

@@ -6866,5 +6866,6 @@
   "Revoke profile": "プロファイルを取り消す",
   "Revoke external browser profile": "外部ブラウザープロファイルを取り消す",
   "External browser could not be disconnected": "外部ブラウザーを切断できませんでした",
-  "External browser profile revoked": "外部ブラウザープロファイルを取り消しました"
+  "External browser profile revoked": "外部ブラウザープロファイルを取り消しました",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "60分を超えて未完了のまま保留されたため、キャンセルしてキューから削除しました。"
 }

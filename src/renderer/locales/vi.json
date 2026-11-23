@@ -6866,5 +6866,6 @@
   "Revoke profile": "Thu hồi hồ sơ",
   "Revoke external browser profile": "Thu hồi hồ sơ trình duyệt bên ngoài",
   "External browser could not be disconnected": "Không thể ngắt kết nối trình duyệt bên ngoài",
-  "External browser profile revoked": "Đã thu hồi hồ sơ trình duyệt bên ngoài"
+  "External browser profile revoked": "Đã thu hồi hồ sơ trình duyệt bên ngoài",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Đã hủy và xóa khỏi hàng đợi sau hơn 60 phút chưa hoàn tất."
 }

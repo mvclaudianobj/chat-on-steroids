@@ -6866,5 +6866,6 @@
   "Revoke profile": "撤销配置文件",
   "Revoke external browser profile": "撤销外部浏览器配置文件",
   "External browser could not be disconnected": "无法断开外部浏览器",
-  "External browser profile revoked": "已撤销外部浏览器配置文件"
+  "External browser profile revoked": "已撤销外部浏览器配置文件",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "等待超过 60 分钟仍未完成，已取消并从队列中移除。"
 }

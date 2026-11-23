@@ -816,7 +816,7 @@ function loadWorker(options: {
   };
 }
 
-it('rebinds the built-in Slot 2 extension after a stale proof and retries only port 8766', async () => {
+it('renews a refused built-in Slot 2 proof immediately and retries only port 8766', async () => {
   const slotCalls: Array<{ name: string; args: unknown[] }> = [];
   const fetches: Array<{ url: string; headers: Record<string, string> }> = [];
   const cosWorker = { call: vi.fn(async (name: string, args: unknown[]) => {
@@ -831,42 +831,43 @@ it('rebinds the built-in Slot 2 extension after a stale proof and retries only p
     if (input.endsWith('/hello')) {
       fetches.push({ url: input, headers });
       helloCount++;
-      return helloCount <= 2 ? response(403, {}) : response(200, { app: 'chat-on-steroids', paired: true });
+      return helloCount === 1
+        ? response(403, { error: 'slot_port_proof_mismatch' })
+        : response(200, { app: 'chat-on-steroids', paired: true });
     }
     if (input.endsWith('/status')) return response(200, { ok: true, repairs: [] });
     return response(404, {});
   });
   const worker = loadWorker({ local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
     session: new FakeStorageArea(), fetch, cosWorker });
-  const settle = async () => { for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
-  await worker.sendPopup({ type: 'status' });
-  await settle();
   const recovered = await worker.sendPopup({ type: 'status' });
   expect(recovered.connected).toBe(true);
   expect(slotCalls.filter(row => row.name === 'app.slotBinding')).toHaveLength(2);
-  expect(fetches.map(row => new URL(row.url).port)).toEqual(['8766', '8766', '8766']);
+  expect(fetches.map(row => new URL(row.url).port)).toEqual(['8766', '8766']);
   expect(fetches[0]?.headers['x-extension-slot-proof']).toBe('A'.repeat(43));
-  expect(fetches.at(-1)?.headers['x-extension-slot-proof']).toBe('B'.repeat(43));
+  expect(fetches[1]?.headers['x-extension-slot-proof']).toBe('B'.repeat(43));
   expect(fetches.every(row => row.url.startsWith('http://127.0.0.1:8766/'))).toBe(true);
 });
 
-it('requires an explicit external slot and probes only that fixed port without scanning', async () => {
+it('defaults an external profile without a slot to Slot 1, then honors an explicit Slot 2', async () => {
   const local = new FakeStorageArea({ port: 8765, token: 'old-profile-token' });
   const session = new FakeStorageArea();
   const fetch = vi.fn(async (input: string) => {
     const url = new URL(input);
-    if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false, slot: 2 });
+    if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false,
+      slot: Number(url.port) === 8766 ? 2 : 1 });
     return response(503, {});
   });
   const worker = loadWorker({ local, session, fetch, legacyNoSlot: true });
-  const unselected = await worker.sendPopup({ type: 'status' });
-  expect(unselected).toMatchObject({ connected: false, selectedSlot: null });
-  expect(fetch).not.toHaveBeenCalled();
+  const defaultSlot = await worker.sendPopup({ type: 'status' });
+  expect(defaultSlot).toMatchObject({ connected: true, paired: true, selectedSlot: 1, port: 8765 });
+  const beforeSlotChange = fetch.mock.calls.length;
+  expect(fetch.mock.calls.every(([input]) => new URL(input).port === '8765')).toBe(true);
 
   expect(await worker.sendPopup({ type: 'select_slot', slot: 2 })).toEqual({ ok: true, slot: 2 });
   const selected = await worker.sendPopup({ type: 'status' });
   expect(selected).toMatchObject({ connected: true, paired: false, selectedSlot: 2, port: 8766 });
-  expect(fetch.mock.calls.map(([input]) => new URL(input).port)).toEqual(['8766']);
+  expect(fetch.mock.calls.slice(beforeSlotChange).every(([input]) => new URL(input).port === '8766')).toBe(true);
   expect(local.data).toMatchObject({ requestedSlot: 2, port: 8766 });
   expect(local.data.token).toBeNull();
 });
@@ -880,20 +881,31 @@ it('refuses an app on the fixed port when its listener reports a different slot'
   expect(fetch.mock.calls.map(([input]) => new URL(input).port)).toEqual(['8766']);
 });
 
-it('does not infer a slot from legacy port/token storage or silently re-pair after selecting one', async () => {
+it('does not route a malformed stored slot to the Slot 1 default', async () => {
+  const fetch = vi.fn(async () => response(200, { app: 'chat-on-steroids', slot: 1 }));
+  const worker = loadWorker({ local: new FakeStorageArea({ requestedSlot: 4, port: 8765 }),
+    session: new FakeStorageArea(), fetch, legacyNoSlot: true });
+
+  const status = await worker.sendPopup({ type: 'status' });
+
+  expect(status).toMatchObject({ connected: false, selectedSlot: null });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('defaults legacy port/token storage to Slot 1 without silently re-pairing', async () => {
   const local = new FakeStorageArea({ port: 8765, token: 'old-token' });
   const fetch = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
     ? response(200, { app: 'chat-on-steroids', paired: false, slot: 1 })
     : response(200, { token: 'must-not-be-issued' }));
   const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, legacyNoSlot: true });
   await worker.startup();
-  await worker.sendPopup({ type: 'status' });
-  expect(fetch).not.toHaveBeenCalled();
+  const status = await worker.sendPopup({ type: 'status' });
+  expect(status).toMatchObject({ selectedSlot: 1 });
+  const paths = fetch.mock.calls.map(([input]) => new URL(input).pathname);
+  expect(paths[0]).toBe('/hello');
+  expect(paths).not.toContain('/pair');
   expect(local.data.token).toBe('old-token');
-  expect(await worker.sendPopup({ type: 'select_slot', slot: 1 })).toMatchObject({ ok: true, slot: 1 });
-  await worker.sendPopup({ type: 'status' });
-  expect(fetch.mock.calls.map(([input]) => new URL(input).pathname)).toEqual(['/hello']);
-  expect(local.data.token).toBeNull();
+  expect(local.data.requestedSlot).toBe(1);
   expect(local.data.port).toBe(8765);
 });
 

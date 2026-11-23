@@ -6953,5 +6953,6 @@
   "Revoke profile": "Profil trennen",
   "Revoke external browser profile": "Externes Browserprofil widerrufen",
   "External browser could not be disconnected": "Externer Browser konnte nicht getrennt werden",
-  "External browser profile revoked": "Zugriff des externen Browserprofils widerrufen"
+  "External browser profile revoked": "Zugriff des externen Browserprofils widerrufen",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Nach mehr als 60 Minuten ohne Abschluss aus der Warteschlange entfernt."
 }

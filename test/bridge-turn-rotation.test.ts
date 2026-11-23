@@ -148,8 +148,7 @@ beforeAll(async () => {
   initSessionStore(dir);
   initDurableStore(dir);
   const config = defaultConfig();
-  const slots = { ...config.ui.slots!, 1: { ...config.ui.slots![1], browser: 'cos' as const } };
-  await saveConfig({ ...config, ui: { ...config.ui, slots }, sessions: { ...config.sessions, record: true } });
+  await saveConfig({ ...config, sessions: { ...config.sessions, record: true } });
   const port = await startBridge();
   expect(port).not.toBeNull();
   base = `http://127.0.0.1:${port}`;

@@ -284,17 +284,13 @@ export function heldBySendCheck(row: InputEntry, now = Date.now()): boolean {
 }
 const STATE = 'session-input';
 const TOOL_INPUT_TEXT_BYTES = 128000;
-/** A confirmed send receipt lands in seconds. This only bounds one that is never reported. */
+/** Pending inputs must not reserve a chat indefinitely. */
+const PENDING_INPUT_MAX_AGE_MS = 60 * 60_000;
+/** A manually authorized native Send keeps the existing shorter receipt wait. */
 const UNCERTAIN_SEND_MS = 15 * 60_000;
 const UNCLAIMED_PICKUP_RETRY_MIN_MS = 2 * 60_000;
 const UNCLAIMED_PICKUP_RETRY_MAX_AGE_MS = 30 * 60_000;
-/**
- * The same bound for the sends the one above leaves in custody: an automatic Continue, a new
- * chat's first message and a combined delivery. Their own paths normally settle them in seconds
- * to minutes. Measured 2026-09-27, seven such rows had waited in `browser` for up to ten days;
- * each kept its chat protected and told the extension an input was still in flight.
- */
-const ABANDONED_SEND_MS = 6 * 60 * 60_000;
+const STALE_PENDING_INPUT = 'Cancelled and removed after remaining pending for more than 60 minutes.';
 const UNCONFIRMED_SEND = 'Stopped waiting for delivery confirmation. The message may already have been sent; it will not be resent.';
 /**
  * The page clicked native Send, but no row it could read proved the message arrived (#821: an
@@ -764,6 +760,8 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
   // Slot admission is ordered and stateful, so inspect scheduled rows serially in the
   // same queue order as pendingBrowserInputs before calculating their eligible time.
   const releasedScheduledClaims: string[] = [];
+  const staleQueueRemoved = new Set<string>();
+  const staleQueueCancelled = new Set<string>();
   const scheduledEligibility = new Map<string, boolean>();
   for (const row of ordered(current)) if (row.scheduled && row.state === 'queued')
     scheduledEligibility.set(row.id, await scheduledPickupEligible(row, current));
@@ -806,9 +804,25 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
       if (targetEnded || newerTurn || newerBoundary || ownerChanged) return { ...row, state: 'failed',
         error: 'Not injected: the selected turn ended before an eligible tool call.' };
     }
-    if (row.state === 'tool') return settleToolInputFromFinal(row);
+    if (row.state === 'tool') {
+      row = await settleToolInputFromFinal(row);
+      if (terminal(row)) return row;
+    }
+    const now = Date.now();
+    const pendingSince = row.scheduled ? Math.max(row.createdAt, row.dueAt) : row.createdAt;
+    if (['queued', 'browser', 'tool'].includes(row.state) && (!row.scheduled || row.dueAt <= now) &&
+        now - pendingSince >= PENDING_INPUT_MAX_AGE_MS) {
+      staleQueueCancelled.add(row.id);
+      const linked = row.companionInputId
+        ? current.find(other => other.id === row.companionInputId)
+        : current.find(other => other.companionInputId === row.id);
+      const bundle = linked ? [row, linked] : [row];
+      const safelyUnsent = bundle.every(item => item.state !== 'tool' && neverAuthorized(item) &&
+        item.deliveredAt === undefined && item.messageId === undefined);
+      if (safelyUnsent) for (const item of bundle) staleQueueRemoved.add(item.id);
+      return { ...row, state: 'cancelled', error: safelyUnsent ? STALE_PENDING_INPUT : UNCONFIRMED_SEND };
+    }
     if (row.state === 'queued' && row.scheduled) {
-      const now = Date.now();
       const eligible = scheduledEligibility.get(row.id) === true;
       const since = row.scheduledPickupSince;
       const interval = since === undefined ? 0 : Math.max(0, now - since);
@@ -831,6 +845,11 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
         !row.error?.startsWith('Message queued. ') &&
         Date.now() - Math.max(row.createdAt, row.dueAt, row.sendCheck?.nextAt ?? 0, await heldUntil(row), row.slotHold?.at ?? 0) >= 60_000)
       return { ...row, state: 'failed', pickupFailedAt: Date.now(), error: 'Not sent: the browser did not pick up this message within 60 seconds.' };
+    // A known manual Send with no receipt keeps its stricter existing bound. It is
+    // cancelled as uncertain, never deleted or offered again; a late receipt can land.
+    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && !row.recovery &&
+        !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS)
+      return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
     // Preparation can expire before Send. Once authorized, this exact claim owns
     // the uncertain outcome until receipt or explicit cancellation, regardless of
     // how long ChatGPT takes to assign its durable conversation identity.
@@ -876,33 +895,23 @@ async function expireQueued(current: InputEntry[]): Promise<InputEntry[]> {
         ? 'Not sent: browser preparation timed out. This attempt was cancelled.'
         : UNCONFIRMED_SEND };
     }
-    // An authorized claim that never reports its outcome is already unsendable: a
-    // browser row past authorization is not preparable, so no path re-offers or
-    // replays it. Left in place it still owns its whole session, so every later
-    // message waits behind an outcome nobody will ever publish. Retire it visibly
-    // after a bounded wait; a late receipt still records the delivery. Automatic
-    // Continue and a combined delivery keep their existing custody. A new chat's
-    // first send is retired the same way: held for hours it was invisible and kept
-    // every automatic extension update waiting (2.1.41 release round).
-    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && !row.recovery &&
-        !row.companionInputId && manualInput(row) && Date.now() - row.sendAuthorizedAt >= UNCERTAIN_SEND_MS)
-      return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
-    if (row.state === 'browser' && row.sendAuthorizedAt !== undefined && Date.now() - row.sendAuthorizedAt >= ABANDONED_SEND_MS)
-      return { ...row, state: 'cancelled', error: UNCONFIRMED_SEND };
     return row;
   }));
   for (let i = 0; i < next.length; i++) {
     const root = companionOf(next, next[i]!);
     if (root && root.state !== next[i]!.state) next[i] = { ...next[i]!, state: root.state, error: root.error };
   }
-  if (next.some((row, index) => row !== current[index])) {
-    const notify = next.some((row, index) => {
+  if (staleQueueRemoved.size || next.some((row, index) => row !== current[index])) {
+    const notify = staleQueueRemoved.size > 0 || next.some((row, index) => {
       const previous = current[index]!;
       const { scheduledPickupMs: _nextMs, scheduledPickupSince: _nextSince, ...nextVisible } = row;
       const { scheduledPickupMs: _previousMs, scheduledPickupSince: _previousSince, ...previousVisible } = previous;
       return JSON.stringify(nextVisible) !== JSON.stringify(previousVisible);
     });
-    await commit(next, { notify });
+    await commit(next.filter(row => !staleQueueRemoved.has(row.id)), { notify });
+    for (const id of staleQueueRemoved) logInfo(`input ${id}: removed from the pending queue after more than 60 minutes without completion`);
+    for (const id of staleQueueCancelled) if (!staleQueueRemoved.has(id))
+      logInfo(`input ${id}: cancelled after more than 60 minutes without completion; delivery outcome remains protected`);
     // After the write: a failed save leaves the claim where it was, and the log must not say it was released.
     for (const id of releasedScheduledClaims) logInfo(`input ${id}: scheduled claim released: its browser never authorized Send before the timeout; it queues again`);
     for (const [index, row] of next.entries()) if (row.pickupFailedAt !== undefined && current[index]?.pickupFailedAt === undefined) {

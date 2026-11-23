@@ -7040,5 +7040,6 @@
   "Revoke profile": "Revogar perfil",
   "Revoke external browser profile": "Revogar perfil do navegador externo",
   "External browser could not be disconnected": "Não foi possível desconectar o navegador externo",
-  "External browser profile revoked": "Perfil do navegador externo revogado"
+  "External browser profile revoked": "Perfil do navegador externo revogado",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Cancelada e removida da fila após permanecer pendente por mais de 60 minutos."
 }

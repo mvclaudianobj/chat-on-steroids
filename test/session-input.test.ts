@@ -101,6 +101,27 @@ afterEach(async () => {
 });
 
 describe('durable user input ownership', () => {
+  it('removes an unclaimed queued input after it has remained pending for 60 minutes', async () => {
+    binding.finishEnabled = false;
+    const row = await seedLegacyInput(input());
+    now += 60 * 60_000 + 1;
+
+    expect((await listInputs()).some(entry => entry.id === row.id)).toBe(false);
+  });
+
+  it('retains an authorized stale send as a cancelled no-replay receipt tombstone', async () => {
+    const queued = await seedLegacyInput(input());
+    const authorized: InputEntry = { ...queued, state: 'browser', owner: 'page', sendAuthorizedAt: now };
+    await writeDurableNow('session-input', [authorized]);
+    resetInputForTests();
+    now += 60 * 60_000 + 1;
+
+    expect((await listInputs()).find(entry => entry.id === queued.id)).toMatchObject({
+      id: queued.id, state: 'cancelled', sendAuthorizedAt: 1000,
+      error: 'Stopped waiting for delivery confirmation. The message may already have been sent; it will not be resent.'
+    });
+  });
+
   it('rejects an oversized fully prepared opening before any outbox row or session is created', async () => {
     configureInputDelivery({ applyAutomation: automate, changed, recoveryAllowed: () => binding.recoveryAllowed,
       prepareText: entry => `${entry.text}x` });
@@ -430,7 +451,9 @@ describe('durable user input ownership', () => {
     expect(checkpointed.scheduledPickupMs).toBe(45_000);
     expect(changed).not.toHaveBeenCalled();
     resetInputForTests();
-    now += 60 * 60_000;
+    // Downtime is excluded from the pickup clock, but the separate 60-minute
+    // maximum queue age still applies; keep this case below that ceiling.
+    now += 55 * 60_000;
     const afterRestart = (await listInputs()).find(entry => entry.id === row.id)!;
     expect(afterRestart).toMatchObject({ state: 'queued', scheduledPickupMs: 45_000 });
     expect(afterRestart.scheduledPickupSince).toBe(now);
@@ -1505,21 +1528,21 @@ describe('durable user input ownership', () => {
     resetInputForTests();
     expect(await claimBrowserInput(stale.id, 'after-restart', null)).toMatchObject({ id: stale.id, state: 'browser' });
   });
-  it('waits indefinitely for tool injection after restart', async () => {
+  it('removes a tool injection that remained queued past 60 minutes after restart', async () => {
     binding.activeTurnId = 'active';
     const row = await enqueueInput(input());
     binding.activeTurnId = null;
     now += 365 * 24 * 60 * 60 * 1000;
     resetInputForTests();
-    expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued' });
-    expect((await offerToolInput(sessionId, binding.conversationId, 'late-tool', now))[0]?.text).toContain(row.text);
+    expect((await listInputs()).some(entry => entry.id === row.id)).toBe(false);
+    expect(await offerToolInput(sessionId, binding.conversationId, 'late-tool', now)).toEqual([]);
   });
-  it('lets the user cancel indefinitely queued input after restart', async () => {
+  it('does not let a stale removed input block a new tool message after restart', async () => {
     binding.activeTurnId = 'active';
     const row = await enqueueInput(input());
     now += 365 * 24 * 60 * 60 * 1000;
     resetInputForTests();
-    expect(await cancelInput(row.id)).toBe(true);
+    expect(await cancelInput(row.id)).toBe(false);
     resetInputForTests();
     expect(await offerToolInput(sessionId, binding.conversationId, 'next-tool', now + 1)).toEqual([]);
   });
@@ -2283,10 +2306,10 @@ it('replays an unacknowledged finish task after restart without draining the nex
   expect(await editQueuedInput(first.id, 'Cannot change claimed text')).toBe(false);
 });
 
-it('keeps future finish tasks after the normal send expiry', async () => {
+it('removes a finish task that remained queued past 60 minutes', async () => {
   const row = await enqueueInput(input({ mode: 'finish' }));
-  now += 60 * 60000;
-  expect((await listInputs()).find(entry => entry.id === row.id)?.state).toBe('queued');
+  now += 60 * 60000 + 1;
+  expect((await listInputs()).some(entry => entry.id === row.id)).toBe(false);
 });
 
 it('rejects an oversized full plan before admission instead of silently starving tool delivery', async () => {

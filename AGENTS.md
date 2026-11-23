@@ -2084,7 +2084,11 @@ failure and post-click uncertainty have different error text and retry authority
 receipts may settle a cancelled wait; that does not authorize a second message. Receipt custody
 and history publication are independent: a recorder failure retries canonical history, not
 transport. Queued unclaimed input follows its durable session to the successor; already handed
-claims keep their original exact document until their outcome resolves.
+claims keep their original exact document until their outcome resolves. Any still-pending input
+expires after 60 minutes from admission (scheduled work counts from its due time): a row proven
+never handed to Send is removed from the outbox, while an authorized or ambiguous delivery is
+cancelled but retained as a no-replay receipt tombstone so a late exact receipt can still settle.
+A manually authorized native Send keeps its existing shorter 15-minute receipt timeout.
 A generated Continue may stop blocking its session after a committed rebind proves its source
 chat is in that same session's history. The outbox cancels only its wait and retains the exact
 claim, authorization and late-receipt custody. An authored message, an unproved source or elapsed

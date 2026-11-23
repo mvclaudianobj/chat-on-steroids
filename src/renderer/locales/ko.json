@@ -6866,5 +6866,6 @@
   "Revoke profile": "프로필 해제",
   "Revoke external browser profile": "외부 브라우저 프로필 해제",
   "External browser could not be disconnected": "외부 브라우저 연결을 해제하지 못했습니다",
-  "External browser profile revoked": "외부 브라우저 프로필이 해제되었습니다"
+  "External browser profile revoked": "외부 브라우저 프로필이 해제되었습니다",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "60분 넘게 완료되지 않은 상태로 대기하여 취소하고 대기열에서 삭제했습니다."
 }

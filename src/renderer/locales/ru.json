@@ -7127,5 +7127,6 @@
   "Revoke profile": "Отозвать профиль",
   "Revoke external browser profile": "Отозвать профиль внешнего браузера",
   "External browser could not be disconnected": "Не удалось отключить внешний браузер",
-  "External browser profile revoked": "Доступ профиля внешнего браузера отозван"
+  "External browser profile revoked": "Доступ профиля внешнего браузера отозван",
+  "Cancelled and removed after remaining pending for more than 60 minutes.": "Отменено и удалено из очереди после ожидания более 60 минут."
 }
