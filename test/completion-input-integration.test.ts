@@ -28,6 +28,13 @@ const { bridgePort, startBridge, stopBridge } = await import('../src/main/bridge
 const input = await import('../src/main/session/input.js');
 const goal = await import('../src/main/goal.js');
 const { makeTempDir, removeTempDir } = await import('./helpers.js');
+function localBridgeConfig() {
+  const config = defaultConfig();
+  // This suite talks to the bridge directly and uses Vitest's ephemeral listener; it does not
+  // exercise the external Chrome slot, which correctly requires the fixed port 8765.
+  config.ui.slots![1].browser = 'cos';
+  return config;
+}
 let directory: string;
 let bearer: string;
 const pushed = vi.fn();
@@ -41,7 +48,7 @@ async function post(route: string, body: unknown) {
 beforeAll(async () => {
   directory = await makeTempDir('clf-completion-integration-');
   initConfigPath(directory); initSecretsPath(directory); initDurableStore(directory); initSessionStore(directory);
-  await saveConfig(defaultConfig());
+  await saveConfig(localBridgeConfig());
   registerIpc(() => ({ isDestroyed: () => false, webContents: { send: pushed } }) as never, () => undefined);
   await startBridge();
   const paired = await post('/pair', {});
@@ -52,7 +59,8 @@ beforeEach(async () => {
   await writeDurableNow('session-input', []);
   await writeDurableNow('plugin-refresh', []);
   goal.resetGoalStateForTests(); input.resetInputForTests(); pushed.mockClear();
-  await saveConfig({ ...defaultConfig(), goal: { ...defaultConfig().goal, enabled: false } });
+  const config = localBridgeConfig();
+  await saveConfig({ ...config, goal: { ...config.goal, enabled: false } });
 });
 afterAll(async () => {
   await stopBridge(); await flushDurable(); resetSessionStoreForTests(); resetDurableForTests();

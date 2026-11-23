@@ -140,6 +140,9 @@ beforeAll(async () => {
   initSessionStore(dir);
   initDurableStore(dir);
   const config = defaultConfig();
+  // This suite talks to the bridge directly and uses Vitest's ephemeral listener; it does not
+  // exercise the external Chrome slot, which correctly requires the fixed port 8765.
+  config.ui.slots![1].browser = 'cos';
   await saveConfig({
     ...config,
     sessions: { ...config.sessions, record: true },
