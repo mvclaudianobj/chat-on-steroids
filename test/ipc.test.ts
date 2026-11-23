@@ -589,18 +589,24 @@ it('trusts a strict CoS opening through the configured session-policy fence only
 });
 
 it('saves port choices, merges stale snapshots and serializes concurrent port edits', async () => {
-  const ports = await import('../src/main/bridge-ports.js');
   const bridge = await import('../src/main/bridge.js');
-  const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [0], overridden: false });
+  const bridgePortOverride = process.env.CLF_BRIDGE_PORTS;
+  delete process.env.CLF_BRIDGE_PORTS;
   try {
+    const original = getConfig();
+    const slots = { ...original.ui.slots!, 1: { ...original.ui.slots![1], browser: 'cos' as const } };
+    await saveConfig({ ...original, ui: { ...original.ui, slots } });
     const base = getConfig();
-    const results = await Promise.all([8767, 8768].map(browserBridgePort => save({ ...base, ui: { ...base.ui, browserBridgePort } }, base)));
+    const results = await Promise.all([8768, 8769].map(browserBridgePort => save({ ...base, ui: { ...base.ui, browserBridgePort } }, base)));
     expect(results.every(result => result.ok)).toBe(true);
     const active = bridge.bridgePort();
     expect(await save({ ...base, ui: { ...base.ui, theme: 'light' } }, base)).toMatchObject({ ok: true });
-    expect(getConfig().ui).toMatchObject({ browserBridgePort: 8768, theme: 'light' });
+    expect(getConfig().ui).toMatchObject({ browserBridgePort: 8769, theme: 'light' });
     expect(bridge.bridgePort()).toBe(active);
-  } finally { selection.mockRestore(); }
+  } finally {
+    if (bridgePortOverride === undefined) delete process.env.CLF_BRIDGE_PORTS;
+    else process.env.CLF_BRIDGE_PORTS = bridgePortOverride;
+  }
 });
 
 it('rejects occupied port edits through Settings IPC and preserves the old bridge and disk', async () => {
@@ -1156,17 +1162,24 @@ describe('turning multi-agent mode off', () => {
    * durable worker history itself survives; only the pending transport is cancelled.
    */
   it('cancels the run’s queued worker chats before the bridge goes away', async () => {
-    await startBridge();
-    spawn({ workers: [{ task: 'work' }], caller: { conversationId: 'c-prime' } });
-    // Opening is asynchronous, as it is in the app.
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(pendingCommands().length).toBe(1);
+    const original = getConfig();
+    const slots = { ...original.ui.slots!, 1: { ...original.ui.slots![1], browser: 'cos' as const } };
+    await saveConfig({ ...original, ui: { ...original.ui, slots } });
+    const ports = await import('../src/main/bridge-ports.js');
+    const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [0], overridden: false });
+    try {
+      await startBridge();
+      spawn({ workers: [{ task: 'work' }], caller: { conversationId: 'c-prime' } });
+      // Opening is asynchronous, as it is in the app.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(pendingCommands().length).toBe(1);
 
-    // Recording off as well, so this really is the case where the bridge is shut down.
-    await save(settings({ record: false, multiAgent: false }));
+      // Recording off as well, so this really is the case where the bridge is shut down.
+      await save(settings({ record: false, multiAgent: false }));
 
-    expect(getConfig().multiAgent.enabled).toBe(false);
-    expect(pendingCommands(), 'a worker chat was left queued for a run that has ended').toEqual([]);
+      expect(getConfig().multiAgent.enabled).toBe(false);
+      expect(pendingCommands(), 'a worker chat was left queued for a run that has ended').toEqual([]);
+    } finally { selection.mockRestore(); }
   });
 
   it('does not acknowledge the toggle until the parked retained history is durable', async () => {
