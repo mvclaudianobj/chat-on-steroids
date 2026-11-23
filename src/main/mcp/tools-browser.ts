@@ -13,6 +13,7 @@ import { conversationAttachment } from '../session/store.js';
 import { compactingConversation } from '../session/continuation.js';
 import { dormantWorkerNotice, endedWorkerNotice, retiredWorkerForConversation } from '../agents.js';
 import { requestCorrelation } from '../session/correlation.js';
+import { owningSlot } from '../slot-routing.js';
 
 const tabId = z.string().regex(/^[a-f\d-]{36}:\d+$/i).describe('Exact tabId returned by browser_tabs.');
 const pageId = z.string().uuid('Expected top-level pageId UUID.').describe('Top-level pageId UUID returned by attach, snapshot or screenshot; distinct from frameId and element refs. Navigation invalidates it.');
@@ -95,19 +96,22 @@ export function registerBrowserTools(reg: SurfaceRegistrar): void {
         const owner = exact?.sessionId ? `session:${exact.sessionId}` : getConfig().multiAgent.allowUnattributedCalls
           ? caller?.requestId ? `request:${caller.requestId}` : 'unattributed' : null;
         if (!owner) return failIdentity('BROWSER_IDENTITY_REQUIRED: exact local session or Allow unattributed calls is required. No browser operation ran.');
+        const slot = exact?.sessionId ? await owningSlot(exact.sessionId) : null;
+        if (!slot) return failIdentity('BROWSER_SLOT_REQUIRED: the exact session slot could not be proven. No browser operation ran.');
         const allowed = async () => {
           const config = getConfig();
           if (!effectiveCapabilities(config)[capability]) return false;
           // Late proof also applies lifecycle restrictions before a queued browser action.
           const identity = exact?.sessionId ? exact : requestCorrelation(caller?.requestId);
           if (!identity?.sessionId) return config.multiAgent.allowUnattributedCalls;
+          if (await owningSlot(identity.sessionId) !== slot) return false;
           const chat = identity.conversationId;
           if (!chat) return false;
           const attached = await conversationAttachment(chat, identity.sessionId);
           return attached === 'current' && !isChatBlocked(chat) && !compactingConversation(chat) &&
             !retiredWorkerForConversation(chat) && !dormantWorkerNotice(chat) && !endedWorkerNotice(chat) && effectiveCapabilities(getConfig())[capability];
         };
-        const result = await browserControl.execute(tool, args, owner, exact?.conversationId ?? caller?.conversationId ?? null, allowed);
+        const result = await browserControl.execute(tool, args, owner, exact?.conversationId ?? caller?.conversationId ?? null, allowed, slot);
         if (result.error) return fail(result.error);
         if (tool === 'browser_network' && result.value && typeof result.value === 'object') {
           const value = result.value as Record<string, unknown>;

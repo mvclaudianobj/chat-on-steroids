@@ -227,6 +227,24 @@ describe('GET /v1/sessions/{id}/events/stream', () => {
     await restart();
   });
 
+  it('ends event streams and retires the listener when its selected address becomes invalid', async () => {
+    const configApi = await import('../src/main/config.js');
+    stream.setStreamTimingForTests({ heartbeatMs: 10, pollMs: 10_000, maxLifeMs: 5_000 });
+    const before = configApi.getConfig();
+    const live = await open(`/v1/sessions/${sessionId}/events/stream?from=10000000`);
+    expect(live.status).toBe(200);
+    await configApi.saveConfig({ ...before, controlApi: { ...before.controlApi,
+      bind: { kind: 'overlay', interfaceName: 'tailscale0', address: '100.64.255.254' } } });
+    try {
+      await live.closed;
+      expect(live.frames.at(-1)).toMatchObject({ event: 'end', data: { reason: 'interface_unavailable' } });
+      await vi.waitFor(() => expect(controlApi.controlApiPort()).toBeNull());
+    } finally {
+      await configApi.saveConfig(before);
+      await restart();
+    }
+  });
+
   it('is listed among the routes this build serves', async () => {
     const health = await new Promise<any>((resolve) => http.get({ hostname: '127.0.0.1', port, path: '/v1/health', headers: auth }, (res) => {
       let raw = ''; res.setEncoding('utf8'); res.on('data', (c) => { raw += c; }); res.on('end', () => resolve(JSON.parse(raw)));

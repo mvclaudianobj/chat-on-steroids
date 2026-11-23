@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
+const appVersion = /APP_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(root, 'src/main/version.ts'), 'utf8'))?.[1];
+assert.ok(appVersion, 'APP_VERSION must be present in src/main/version.ts');
 const { fixtureConfigSource } = require('./fixtures/app-defaults.cjs');
 const { inkInsets: sharedInkInsets } = require('./fixtures/ink.cjs');
 const output = path.join(root, 'outputs/whats-new');
@@ -69,7 +71,7 @@ app.whenReady().then(async () => {
     const inkInsets=element=>sharedInkInsets(win,js,element);
 
     for (const theme of ['dark','light']) {
-      await open(`lang=en&theme=${theme}&seen=2.1.53&version=2.1.54.29`);
+      await open(`lang=en&theme=${theme}&seen=2.1.53&version=${appVersion}`);
       await until(`document.getElementById('whatsNewDialog').open`);
       // Measure only once every entry animation has finished: a row still sliding up reads as an
       // icon sitting low in its badge.
@@ -82,7 +84,7 @@ app.whenReady().then(async () => {
           sideways:list.scrollWidth>list.clientWidth,fits:list.scrollHeight<=list.clientHeight,clipped:[...list.querySelectorAll('b,span')].some(e=>e.scrollWidth>e.clientWidth+1)}})()`);
       assert.equal(view.items,3,'Three highlights for 2.1.54');
       assert.equal(view.title,"What's new");
-      assert.equal(view.version,'Version 2.1.54.29');
+      assert.equal(view.version,`Version ${appVersion}`);
       assert.match(view.lead,/^Chat migration, safer sleep control/);
       assert.equal(view.focus,'whatsNewDone','"Got it" has the focus');
       assert.equal(view.ring,false,'It opens without a focus ring; the keyboard brings one');
@@ -111,14 +113,27 @@ app.whenReady().then(async () => {
       await shot(`whats-new-${theme}.png`);
       // The release notes open externally, for this exact version.
       await js(`document.getElementById('whatsNewNotes').click()`);
-      assert.deepEqual(await js('window.openedLinks'),['https://github.com/mvclaudianobj/chat-on-steroids/releases/tag/v2.1.54.29']);
+      assert.deepEqual(await js('window.openedLinks'),[`https://github.com/mvclaudianobj/chat-on-steroids/releases/tag/v${appVersion}`]);
       // "Got it" closes it, with its motion.
       await js(`document.getElementById('whatsNewDone').click()`);
       await until(`!document.getElementById('whatsNewDialog').open`);
     }
 
+    await open('lang=en&theme=dark&seen=2.1.54.29&version=2.1.54.30');
+    await until(`document.getElementById('whatsNewDialog').open`);
+    const apiBind=await js(`(()=>({version:document.getElementById('whatsNewVersion').textContent,lead:document.getElementById('whatsNewLead').textContent,items:document.getElementById('whatsNewList').children.length}))()`);
+    assert.equal(apiBind.version,'Version 2.1.54.30');
+    assert.equal(apiBind.lead,'Private network access, WhatsApp commands, and approval alerts.');
+    assert.equal(apiBind.items,3);
+    assert.match(await js(`document.getElementById('whatsNewList').textContent`), /WhatsApp self-chat commands/);
+    assert.match(await js(`document.getElementById('whatsNewList').textContent`), /Find approvals from the menu/);
+    await js(`document.getElementById('whatsNewNotes').click()`);
+    assert.deepEqual(await js('window.openedLinks'),['https://github.com/mvclaudianobj/chat-on-steroids/releases/tag/v2.1.54.30']);
+    await js(`document.getElementById('whatsNewDone').click()`);
+    await until(`!document.getElementById('whatsNewDialog').open`);
+
     // German, the longest of the catalogs here: translated, nothing cut, the actions in view.
-    await open('lang=de&seen=2.1.53&version=2.1.54.29');
+    await open(`lang=de&seen=2.1.53&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     const de=await js(`(()=>{const list=document.getElementById('whatsNewList'),a=document.querySelector('.whats-new-actions').getBoundingClientRect();
@@ -130,7 +145,7 @@ app.whenReady().then(async () => {
     await shot('whats-new-de.png');
 
     // Escape dismisses it the same way.
-    await open('lang=en&seen=2.1.53&version=2.1.54.29');
+    await open(`lang=en&seen=2.1.53&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'}); win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
@@ -138,7 +153,7 @@ app.whenReady().then(async () => {
 
     // A short window: the list scrolls inside the dialog and both actions stay in view.
     win.setContentSize(720,460);
-    await open('lang=en&seen=2.1.53&version=2.1.54.29');
+    await open(`lang=en&seen=2.1.53&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     const short=await js(`(()=>{const d=document.getElementById('whatsNewDialog').getBoundingClientRect(),a=document.querySelector('.whats-new-actions').getBoundingClientRect(),l=document.getElementById('whatsNewList');

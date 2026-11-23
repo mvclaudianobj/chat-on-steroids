@@ -71,6 +71,43 @@ it('uses chrome.i18n for static and dynamic popup text in a non-English locale',
   expect(call.querySelector('.tool')!.textContent).toBe('runtime_tool');
 });
 
+it('localizes external slot selection labels and guidance', () => {
+  const document = openPopup({
+    popup_slot_picker_label: 'Slot da conta no navegador',
+    popup_slot_choose: 'Escolha um slot…',
+    popup_slot_1: 'Slot 1 · porta 8765', popup_slot_2: 'Slot 2 · porta 8766', popup_slot_3: 'Slot 3 · porta 8767',
+    popup_slot_selection_help: 'Selecione o slot deste perfil e aprove a conexão no Chat Marks.'
+  }, 'pt-BR');
+  expect(document.querySelector('#slotPicker span')!.textContent).toBe('Slot da conta no navegador');
+  expect((document.getElementById('slotSelect') as HTMLSelectElement).getAttribute('aria-label')).toBe('Slot da conta no navegador');
+  expect([...document.querySelectorAll('#slotSelect option')].map(option => option.textContent)).toEqual([
+    'Escolha um slot…', 'Slot 1 · porta 8765', 'Slot 2 · porta 8766', 'Slot 3 · porta 8767'
+  ]);
+  (popup!.window as any).paintHeader({ connected: false, selectedSlot: null, embedded: false });
+  expect(document.getElementById('appHint')!.textContent).toBe('Selecione o slot deste perfil e aprove a conexão no Chat Marks.');
+});
+
+it('provides every new slot-selection message in all shipped locale catalogs', async () => {
+  const required = ['popup_slot_picker_label', 'popup_slot_choose', 'popup_slot_1', 'popup_slot_2', 'popup_slot_3',
+    'popup_slot_selection_help', 'popup_slot_selection_error', 'popup_slot_approval_declined', 'popup_slot_not_selected',
+    'popup_slot_profile_assigned_elsewhere'];
+  const locales = ['en', 'de', 'es', 'fr', 'ja', 'ko', 'pt_BR', 'pt_PT', 'ru', 'tr', 'vi', 'zh_CN', 'zh_TW'];
+  for (const locale of locales) {
+    const catalog = JSON.parse(await readFile(new URL(`../extension/_locales/${locale}/messages.json`, import.meta.url), 'utf8'));
+    for (const key of required) expect(catalog[key]?.message, `${locale}/${key}`).toEqual(expect.any(String));
+  }
+});
+
+it('explains that a Chrome profile must be disconnected before assigning it to another slot', () => {
+  const document = openPopup({
+    popup_slot_profile_assigned_elsewhere: 'Este perfil do Chrome já está vinculado a outro slot. Desconecte-o nas configurações.'
+  }, 'pt-BR');
+  (popup!.window as any).paintAlert({ pairError: { error: 'browser_profile_assigned_to_another_slot' } }, null);
+  expect(document.getElementById('alert')!.textContent).toBe(
+    'Este perfil do Chrome já está vinculado a outro slot. Desconecte-o nas configurações.'
+  );
+});
+
 it('reports only app reachability from compatible health and pairing', () => {
   const document = openPopup();
   expect(document.getElementById('pill')!.classList.contains('off')).toBe(true);

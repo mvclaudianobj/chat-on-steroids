@@ -190,8 +190,8 @@ interface Deps {
   /** Chat Marks: provider chats a project's menu offers after its own New chat (CLIProxy). */
   projectChatItems?: (projectId: string) => RowMenuItem[];
   repaintCliSessions?: () => void;
-  /** Shows the Chat page, from wherever the window is (the approval notice's Open). */
-  showChat?: () => void;
+  /** Opens the central Approvals page so pending cards are reachable outside the timeline. */
+  showApprovals?: () => void;
   /** #1884: what ⌘K offers besides chats that main.ts owns (Settings, Keyboard shortcuts, settings search). */
   palette?: { actions(): PaletteAction[]; settings(query: string): PaletteSetting[]; showChat?(): void };
 }
@@ -6478,7 +6478,7 @@ function paintApprovalGrantsManager(): void {
   } else if (current && manager.open) refreshApprovalGrantsManager();
 }
 
-/** Only the timeline can contain actionable approval cards; the Discreet cue is navigation-only. */
+/** Approval notices navigate to the central page; exact approval actions remain on their cards. */
 function approvalNoticeName(summary: SessionSummary): string {
   if (summary.origin?.kind !== 'worker') return shownSessionTitle(summary);
   const parentId = summary.origin.fromSessionId;
@@ -6489,7 +6489,7 @@ function approvalNoticeName(summary: SessionSummary): string {
 function paintApprovalNotice(): void {
   const box = document.getElementById('approvalNotice');
   if (!box) return;
-  const waiting = approvalNotices.filter(item => item.sessionId !== selectedId && approvalChats.has(item.conversationId) &&
+  const waiting = approvalNotices.filter(item => approvalChats.has(item.conversationId) &&
     sessions.some(row => row.id === item.sessionId && row.conversationId === item.conversationId))
     .filter((item, index, items) => items.findIndex(other =>
       other.sessionId === item.sessionId && other.conversationId === item.conversationId && other.cardId === item.cardId) === index);
@@ -6508,34 +6508,9 @@ function paintApprovalNotice(): void {
     ? t('{0} waits for your approval', [approvalNoticeName(row)]) : t('{0} approvals waiting', [waiting.length]));
   const badge = el('span', 'approval-notice-badge', String(waiting.length));
   badge.setAttribute('aria-label', t('{0} waiting', [waiting.length]));
-  const open = el('button', 'btn btn-quiet', () => t('Open')) as HTMLButtonElement;
+  const open = el('button', 'btn btn-quiet', () => t('Review approvals')) as HTMLButtonElement;
   open.type = 'button';
-  open.addEventListener('click', () => {
-    const target = { ...first }; // Freeze the card identity across asynchronous list refresh.
-    deps.showChat?.();
-    void selectChatSession(target.sessionId).then(async () => {
-      if (!target.cardId) return; // Old extensions have no exact identity to focus.
-      const selection = selectionGeneration;
-      const stillSelected = () => selectionGeneration === selection && selectedId === target.sessionId &&
-        sessions.some(row => row.id === target.sessionId && row.conversationId === target.conversationId);
-      // selectChatSession selects synchronously after loading the list, but its
-      // detail fetch is asynchronous. Never focus a prior chat's first card.
-      for (let attempt = 0; attempt < 80 && stillSelected(); attempt++) {
-        const card = target.cardId && detailFor === target.sessionId
-          ? [...$('timelineContent').querySelectorAll<HTMLElement>('.approval-wait-box .approval-card:not([hidden])')]
-            .find(panel => panel.dataset.cardId === target.cardId)
-          : null;
-        if (card) {
-          card.scrollIntoView?.({ block: 'center' });
-          card.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus({ preventScroll: true });
-          return;
-        }
-        await new Promise<void>(resolve => window.setTimeout(resolve, 50));
-      }
-      // A replaced/absent card is never substituted by another approval.
-      // Its chat remains selected for the CEO to inspect safely.
-    });
-  });
+  open.addEventListener('click', () => deps.showApprovals?.());
   // Discreet style keeps a small count badge for the cards waiting, even when the text is coalesced.
   box.append(icon('i-lock'), badge, message, open);
   if(waiting.length>=2){

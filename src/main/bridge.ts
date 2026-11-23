@@ -80,6 +80,7 @@ import { startResumeNewChatFallback, reconcileResumeNewChatFallback,
   readResumeSourceBrowser, readResumeSourceSlot, resumeNewChatPinnedToBrowser,
   resumeNewChatFallbackReserved, resumeNewChatSourceHasRescue, resumeNewChatRescueInfo } from './resume-newchat-fallback.js';
 import http from 'node:http';
+import { dialog } from 'electron';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
 import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
@@ -97,12 +98,16 @@ import { boundEmbeddedBrowser, embeddedBrowserBindingMatches, embeddedSlotClaimP
   embeddedSlotClaimProofMatches, nativeEmbeddedSlotBinding,
   successorEmbeddedBrowser } from './cos-browser/slot-connection.js';
 import { observeNativeSlotRequest } from './slot-request-proof.js';
+import { nativeSlotBrowserBinding } from './slot-browser-binding.js';
 import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
-import { bridgePortSelection } from './bridge-ports.js';
+import { bridgePortSelection, bridgePortSelectionForSlots } from './bridge-ports.js';
 import { bridgeInstance } from './bridge-instance.js';
 import { isNewer, type Config } from '../shared/types.js';
 import type { PluginSurface } from '../shared/plugin-refresh.js';
 import { getSecret, secureStorageStatus, setSecret } from './secrets.js';
+import { approveExternalBrowser, externalBrowserAuthorized, externalBrowserCredential, externalBrowserId,
+  cachedExternalBrowserId, noteExternalBrowserSeen, authenticatedExternalBrowserSeenAt,
+  externalBrowserAuthorizationGeneration, externalBrowserAuthorizationIsCurrent } from './external-browser-slot.js';
 import {
   acceptGoalReplyNow,
   astraFinishOnly,
@@ -1099,6 +1104,48 @@ function chosenBuiltInBrowser(req: http.IncomingMessage): boolean {
 function browserOf(req: http.IncomingMessage): string | null {
   const id = req.headers['x-extension-browser'];
   return typeof id === 'string' && /^[a-z0-9]{16,64}$/.test(id) ? id : null;
+}
+type ExternalPairResult = { credential: string; generation: number } | { error: 'browser_profile_assigned_to_another_slot' } | null;
+const externalPairFlights = new Map<string, Promise<ExternalPairResult>>();
+async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGeneration: number): Promise<ExternalPairResult> {
+  const key = `${slot}:${browserId}`;
+  const running = externalPairFlights.get(key);
+  if (running) return running;
+  const work: Promise<ExternalPairResult> = (async (): Promise<ExternalPairResult> => {
+    const authorizationCurrent = () => externalBrowserAuthorizationIsCurrent(slot, requestGeneration);
+    if (!authorizationCurrent()) return null;
+    const existingId = await externalBrowserId(slot);
+    const existingToken = existingId === browserId ? await externalBrowserCredential(slot, browserId) : null;
+    if (!authorizationCurrent()) return null;
+    if (existingToken) return { credential: existingToken, generation: requestGeneration };
+    const ids = await Promise.all(([1, 2, 3] as const).map(externalBrowserId));
+    if (!authorizationCurrent()) return null;
+    if (ids.some((id, index) => ([1, 2, 3] as const)[index] !== slot && id === browserId))
+      return { error: 'browser_profile_assigned_to_another_slot' };
+    const before = getSlotRoutingConfig(slot);
+    if (!before || before.browser === 'cos' || (slot !== 1 && before.enabled !== true)) return null;
+    const choice = await dialog.showMessageBox({
+      type: 'question', title: mainText('Pair external browser · Slot {0}').replace('{0}', String(slot)),
+      message: mainText('Allow this Chrome profile to use browser slot {0}?').replace('{0}', String(slot)),
+      detail: mainText('The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.').replace('{0}', browserId.slice(-8)),
+      buttons: [mainText('Cancel'), mainText('Allow this browser profile')], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (choice.response !== 1 || bridgeShutdownRequested || !authorizationCurrent() ||
+        JSON.stringify(before) !== JSON.stringify(getSlotRoutingConfig(slot))) return null;
+    try {
+      const approval = await approveExternalBrowser(slot, browserId);
+      return externalBrowserAuthorizationIsCurrent(slot, approval.generation)
+        ? approval : null;
+    }
+    catch (error) {
+      if (error instanceof Error && error.message === 'Browser approval was superseded') return null;
+      if (error instanceof Error && error.message === 'Browser profile is already assigned to another slot')
+        return { error: 'browser_profile_assigned_to_another_slot' };
+      throw error;
+    }
+  })();
+  externalPairFlights.set(key, work);
+  try { return await work; } finally { if (externalPairFlights.get(key) === work) externalPairFlights.delete(key); }
 }
 const browserSeenAt = new Map<string, number>();
 /** Until when a browser's extension reloads into a new build; it takes no new message meanwhile. */
@@ -2254,7 +2301,13 @@ function scheduleBrowserPresence(): void {
   browserPresenceTimer.unref?.();
 }
 
-function noteBrowserSeen(req: http.IncomingMessage): boolean {
+function noteBrowserSeen(req: http.IncomingMessage, slot: ChatSlot = 1): boolean {
+  const browser = browserOf(req);
+  if (slot !== 1 && req.headers['x-extension-host'] === 'browser') {
+    if (browser) noteExternalBrowserSeen(slot, browser);
+    scheduleBrowserPresence();
+    return false;
+  }
   const externalAppeared = noteExternalExtension(req);
   const wasPresent = browserPresent();
   lastSeenAt = Date.now();
@@ -2419,7 +2472,7 @@ function reportedExtension(): { version: string; engine?: 'gecko' } | null {
   return chosen && { version: chosen.version, ...(chosen.engine ? { engine: chosen.engine } : {}) };
 }
 
-function noteExtensionVersion(req: http.IncomingMessage): void {
+function noteExtensionVersion(req: http.IncomingMessage, slot: ChatSlot = 1): void {
   const version = req.headers['x-extension-version'];
   const protocol = extensionProtocol(req);
   const stamp = extensionBuildOf(req);
@@ -2429,17 +2482,18 @@ function noteExtensionVersion(req: http.IncomingMessage): void {
     if (extensionBuildSeenAt.size > 16) extensionBuildSeenAt.delete(extensionBuildSeenAt.keys().next().value!);
   }
   if (typeof version !== 'string') return warnProtocol(protocol);
-  const externalChanged = req.headers['x-extension-host'] === 'browser' && externalExtension?.version !== version.slice(0, 32) && !keepsExternalRecord(req);
+  const slotScopedExternal = slotRoutingReady() && slot !== 1 && req.headers['x-extension-host'] === 'browser';
+  const externalChanged = !slotScopedExternal && req.headers['x-extension-host'] === 'browser' && externalExtension?.version !== version.slice(0, 32) && !keepsExternalRecord(req);
   if (externalChanged) externalExtension = { version: version.slice(0, 32), seenAt: null };
   const extensionVersion = version.slice(0, 32);
-  const before = reportedExtension();
+  const before = slotScopedExternal ? null : reportedExtension();
   const source = browserOf(req) ?? (req.headers['x-extension-host'] === 'cos' ? 'cos' : 'unknown');
   extensionVersions.delete(source);
   const headerHost = req.headers['x-extension-host'];
   const host = headerHost === 'cos' || headerHost === 'browser' ? headerHost : 'unknown';
   extensionVersions.set(source, { version: extensionVersion, build: stamp, host, ...(geckoExtension(req) ? { engine: 'gecko' as const } : {}), seenAt: Date.now() });
   if (extensionVersions.size > 16) extensionVersions.delete(extensionVersions.keys().next().value!);
-  const after = reportedExtension();
+  const after = slotScopedExternal ? null : reportedExtension();
   const reportChanged = before?.version !== after?.version || before?.engine !== after?.engine;
   scheduleBrowserPresence();
   const key = `${extensionVersion}\u0000${stamp ?? ''}`;
@@ -2494,6 +2548,9 @@ async function browserDisconnected(): Promise<boolean> {
   return (await getSecret('bridgeToken')) === BROWSER_DISCONNECTED;
 }
 
+class ExternalAuthorizationRevokedError extends Error {}
+const externalRequestAuthorizations = new WeakMap<http.IncomingMessage, { slot: ChatSlot; generation: number }>();
+
 function readBody(req: http.IncomingMessage, limit = MAX_BODY_BYTES): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -2514,12 +2571,19 @@ function readBody(req: http.IncomingMessage, limit = MAX_BODY_BYTES): Promise<un
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (chunks.length === 0) return resolve({});
+      let body: unknown = {};
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        if (chunks.length > 0) body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch {
         reject(new Error('invalid_json'));
+        return;
       }
+      const authorization = externalRequestAuthorizations.get(req);
+      if (authorization && !externalBrowserAuthorizationIsCurrent(authorization.slot, authorization.generation)) {
+        reject(new ExternalAuthorizationRevokedError('External browser authorization was revoked'));
+        return;
+      }
+      resolve(body);
     });
     req.on('error', reject);
   });
@@ -4111,26 +4175,49 @@ const goalSlotWaits = new Map<string, { at: number; paused: boolean }>();
 /** Ready Goal messages held at the native Send by Chats working at once; true while ChatGPT's pause holds them. */
 const goalSendSlotWaits = new Map<string, boolean>();
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, listenerSlot?: 2 | 3): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, listenerSlot: ChatSlot = 1): Promise<void> {
   const receivedAt = Date.now();
   const { ok: originAllowed, origin } = originOf(req);
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const route = url.pathname;
 
-  // Wake is a hint only. It carries no delivery authority and extensions may
-  // probe it before /hello has established their slot proof.
-  if (listenerSlot !== undefined && route === '/wake' && req.method === 'GET' && req.headers.upgrade !== 'websocket') {
-    return json(res, 204, {}, originOf(req).origin);
+  const slotConfig = getSlotRoutingConfig(listenerSlot);
+  const externalSlot = slotRoutingReady() && slotConfig !== null && slotConfig.browser !== 'cos';
+  // Capture before any request-body or secure-storage await. A revoke must invalidate
+  // an older /pair request even while its HTTP body is still arriving.
+  const externalRequestGeneration = externalSlot ? externalBrowserAuthorizationGeneration(listenerSlot) : null;
+  let externalAuthorizationGeneration: number | null = null;
+  if (req.method !== 'OPTIONS' && slotRoutingReady() && req.headers['x-extension-host'] === 'browser' && !externalSlot) {
+    return json(res, 403, { error: 'external_browser_not_configured_for_slot' }, origin);
   }
 
-  if (listenerSlot !== undefined && req.method !== 'OPTIONS') {
+  if (req.method !== 'OPTIONS' && !externalSlot && slotConfig?.browser === 'cos' && listenerSlot !== 1) {
     const browser = browserOf(req);
     if (!browser || !embeddedSlotClaimProofMatches(listenerSlot, browser, req.headers['x-extension-slot-proof'])) {
-      const proof = embeddedSlotClaimProofDiagnostic(listenerSlot, browser, req.headers['x-extension-slot-proof']);
+      const proof = embeddedSlotClaimProofDiagnostic(listenerSlot as 2 | 3, browser, req.headers['x-extension-slot-proof']);
       logWarn(`bridge: dedicated slot listener refused method=${req.method ?? 'unknown'} route=${route} slot=${listenerSlot} identity-owner-slot=${proof.identityOwnerSlot} proof-match=${proof.proofMatch}`);
       return json(res, 403, { error: 'slot_port_proof_mismatch' }, originOf(req).origin);
     }
   }
+
+  if (externalSlot && req.method !== 'OPTIONS' && route !== '/hello' && route !== '/pair') {
+    const browser = browserOf(req);
+    const token = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7) : '';
+    externalAuthorizationGeneration = externalBrowserAuthorizationGeneration(listenerSlot);
+    if (!browser || !await externalBrowserAuthorized(listenerSlot, browser, token))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
+    if (!externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
+    externalRequestAuthorizations.set(req, { slot: listenerSlot, generation: externalAuthorizationGeneration });
+    const wasSeen = authenticatedExternalBrowserSeenAt(listenerSlot, browser);
+    noteExternalBrowserSeen(listenerSlot, browser);
+    if (wasSeen === null || Date.now() - wasSeen >= BROWSER_PRESENT_MS) changed();
+  }
+
+  // Wake is only a hint, but it still carries the exact listener's credential.
+  if (route === '/wake' && req.method === 'GET' && req.headers.upgrade !== 'websocket')
+    return json(res, 204, {}, origin);
 
   if (req.method === 'OPTIONS') {
     // A preflight always carries an Origin, so a missing one here is not our extension.
@@ -4160,10 +4247,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   // A retired worker may share both browserId and the paired bearer token with
   // its successor. Do not let a refused generation overwrite its live build
   // or freshness observation before the authenticated route is checked.
-  if (currentEmbeddedHttpGeneration(req)) noteExtensionVersion(req);
+  if (currentEmbeddedHttpGeneration(req)) noteExtensionVersion(req, listenerSlot);
 
   // Identification only. Deliberately says nothing about roots, permissions or state.
   if (route === '/hello') {
+    if (externalSlot) {
+      const browserId = browserOf(req);
+      const paired = !!browserId && await externalBrowserCredential(listenerSlot, browserId) !== null;
+      return json(res, 200, { app: 'chat-on-steroids', version: APP_VERSION, bridge: BRIDGE_PROTOCOL,
+        compatible: extensionProtocol(req) === null ? null : protocolCompatible(req), paired,
+        disconnected: false, slot: listenerSlot, instance: await bridgeInstance() }, origin);
+    }
     const stored = await getSecret('bridgeToken');
     return json(
       res,
@@ -4184,6 +4278,36 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   }
 
   if (route === '/pair' && req.method === 'POST') {
+    if (externalSlot) {
+      let pairingGeneration = externalRequestGeneration!;
+      const pairingCurrent = () => externalBrowserAuthorizationIsCurrent(listenerSlot, pairingGeneration);
+      if (req.headers['x-extension-host'] !== 'browser' || !protocolCompatible(req))
+        return json(res, 426, { error: 'incompatible_extension', bridge: BRIDGE_PROTOCOL, version: APP_VERSION }, origin);
+      if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
+      let pairBody: unknown;
+      try { pairBody = await readBody(req, 1024); } catch { return json(res, 400, { error: 'bad_request' }, origin); }
+      if (!pairingCurrent()) return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
+      if (!pairBody || typeof pairBody !== 'object' || (pairBody as Record<string, unknown>).explicit !== true)
+        return json(res, 409, { error: 'native_approval_required' }, origin);
+      const browserId = browserOf(req);
+      if (!browserId) return json(res, 400, { error: 'invalid_browser_request' }, origin);
+      const storage = await secureStorageStatus();
+      if (!pairingCurrent()) return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
+      if (!storage.available) return json(res, 503, { error: 'secure_storage_unavailable' }, origin);
+      const pairing = await pairExternalSlot(listenerSlot, browserId, pairingGeneration);
+      if (pairing && 'error' in pairing)
+        return json(res, 409, { error: pairing.error }, origin);
+      if (pairing) pairingGeneration = pairing.generation;
+      if (!pairing || !pairingCurrent())
+        return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
+      noteExternalBrowserSeen(listenerSlot, browserId);
+      markStartup('extension');
+      noteBrowserSeen(req, listenerSlot);
+      const instance = await bridgeInstance();
+      if (!pairingCurrent())
+        return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
+      return json(res, 200, { token: pairing.credential, instance }, origin);
+    }
     const credentialEpoch = browserCredentialEpoch;
     if (!protocolCompatible(req)) {
       return json(
@@ -4248,7 +4372,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     if (!provisioned) return json(res, 409, { error: 'browser_disconnected' }, origin);
     // Accepted and holding its token: the extension is connected (an announced version alone could still be refused).
     markStartup('extension');
-    const appeared = noteBrowserSeen(req);
+    const appeared = noteBrowserSeen(req, listenerSlot);
     if (!provisioned.reused) {
       logInfo('bridge: browser extension connected and provisioned');
     }
@@ -4259,8 +4383,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   // A deliberate revocation is different from a stale credential. The extension repairs a
   // normal 401 by silently provisioning once, so naming this state on the first protected
   // request is what prevents that repair path from undoing the user's Disconnect click.
-  if (await browserDisconnected()) return json(res, 401, { error: 'browser_disconnected' }, origin);
-  if (!(await authorised(req))) return json(res, 401, { error: 'unauthorised' }, origin);
+  if (!externalSlot && await browserDisconnected()) return json(res, 401, { error: 'browser_disconnected' }, origin);
+  if (!externalSlot && !(await authorised(req))) return json(res, 401, { error: 'unauthorised' }, origin);
   if (!protocolCompatible(req)) {
     return json(
       res,
@@ -4278,7 +4402,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   // Charge only an authenticated extension. A random local process must not be able to
   // consume the browser's shared budget before failing origin/authentication.
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
-  if (noteBrowserSeen(req)) changed();
+  if (noteBrowserSeen(req, listenerSlot)) changed();
 
   // Only an explicit login operation accepts a session. Never put cookies in diagnostics,
   // command journals, status snapshots, recorder events or HTTP error descriptions.
@@ -4390,9 +4514,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.browserId !== 'string' || !/^[a-f\d-]{36}$/i.test(body.browserId))
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
+    // The authenticated extension profile id in the header and this body's UUID are
+    // separate identities: the latter belongs to extension/browser-control.js. Slot custody
+    // comes from this listener plus the profile credential; the broker scopes that UUID by it.
     if (body.action === 'poll' && typeof body.enabled === 'boolean' && typeof body.name === 'string') {
       const caps = effectiveCapabilities(getConfig());
-      return json(res, 200, { ...browserControl.poll(body.browserId, body.name, body.enabled), policy: { read: caps.screen, write: caps.control } }, origin);
+      return json(res, 200, { ...browserControl.poll(listenerSlot, body.browserId, body.name, body.enabled), policy: { read: caps.screen, write: caps.control } }, origin);
     }
     if (typeof body.id !== 'string' || typeof body.epoch !== 'string' || body.id.length > 100 || body.epoch.length > 100)
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
@@ -4404,18 +4531,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         const sessionId = requestCorrelation(owner.slice('request:'.length))?.sessionId;
         return sessionId ? [{ owner, sessionId }] : [];
       });
-      const command = await browserControl.claim(body.browserId, body.id, body.epoch, proofs);
+      const command = await browserControl.claim(listenerSlot, body.browserId, body.id, body.epoch, proofs);
       return json(res, command ? 200 : 409, { command }, origin);
     }
     if (body.action === 'check') {
-      return json(res, 200, { allowed: await browserControl.check(body.browserId, body.id, body.epoch) }, origin);
+      return json(res, 200, { allowed: await browserControl.check(listenerSlot, body.browserId, body.id, body.epoch) }, origin);
     }
     if (body.action === 'result' && body.result && typeof body.result === 'object' && !Array.isArray(body.result)) {
       const result = body.result as BrowserResult;
       if ((result.error !== undefined && typeof result.error !== 'string') || (result.image &&
           (typeof result.image.data !== 'string' || !['image/png','image/jpeg'].includes(result.image.mimeType))))
         return json(res, 400, { error: 'invalid_browser_result' }, origin);
-      const accepted = browserControl.result(body.browserId, body.id, body.epoch, result);
+      const accepted = browserControl.result(listenerSlot, body.browserId, body.id, body.epoch, result);
       return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
     }
     return json(res, 400, { error: 'invalid_browser_request' }, origin);
@@ -4428,6 +4555,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       body = (await readBody(req)) as Record<string, unknown>;
     } catch (err) {
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      if (err instanceof ExternalAuthorizationRevokedError)
+        return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
     if (!Array.isArray(body?.['projects']) || body['projects'].length > 400) return json(res, 400, { error: 'bad_request' }, origin);
@@ -4533,7 +4662,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   // Chrome loads from up to date first, and say whether it now holds that build.
   if (route === '/extension/update' && req.method === 'POST') {
     // Read first, so the holds below are checked at the moment the folder is replaced (CodeRabbit on #1961).
-    const updateBody = await readBody(req).catch(() => null) as { pastBusyChatsMs?: unknown } | null;
+    const updateBody = await readBody(req).catch(error => {
+      if (error instanceof ExternalAuthorizationRevokedError) throw error;
+      return null;
+    }) as { pastBusyChatsMs?: unknown } | null;
     const pastBusy = typeof updateBody?.pastBusyChatsMs === 'number' && Number.isFinite(updateBody.pastBusyChatsMs) ? updateBody.pastBusyChatsMs : 0;
     // A message claimed since the extension's last /status is being sent: its folder is not replaced
     // under it. The extension reads `hold` and asks again on a later pass (CodeRabbit on #1901).
@@ -5246,14 +5378,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       body = (await readBody(req)) as Record<string, unknown>;
     } catch (err) {
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
+      if (err instanceof ExternalAuthorizationRevokedError)
+        return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
     }
+    if (externalAuthorizationGeneration !== null &&
+        !externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
     const id = conversationId(body['conversationId']);
     if (!id) return json(res, 400, { error: 'bad_conversation_id' }, origin);
     const originBrowser = browserOf(req);
     const observedSlot = observedSlotForTabPolicy(originBrowser);
     if (slotRoutingReady()) {
       const existing = await findSessionByConversation(id, { requireUnique: true }).catch(() => null);
+      if (externalAuthorizationGeneration !== null &&
+          !externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+        return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
       const sessionSlot = existing?.slot ?? null;
       // A secondary slot can only publish native request evidence for an
       // ALREADY OWNED conversation from its authenticated embedded partition.
@@ -5262,7 +5402,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       if ((sessionSlot !== null && sessionSlot !== 1) || (observedSlot !== null && observedSlot !== 1)) {
         if (!originBrowser || !sessionSlot || sessionSlot !== observedSlot ||
             !browserAllowedInSlot(sessionSlot, originBrowser) ||
-            !nativeEmbeddedSlotBinding(sessionSlot, originBrowser))
+            !nativeSlotBrowserBinding(sessionSlot, originBrowser))
           return json(res, 409, { error: 'slot_request_owner_unverified' }, origin);
       }
     }
@@ -5303,9 +5443,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const observations: ChatObservation[] = unresolved.length > 0
       ? [{ kind: 'tool_evidence', time: Date.now(), calls: unresolved }]
       : [];
+    if (externalAuthorizationGeneration !== null &&
+        !externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
     // Even an already-confirmed mapping must ensure/reuse the chat session, matching /events'
     // first-observation semantics and making this one atomic operation from the page's view.
     const sessionId = await recordRequestEvidence(id, observations);
+    if (externalAuthorizationGeneration !== null &&
+        !externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
     const confirmed = requestIds.filter((requestId) => requestCorrelation(requestId)?.conversationId === id);
     // Native request IDs belong to ChatGPT's message model, not to tool arguments.
     // Accept their browser provenance only from the paired extension request and
@@ -5313,8 +5459,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     // cannot transfer a previously accepted request to another slot or profile.
     const browserId = originBrowser;
     const ownerSlot = sessionId ? await owningSlot(sessionId) : null;
+    if (externalAuthorizationGeneration !== null &&
+        !externalBrowserAuthorizationIsCurrent(listenerSlot, externalAuthorizationGeneration))
+      return json(res, 401, { error: 'slot_browser_unauthorised' }, origin);
     const browserSlot = browserId ? observedSlot : null;
-    const binding = ownerSlot && browserId ? nativeEmbeddedSlotBinding(ownerSlot, browserId) : null;
+    const binding = ownerSlot && browserId ? nativeSlotBrowserBinding(ownerSlot, browserId) : null;
     if (sessionId && ownerSlot && ownerSlot === browserSlot && browserId &&
         (ownerSlot === 1 || binding !== null) &&
         (!slotRoutingReady() || browserAllowedInSlot(ownerSlot, browserId))) {
@@ -9054,6 +9203,7 @@ function createBridgeListener(): http.Server {
       return;
     }
     handle(req, res).catch((err: Error) => {
+        if (err instanceof ExternalAuthorizationRevokedError) return json(res, 401, { error: 'slot_browser_unauthorised' }, originOf(req).origin);
       logWarn(`bridge request failed: ${err.message}`);
       if (!res.headersSent) json(res, 500, { error: 'internal' }, originOf(req).origin);
     });
@@ -9078,13 +9228,19 @@ export async function startSecondarySlotBridge(slot: 2 | 3, candidates: readonly
         return;
       }
       handle(req, res, slot).catch((err: Error) => {
+        if (err instanceof ExternalAuthorizationRevokedError) return json(res, 401, { error: 'slot_browser_unauthorised' }, originOf(req).origin);
         logWarn(`bridge slot ${slot} request failed: ${err.message}`);
         if (!res.headersSent) json(res, 500, { error: 'internal' }, originOf(req).origin);
       });
     });
     const wake = attachBrowserWake(instance, req => secondaryBridgeServers.get(slot)?.server === instance &&
       !bridgeRecovering && bridgeDesiredRunning && originOf(req).ok,
-    async candidate => {
+    async (candidate, request) => {
+      const config = getSlotRoutingConfig(slot);
+      if (config && config.browser !== 'cos') {
+        const browser = new URL(request.url ?? '/', 'http://127.0.0.1').searchParams.get('browser') ?? '';
+        return externalBrowserAuthorized(slot, browser, candidate);
+      }
       const stored = await getSecret('bridgeToken');
       return !!stored && stored !== BROWSER_DISCONNECTED && safeEqual(candidate, stored);
     }, changed);
@@ -9122,6 +9278,12 @@ export async function stopSecondarySlotBridge(slot: 2 | 3): Promise<void> {
   await drainBridgeListener(current.server);
 }
 
+/** Drop authenticated wake sockets for the exact slot whose external credential is being revoked. */
+export function revokeSlotBrowserWake(slot: ChatSlot): void {
+  if (slot === 1) browserWake?.revoke();
+  else secondaryBridgeServers.get(slot)?.wake.revoke();
+}
+
 type PreparedBridge = { instance: http.Server; actual: number };
 
 async function prepareBridgeListener(candidates: readonly number[], epoch: number): Promise<PreparedBridge> {
@@ -9156,17 +9318,28 @@ async function prepareBridgeListener(candidates: readonly number[], epoch: numbe
 function attachBridgeWake(instance: http.Server): void {
   browserWake = attachBrowserWake(instance,
     req => !bridgeRecovering && server === instance && originOf(req).ok,
-    async candidate => {
+    async (candidate, request) => {
+      const config = getSlotRoutingConfig(1);
+      if (config && config.browser !== 'cos') {
+        const browser = new URL(request.url ?? '/', 'http://127.0.0.1').searchParams.get('browser') ?? '';
+        return externalBrowserAuthorized(1, browser, candidate);
+      }
       const stored = await getSecret('bridgeToken');
       return !!stored && stored !== BROWSER_DISCONNECTED && safeEqual(candidate, stored);
     }, changed);
 }
 
+function bridgeSelectionForConfig(config: Config): ReturnType<typeof bridgePortSelectionForSlots> {
+  const primary = config.ui.slots?.[1] ?? getSlotRoutingConfig(1);
+  return bridgePortSelectionForSlots(config, primary?.browser);
+}
+
 /** Called inside the serialized config transaction, with its validated latest proposal. */
 export function publishBridgePortChange(next: Config, previous: Config, persist: () => Promise<Config>): Promise<Config> {
   if ((next.ui.browserBridgePort ?? 'auto') === (previous.ui.browserBridgePort ?? 'auto')) return persist();
-  const selection = bridgePortSelection(next.ui.browserBridgePort);
+  const selection = bridgeSelectionForConfig(next);
   if (selection.overridden) return Promise.reject(new Error('Browser bridge port is controlled by CLF_BRIDGE_PORTS.'));
+  if (selection.error) return Promise.reject(new Error(selection.error));
   return enqueueBridgeLifecycle(async () => {
     if (bridgeShutdownRequested) throw new Error('Browser bridge is shutting down.');
     const epoch = bridgeLifecycleEpoch;
@@ -9219,7 +9392,10 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   tabObservationGeneration = randomUUID();
   browserTabObservations.clear();
   try {
-    prepared ??= await prepareBridgeListener(bridgePortSelection(getConfig().ui.browserBridgePort).candidates, epoch);
+    const config = getConfig();
+    const selection = bridgeSelectionForConfig(config);
+    if (selection.error) throw new Error(selection.error);
+    prepared ??= await prepareBridgeListener(selection.candidates, epoch);
   } catch (error) {
     bridgeRecovering = false;
     if (epoch === bridgeLifecycleEpoch && !bridgeShutdownRequested) {
@@ -10686,20 +10862,19 @@ export function observedEmbeddedSlotConnection(slot: ChatSlot): import('../share
   };
 }
 
-/** External browser profiles have no native per-profile binding yet. Keep the
- * existing selected browser usable in slot 1 only when one recent extension
- * identifies it; never assign a Chrome/Firefox profile to slots 2 or 3. */
+/** External browser presence is counted only after the slot-scoped credential passed. */
 export function observedExternalSlotConnection(slot: ChatSlot): import('../shared/slots.js').SlotConnection {
   const browser = getSlotRoutingConfig(slot)?.browser;
   const disconnected = { slot, state: 'disconnected' as const, browserId: null, seenAt: null };
-  if (slot !== 1 || !browser || browser === 'cos') return disconnected;
+  if (!browser || browser === 'cos') return disconnected;
+  const browserId = cachedExternalBrowserId(slot);
+  if (!browserId) return disconnected;
   const now = Date.now();
-  const peers = [...extensionVersions].filter(([id, entry]) =>
-    id !== 'unknown' && entry.host === 'browser' &&
-    (entry.engine === 'gecko') === (browser === 'firefox') &&
-    now - entry.seenAt >= 0 && now - entry.seenAt < BROWSER_PRESENT_MS);
-  if (peers.length !== 1) return disconnected;
-  const [browserId, observed] = peers[0]!;
+  const authenticatedSeenAt = authenticatedExternalBrowserSeenAt(slot, browserId);
+  if (authenticatedSeenAt === null || now - authenticatedSeenAt < 0 || now - authenticatedSeenAt >= BROWSER_PRESENT_MS) return disconnected;
+  const observed = extensionVersions.get(browserId);
+  if (!observed || observed.host !== 'browser' || (observed.engine === 'gecko') !== (browser === 'firefox') ||
+      now - observed.seenAt < 0 || now - observed.seenAt >= BROWSER_PRESENT_MS) return disconnected;
   return { slot, state: 'connected', browserId, seenAt: observed.seenAt };
 }
 

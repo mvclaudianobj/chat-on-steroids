@@ -1740,7 +1740,7 @@ it('marks a collapsed chat whose sub-agent needs you, over its own spinner, in t
   expect(marks('parent').map(mark => mark.className)).toEqual(['session-status is-active']);
 });
 
-it('groups CEO approvals in one discreet toast, with no approval action outside the timeline', async () => {
+it('groups CEO approvals in one discreet toast and opens the central approvals page', async () => {
   // Live 2.1.44.1, 2026-10-22: two workers of the open prime waited 85 minutes on the card; the
   // prime's chat said nothing and the window had focus, so no desktop notice came either.
   const now = Date.now();
@@ -1770,7 +1770,7 @@ it('groups CEO approvals in one discreet toast, with no approval action outside 
   expect(notice.getAttribute('role')).toBe('status');
   expect(notice.getAttribute('aria-live')).toBe('polite');
   expect(notice.querySelector('.approval-card')).toBeNull();
-  expect([...notice.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Open', 'Approve all requests']);
+  expect([...notice.querySelectorAll('button')].map(button => button.textContent)).toEqual(['Review approvals', 'Approve all requests']);
   // Opening the prime does not replace the compact grouped notice.
   row('parent')!.querySelector<HTMLElement>('.sess-top')!.click();
   await waitFor(() => expect(texts()).toEqual(['2 approvals waiting']));
@@ -1791,13 +1791,12 @@ it('groups CEO approvals in one discreet toast, with no approval action outside 
   await settle();
   expect(notice.querySelector('button')).toBe(kept);
 
-  // Open selects one exact worker; the next pending worker remains reachable.
+  // The notice opens the central inbox so the card remains reachable offscreen.
   kept!.click();
-  await waitFor(() => expect(row('w1')?.classList.contains('is-sel')).toBe(true));
-  await waitFor(() => expect(texts()).toEqual(['worker-2 · Parent task waits for your approval']));
-  notice.querySelector<HTMLButtonElement>('button')!.click();
-  await waitFor(() => expect(row('w2')?.classList.contains('is-sel')).toBe(true));
-  await waitFor(() => expect(texts()).toEqual(['worker-1 · Parent task waits for your approval']));
+  await waitFor(() => expect(doc.querySelector<HTMLElement>('.app')!.dataset.screen).toBe('settings'));
+  expect(doc.querySelector<HTMLElement>('.panel[data-panel="approvals"]')!.classList.contains('is-active')).toBe(true);
+  expect(texts()).toEqual(['2 approvals waiting']);
+  expect(row('w1')?.classList.contains('is-sel')).not.toBe(true);
   // Any other chat's card is named by its title; nothing waiting, no notice.
   approval = ['c-solo']; changed();
   await waitFor(() => expect(texts()).toEqual(['Solo chat waits for your approval']));
@@ -1805,7 +1804,7 @@ it('groups CEO approvals in one discreet toast, with no approval action outside 
   await waitFor(() => expect(notice.hidden).toBe(true));
 });
 
-it('names a waiting approval on any page of the window, and Open brings back the chat', async () => {
+it('names a waiting approval on any page of the window and opens the central approvals page', async () => {
   // Off the Chat page the list is not reread; the waiting set still reaches the notice.
   const sessions = [
     inboxChat('parent', { title: 'Parent task', updatedAt: Date.now() }),
@@ -1826,20 +1825,16 @@ it('names a waiting approval on any page of the window, and Open brings back the
   approval = ['c-w1']; changed();
   await waitFor(() => expect(notice.querySelector('.approval-notice-text')?.textContent).toBe('worker-1 · Parent task waits for your approval'));
   expect(notice.hidden).toBe(false);
-  [...notice.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Open')!.click();
-  await waitFor(() => expect(doc.querySelector<HTMLElement>('.app')!.dataset.screen).toBe('chat'));
-  await waitFor(() => expect(doc.querySelector('#chatList .sess[data-id="w1"]')?.classList.contains('is-sel')).toBe(true));
-  // The chat on screen shows its own card in its timeline, so the window's line goes.
-  await waitFor(() => expect(notice.hidden).toBe(true));
+  [...notice.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Review approvals')!.click();
+  await waitFor(() => expect(doc.querySelector<HTMLElement>('.app')!.dataset.screen).toBe('settings'));
+  expect(doc.querySelector<HTMLElement>('.panel[data-panel="approvals"]')!.classList.contains('is-active')).toBe(true);
+  expect(notice.hidden).toBe(false);
 });
 
-it('Abrir waits for the exact session and card in the timeline without stealing focus on notice arrival', async () => {
+it('Review approvals navigates to the central page without changing the selected chat', async () => {
   const row = inboxChat('approval-exact', { updatedAt: Date.now() });
   const approval = [String(row.conversationId)];
-  let release!: () => void;
-  const detailGate = new Promise<void>(resolve => { release = resolve; });
   const getSession = vi.fn(async () => {
-    await detailGate;
     const words = 'ChatGPT is waiting for you to allow or deny a tool call in this chat. Nothing continues until you answer it there.';
     return { ok: true as const, data: { summary: row, total: 1, nextFrom: 2, events: [
       { seq: 1, time: Date.now(), source: 'app', kind: 'progress', progressId: 'approval-wait:c-approval-exact:1',
@@ -1856,21 +1851,15 @@ it('Abrir waits for the exact session and card in the timeline without stealing 
     } })
   });
   const doc = mounted.window.document;
-  const focusOwner = doc.getElementById('approvalNoticeStyle') as HTMLSelectElement;
-  focusOwner.focus();
   const notice = doc.getElementById('approvalNotice')!;
   await waitFor(() => expect(notice.hidden).toBe(false));
-  expect(doc.activeElement).toBe(focusOwner);
-  expect(notice.querySelectorAll('.approval-card')).toHaveLength(0);
+  const selectedBefore = doc.querySelector<HTMLElement>('#chatList .sess.is-sel')?.dataset.id;
   notice.querySelector<HTMLButtonElement>('button')!.click();
-  await waitFor(() => expect(getSession).toHaveBeenCalled());
-  expect(doc.activeElement).toBe(focusOwner); // Still no card, no premature focus jump.
-  release();
-  await waitFor(() => expect(doc.querySelector<HTMLElement>('.approval-wait-box .approval-card')?.dataset.cardId)
-    .toBe('verified-card-123'));
-  await waitFor(() => expect(doc.activeElement?.closest('.approval-card')?.getAttribute('data-card-id'))
-    .toBe('verified-card-123'));
-  expect(notice.hidden).toBe(true);
+  await waitFor(() => expect(doc.querySelector<HTMLElement>('.app')!.dataset.screen).toBe('settings'));
+  expect(doc.querySelector<HTMLElement>('.panel[data-panel="approvals"]')!.classList.contains('is-active')).toBe(true);
+  expect(doc.querySelector<HTMLElement>('#chatList .sess.is-sel')?.dataset.id).toBe(selectedBefore);
+  expect(getSession).not.toHaveBeenCalled();
+  expect(notice.hidden).toBe(false);
 });
 
 it('keeps a number setting as it was when its field is left empty', async () => {

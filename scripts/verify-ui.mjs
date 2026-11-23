@@ -92,7 +92,9 @@ for (const name of scripts) {
   const started = Date.now();
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
   const run = () => runUiCheck(how.command,
-    [...(how.command === electron ? linuxTestFlags : []), path.join('scripts', name), ...how.args], {
+    how.command === electron
+      ? [...linuxTestFlags, ...how.args, path.join('scripts', name)]
+      : [path.join('scripts', name), ...how.args], {
       cwd: root, env, timeoutMs: TIMEOUT_MS,
       profileRoot: name === 'verify-workspace-terminal.cjs' ? path.join(root, 'outputs/terminal-acceptance') : undefined
     });

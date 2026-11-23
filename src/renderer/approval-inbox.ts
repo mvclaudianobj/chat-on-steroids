@@ -1,11 +1,12 @@
 import type { AppApi } from '../preload/index.js';
 import type { ApprovalInboxEntry } from '../shared/approval-wait.js';
-import { el, run, toast } from './dom.js';
+import { el, toast } from './dom.js';
 import { t } from './i18n.js';
 
 /** Central projection of the same exact approval cards used in each chat timeline. */
 export function initApprovalInbox(api: AppApi, openChat: (entry: ApprovalInboxEntry) => void,
-  renderSharedCard?: (sessionId: string, cardId: string) => HTMLElement): () => void {
+  renderSharedCard?: (sessionId: string, cardId: string) => HTMLElement,
+  onCount?: (count: number) => void): () => void {
   const host = document.getElementById('approvalInboxList');
   if (!host) return () => undefined;
   let generation = 0;
@@ -13,8 +14,11 @@ export function initApprovalInbox(api: AppApi, openChat: (entry: ApprovalInboxEn
   const refresh = (): void => {
     const own = ++generation;
     void (async () => {
-      const rows = await run(api.approvalInbox()) ?? [];
+      const reply = await api.approvalInbox();
+      if (!reply.ok) { toast(t(reply.error)); throw new Error('approval-inbox-unavailable'); }
+      const rows = reply.data;
       if (own !== generation || !host.isConnected) return;
+      onCount?.(rows.length);
       const cards = rows.map(entry => {
         const decisionAlreadySent = entry.card.answer !== null && (entry.card.answer.outcome === null ||
           ['clicked','waiting-second-step','needs-ceo','allowed','dismissed','already_pressed']

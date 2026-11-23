@@ -88,7 +88,11 @@ describe('Chat Marks bridge instance', () => {
     expect(discover).toContain('return !wanted || reported === wanted;');
     expect(discover).toContain('if (!matches(body)) {');
     expect(background).toContain("globalThis.__cosBrowserWorker.call('app.bridgeInstance', [])");
-    expect(background).toContain('await chrome.storage.local.set({ port, token, appInstance, disconnected });');
+    expect(background).toContain("const SLOT_PORT = { 1: 8765, 2: 8766, 3: 8767 };");
+    expect(background).toContain("'requestedSlot'");
+    expect(background).toContain('await chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot });');
+    expect(discover).toContain('if (!globalThis.__cosBrowserWorker && requestedSlot === null) return null;');
+    expect(discover).toContain('if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;');
   });
 
   it('keeps the bridge naming its instance and the dev profile off the installed app\'s port', () => {

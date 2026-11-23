@@ -1327,5 +1327,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT pidió ir más despacio · espera hasta la hora indicada"
+  },
+  "popup_slot_1": {
+    "message": "Espacio 1 · puerto 8765"
+  },
+  "popup_slot_2": {
+    "message": "Espacio 2 · puerto 8766"
+  },
+  "popup_slot_3": {
+    "message": "Espacio 3 · puerto 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "Se rechazó la aprobación o no se completó. Pulsa Conectar para volver a intentarlo."
+  },
+  "popup_slot_choose": {
+    "message": "Elige un espacio…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Elige un espacio antes de conectar."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Este perfil de Chrome ya está asignado a otro slot. Desconéctelo en la configuración de Chat Marks antes de elegir otro slot."
+  },
+  "popup_slot_picker_label": {
+    "message": "Espacio de cuenta del navegador"
+  },
+  "popup_slot_selection_error": {
+    "message": "No se pudo seleccionar este espacio del navegador."
+  },
+  "popup_slot_selection_help": {
+    "message": "Elige el espacio asignado a este perfil del navegador. Chat Marks te pedirá que apruebes la conexión."
   }
 }

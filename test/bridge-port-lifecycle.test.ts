@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as ports from '../src/main/bridge-ports.js';
 import type { BrowserBridgePort } from '../src/shared/browser-bridge.js';
+import type { SlotConfig } from '../src/shared/slots.js';
 import { makeTempDir, removeTempDir } from './helpers.js';
 
 vi.mock('electron', () => ({ safeStorage: {
@@ -31,11 +32,18 @@ beforeEach(async () => {
   dir = await makeTempDir('cos-port-lifecycle-');
   initConfigPath(dir); initSecretsPath(dir); resetSecretsCacheForTests();
   initSessionStore(dir); initDurableStore(dir); resetBridgeForTests();
-  await saveConfig(defaultConfig());
+  const config = defaultConfig();
+  const slots = config.ui.slots as Record<1 | 2 | 3, SlotConfig>;
+  await saveConfig({ ...config, ui: { ...config.ui,
+    slots: { ...slots, 1: { ...slots[1], browser: 'cos' } }
+  } });
   await setSecret('bridgeToken', 'port-switch-fixture');
   // All socket tests use ephemeral ports. Never discover or contact an installed app.
   candidates = [0];
   vi.spyOn(ports, 'bridgePortSelection').mockImplementation(() => ({ candidates, overridden: false }));
+  // This suite isolates listener lifecycle from slot reservation policy. Port policy is
+  // covered by bridge-ports.test.ts; a mocked slot-aware selector keeps those concerns apart.
+  vi.spyOn(ports, 'bridgePortSelectionForSlots').mockImplementation(() => ({ candidates, overridden: false }));
   await startBridge();
 });
 afterEach(async () => {

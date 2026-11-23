@@ -10,6 +10,7 @@ import { mountSecondarySetupWizard, secondarySlotBrowserStatusText, updateSecond
 
 type RuntimeReply = { ok: true; data: SlotRuntimeState } | { ok: false; error: string };
 type SlotsApi = Pick<AppApi, 'slotsGet'> & {
+  slotsRevokeExternal?: AppApi['slotsRevokeExternal'];
   /** Read-only IPC projection. Mutations are exclusively witnessed by preload clicks. */
   slotsRuntimeState?: (slot: ChatSlot) => Promise<RuntimeReply>;
   slotsBrowserStatus?: (slot: 2 | 3) => Promise<{ ok: true; data: import('../shared/slots.js').SlotBrowserStatus } | { ok: false; error: string }>;
@@ -221,6 +222,20 @@ export function initSlots(api: SlotsApi, options: Options): {
         (slot !== 1 && !config.setupProfileId ? ' ' +
           t('Create a Setup profile and select it in Setup → Slot {0} before enabling.', [slot]) : '');
       card.append(head, form, note, save);
+      const revokeExternal = api.slotsRevokeExternal;
+      if (config.browser !== 'cos' && revokeExternal) {
+        const revoke = make('button', 'btn'); revoke.type = 'button';
+        revoke.textContent = t('Revoke external browser profile');
+        revoke.addEventListener('click', async () => {
+          revoke.disabled = true;
+          try {
+            const result = await revokeExternal(slot);
+            if (!result.ok) options.toast(result.error || t('External browser could not be disconnected'));
+            else { options.toast(t('External browser profile revoked')); void refresh(); }
+          } finally { revoke.disabled = false; }
+        });
+        card.append(revoke);
+      }
       return card;
   }
   function render(): void {

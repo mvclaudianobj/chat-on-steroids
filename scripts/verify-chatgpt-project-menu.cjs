@@ -21,6 +21,7 @@ app.whenReady().then(async () => {
   const fixture = `
     if (new URL(location.href).searchParams.has('reset')) { localStorage.removeItem('chat-on-steroids.sidebar-order'); localStorage.removeItem('chat-on-steroids.sidebar-pins'); }
     localStorage.removeItem('cos.ui.language');
+    localStorage.setItem('cos.ui.language','en');
     ${fixtureConfigSource()}
     const config = fixtureConfig({
       roots: [{name:'demo',path:'C:/demo'}], readOnly:true,
@@ -92,8 +93,8 @@ app.whenReady().then(async () => {
     const menuFit = `(() => { const m=document.querySelector('.row-menu'); const r=m.getBoundingClientRect();
       const items=[...m.querySelectorAll('[data-row-action]')];
       return { inside: r.left>=0&&r.top>=0&&r.right<=innerWidth&&r.bottom<=innerHeight,
-        heights:[...new Set(items.map(i=>Math.round(i.getBoundingClientRect().height)))],
-        glyphs: items.every(i=>{ const ico=i.querySelector('.ico'); return !ico || getComputedStyle(ico,'::before').content!=='none'; }),
+        itemHeights:items.map(i=>({action:i.dataset.rowAction,height:Math.round(i.getBoundingClientRect().height),detail:!!i.querySelector('.row-menu-detail')})),
+        glyphs: items.every(i=>{ const ico=i.querySelector('.ico'); if(!ico)return true; const style=getComputedStyle(ico); return ico.classList.contains('cm-glyph') ? style.maskImage!=='none' : getComputedStyle(ico,'::before').content!=='none'; }),
         cut: items.some(i=>{ const s=i.querySelector('span:not(.ico)'); return s && s.scrollWidth>s.clientWidth+1; }),
         box:{x:Math.max(0,Math.floor(r.left)-16),y:Math.max(0,Math.floor(r.top)-16),width:Math.ceil(r.width)+32,height:Math.ceil(r.height)+32} }; })()`;
     const results = {};
@@ -107,7 +108,8 @@ app.whenReady().then(async () => {
       assert.ok(items.includes('chatgpt-change') && items.includes('chatgpt-unlink') && !items.includes('chatgpt-link'), JSON.stringify(items));
       assert.equal(items.indexOf('chatgpt-unlink'), items.indexOf('chatgpt-change') + 1, 'change and unlink sit together');
       const fit = await js(menuFit);
-      assert.ok(fit.inside && fit.heights.length === 1 && fit.glyphs && !fit.cut, 'the menu fits, rows one height, icons drawn: ' + JSON.stringify(fit));
+      assert.ok(fit.inside && fit.itemHeights.every(item=>item.detail?item.height>32:item.height===32) && fit.glyphs && !fit.cut,
+        'the menu fits, ordinary rows share one height, detail rows have room, icons drawn: ' + JSON.stringify(fit));
       await screenshot(`menu-linked-${theme}.png`, fit.box);
       // Change: the picker anchors to the row, offers a new one, shows the current one chosen.
       await js(`document.querySelector('.row-menu [data-row-action="chatgpt-change"]').click()`);

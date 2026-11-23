@@ -165,7 +165,7 @@ it.each(['empty', 'draft', 'navigated', 'rejected', 'transport', 'pinned', 'pinn
   await h.authorizeDocument({ tab: { id: 8 }, documentId: source.documentId, frameId: 0, url: h.tabs[0]!.url }, { navigationEpoch: 1 });
   h.fetch.mockImplementation(async input => ({ ok: mode !== 'transport', status: mode === 'transport' ? 503 : 200,
     json: async () => new URL(input).pathname === '/hello'
-      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
       : { ok: true, outcome: mode === 'rejected' ? 'committed' : 'terminal-failure', committed: false } }));
   h.sendMessage.mockImplementation(async (_tabId, message): Promise<any> => {
     if (message.type === 'clf-tab-close-check') {
@@ -189,7 +189,7 @@ it.each(['helper', 'unmarked', 'other-command'])('terminal Project-entry failure
   await h.authorizeDocument({ tab: { id: 8 }, documentId: source.documentId, frameId: 0, url: h.tabs[0]!.url }, { navigationEpoch: 1 });
   h.fetch.mockImplementation(async input => ({ ok: true, status: 200,
     json: async () => new URL(input).pathname === '/hello'
-      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
       : { ok: true, outcome: 'terminal-failure', committed: false } }));
   h.sendMessage.mockImplementation(async (_tabId, message): Promise<any> =>
     message.type === 'clf-tab-close-check' ? { safe: true, conversationId: secondId, navigationEpoch: 1 } : { ok: true });
@@ -254,7 +254,7 @@ async function worker(inputs: Array<{ id: string; conversationId: string | null;
   const tabs: Tab[] = [];
   const event = { addListener: () => {} };
   const tabUpdated = { addListener: vi.fn() };
-  const localSaved: Record<string, unknown> = { port: 8765, token: 'test-pairing', ...priorLocal };
+  const localSaved: Record<string, unknown> = { port: 8765, token: 'test-pairing', requestedSlot: 1, ...priorLocal };
   const local = { get: async () => ({ ...localSaved }), set: vi.fn(async (value: object) => { Object.assign(localSaved, value); }), remove: async (keys: string | string[]) => { for (const key of [keys].flat()) delete localSaved[key]; } };
   const saved: Record<string, unknown> = { ...priorSession };
   // A key listed in `__unreadable` fails to read, as session storage can.
@@ -287,7 +287,7 @@ async function worker(inputs: Array<{ id: string; conversationId: string | null;
   const fetch = vi.fn(async (input: string, _init?: RequestInit): Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }> => ({
     ok: true, status: 200,
     json: async () => new URL(input).pathname === '/hello'
-      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
       : { ok: true, inputs, background: true, modelCatalogRequest,
         ...(rendered ? { inputOpeningIds: inputs.map(input => input.id), commandIds: [], nonDiscardableConversations: inputs.map(input => input.conversationId).filter(Boolean) } : {}) }
   }));
@@ -1143,7 +1143,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     // `?clf=` start page open after the run had parked.
     const h = await worker([], undefined, {}, {}, new Set<number>());
     if (mode === 'live') h.fetch.mockImplementation(async (input: string) => ({ ok: true, status: 200, json: async () => new URL(input).pathname === '/hello'
-      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+      ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
       : { ok: true, inputs: [], background: true, inputOpeningIds: [], commandIds: ['df36e44ae2a5446f'] } }));
     const url = 'https://chatgpt.com/?clf=df36e44ae2a5446f#clf=df36e44ae2a5446f';
     h.tabs.push({ id: 7, url, lastAccessed: Date.now() - 10 * 60_000 } as any);
@@ -1256,7 +1256,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
   });
   it('creates a small owned restore size, then minimizes without changing geometry again', async () => {
     const h = await worker([{ id: firstId, conversationId: null }]);
-    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, ok: true, inputs: [{ id: firstId, conversationId: null }], background: true, browserWindowBounds: { left: -1510, top: 220, width: 800, height: 600 } }) });
+    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, ok: true, inputs: [{ id: firstId, conversationId: null }], background: true, browserWindowBounds: { left: -1510, top: 220, width: 800, height: 600 } }) });
     await h.maintain();
     expect(h.windows.create).toHaveBeenCalledWith(expect.objectContaining({ focused: false, left: -1510, top: 220, width: 800, height: 600 }));
     expect(h.windows.update).toHaveBeenCalledExactlyOnceWith(80, { state: 'minimized', focused: false });
@@ -1281,7 +1281,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const h = await worker([]);
     let offered = true;
     h.fetch.mockImplementation(async (input) => ({ ok: true, status: 200, json: async () => {
-      if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 };
       if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true, model: 'gpt-5.6-sol', reasoningEffort: 'medium' } : null;
       offered = false;
@@ -1300,7 +1300,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const rendered = new Set<number>(), h = await worker([], undefined, {}, {}, rendered);
     let offered = true, live = true;
     h.fetch.mockImplementation(async input => ({ ok: true, status: 200, json: async () => {
-      if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (new URL(input).pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 };
       if (new URL(input).pathname !== '/status') return { ok: true };
       const placement = offered ? { id: firstId, background: true } : null; offered = false;
       return { ok: true, placement, commandIds: live ? [firstId] : [], inputs: [], background: true };
@@ -1334,7 +1334,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
       scenario === 'foreign-route' ? `https://chatgpt.com/c/${secondId}` : original });
     if (scenario === 'foreign-route') h.saved.tabConversations = { 7: secondId };
     h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ ok: true, app: 'chat-on-steroids',
-      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, commandIds: scenario === 'retired-command' ? [] : [firstId], inputs: [] }) });
+      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, commandIds: scenario === 'retired-command' ? [] : [firstId], inputs: [] }) });
     await h.maintain();
     expect([...rendered]).toEqual([]);
     expect(h.create).not.toHaveBeenCalled();
@@ -1348,7 +1348,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const h = await worker([], undefined, {}, { discardProtectedTabs: { 7: { commandId: firstId, at: Date.now(), url: marker, conversationId: null } } }, rendered);
     const tab = { id: 7, url: marker }; h.tabs.push(tab);
     h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ ok: true, app: 'chat-on-steroids',
-      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, commandIds: [firstId], inputs: [], nonDiscardableConversations: [] }) });
+      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, commandIds: [firstId], inputs: [], nonDiscardableConversations: [] }) });
     await h.authorizeDocument({ tab, documentId: 'first', frameId: 0, url: marker }, { navigationEpoch: 1 });
     await vi.waitFor(() => expect([...rendered]).toEqual([7]));
   });
@@ -1358,7 +1358,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const tab = { id: 7, url: marker }; h.tabs.push(tab);
     let liveChat = false;
     h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ ok: true, app: 'chat-on-steroids',
-      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, commandIds: [firstId], inputs: [],
+      bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, commandIds: [firstId], inputs: [],
       nonDiscardableConversations: liveChat ? [secondId] : [] }) });
     await h.authorizeDocument({ tab, documentId: 'first', frameId: 0, url: marker }, { navigationEpoch: 1 });
     await h.maintain(); expect([...rendered]).toEqual([7]);
@@ -1434,7 +1434,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const h = await worker([{ id: firstId, conversationId: null }]);
     h.tabs.push({ id: 7, url, active: true });
     await h.authorizeDocument({ tab: { id: 7 }, documentId: 'idle', frameId: 0, url }, { navigationEpoch: 1 });
-    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, ok: true, inputs: [{ id: firstId, conversationId: null }], reusableConversations: [secondId] }) });
+    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, ok: true, inputs: [{ id: firstId, conversationId: null }], reusableConversations: [secondId] }) });
     h.sendMessage.mockImplementation(async (_id, message) => {
       if (message.type === 'clf-input-reuse-state') return { ok: true, safe: true, navigationEpoch: 1 } as never;
       if (message.type === 'clf-prepare-desktop-input') h.tabs[0]!.url = `https://chatgpt.com/?cos-input=${firstId}`;
@@ -1450,7 +1450,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     const tab = { id: 7, url: `https://chatgpt.com/c/${secondId}`, pinned: scenario === 'pinned' };
     h.tabs.push(tab);
     await h.authorizeDocument({ tab: { id: 7 }, documentId: 'idle', frameId: 0, url: tab.url }, { navigationEpoch: 1 });
-    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, ok: true,
+    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, ok: true,
       inputs: [{ id: firstId, conversationId: null }], reusableConversations: [secondId] }) });
     h.sendMessage.mockImplementation(async (_id, message) => {
       if (message.type === 'clf-input-reuse-state') { tab.pinned = true; return { ok: true, safe: true, navigationEpoch: 1 } as never; }
@@ -1626,7 +1626,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
       const h = await worker([input]);
       h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` }, { id: 8, url: `https://chatgpt.com/c/${firstId}` });
       h.fetch.mockImplementation(async request => ({ ok: true, status: 200, json: async () => new URL(request).pathname === '/hello'
-        ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+        ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
         : { ok: true, inputs: [input], inputOpeningIds: [firstId], repairs: [{ conversationId: firstId, token: 'repair-one' }] } }));
       h.sendMessage.mockImplementation(async (_id, message) => message.type === 'clf-desktop-input'
         ? pendingOffer as never : { ok: true, ready: true });
@@ -1652,7 +1652,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` });
     h.fetch.mockImplementation(async request => ({ ok: true, status: 200, json: async () => {
       const url = new URL(request);
-      if (url.pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true };
+      if (url.pathname === '/hello') return { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 };
       if (url.searchParams.has('repaired')) { repaired = true; return { ok: true }; }
       return { ok: true, inputs: [input], inputOpeningIds: [firstId],
         repairs: repaired ? [] : [{ conversationId: secondId, token: 'repair-same' }] };
@@ -1708,7 +1708,7 @@ describe('one browser maintenance flight per desktop outbox publication', () => 
     h.tabs.push({ id: 7, url: initial });
     const sender = { tab: { id: 7 }, documentId: 'reuse-source', frameId: 0, url: initial };
     await h.authorizeDocument(sender, { navigationEpoch: 1 });
-    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, ok: true,
+    h.fetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1, ok: true,
       inputs: [{ id: firstId, conversationId: null }], reusableConversations: [secondId] }) });
     h.sendMessage.mockImplementation(async (_id, message): Promise<any> => {
       if (message.type === 'clf-input-reuse-state') return { safe: true, navigationEpoch: 1 };
@@ -2317,7 +2317,7 @@ it('resets fast desktop input retry budget when unpair disconnects and reconnect
     h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` });
     h.fetch.mockImplementation(async request => {
       const path = new URL(request).pathname;
-      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }) };
+      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }) };
       if (path === '/pair') return { ok: true, status: 200, json: async () => ({ ok: true, token: 'reconnected-token' }) };
       return { ok: true, status: 200, json: async () => ({ ok: true, inputs: [...inputs], inputOpeningIds: inputs.map(row => row.id), background: true }) };
     });
@@ -2356,7 +2356,7 @@ it('clears fast retries scheduled while unpair awaits browserController.revoke()
     h.tabs.push({ id: 7, url: `https://chatgpt.com/c/${secondId}` });
     h.fetch.mockImplementation(async request => {
       const path = new URL(request).pathname;
-      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }) };
+      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }) };
       if (path === '/pair') return { ok: true, status: 200, json: async () => ({ ok: true, token: 'reconnected-token' }) };
       return { ok: true, status: 200, json: async () => ({ ok: true, inputs: [...inputs], inputOpeningIds: inputs.map(row => row.id), background: true }) };
     });
@@ -2406,7 +2406,7 @@ it('clears pending fast retries when latchAppDisconnect or reloadForExtensionUpd
     let disconnectOffers = 0;
     d.fetch.mockImplementation(async request => {
       const path = new URL(request).pathname;
-      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }) };
+      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }) };
       if (path === '/pair') return { ok: true, status: 200, json: async () => ({ ok: true, token: 'reconnected-token' }) };
       if (appDisconnected) return { ok: false, status: 401, json: async () => ({ error: 'browser_disconnected' }) };
       return { ok: true, status: 200, json: async () => ({ ok: true, inputs: [...disconnectInputs], inputOpeningIds: disconnectInputs.map(row => row.id), background: true }) };
@@ -2440,7 +2440,7 @@ it('clears pending fast retries when latchAppDisconnect or reloadForExtensionUpd
     let resolvePendingUpdate: ((value: any) => void) | null = null;
     r.fetch.mockImplementation(async request => {
       const path = new URL(request).pathname;
-      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }) };
+      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }) };
       if (path === '/extension/update') {
         if (!updateCommit) {
           updateRequested = true;
@@ -2490,7 +2490,7 @@ it('clears pending fast retries when latchAppDisconnect or reloadForExtensionUpd
     let resolveDelayedUpdate: ((value: any) => void) | null = null;
     p.fetch.mockImplementation(async request => {
       const path = new URL(request).pathname;
-      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }) };
+      if (path === '/hello') return { ok: true, status: 200, json: async () => ({ app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }) };
       if (path === '/extension/update') {
         pendingUpdateRequested = true;
         return {
@@ -2542,7 +2542,7 @@ it('bounds fast desktop input offer retries and clears pending retries once reti
     h.fetch.mockImplementation(async request => ({
       ok: true, status: 200,
       json: async () => new URL(request).pathname === '/hello'
-        ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true }
+        ? { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, compatible: true, paired: true, slot: 1 }
         : { ok: true, inputs: [...inputs], inputOpeningIds: inputs.map(row => row.id), background: true }
     }));
     let offers = 0;

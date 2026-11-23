@@ -514,6 +514,9 @@ export interface McpSettings {
 export interface ControlApiSettings {
   /** Serve the loopback API and write its token to userData. Off unless the user turns it on. */
   enabled: boolean;
+  /** Loopback is the default; overlay binding is an explicit, exact interface/address choice. */
+  /** Missing on older direct callers means loopback; config load always materializes this field. */
+  bind?: import('./control-api.js').ControlApiBind;
   /**
    * Also let a caller with the token send messages, start new chats and cancel messages through the outbox. Off unless the
    * user turns it on, and never on while `enabled` is off: turning the API off revokes it.
@@ -958,6 +961,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 
 export interface AppState {
   config: Config;
+  /** Live allowlisted interface choices and listener status; never authority to change the bind. */
+  controlApiRuntime?: import('./control-api.js').ControlApiRuntime;
   /** Successful extension-acknowledged automatic removals during this app run. */
   closedTabCounts?: { archived: number; workerFinished: number; idle: number };
   status: ConnectionStatus;

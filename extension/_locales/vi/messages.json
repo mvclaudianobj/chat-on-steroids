@@ -1225,5 +1225,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT yêu cầu chậm lại · chờ đến giờ đã báo"
+  },
+  "popup_slot_1": {
+    "message": "Slot 1 · cổng 8765"
+  },
+  "popup_slot_2": {
+    "message": "Slot 2 · cổng 8766"
+  },
+  "popup_slot_3": {
+    "message": "Slot 3 · cổng 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "Yêu cầu phê duyệt đã bị từ chối hoặc chưa hoàn tất. Nhấn Kết nối để thử lại."
+  },
+  "popup_slot_choose": {
+    "message": "Chọn một slot…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Hãy chọn một slot trước khi kết nối."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Hồ sơ Chrome này đã được gán cho một slot khác. Hãy ngắt kết nối trong phần cài đặt Chat Marks trước khi chọn slot khác."
+  },
+  "popup_slot_picker_label": {
+    "message": "Slot tài khoản trình duyệt"
+  },
+  "popup_slot_selection_error": {
+    "message": "Không thể chọn slot trình duyệt này."
+  },
+  "popup_slot_selection_help": {
+    "message": "Chọn slot được gán cho hồ sơ trình duyệt này. Chat Marks sẽ yêu cầu bạn phê duyệt kết nối."
   }
 }

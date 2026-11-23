@@ -31,6 +31,7 @@ const activeTabs = globalThis.chrome?.debugger ? createActiveTabs(chrome) : null
 // The app's Auto order (src/shared/browser-bridge.ts): the primary range, then two fallback ranges
 // for when Windows reserves 8765-8769 (#1314). Refused local ports fail at once, so scanning is cheap.
 const PORTS = [8765, 8766, 8767, 8768, 8769, 18765, 18766, 18767, 18768, 18769, 38765, 38766, 38767, 38768, 38769];
+const SLOT_PORT = { 1: 8765, 2: 8766, 3: 8767 };
 let nativeBridgePort = null;
 let nativeSlotNumber = null;
 const HELLO_TIMEOUT_MS = 1200;
@@ -99,6 +100,7 @@ let retryAlarmScheduled = false;
 
 let port = null;
 let token = null;
+let requestedSlot = null;
 let loaded = false;
 /**
  * The one `load()` in flight, shared by everything that has to wait for it.
@@ -146,6 +148,7 @@ let connectionEpoch = 0;
 let pairing = null;
 let pairingEpoch = -1;
 let pairingReconnect = false;
+let pairingExplicit = false;
 /** Most recent pairing failure, for the popup. Process-local and never a credential. */
 let pairingError = null;
 
@@ -379,8 +382,9 @@ function load() {
 }
 
 async function loadOnce() {
-  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
+  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'requestedSlot', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
   port = typeof stored.port === 'number' ? stored.port : null;
+  requestedSlot = stored.requestedSlot === 1 || stored.requestedSlot === 2 || stored.requestedSlot === 3 ? stored.requestedSlot : null;
   connectorNames = cleanConnectorNames(stored.connectorNames);
   setBackgroundPlacement(stored.backgroundPlacement);
   ownCoreApp = cleanOwnCoreApp(stored.ownCoreApp);
@@ -525,7 +529,7 @@ async function loadOnce() {
 }
 
 async function persist() {
-  await chrome.storage.local.set({ port, token, appInstance, disconnected });
+  await chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot });
 }
 
 let liveWriteQueue = Promise.resolve();
@@ -1426,6 +1430,11 @@ function acceptPort(candidate, body) {
  */
 async function discoverNow(force, anyInstance = false) {
   await load();
+  if (!globalThis.__cosBrowserWorker && requestedSlot === null) return null;
+  const fixedPort = !globalThis.__cosBrowserWorker ? SLOT_PORT[requestedSlot] : null;
+  if (fixedPort && port !== null && port !== fixedPort) {
+    port = null; token = null; portCheckedAt = 0; portCompatible = null;
+  }
   const wanted = await wantedInstance();
   // An app that reports no instance (an older installed app) is somebody else's once this
   // copy knows which instance it wants: the CoS copy beside an older installed app would
@@ -1449,10 +1458,12 @@ async function discoverNow(force, anyInstance = false) {
   let fallback = null;
   const candidates = globalThis.__cosBrowserWorker
     ? (nativeSlotNumber === 2 || nativeSlotNumber === 3
-      ? (Number.isInteger(nativeBridgePort) ? [nativeBridgePort] : []) : PORTS) : PORTS;
+      ? (Number.isInteger(nativeBridgePort) ? [nativeBridgePort] : []) : PORTS) : [fixedPort];
+  if (!globalThis.__cosBrowserWorker && !Number.isInteger(fixedPort)) return null;
   for (const candidate of candidates) {
     const body = await hello(candidate);
     if (!body) continue;
+    if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;
     // Another app instance (an installed app beside `npm run dev`): not ours, keep looking.
     if (!matches(body)) {
       if (fallbackAllowed && !fallback) fallback = { candidate, body };
@@ -1512,9 +1523,11 @@ async function call(path, init = {}, retried = false) {
   if (!found) return { ok: false, status: 0, error: 'app_not_found' };
   if (found.compatible === false) return { ok: false, status: 426, error: 'incompatible_extension' };
   if (!token) {
+    if (disconnected) return { ok: false, status: 401, error: 'disconnected' };
+    if (!globalThis.__cosBrowserWorker)
+      return { ok: false, status: 401, error: requestedSlot === null ? 'slot_not_selected' : 'native_approval_required' };
     // Somebody disconnected this browser on purpose. Quietly getting a new token here is
     // how "Disconnect" came to mean "disconnect until the next poll".
-    if (disconnected) return { ok: false, status: 401, error: 'disconnected' };
     // First use. Ask the app for a token instead of asking the user for one — see
     // provision() for why that is not a downgrade.
     const got = await provision();
@@ -1586,7 +1599,7 @@ async function call(path, init = {}, retried = false) {
  * The token itself stays: it is what keeps a second local program from driving the bridge
  * by accident, and it is why the marker in a chat URL is harmless on its own.
  */
-function provision(reconnect = false) {
+function provision(reconnect = false, explicit = false) {
   // Singleflight. Everything that wants a token waits on the same request. Current
   // apps honor automatic reuse across browser profiles; older apps rotate on every
   // /pair, so concurrent requests there would immediately revoke one another.
@@ -1594,8 +1607,8 @@ function provision(reconnect = false) {
   // have happened while it was in flight, and a later explicit Connect must be able to mint
   // under the new intent without waiting for/accepting that stale result.
   const intent = connectionEpoch;
-  if (pairing && pairingEpoch === intent && pairingReconnect === reconnect) return pairing;
-  const work = pairOnce(intent, reconnect).then((result) => {
+  if (pairing && pairingEpoch === intent && pairingReconnect === reconnect && pairingExplicit === explicit) return pairing;
+  const work = pairOnce(intent, reconnect, explicit).then((result) => {
     pairingError = result && result.ok
       ? null
       : {
@@ -1609,15 +1622,18 @@ function provision(reconnect = false) {
       pairing = null;
       pairingEpoch = -1;
       pairingReconnect = false;
+      pairingExplicit = false;
     }
   });
   pairing = tracked;
   pairingEpoch = intent;
   pairingReconnect = reconnect;
+  pairingExplicit = explicit;
   return tracked;
 }
 
-async function pairOnce(intent = connectionEpoch, reconnect = false) {
+async function pairOnce(intent = connectionEpoch, reconnect = false, explicit = false) {
+  if (!globalThis.__cosBrowserWorker && !explicit) return { ok: false, error: 'native_approval_required' };
   const found = reconnect ? await discoverNow(true, true) : await discover(true);
   if (!found) return { ok: false, error: 'app_not_found' };
   if (found.compatible === false) return { ok: false, error: 'incompatible_extension' };
@@ -1626,7 +1642,7 @@ async function pairOnce(intent = connectionEpoch, reconnect = false) {
       method: 'POST',
       cache: 'no-store',
       headers: { 'content-type': 'application/json', ...versionHeaders() },
-      body: JSON.stringify(reconnect ? { reconnect: true } : { reuse: true })
+      body: JSON.stringify({ ...(reconnect ? { reconnect: true } : { reuse: true }), ...(explicit ? { explicit: true } : {}) })
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || typeof data.token !== 'string') {
@@ -3490,7 +3506,7 @@ async function notifyActivityTabs(conversationId) {
 function connectWakeSocket() {
   if (!token || disconnected || !port || typeof WebSocket === 'undefined') return;
   // Which copy this is, never a credential: the token goes in the first message, below.
-  const url = `ws://127.0.0.1:${port}/wake?host=${globalThis.__cosBrowserWorker ? 'cos' : 'browser'}`;
+  const url = `ws://127.0.0.1:${port}/wake?host=${globalThis.__cosBrowserWorker ? 'cos' : 'browser'}${!globalThis.__cosBrowserWorker && browserId ? `&browser=${encodeURIComponent(browserId)}` : ''}`;
   if (wakeSocket?.url === url && wakeSocket.readyState <= 1) return;
   closeWakeSocket();
   const connection = new WebSocket(url);
@@ -3786,7 +3802,7 @@ async function pruneManagedTabs(tabs, policy, protectedChats, closable) {
  * recorders back, since they had nothing to report to until now.
  */
 async function ensurePaired() {
-  if (token !== null || disconnected) return false;
+  if (token !== null || disconnected || !globalThis.__cosBrowserWorker) return false;
   const result = await provision();
   if (!result || !result.ok) return false;
   // Attach the wake channel now rather than on the next 30-second maintenance pass.
@@ -5240,6 +5256,21 @@ function approvalQuery(message) {
 }
 
 const HANDLERS = {
+  async select_slot(message, sender) {
+    await load();
+    if (sender?.id !== chrome.runtime.id || sender?.url !== chrome.runtime.getURL('popup.html'))
+      return { ok: false, error: 'unauthorised_sender' };
+    const slot = Number(message.slot);
+    if (![1, 2, 3].includes(slot) || globalThis.__cosBrowserWorker) return { ok: false, error: 'invalid_slot' };
+    if (requestedSlot !== slot) {
+      closeWakeSocket();
+      requestedSlot = slot;
+      port = null; token = null; portCheckedAt = 0; portCompatible = null;
+      disconnected = false; pairingError = null; connectionEpoch++;
+      await persist();
+    }
+    return { ok: true, slot };
+  },
   // ChatGPT sometimes rewrites /c/A into its Project route before document_idle,
   // removing BOTH URL copies of clf. Only the exact tab this worker created
   // can recover its inert marker, and only while still showing the exact source
@@ -5517,7 +5548,7 @@ const HANDLERS = {
     // the first time it is opened, rather than a truthful but useless "not paired".
     // Not after a deliberate disconnect: opening the popup to check is not a request to
     // undo the thing the popup was opened to check.
-    if (found && !token && !disconnected) await provision();
+    if (found && !token && !disconnected && globalThis.__cosBrowserWorker) await provision();
     if (found && token) {
       void drainCommandAcks()
         .then(() => drain())
@@ -5553,6 +5584,8 @@ const HANDLERS = {
       appProtocol: found ? found.bridge : null,
       extensionVersion: chrome.runtime.getManifest().version,
       extensionProtocol: BRIDGE_PROTOCOL,
+      embedded: Boolean(globalThis.__cosBrowserWorker),
+      selectedSlot: globalThis.__cosBrowserWorker ? nativeSlotNumber : requestedSlot,
       signInOffer: ready ? offer : null,
       ...(pairingError ? { pairError: pairingError } : {})
     };
@@ -5562,8 +5595,8 @@ const HANDLERS = {
     // This message exists only behind the popup's Connect/Retry control. Advance the intent
     // generation so an older silent provision already on the wire cannot win after this
     // explicit reconnect, then tell the app this /pair is allowed to clear its durable latch.
-    connectionEpoch++;
-    const result = await provision(true);
+    if (!(pairing && pairingExplicit)) connectionEpoch++;
+    const result = await provision(true, true);
     if (result && result.ok) {
       void drainCommandAcks()
         .then(() => drain())

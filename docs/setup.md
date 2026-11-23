@@ -86,10 +86,21 @@ data folder read your chat history**, including messages, tool arguments and res
 messages. Known credential shapes are masked and long text is cut, but nothing else is filtered.
 When it is on, CoS writes two files to `control-api/` in its user data folder:
 
-- `endpoint.json`: port, process id and version;
+- `endpoint.json`: port, process id, version, bound address and (for an overlay bind) interface name;
 - `token`: a new random bearer token each time the app starts.
 
-It then serves these routes on `127.0.0.1` only:
+By default it serves these routes on `127.0.0.1` only. If you explicitly choose a currently
+available IPv4 address for a `wg_zt` or `tailscale*` interface in the same settings section, it
+binds only to that exact address. The setting lists the interface name and address; it never binds
+to `0.0.0.0` or a public/arbitrary interface. If the selected address disappears, the listener
+stops answering with `503 interface_unavailable` and does not silently fall back. No firewall
+rules are changed. If the selected address disappears, Settings reports it as unavailable and the
+listener does not switch to another address; clients using a stale endpoint cannot use the old
+address. The per-run token remains in the local user data folder and must be provisioned
+to a remote trusted caller through a separate authorized channel; it is never returned over HTTP.
+The independent **Allow actions** switch remains off unless explicitly enabled.
+
+It serves these routes on the selected address:
 
 - `GET /v1/health`: process id, version, uptime, and the routes this build serves;
 - `GET /v1/status`: connection, bridge, plugins, updater and in-flight tool calls;

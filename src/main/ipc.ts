@@ -70,7 +70,7 @@ import { MAIN_TEXTS } from '../shared/main-texts.js';
 import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
 import { restoreCheckpoint } from './checkpoints/index.js';
 import { applyLoginStartup, supportsLoginStartup } from './window-lifecycle.js';
-import { startControlApi, stopControlApi } from './control-api.js';
+import { controlApiRuntime, restartControlApi, startControlApi, stopControlApi } from './control-api.js';
 import { appearanceSchema } from './appearance-schema.js';
 import { mergeAppearance } from '../shared/appearance.js';
 import { prepareSessionPrompt, prepareSkillFollowup } from './session/prompt.js';
@@ -134,6 +134,7 @@ import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, native
 import { repairMacOSPermissions, resetMacOSPermissions } from './computer/macos-grants.js';
 import { testLinuxScreenshotConsent } from './computer/linux-screenshot-consent.js';
 import { z } from 'zod';
+import { isIPv4 } from 'node:net';
 import {
   CAPABILITIES,
   browserExtensionRequired,
@@ -457,7 +458,10 @@ const settingsPatch = z.object({
     archiveWorkerChats: z.boolean().optional()
   }),
   mcp: z.object({ instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS), persistentUrls: z.boolean().optional() }).strict().optional(),
-  controlApi: z.object({ enabled: z.boolean(), allowActions: z.boolean().optional(), coreTools: z.boolean().optional(), companyChatApproval: z.enum(['ask', 'auto']).optional() }).strict().optional(),
+  controlApi: z.object({ enabled: z.boolean(), bind: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('loopback') }).strict(),
+    z.object({ kind: z.literal('overlay'), interfaceName: z.string().regex(/^(?:wg_zt(?:\d+)?|tailscale.*)$/), address: z.string().refine(isIPv4, 'Expected an IPv4 address') }).strict()
+  ]).optional(), allowActions: z.boolean().optional(), coreTools: z.boolean().optional(), companyChatApproval: z.enum(['ask', 'auto']).optional() }).strict().optional(),
   projects: z.object({ codeCheckpoints: z.boolean() }).strict().optional(),
   goal: z.object({
     impulseMinutes: z.number().int().min(0).max(60).optional(),
@@ -559,7 +563,15 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
     const coreTools = wanted.controlApi.coreTools === undefined
       ? current.controlApi.coreTools
       : pick(current.controlApi.coreTools, base.controlApi?.coreTools ?? false, wanted.controlApi.coreTools);
-    controlApi = { enabled, allowActions: enabled && allowActions === true,
+    const loopbackBind = { kind: 'loopback' } as const;
+    const liveBind = current.controlApi.bind ?? loopbackBind;
+    const baseBind = base.controlApi?.bind ?? loopbackBind;
+    const wantedBind = wanted.controlApi.bind;
+    const sameBind = (left: typeof liveBind, right: typeof liveBind): boolean =>
+      left.kind === right.kind && (left.kind === 'loopback' || (right.kind === 'overlay' &&
+        left.interfaceName === right.interfaceName && left.address === right.address));
+    const bind = wantedBind === undefined || sameBind(baseBind, wantedBind) ? liveBind : wantedBind;
+    controlApi = { enabled, bind, allowActions: enabled && allowActions === true,
       coreTools: enabled && allowActions === true && coreTools === true,
       companyChatApproval: wanted.controlApi.companyChatApproval ?? current.controlApi.companyChatApproval ?? 'auto' };
   }
@@ -810,6 +822,7 @@ async function buildState(): Promise<AppState> {
   const config = getConfig();
   return {
     config,
+    controlApiRuntime: controlApiRuntime(config.controlApi.enabled, config.controlApi.bind ?? { kind: 'loopback' }),
     closedTabCounts: automaticClosedTabCounts(),
     status: getStatus(),
     connectorSchemas: Object.fromEntries(
@@ -2521,6 +2534,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     let controlApiError: unknown;
     if (before.controlApi.enabled !== next.controlApi.enabled) {
       try { await (next.controlApi.enabled ? startControlApi() : stopControlApi()); }
+      catch (error) { controlApiError = error; }
+    } else if (next.controlApi.enabled && JSON.stringify(before.controlApi.bind) !== JSON.stringify(next.controlApi.bind)) {
+      try { await restartControlApi(); }
       catch (error) { controlApiError = error; }
     }
     // Stable connector URLs (#924): turning it on keeps the URLs running now, so nothing has to be

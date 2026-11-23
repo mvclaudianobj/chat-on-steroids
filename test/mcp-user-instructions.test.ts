@@ -119,6 +119,23 @@ describe('the user’s own connector instructions', () => {
     expect(text).not.toMatch(/This is Chat Marks|https:\/\/chatgpt.com\/#settings\/Plugins/);
     expect(serverInstructions(ctx, 'core', 'linux')).toContain('Chat Marks Desktop');
   });
+  it('describes the native Chat Marks controls only when exposed on Core', () => {
+    const exposed = serverInstructions({ ...ctx, exposedCoreChatTools: true }, 'core', 'linux');
+    expect(exposed).toContain('Native Chat Marks control tools in Core');
+    expect(exposed).toContain('`chatmarks_status`');
+    expect(exposed).toContain('`chatmarks_read_history` reads bounded, paginated messages from another Empresa chat');
+    expect(exposed).toContain('read-only; slot is derived from its owner, and personal chats are excluded');
+    expect(exposed).toContain('`chatmarks_send`');
+    expect(exposed).toContain('An admitted message is not proof of delivery or completion');
+    expect(exposed).toContain('These native tools need no external plugin file or API token.');
+    expect(exposed).toContain('exact caller identity and Empresa-project scope');
+    expect(exposed).toContain('Company changes retain their CEO confirmation flow.');
+
+    expect(serverInstructions({ ...ctx, exposedCoreChatTools: false }, 'core', 'linux'))
+      .not.toContain('Native Chat Marks control tools in Core');
+    expect(serverInstructions({ ...ctx, exposedCoreChatTools: true }, 'desktop', 'linux'))
+      .not.toContain('Native Chat Marks control tools in Core');
+  });
   it('routes Linux browser users to Core for files without advertising native desktop tools', () => {
     const text = serverInstructions(ctx, 'desktop', 'linux');
     expect(text).toContain('browser_snapshot');

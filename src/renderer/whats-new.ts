@@ -13,6 +13,15 @@ import { primaryShortcut } from './shortcuts.js';
 interface Highlight { icon: string; title: () => string; text: () => string }
 interface Release { lead: () => string; highlights: Highlight[] }
 
+const CHAT_MARKS_2_1_54_31: Release = {
+  lead: () => t("Three independent account slots, slot-aware browser tools, and cross-slot session reading."),
+  highlights: [
+    { icon: 'i-browser', title: () => t("Browser tools follow the selected slot"), text: () => t("The extension uses that slot's dedicated local port and never tries another account profile.") },
+    { icon: 'i-chat', title: () => t("Read the team's sessions across slots"), text: () => t("Verified Company chats can read bounded, read-only history from another slot.") },
+    { icon: 'i-lock', title: () => t("Revoke a browser profile safely"), text: () => t("In-flight requests from a disconnected profile cannot rejoin the browser broker.") }
+  ]
+};
+
 const CHAT_MARKS_2_1_54: Release = {
   lead: () => t("Chat Marks 2.1.54 brings safer agent queues, worker cleanup, and the official community release."),
   highlights: [
@@ -38,7 +47,18 @@ const CHAT_MARKS_2_1_54_29: Release = {
   ]
 };
 
+const CHAT_MARKS_2_1_54_30: Release = {
+  lead: () => t("Private network access, WhatsApp commands, and approval alerts."),
+  highlights: [
+    { icon: 'i-lock', title: () => t("Connect over WireGuard or Tailscale"), text: () => t("Select the current private IPv4 address. Loopback remains the default, and a missing address never falls back silently.") },
+    { icon: 'i-chat', title: () => t("WhatsApp self-chat commands"), text: () => t("Use /menu or /ajuda in your own linked chat to get the command list. Only exact commands are handled.") },
+    { icon: 'i-check-circle', title: () => t("Find approvals from the menu"), text: () => t("Approval alerts open the central Approvals page, which lists pending cards even when the chat timeline has moved past them.") }
+  ]
+};
+
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.54.31': CHAT_MARKS_2_1_54_31,
+  '2.1.54.30': CHAT_MARKS_2_1_54_30,
   '2.1.54.29': CHAT_MARKS_2_1_54_29,
   '2.1.54.28': CHAT_MARKS_2_1_54_28,
   '2.1.54.22': CHAT_MARKS_2_1_54,

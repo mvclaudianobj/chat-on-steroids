@@ -12,6 +12,7 @@ app.setPath('userData', path.join(output, 'profile')); app.disableHardwareAccele
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 let server, win;
 const fixture = `(() => {
+ try{localStorage.setItem('cos.ui.language','en');}catch{}
  const old=window.api,f=composerFixture,ok=data=>Promise.resolve({ok:true,data:structuredClone(data)});
  f.summary.title='Write a haiku about snow. Do not use any tools.';
  f.summary.updatedAt=Date.now()-3*3600000; f.summary.lastToolCallAt=null; f.summary.activityExpiresAt=null;

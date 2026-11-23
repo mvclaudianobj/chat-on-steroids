@@ -27,9 +27,11 @@ vi.mock('electron', () => ({
 }));
 
 const { initConfigPath } = await import('../src/main/config.js');
+const configApi = await import('../src/main/config.js');
 const { initSecretsPath } = await import('../src/main/secrets.js');
 const { initCluster } = await import('../src/main/cluster.js');
 const controlApi = await import('../src/main/control-api.js');
+const { availableControlApiInterfaces } = await import('../src/main/control-api-binding.js');
 
 let dir: string;
 
@@ -53,16 +55,16 @@ afterAll(async () => {
 async function readEndpoint() {
   const endpoint = JSON.parse(await fs.readFile(path.join(dir, 'control-api', 'endpoint.json'), 'utf8'));
   const token = (await fs.readFile(path.join(dir, 'control-api', 'token'), 'utf8')).trim();
-  return { ...endpoint, token } as { port: number; pid: number; protocol: number; token: string };
+  return { ...endpoint, token } as { port: number; pid: number; protocol: number; token: string; bindAddress?: string; interfaceName?: string | null };
 }
 
 function request(
   port: number,
   route: string,
-  options: { method?: string; headers?: Record<string, string>; body?: string } = {}
+  options: { method?: string; headers?: Record<string, string>; body?: string; hostname?: string } = {}
 ): Promise<{ status: number; body: any; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: '127.0.0.1', port, path: route, method: options.method ?? 'GET', headers: options.headers }, (res) => {
+    const req = http.request({ hostname: options.hostname ?? '127.0.0.1', port, path: route, method: options.method ?? 'GET', headers: options.headers }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => {
@@ -102,6 +104,44 @@ describe('local control API listener', () => {
     const { port } = await readEndpoint();
     await controlApi.startControlApi();
     expect(controlApi.controlApiPort()).toBe(port);
+  });
+
+  it('binds an explicitly selected overlay IP and rejects a stale address without fallback', async () => {
+    const available = availableControlApiInterfaces();
+    const overlay = available.find(item => item.interfaceName.startsWith('tailscale')) ?? available.find(item => item.interfaceName.startsWith('wg_zt'));
+    if (!overlay) return; // Pure allowlist and stale-address behavior are covered without host interfaces below.
+    const config = configApi.defaultConfig();
+    await configApi.saveConfig({ ...config, controlApi: { ...config.controlApi, enabled: true,
+      bind: { kind: 'overlay', interfaceName: overlay.interfaceName, address: overlay.address } } });
+    try {
+      await controlApi.startControlApi();
+      const endpoint = await readEndpoint();
+      expect(endpoint).toMatchObject({ bindAddress: overlay.address, interfaceName: overlay.interfaceName });
+      const auth = { authorization: `Bearer ${endpoint.token}` };
+      const health = await request(endpoint.port, '/v1/health', { hostname: overlay.address, headers: auth });
+      expect(health.status).toBe(200);
+      expect(health.body.actions.enabled).toBe(false);
+      expect((await request(endpoint.port, '/v1/health', { hostname: overlay.address, headers: { ...auth, host: `attacker.example:${endpoint.port}` } })).status).toBe(403);
+    } finally {
+      await controlApi.stopControlApi();
+      await configApi.saveConfig(configApi.defaultConfig());
+    }
+  });
+
+  it('returns interface_unavailable rather than serving on loopback after the selected address disappears', async () => {
+    const config = configApi.defaultConfig();
+    await configApi.saveConfig({ ...config, controlApi: { ...config.controlApi, enabled: true, bind: { kind: 'loopback' } } });
+    await controlApi.startControlApi();
+    const endpoint = await readEndpoint();
+    const current = configApi.getConfig();
+    await configApi.saveConfig({ ...current, controlApi: { ...current.controlApi,
+      bind: { kind: 'overlay', interfaceName: 'tailscale0', address: '100.64.255.254' } } });
+    try {
+      expect((await request(endpoint.port, '/v1/health', { headers: { authorization: `Bearer ${endpoint.token}` } })).status).toBe(503);
+    } finally {
+      await controlApi.stopControlApi();
+      await configApi.saveConfig(configApi.defaultConfig());
+    }
   });
 
   it('answers only an authenticated local caller with no Origin and its own Host', async () => {

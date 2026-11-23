@@ -24,6 +24,11 @@ exports[`snapshots the published Core and Desktop tool and field descriptions 1`
       "schemaDescriptions": [],
     },
     {
+      "description": "Reads one bounded page of conversation messages and turn boundaries from another chat in the Empresa project, including chats owned by a different account slot. The caller and target must both remain verified Empresa sessions. Slots are reported from durable session ownership; personal and non-Empresa chats are not accessible. This tool cannot change the target chat.",
+      "name": "chatmarks_read_history",
+      "schemaDescriptions": [],
+    },
+    {
       "description": "Waits up to 60 seconds for a recorded turn-end event on another Empresa chat. The from cursor identifies the event position; a timeout returns the next cursor.",
       "name": "chatmarks_wait",
       "schemaDescriptions": [],

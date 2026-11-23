@@ -1378,5 +1378,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT попросил притормозить · ждёт до указанного времени"
+  },
+  "popup_slot_1": {
+    "message": "Слот 1 · порт 8765"
+  },
+  "popup_slot_2": {
+    "message": "Слот 2 · порт 8766"
+  },
+  "popup_slot_3": {
+    "message": "Слот 3 · порт 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "Подтверждение отклонено или не завершено. Нажмите «Подключить», чтобы повторить попытку."
+  },
+  "popup_slot_choose": {
+    "message": "Выберите слот…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Перед подключением выберите слот."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Этот профиль Chrome уже назначен другому слоту. Отключите его в настройках Chat Marks, прежде чем выбирать другой слот."
+  },
+  "popup_slot_picker_label": {
+    "message": "Слот аккаунта браузера"
+  },
+  "popup_slot_selection_error": {
+    "message": "Не удалось выбрать этот слот браузера."
+  },
+  "popup_slot_selection_help": {
+    "message": "Выберите слот для этого профиля браузера. Chat Marks запросит подтверждение подключения."
   }
 }

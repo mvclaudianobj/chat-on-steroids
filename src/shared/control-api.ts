@@ -7,8 +7,30 @@
  * URLs, tunnel ids, plugin sources and config values) are deliberately absent, not masked.
  */
 import type { CompanyPrincipal } from './company.js';
+import type { ChatSlot } from './slots.js';
 
 export const CONTROL_API_PROTOCOL = 1;
+
+/** Persisted bind choice. Overlay choices are revalidated against current OS interfaces at startup and per request. */
+export type ControlApiBind =
+  | { kind: 'loopback' }
+  | { kind: 'overlay'; interfaceName: string; address: string };
+
+/** Safe-to-display IPv4 addresses on supported overlay interfaces. */
+export interface ControlApiInterface {
+  interfaceName: string;
+  address: string;
+}
+
+export interface ControlApiRuntime {
+  availableInterfaces: ControlApiInterface[];
+  listener: {
+    state: 'off' | 'listening' | 'interface-unavailable' | 'not-listening';
+    address: string | null;
+    interfaceName: string | null;
+    port: number | null;
+  };
+}
 
 /** Listed in every health reply, so a caller learns what this build serves without guessing. */
 export const CONTROL_API_ROUTES = [
@@ -60,6 +82,8 @@ export interface ControlApiEndpoint {
   pid: number;
   appVersion: string;
   startedAt: string;
+  bindAddress: string;
+  interfaceName: string | null;
 }
 
 export interface ControlApiHealth {
@@ -367,6 +391,14 @@ export interface ControlApiEvents {
    * nothing, leaves it where it was.
    */
   nextFrom: number;
+}
+
+/** Bounded message-only history read by one verified Empresa chat from another. */
+export interface ControlApiSessionHistory extends ControlApiEvents {
+  sessionId: string;
+  callerSlot: ChatSlot;
+  targetSlot: ChatSlot;
+  crossSlot: boolean;
 }
 
 export interface ControlApiInput {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEV_PROFILE_AUTO_PORTS, bridgePortSelection, preferDevProfileBridgePorts } from '../src/main/bridge-ports.js';
+import { DEV_PROFILE_AUTO_PORTS, bridgePortSelection, bridgePortSelectionForSlots, preferDevProfileBridgePorts } from '../src/main/bridge-ports.js';
 import { readFileSync } from 'node:fs';
 import { BROWSER_BRIDGE_AUTO_PORTS, BROWSER_BRIDGE_FALLBACK_PORTS, BROWSER_BRIDGE_PORTS } from '../src/shared/browser-bridge.js';
 
@@ -42,5 +42,32 @@ describe('bridge port candidates', () => {
     expect(literal?.split(',').map(value => Number(value.trim()))).toEqual([...BROWSER_BRIDGE_AUTO_PORTS]);
     const manifest = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8')) as { host_permissions: string[] };
     for (const port of BROWSER_BRIDGE_AUTO_PORTS) expect(manifest.host_permissions).toContain(`http://127.0.0.1:${port}/*`);
+  });
+  it('reserves configured external slot ports even while disabled', () => {
+    const config = { ui: { browserBridgePort: 'auto', slots: {
+      2: { slot: 2, enabled: false, browser: 'chrome' }
+    } } } as any;
+    const selection = bridgePortSelectionForSlots(config, 'cos', '');
+    expect(selection.candidates).not.toContain(8766);
+    expect(selection.candidates).toContain(8765);
+    expect(selection.candidates).toContain(18766);
+  });
+  it('fails visibly when a manual primary port collides with a configured external slot', () => {
+    const config = { ui: { browserBridgePort: 8766, slots: {
+      2: { slot: 2, enabled: false, browser: 'chrome' }
+    } } } as any;
+    expect(bridgePortSelectionForSlots(config, 'cos', '')).toMatchObject({
+      candidates: [], error: expect.stringContaining('reserved for a configured external slot')
+    });
+  });
+  it('requires the fixed primary port for an external Slot 1 instead of trusting a conflicting manual setting', () => {
+    const config = { ui: { browserBridgePort: 8766, slots: {
+      1: { slot: 1, browser: 'chrome' }
+    } } } as any;
+    expect(bridgePortSelectionForSlots(config, 'chrome', '')).toMatchObject({
+      candidates: [], error: expect.stringContaining('requires Browser Bridge port 8765')
+    });
+    expect(bridgePortSelectionForSlots({ ui: { browserBridgePort: 'auto' } } as any, 'chrome', '0'))
+      .toMatchObject({ candidates: [], error: expect.stringContaining('CLF_BRIDGE_PORTS conflicts') });
   });
 });

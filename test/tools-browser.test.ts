@@ -5,6 +5,7 @@ import { z } from 'zod';
 
 const state = vi.hoisted(() => ({
   caps: {screen:true,control:true}, unattributed:true,
+  slot: 1 as 1 | 2 | 3 | null,
   caller: null as null | {sessionId?:string;conversationId?:string;requestId?:string},
   proofs: new Map<string,{sessionId:string;conversationId:string}>(),
   attachment:'current', blocked:false, execute:vi.fn(), image:vi.fn(async()=> 'image/jpeg'), log:vi.fn()
@@ -20,6 +21,7 @@ vi.mock('../src/main/session/blocked-chats.js',()=>({isChatBlocked:()=>state.blo
 vi.mock('../src/main/session/continuation.js',()=>({compactingConversation:()=>false}));
 vi.mock('../src/main/agents.js',()=>({dormantWorkerNotice:()=>null,endedWorkerNotice:()=>null,retiredWorkerForConversation:()=>null}));
 vi.mock('../src/main/codex/view-image.js',()=>({validateImageBytes:state.image}));
+vi.mock('../src/main/slot-routing.js',()=>({owningSlot:async()=>state.slot}));
 import { registerBrowserTools } from '../src/main/mcp/tools-browser.js';
 
 function registrar() {
@@ -33,7 +35,7 @@ function registrar() {
 const tabId='11111111-1111-4111-8111-111111111111:12';
 const pageId='22222222-2222-4222-8222-222222222222';
 beforeEach(()=>{
-  state.caps={screen:true,control:true};state.unattributed=true;state.caller=null;state.attachment='current';state.blocked=false;
+  state.caps={screen:true,control:true};state.unattributed=true;state.slot=1;state.caller={sessionId:'default-session',conversationId:'default-chat'};state.attachment='current';state.blocked=false;
   state.execute.mockReset().mockResolvedValue({value:{ok:true}});state.image.mockClear();state.log.mockClear();
   state.proofs.clear();
 });
@@ -95,13 +97,10 @@ describe('Desktop browser invocation boundary',()=>{
     expect(state.execute).toHaveBeenCalledTimes(1);
     expect(reg.tools.get('browser_tabs')!.annotations.idempotentHint).toBe(false);
   });
-  it('keeps unattributed permission explicit and checks it again at dispatch',async()=>{
-    const reg=registrar();state.unattributed=false;
-    expect((await reg.call('browser_tabs',{action:'list'})).content[0].text).toContain('IDENTITY_REQUIRED');
-    expect(state.execute).not.toHaveBeenCalled();state.unattributed=true;
-    await reg.call('browser_tabs',{action:'list'});
-    const call=state.execute.mock.calls[0]!;expect(call[2]).toBe('unattributed');
-    expect(await call[4]()).toBe(true);state.unattributed=false;expect(await call[4]()).toBe(false);
+  it('requires an exact session slot even when unattributed calls are allowed',async()=>{
+    const reg=registrar();state.caller=null;
+    expect((await reg.call('browser_tabs',{action:'list'})).content[0].text).toContain('SLOT_REQUIRED');
+    expect(state.execute).not.toHaveBeenCalled();
   });
   it('retains exact session ownership and refuses superseded or blocked caller execution',async()=>{
     state.caller={sessionId:'session-a',conversationId:'chat-a'};
@@ -110,22 +109,25 @@ describe('Desktop browser invocation boundary',()=>{
     expect(await call[4]()).toBe(true);state.attachment='superseded';expect(await call[4]()).toBe(false);
     state.attachment='current';state.blocked=true;expect(await call[4]()).toBe(false);
   });
+  it('rechecks slot ownership after the browser RPC has been queued',async()=>{
+    state.caller={sessionId:'session-a',conversationId:'chat-a'};
+    await registrar().call('browser_tabs',{action:'attach',tabId});
+    const allowed=state.execute.mock.calls[0]![4] as () => Promise<boolean>;
+    expect(await allowed()).toBe(true);
+    state.slot=2;
+    expect(await allowed()).toBe(false);
+  });
   it('gives unresolved requests their own browser principal and upgrades only with exact proof',async()=>{
     const reg=registrar();
     state.caller={requestId:'request-a'};
     await reg.call('browser_tabs',{action:'attach',tabId});
-    const original=state.execute.mock.calls[0]!;
-    expect(original[2]).toBe('request:request-a');
-    expect(await original[4]()).toBe(true);
-    state.caller={requestId:'request-b'};
-    await reg.call('browser_tabs',{action:'attach',tabId});
-    expect(state.execute.mock.calls[1]![2]).toBe('request:request-b');
+    expect(state.execute).not.toHaveBeenCalled();
     state.proofs.set('request-a',{sessionId:'session-a',conversationId:'chat-a'});
     state.caller={requestId:'request-a'};
     await reg.call('browser_tabs',{action:'attach',tabId});
-    expect(state.execute.mock.calls[2]!.slice(2,4)).toEqual(['session:session-a','chat-a']);
+    expect(state.execute.mock.calls[0]!.slice(2,4)).toEqual(['session:session-a','chat-a']);
     state.blocked=true;
-    expect(await original[4]()).toBe(false);
+    expect(await state.execute.mock.calls[0]![4]()).toBe(false);
   });
   it('validates action targets and required values before admitting a command',()=>{
     const schema=registrar().tools.get('browser_action')!.schema;

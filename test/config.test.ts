@@ -58,6 +58,18 @@ describe('browser bridge port config', () => {
   });
 });
 
+describe('Local Control API bind recovery', () => {
+  it('does not silently turn an explicitly invalid bind into loopback', async () => {
+    const malformed = defaultConfig() as any;
+    malformed.controlApi = { enabled: true, bind: { kind: 'overlay', interfaceName: 'eth0', address: '10.0.0.2' } };
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(malformed), 'utf8');
+    const loaded = await loadConfig();
+    expect(loaded.controlApi.bind).toEqual({ kind: 'overlay', interfaceName: '__invalid__', address: '0.0.0.0' });
+    const { resolveControlApiBind } = await import('../src/main/control-api-binding.js');
+    expect(resolveControlApiBind(loaded.controlApi.bind!)).toBeNull();
+  });
+});
+
 describe('settings migration', () => {
   it('defaults Keep Awake off when absent and preserves an explicit saved choice', async () => {
     expect(defaultConfig().ui.keepAwake).toBe(false);
@@ -419,13 +431,13 @@ describe('settings migration', () => {
     expect((await loadConfig()).projects.codeCheckpoints).toBe(true);
   });
   it('keeps the local control API off for fresh, legacy and malformed configs while preserving explicit opt-in', async () => {
-    expect(defaultConfig().controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect(defaultConfig().controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     const legacy = defaultConfig() as Partial<ReturnType<typeof defaultConfig>>; delete legacy.controlApi;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
-    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     // A config written when the API only had one switch has no allowActions and gets it off.
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), controlApi: { enabled: true } }), 'utf8');
-    expect((await loadConfig()).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: true, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     await saveConfig({ ...defaultConfig(), controlApi: { enabled: true, allowActions: false, coreTools: false } });
     expect((await loadConfig()).controlApi.enabled).toBe(true);
     // A bad value repairs to off without sending the rest of the file through recovery, which would
@@ -445,30 +457,41 @@ describe('settings migration', () => {
     expect(await load({ enabled: false, companyChatApproval: 'ask' })).toBe('ask');
     expect(await load({ enabled: false, companyChatApproval: 'never' })).toBe('auto');
   });
+  it('defaults a missing API bind to loopback and marks malformed or unapproved binds unavailable', async () => {
+    const load = async (bind: unknown) => {
+      await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), controlApi: { enabled: true, bind } }), 'utf8');
+      return (await loadConfig()).controlApi.bind;
+    };
+    expect(await load(undefined)).toEqual({ kind: 'loopback' });
+    const unavailable = { kind: 'overlay', interfaceName: '__invalid__', address: '0.0.0.0' };
+    expect(await load({ kind: 'overlay', interfaceName: 'eth0', address: '192.168.1.4' })).toEqual(unavailable);
+    expect(await load({ kind: 'overlay', interfaceName: 'tailscale0', address: 'not-an-ip' })).toEqual(unavailable);
+    expect(await load({ kind: 'overlay', interfaceName: 'tailscale0', address: '100.100.0.4' })).toEqual({ kind: 'overlay', interfaceName: 'tailscale0', address: '100.100.0.4' });
+  });
   it('grants Core chat tools only with the API and actions on, and repairs each switch on its own', async () => {
     const load = async (controlApi: unknown) => {
       await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({ ...defaultConfig(), readOnly: false, controlApi }), 'utf8');
       return loadConfig();
     };
-    expect((await load({ enabled: true, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: true, coreTools: true, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: true, bind: { kind: 'loopback' }, allowActions: true, coreTools: true, companyChatApproval: 'auto' });
     // Actions never outlive the API, and Core tools never outlive either grant.
-    expect((await load({ enabled: false, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
-    expect((await load({ enabled: true, allowActions: false, coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: false, allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: false, coreTools: true })).controlApi).toEqual({ enabled: true, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     // A bad allowActions cannot switch the API itself off, and a bad enabled takes all grants down.
-    expect((await load({ enabled: true, allowActions: 'yes', coreTools: true })).controlApi).toEqual({ enabled: true, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
-    expect((await load({ enabled: true, allowActions: true, coreTools: 'yes' })).controlApi).toEqual({ enabled: true, allowActions: true, coreTools: false, companyChatApproval: 'auto' });
-    expect((await load({ enabled: 'yes', allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
-    expect((await load({ allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: 'yes', coreTools: true })).controlApi).toEqual({ enabled: true, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: true, allowActions: true, coreTools: 'yes' })).controlApi).toEqual({ enabled: true, bind: { kind: 'loopback' }, allowActions: true, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ enabled: 'yes', allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await load({ allowActions: true, coreTools: true })).controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
     // Something that is not an object at all repairs the same way, and the rest of the file is kept.
     for (const notAnObject of [null, [], 'yes', 7, true]) {
       const loaded = await load(notAnObject);
-      expect(loaded.controlApi, JSON.stringify(notAnObject)).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+      expect(loaded.controlApi, JSON.stringify(notAnObject)).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
       expect(loaded.readOnly, JSON.stringify(notAnObject)).toBe(false);
     }
     const kept = await load({ enabled: true, allowActions: 'yes' });
     expect(kept.readOnly).toBe(false);
     await saveConfig({ ...defaultConfig(), controlApi: { enabled: false, allowActions: true, coreTools: true } });
-    expect((await loadConfig()).controlApi).toEqual({ enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
+    expect((await loadConfig()).controlApi).toEqual({ enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' });
   });
   it('refreshes plugins automatically on a fresh install, keeps legacy settings off and preserves explicit choices', async () => {
     // A permission chosen in Setup changes the tool list; a new user has nothing else telling them to refresh.

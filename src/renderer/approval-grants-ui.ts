@@ -109,7 +109,7 @@ export function initProjectApprovalGrantsUi(api: GrantUiApi):
       (api.globalUntilRestartApproval?.() ?? Promise.resolve({ok:true as const,data:null})).catch(() => null)
     ]);
     if (now !== generation) return;
-    if (!response?.ok || !globalResponse?.ok) {
+    if (!response?.ok || !Array.isArray(response.data) || !globalResponse?.ok) {
       if (last.length && revokeErrors.size) { render(); return; }
       host.replaceChildren(make('p','empty',t('Could not load saved project approvals.')));
       return;

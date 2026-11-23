@@ -1276,5 +1276,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT hat um eine Pause gebeten · wartet bis zur genannten Zeit"
+  },
+  "popup_slot_1": {
+    "message": "Slot 1 · Port 8765"
+  },
+  "popup_slot_2": {
+    "message": "Slot 2 · Port 8766"
+  },
+  "popup_slot_3": {
+    "message": "Slot 3 · Port 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "Die Freigabe wurde abgelehnt oder nicht abgeschlossen. Drücke auf „Verbinden“, um es erneut zu versuchen."
+  },
+  "popup_slot_choose": {
+    "message": "Slot auswählen…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Wähle vor dem Verbinden einen Slot aus."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Dieses Chrome-Profil ist bereits einem anderen Slot zugeordnet. Trenne die Zuordnung in den Chat-Marks-Einstellungen, bevor du einen anderen Slot auswählst."
+  },
+  "popup_slot_picker_label": {
+    "message": "Browserkonto-Slot"
+  },
+  "popup_slot_selection_error": {
+    "message": "Dieser Browser-Slot konnte nicht ausgewählt werden."
+  },
+  "popup_slot_selection_help": {
+    "message": "Wähle den Slot für dieses Browserprofil. Chat Marks fragt dich, ob du die Verbindung freigeben möchtest."
   }
 }

@@ -21,6 +21,7 @@ import { CUSTOM_CONTINUE_MAX_CHARS } from '../shared/recovery.js';
  */
 
 import { promises as fs, renameSync } from 'node:fs';
+import { isIPv4 } from 'node:net';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -412,7 +413,7 @@ const capabilitiesSchema = z
 export const MAX_MCP_INSTRUCTIONS_CHARS = 4000;
 const DEFAULT_MCP = { instructions: '', persistentUrls: false } as const;
 /** Off for fresh installs and for every config written before the switches existed. */
-const DEFAULT_CONTROL_API = { enabled: false, allowActions: false, coreTools: false, companyChatApproval: 'auto' } as const;
+const DEFAULT_CONTROL_API = { enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' } as const;
 /** Off for fresh installs and for every config written before the switch existed. */
 const DEFAULT_PROJECTS = { codeCheckpoints: false } as const;
 const DEFAULT_COMMAND_ALLOWLIST = { enabled: false, mode: 'allow', rules: [] } as const;
@@ -806,12 +807,19 @@ const configSchema = z.object({
   controlApi: z
     .object({
       enabled: z.boolean().optional().default(DEFAULT_CONTROL_API.enabled).catch(DEFAULT_CONTROL_API.enabled),
+      bind: z.discriminatedUnion('kind', [
+        z.object({ kind: z.literal('loopback') }).strict(),
+        z.object({ kind: z.literal('overlay'),
+          interfaceName: z.string().regex(/^(?:wg_zt(?:\d+)?|tailscale.*)$/),
+          address: z.string().refine(isIPv4, 'Expected an IPv4 address')
+        }).strict()
+      ]).optional().default({ kind: 'loopback' }).catch({ kind: 'overlay', interfaceName: '__invalid__', address: '0.0.0.0' }),
       allowActions: z.boolean().optional().default(DEFAULT_CONTROL_API.allowActions).catch(DEFAULT_CONTROL_API.allowActions),
       coreTools: z.boolean().optional().default(DEFAULT_CONTROL_API.coreTools).catch(DEFAULT_CONTROL_API.coreTools),
       // Approval a Codex chat created in the Empresa project through the control API/Core tools starts with.
       companyChatApproval: z.enum(['ask', 'auto']).optional().default(DEFAULT_CONTROL_API.companyChatApproval).catch(DEFAULT_CONTROL_API.companyChatApproval)
     })
-    .transform((value) => ({ enabled: value.enabled, allowActions: value.enabled && value.allowActions,
+    .transform((value) => ({ enabled: value.enabled, bind: value.bind, allowActions: value.enabled && value.allowActions,
       coreTools: value.enabled && value.allowActions && value.coreTools, companyChatApproval: value.companyChatApproval }))
     .optional()
     .default({ ...DEFAULT_CONTROL_API })

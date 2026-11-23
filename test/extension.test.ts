@@ -507,7 +507,7 @@ interface WorkerHarness {
 function response(status: number, data: unknown) {
   const body =
     data && typeof data === 'object' && (data as Record<string, unknown>).app === 'chat-on-steroids'
-      ? { bridge: BRIDGE_PROTOCOL, compatible: true, ...structuredClone(data as Record<string, unknown>) }
+      ? { bridge: BRIDGE_PROTOCOL, compatible: true, slot: 1, ...structuredClone(data as Record<string, unknown>) }
       : structuredClone(data);
   return {
     ok: status >= 200 && status < 300,
@@ -539,7 +539,11 @@ function loadWorker(options: {
   cosWorker?: { call(name: string, args: unknown[]): Promise<unknown> };
   clock?: { Date?: DateConstructor; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout };
   WebSocket?: unknown;
+  /** Preserve a genuinely old external profile with no selected slot. */
+  legacyNoSlot?: boolean;
 }): WorkerHarness {
+  if (!options.cosWorker && !options.legacyNoSlot && options.local.data.requestedSlot === undefined)
+    options.local.data.requestedSlot = 1;
   let listener: ((message: any, sender: any, sendResponse: (value: any) => void) => boolean) | null = null;
   const tabRemovedListeners: Array<(tabId: number) => void> = [];
   const tabCreatedListeners: Array<(tab: { id?: number; url?: string; pendingUrl?: string }) => void> = [];
@@ -844,6 +848,53 @@ it('rebinds the built-in Slot 2 extension after a stale proof and retries only p
   expect(fetches[0]?.headers['x-extension-slot-proof']).toBe('A'.repeat(43));
   expect(fetches.at(-1)?.headers['x-extension-slot-proof']).toBe('B'.repeat(43));
   expect(fetches.every(row => row.url.startsWith('http://127.0.0.1:8766/'))).toBe(true);
+});
+
+it('requires an explicit external slot and probes only that fixed port without scanning', async () => {
+  const local = new FakeStorageArea({ port: 8765, token: 'old-profile-token' });
+  const session = new FakeStorageArea();
+  const fetch = vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false, slot: 2 });
+    return response(503, {});
+  });
+  const worker = loadWorker({ local, session, fetch, legacyNoSlot: true });
+  const unselected = await worker.sendPopup({ type: 'status' });
+  expect(unselected).toMatchObject({ connected: false, selectedSlot: null });
+  expect(fetch).not.toHaveBeenCalled();
+
+  expect(await worker.sendPopup({ type: 'select_slot', slot: 2 })).toEqual({ ok: true, slot: 2 });
+  const selected = await worker.sendPopup({ type: 'status' });
+  expect(selected).toMatchObject({ connected: true, paired: false, selectedSlot: 2, port: 8766 });
+  expect(fetch.mock.calls.map(([input]) => new URL(input).port)).toEqual(['8766']);
+  expect(local.data).toMatchObject({ requestedSlot: 2, port: 8766 });
+  expect(local.data.token).toBeNull();
+});
+
+it('refuses an app on the fixed port when its listener reports a different slot', async () => {
+  const local = new FakeStorageArea({ requestedSlot: 2 });
+  const fetch = vi.fn(async (_input: string) => response(200, { app: 'chat-on-steroids', paired: true, slot: 1 }));
+  const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
+  const status = await worker.sendPopup({ type: 'status' });
+  expect(status).toMatchObject({ connected: false, selectedSlot: 2 });
+  expect(fetch.mock.calls.map(([input]) => new URL(input).port)).toEqual(['8766']);
+});
+
+it('does not infer a slot from legacy port/token storage or silently re-pair after selecting one', async () => {
+  const local = new FakeStorageArea({ port: 8765, token: 'old-token' });
+  const fetch = vi.fn(async (input: string) => new URL(input).pathname === '/hello'
+    ? response(200, { app: 'chat-on-steroids', paired: false, slot: 1 })
+    : response(200, { token: 'must-not-be-issued' }));
+  const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, legacyNoSlot: true });
+  await worker.startup();
+  await worker.sendPopup({ type: 'status' });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(local.data.token).toBe('old-token');
+  expect(await worker.sendPopup({ type: 'select_slot', slot: 1 })).toMatchObject({ ok: true, slot: 1 });
+  await worker.sendPopup({ type: 'status' });
+  expect(fetch.mock.calls.map(([input]) => new URL(input).pathname)).toEqual(['/hello']);
+  expect(local.data.token).toBeNull();
+  expect(local.data.port).toBe(8765);
 });
 
 describe('popup-only ChatGPT session transfer', () => {
@@ -4002,25 +4053,31 @@ describe('extension command delivery', () => {
     expect(fetch.mock.calls.every(([input]) => new URL(String(input)).pathname !== '/commands')).toBe(true);
   });
 
-  it('provisions itself silently on the first call and retries with the new token', async () => {
-    const local = new FakeStorageArea({ port: 8765 });
+  it('does not pair externally until popup Connect and sends explicit approval intent', async () => {
+    const local = new FakeStorageArea({ port: 8765, requestedSlot: 1 });
     const session = new FakeStorageArea();
     const seen: Array<{ path: string; auth: unknown }> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
       const url = new URL(input);
       const headers = (init.headers ?? {}) as Record<string, string>;
       seen.push({ path: url.pathname, auth: headers.authorization });
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false });
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: false, slot: 1 });
       if (url.pathname === '/pair') return response(200, { token: 'fresh-token' });
       if (url.pathname === '/commands/redeem') return response(200, { command: null });
       return response(404, {});
     });
     const worker = loadWorker({ local, session, fetch });
 
-    const status = await worker.send({ type: 'status' });
-    expect(status).toMatchObject({ connected: true, paired: true });
+    const status = await worker.sendPopup({ type: 'status' });
+    expect(status).toMatchObject({ connected: true, paired: false, selectedSlot: 1 });
+    expect(seen.some((call) => call.path === '/pair')).toBe(false);
+    expect(local.data.token ?? null).toBeNull();
+
+    await worker.sendPopup({ type: 'pair' });
     expect(seen.some((call) => call.path === '/pair')).toBe(true);
     expect(local.data.token).toBe('fresh-token');
+    const pairCall = fetch.mock.calls.find(([input]) => new URL(input).pathname === '/pair');
+    expect(JSON.parse(String(pairCall?.[1]?.body))).toEqual({ reconnect: true, explicit: true });
 
     await worker.send({ type: 'redeem', id: 'cmd-1', client: 'page-1' });
     expect(seen.find((call) => call.path === '/commands/redeem')?.auth).toBe('Bearer fresh-token');
@@ -4028,21 +4085,23 @@ describe('extension command delivery', () => {
     expect(fetch.mock.calls.some(([, init]) => String((init as any)?.body ?? '').includes('code'))).toBe(false);
   });
 
-  it('pairs on its own after a fresh load, without the popup or a ChatGPT page (#568)', async () => {
-    // Remove + Load unpacked gives the extension a new id with empty storage. Nothing but the
-    // popup or page traffic used to reach /pair, so the worker sat idle and never connected.
+  it('does not pair on first load, but popup Connect can pair after slot selection', async () => {
     const local = new FakeStorageArea();
     const session = new FakeStorageArea();
     const paths: string[] = [];
     const fetch = vi.fn(async (input: string) => {
       const url = new URL(input);
       paths.push(url.pathname);
-      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: true });
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', bridge: BRIDGE_PROTOCOL, paired: false, slot: 1 });
       if (url.pathname === '/pair') return response(200, { token: 'fresh-start-token' });
       return response(200, {});
     });
-    loadWorker({ local, session, fetch });
-    await vi.waitFor(() => expect(local.data.token).toBe('fresh-start-token'), { timeout: 5_000 });
+    const worker = loadWorker({ local, session, fetch });
+    await worker.sendPopup({ type: 'status' });
+    expect(local.data.token).toBeNull();
+    expect(paths).not.toContain('/pair');
+    await worker.sendPopup({ type: 'pair' });
+    expect(local.data.token).toBe('fresh-start-token');
     expect(paths).toContain('/pair');
   });
 
@@ -4061,8 +4120,8 @@ describe('extension command delivery', () => {
     expect(local.data.token).toBeUndefined();
   });
 
-  it('re-provisions once when the app no longer recognises the stored token', async () => {
-    const local = new FakeStorageArea({ port: 8765, token: 'stale-token' });
+  it('does not silently re-pair a stale external token; Connect is required', async () => {
+    const local = new FakeStorageArea({ port: 8765, token: 'stale-token', requestedSlot: 1 });
     const session = new FakeStorageArea();
     const tokens: Array<unknown> = [];
     const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
@@ -4081,8 +4140,11 @@ describe('extension command delivery', () => {
     const worker = loadWorker({ local, session, fetch });
 
     const result = await worker.send({ type: 'redeem', id: 'cmd-1', client: 'page-1' });
-    expect(result.ok).toBe(true);
-    expect(tokens).toEqual(['Bearer stale-token', 'Bearer second-token']);
+    expect(result.ok).not.toBe(true);
+    expect(tokens).toEqual(['Bearer stale-token']);
+    expect(fetch.mock.calls.some(([input]) => new URL(input).pathname === '/pair')).toBe(false);
+    expect(local.data.token).toBeNull();
+    await worker.sendPopup({ type: 'pair' });
     expect(local.data.token).toBe('second-token');
   });
 });
@@ -5980,17 +6042,20 @@ describe('extension connection', () => {
   /** Records every request the worker makes, and answers them the way the app would. */
   function app(): {
     calls: string[];
+    pairBodies: Array<Record<string, unknown>>;
     fetch: (input: string, init?: Record<string, unknown>) => Promise<any>;
     tokens: number;
   } {
     const state = {
       calls: [] as string[],
+      pairBodies: [] as Array<Record<string, unknown>>,
       tokens: 0,
-      async fetch(input: string) {
+      async fetch(input: string, init?: Record<string, unknown>) {
         state.calls.push(input);
         if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true });
         if (input.endsWith('/pair')) {
           state.tokens++;
+          state.pairBodies.push(JSON.parse(String(init?.body)));
           return response(200, { token: `token-${state.tokens}` });
         }
         return response(200, {});
@@ -6000,21 +6065,20 @@ describe('extension connection', () => {
   }
 
   /**
-   * `/pair` mints a fresh credential and invalidates the one before it, so two callers
-   * arriving together do not get two tokens — they get one working token and one that
-   * has already been revoked, and then each 401 provisions again.
+   * Multiple popup Connect events for one intent share a single native pairing operation.
    */
   it('mints one token however many callers ask at once', async () => {
     const server = app();
     const worker = loadWorker({ local: new FakeStorageArea(), session: new FakeStorageArea(), fetch: server.fetch });
 
     await Promise.all([
-      worker.send({ type: 'status' }),
-      worker.send({ type: 'status' }),
-      worker.send({ type: 'status' }),
-      worker.send({ type: 'status' })
+      worker.sendPopup({ type: 'pair' }),
+      worker.sendPopup({ type: 'pair' }),
+      worker.sendPopup({ type: 'pair' }),
+      worker.sendPopup({ type: 'pair' })
     ]);
     expect(server.tokens).toBe(1);
+    expect(server.pairBodies).toEqual([{ reconnect: true, explicit: true }]);
   });
 
   /**
@@ -6115,7 +6179,7 @@ describe('extension connection', () => {
     const worker = loadWorker({ local, session: new FakeStorageArea(), fetch: server.fetch });
 
     await worker.send({ type: 'status' });
-    expect(server.tokens).toBe(1);
+    expect(server.tokens).toBe(0);
 
     await worker.send({ type: 'unpair' });
     expect(local.data.disconnected).toBe(true);
@@ -6132,7 +6196,7 @@ describe('extension connection', () => {
     const status = await worker.send({ type: 'status' });
     expect(status.paired).toBe(false);
     expect(status.disconnected).toBe(true);
-    expect(server.tokens).toBe(1);
+    expect(server.tokens).toBe(0);
   });
 
   it('does not silently re-pair after the app explicitly disconnects this browser', async () => {
@@ -6214,9 +6278,9 @@ describe('extension connection', () => {
     const local = new FakeStorageArea();
     const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
 
-    // Status auto-connects a never-paired browser. Disconnect wins when the user clicks it
-    // after that request has already left, even if the old /pair answer arrives afterwards.
-    const connecting = worker.send({ type: 'status' });
+    // Explicit popup Connect is in flight. Disconnect wins even if its /pair answer
+    // arrives afterwards.
+    const connecting = worker.sendPopup({ type: 'pair' });
     await started;
     expect(await worker.send({ type: 'unpair' })).toMatchObject({ ok: true });
     expect(local.data.disconnected).toBe(true);
@@ -6238,6 +6302,8 @@ describe('extension connection', () => {
 
     const second = loadWorker({ local, session: new FakeStorageArea(), fetch: server.fetch });
     expect((await second.send({ type: 'status' })).disconnected).toBe(true);
+    expect(server.tokens).toBe(0);
+    await second.sendPopup({ type: 'pair' });
     expect(server.tokens).toBe(1);
   });
 
@@ -6253,12 +6319,12 @@ describe('extension connection', () => {
     await worker.send({ type: 'status' });
     await worker.send({ type: 'unpair' });
 
-    expect(await worker.send({ type: 'pair' })).toMatchObject({ ok: true });
+    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
     const status = await worker.send({ type: 'status' });
     expect(status.paired).toBe(true);
     expect(status.disconnected).toBe(false);
     expect(local.data.disconnected).toBe(false);
-    expect(pairBodies).toEqual([{ reuse: true }, { reconnect: true }]);
+    expect(pairBodies).toEqual([{ reconnect: true, explicit: true }]);
   });
 
   it('forces an immediate overwrite in known and newly discovered ChatGPT tabs', async () => {

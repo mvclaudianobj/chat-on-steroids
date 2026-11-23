@@ -24,7 +24,7 @@ export function wakeActivityWork(conversationId?: string): void {
 
 /** `changed` hears an authenticated channel open or close: whether the browser is there at all. */
 export function attachBrowserWake(server: http.Server, allowed: (request: http.IncomingMessage) => boolean,
-  authenticate: (token: string) => Promise<boolean>, changed: () => void = () => undefined,
+  authenticate: (token: string, request: http.IncomingMessage) => Promise<boolean>, changed: () => void = () => undefined,
   options: { quietReconnectMs?: number; summaryMs?: number } = {}): {
     connected(host?: WakeHost): boolean; revoke(): void; dispose(): void;
   } {
@@ -134,7 +134,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
         }
         if (authenticating) { client.terminate(); return; }
         authenticating = true;
-        void authenticate(message).then((ok) => {
+        void authenticate(message, request).then((ok) => {
           if (!ok || epoch !== generation) { client.terminate(); return; }
           if (client.readyState !== WebSocket.OPEN) return;
           clearTimeout(deadline);

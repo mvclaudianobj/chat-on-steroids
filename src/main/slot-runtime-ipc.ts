@@ -9,6 +9,9 @@ import { logWarn } from './logger.js';
 import { mainText } from './main-texts.js';
 import { openConfirmedSlotBrowser, additionalSlotBrowserRunning, additionalSlotBrowserVisible, onAdditionalSlotBrowserChange } from './cos-browser/selection.js';
 import { currentNativeSlotSignInState } from './slot-native-account.js';
+import { revokeExternalBrowser } from './external-browser-slot.js';
+import { browserControl } from './browser-control.js';
+import { revokeSlotBrowserWake } from './bridge.js';
 
 const slotRequest = z.object({ slot: z.union([z.literal(1), z.literal(2), z.literal(3)]) }).strict();
 
@@ -109,6 +112,38 @@ export function registerSlotRuntimeIpc(getWindow: () => BrowserWindow | null, is
     return request.success
       ? { ok: true, data: getSlotConnectionState(request.data.slot) }
       : { ok: false, error: 'Invalid browser slot' };
+  });
+  registerMarkspanelProtectedIpc(SLOTS_IPC.externalRevoke, async (event, payload) => {
+    const window = owner(event);
+    const request = slotRequest.safeParse(payload);
+    if (!window || !request.success) return { ok: false, error: 'Window or slot not authorized' };
+    const { slot } = request.data;
+    const before = getConfig().ui.slots?.[slot];
+    if (!before || before.browser === 'cos') return { ok: false, error: 'This slot has no external browser pairing' };
+    const decision = await dialog.showMessageBox(window, {
+      type: 'warning', title: mainText('Disconnect external browser · Slot {0}').replace('{0}', String(slot)),
+      message: mainText('Revoke this Chrome profile from slot {0}?').replace('{0}', String(slot)),
+      detail: mainText('This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.'),
+      buttons: [mainText('Cancel'), mainText('Revoke profile')], defaultId: 0, cancelId: 0, noLink: true
+    });
+    if (decision.response !== 1 || owner(event) !== window || isQuitting()) return { ok: false, error: 'Cancelled' };
+    try {
+      requireMarkspanelAccess();
+      if (JSON.stringify(getConfig().ui.slots?.[slot]) !== JSON.stringify(before))
+        return { ok: false, error: 'Slot settings changed during confirmation' };
+      // Revoke live channels before credential persistence, then again after it: a handshake
+      // already awaiting secure storage must not authenticate in the gap.
+      revokeSlotBrowserWake(slot);
+      try { await revokeExternalBrowser(slot); }
+      finally { revokeSlotBrowserWake(slot); }
+      browserControl.revokeSlot(slot);
+      requireMarkspanelAccess();
+      window.webContents.send('slots:external-revoked', { slot });
+      return { ok: true };
+    } catch {
+      logWarn(`slot ${slot} external browser revocation failed`);
+      return { ok: false, error: 'External browser could not be disconnected' };
+    }
   });
   for (const action of ['connect', 'disconnect', 'test'] as const) {
     registerMarkspanelProtectedIpc(SLOTS_IPC[action], async (event, payload) => {

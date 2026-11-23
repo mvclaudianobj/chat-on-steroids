@@ -1327,5 +1327,35 @@
   },
   "content_goal_wait_paused": {
     "message": "O ChatGPT pediu para ir mais devagar · aguarda o horário indicado"
+  },
+  "popup_slot_1": {
+    "message": "Slot 1 · porta 8765"
+  },
+  "popup_slot_2": {
+    "message": "Slot 2 · porta 8766"
+  },
+  "popup_slot_3": {
+    "message": "Slot 3 · porta 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "A aprovação foi recusada ou não foi concluída. Clique em Conectar para tentar de novo."
+  },
+  "popup_slot_choose": {
+    "message": "Escolha um slot…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Escolha um slot antes de conectar."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Este perfil do Chrome já está vinculado a outro slot. Desconecte-o nas configurações do Chat Marks antes de escolher outro slot."
+  },
+  "popup_slot_picker_label": {
+    "message": "Slot da conta no navegador"
+  },
+  "popup_slot_selection_error": {
+    "message": "Não foi possível selecionar este slot do navegador."
+  },
+  "popup_slot_selection_help": {
+    "message": "Escolha o slot deste perfil do navegador. O Chat Marks pedirá sua aprovação para conectar."
   }
 }

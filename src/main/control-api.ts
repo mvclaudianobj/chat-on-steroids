@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import type { ControlApiBind, ControlApiRuntime } from '../shared/control-api.js';
 import {
   CONTROL_API_ACTION_ROUTES,
   CONTROL_API_PROTOCOL,
@@ -26,17 +27,20 @@ import { APP_VERSION } from './version.js';
 import { closeEventStreams, eventStreamSession, serveEventStream } from './control-stream.js';
 import { serveWorkerRead } from './control-workers.js';
 import { automationStatusIndex } from './automation-status.js';
+import { availableControlApiInterfaces, resolveControlApiBind, type ResolvedControlApiBind } from './control-api-binding.js';
 
 /**
- * The local control API: an opt-in loopback listener for a trusted local caller. It reads by
- * default; a second switch allows outbox actions and direct local worker-broker control.
+ * The local control API: an opt-in loopback listener for a trusted local caller. A separate,
+ * explicit bind choice may select one current private IPv4 address on wg_zt or Tailscale. It reads
+ * by default; a second switch allows outbox actions and direct local worker-broker control.
  *
  * Its caller is typically an MCP server an agent launched to watch this app from outside its
  * process. It is deliberately not a fourth MCP surface: those are published through tunnels and
  * go through ChatGPT caller attribution, none of which applies here.
  *
  * What keeps it safe:
- *   · off unless the user turns it on (`controlApi.enabled`), and 127.0.0.1 only
+ *   · off unless the user turns it on (`controlApi.enabled`); loopback by default, or one exact
+ *     currently-owned overlay IPv4 address selected by the user
  *   · its own random token per launch, written to `userData/control-api/token`. Unlike the
  *     bridge's `/pair`, the token is never handed out over HTTP: a caller has to be able to read
  *     this user's userData, which it could already read in full
@@ -88,6 +92,7 @@ export function setReadDeadlineForTests(ms?: number): void {
 
 let directory: string | null = null;
 let server: http.Server | null = null;
+let boundTo: ResolvedControlApiBind | null = null;
 let shutdownRequested = false;
 let lifecycle: Promise<void> = Promise.resolve();
 const recentRequests: number[] = [];
@@ -115,6 +120,14 @@ export function stopControlApi(): Promise<void> {
   return enqueue(stopOnce);
 }
 
+/** Rebind after an explicit settings change without leaving the old address serving. */
+export function restartControlApi(): Promise<void> {
+  return enqueue(async () => {
+    await stopOnce();
+    await startOnce();
+  });
+}
+
 /** Terminal: after the app starts quitting, a late settings save must not reopen the listener. */
 export function shutdownControlApi(): Promise<void> {
   shutdownRequested = true;
@@ -124,6 +137,23 @@ export function shutdownControlApi(): Promise<void> {
 export function controlApiPort(): number | null {
   const address = server?.address();
   return address && typeof address === 'object' ? address.port : null;
+}
+
+export function controlApiRuntime(enabled: boolean, bind: ControlApiBind): ControlApiRuntime {
+  const availableInterfaces = availableControlApiInterfaces();
+  const selected = resolveControlApiBind(bind, availableInterfaces);
+  const address = server?.address();
+  const port = address && typeof address === 'object' ? address.port : null;
+  if (!enabled) return { availableInterfaces, listener: { state: 'off', address: selected?.address ?? null,
+    interfaceName: selected?.interfaceName ?? null, port: null } };
+  if (!selected) return { availableInterfaces, listener: { state: 'interface-unavailable', address: bind.kind === 'overlay' ? bind.address : null,
+    interfaceName: bind.kind === 'overlay' ? bind.interfaceName : null, port: null } };
+  if (server && boundTo?.address === selected.address && boundTo.interfaceName === selected.interfaceName) {
+    return { availableInterfaces, listener: { state: 'listening', address: selected.address,
+      interfaceName: selected.interfaceName, port } };
+  }
+  return { availableInterfaces, listener: { state: 'not-listening', address: selected.address,
+    interfaceName: selected.interfaceName, port: null } };
 }
 
 async function writePrivate(name: string, content: string): Promise<void> {
@@ -145,6 +175,9 @@ async function removeFiles(): Promise<void> {
 async function startOnce(): Promise<void> {
   if (shutdownRequested || server) return;
   if (!directory) throw new Error('The control API path was not initialised.');
+  const selectedBind = getConfig().controlApi.bind ?? { kind: 'loopback' as const };
+  const resolvedBind = resolveControlApiBind(selectedBind);
+  if (!resolvedBind) throw new Error('The selected WireGuard or Tailscale address is unavailable. Choose an available address or loopback.');
   const token = randomBytes(32).toString('base64url');
   const onRequest = (req: http.IncomingMessage, res: http.ServerResponse): void => {
     handle(req, res, token, instance).catch((error: Error) => {
@@ -161,7 +194,7 @@ async function startOnce(): Promise<void> {
   instance.requestTimeout = 30_000;
   await new Promise<void>((resolve, reject) => {
     instance.once('error', reject);
-    instance.listen(0, '127.0.0.1', () => {
+    instance.listen(0, resolvedBind.address, () => {
       instance.off('error', reject);
       resolve();
     });
@@ -172,7 +205,9 @@ async function startOnce(): Promise<void> {
     port,
     pid: process.pid,
     appVersion: APP_VERSION,
-    startedAt: new Date().toISOString()
+    startedAt: new Date().toISOString(),
+    bindAddress: resolvedBind.address,
+    interfaceName: resolvedBind.interfaceName
   };
   try {
     // Token before endpoint: a caller that finds the endpoint can always read a matching token.
@@ -184,12 +219,14 @@ async function startOnce(): Promise<void> {
     throw error;
   }
   server = instance;
-  logInfo(`control API listening on 127.0.0.1:${port}`);
+  boundTo = resolvedBind;
+  logInfo(`control API listening on ${resolvedBind.interfaceName ? `${resolvedBind.interfaceName} (${resolvedBind.address})` : resolvedBind.address}:${port}`);
 }
 
 async function stopOnce(): Promise<void> {
   const instance = server;
   server = null;
+  boundTo = null;
   recentRequests.length = 0;
   recentActions.length = 0;
   await removeFiles();
@@ -209,6 +246,21 @@ function drain(instance: http.Server): Promise<void> {
       resolve();
     });
     instance.closeIdleConnections();
+  });
+}
+
+function bindingIsCurrent(instance: http.Server): boolean {
+  const active = boundTo;
+  const selected = resolveControlApiBind(getConfig().controlApi.bind ?? { kind: 'loopback' });
+  return server === instance && !!active && !!selected && active.address === selected.address &&
+    active.interfaceName === selected.interfaceName;
+}
+
+function retireInvalidBinding(instance: http.Server): void {
+  if (server !== instance) return;
+  closeEventStreams('interface_unavailable');
+  void enqueue(async () => {
+    if (server === instance && !bindingIsCurrent(instance)) await stopOnce();
   });
 }
 
@@ -366,8 +418,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   // Never answer a browser, not even with an error body it could learn from.
   if (req.headers.origin !== undefined) return reply(res, 403, { error: 'origin_forbidden' });
   const port = (instance.address() as AddressInfo | null)?.port;
+  if (!bindingIsCurrent(instance)) {
+    retireInvalidBinding(instance);
+    return reply(res, 503, { error: 'interface_unavailable' });
+  }
+  const activeBind = boundTo!;
   const host = req.headers.host;
-  if (!port || (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`)) {
+  const allowedHost = host === `${activeBind.address}:${port}` ||
+    (activeBind.interfaceName === null && host === `localhost:${port}`);
+  if (!port || !allowedHost) {
     return reply(res, 403, { error: 'host_forbidden' });
   }
   const header = req.headers.authorization ?? '';
@@ -409,7 +468,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, token
   const streamed = eventStreamSession(route);
   if (streamed) {
     try {
-      return await serveEventStream(req, res, streamed, url.searchParams, withReadDeadline);
+      return await serveEventStream(req, res, streamed, url.searchParams, withReadDeadline,
+        () => bindingIsCurrent(instance), () => retireInvalidBinding(instance));
     } catch (error) {
       if (error instanceof RequestError && !res.headersSent) return reply(res, error.status, { error: error.code, ...(error.detail ? { detail: error.detail } : {}) });
       throw error;

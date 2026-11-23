@@ -47,7 +47,7 @@
         <button data-tab="general" type="button"><i class="ico ph ph-sliders-horizontal" aria-hidden="true"></i>General</button>
         <button data-tab="jarvis" type="button"><i class="ico ph ph-microphone" aria-hidden="true"></i>Jarvis</button>
         <button data-tab="notifications" type="button"><i class="ico ph ph-bell" aria-hidden="true"></i>Notifications</button>
-        <button data-tab="approvals" type="button"><i class="ico ph ph-shield-check" aria-hidden="true"></i>Approvals</button>
+        <button data-tab="approvals" type="button"><i class="ico ph ph-shield-check" aria-hidden="true"></i>Approvals<span id="approvalNavBadge" class="approval-nav-badge" aria-hidden="true" hidden></span></button>
         <button data-tab="remote-hosts" type="button"><i class="ico ph ph-monitor" aria-hidden="true"></i>Remote hosts</button>
 <button data-tab="setup" type="button">
           <i class="ico ph ph-list-checks" aria-hidden="true"></i>Setup
@@ -382,6 +382,7 @@
                 <label class="setting"><span class="setting-text"><b>Developer mode</b><em>Show turn boundaries and recovery events in the chat.</em></span><input id="developerMode" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Keep plugin URLs across restarts</b><em>For your own tunnel, such as a named Cloudflare tunnel, whose URL ChatGPT stores. The local port stays the same too, so the tunnel can point at it. Anyone with that URL can use your Chat Marks plugins until you turn this off. Needs secure storage.</em><em id="mcpPortMoved" class="is-warn" role="status" hidden></em></span><input id="mcpPersistentUrls" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Local control API</b><em>Let agents on this computer read app status and chats.</em></span><input id="controlApiEnabled" type="checkbox" /></label>
+                <div class="setting setting-text-field"><label class="setting-text" for="controlApiBind"><b>Local control API address</b><em>Loopback is the default. Choose a current private IPv4 on WireGuard (wg_zt) or Tailscale only when another trusted device needs access. The app does not change firewall rules.</em><em id="controlApiBindStatus" role="status"></em></label><div class="setting-text-control"><select id="controlApiBind" aria-describedby="controlApiBindStatus"><option value="{&quot;kind&quot;:&quot;loopback&quot;}">Only this computer (127.0.0.1)</option></select></div></div>
                 <label class="setting"><span class="setting-text"><b>Allow actions</b><em>Let those agents also send messages, start new chats and cancel messages. Needs the local control API.</em></span><input id="controlApiAllowActions" type="checkbox" disabled /></label>
                 <label class="setting"><span class="setting-text"><b>Core chat control tools</b><em>Let chats in the Empresa project send messages to other chats and wait for replies. Requires the local control API and Allow actions.</em></span><input id="controlApiCoreTools" type="checkbox" disabled /></label>
                 <label class="setting"><span class="setting-text"><b>Automatic approval in Company Codex chats</b><em>Codex chats that the COO creates in the Empresa project start with automatic approval, so the Company&#39;s own chatmarks_* tools run without waiting for a click. Secrets, destructive commands, external network and full access are still refused.</em></span><input id="companyChatApproval" type="checkbox" /></label>
@@ -573,7 +574,7 @@
             </header>
             <section class="appearance-section" aria-labelledby="approvalStyleTitle">
               <header class="settings-section-head"><div><h2 id="approvalStyleTitle">Tool approval requests</h2><p>Choose how pending decisions appear without interrupting the current screen.</p></div></header>
-              <div class="settings-surface pane appearance-settings-card"><label class="setting"><span class="setting-text"><b>Approval requests</b><em>Tool approvals stay inside their own chat; never a central dialog.</em></span><select id="approvalNoticeStyle"><option value="discreet">Discreet (default)</option><option value="highlighted">Highlighted</option></select></label></div>
+              <div class="settings-surface pane appearance-settings-card"><label class="setting"><span class="setting-text"><b>Approval requests</b><em>Approval cards remain in each chat and are also available in the central inbox.</em></span><select id="approvalNoticeStyle"><option value="discreet">Discreet (default)</option><option value="highlighted">Highlighted</option></select></label></div>
             </section>
             <section class="appearance-section notification-center" id="notificationCenterSection" aria-labelledby="notificationCenterTitle">
               <header class="settings-section-head">

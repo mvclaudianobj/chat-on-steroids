@@ -792,6 +792,8 @@ const api = {
     (slot === 1 || slot === 2 || slot === 3)
       ? call<import('../main/slot-runtime.js').SlotRuntimeState>('slots:runtimeState', { slot })
       : Promise.resolve({ ok: false as const, error: 'Invalid browser slot' }),
+  slotsRevokeExternal: (slot: import('../shared/slots.js').ChatSlot) =>
+    call<{ ok: true } | { ok: false; error: string }>('slots:externalRevoke', { slot }),
   companyObserve: () => call<import('../main/company-observability.js').CompanyObservabilityView>('marksCompany:request', {action:'observe'}),
   company: (request: import('../main/company-ipc.js').CompanyIpcRequest) => call<import('../shared/company.js').CompanySnapshot>('marksCompany:request', request),
   companyResumeSeatOffers: () => call<import('../main/resume-newchat-fallback.js').ResumeSeatTransferOffer[]>('marksCompany:request', { action: 'resumeSeatOffers' }),

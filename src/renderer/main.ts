@@ -68,6 +68,7 @@ import { parseCommandAllowlistText } from '../shared/command-allowlist.js';
  */
 
 import type { AppApi, SettingsPatch } from '../preload/index.js';
+import type { ControlApiBind } from '../shared/control-api.js';
 import { requiresApprovedFilesystemRoot } from '../shared/capabilities.js';
 import type { AppState, Capability, ChatBrowser, Config, LogEntry, SurfaceStatus } from '../shared/types.js';
 import { opensInCosBrowser } from '../shared/cos-browser-sites.js';
@@ -428,7 +429,11 @@ refreshApprovalInbox = initApprovalInbox(api, entry => {
   } else {
     void run(api.openConversationChat(entry.conversationId));
   }
-}, (sessionId,cardId) => approvalCardPanel(sessionId,cardId));
+}, (sessionId,cardId) => approvalCardPanel(sessionId,cardId), count => {
+  const badge = $('approvalNavBadge');
+  badge.hidden = count === 0;
+  badge.textContent = count > 99 ? '99+' : String(count);
+});
 
 /** The last painted connection state; null before the first paint, so startup never "connects". */
 let previousConnectionState: AppState['status']['state'] | null = null;
@@ -1080,6 +1085,65 @@ function toolsOn(next: AppState): number {
 let settingsSaveQueue: Promise<void> = Promise.resolve();
 let requestedSettings: SettingsPatch | null = null;
 
+function controlApiBindKey(bind: ControlApiBind): string {
+  return JSON.stringify(bind);
+}
+
+function readControlApiBind(current: ControlApiBind): ControlApiBind {
+  const field = $<HTMLSelectElement>('controlApiBind');
+  try {
+    const selected = JSON.parse(field.value) as ControlApiBind;
+    if (selected.kind === 'loopback') return { kind: 'loopback' };
+    if (selected.kind === 'overlay' && state?.controlApiRuntime?.availableInterfaces.some(item =>
+      item.interfaceName === selected.interfaceName && item.address === selected.address)) return selected;
+  } catch { /* Keep the last main-process selection; options are not authority. */ }
+  return current;
+}
+
+function paintControlApiBind(next: AppState, previousState: AppState | null): void {
+  const field = $<HTMLSelectElement>('controlApiBind');
+  const bind = next.config.controlApi?.bind ?? { kind: 'loopback' as const };
+  const available = next.controlApiRuntime?.availableInterfaces ?? [];
+  const signature = JSON.stringify(available);
+  if (field.dataset.bindChoices !== signature) {
+    field.replaceChildren();
+    const local = document.createElement('option');
+    local.value = controlApiBindKey({ kind: 'loopback' });
+    local.textContent = t('Only this computer (127.0.0.1)');
+    field.append(local);
+    for (const item of available) {
+      const option = document.createElement('option');
+      option.value = controlApiBindKey({ kind: 'overlay', ...item });
+      option.textContent = `${item.interfaceName} (${item.address})`;
+      field.append(option);
+    }
+    field.dataset.bindChoices = signature;
+  }
+  const selectedKey = controlApiBindKey(bind);
+  if (![...field.options].some(option => option.value === selectedKey)) {
+    const stale = document.createElement('option');
+    stale.value = selectedKey;
+    stale.textContent = bind.kind === 'overlay'
+      ? t('Unavailable — {0} ({1})', [bind.interfaceName, bind.address])
+      : t('Only this computer (127.0.0.1)');
+    stale.selected = true;
+    stale.disabled = true;
+    field.append(stale);
+  }
+  applyValue(field, selectedKey, previousState ? controlApiBindKey(previousState.config.controlApi?.bind ?? { kind: 'loopback' }) : undefined);
+
+  const runtime = next.controlApiRuntime?.listener;
+  ui($('controlApiBindStatus'), 'textContent', () => {
+    if (!runtime || runtime.state === 'off') return t('The Local control API is off.');
+    if (runtime.state === 'interface-unavailable') {
+      return t('Unavailable: {0} ({1}) is missing. No fallback address is active.', [runtime.interfaceName ?? '', runtime.address ?? '']);
+    }
+    if (runtime.state === 'not-listening') return t('The API is not listening. Check the app log and choose an available address.');
+    if (runtime.interfaceName) return t('Listening on {0} at {1}:{2}.', [runtime.interfaceName, runtime.address ?? '', runtime.port ?? '']);
+    return t('Listening only on this computer at {0}:{1}.', [runtime.address ?? '127.0.0.1', runtime.port ?? '']);
+  });
+}
+
 /** Resolves true once main saved the form, false when nothing was saved (an invalid field, a refusal). */
 function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: AppearanceSettings } = {}): Promise<boolean> {
   if (applying || !state) return Promise.resolve(false);
@@ -1173,7 +1237,7 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
       theme: over.theme ?? previous.ui.theme,
       appearance: over.appearance ?? previous.ui.appearance
     },
-    controlApi: { enabled: $<HTMLInputElement>('controlApiEnabled').checked, allowActions: $<HTMLInputElement>('controlApiAllowActions').checked,
+    controlApi: { enabled: $<HTMLInputElement>('controlApiEnabled').checked, bind: readControlApiBind(previous.controlApi?.bind ?? { kind: 'loopback' }), allowActions: $<HTMLInputElement>('controlApiAllowActions').checked,
       coreTools: $<HTMLInputElement>('controlApiCoreTools').checked,
       companyChatApproval: $<HTMLInputElement>('companyChatApproval').checked ? 'auto' : 'ask' },
     projects: { codeCheckpoints: $<HTMLInputElement>('codeCheckpoints').checked },
@@ -2299,6 +2363,7 @@ function apply(next: AppState, passive = false): void {
   applyChecked($<HTMLInputElement>('mentionCore'), config.ui.mentionCore !== false, previousState?.config.ui.mentionCore);
   applyChecked($<HTMLInputElement>('mentionPlugins'), config.ui.mentionPlugins === true, previousState?.config.ui.mentionPlugins);
   applyChecked($<HTMLInputElement>('controlApiEnabled'), config.controlApi?.enabled === true, previousState?.config.controlApi?.enabled);
+  paintControlApiBind(next, previousState);
   applyChecked($<HTMLInputElement>('codeCheckpoints'), config.projects?.codeCheckpoints === true, previousState?.config.projects?.codeCheckpoints);
   applyChecked($<HTMLInputElement>('mcpPersistentUrls'), config.mcp?.persistentUrls === true, previousState?.config.mcp?.persistentUrls);
   // Stable URLs live only in the OS-backed secret store; without it they keep rotating.
@@ -3441,6 +3506,7 @@ for (const id of [
   'mentionCore',
   'mentionPlugins',
   'controlApiEnabled',
+  'controlApiBind',
   'controlApiAllowActions',
   'controlApiCoreTools',
   'companyChatApproval',
@@ -3560,7 +3626,7 @@ initChat({ save: () => save(), state: () => state ,
   createCliSession: marksModulesUi.createSession,
   projectChatItems: marksModulesUi.projectChatItems,
   repaintCliSessions: () => marksModulesUi.repaintSessions(),
-  showChat: () => showTab('chat')
+  showApprovals: () => showTab('approvals')
 , palette: {
 
   showChat: () => showTab('chat'),

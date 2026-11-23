@@ -90,6 +90,7 @@ describe('portable browser-backed feature parity', () => {
       'chatmarks_new_chat',
       'chatmarks_ask',
       'chatmarks_status',
+      'chatmarks_read_history',
       'chatmarks_wait',
       'chatmarks_session_import',
       'chatmarks_company_control',

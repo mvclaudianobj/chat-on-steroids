@@ -1225,5 +1225,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT 要求放慢速度 · 等到它指定的时间"
+  },
+  "popup_slot_1": {
+    "message": "槽位 1 · 端口 8765"
+  },
+  "popup_slot_2": {
+    "message": "槽位 2 · 端口 8766"
+  },
+  "popup_slot_3": {
+    "message": "槽位 3 · 端口 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "批准已被拒绝或未完成。点击“连接”重试。"
+  },
+  "popup_slot_choose": {
+    "message": "选择槽位…"
+  },
+  "popup_slot_not_selected": {
+    "message": "连接前请选择一个槽位。"
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "此 Chrome 配置文件已分配给其他槽位。选择其他槽位前，请先在 Chat Marks 设置中断开连接。"
+  },
+  "popup_slot_picker_label": {
+    "message": "浏览器账号槽位"
+  },
+  "popup_slot_selection_error": {
+    "message": "无法选择此浏览器槽位。"
+  },
+  "popup_slot_selection_help": {
+    "message": "选择分配给此浏览器配置文件的槽位。Chat Marks 会请求你批准连接。"
   }
 }

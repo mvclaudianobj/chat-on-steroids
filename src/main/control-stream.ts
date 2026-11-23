@@ -48,7 +48,9 @@ export async function serveEventStream(
   res: http.ServerResponse,
   sessionId: string,
   params: URLSearchParams,
-  firstRead: <T>(start: () => Promise<T>) => Promise<T> = (start) => start()
+  firstRead: <T>(start: () => Promise<T>) => Promise<T> = (start) => start(),
+  bindingIsCurrent?: () => boolean,
+  onBindingInvalid?: () => void
 ): Promise<void> {
   const query = eventStreamQuery(params, req.headers['last-event-id']);
   if (streams.size >= MAX_EVENT_STREAMS) throw new RequestError(503, 'busy', 'too many event streams are open; close one or retry shortly');
@@ -133,7 +135,15 @@ export async function serveEventStream(
   if (ended) return;
 
   const every = (ms: number, run: () => void): void => { const timer = setInterval(run, ms); timer.unref(); timers.push(timer); };
-  every(timing.heartbeatMs, () => { if (!ended) res.write(': keep-alive\n\n'); });
+  every(timing.heartbeatMs, () => {
+    if (ended) return;
+    if (bindingIsCurrent && !bindingIsCurrent()) {
+      onBindingInvalid?.();
+      end('interface_unavailable');
+      return;
+    }
+    res.write(': keep-alive\n\n');
+  });
   every(timing.pollMs, () => void catchUp());
   const life = setTimeout(() => end('max_duration'), timing.maxLifeMs);
   life.unref();

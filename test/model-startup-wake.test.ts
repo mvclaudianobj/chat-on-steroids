@@ -17,6 +17,7 @@ function harness(status = 200, unavailableSocket = false) {
     constructor(public url: string) { if (unavailableSocket) throw new Error('WebSocket unavailable'); sockets.push(this); }
   }
   const context = vm.createContext({ WebSocket: Socket, token: 'paired-secret', disconnected: false, port: 8765,
+    browserId: '0123456789abcdef0123456789abcdef',
     activeTabs,
     discover: async () => ({ port: 8765, compatible: true }), load: async () => {},
     fetchBounded: async () => ({ ok: status === 200, status, json: async () => ({}) }),
@@ -32,7 +33,7 @@ it('reattaches wake transport on the first authenticated HTTP success before an 
   expect(h.sockets).toHaveLength(1);
   const socket = h.sockets[0];
   // The person's browser says which copy it is; the built-in browser's copy says host=cos.
-  expect(socket.url).toBe('ws://127.0.0.1:8765/wake?host=browser');
+  expect(socket.url).toBe('ws://127.0.0.1:8765/wake?host=browser&browser=0123456789abcdef0123456789abcdef');
   socket.onopen(); expect(socket.send).toHaveBeenCalledWith('paired-secret');
   socket.onmessage({ data: 'wake' }); expect(h.maintain).toHaveBeenCalledWith(true);
   await h.call('/events'); expect(h.sockets).toHaveLength(1);

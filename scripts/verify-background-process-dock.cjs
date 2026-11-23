@@ -38,6 +38,9 @@ app.whenReady().then(async () => {
     webPreferences: { sandbox: true, offscreen: true, backgroundThrottling: false } });
   try {
     await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+    const userAgent = await win.webContents.executeJavaScript('navigator.userAgent');
+    win.webContents.debugger.attach();
+    await win.webContents.debugger.sendCommand('Emulation.setUserAgentOverride', { userAgent, acceptLanguage: 'en-US,en' });
     await win.webContents.executeJavaScript(`(() => {
       const ok = data => Promise.resolve({ok:true,data});
       const base = (id,title,conversationId) => ({id,title,conversationId,chatIds:[conversationId],startedAt:1,updatedAt:Date.now(),endedAt:null,

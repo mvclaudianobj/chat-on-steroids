@@ -14,10 +14,18 @@ export function defaultSecondarySlotPorts(slot: SecondarySlot): Pick<SlotConfig,
   return { bridgePort: 8765 + slot - 1, mcpPort: 49_760 + slot - 2 };
 }
 
+export function externalBrowserBridgePort(slot: 1 | SecondarySlot): number {
+  return 8765 + slot - 1;
+}
+
 /** Preferred first, then a bounded slot-owned range; never scan to an OS-assigned port. */
 export function secondarySlotPortCandidates(config: Config, slot: SecondarySlot,
   kind: SlotPortKind): number[] {
   const own = config.ui.slots?.[slot];
+  // External extension profiles deliberately use one discoverable port per slot.
+  // If it is occupied, startup must report that conflict instead of advertising a
+  // slot the extension cannot reach or silently moving to a private fallback port.
+  if (kind === 'bridgePort' && own?.browser && own.browser !== 'cos') return [externalBrowserBridgePort(slot)];
   const preferred = own?.[kind] ?? defaultSecondarySlotPorts(slot)[kind];
   // The primary Auto listener binds before a secondary listener and rejects
   // collisions at listen(); keep the documented adjacent defaults available.

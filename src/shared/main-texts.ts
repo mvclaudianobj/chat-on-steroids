@@ -518,7 +518,15 @@ export const MAIN_TEXTS = [
   'Keep pending',
   'Discard rescue (CEO confirms)',
   'Chat Marks — rescue discard declined',
-  'Could not discard the answered rescue.'] as const;
+  'Could not discard the answered rescue.',
+  'Pair external browser · Slot {0}',
+  'Allow this Chrome profile to use browser slot {0}?',
+  'The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.',
+  'Allow this browser profile',
+  'Disconnect external browser · Slot {0}',
+  'Revoke this Chrome profile from slot {0}?',
+  'This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.',
+  'Revoke profile'] as const;
 
 export type MainText = typeof MAIN_TEXTS[number];
 

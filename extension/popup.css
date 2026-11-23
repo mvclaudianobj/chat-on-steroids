@@ -156,6 +156,26 @@ h1 b {
   color: var(--text);
 }
 
+.slot-picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 4px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.slot-picker select {
+  min-width: 170px;
+  padding: 7px 10px;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+}
+
 .pill {
   display: inline-flex;
   align-items: center;

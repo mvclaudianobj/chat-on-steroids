@@ -9,6 +9,16 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.54.31] — Keep account slots and browser tools independent
+
+- Route companion-extension browser tools through the selected account slot's own bridge and fixed port, with explicit profile pairing and revocation.
+- Let verified Company sessions read bounded, read-only conversation history from sessions on another account slot.
+- Cancel in-flight browser requests when their slot profile is revoked, so stale requests cannot restore broker presence.
+
+## [2.1.54.30] — Reach the local control API over a trusted overlay
+
+- Keep the Local Control API on loopback by default, with an explicit opt-in to bind only to a current WireGuard (`wg_zt`) or Tailscale interface address. Never bind to `0.0.0.0`, change firewall rules, or silently substitute another address; retain per-run authentication and the separate action-authorization switch.
+
 ## [2.1.54.29] — Migrate chats safely and let idle computers sleep
 
 - Moving a linked chat now opens a durable continuation in the CEO-selected destination slot. The saved-history brief explains the migration; an unlinked native project is created in that slot before the first resume is sent. The original session stays put until the destination confirms the new conversation.

@@ -137,9 +137,16 @@ function messageText(message: unknown): string {
   const text = content?.conversation ?? content?.extendedTextMessage?.text ?? '';
   return typeof text === 'string' ? text : '';
 }
-function approvalReply(text: string): 'approve' | 'deny' | null {
-  const match = /^\/?(aprovar|negar)\s+\d{1,4}$/iu.exec(text.trim());
-  return match ? (match[1]!.toLowerCase() === 'aprovar' ? 'approve' : 'deny') : null;
+function duplexCommand(text: string): string | null {
+  const value = text.trim().normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase('pt-BR');
+  const word = value.replace(/^\//u, '');
+  if (/^(menu|ajuda|help|start|chats|ativo|estado|aprovacoes)$/u.test(word)) return word;
+  if (/^usar\s+(?:\d{1,2}|ativo)$/u.test(word)) return 'select';
+  if (/^aprovar\s+todos$/u.test(word)) return 'approve-all';
+  const decision = /^(aprovar|negar)\s+\d{1,4}$/u.exec(word);
+  if (decision) return decision[1] === 'aprovar' ? 'approve' : 'deny';
+  if (/^msg\s+coo-ext\s+\S[\s\S]*$/u.test(word)) return 'coordinator';
+  return null;
 }
 /** The main process installs a single owner-gated handler; the socket itself grants no authority. */
 export function setWhatsAppWebInbound(handler: typeof inbound): void { inbound = handler; }
@@ -260,7 +267,7 @@ async function connect(): Promise<void> {
     if (type !== 'notify') {
       tally('history');
       // Offline/history replays are never commands; record only that a self command was skipped.
-      if (messages.some(item => item.key.fromMe && selfChatNumber(item.key, state.creds.me) && approvalReply(messageText(item.message)))) {
+      if (messages.some(item => item.key.fromMe && selfChatNumber(item.key, state.creds.me) && duplexCommand(messageText(item.message)))) {
         logInfo('WhatsApp inbound: ignored (not-live-history)');
       }
       return;
@@ -269,7 +276,7 @@ async function connect(): Promise<void> {
     for (const item of messages) {
       const id = item.key.id;
       const text = messageText(item.message);
-      const command = approvalReply(text);
+      const command = duplexCommand(text);
       // Redacted trail: direction, reason and command kind only, never text, ids or numbers.
       const ignore = (reason: InboundReason, why: string, log: boolean): void => {
         tally(reason);

@@ -516,7 +516,15 @@ export function mainTexts(): Record<MainText, string> {
     'Keep pending': t('Keep pending'),
     'Discard rescue (CEO confirms)': t('Discard rescue (CEO confirms)'),
     'Chat Marks — rescue discard declined': t('Chat Marks — rescue discard declined'),
-    'Could not discard the answered rescue.': t('Could not discard the answered rescue.')
+    'Could not discard the answered rescue.': t('Could not discard the answered rescue.'),
+    'Pair external browser · Slot {0}': t('Pair external browser · Slot {0}'),
+    'Allow this Chrome profile to use browser slot {0}?': t('Allow this Chrome profile to use browser slot {0}?'),
+    'The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.': t('The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.'),
+    'Allow this browser profile': t('Allow this browser profile'),
+    'Disconnect external browser · Slot {0}': t('Disconnect external browser · Slot {0}'),
+    'Revoke this Chrome profile from slot {0}?': t('Revoke this Chrome profile from slot {0}?'),
+    'This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.': t('This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.'),
+    'Revoke profile': t('Revoke profile')
   };
 }
 

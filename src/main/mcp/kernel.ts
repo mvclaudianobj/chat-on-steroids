@@ -94,7 +94,7 @@ import {
 } from '../agents.js';
 import type { SurfaceId } from './surfaces.js';
 import { browserAllowedInSlot, getSlotRoutingConfig, owningSlot, slotRoutingReady } from '../slot-routing.js';
-import { nativeEmbeddedSlotBinding } from '../cos-browser/slot-connection.js';
+import { nativeSlotBrowserBinding } from '../slot-browser-binding.js';
 import { nativeSlotRequestProof } from '../slot-request-proof.js';
 import { markPluginNativeCallAdmitted } from './plugin-native-authority.js';
 import { sessionSlotAuthorityRevision } from '../session/store.js';
@@ -241,7 +241,7 @@ async function slotAdmissionRefusal(context: CallContext, nested: boolean, local
        ingress.setupProfileId !== context.caller.setupProfileId))) return refuseSlotProof(context, 'slot-mismatch', slot);
   if (native.slot !== slot) return refuseSlotProof(context, 'slot-mismatch', slot);
   if (!browserAllowedInSlot(slot, native.browserId)) return refuseSlotProof(context, 'binding-mismatch', slot);
-  const binding = nativeEmbeddedSlotBinding(slot, native.browserId);
+  const binding = nativeSlotBrowserBinding(slot, native.browserId);
   if (native.bindingId !== null || native.bindingEpoch !== null) {
     if (!binding || binding.bindingId !== native.bindingId ||
         binding.bindingEpoch !== native.bindingEpoch) return refuseSlotProof(context, 'binding-mismatch', slot);

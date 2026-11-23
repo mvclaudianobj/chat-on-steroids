@@ -8,6 +8,12 @@ const state = vi.hoisted(() => ({
   caller: { requestId: 'wfr_verified', conversationId: 'chat-coo', sessionId: 'session-coo' },
   projectId: '436fdcf5-1234-4234-8234-123456789abc',
   targetProject: '436fdcf5-1234-4234-8234-123456789abc',
+  callerSlot: 1 as 1 | 2 | 3,
+  targetSlot: 2 as 1 | 2 | 3,
+  callerEpoch: 'caller-epoch-1',
+  targetEpoch: 'target-epoch-1',
+  changeTargetSlotAfterRead: false,
+  changeCallerSlotAfterRead: false,
   actionCalls: [] as Array<{ route: string; body: unknown }>,
   readCalls: [] as Array<{ route: string; query: string }>,
   rateLimited: false,
@@ -23,6 +29,11 @@ vi.mock('../src/main/session/store.js', () => ({
     ? { id, conversationId: 'chat-coo', projectId: state.projectId, endedAt: null }
     : id === otherSession
       ? { id, conversationId: 'chat-marks2', projectId: state.targetProject, endedAt: null }
+      : null,
+  slotAuthorityOfSession: async (id: string) => id === callerSession
+    ? { slot: state.callerSlot, epoch: state.callerEpoch }
+    : id === otherSession
+      ? { slot: state.targetSlot, epoch: state.targetEpoch }
       : null
 }));
 vi.mock('../src/main/session/recorder.js', () => ({ onSessionChange: () => () => undefined }));
@@ -50,11 +61,26 @@ vi.mock('../src/main/control-reads.js', () => {
   return {
     serveRead: async (route: string, params: URLSearchParams) => {
       state.readCalls.push({ route, query: params.toString() });
-      if (route.endsWith('/events')) return {
-        events: params.has('from') ? state.events.filter(e => Number(e.seq) >= Number(params.get('from'))) : [],
-        nextFrom: params.has('from') ? (state.events.length ? Math.max(...state.events.map(e => Number(e.seq))) + 1 : Number(params.get('from'))) : 16,
-        total: state.events.length
-      };
+      if (route.endsWith('/events')) {
+        const result = {
+          events: params.has('from') ? state.events.filter(e => Number(e.seq) >= Number(params.get('from')) &&
+          (!params.has('kinds') || params.get('kinds')!.split(',').includes(String(e.kind))))
+          .slice(0, Number(params.get('limit'))) : [],
+          nextFrom: params.has('from') ? (state.events.length ? Math.max(...state.events.map(e => Number(e.seq))) + 1 : Number(params.get('from'))) : 16,
+          total: state.events.length
+        };
+        if (state.changeTargetSlotAfterRead) {
+          state.targetSlot = 3;
+          state.targetEpoch = 'target-epoch-2';
+          state.changeTargetSlotAfterRead = false;
+        }
+        if (state.changeCallerSlotAfterRead) {
+          state.callerSlot = 3;
+          state.callerEpoch = 'caller-epoch-2';
+          state.changeCallerSlotAfterRead = false;
+        }
+        return result;
+      }
       return { session: { id: otherSession, title: 'marks2', lastTurnOutcome: null }, live: { activeTurnId: 'turn-1' } };
     }
   };
@@ -85,6 +111,12 @@ beforeEach(() => {
   state.caller = { requestId: 'wfr_verified', conversationId: 'chat-coo', sessionId: callerSession };
   state.projectId = project;
   state.targetProject = project;
+  state.callerSlot = 1;
+  state.targetSlot = 2;
+  state.callerEpoch = 'caller-epoch-1';
+  state.targetEpoch = 'target-epoch-1';
+  state.changeTargetSlotAfterRead = false;
+  state.changeCallerSlotAfterRead = false;
   state.actionCalls.length = 0;
   state.readCalls.length = 0;
   state.rateLimited = false;
@@ -100,7 +132,7 @@ describe('Core control tools for the Empresa project', () => {
     expect([...handlers().keys()]).toEqual([]);
     state.config.coreTools = true;
     const tools = handlers();
-    expect([...tools.keys()]).toEqual(['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_ask', 'chatmarks_status', 'chatmarks_wait', 'chatmarks_session_import', 'chatmarks_company_control']);
+    expect([...tools.keys()]).toEqual(['chatmarks_send', 'chatmarks_new_chat', 'chatmarks_ask', 'chatmarks_status', 'chatmarks_read_history', 'chatmarks_wait', 'chatmarks_session_import', 'chatmarks_company_control']);
     state.config.coreTools = false;
     const refused = await run(tools, 'chatmarks_send', { sessionId: otherSession, text: 'Job' });
     expect(parse(refused)).toMatchObject({ status: 403, error: 'core_tools_disabled' });
@@ -126,6 +158,8 @@ describe('Core control tools for the Empresa project', () => {
     state.targetProject = 'outside-project';
     expect(parse(await run(tools, 'chatmarks_status', { sessionId: otherSession }))).toMatchObject({ status: 404 });
     expect(parse(await run(tools, 'chatmarks_wait', { sessionId: otherSession, timeoutSeconds: 1 }))).toMatchObject({ status: 404 });
+    expect(parse(await run(tools, 'chatmarks_read_history', { sessionId: otherSession, from: 0, limit: 25 })))
+      .toMatchObject({ status: 404, error: 'session_not_found' });
     expect(state.readCalls).toEqual([]);
     expect(state.actionCalls).toEqual([]);
   });
@@ -197,5 +231,48 @@ describe('Core control tools for the Empresa project', () => {
     const result = parse(await run(tools, 'chatmarks_wait', { sessionId: otherSession, from: 17, timeoutSeconds: 1 }));
     expect(result).toMatchObject({ completed: true, answer: 'Reviewed', outcome: 'completed', nextFrom: 19 });
     expect(state.readCalls.at(-1)!.query).toContain('from=17');
+  });
+
+  it('reads a bounded message-only history page across Empresa slots from durable ownership', async () => {
+    const tools = handlers(true);
+    state.events = [
+      { seq: 3, kind: 'user_message', message: { text: 'Continue the lesson' } },
+      { seq: 4, kind: 'assistant_message', final: true, message: { text: 'The next topic is...' } },
+      { seq: 5, kind: 'tool_call', call: { tool: 'read_file' } },
+      { seq: 6, kind: 'turn_end', outcome: 'completed' }
+    ];
+
+    const result = parse(await run(tools, 'chatmarks_read_history', { sessionId: otherSession, from: 3, limit: 2 }));
+    expect(result).toMatchObject({ sessionId: otherSession, callerSlot: 1, targetSlot: 2, crossSlot: true,
+      events: [{ kind: 'user_message' }, { kind: 'assistant_message' }] });
+    expect((result.events as unknown[])).toHaveLength(2);
+    expect(state.readCalls).toEqual([{
+      route: `/v1/sessions/${otherSession}/events`,
+      query: 'from=3&limit=2&kinds=session_start%2Cuser_message%2Cassistant_message%2Cturn_start%2Cturn_end'
+    }]);
+    expect(state.actionCalls).toEqual([]);
+  });
+
+  it('rejects self or personal targets and withholds the page if either slot authority moves mid-read', async () => {
+    const tools = handlers(true);
+    expect(parse(await run(tools, 'chatmarks_read_history', { sessionId: callerSession, from: 0, limit: 25 })))
+      .toMatchObject({ status: 409, error: 'self_target_forbidden' });
+    state.targetProject = 'personal-project';
+    expect(parse(await run(tools, 'chatmarks_read_history', { sessionId: otherSession, from: 0, limit: 25 })))
+      .toMatchObject({ status: 404, error: 'session_not_found' });
+    expect(state.readCalls).toEqual([]);
+
+    state.targetProject = project;
+    state.events = [{ seq: 0, kind: 'user_message', message: { text: 'Not returned after move' } }];
+    state.changeTargetSlotAfterRead = true;
+    expect(parse(await run(tools, 'chatmarks_read_history', { sessionId: otherSession, from: 0, limit: 25 })))
+      .toMatchObject({ status: 409, error: 'slot_authority_changed' });
+    state.targetSlot = 2;
+    state.targetEpoch = 'target-epoch-1';
+    state.events = [{ seq: 0, kind: 'user_message', message: { text: 'Also withheld after caller move' } }];
+    state.changeCallerSlotAfterRead = true;
+    expect(parse(await run(tools, 'chatmarks_read_history', { sessionId: otherSession, from: 0, limit: 25 })))
+      .toMatchObject({ status: 409, error: 'slot_authority_changed' });
+    expect(state.actionCalls).toEqual([]);
   });
 });

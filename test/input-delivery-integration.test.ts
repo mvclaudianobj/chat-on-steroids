@@ -57,7 +57,12 @@ async function post(route: string, body: unknown) {
 beforeAll(async () => {
   directory = await makeTempDir('clf-input-integration-');
   initConfigPath(directory); initSecretsPath(directory); initDurableStore(directory); initSessionStore(directory);
-  await saveConfig(defaultConfig());
+  const config = defaultConfig();
+  const slots = config.ui.slots;
+  if (!slots) throw new Error('default config must initialize all browser slots');
+  await saveConfig({ ...config, ui: { ...config.ui, chatBrowser: 'cos',
+    slots: { ...slots, 1: { ...slots[1], browser: 'cos' } }
+  } });
   registerIpc(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, send: pushed } }) as never, () => undefined);
   await startBridge();
   // These tests move a mocked Date.now by minutes and call the sweep themselves. The bridge's own

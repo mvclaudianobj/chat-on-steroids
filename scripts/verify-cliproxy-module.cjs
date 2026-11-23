@@ -23,8 +23,6 @@ const fixture = `(() => {
  const status={versions,hasManagementKey:false,managementKeyValid:null,keys:null,keysError:'management_key_missing',install:null,configRepair:false};
  window.saveBlocked=true;
  window.sent={passwords:[],installs:[],revoked:[],confirms:[]};
- window.confirmAnswer=true;
- window.confirm=question=>{window.sent.confirms.push(question);return window.confirmAnswer;};
  const methods={
   getState:async()=>{const r=await old.getState();r.data.config=fixtureMerge(fixtureDefaults,r.data.config);r.data.config.ui={...r.data.config.ui,language:'en',theme:'dark'};return r;},
   modulesStatus:()=>ok([module]),
@@ -55,6 +53,12 @@ app.whenReady().then(async () => {
   const js=code=>win.webContents.executeJavaScript(code);
   const text=id=>js(`document.getElementById(${JSON.stringify(id)}).textContent`);
   const until=async expression=>{for(const deadline=Date.now()+15000;Date.now()<deadline;){if(await js(expression))return;await pause(40);}throw new Error('Timed out: '+expression);};
+  const answerConfirmation=async accepted=>{
+    await until(`!!document.querySelector('.plugin-dialog[open]')`);
+    const question=await js(`(()=>{const d=document.querySelector('.plugin-dialog[open]');return d?d.querySelector('.plugin-dialog-head h2')?.textContent+' '+(d.querySelector('.plugin-dialog-body p')?.textContent||''):''})()`);
+    await js(`document.querySelector('.plugin-dialog[open] ${accepted?'.btn-solid':'.btn'}').click()`);
+    return question;
+  };
   const settle=async()=>{await js(`document.getAnimations().forEach(a=>{if(a.effect.getTiming().iterations!==Infinity)a.finish()})`);await pause(180);};
   const capture=async name=>{await settle();fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,name),(await win.webContents.capturePage()).toPNG());};
   await win.loadURL(server.resolvedUrls.local[0]);
@@ -86,13 +90,15 @@ app.whenReady().then(async () => {
   assert.equal(await text('cliProxyMessage'),'CLIProxyAPI could not save its configuration. Check that the service can write its config file.');
   await js(`document.getElementById('cliProxyRepair').scrollIntoView({block:'center'})`);
   await capture('cliproxy-repair.png');
-  await js(`window.confirmAnswer=false;document.getElementById('cliProxyRepairConfig').click()`);
-  await pause(100);
+  await js(`document.getElementById('cliProxyRepairConfig').click()`);
+  const repairQuestion=await answerConfirmation(false);
   assert.equal(await js(`window.sent.repairs||0`),0,'A declined confirmation does not repair');
-  await js(`window.confirmAnswer=true;document.getElementById('cliProxyRepairConfig').click()`);
+  await js(`document.getElementById('cliProxyRepairConfig').click()`);
+  const acceptedRepairQuestion=await answerConfirmation(true);
   await until(`document.getElementById('cliProxyRepair').hidden`);
   assert.equal(await text('cliProxyMessage'),'CLIProxyAPI can now save its settings.');
-  assert.match((await js(`window.sent.confirms`)).at(-1),/^Allow CLIProxyAPI to save its settings\? .*The service unit itself is not changed\.$/);
+  assert.match(repairQuestion,/^Confirm Allow CLIProxyAPI to save its settings\?/);
+  assert.match(acceptedRepairQuestion,/^Confirm Allow CLIProxyAPI to save its settings\? .*The service unit itself is not changed\.$/);
   await js(`document.getElementById('cliProxyCreateKey').click()`);
   await until(`document.querySelectorAll('#cliProxyKeys .cliproxy-key').length===2`);
   assert.equal(await text('cliProxyMessage'),'API key created and saved for Chat with CLIProxy.');
@@ -101,22 +107,25 @@ app.whenReady().then(async () => {
   await capture('cliproxy-module.png');
 
   // Revoke asks first; a declined question changes nothing.
-  await js(`window.confirmAnswer=false;document.querySelector('#cliProxyKeys button[data-key-id="0123456789abcdef"]').click()`);
-  await pause(100);
+  await js(`document.querySelector('#cliProxyKeys button[data-key-id="0123456789abcdef"]').click()`);
+  const revokeQuestion=await answerConfirmation(false);
   assert.deepEqual(await js(`window.sent.revoked`),[]);
-  await js(`window.confirmAnswer=true;document.querySelector('#cliProxyKeys button[data-key-id="0123456789abcdef"]').click()`);
+  await js(`document.querySelector('#cliProxyKeys button[data-key-id="0123456789abcdef"]').click()`);
+  const acceptedRevokeQuestion=await answerConfirmation(true);
   await until(`document.querySelectorAll('#cliProxyKeys .cliproxy-key').length===1`);
   assert.deepEqual(await js(`window.sent.revoked`),['0123456789abcdef']);
-  assert.match((await js(`window.sent.confirms`)).at(-1),/^Revoke the key ending in Q7xk\?/);
+  assert.match(revokeQuestion,/^Confirm Revoke the key ending in Q7xk\?/);
+  assert.match(acceptedRevokeQuestion,/^Confirm Revoke the key ending in Q7xk\?/);
 
   // Update needs the confirmation, which names the version and the local build it replaces.
-  await js(`window.confirmAnswer=false;document.getElementById('moduleCliUpdate').click()`);
-  await pause(100);
+  await js(`document.getElementById('moduleCliUpdate').click()`);
+  const updateQuestion=await answerConfirmation(false);
   assert.deepEqual(await js(`window.sent.installs`),[]);
-  const question=(await js(`window.sent.confirms`)).at(-1);
-  assert.match(question,/^Update CLIProxyAPI to 8\.0\.36\?/);
+  const question=updateQuestion;
+  assert.match(question,/^Confirm Update CLIProxyAPI to 8\.0\.36\?/);
   assert.match(question,/The installed program \(8\.0\.13-14-g8ef43e4d-dirty\) is a local build; updating replaces it\./);
-  await js(`window.confirmAnswer=true;document.getElementById('moduleCliUpdate').click()`);
+  await js(`document.getElementById('moduleCliUpdate').click()`);
+  await answerConfirmation(true);
   await until(`window.sent.installs.length===1`);
   assert.deepEqual(await js(`window.sent.installs`),[['update','8.0.36']]);
   await until(`document.getElementById('cliProxyProgress').textContent==='Installed 8.0.36.'`);

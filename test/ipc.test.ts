@@ -1472,6 +1472,17 @@ describe('settings writes from more than one UI', () => {
       await controlApi.stopControlApi();
     }
   });
+  it('does not restore a stale remote API bind from a structurally cloned settings snapshot', async () => {
+    const initial = defaultConfig();
+    const remote = { kind: 'overlay' as const, interfaceName: 'tailscale0', address: '100.64.1.2' };
+    await saveConfig({ ...initial, controlApi: { ...initial.controlApi, bind: remote } });
+    const stale = structuredClone(getConfig());
+    const switchedToLoopback = getConfig();
+    expect((await save({ ...switchedToLoopback, controlApi: { ...switchedToLoopback.controlApi, bind: { kind: 'loopback' } } }, switchedToLoopback)).ok).toBe(true);
+    expect(getConfig().controlApi.bind).toEqual({ kind: 'loopback' });
+    expect((await save({ ...stale, ui: { ...stale.ui, minimizeToTray: !stale.ui.minimizeToTray } }, stale)).ok).toBe(true);
+    expect(getConfig().controlApi.bind).toEqual({ kind: 'loopback' });
+  });
   it('keeps message actions behind the API switch and merges the two switches independently', async () => {
     const controlApi = await import('../src/main/control-api.js');
     controlApi.initControlApiPath(dir);

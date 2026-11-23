@@ -1276,5 +1276,35 @@
   },
   "content_goal_wait_paused": {
     "message": "ChatGPT yavaşlamayı istedi · belirttiği saate kadar bekler"
+  },
+  "popup_slot_1": {
+    "message": "Yuva 1 · bağlantı noktası 8765"
+  },
+  "popup_slot_2": {
+    "message": "Yuva 2 · bağlantı noktası 8766"
+  },
+  "popup_slot_3": {
+    "message": "Yuva 3 · bağlantı noktası 8767"
+  },
+  "popup_slot_approval_declined": {
+    "message": "Onay reddedildi veya tamamlanmadı. Yeniden denemek için Bağlan’a basın."
+  },
+  "popup_slot_choose": {
+    "message": "Bir yuva seçin…"
+  },
+  "popup_slot_not_selected": {
+    "message": "Bağlanmadan önce bir yuva seçin."
+  },
+  "popup_slot_profile_assigned_elsewhere": {
+    "message": "Bu Chrome profili zaten başka bir slota atanmış. Farklı bir slot seçmeden önce Chat Marks ayarlarından bağlantısını kesin."
+  },
+  "popup_slot_picker_label": {
+    "message": "Tarayıcı hesap yuvası"
+  },
+  "popup_slot_selection_error": {
+    "message": "Bu tarayıcı yuvası seçilemedi."
+  },
+  "popup_slot_selection_help": {
+    "message": "Bu tarayıcı profiline atanmış yuvayı seçin. Chat Marks bağlantı için onayınızı isteyecek."
   }
 }

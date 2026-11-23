@@ -20,6 +20,7 @@ app.whenReady().then(async () => {
   const fixture = `
     if (new URL(location.href).searchParams.has('reset')) { localStorage.removeItem('chat-on-steroids.sidebar-order'); localStorage.removeItem('chat-on-steroids.sidebar-pins'); }
     localStorage.removeItem('cos.ui.language');
+    localStorage.setItem('cos.ui.language','en');
     ${fixtureConfigSource()}
     const config = fixtureConfig({
       roots: [{name:'demo',path:'C:/demo'}], readOnly:true,
@@ -118,9 +119,10 @@ app.whenReady().then(async () => {
     // A group's chats sit one step further in than the project's own chats.
     const indent = await js(`(() => { const grouped=document.querySelector('[data-group-id="g-spanish"] > .sess').getBoundingClientRect().left; const plain=document.querySelector('[data-project-id="demo-project"] > .sess').getBoundingClientRect().left; return Math.round(grouped-plain); })()`);
     assert.ok(indent >= 20 && indent <= 30, 'grouped chats are indented one step: ' + indent);
-    // A grouped chat's title starts under its group's name, and the group's icon is drawn.
-    const titles = await js(`(() => { const name=document.querySelector('[data-group-id="g-spanish"] .chat-group-name').getBoundingClientRect().left; const chat=document.querySelector('[data-group-id="g-spanish"] > .sess .sess-top b').getBoundingClientRect().left; const glyph=getComputedStyle(document.querySelector('[data-group-id="g-spanish"] > summary > .ico'),'::before').content; return {offset:Math.round(chat-name), glyph}; })()`);
-    assert.equal(Math.abs(titles.offset) <= 1, true, 'grouped chat titles align with the group name: ' + titles.offset);
+    // Slot/type marks precede the chat title; once their real rendered widths and gaps are removed,
+    // the title starts under the group's name.
+    const titles = await js(`(() => { const name=document.querySelector('[data-group-id="g-spanish"] .chat-group-name').getBoundingClientRect().left; const row=document.querySelector('[data-group-id="g-spanish"] > .sess .sess-top'); const chat=row.querySelector('b').getBoundingClientRect().left; const gap=parseFloat(getComputedStyle(row).gap)||0; const marks=[...row.querySelectorAll(':scope > .sess-type, :scope > .sess-slot-mark')]; const preceding=marks.reduce((sum,mark)=>sum+mark.getBoundingClientRect().width+gap,0); const glyph=getComputedStyle(document.querySelector('[data-group-id="g-spanish"] > summary > .ico'),'::before').content; return {offset:Math.round(chat-name), preceding:Math.round(preceding), glyph}; })()`);
+    assert.equal(Math.abs(titles.offset - titles.preceding) <= 1, true, 'grouped chat titles align after their type/slot marks: ' + JSON.stringify(titles));
     assert.notEqual(titles.glyph, 'none', 'the group icon has a glyph');
     await screenshot('groups-open.png');
 

@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -10,10 +10,25 @@ import { observeRequestCorrelation, resetCorrelationRegistryForTests } from '../
 import { observeNativeSlotRequest, resetNativeSlotRequestProofsForTests } from '../src/main/slot-request-proof.js';
 import { bindEmbeddedSlotBrowser, nativeEmbeddedSlotBinding,
   resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
+import { approveExternalBrowser, revokeExternalBrowser } from '../src/main/external-browser-slot.js';
+import { initSecretsPath, resetSecretsCacheForTests } from '../src/main/secrets.js';
+import { nativeSlotBrowserBinding } from '../src/main/slot-browser-binding.js';
 import { installSlotRoutingBackend, resetSlotRoutingForTests } from '../src/main/slot-routing.js';
 import { pluginManager } from '../src/main/plugins/manager.js';
 import { startMcpServer, type McpEndpoint } from '../src/main/mcp/server.js';
 import type { SlotConfig } from '../src/shared/slots.js';
+
+const externalSecrets = vi.hoisted(() => new Map<string, string>());
+vi.mock('../src/main/secrets.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/main/secrets.js')>();
+  return { ...actual,
+    getSecret: vi.fn(async (key: string) => externalSecrets.get(key) ?? null),
+    setSecret: vi.fn(async (key: string, value: string) => { if (value) externalSecrets.set(key, value); else externalSecrets.delete(key); }),
+    setSecrets: vi.fn(async (values: Record<string, string>) => {
+      for (const [key, value] of Object.entries(values)) { if (value) externalSecrets.set(key, value); else externalSecrets.delete(key); }
+    })
+  };
+});
 
 // This test uses actual HTTP bearer routes, the production kernel admission,
 // the real native request/browser proof registries and a real stdio MCP plugin.
@@ -21,10 +36,14 @@ import type { SlotConfig } from '../src/shared/slots.js';
 let dir = '';
 let endpoint: McpEndpoint | null = null;
 afterEach(async () => {
+  externalSecrets.clear();
   if (endpoint) await endpoint.stop();
   endpoint = null;
   await pluginManager.close();
   resetEmbeddedSlotBindingsForTests();
+  await revokeExternalBrowser(2);
+  await revokeExternalBrowser(3);
+  resetSecretsCacheForTests();
   resetNativeSlotRequestProofsForTests();
   resetCorrelationRegistryForTests();
   resetSlotRoutingForTests();
@@ -63,9 +82,11 @@ async function rpc(url: string, method: string, params: Record<string, unknown>,
   return { status: response.status, body: JSON.parse(data) };
 }
 
-it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native session and route proof', async slot => {
+it.each([[2, 'cos'], [3, 'cos'], [2, 'chrome'], [3, 'chrome']] as const)(
+  'executes a Slot %s %s plugin only with its exact native session and route proof', async (slot, browser) => {
   dir = await makeTempDir(`plugin-native-slot${slot}-`);
   initConfigPath(dir);
+  if (browser !== 'cos') initSecretsPath(dir);
   await loadConfig();
   initDurableStore(dir);
   initSessionStore(dir);
@@ -90,13 +111,21 @@ it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native s
       setupProfileId: otherProfile, allowedPlugins: [], pluginPolicyEpoch: 1 };
     const nativeSlots = Object.fromEntries([1, 2, 3].map(candidate => [candidate,
       { ...config.ui.slots![candidate as 1 | 2 | 3], slot: candidate,
-        browser: candidate === 1 || candidate === slot ? 'cos' : 'chrome' }])) as Record<1 | 2 | 3, SlotConfig>;
+        browser: candidate === 1 ? 'cos' : candidate === slot ? browser : 'chrome' }])) as Record<1 | 2 | 3, SlotConfig>;
     installSlotRoutingBackend({ getSlotConfig: slot => nativeSlots[slot],
       slotOfSession: async () => slot,
       connection: candidate => ({ slot: candidate, state: candidate === slot ? 'connected' : 'disconnected',
         browserId: candidate === slot ? browserId : null, seenAt: Date.now() }) });
-    expect(bindEmbeddedSlotBrowser(slot, browserId, true)).toBe(true);
-    const binding = nativeEmbeddedSlotBinding(slot, browserId)!;
+    let binding: ReturnType<typeof nativeSlotBrowserBinding>;
+    if (browser === 'cos') {
+      expect(bindEmbeddedSlotBrowser(slot, browserId, true)).toBe(true);
+      binding = nativeEmbeddedSlotBinding(slot, browserId);
+    } else {
+      await approveExternalBrowser(slot, browserId);
+      binding = nativeSlotBrowserBinding(slot, browserId);
+    }
+    expect(binding).not.toBeNull();
+    const slotBinding = binding!;
     let routeActive = true;
     const context = (setupProfileId: string) => () => ({
       roots: [], caps: config.capabilities, readOnly: false, sessionTools: false,
@@ -130,7 +159,7 @@ it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native s
     expect(observeRequestCorrelation({ requestId, sessionId: session.id, conversationId,
       messageId: `slot${slot}-message`, tool: 'Scoped.Echo', observedAt: Date.now() })).toBeTruthy();
     expect(observeNativeSlotRequest({ requestId, sessionId: session.id, conversationId, slot,
-      browserId, bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch })).toBe(true);
+      browserId, bindingId: slotBinding.bindingId, bindingEpoch: slotBinding.bindingEpoch })).toBe(true);
     const admitted = await rpc(allowedUrl, 'tools/call',
       { name: 'Scoped.Echo', arguments: { value: 'authorized' } }, requestId);
     expect(admitted.status, JSON.stringify(admitted.body)).toBe(200);
@@ -140,10 +169,10 @@ it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native s
     const receipt = (pluginManager as any).verifiedSlots.get(slot);
     expect(receipt?.identity).toMatch(/^[A-Za-z0-9_-]{16,128}$/);
     expect(receipt?.proof.setupProfileId).toBe(profile);
-    expect(receipt?.proof.bindingEpoch).toBe(binding.bindingEpoch);
+    expect(receipt?.proof.bindingEpoch).toBe(slotBinding.bindingEpoch);
     expect(receipt?.expiresAt).toBeGreaterThan(receipt?.verifiedAt);
     expect(pluginManager.statusForSlot(receipt.proof, true).verification).toMatchObject({
-      state: 'verified', identity: receipt.identity, bindingEpoch: binding.bindingEpoch
+      state: 'verified', identity: receipt.identity, bindingEpoch: slotBinding.bindingEpoch
     });
 
     routeActive = false;
@@ -153,4 +182,5 @@ it.each([2, 3] as const)('executes a Slot %s plugin only with its exact native s
     expect(pluginManager.statusForSlot(receipt.proof, true).verification.state).toBe('unverified');
     expect(await fs.readFile(calls, 'utf8')).toBe('call\n');
   } finally { /* Test cleanup is owned by afterEach. */ }
-});
+  }
+);

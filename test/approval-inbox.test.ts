@@ -37,7 +37,9 @@ describe('central approval inbox', () => {
       rereadApprovalCard:vi.fn(async()=>({ok:true as const,data:{state:'updated' as const,attemptedAt:Date.now()}})),
       rereadUnattributedApprovalCard:vi.fn(async()=>({ok:true as const,data:{state:'updated' as const,attemptedAt:Date.now()}})),
       onSessionChanged:vi.fn(()=>()=>undefined)};
-    initApprovalInbox(api as any,vi.fn()); await new Promise(resolve=>setTimeout(resolve,0));
+    const onCount=vi.fn();
+    initApprovalInbox(api as any,vi.fn(),undefined,onCount); await new Promise(resolve=>setTimeout(resolve,0));
+    expect(onCount).toHaveBeenCalledWith(2);
     const cards=[...dom.window.document.querySelectorAll<HTMLElement>('.approval-inbox-card')];
     expect(cards).toHaveLength(2);
     const choices=['deny','allow-once','chat','project','four-hours','until-restart','global-until-restart'];

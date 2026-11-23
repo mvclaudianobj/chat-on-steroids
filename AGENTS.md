@@ -3003,6 +3003,22 @@ revoke custody. In-flight work cannot borrow a replacement lease.
 An attach refusal before acquisition removes only its provisional lease. Cleanup may detach
 only a debugger that this attach actually acquired; it cannot cancel the orchestration debugger.
 
+External Chrome/Firefox profiles bind explicitly to one Chat Marks browser slot. The extension
+popup requires a selected slot and probes only its fixed Browser Bridge port (8765/8766/8767);
+there is no port scan or fallback between slots. Main infers slot ownership from the listener,
+and native approval binds that slot to the profile's browser id with a slot-exclusive credential.
+Every subsequent HTTP and wake request revalidates that credential. `/browser-control`'s body
+UUID is a separate RPC-page identity from the external profile id in the auth header; the
+authenticated listener supplies slot custody and the broker scopes that RPC identity by slot.
+Pairing proves local profile
+permission only; it does not prove which ChatGPT account is signed in. Settings can revoke the
+profile credential and cancel pending browser RPCs for that slot. Browser RPC clients, pending
+commands, claims, results and session ownership are all slot-scoped; late calls must still prove
+the session currently belongs to the original slot. Slot port conflicts fail visibly instead
+of silently moving an external profile to an undiscoverable fallback. Embedded COS proof remains
+separate and unchanged. Tests: `slot-ports.test.ts`, `browser-control.test.ts`, `tools-browser.test.ts`,
+`bridge.test.ts` and external selection/pairing cases in `extension.test.ts`.
+
 DOM refs belong to a page/frame observation. Real and SPA navigation invalidate old page ids,
 refs and screenshot coordinates. Isolated-world traversal covers open shadow roots and explicit
 iframe selection; MAIN-world evaluation supports async expressions. Cross-origin iframe input

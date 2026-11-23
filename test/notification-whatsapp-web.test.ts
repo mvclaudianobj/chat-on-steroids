@@ -194,7 +194,7 @@ it('accepts only live direct text from other numbered users and never its own or
   sock.ev.emit('messages.upsert', { type: 'notify', messages: [message('5511999999999@s.whatsapp.net')] });
   expect(inbound).toHaveBeenCalledTimes(1);
 });
-it('FAIL-FIRST: accepts only its own PN self-chat approval replies, never echoes, commands to others, or group sends', async () => {
+it('dispatches exact owner self-chat commands but ignores echoes, commands to others, and group sends', async () => {
   mocks.registered = true;
   const inbound = vi.fn(async () => undefined);
   web.setWhatsAppWebInbound(inbound);
@@ -216,6 +216,7 @@ it('FAIL-FIRST: accepts only its own PN self-chat approval replies, never echoes
     own('self-deny', '5511999999999@s.whatsapp.net', 'negar 1')
   ] });
   expect(inbound.mock.calls).toEqual([
+    ['5511999999999', 'self-other-command', '/menu'],
     ['5511999999999', 'self-approve', 'aprovar 8689'],
     ['5511999999999', 'self-deny', 'negar 1']
   ]);
@@ -858,12 +859,26 @@ describe('WA-APPROVE-2: self-chat approval replies reach the exact card through 
     await app.settle();
     expect(app.answer).toHaveBeenCalledOnce();
   });
-  it('a self-chat note or the app notice text is never dispatched as a command', async () => {
+  it('dispatches owner self-chat help commands and replies with the command list', async () => {
+    const app = await wired();
+    upsert(app.sock, { id: 'self-menu', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: '/menu' });
+    await app.settle();
+    expect(app.lines()).toContain('WhatsApp inbound: received (self, menu)');
+    expect(app.sock.sendMessage).toHaveBeenCalledWith(`${OWN_PN}@s.whatsapp.net`, { text: expect.stringContaining('/chats') });
+    app.sock.sendMessage.mockClear();
+    upsert(app.sock, { id: 'self-help', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: '/ajuda' });
+    await app.settle();
+    expect(app.lines()).toContain('WhatsApp inbound: received (self, ajuda)');
+    expect(app.sock.sendMessage).toHaveBeenCalledWith(`${OWN_PN}@s.whatsapp.net`, { text: expect.stringContaining('/aprovacoes') });
+  });
+  it('does not dispatch an ordinary self-chat note or replay the app notice as a command', async () => {
     const app = await wired();
     upsert(app.sock, { id: 'self-note', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: `aprovar ${app.code} depois` });
-    upsert(app.sock, { id: 'self-menu', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: '/chats' });
+    await web.sendWhatsAppWeb(OWN_PN, 'aviso do Chat Marks');
+    upsert(app.sock, { id: 'app-outbound-1', remoteJid: `${OWN_LID}@lid`, fromMe: true }, { conversation: '/menu' });
     await app.settle();
     expect(app.answer).not.toHaveBeenCalled();
+    expect(app.lines()).toContain('WhatsApp inbound: ignored (own-outbound)');
     expect(app.lines()).not.toContain('received (self');
   });
 });

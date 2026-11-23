@@ -72,7 +72,8 @@ export const SLOTS_IPC = {
   runtimeState: 'slots:runtimeState',
   connect: 'slots:connect',
   disconnect: 'slots:disconnect',
-  test: 'slots:test'
+  test: 'slots:test',
+  externalRevoke: 'slots:externalRevoke'
 } as const;
 
 /** Deliberately limited read-only observations; never a connector/account proof. */

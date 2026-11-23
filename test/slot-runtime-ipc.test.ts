@@ -9,6 +9,7 @@ const fixture = vi.hoisted(() => {
     config: { ui: { slots: { 1: { enabled: true }, 2: { enabled: true, browser: 'cos' }, 3: { enabled: false, browser: 'cos' } } } },
     blocked: false, quitting: false, runtimeListeners: [] as Array<(slot: number, state: unknown) => void>,
     browserListeners: new Map<number, () => void>(), browserRunning: false, browserVisible: false, signIn: null as boolean | null,
+    revokeExternal: vi.fn(async () => undefined), revokeWake: vi.fn(), revokeBrowserControl: vi.fn(),
     openBrowser: vi.fn(async () => { fixture.browserRunning = true; fixture.browserVisible = true; }),
     connect: vi.fn(async () => undefined), disconnect: vi.fn(async () => undefined),
     test: vi.fn(() => ({ slot: 2, tunnels: { core: { state: 'connected' } } })),
@@ -36,6 +37,9 @@ vi.mock('../src/main/cos-browser/selection.js', () => ({
   onAdditionalSlotBrowserChange: (slot: number, listener: () => void) => fixture.browserListeners.set(slot, listener)
 }));
 vi.mock('../src/main/slot-native-account.js', () => ({ currentNativeSlotSignInState: () => fixture.signIn }));
+vi.mock('../src/main/external-browser-slot.js', () => ({ revokeExternalBrowser: fixture.revokeExternal }));
+vi.mock('../src/main/browser-control.js', () => ({ browserControl: { revokeSlot: fixture.revokeBrowserControl } }));
+vi.mock('../src/main/bridge.js', () => ({ revokeSlotBrowserWake: fixture.revokeWake }));
 import { registerSlotRuntimeIpc } from '../src/main/slot-runtime-ipc.js';
 import { SLOTS_IPC } from '../src/shared/slots.js';
 
@@ -49,12 +53,23 @@ beforeEach(() => {
   fixture.blocked = false;
   fixture.quitting = false;
   fixture.config.ui.slots[2].enabled = true;
+  fixture.config.ui.slots[2].browser = 'cos';
   fixture.connect.mockClear();
   fixture.disconnect.mockClear();
   fixture.test.mockClear();
   fixture.confirmation.mockReset().mockResolvedValue({ response: 1 });
   fixture.openBrowser.mockClear();
+  fixture.revokeExternal.mockClear(); fixture.revokeWake.mockClear(); fixture.revokeBrowserControl.mockClear();
   registerSlotRuntimeIpc(() => fixture.window as never, () => fixture.quitting);
+});
+
+it('closes the exact slot wake channel before and after external profile revocation', async () => {
+  fixture.config.ui.slots[2].browser = 'chrome';
+  expect(await invoke(SLOTS_IPC.externalRevoke, { slot: 2 })).toEqual({ ok: true });
+  expect(fixture.revokeWake.mock.calls).toEqual([[2], [2]]);
+  expect(fixture.revokeExternal).toHaveBeenCalledWith(2);
+  expect(fixture.revokeBrowserControl).toHaveBeenCalledWith(2);
+  expect(fixture.window.webContents.send).toHaveBeenCalledWith('slots:external-revoked', { slot: 2 });
 });
 
 it('admits only the owner main frame and an exact slot payload', async () => {

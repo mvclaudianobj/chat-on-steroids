@@ -14,9 +14,9 @@ describe('dedicated secondary slot ports', () => {
 
   it('moves from an occupied saved port to the next free slot-owned port', () => {
     const current = config({
-      2: { slot: 2, label: '2', browser: 'chrome', bridgePort: 48_761, mcpPort: 49_760,
+      2: { slot: 2, label: '2', browser: 'cos', bridgePort: 48_761, mcpPort: 49_760,
         tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 },
-      3: { slot: 3, label: '3', browser: 'chrome', bridgePort: 48_761, mcpPort: 49_761,
+      3: { slot: 3, label: '3', browser: 'cos', bridgePort: 48_761, mcpPort: 49_761,
         tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 }
     });
     expect(secondarySlotPortCandidates(current, 2, 'bridgePort').slice(0, 2)).toEqual([48_760, 48_762]);
@@ -27,6 +27,16 @@ describe('dedicated secondary slot ports', () => {
     expect(secondarySlotPortCandidates(current, 2, 'bridgePort')[0]).toBe(8766);
     expect(secondarySlotPortCandidates(current, 3, 'bridgePort')[0]).toBe(8767);
     expect(secondarySlotPortCandidates(current, 2, 'mcpPort')[0]).toBe(49_760);
+  });
+
+  it('keeps external browser profiles on their exact slot port even when a fallback is available', () => {
+    const current = config({
+      2: { slot: 2, label: '2', browser: 'chrome', bridgePort: 48_761, mcpPort: 49_760,
+        tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 },
+      3: { slot: 3, label: '3', browser: 'cos', bridgePort: 48_762, mcpPort: 49_761,
+        tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 6 }
+    });
+    expect(secondarySlotPortCandidates(current, 2, 'bridgePort')).toEqual([8766]);
   });
 
   it('skips the primary port when the user fixed it to the slot default', () => {

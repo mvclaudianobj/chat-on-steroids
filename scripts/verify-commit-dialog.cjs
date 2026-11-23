@@ -25,6 +25,7 @@ app.whenReady().then(async () => {
     const pdf = await win.webContents.printToPDF({ pageSize: 'A5' });
     const fixture = `
       localStorage.clear();
+      localStorage.setItem('cos.ui.language', 'en');
       window.fixtureErrors=[];
       window.addEventListener('error', event => { if (!${JSON.stringify(BENIGN_RENDERER_ERRORS)}.includes(event.message)) window.fixtureErrors.push(event.message); });
       window.addEventListener('unhandledrejection', event => window.fixtureErrors.push(String(event.reason)));

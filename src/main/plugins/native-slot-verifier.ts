@@ -5,7 +5,7 @@ import { currentCall } from '../mcp/call-context.js';
 import { inboundSlotRoute } from '../mcp/inbound.js';
 import { nativeSlotRequestProof } from '../slot-request-proof.js';
 import { requestCorrelation } from '../session/correlation.js';
-import { nativeEmbeddedSlotBinding, nativeEmbeddedSlotClaimProof } from '../cos-browser/slot-connection.js';
+import { nativeSlotBrowserBinding } from '../slot-browser-binding.js';
 import { sessionSlotAuthorityRevision } from '../session/store.js';
 import { browserAllowedInSlot } from '../slot-routing.js';
 import type { PluginSlotProof } from './slot-policy.js';
@@ -32,8 +32,8 @@ export function verifyNativePluginSlot(proof: PluginSlotProof): boolean {
   const activeSetup = choice?.setupProfileId ?? (proof.slot === 1 ? getConfig().tunnel.profileId ?? 'default' : null);
   if (activeSetup !== proof.setupProfileId || choice?.vaultResetPending ||
       (proof.slot !== 1 && choice?.enabled !== true)) return false;
-  const binding = nativeEmbeddedSlotBinding(proof.slot, native.browserId);
-  if (!binding || !nativeEmbeddedSlotClaimProof(proof.slot, native.browserId) ||
+  const binding = nativeSlotBrowserBinding(proof.slot, native.browserId);
+  if (!binding ||
       binding.bindingId !== proof.bindingId ||
       binding.bindingEpoch !== proof.bindingEpoch) return false;
 

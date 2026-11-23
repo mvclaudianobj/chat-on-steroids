@@ -320,6 +320,9 @@ function paintCalls(page) {
 // ------------------------------------------------------------------- rendering
 
 function paintHeader(status) {
+  $('slotPicker').hidden = status?.embedded === true;
+  if (status && status.selectedSlot !== undefined)
+    $('slotSelect').value = status.selectedSlot === null ? '' : String(status.selectedSlot);
   const connected = status && status.connected === true;
   const paired = status && status.paired === true;
   const incompatible = connected && status.compatible === false;
@@ -343,10 +346,31 @@ function paintHeader(status) {
 
   // The one state with nothing to click at the top: say what to do instead of a grey pill alone.
   $('appHint').hidden = !(status && !connected && !off);
+  if (status?.embedded !== true && status?.selectedSlot === null)
+    $('appHint').textContent = t('popup_slot_selection_help', 'Choose the slot assigned to this browser profile. Chat Marks will ask you to approve the connection.');
+  else if ($('appHint').dataset.slotHelp === 'true')
+    $('appHint').textContent = t('popup_app_not_running_help', 'Make sure Chat Marks is open on this computer. The extension connects on its own.');
+  $('appHint').dataset.slotHelp = status?.embedded !== true && status?.selectedSlot === null ? 'true' : 'false';
   $('retryBtn').hidden = ready || incompatible;
   $('retryBtn').textContent = off ? t('popup_connect', 'Connect') : t('popup_try_again', 'Try again');
   return ready;
 }
+
+$('slotSelect').addEventListener('change', async () => {
+  const slot = Number($('slotSelect').value);
+  if (![1, 2, 3].includes(slot)) return;
+  $('slotSelect').disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'select_slot', slot });
+    if (!result?.ok) {
+      $('appHint').hidden = false;
+      $('appHint').textContent = t('popup_slot_selection_error', 'Could not select this browser slot.');
+    }
+  } finally {
+    $('slotSelect').disabled = false;
+    await refresh().catch(() => undefined);
+  }
+});
 
 function paintAlert(status, info) {
   const page = info && info.page;
@@ -359,7 +383,13 @@ function paintAlert(status, info) {
       "App v$1 (protocol $2); extension v$3 (protocol $4). Open your browser's Extensions page, enable Developer mode, then Update / Reload this extension. If the mismatch remains, use Open extension folder in Chat Marks and load that folder. Reload ChatGPT tabs when their active work is finished.",
       [status.appVersion || '?', status.appProtocol ?? '?', status.extensionVersion || '?', status.extensionProtocol ?? '?']
     )
-    : pairError && pairError.message
+    : pairError && pairError.error === 'native_approval_required_or_denied'
+      ? t('popup_slot_approval_declined', 'Approval was declined or not completed. Press Connect to try again.')
+      : pairError && pairError.error === 'slot_not_selected'
+        ? t('popup_slot_not_selected', 'Choose a slot before connecting.')
+      : pairError && pairError.error === 'browser_profile_assigned_to_another_slot'
+        ? t('popup_slot_profile_assigned_elsewhere', 'This Chrome profile is already assigned to another slot. Disconnect it in Chat Marks Settings before choosing a different slot.')
+      : pairError && pairError.message
       ? pairError.message
       : pairError && pairError.error === 'secure_storage_unavailable'
         ? t('popup_secure_storage_unavailable', 'Secure credential storage is unavailable. Open Chat Marks for setup instructions.')

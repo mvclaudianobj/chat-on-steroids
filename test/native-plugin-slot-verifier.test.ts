@@ -35,6 +35,7 @@ vi.mock('../src/main/cos-browser/slot-connection.js', () => ({
     bindingId: 'native-binding', bindingEpoch: 5 })
 }));
 vi.mock('../src/main/slot-routing.js', () => ({ browserAllowedInSlot: () => true,
+  getSlotRoutingConfig: (slot: 1 | 2 | 3) => ({ ...fixture.config.ui.slots[slot], browser: 'cos' }),
   owningSlot: async () => fixture.sessionSlot }));
 
 import { installPluginMcpNativeAuthority, markPluginNativeCallAdmitted,

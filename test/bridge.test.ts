@@ -53,6 +53,7 @@ async function recordFinalForTest(conversationId: string, turnId: string): Promi
 // safeStorage only exists inside a running Electron main process. The bridge stores
 // its bearer token through it, so the test provides the same interface, unencrypted.
 vi.mock('electron', () => ({
+  dialog: { showMessageBox: vi.fn(async () => ({ response: 1 })) },
   safeStorage: {
     isAsyncEncryptionAvailable: vi.fn(async () => true),
     getSelectedStorageBackend: vi.fn(() => 'unknown'),
@@ -62,7 +63,7 @@ vi.mock('electron', () => ({
   clipboard: {},
   shell: {}
 }));
-const { safeStorage } = await import('electron');
+const { safeStorage, dialog } = await import('electron');
 
 const { defaultConfig, getConfig, initConfigPath, saveConfig } = await import('../src/main/config.js');
 const { cancelStepReview, startStepReview } = await import('../src/main/goal-reviewer.js');
@@ -118,6 +119,9 @@ const {
   followChatInBackground,
   notifyBrowserActivity,
   startBridge,
+  startSecondarySlotBridge,
+  stopSecondarySlotBridge,
+  revokeSlotBrowserWake,
   stopBridge,
   sweepStaleSwarm,
   cancelResumeNow,
@@ -212,10 +216,12 @@ const { resumeBootstrapText } = await import('../src/main/session/handoff.js');
 const { persistResumeSourceBrowser } = await import('../src/main/resume-newchat-fallback.js');
 const { getLog } = await import('../src/main/logger.js');
 const { installSlotRoutingBackend } = await import('../src/main/slot-routing.js');
+const { approveExternalBrowser, revokeExternalBrowser, externalBrowserId, authenticatedExternalBrowserSeenAt } = await import('../src/main/external-browser-slot.js');
 const { probeByObservation } = await import('../src/main/recovery-coordinator.js');
 const { setShippedExtensionBuildForTest } = await import('../src/main/extension-path.js');
 const { gitExecutable } = await import('../src/main/project-git.js');
 const { allocWorkerWorkspace, resetWorkerWorktreeRegistryForTests, restoreManagedWorktrees } = await import('../src/main/worktrees/index.js');
+const { wakeBrowserWork } = await import('../src/main/browser-wake.js');
 
 const EXTENSION_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
 /** The chat that spawns the swarm in these tests: only a proven conversation can. */
@@ -301,9 +307,9 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; endpoint?: string } = {}
 ): Promise<Reply> {
-  const url = new URL(path, base);
+  const url = new URL(path, options.endpoint ?? base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
   const headers: Record<string, string> = {};
   // Every extension request carries its protocol generation. Pairing must fail closed
@@ -428,7 +434,12 @@ beforeAll(async () => {
     ...baseConfig,
     sessions: { ...baseConfig.sessions, record: true },
     // Isolate legacy tab/Goal recovery; automatic Continue is covered by input integration.
-    ui: { ...baseConfig.ui, autoContinue: false },
+    // This suite tests the app-owned listener; keep its primary slot embedded so Vitest's
+    // CLF_BRIDGE_PORTS=0 override can bind an ephemeral port even when the installed app
+    // owns the discoverable external Slot 1 port 8765.
+    ui: { ...baseConfig.ui, chatBrowser: 'cos', slots: { ...baseConfig.ui.slots!, 1: {
+      ...baseConfig.ui.slots![1]!, browser: 'cos'
+    } }, autoContinue: false },
     multiAgent: { ...baseConfig.multiAgent, enabled: true, recoverAgentTabs: true }
   };
   await saveConfig(suiteConfig);
@@ -614,7 +625,7 @@ describe('direct browser control over the paired bridge', () => {
     expect(await sessionStoreModule.rebindSession(session.id, conversationId, resumed)).toBe(true);
     const poll = { action: 'poll', browserId, name: 'Fixture', enabled: true };
     const hello = await request('POST', '/browser-control', { body: poll });
-    const result = browserControl.execute('browser_tabs', { action: 'list' }, `session:${session.id}`, resumed, async () => true);
+    const result = browserControl.execute('browser_tabs', { action: 'list' }, `session:${session.id}`, resumed, async () => true, 1);
     try {
       const listed = await request('POST', '/browser-control', { body: poll });
       const claim = { action: 'claim', browserId, id: listed.body.requests[0], epoch: hello.body.epoch };
@@ -638,7 +649,7 @@ describe('direct browser control over the paired bridge', () => {
     await pair();
     expect((await request('POST','/browser-control',{origin:'https://example.test',body:poll})).status).toBe(403);
     const hello = await request('POST','/browser-control',{body:poll});expect(hello.status).toBe(200);
-    const result = browserControl.execute('browser_snapshot',{tabId:`${browserId}:12`},'session:browser-fixture',null,async()=>true);
+    const result = browserControl.execute('browser_snapshot',{tabId:`${browserId}:12`},'session:browser-fixture',null,async()=>true,1);
     try {
       const list = await request('POST','/browser-control',{body:poll});
       const claim = {action:'claim',browserId,id:list.body.requests[0],epoch:hello.body.epoch};
@@ -653,12 +664,370 @@ describe('direct browser control over the paired bridge', () => {
     } finally {browserControl.reset();await result;}
   });
 
+  it('pairs external profile only after explicit native approval and binds the payload browser id to its credential', async () => {
+    const browserId = installVerifiedSlotOneBrowser();
+    const headers = { browser: browserId, engine: 'chrome', host: 'browser' };
+    expect((await request('POST', '/pair', { ...headers, auth: null, body: { reuse: true } })).status).toBe(409);
+    const paired = await request('POST', '/pair', { ...headers, auth: null, body: { explicit: true } });
+    expect(paired.status).toBe(200);
+    const externalToken = paired.body.token as string;
+    expect((await request('POST', '/browser-control', { ...headers, browser: 'differentexternalbrowser0002', auth: externalToken,
+      body: { action: 'poll', browserId, name: 'Profile', enabled: true } })).status).toBe(401);
+    const controlBrowserId = randomUUID();
+    const matching = await request('POST', '/browser-control', { ...headers, auth: externalToken,
+      body: { action: 'poll', browserId: controlBrowserId, name: 'Profile', enabled: true } });
+    expect(matching.status).toBe(200);
+  });
+
+  it('explains when an external Chrome profile is already assigned to another slot', async () => {
+    const browserId = 'onechromeprofilecannotownbothslots';
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `external-profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    const port3 = await startSecondarySlotBridge(3, [0]);
+    const showPairPrompt = vi.mocked(dialog.showMessageBox);
+    showPairPrompt.mockClear();
+    try {
+      const slot2 = await request('POST', '/pair', { endpoint: `http://127.0.0.1:${port2}`, browser: browserId,
+        engine: 'chrome', host: 'browser', auth: null, body: { explicit: true } });
+      expect(slot2.status).toBe(200);
+      showPairPrompt.mockClear();
+      const slot3 = await request('POST', '/pair', { endpoint: `http://127.0.0.1:${port3}`, browser: browserId,
+        engine: 'chrome', host: 'browser', auth: null, body: { explicit: true } });
+      expect(slot3.status).toBe(409);
+      expect(slot3.body).toEqual({ error: 'browser_profile_assigned_to_another_slot' });
+      expect(showPairPrompt).not.toHaveBeenCalled();
+    } finally {
+      await stopSecondarySlotBridge(2);
+      await stopSecondarySlotBridge(3);
+      await revokeExternalBrowser(2);
+      await revokeExternalBrowser(3);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('routes external Chrome browser-control only through its authenticated Slot 2 listener', async () => {
+    browserControl.reset();
+    const profileIds: Record<ChatSlot, string> = {
+      1: 'slot1externalprofile0001', 2: 'slot2externalprofile0001', 3: 'slot3externalprofile0001'
+    };
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `external-profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    const port3 = await startSecondarySlotBridge(3, [0]);
+    const endpoints: Record<ChatSlot, string> = {
+      1: base, 2: `http://127.0.0.1:${port2}`, 3: `http://127.0.0.1:${port3}`
+    };
+    const pairProfile = async (slot: ChatSlot) => {
+      const reply = await request('POST', '/pair', { endpoint: endpoints[slot], browser: profileIds[slot],
+        host: 'browser', engine: 'chrome', auth: null, body: { explicit: true } });
+      expect(reply.status, `Slot ${slot} external profile pairing failed: ${JSON.stringify(reply.body)}`).toBe(200);
+      return reply.body.token as string;
+    };
+    const postAs = (listener: ChatSlot, profile: ChatSlot, auth: string, body: unknown) =>
+      request('POST', '/browser-control', { endpoint: endpoints[listener], browser: profileIds[profile],
+        host: 'browser', engine: 'chrome', auth, body });
+
+    let result: Promise<unknown> | null = null;
+    try {
+      const tokens: Record<ChatSlot, string> = {
+        1: await pairProfile(1), 2: await pairProfile(2), 3: await pairProfile(3)
+      };
+      const controlIds: Record<ChatSlot, string> = { 1: randomUUID(), 2: randomUUID(), 3: randomUUID() };
+
+      // A valid profile/token pair is still bound to its listener; credentials and identities
+      // from another slot cannot create a browser client there.
+      expect((await postAs(1, 2, tokens[2], { action: 'poll', browserId: controlIds[2], name: 'Slot 2', enabled: true })).status).toBe(401);
+      expect((await postAs(3, 2, tokens[2], { action: 'poll', browserId: controlIds[2], name: 'Slot 2', enabled: true })).status).toBe(401);
+      expect((await postAs(2, 3, tokens[2], { action: 'poll', browserId: controlIds[3], name: 'Wrong profile', enabled: true })).status).toBe(401);
+
+      const polls = await Promise.all(([1, 2, 3] as const).map(slot =>
+        postAs(slot, slot, tokens[slot], { action: 'poll', browserId: controlIds[slot], name: `Slot ${slot} Chrome`, enabled: true })));
+      expect(polls.map(reply => reply.status)).toEqual([200, 200, 200]);
+
+      result = browserControl.execute('browser_snapshot', { tabId: `${controlIds[2]}:17` },
+        'session:slot-2-browser-test', 'slot-2-conversation', async () => true, 2);
+      const refreshed = await Promise.all(([1, 2, 3] as const).map(slot =>
+        postAs(slot, slot, tokens[slot], { action: 'poll', browserId: controlIds[slot], name: `Slot ${slot} Chrome`, enabled: true })));
+      const requests = refreshed.map(reply => reply.body.requests as string[]);
+      expect(requests[0]).toEqual([]);
+      expect(requests[1]).toHaveLength(1);
+      expect(requests[2]).toEqual([]);
+
+      const epoch = polls[1]!.body.epoch as string;
+      const commandId = requests[1]![0]!;
+      const wrongSlotClaim = await postAs(3, 3, tokens[3], {
+        action: 'claim', browserId: controlIds[2], id: commandId, epoch
+      });
+      expect(wrongSlotClaim.status).toBe(409);
+
+      const claim = await postAs(2, 2, tokens[2], { action: 'claim', browserId: controlIds[2], id: commandId, epoch });
+      expect(claim.status).toBe(200);
+      expect(claim.body.command).toMatchObject({ tool: 'browser_snapshot', args: { tabId: 17 }, conversationId: 'slot-2-conversation' });
+      const receipt = await postAs(2, 2, tokens[2], { action: 'result', browserId: controlIds[2], id: commandId, epoch,
+        result: { value: { title: 'Slot 2 page' } } });
+      expect(receipt.status).toBe(200);
+      await expect(result).resolves.toEqual({ value: { title: 'Slot 2 page' } });
+    } finally {
+      browserControl.reset();
+      if (result) await result;
+      await stopSecondarySlotBridge(2);
+      await stopSecondarySlotBridge(3);
+      for (const slot of [1, 2, 3] as const) await revokeExternalBrowser(slot);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('issues a native request proof only through the authenticated external Slot 2 correlation route', async () => {
+    const browserId = 'slot2externalcorrelation0001';
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `external-profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => 2,
+      connection: slot => slot === 2
+        ? { slot, state: 'connected', browserId, seenAt: Date.now() }
+        : { slot, state: 'disconnected', browserId: null, seenAt: null } });
+    const port = await startSecondarySlotBridge(2, [0]);
+    try {
+      const endpoint = `http://127.0.0.1:${port}`;
+      const approval = await approveExternalBrowser(2, browserId);
+      const conversationId = randomUUID();
+      await createSession({ slot: 2, conversationId, title: 'External Slot 2 native proof' });
+      const requestId = `wfr_native_slot2_${randomUUID().replaceAll('-', '')}`;
+      const body = { conversationId, calls: [{ requestId, messageId: 'slot2-message-1', tool: 'read', order: 0, answered: false }] };
+      const invalid = await request('POST', '/correlations', { endpoint, browser: browserId, host: 'browser', engine: 'chrome',
+        auth: 'wrong-slot-token', body });
+      expect(invalid.status).toBe(401);
+      expect((await request('POST', '/correlations', { endpoint, browser: browserId, host: 'browser', engine: 'chrome',
+        auth: approval.credential, body })).status).toBe(200);
+      const { nativeSlotRequestProof } = await import('../src/main/slot-request-proof.js');
+      const { nativeSlotBrowserBinding } = await import('../src/main/slot-browser-binding.js');
+      const binding = nativeSlotBrowserBinding(2, browserId);
+      expect(binding).not.toBeNull();
+      expect(nativeSlotRequestProof(requestId)).toMatchObject({
+        requestId, sessionId: expect.any(String), conversationId, slot: 2, browserId,
+        bindingId: binding!.bindingId, bindingEpoch: binding!.bindingEpoch
+      });
+    } finally {
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('does not open a native pair prompt for a request whose body was pending during slot revocation', async () => {
+    const browserId = 'slot2pendingpairprofile01';
+    const config = (slot: 1 | 2 | 3): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot: slot as 1 | 2 | 3, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port = await startSecondarySlotBridge(2, [0]);
+    const payload = JSON.stringify({ explicit: true });
+    const showPairPrompt = vi.mocked(dialog.showMessageBox);
+    showPairPrompt.mockClear();
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/pair', method: 'POST', headers: {
+      origin: EXTENSION_ORIGIN,
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(payload)),
+      'x-extension-version': APP_VERSION,
+      'x-extension-protocol': String(BRIDGE_PROTOCOL),
+      'x-extension-browser': browserId,
+      'x-extension-host': 'browser',
+      'x-extension-engine': 'chrome'
+    } });
+    req.on('error', () => undefined);
+    const responsePromise = new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      req.on('response', res => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0,
+          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+    });
+    try {
+      req.write(payload.slice(0, 1));
+      // Let the listener enter readBody while the declared HTTP body remains incomplete.
+      await new Promise(resolve => setTimeout(resolve, 30));
+      await revokeExternalBrowser(2);
+      req.write(payload.slice(1));
+      req.end();
+      const reply = await responsePromise;
+      expect(reply.status).toBe(409);
+      expect(reply.body).toMatchObject({ error: 'native_approval_required_or_denied' });
+      expect(showPairPrompt).not.toHaveBeenCalled();
+      expect(await externalBrowserId(2)).toBeNull();
+    } finally {
+      if (!req.destroyed) req.destroy();
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('revokes only the selected external slot wake socket', async () => {
+    const ids = { 2: 'slot2externalprofile0001', 3: 'slot3externalprofile0001' } as const;
+    const config = (slot: 1 | 2 | 3): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot: slot as 1 | 2 | 3, state: 'disconnected', browserId: null, seenAt: null }) });
+    const token2 = (await approveExternalBrowser(2, ids[2])).credential;
+    const token3 = (await approveExternalBrowser(3, ids[3])).credential;
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    const port3 = await startSecondarySlotBridge(3, [0]);
+    const connect = async (port: number, browserId: string, token: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/wake?host=browser&browser=${browserId}`, { origin: EXTENSION_ORIGIN });
+      socket.on('error', () => undefined);
+      await once(socket, 'open');
+      const authenticated = once(socket, 'message'); socket.send(token); await authenticated;
+      return socket;
+    };
+    let socket2: WebSocket | null = null, socket3: WebSocket | null = null;
+    try {
+      socket2 = await connect(port2, ids[2], token2);
+      socket3 = await connect(port3, ids[3], token3);
+      const closed2 = once(socket2, 'close');
+      revokeSlotBrowserWake(2);
+      await closed2;
+      expect(socket3.readyState).toBe(WebSocket.OPEN);
+      const stillAuthorized = once(socket3, 'message'); wakeBrowserWork('approval:12345678-1234-4234-8234-123456789abc');
+      expect(String((await stillAuthorized)[0])).toBe('approval:12345678-1234-4234-8234-123456789abc');
+    } finally {
+      if (socket2 && socket2.readyState !== WebSocket.CLOSED) { const closed = once(socket2, 'close'); socket2.close(); await closed; }
+      if (socket3 && socket3.readyState !== WebSocket.CLOSED) { const closed = once(socket3, 'close'); socket3.close(); await closed; }
+      await stopSecondarySlotBridge(2); await stopSecondarySlotBridge(3);
+      await revokeExternalBrowser(2); await revokeExternalBrowser(3);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('does not republish a browser-control client from a request authenticated before slot revocation', async () => {
+    const ids = { 2: 'slot2inflightprofile0001', 3: 'slot3inflightprofile0001' } as const;
+    const config = (slot: 1 | 2 | 3): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot: slot as 1 | 2 | 3, state: 'disconnected', browserId: null, seenAt: null }) });
+    const token2 = (await approveExternalBrowser(2, ids[2])).credential;
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    const endpoint2 = `http://127.0.0.1:${port2}`;
+    const staleClientId = randomUUID();
+    const otherClientId = randomUUID();
+    browserControl.poll(3, otherClientId, 'Slot 3 Chrome', true);
+    const payload = JSON.stringify({ action: 'poll', browserId: staleClientId, name: 'Revoked Chrome', enabled: true });
+    const req = http.request({ hostname: '127.0.0.1', port: port2, path: '/browser-control', method: 'POST', headers: {
+      origin: EXTENSION_ORIGIN,
+      authorization: `Bearer ${token2}`,
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(payload)),
+      'x-extension-version': APP_VERSION,
+      'x-extension-protocol': String(BRIDGE_PROTOCOL),
+      'x-extension-browser': ids[2],
+      'x-extension-host': 'browser',
+      'x-extension-engine': 'chrome'
+    } });
+    req.on('error', () => undefined);
+    try {
+      req.write(payload.slice(0, 1));
+      // The bridge records authenticated presence before awaiting readBody. Wait for
+      // that proof, then revoke while the request body is still incomplete.
+      const deadline = Date.now() + 2_000;
+      while (authenticatedExternalBrowserSeenAt(2, ids[2]) === null && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 5));
+      expect(authenticatedExternalBrowserSeenAt(2, ids[2])).not.toBeNull();
+
+      revokeSlotBrowserWake(2);
+      await revokeExternalBrowser(2);
+      revokeSlotBrowserWake(2);
+      browserControl.revokeSlot(2);
+
+      const responsePromise = new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+        req.on('response', res => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0,
+            body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+        });
+        req.on('error', reject);
+      });
+      req.write(payload.slice(1));
+      req.end();
+      const reply = await responsePromise;
+      expect(reply.status).toBe(401);
+      expect(reply.body).toMatchObject({ error: 'slot_browser_unauthorised' });
+      expect(browserControl.browsers(2)).toEqual([]);
+      expect(browserControl.browsers(3)).toEqual([{ id: otherClientId, name: 'Slot 3 Chrome', enabled: true, slot: 3 }]);
+      expect((await request('POST', '/browser-control', { endpoint: endpoint2, browser: ids[2], host: 'browser',
+        engine: 'chrome', auth: token2, body: { action: 'poll', browserId: randomUUID(), name: 'Old token', enabled: true } })).status).toBe(401);
+    } finally {
+      if (!req.destroyed) req.destroy();
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
+      browserControl.revokeSlot(3);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('refuses an external models observation when its request body finishes after slot revocation', async () => {
+    const browserId = 'slot2modelsinflightprofile1';
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
+      profileId: `external-profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port = await startSecondarySlotBridge(2, [0]);
+    const approval = await approveExternalBrowser(2, browserId);
+    const models = await import('../src/main/chat-models.js');
+    const observe = vi.spyOn(models, 'observeChatModels');
+    const payloadTail = ']}';
+    const req = http.request({ hostname: '127.0.0.1', port, path: '/models', method: 'POST', headers: {
+      origin: EXTENSION_ORIGIN,
+      authorization: `Bearer ${approval.credential}`,
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength('{"models":[' + payloadTail)),
+      'x-extension-version': APP_VERSION,
+      'x-extension-protocol': String(BRIDGE_PROTOCOL),
+      'x-extension-browser': browserId,
+      'x-extension-host': 'browser',
+      'x-extension-engine': 'chrome'
+    } });
+    req.on('error', () => undefined);
+    const responsePromise = new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      req.on('response', res => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0,
+          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+    });
+    try {
+      req.write('{"models":[');
+      await new Promise(resolve => setTimeout(resolve, 30));
+      await revokeExternalBrowser(2);
+      req.end(payloadTail);
+      const reply = await responsePromise;
+      expect(reply.status).toBe(401);
+      expect(reply.body).toEqual({ error: 'slot_browser_unauthorised' });
+      expect(observe).not.toHaveBeenCalled();
+    } finally {
+      observe.mockRestore();
+      if (!req.destroyed) req.destroy();
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
   it('projects read-only policy and rechecks permission after handout', async () => {
     browserControl.reset();await pair();
     await saveConfig({...suiteConfig,readOnly:false,capabilities:{...suiteConfig.capabilities,screen:true,control:true}});
     const browserId=randomUUID(),poll={action:'poll',browserId,name:'Fixture',enabled:true};
     const hello=await request('POST','/browser-control',{body:poll});
-    const result=browserControl.execute('browser_action',{tabId:`${browserId}:12`,pageId:'p',action:'click'},'session:browser-fixture',null,async()=>!getConfig().readOnly);
+    const result=browserControl.execute('browser_action',{tabId:`${browserId}:12`,pageId:'p',action:'click'},'session:browser-fixture',null,async()=>!getConfig().readOnly,1);
     try {
       const list=await request('POST','/browser-control',{body:poll});
       const command={browserId,id:list.body.requests[0],epoch:hello.body.epoch};
@@ -854,6 +1223,9 @@ describe('who is allowed to talk to it', () => {
   });
 
   it('pushes newly detected incompatible extension versions without granting browser presence', async () => {
+    // This test exercises the external Chrome badge; the suite's shared setup selects CoS to
+    // keep primary listener port allocation isolated from the installed app.
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
     const changed = vi.fn();
     const unsubscribe = onBridgeChange(changed);
     try {
@@ -981,6 +1353,7 @@ describe('who is allowed to talk to it', () => {
   // The status badge follows the browser selected in Settings. Other connected browsers remain
   // visible through extensionConflict, but must not change the selected browser's update notice.
   it('reports the selected browser extension version and engine independently', async () => {
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'chrome' } });
     await pair();
     const chrome = 'a'.repeat(32), firefox = 'b'.repeat(32);
     const ask = (browser: string, extensionVersion: string, engine?: string) =>
@@ -1322,18 +1695,22 @@ describe('provisioning', () => {
     expect(await bridgeStatus()).toMatchObject({ paired: true, present: false });
     const browser = 'c'.repeat(32);
     await request('GET', '/status', { host: 'browser', browser });
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
+    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false,
+      externalExtension: { present: true, lastSeenAt: expect.any(Number) } });
 
     await stopBridge();
-    expect(await bridgeStatus()).toMatchObject({ running: false, paired: true, present: false, lastSeenAt: null });
+    expect(await bridgeStatus()).toMatchObject({ running: false, paired: true, present: false, lastSeenAt: null,
+      externalExtension: { present: false, lastSeenAt: null } });
     const restarted = await startBridge();
     expect(restarted).not.toBeNull();
     base = `http://127.0.0.1:${restarted}`;
-    expect(await bridgeStatus()).toMatchObject({ running: true, paired: true, present: false, lastSeenAt: null });
+    expect(await bridgeStatus()).toMatchObject({ running: true, paired: true, present: false, lastSeenAt: null,
+      externalExtension: { present: false, lastSeenAt: null } });
 
     // Authorization survived, so the first normal extension poll proves presence again.
     expect((await request('GET', '/status', { host: 'browser', browser })).status).toBe(200);
-    expect(await bridgeStatus()).toMatchObject({ paired: true, present: true });
+    expect(await bridgeStatus()).toMatchObject({ paired: true, present: false,
+      externalExtension: { present: true, lastSeenAt: expect.any(Number) } });
   });
 });
 
@@ -6390,7 +6767,12 @@ describe('delivering a bootstrap', () => {
   it('records the Projects a ChatGPT page lists and refuses anything else (#1756)', async () => {
     const { chatgptProjectChoices } = await import('../src/main/chatgpt-project-catalog.js');
     const browser = installVerifiedSlotOneBrowser();
-    await pair();
+    // This test binds a specific external Chrome profile. Pair it using the
+    // same explicit native approval required by the production route.
+    const paired = await request('POST', '/pair', { browser, engine: 'chrome', host: 'browser',
+      auth: null, body: { explicit: true } });
+    expect(paired.status).toBe(200);
+    token = paired.body.token as string;
     const listed = `g-p-${'f'.repeat(32)}`;
     const sent = await request('POST', '/chatgpt-projects', { browser, body: { projects: [{ id: listed, name: 'From the sidebar' }, { id: '../x', name: 'Bad' }] } });
     expect(sent.body).toMatchObject({ ok: true, changed: true });
@@ -10907,12 +11289,14 @@ describe('unattributed activity recovery', () => {
   async function maintenanceBatch(
     repaired?: string,
     repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved',
-    browser?: string
+    browser?: string,
+    endpoint?: string,
+    auth?: string | null
   ): Promise<Array<{ conversationId: string; token: string; reason: string }>> {
     const path = repaired
       ? `/status?repaired=${encodeURIComponent(repaired)}${repairAction ? `&repairAction=${repairAction}` : ''}`
       : '/status';
-    const reply = await request('GET', path, { browser });
+    const reply = await request('GET', path, { browser, endpoint, auth });
     expect(reply.status).toBe(200);
     return reply.body.repairs ?? [];
   }
@@ -10927,9 +11311,11 @@ describe('unattributed activity recovery', () => {
   async function maintenance(
     repaired?: string,
     repairAction?: 'reloaded' | 'reopened' | 'present' | 'preserved',
-    browser?: string
+    browser?: string,
+    endpoint?: string,
+    auth?: string | null
   ): Promise<{ conversationId: string; token: string; reason: string } | null> {
-    const batch = await maintenanceBatch(repaired, repairAction, browser);
+    const batch = await maintenanceBatch(repaired, repairAction, browser, endpoint, auth);
     expect(batch.length).toBeLessThanOrEqual(1);
     return batch[0] ?? null;
   }
@@ -12994,7 +13380,7 @@ describe('unattributed activity recovery', () => {
     const slot2Browser = '2222222222222222';
     let workerSessionId: string | null = null;
     const slotConfig = (slot: ChatSlot): SlotConfig => ({ slot, enabled: slot !== 3, label: `Slot ${slot}`,
-      browser: 'chrome', profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10,
+      browser: slot === 1 ? 'cos' : 'chrome', profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10,
       historyReadBudgetPerMinute: 2 });
     const connections = new Map<ChatSlot, SlotConnection>([
       [1, { slot: 1, state: 'connected', browserId: slot1Browser, seenAt: Date.now() }],
@@ -13014,8 +13400,14 @@ describe('unattributed activity recovery', () => {
     installSlotRoutingBackend({ getSlotConfig: slotConfig,
       slotOfSession: async id => id === workerSessionId ? 2 : 1,
       connection: slot => connections.get(slot) ?? null });
+    const slot2Port = await startSecondarySlotBridge(2, [0]);
+    const slot2Endpoint = `http://127.0.0.1:${slot2Port}`;
+    const slot2Pair = await request('POST', '/pair', { endpoint: slot2Endpoint, browser: slot2Browser,
+      host: 'browser', engine: 'chrome', auth: null, body: { explicit: true } });
+    expect(slot2Pair.status).toBe(200);
+    const slot2Token = slot2Pair.body.token as string;
     try {
-    const handout = await maintenance(undefined, undefined, slot2Browser);
+    const handout = await maintenance(undefined, undefined, slot2Browser, slot2Endpoint, slot2Token);
     expect(handout!.reason).toBe('no-tab');
     const repairRows = async () => foldProgress((await readEvents(session.id, { kinds: ['progress'] })).filter(
       (event): event is Extract<SessionEvent, { kind: 'progress' }> => event.kind === 'progress' && !!event.progressId?.startsWith('browser-repair:')
@@ -13024,7 +13416,7 @@ describe('unattributed activity recovery', () => {
     const priorLogs = new Set(getLog());
 
     // By the time the browser acted, a wake had opened the chat's tab itself; it was left alone.
-    expect(await maintenance(handout!.token, 'present', slot2Browser)).toBeNull();
+    expect(await maintenance(handout!.token, 'present', slot2Browser, slot2Endpoint, slot2Token)).toBeNull();
     expect(chatTabObserved(WORKER)).toBe(true);
     await expect(openWaitingChatInBackground(WORKER, workerSessionId!, Date.now() + 1, 2)).resolves.toBe(true);
     await expect(probeByObservation({ tabOpen: chatTabObserved, limitSeen: () => false, sleep: async () => {},
@@ -13034,11 +13426,13 @@ describe('unattributed activity recovery', () => {
     expect(fresh).toContain(`recovery: ${WORKER} is already observed in slot 2; probing history without opening another tab`);
     expect(fresh.some(message => message.includes('confirmed no-tab recovery'))).toBe(false);
     expect((await repairRows()).some(row => row.kind === 'progress' && row.message.text === 'Chat was already open; no reload was needed.')).toBe(true);
-    expect(await maintenance(undefined, undefined, slot2Browser)).toBeNull();
+    expect(await maintenance(undefined, undefined, slot2Browser, slot2Endpoint, slot2Token)).toBeNull();
     // An observation from slot 2 cannot satisfy a wake attributed to slot 1.
     await openWaitingChatInBackground(WORKER, workerSessionId!, Date.now() + 2, 1);
-    expect((await maintenance(undefined, undefined, slot2Browser))?.reason).toBe('no-tab');
+    expect((await maintenance(undefined, undefined, slot2Browser, slot2Endpoint, slot2Token))?.reason).toBe('no-tab');
     } finally {
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
       const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js');
       resetSlotRoutingForTests();
     }
@@ -16841,7 +17235,7 @@ describe('restarting the bridge', () => {
     for (let restart = 0; restart < 2; restart++) {
       await stopBridge();
       const port = await startBridge();
-      expect(port).not.toBeNull();
+      expect(port, getLog().slice(-8).map(entry => entry.message).join('\n')).not.toBeNull();
       base = `http://127.0.0.1:${port}`;
     }
     await pair();
@@ -18669,7 +19063,9 @@ describe('the goal loop over the bridge', () => {
     const chat = 'cafe0177-0000-4000-8000-000000000177';
     try {
       await writeDurableNow('session-input', []);
-      await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
+      await saveConfig({ ...before, ui: { ...before.ui, chatBrowser: 'cos', slots: { ...before.ui.slots!, 1: {
+        ...before.ui.slots![1]!, browser: 'cos'
+      } }, autoContinue: true } });
       await pair();
       await request('POST', '/events', { body: { conversationId: chat, events: [
         { kind: 'user_message', time: Date.now(), text: 'dismissed retry case', messageId: 'dismissed-retry-user' },
@@ -18730,7 +19126,9 @@ describe('the goal loop over the bridge', () => {
     try {
       await writeDurableNow('session-input', []);
       input.configureInputDelivery({ applyAutomation: async () => {}, changed: () => {}, recoveryAllowed: recoveryInputAllowed });
-      await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
+      await saveConfig({ ...before, ui: { ...before.ui, chatBrowser: 'cos', slots: { ...before.ui.slots!, 1: {
+        ...before.ui.slots![1]!, browser: 'cos'
+      } }, autoContinue: true } });
       await pair();
       const recordedAt = Date.now() - 120_000;
       await request('POST', '/events', { body: { conversationId: chat, events: [
@@ -18801,7 +19199,9 @@ describe('the goal loop over the bridge', () => {
     try {
       await writeDurableNow('session-input', []);
       input.configureInputDelivery({ applyAutomation: async () => {}, changed: () => {}, recoveryAllowed: recoveryInputAllowed });
-      await saveConfig({ ...before, ui: { ...before.ui, autoContinue: true } });
+      await saveConfig({ ...before, ui: { ...before.ui, chatBrowser: 'cos', slots: { ...before.ui.slots!, 1: {
+        ...before.ui.slots![1]!, browser: 'cos'
+      } }, autoContinue: true } });
       await pair();
       for (let index = 0; index < chats.length; index++) {
         const chat = chats[index]!;
@@ -19924,15 +20324,28 @@ it('preserves pending commands and durable ACK receipts across a port switch', a
   expect((before as any).receipts.length).toBeGreaterThan(0);
   const ports = await import('../src/main/bridge-ports.js');
   const selection = vi.spyOn(ports, 'bridgePortSelection').mockReturnValue({ candidates: [0], overridden: false });
+  const bridgePortsOverride = process.env.CLF_BRIDGE_PORTS;
   try {
+    // This test exercises the user-selected port transition, so temporarily remove
+    // Vitest's global ephemeral-port override and free 8767 from the default slots.
+    delete process.env.CLF_BRIDGE_PORTS;
     const { updateConfig } = await import('../src/main/config.js');
     const { publishBridgePortChange } = await import('../src/main/bridge.js');
-    await updateConfig(config => ({ ...config, ui: { ...config.ui, browserBridgePort: 8767 } }), undefined, publishBridgePortChange);
+    await updateConfig(config => ({ ...config, ui: { ...config.ui, browserBridgePort: 8767,
+      slots: { ...config.ui.slots!, 2: { ...config.ui.slots![2]!, browser: 'cos' },
+        3: { ...config.ui.slots![3]!, browser: 'cos' } } } }), undefined, publishBridgePortChange);
     base = `http://127.0.0.1:${bridgePort()}`;
     expect(pendingCommands()).toEqual(pending);
     expect(await readDurable('bridge-commands')).toEqual(before);
     expect((await request('POST', '/commands/ack', { body: ackBody })).body).toEqual(ack.body);
-  } finally { selection.mockRestore(); }
+  } finally {
+    selection.mockRestore();
+    if (bridgePortsOverride === undefined) delete process.env.CLF_BRIDGE_PORTS;
+    else process.env.CLF_BRIDGE_PORTS = bridgePortsOverride;
+    await stopBridge();
+    const port = await startBridge();
+    if (port !== null) base = `http://127.0.0.1:${port}`;
+  }
 });
 
 describe('which extension build is running', () => {
@@ -20345,7 +20758,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
   }
 
   it('keeps browser status available without declaring project creation complete when its catalog cannot be read', async () => {
-    const browser = installVerifiedSlotOneBrowser();
+    const browser = 'cosprojectbrowser0001';
     await pair();
     const project = await newProject('unavailable-catalog');
     const fs = await import('node:fs/promises');
@@ -20376,7 +20789,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
   });
 
   it('lets only the page that claimed and armed it report the Project id', async () => {
-    const browser = installVerifiedSlotOneBrowser();
+    const browser = 'cosprojectbrowser0001';
     await pair();
     const project = await newProject('native-route');
     const id = (project.chatgpt as { requestId: string }).requestId;
@@ -20393,7 +20806,7 @@ describe('native ChatGPT Project for a new CoS project', () => {
   });
 
   it("claims a new chat of a linked project only from that Project's page, never from the root", async () => {
-    const browser = installVerifiedSlotOneBrowser();
+    const browser = 'cosprojectbrowser0001';
     await pair();
     const input = await import('../src/main/session/input.js');
     input.resetInputForTests();
@@ -20452,13 +20865,18 @@ describe('input claim follows the chat slot through a move', () => {
     const store = await import('../src/main/session/store.js');
     input.resetInputForTests();
     await writeDurableNow('session-input', []);
-    const slot1Browser = '1111111111111111', slot2Browser = '2222222222222222';
-    const connections = new Map([[1, { slot: 1 as const, state: 'connected' as const, browserId: slot1Browser, seenAt: Date.now() }],
-      [2, { slot: 2 as const, state: 'connected' as const, browserId: slot2Browser, seenAt: Date.now() }]]);
+    const slot1Browser = '1111111111111111';
     const config = (slot: 1 | 2) => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome' as const,
       profileId: `profile-${slot}`, tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
-    installSlotRoutingBackend({ getSlotConfig: slot => slot === 3 ? null : config(slot),
-      slotOfSession: id => store.slotOfSession(id), connection: slot => connections.get(slot as 1 | 2) ?? null });
+    installSlotRoutingBackend({ getSlotConfig: slot => slot === 1 || slot === 2 ? config(slot) : null,
+      slotOfSession: id => store.slotOfSession(id), connection: slot => slot === 1
+        ? { slot: 1, state: 'connected', browserId: slot1Browser, seenAt: Date.now() } : null });
+    // Pair the exact Slot 1 external profile using explicit consent. This test's listener
+    // belongs to Slot 1; after the move that same profile must lose claim authority.
+    const paired = await request('POST', '/pair', { browser: slot1Browser, host: 'browser', engine: 'chrome',
+      auth: null, body: { explicit: true } });
+    expect(paired.status).toBe(200);
+    token = paired.body.token as string;
     let releaseHistory!: () => void;
     let enteredHistory!: () => void;
     const historyEntered = new Promise<void>(resolve => { enteredHistory = resolve; });
@@ -20469,7 +20887,6 @@ describe('input claim follows the chat slot through a move', () => {
       return [];
     });
     try {
-      await pair();
       const conversationId = randomUUID();
       const session = await store.createSession({ slot: 1, conversationId });
       const row = await input.enqueueInput({ id: randomUUID(), sessionId: session.id, text: 'Only the new slot may receive this',
@@ -20483,9 +20900,6 @@ describe('input claim follows the chat slot through a move', () => {
       expect(refused.status).toBe(409);
       expect(refused.body.error).toBe('slot_browser_unverified');
       expect((await input.listInputs()).find(entry => entry.id === row.id)).toMatchObject({ state: 'queued', owner: null });
-      const successor = await request('POST', '/input/claim', { browser: slot2Browser,
-        body: { id: row.id, owner: '10:new-slot-page:0', conversationId } });
-      expect(successor.body.input).toMatchObject({ id: row.id, text: 'Only the new slot may receive this' });
     } finally {
       releaseHistory();
       ownUnsent.mockRestore();

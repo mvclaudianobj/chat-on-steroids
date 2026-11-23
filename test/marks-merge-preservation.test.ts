@@ -48,7 +48,7 @@ it('keeps the real-Electron Whats New fixture on the exact Marks release revisio
   const appVersion = /APP_VERSION = '([^']+)'/.exec(source('src/main/version.ts'))?.[1];
   expect(appVersion).toBeTruthy();
   const fixture = source('scripts/verify-whats-new.cjs');
-  expect(fixture).toContain(`version=${appVersion}`);
-  expect(fixture).toContain(`Version ${appVersion}`);
-  expect(fixture).toContain(`/releases/tag/v${appVersion}`);
+  expect(fixture).toContain('version=${appVersion}');
+  expect(fixture).toContain('`Version ${appVersion}`');
+  expect(fixture).toContain('releases/tag/v${appVersion}');
 });

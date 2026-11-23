@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getConfig } from '../config.js';
 import { listProjects } from '../projects.js';
-import { getSession } from '../session/store.js';
+import { getSession, slotAuthorityOfSession } from '../session/store.js';
 import { getCompany } from '../company-store.js';
 import { onSessionChange } from '../session/recorder.js';
 import { RequestError } from '../control-request-error.js';
-import type { ControlApiEvent, ControlApiEvents, ControlApiSessionDetail } from '../../shared/control-api.js';
+import type { ControlApiEvent, ControlApiEvents, ControlApiSessionDetail, ControlApiSessionHistory } from '../../shared/control-api.js';
 import { currentCaller } from './call-context.js';
 import { REASONING_EFFORTS } from '../../shared/session.js';
 import { AGENT_ENGINE_IDS } from '../../shared/agent-engine.js';
@@ -20,6 +20,8 @@ const content = z.string().min(1).max(64_000);
 const messageId = z.string().uuid().refine(value => value === value.toLowerCase());
 const modelFields = { model: z.string().min(1).max(80).optional(), reasoningEffort: z.enum(REASONING_EFFORTS).optional() };
 const statusSchema = z.object({ sessionId: id }).strict();
+const historySchema = z.object({ sessionId: id, from: z.number().int().min(0).max(10_000_000).default(0),
+  limit: z.number().int().min(1).max(50).default(25) }).strict();
 const sendSchema = z.object({ id: messageId.optional(), sessionId: id, text: content, interrupt: z.boolean().optional(),
   delivery: z.enum(['queue', 'immediate']).optional() }).strict();
 const newSchema = z.object({ id: messageId.optional(), text: content, engine: z.enum(AGENT_ENGINE_IDS).optional(),
@@ -78,6 +80,22 @@ async function companyTarget(projectId: string, sessionId: string, callerId: str
   }
 }
 
+type SessionSlotAuthority = NonNullable<Awaited<ReturnType<typeof slotAuthorityOfSession>>>;
+
+/** Slot numbers are read from the durable session owner, never from model arguments or titles. */
+async function companyTargetSlot(projectId: string, sessionId: string, callerId: string | null): Promise<SessionSlotAuthority> {
+  await companyTarget(projectId, sessionId, callerId);
+  const authority = await slotAuthorityOfSession(sessionId);
+  if (!authority) throw new RequestError(404, 'session_not_found');
+  return authority;
+}
+
+async function callerSlot(sessionId: string): Promise<SessionSlotAuthority> {
+  const authority = await slotAuthorityOfSession(sessionId);
+  if (!authority) throw new RequestError(403, 'caller_unverified');
+  return authority;
+}
+
 /** Recheck before the side effect, after the HTTP API's serialized action wait. */
 async function scopedAction(body: Record<string, unknown>, sessionId?: string): Promise<ToolResult> {
   // Lazy: the control API and reads load the engine registry, which would cycle with the engines' own MCP surface.
@@ -104,9 +122,11 @@ async function detail(projectId: string, sessionId: string): Promise<ControlApiS
   return result as ControlApiSessionDetail;
 }
 
-async function events(sessionId: string, from?: number): Promise<ControlApiEvents> {
+async function events(sessionId: string, from?: number, limit?: number, kinds?: string): Promise<ControlApiEvents> {
   const result = await (await import('../control-reads.js')).serveRead(`/v1/sessions/${sessionId}/events`, new URLSearchParams({
-    ...(from === undefined ? {} : { from: String(from) }), limit: from === undefined ? '1' : '100'
+    ...(from === undefined ? {} : { from: String(from) }),
+    limit: String(limit ?? (from === undefined ? 1 : 100)),
+    ...(kinds ? { kinds } : {})
   }));
   if (!result) throw new RequestError(404, 'session_not_found');
   return result as ControlApiEvents;
@@ -219,6 +239,39 @@ export function registerChatmarksControl(reg: SurfaceRegistrar): void {
     await companyTarget(projectId, args.sessionId, currentCaller().sessionId ?? null);
     return ok(JSON.stringify({ sessionId: result.session.id, title: result.session.title,
       lastTurnOutcome: result.session.lastTurnOutcome, live: result.live ?? null }));
+  }));
+  reg.register('chatmarks_read_history', {
+    description: 'Reads one bounded page of conversation messages and turn boundaries from another chat in the Empresa project, including chats owned by a different account slot. The caller and target must both remain verified Empresa sessions. Slots are reported from durable session ownership; personal and non-Empresa chats are not accessible. This tool cannot change the target chat.',
+    inputSchema: historySchema, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, args => execute('chatmarks_read_history', async () => {
+    if ((await import('../control-api.js')).rateLimited()) throw new RequestError(429, 'rate_limited');
+    const projectId = await companyOwner();
+    const caller = currentCaller();
+    if (!caller.sessionId) throw new RequestError(403, 'caller_unverified');
+    const callerAuthority = await callerSlot(caller.sessionId);
+    const targetAuthority = await companyTargetSlot(projectId, args.sessionId, caller.sessionId);
+    const page = await events(args.sessionId, args.from, args.limit,
+      'session_start,user_message,assistant_message,turn_start,turn_end');
+
+    // A durable slot move can happen while the event page is read. Do not label or return a page
+    // under the stale account ownership that admitted the request.
+    if (await companyOwner() !== projectId) throw new RequestError(403, 'caller_unverified');
+    const currentCallerAuthority = await callerSlot(caller.sessionId);
+    const currentTargetAuthority = await companyTargetSlot(projectId, args.sessionId, caller.sessionId);
+    if (currentCallerAuthority.slot !== callerAuthority.slot || currentCallerAuthority.epoch !== callerAuthority.epoch ||
+        currentTargetAuthority.slot !== targetAuthority.slot || currentTargetAuthority.epoch !== targetAuthority.epoch) {
+      throw new RequestError(409, 'slot_authority_changed');
+    }
+    const result: ControlApiSessionHistory = {
+      sessionId: args.sessionId,
+      callerSlot: callerAuthority.slot,
+      targetSlot: targetAuthority.slot,
+      crossSlot: callerAuthority.slot !== targetAuthority.slot,
+      events: page.events,
+      total: page.total,
+      nextFrom: page.nextFrom
+    };
+    return ok(JSON.stringify(result));
   }));
   reg.register('chatmarks_wait', {
     description: 'Waits up to 60 seconds for a recorded turn-end event on another Empresa chat. The from cursor identifies the event position; a timeout returns the next cursor.',
