@@ -714,7 +714,7 @@ describe('three-slot renderer controls', () => {
     document.querySelector<HTMLButtonElement>('[data-setup-slot="2"]')!.click();
     const card = document.querySelector<HTMLElement>('[data-slot-card="2"]')!;
     expect(card.querySelector<HTMLInputElement>('[data-slot-field="enabled"]')!.checked).toBe(false);
-    expect(card.querySelectorAll('[data-slot-field]')).toHaveLength(7);
+    expect(card.querySelectorAll('[data-slot-field]')).toHaveLength(8);
     expect(card.querySelector('[role="status"]')?.textContent).toContain('Connection not verified');
     expect(api.slotsGet).toHaveBeenCalledTimes(1);
     expect(errors).toHaveLength(0);

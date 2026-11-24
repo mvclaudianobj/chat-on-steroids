@@ -6783,7 +6783,7 @@ describe('delivering a bootstrap', () => {
     const team = `g-p-${'e'.repeat(32)}`;
     expect((await request('POST', '/chatgpt-projects', { browser, body: { projects: [{ id: team, name: 'Team' }], workspace: 'team-account-0001' } })).body).toMatchObject({ ok: true, changed: true });
     expect((await chatgptProjectChoices()).map(choice => choice.id)).toEqual([team]);
-    expect((await request('POST', '/chatgpt-projects', { auth: null, body: { projects: [] } })).status).toBe(401);
+    expect((await request('POST', '/chatgpt-projects', { auth: null, body: { projects: [] } })).status).toBe(409);
   });
 
   it('puts a chat recorded inside a linked ChatGPT Project into its project before it runs commands (#1744)', async () => {
