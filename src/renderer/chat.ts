@@ -1349,7 +1349,7 @@ let listRefreshDirty = false;
 let activeDetailTimer: number | undefined;
 let activeDetailDrainTimer: number | undefined;
 let activeDetailLastAt = 0;
-let activeDetailInFlight: { sessionId: string; promise: Promise<boolean> } | null = null;
+let activeDetailInFlight: { sessionId: string; selection: number; promise: Promise<boolean> } | null = null;
 let activeDetailDirty = false;
 /** Monotonic count of pushes targeting the selected transcript; consumed pushes already satisfied
  *  by a faster incremental detail read need not re-run `loadDetail()` after `listSessions`. */
@@ -2571,7 +2571,8 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   const row = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
   selectedTabFollow?.observe(row);
-  if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
+  if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId &&
+      activeDetailInFlight.selection === selectionGeneration) {
     await activeDetailInFlight.promise;
     if (generation !== sessionsLoadGeneration || (detail === 'changed' && !visible)) return;
   }
@@ -4740,6 +4741,11 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
   const selection = selectionGeneration;
   const capturedPushSeq = activeDetailPushSeq;
   if (!prepend && newerFrom === undefined) clearActiveDetailTimers();
+  if (!navigate && !prepend && newerFrom === undefined && wanted !== null &&
+      activeDetailInFlight?.sessionId === wanted && activeDetailInFlight.selection === selection) {
+    activeDetailDirty = true;
+    return activeDetailInFlight.promise;
+  }
   const observed = wanted === null ? undefined : sessions.find(row => row.id === wanted);
   const observedCompletion = observed ? { ...observed } : undefined;
   if (wanted !== null && (historyBefore !== null || historyLoading) && detailFor === wanted && !navigate) {
@@ -4876,12 +4882,13 @@ async function loadDetail(navigate = false, olderBefore?: number, newerFrom?: nu
   let tracked: Promise<boolean>;
   tracked = runDetail().finally(() => {
     if (activeDetailInFlight?.promise === tracked) activeDetailInFlight = null;
-    if (activeDetailDirty && visible && selectedId === wanted) {
+    if (activeDetailDirty && visible && selectedId === wanted &&
+        selection === selectionGeneration && generation === detailLoadGeneration) {
       activeDetailDirty = false;
       scheduleActiveDetailRefresh(wanted);
     }
   });
-  activeDetailInFlight = { sessionId: wanted, promise: tracked };
+  activeDetailInFlight = { sessionId: wanted, selection, promise: tracked };
   return tracked;
 }
 

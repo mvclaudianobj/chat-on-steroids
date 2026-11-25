@@ -17,8 +17,10 @@ function harness(status = 200, unavailableSocket = false) {
     constructor(public url: string) { if (unavailableSocket) throw new Error('WebSocket unavailable'); sockets.push(this); }
   }
   const context = vm.createContext({ WebSocket: Socket, token: 'paired-secret', disconnected: false, port: 8765,
+    embeddedWorkerRetired: false, accessoryMode: false, requestedSlot: null,
     browserId: '0123456789abcdef0123456789abcdef',
     activeTabs,
+    forgetPort: vi.fn(),
     discover: async () => ({ port: 8765, compatible: true }), load: async () => {},
     fetchBounded: async () => ({ ok: status === 200, status, json: async () => ({}) }),
     REQUEST_TIMEOUT_MS: 15000, TIMED_OUT: 'timed_out', versionHeaders: () => ({}), maintain,

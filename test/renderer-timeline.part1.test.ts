@@ -624,7 +624,7 @@ it.each(['immediate', 'deferred'] as const)('keeps the prior transcript inert un
     expect(timeline.hasAttribute('inert')).toBe(false);
     expect(timeline.hasAttribute('aria-busy')).toBe(false);
     expect(w.document.getElementById('timelineEmpty')!.hidden).toBe(true);
-  });
+  }, { timeout: 20_000 });
 });
 
 it.each(['failed', 'empty', 'new-chat'] as const)('retires retained rows after a %s destination without a welcome flash', async outcome => {

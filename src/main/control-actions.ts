@@ -263,7 +263,12 @@ async function send(rawBody: unknown): Promise<ActionReply> {
         : new RequestError(409, 'not_delivered', 'the chat ' + body.id + ' was opened but this message was not delivered; send it again to that chat with POST /v1/inputs {"sessionId":"' + body.id + '"} and a new id');
     }
     if (projectId !== undefined && !(await getProject(projectId))) throw new RequestError(404, 'project_not_found');
-    if (held) throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');  } else {
+    // A desktop opening may already have reserved its session id before the first
+    // browser delivery. Reusing that exact empty reservation is safe and lets the
+    // caller retry the opening; any other existing session remains a conflict.
+    if (held && (held.origin?.kind !== 'desktop' || held.userMessages > 0))
+      throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');
+  } else {
     const session = await readSession(body.sessionId);
     if (!session) throw new RequestError(404, 'session_not_found');
     await controllable(body.sessionId);

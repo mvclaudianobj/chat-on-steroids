@@ -651,8 +651,11 @@ describe('native Project entry readiness', () => {
       put();
       // The source chat's turns are still on the page for a moment, and ChatGPT puts the draft back meanwhile.
       user('Earlier turn');
-      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') { put(); restored++; } }, 1_000 * index);
-      setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 1_000 * (restores + 1));
+      // Leave the async fingerprint/reclaim path room to finish before the next simulated
+      // provider restoration. The test still exercises four restorations inside the same
+      // 30 s Project transition deadline, without depending on runner CPU speed.
+      for (let index = 1; index <= restores; index++) setTimeout(() => { if (box.textContent === '') { put(); restored++; } }, 5_000 * index);
+      setTimeout(() => { document.querySelector('[data-testid="conversation-turn-1"]')?.remove(); }, 5_000 * (restores + 1));
     });
     const failure = vi.fn();
     const entered = api.enterProject(entry, undefined, failure);

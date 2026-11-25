@@ -90,7 +90,9 @@ describe('Chat Marks bridge instance', () => {
     expect(background).toContain("globalThis.__cosBrowserWorker.call('app.bridgeInstance', [])");
     expect(background).toContain("const SLOT_PORT = { 1: 8765, 2: 8766, 3: 8767 };");
     expect(background).toContain("'requestedSlot'");
-    expect(background).toContain('await chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot });');
+    expect(background).toContain('await persist();');
+    expect(background.slice(background.indexOf('async function persist()'), background.indexOf('\n}', background.indexOf('async function persist()'))))
+      .toContain('chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot, accessoryMode });');
     expect(discover).toContain('if (!globalThis.__cosBrowserWorker && requestedSlot === null) return null;');
     expect(discover).toContain('if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;');
   });

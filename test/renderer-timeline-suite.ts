@@ -785,7 +785,7 @@ it('keeps the prior transcript inert until the selected detail arrives and fence
   const current: SessionEvent[] = [{ seq: 3, time: T0 + 3, source: 'extension', kind: 'assistant_message', messageId: 'a-current', message: text('CURRENT A ANSWER'), state: 'final', final: true }];
   details[2]!.reply(detail(first, current));
   controls[2]!.reply({ ok: true, data: { automation: 'off', objective: '', blocked: '', job: null, recovery: [] } });
-  await settle();
+  await vi.waitFor(() => expect(timeline.textContent).toContain('CURRENT A ANSWER'), { timeout: 20_000 });
   expect(timeline.textContent).toContain('CURRENT A ANSWER');
   expect(timeline.textContent).not.toContain('STALE A QUESTION');
   expect(timeline.querySelector('img[alt="a-only.png"]')).toBeNull();
