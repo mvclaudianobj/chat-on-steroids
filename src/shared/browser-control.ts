@@ -1,4 +1,5 @@
 /** Tab handles name one browser incarnation, never the selected/foreground tab. */
+import type { ChatSlot } from './slots.js';
 export const BROWSER_READ_TOOLS = ['browser_tabs', 'browser_snapshot', 'browser_screenshot', 'browser_console', 'browser_network'] as const;
 export const BROWSER_WRITE_TOOLS = ['browser_navigate', 'browser_action', 'browser_evaluate'] as const;
 export const BROWSER_TOOLS = [...BROWSER_READ_TOOLS, ...BROWSER_WRITE_TOOLS] as const;
@@ -12,6 +13,8 @@ export const BROWSER_LIMITS = {
 export interface BrowserCommand {
   id: string;
   epoch: string;
+  /** Proven owning Chat Marks slot; Chrome's paired listener can be in another slot. */
+  slot: ChatSlot;
   owner: string;
   /** Exact request principals proved to belong to owner by the main-process correlation index. */
   ownerAliases?: string[];

@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "連線"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "連線至 Chat Marks"
+  },
   "popup_copied": {
     "message": "已複製"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "應用程式可連線 · 連線埠 $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome 輔助瀏覽器 · 插槽 $1 · 連接埠 8701 · 瀏覽工具"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 插槽 $1 使用中"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 閒置"
+  },
+  "popup_accessory_release": {
+    "message": "釋放 Chrome 輔助瀏覽器"
   },
   "popup_state_disconnected": {
     "message": "已中斷連線"

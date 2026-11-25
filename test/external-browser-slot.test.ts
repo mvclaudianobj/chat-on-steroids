@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const secrets = vi.hoisted(() => new Map<string, string>());
 vi.mock('../src/main/secrets.js', () => ({
@@ -11,11 +11,29 @@ vi.mock('../src/main/secrets.js', () => ({
 
 import { approveExternalBrowser, authenticatedExternalBrowserSeenAt, externalBrowserCredential,
   externalBrowserId, externalBrowserSlotBinding, noteExternalBrowserSeen, revokeExternalBrowser } from '../src/main/external-browser-slot.js';
+import { browserCarriesChatsInSlot, browserServesToolsInSlot, installSlotRoutingBackend,
+  resetSlotRoutingForTests } from '../src/main/slot-routing.js';
 
 beforeEach(async () => {
   secrets.clear();
   await revokeExternalBrowser(2);
   await revokeExternalBrowser(3);
+});
+afterEach(() => resetSlotRoutingForTests());
+
+it('keeps a paired Chrome accessory out of chat ownership and within its authorized slot for tools', async () => {
+  const browserId = 'chromeaccessory0000001';
+  installSlotRoutingBackend({
+    getSlotConfig: slot => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'cos', externalBrowserEnabled: true,
+      tabsToKeepOpen: null, closeIdleTabsMinutes: 30, historyReadBudgetPerMinute: 3 }),
+    slotOfSession: async () => 2,
+    connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null })
+  });
+  await approveExternalBrowser(2, browserId);
+  noteExternalBrowserSeen(2, browserId);
+  expect(browserCarriesChatsInSlot(2, browserId)).toBe(false);
+  expect(browserServesToolsInSlot(2, browserId)).toBe(true);
+  expect(browserServesToolsInSlot(1, browserId)).toBe(false);
 });
 
 it('serializes cross-slot approval so one external profile cannot be assigned twice concurrently', async () => {

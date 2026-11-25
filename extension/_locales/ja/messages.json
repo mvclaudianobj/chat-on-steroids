@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "接続"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Chat Marks に接続"
+  },
   "popup_copied": {
     "message": "コピーしました"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "アプリに接続済み · ポート $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome アクセサリ · スロット $1 · ポート 8701 · ナビゲーションツール"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome アクセサリ · ポート 8701 · スロット $1 が使用中"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome アクセサリ · ポート 8701 · 空き"
+  },
+  "popup_accessory_release": {
+    "message": "Chrome アクセサリを解放"
   },
   "popup_state_disconnected": {
     "message": "切断済み"

@@ -19,11 +19,11 @@ const claimProofs = new Map<ChatSlot, string>();
 /** A same-browser rebind may overlap HTTP already sent with the prior native worker. */
 const previousClaimProofs = new Map<ChatSlot, { browserId: string; proof: string; expiresAt: number }>();
 const CLAIM_PROOF_GRACE_MS = 2_000;
-/** Only a native rebind within the same living partition can carry old browser custody forward. */
+/** Only native worker IPC from this living partition can carry browser custody forward. */
 const superseded = new Map<ChatSlot, Set<string>>();
 const VALID_BROWSER_ID = /^[a-z0-9]{16,64}$/;
 
-export type EmbeddedSlotBindingMode = 'bind' | 'rebind';
+export type EmbeddedSlotBindingMode = 'bind' | 'rebind' | 'revalidate';
 export type EmbeddedSlotBindingRefusalReason =
   | 'host-not-running'
   | 'browser-id-missing'
@@ -87,6 +87,19 @@ export function rebindEmbeddedSlotBrowser(slot: ChatSlot, browserId: string | nu
   bindingIds.set(slot, randomUUID());
   claimProofs.set(slot, randomBytes(32).toString('base64url'));
   identities.set(slot, browserId);
+  return true;
+}
+
+/** Reissues a worker's HTTP claim after its service-worker incarnation restarts,
+ * while preserving the browser identity witnessed by this Electron partition.
+ * The retired worker's claim is revoked; exact MCP requests remain bound to the
+ * same native browser/slot epoch. */
+export function revalidateEmbeddedSlotBrowser(slot: ChatSlot, browserId: string | null,
+  hostRunning: boolean): boolean {
+  if (!browserId || embeddedSlotBindingRefusalReason(slot, browserId, hostRunning, 'bind') ||
+      identities.get(slot) !== browserId || !bindingIds.get(slot) || !epochs.get(slot)) return false;
+  previousClaimProofs.delete(slot);
+  claimProofs.set(slot, randomBytes(32).toString('base64url'));
   return true;
 }
 

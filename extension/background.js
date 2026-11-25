@@ -27,6 +27,17 @@ import { createActiveTabs } from './active-tabs.js';
 import './i18n.js';
 
 const activeTabs = globalThis.chrome?.debugger ? createActiveTabs(chrome) : null;
+let embeddedWorkerRetired = false;
+if (globalThis.__cosBrowserWorker && typeof globalThis.__cosBrowserWorker.subscribe === 'function') {
+  globalThis.__cosBrowserWorker.subscribe((name) => {
+    if (name !== 'cos.workerReplaced' || embeddedWorkerRetired) return;
+    embeddedWorkerRetired = true;
+    closeWakeSocket();
+    try { void chrome.alarms?.clearAll?.(); } catch { /* the worker is closing */ }
+    if (browserController) void browserController.then(controller => controller?.revoke()).catch(() => undefined);
+    try { globalThis.close?.(); } catch { /* Chromium will collect this idle worker */ }
+  });
+}
 
 // The app's Auto order (src/shared/browser-bridge.ts): the primary range, then two fallback ranges
 // for when Windows reserves 8765-8769 (#1314). Refused local ports fail at once, so scanning is cheap.
@@ -101,6 +112,7 @@ let retryAlarmScheduled = false;
 let port = null;
 let token = null;
 let requestedSlot = null;
+let accessoryMode = false;
 let loaded = false;
 /**
  * The one `load()` in flight, shared by everything that has to wait for it.
@@ -369,6 +381,7 @@ async function rememberConnectorNames(value) {
 }
 
 function load() {
+  if (embeddedWorkerRetired) return Promise.reject(new Error('Stale embedded extension worker generation.'));
   if (loaded) return Promise.resolve();
   if (!loading) {
     loading = loadOnce().finally(() => {
@@ -382,8 +395,9 @@ function load() {
 }
 
 async function loadOnce() {
-  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'requestedSlot', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
+  const stored = await chrome.storage.local.get(['port', 'token', 'appInstance', 'disconnected', 'requestedSlot', 'accessoryMode', 'deferredRevivals', 'commandAckOutbox', 'automaticCloseOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerArchivePending']);
   port = typeof stored.port === 'number' ? stored.port : null;
+  accessoryMode = stored.accessoryMode === true;
   // An omitted slot is the legacy/default account, Slot 1. Malformed saved
   // values stay unselected; a bad identity must not silently route to another slot.
   const savedSlot = stored.requestedSlot;
@@ -535,7 +549,7 @@ async function loadOnce() {
 }
 
 async function persist() {
-  await chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot });
+  await chrome.storage.local.set({ port, token, appInstance, disconnected, requestedSlot, accessoryMode });
 }
 
 let liveWriteQueue = Promise.resolve();
@@ -1207,6 +1221,7 @@ function retryWanted() {
   // prime sat unopened for good because nothing here thought it had a reason to ask.
   return (
     token !== null ||
+    accessoryMode ||
     // An unpaired worker has no other reason to wake up and ask. After a fresh Load unpacked
     // (new extension id, empty storage) it used to sit idle until someone opened the popup (#568).
     !disconnected ||
@@ -1223,6 +1238,7 @@ function retryWanted() {
 }
 
 function scheduleRetry() {
+  if (embeddedWorkerRetired) return;
   if (!retryWanted()) return;
   if (retryAlarmScheduled) return;
   try {
@@ -1267,7 +1283,9 @@ async function hello(candidate) {
         const refusal = await response.json().catch(() => null);
         if (refusal?.error === 'external_browser_not_configured_for_slot') {
           pairingError = { error: 'external_browser_not_enabled' };
-          return { externalBrowserNotEnabled: true };
+          return { externalBrowserNotEnabled: true,
+            externalBrowserSlot: refusal.externalBrowserSlot,
+            externalBrowserPort: refusal.externalBrowserPort };
         }
       }
       return null;
@@ -1288,6 +1306,17 @@ async function helloForDiscovery(candidate) {
   if (!await refreshNativeSlotBinding() || nativeSlotNumber !== slot || nativeBridgePort !== candidate) return null;
   body = await hello(candidate);
   return body?.slotProofRefusal ? null : body;
+}
+
+async function followUniqueExternalSlot(body, anyInstance, followedSlotRedirect) {
+  if (followedSlotRedirect || requestedSlot !== 1 ||
+      (body?.externalBrowserSlot !== 2 && body?.externalBrowserSlot !== 3) ||
+      !Number.isInteger(body.externalBrowserPort) || body.externalBrowserPort <= 0) return null;
+  requestedSlot = body.externalBrowserSlot;
+  port = body.externalBrowserPort; token = null; portCheckedAt = 0; portCompatible = null;
+  disconnected = false; pairingError = null; connectionEpoch++;
+  await persist();
+  return discoverNow(true, anyInstance, true);
 }
 
 /**
@@ -1340,8 +1369,10 @@ function versionHeaders() {
   return {
     'x-extension-version': version,
     'x-extension-protocol': String(BRIDGE_PROTOCOL),
+    ...(requestedSlot !== null ? { 'x-extension-slot': String(requestedSlot) } : {}),
     ...(workerStampValue ? { 'x-extension-build': workerStampValue } : {}),
     ...(browserId ? { 'x-extension-browser': browserId } : {}),
+    ...(accessoryMode ? { 'x-extension-accessory': 'true' } : {}),
     ...(globalThis.__cosBrowserWorker && nativeSlotProof ? { 'x-extension-slot-proof': nativeSlotProof } : {}),
     // The app tells the person's own browser apart from the CoS browser's copy of this extension.
     'x-extension-host': globalThis.__cosBrowserWorker ? 'cos' : 'browser',
@@ -1435,10 +1466,17 @@ function noteInstance(reported) {
 
 function acceptPort(candidate, body) {
   port = candidate;
+  accessoryMode = body?.accessory === true;
   portCheckedAt = Date.now();
   portCompatible = body.compatible !== false && body.bridge === BRIDGE_PROTOCOL;
   appVersion = typeof body.version === 'string' ? body.version : null;
   appProtocol = Number.isFinite(Number(body.bridge)) ? Number(body.bridge) : null;
+  if (body?.accessory === true && token && !disconnected) {
+    // A heartbeat after MV3 suspension is also a custody repair point. Reattach the
+    // wake channel and ask for durable browser-control work immediately.
+    try { connectWakeSocket(); } catch { /* the alarm retries */ }
+    void pumpBrowserControl().catch(() => undefined);
+  }
   return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol,
     instance: cleanInstance(body.instance) };
 }
@@ -1447,11 +1485,12 @@ function acceptPort(candidate, body) {
  * `anyInstance` is the popup's explicit Connect: the paired instance still wins when it answers,
  * otherwise the first app found does, and its `/pair` records the new instance.
  */
-async function discoverNow(force, anyInstance = false) {
+async function discoverNow(force, anyInstance = false, followedSlotRedirect = false) {
+  if (embeddedWorkerRetired) return null;
   await load();
   if (!globalThis.__cosBrowserWorker && requestedSlot === null) return null;
   const fixedPort = !globalThis.__cosBrowserWorker ? SLOT_PORT[requestedSlot] : null;
-  if (fixedPort && port !== null && port !== fixedPort) {
+  if (fixedPort && port !== null && port !== fixedPort && !(port === 8701 && accessoryMode)) {
     port = null; token = null; portCheckedAt = 0; portCompatible = null;
   }
   const wanted = await wantedInstance();
@@ -1469,8 +1508,18 @@ async function discoverNow(force, anyInstance = false) {
     if (Date.now() - portCheckedAt < PORT_TRUST_MS) return { port, paired: token !== null, compatible: portCompatible !== false, version: appVersion, bridge: appProtocol, instance: appInstance };
     attemptedCandidates.add(port);
     const body = await helloForDiscovery(port);
-    if (body?.externalBrowserNotEnabled) return null;
+    if (body?.externalBrowserNotEnabled) {
+      return await followUniqueExternalSlot(body, anyInstance, followedSlotRedirect);
+    }
     if (body && matches(body)) {
+      if (body.accessory === true && body.accessoryPort === 8701 && port !== 8701) {
+        const accessory = await helloForDiscovery(8701);
+        if (accessory?.accessory === true && accessory.slot === requestedSlot && matches(accessory)) {
+          const found = acceptPort(8701, accessory);
+          if (noteInstance(found.instance)) await persist();
+          return found;
+        }
+      }
       if (body.disconnected === true) await latchAppDisconnect();
       const found = acceptPort(port, body);
       if (noteInstance(found.instance)) await persist();
@@ -1486,13 +1535,24 @@ async function discoverNow(force, anyInstance = false) {
     if (attemptedCandidates.has(candidate)) continue;
     attemptedCandidates.add(candidate);
     const body = await helloForDiscovery(candidate);
-    if (body?.externalBrowserNotEnabled) return null;
+    if (body?.externalBrowserNotEnabled) {
+      return await followUniqueExternalSlot(body, anyInstance, followedSlotRedirect);
+    }
     if (!body) continue;
     if (!globalThis.__cosBrowserWorker && body.slot !== requestedSlot) continue;
     // Another app instance (an installed app beside `npm run dev`): not ours, keep looking.
     if (!matches(body)) {
       if (fallbackAllowed && !fallback) fallback = { candidate, body };
       continue;
+    }
+    if (body.accessory === true && body.accessoryPort === 8701 && candidate !== 8701) {
+      const accessory = await helloForDiscovery(8701);
+      if (accessory?.accessory === true && accessory.slot === requestedSlot && matches(accessory)) {
+        const found = acceptPort(8701, accessory);
+        noteInstance(found.instance);
+        await persist();
+        return found;
+      }
     }
     if (body.disconnected === true) await latchAppDisconnect();
     const found = acceptPort(candidate, body);
@@ -1542,7 +1602,8 @@ async function latchAppDisconnect() {
 }
 
 /** One authenticated request. Returns { ok, status, data } and never throws. */
-async function call(path, init = {}, retried = false) {
+async function call(path, init = {}, retried = false, proofRetried = false) {
+  if (embeddedWorkerRetired) return null;
   await load();
   const found = await discover();
   if (!found) return { ok: false, status: 0, error: 'app_not_found' };
@@ -1569,12 +1630,23 @@ async function call(path, init = {}, retried = false) {
         headers: {
           ...(init.body ? { 'content-type': 'application/json' } : {}),
           ...versionHeaders(),
+          ...(requestedSlot !== null ? { 'x-extension-slot': String(requestedSlot) } : {}),
           authorization: `Bearer ${token}`
         }
       },
       timeoutMs
     );
     const data = await response.json().catch(() => ({}));
+    // A newer COS worker may have rebound the embedded browser while this worker
+    // still holds the prior slot proof. A 403 is an explicit pre-dispatch refusal,
+    // so refresh custody and retry this exact request once; never replay a request
+    // that the app may already have accepted.
+    if (response.status === 403 && data?.error === 'slot_port_proof_mismatch' &&
+        globalThis.__cosBrowserWorker && !proofRetried) {
+      const slot = nativeSlotNumber, bridgePort = nativeBridgePort;
+      if (await refreshNativeSlotBinding() && nativeSlotNumber === slot && nativeBridgePort === bridgePort)
+        return call(path, init, retried, true);
+    }
     if (response.status === 401) {
       if (data && data.error === 'browser_disconnected') {
         await latchAppDisconnect();
@@ -3375,7 +3447,7 @@ function getBrowserController() {
     (tabId, url, caller) => {
       const conversation = conversationFromUrl(url);
       return activeTabs?.owns(tabId) || Boolean(conversation && (conversation === caller || discardProtectedTabs[String(tabId)]));
-    }));
+    }, globalThis.__cosBrowserWorker ? 'cos' : 'chrome-accessory'));
   return browserController;
 }
 function pumpBrowserControl() { return getBrowserController().then(controller => controller?.pump()); }
@@ -3529,9 +3601,11 @@ async function notifyActivityTabs(conversationId) {
   for (const id of tabIds) queueActivityWakeTab(id, target);
 }
 function connectWakeSocket() {
+  if (embeddedWorkerRetired) return;
   if (!token || disconnected || !port || typeof WebSocket === 'undefined') return;
   // Which copy this is, never a credential: the token goes in the first message, below.
-  const url = `ws://127.0.0.1:${port}/wake?host=${globalThis.__cosBrowserWorker ? 'cos' : 'browser'}${!globalThis.__cosBrowserWorker && browserId ? `&browser=${encodeURIComponent(browserId)}` : ''}`;
+  const wakeHost = accessoryMode ? 'accessory' : globalThis.__cosBrowserWorker ? 'cos' : 'browser';
+  const url = `ws://127.0.0.1:${port}/wake?host=${wakeHost}${!globalThis.__cosBrowserWorker && browserId ? `&browser=${encodeURIComponent(browserId)}` : ''}${accessoryMode && requestedSlot !== null ? `&accessory=1&slot=${requestedSlot}` : ''}`;
   if (wakeSocket?.url === url && wakeSocket.readyState <= 1) return;
   closeWakeSocket();
   const connection = new WebSocket(url);
@@ -3545,6 +3619,7 @@ function connectWakeSocket() {
     if (wakeSocket !== connection) return;
     if (event.data === 'ping') connection.send('pong');
     else if (event.data === 'browser-control') void pumpBrowserControl().catch(() => undefined);
+    else if (accessoryMode) return;
     else if (event.data === 'wake') {
       void pumpBrowserControl().catch(() => undefined);
       void maintain(true).catch(() => undefined);
@@ -3563,10 +3638,11 @@ function connectWakeSocket() {
     if (wakeSocket === connection) {
       wakeSocket = null;
       resetActivityWakeLimiter();
-      void activeTabs?.revoke().catch(() => undefined);
+      if (!accessoryMode) void activeTabs?.revoke().catch(() => undefined);
+      if (accessoryMode && token && !disconnected) scheduleRetry();
     }
   };
-  // Existing startup/maintenance reconnects after app/browser restart. No retry timer.
+  // Startup, the paired heartbeat and the maintenance alarm reconnect this wake-only socket.
 }
 async function applyRequestedBrowserPreferences(request) {
   if (!request || !/^[a-f0-9-]{36}$/i.test(request.nonce) || !Number.isFinite(request.expiresAt) ||
@@ -4387,12 +4463,70 @@ async function reloadForExtensionUpdate(offer, liveOpenings, liveCommands, liveS
   }
 }
 
+async function checkWebChatTitle(request) {
+  const id = request?.id;
+  const conversationId = cleanConversationId(request?.conversationId);
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || !conversationId) return;
+  const intent = connectionEpoch;
+  let title = null;
+  let reason = 'no-matching-tab';
+  try {
+    const matchingTabs = async () => (await chrome.tabs.query({ url: CHATGPT_TAB_URLS })).filter(tab =>
+      Number.isInteger(tab.id) && !tab.incognito && conversationFromUrl(tab.url) === conversationId);
+    const ready = tab => tab && !tab.pendingUrl && !tab.discarded && !tab.frozen && tab.status === 'complete';
+    const tabs = await matchingTabs();
+    const [tab] = tabs;
+    if (tabs.length > 1) {
+      reason = 'multiple-matching-tabs';
+    } else if (tab && !ready(tab)) {
+      reason = 'tab-unavailable';
+    } else if (tab) {
+      const documentId = tabDocuments[String(tab.id)];
+      const source = { tab: tab.id, documentId, navigationEpoch: tabEpochs[String(tab.id)] };
+      reason = 'document-unregistered';
+      if (ownsDocument(source)) {
+        const answer = await tabReply(tab.id, { type: 'clf-check-web-chat-title', conversationId }, { documentId }, 3000);
+        const currentTabs = await matchingTabs();
+        const [current] = currentTabs;
+        reason = 'document-changed';
+        if (currentTabs.length === 1 && ready(current) && current.id === tab.id && current.url === tab.url &&
+            ownsDocument(source)) {
+          reason = answer ? 'title-unconfirmed' : 'page-unresponsive';
+          if (typeof answer?.title === 'string' && answer.title.length <= 200) title = answer.title.trim() || null;
+        }
+      }
+    }
+  } catch { reason = 'browser-error'; }
+  if (intent !== connectionEpoch || !token || disconnected) return;
+  await call('/browser/web-chat-title', { method: 'POST', body: JSON.stringify({ id, conversationId, title, ...(title === null ? { reason } : {}) }) });
+}
+
 async function maintainOnce() {
+  if (embeddedWorkerRetired) return;
   // The app decides whether there is recovery work; a worker holding no tabs is not a worker
   // with nothing to do, it is the one that has to open the chat the app is owed.
   if (token === null) {
     await renderingLeases(() => activeTabs?.revoke());
     if (!(await ensurePaired().catch(() => false)) || token === null) return;
+  }
+  if (accessoryMode) {
+    const reply = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations: [] }) });
+    if (reply.ok && reply.data?.accessory === true) {
+      followAppearance(reply.data.appearance);
+      connectWakeSocket();
+      // The accessory owns browser-tool transport even though it never owns chat
+      // custody. Keep its RPC poll alive from the same maintenance pass as status.
+      void pumpBrowserControl().catch(() => undefined);
+      return;
+    }
+    // A temporary status failure cannot turn a tools-only Chrome profile into a
+    // chat-custody browser. Leave accessory mode latched and retry on the alarm.
+    if (!reply.ok || !reply.data) {
+      try { connectWakeSocket(); } catch { /* the next alarm retries */ }
+      void pumpBrowserControl().catch(() => undefined);
+      return;
+    }
+    if (reply.data.accessory !== true) accessoryMode = false;
   }
   await drainAutomaticTabCloses().catch(() => undefined);
   const intent = connectionEpoch;
@@ -4429,6 +4563,12 @@ async function maintainOnce() {
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (!reply.ok || !reply.data) { await renderingLeases(() => activeTabs?.revoke()); return; }
+  if (reply.data.accessory === true) {
+    accessoryMode = true;
+    followAppearance(reply.data.appearance);
+    return;
+  }
+  accessoryMode = false;
   void runJarvisPlaybackRequests(reply.data.jarvisPlaybackRequests, observedTabs).catch(() => undefined);
   await rememberBackgroundPlacement(reply.data.backgroundPlacement);
   const liveChats = new Set(Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : []);
@@ -4442,6 +4582,7 @@ async function maintainOnce() {
   void revealApprovalChats(reply.data.approvalReveals).catch(() => undefined);
   void followChat(reply.data.follow).catch(() => undefined);
   void runImageExports(reply.data.imageExports).catch(() => undefined);
+  if (reply.data.webChatTitleCheck) void checkWebChatTitle(reply.data.webChatTitleCheck).catch(() => undefined);
   // Only the app's own list of open messages may call a marked page left over; an older app sends none.
   if (Array.isArray(reply.data.inputOpeningIds)) void closeLeftoverOpenings(observedTabs, liveOpenings,
     new Set((Array.isArray(reply.data.inputs) ? reply.data.inputs : []).map(input => input?.id)),
@@ -4818,6 +4959,10 @@ async function performBrowserRepairs(repairs, policy) {
           await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=present`);
           continue;
         }
+      }
+      if (target && [target.pendingUrl, target.url].some(url => /[?&]temporary-chat=true(?:[&#]|$)/.test(url || ''))) {
+        await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved&preservedFor=temporary-chat`);
+        continue;
       }
       if (target) await chrome.tabs.reload(target.id);
       else {
@@ -5291,6 +5436,7 @@ const HANDLERS = {
       closeWakeSocket();
       requestedSlot = slot;
       port = null; token = null; portCheckedAt = 0; portCompatible = null;
+      accessoryMode = false;
       disconnected = false; pairingError = null; connectionEpoch++;
       await persist();
     }
@@ -5574,7 +5720,21 @@ const HANDLERS = {
     // Not after a deliberate disconnect: opening the popup to check is not a request to
     // undo the thing the popup was opened to check.
     if (found && !token && !disconnected && globalThis.__cosBrowserWorker) await provision();
-    if (found && token) {
+    let accessoryLease = null;
+    let accessoryPollRequested = false;
+    if (found && token && accessoryMode && !disconnected) {
+      const accessoryStatus = await call('/status', { method: 'POST', body: JSON.stringify({ openConversations: [] }) });
+      if (accessoryStatus.ok && accessoryStatus.data?.accessory === true) {
+        accessoryLease = accessoryStatus.data.accessoryLease ?? null;
+        accessoryPollRequested = accessoryStatus.data.accessoryPollRequested === true;
+        followAppearance(accessoryStatus.data.appearance);
+        if (accessoryPollRequested || accessoryStatus.data.accessoryWakeConnected !== true) {
+          try { connectWakeSocket(); } catch { /* the maintenance alarm retries */ }
+          void pumpBrowserControl().catch(() => undefined);
+        }
+      }
+    }
+    if (found && token && !accessoryMode) {
       void drainCommandAcks()
         .then(() => drain())
         .then(() => drainCloses())
@@ -5582,7 +5742,7 @@ const HANDLERS = {
     }
     // This read runs only while a person has the popup open, never in maintenance. The app owns
     // the expiring offer, so suspension/restart cannot restore an old transfer grant.
-    const signIn = found && token && !disconnected && !globalThis.__cosBrowserWorker
+    const signIn = found && token && !disconnected && !globalThis.__cosBrowserWorker && !accessoryMode
       ? await call('/cos-browser/sign-in') : null;
     // The transfer button is for a finished login only: the active tab must be ChatGPT, and
     // ChatGPT itself must confirm an account there. An offer alone does not show it.
@@ -5611,6 +5771,9 @@ const HANDLERS = {
       extensionProtocol: BRIDGE_PROTOCOL,
       embedded: Boolean(globalThis.__cosBrowserWorker),
       selectedSlot: globalThis.__cosBrowserWorker ? nativeSlotNumber : requestedSlot,
+      accessory: accessoryMode,
+      accessoryLease,
+      accessoryPollRequested,
       signInOffer: ready ? offer : null,
       ...(pairingError ? { pairError: pairingError } : {})
     };
@@ -5629,6 +5792,14 @@ const HANDLERS = {
         .catch(() => undefined);
     }
     return result;
+  },
+  async releaseAccessoryLease(_message, sender) {
+    if (sender?.id !== chrome.runtime.id || sender?.tab || sender?.url !== chrome.runtime.getURL('popup.html'))
+      return { ok: false, error: 'unauthorised_sender' };
+    await load();
+    if (!accessoryMode || !token || disconnected || !browserId) return { ok: false, error: 'accessory_not_connected' };
+    const result = await call('/browser-control', { method: 'POST', body: JSON.stringify({ action: 'release-lease', browserId }) });
+    return result.ok ? { ok: true, accessoryLease: result.data?.accessoryLease ?? null } : { ok: false, error: result.data?.error || result.error || 'release_failed' };
   },
   async unpair() {
     await load();
@@ -6473,6 +6644,7 @@ function publishCompanionDiagnostics(changed = false) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (embeddedWorkerRetired) { sendResponse({ ok: false, error: 'worker_replaced' }); return false; }
   const handler = message && typeof message.type === 'string' ? HANDLERS[message.type] : null;
   if (!handler) {
     sendResponse({ ok: false, error: 'unknown_message' });
@@ -7446,6 +7618,7 @@ function drainWorkerArchive() {
 
 if (chrome.alarms && chrome.alarms.onAlarm && typeof chrome.alarms.onAlarm.addListener === 'function') {
   chrome.alarms.onAlarm.addListener((alarm) => {
+    if (embeddedWorkerRetired) return;
     if (!alarm || alarm.name !== RETRY_ALARM) return;
     // Independent of the command passes below: a failure in either never holds up the other.
     void drainWorkerArchive().catch(() => undefined);

@@ -11,9 +11,11 @@ async function fixture(owner = 'A', protectedPage = true) {
   const chrome = {
     storage:{session:{get:vi.fn(async()=>({cosBrowserControl:saved})),set:vi.fn(async(_value:unknown)=>{})}},
     permissions:{contains:vi.fn(async()=>true)},
-    tabs:{get:vi.fn(async()=>({id:17,url:'https://fixture.invalid/'})),remove:vi.fn(async()=>{})},
+    tabs:{get:vi.fn(async()=>({id:17,url:'https://fixture.invalid/',windowId:3})),query:vi.fn(async(_query?:Record<string,unknown>):Promise<Array<{id:number;windowId:number}>>=>[]),
+      update:vi.fn(async()=>({})),remove:vi.fn(async()=>{})},
+    windows:{update:vi.fn(async()=>({}))},
     scripting:{executeScript:vi.fn(async(_args:unknown)=>[{frameId:0,documentId:String(randomUUID()),result:{text:'Visible update',refs:[],elements:0}}])},
-    debugger:{attach:vi.fn(async()=>{}),detach:vi.fn(async()=>{}),sendCommand:vi.fn(async()=>({}))}
+    debugger:{attach:vi.fn(async()=>{}),detach:vi.fn(async()=>{}),sendCommand:vi.fn(async(_target:unknown,_method:string):Promise<Record<string,unknown>>=>({}))}
   };
   const create = runInNewContext(`${source};createBrowserControl`, {browserPage:()=>{},crypto:{randomUUID},navigator:{userAgent:'Chrome'},setTimeout,clearTimeout,TextEncoder,URL});
   const transport = vi.fn(async()=>({ok:true,data:{allowed:true,epoch:'epoch',policy:{read:true,write:true},requests:[]}}));
@@ -124,5 +126,35 @@ describe('browser extension release custody',()=>{
     await expect(control.execute(command('release','B'))).rejects.toThrow(/TAB_OWNED/);
     expect(chrome.debugger.detach).not.toHaveBeenCalled();
     expect(await control.execute(command('release'))).toMatchObject({value:{released:true}});
+  });
+
+  it('captures a background tab after bringing its exact page forward and restores the prior focus',async()=>{
+    const {chrome,control,command}=await fixture();
+    chrome.tabs.query.mockResolvedValueOnce([{id:44,windowId:8}]).mockResolvedValueOnce([{id:17,windowId:3}]);
+    chrome.debugger.sendCommand.mockImplementation(async(_target:unknown,method:string)=>{
+      if(method==='Page.getLayoutMetrics') return {cssVisualViewport:{pageX:0,pageY:0,clientWidth:800,clientHeight:600},cssContentSize:{x:0,y:0,width:800,height:600}};
+      if(method==='Page.captureScreenshot') return {data:'AA=='};
+      return {};
+    });
+    const result=await control.execute({...command('list'),tool:'browser_screenshot',args:{tabId:17}});
+    expect(result).toMatchObject({value:{width:800,height:600},image:{mimeType:'image/jpeg',data:'AA=='}});
+    expect(chrome.debugger.sendCommand.mock.calls.slice(-3).map(([,method])=>method)).toEqual([
+      'Page.bringToFront','Page.getLayoutMetrics','Page.captureScreenshot'
+    ]);
+    expect(chrome.tabs.update).toHaveBeenCalledExactlyOnceWith(44,{active:true});
+    expect(chrome.windows.update).toHaveBeenCalledExactlyOnceWith(8,{focused:true});
+  });
+
+  it('does not steal focus back if the user selects another tab during capture',async()=>{
+    const {chrome,control,command}=await fixture();
+    chrome.tabs.query.mockResolvedValueOnce([{id:44,windowId:8}]).mockResolvedValueOnce([{id:55,windowId:9}]);
+    chrome.debugger.sendCommand.mockImplementation(async(_target:unknown,method:string)=>{
+      if(method==='Page.getLayoutMetrics') return {cssVisualViewport:{pageX:0,pageY:0,clientWidth:800,clientHeight:600},cssContentSize:{x:0,y:0,width:800,height:600}};
+      if(method==='Page.captureScreenshot') return {data:'AA=='};
+      return {};
+    });
+    await control.execute({...command('list'),tool:'browser_screenshot',args:{tabId:17}});
+    expect(chrome.tabs.update).not.toHaveBeenCalled();
+    expect(chrome.windows.update).not.toHaveBeenCalled();
   });
 });

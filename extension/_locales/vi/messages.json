@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "Kết nối"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Kết nối với Chat Marks"
+  },
   "popup_copied": {
     "message": "đã sao chép"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Có thể kết nối ứng dụng · Cổng $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome phụ trợ · Slot $1 · cổng 8701 · công cụ điều hướng"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome phụ trợ · cổng 8701 · Slot $1 đang sử dụng"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome phụ trợ · cổng 8701 · đang rảnh"
+  },
+  "popup_accessory_release": {
+    "message": "Giải phóng Chrome phụ trợ"
   },
   "popup_state_disconnected": {
     "message": "Đã ngắt kết nối"

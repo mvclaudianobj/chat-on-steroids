@@ -126,7 +126,7 @@ it('does not let the old same-version worker renew its proof while Electron repl
   expect(warn).not.toHaveBeenCalled();
 });
 
-it('marks an earlier extension service-worker generation as stale when a successor attaches', async () => {
+it('keeps the old worker linked without authority until the successor binds, then retires it', async () => {
   const oldWorker = worker(), newerWorker = worker();
   const channel = link(registry({ 8: oldWorker, 9: newerWorker }).value,
     vi.fn(async (_name: string, _args: unknown, origin: { isCurrent(): boolean }) => origin.isCurrent()));
@@ -134,11 +134,23 @@ it('marks an earlier extension service-worker generation as stale when a success
     ({ type: 'service-worker', serviceWorker: w.value, versionId, session: SESSION });
   channel.link.statusChanged(8, 'running');
   channel.link.authorize(8);
+  expect(oldWorker.tasks).toHaveLength(1);
   expect(await oldWorker.handlers.get(API_CHANNEL)!(event(oldWorker, 8), 'app.slotBinding', ['a'.repeat(32)])).toBe(true);
   channel.link.statusChanged(9, 'running');
-  channel.link.authorize(9);
-  expect(await oldWorker.handlers.get(API_CHANNEL)!(event(oldWorker, 8), 'app.slotBinding', ['a'.repeat(32)])).toBe(false);
+  // The new lifecycle event revokes v8 immediately, but v9 has not proved its native slot bind.
+  // Keep v8 available until that bind succeeds; it cannot execute calls during this interval.
+  expect(oldWorker.tasks[0]!.ended).toBe(false);
+  expect(oldWorker.handlers.has(API_CHANNEL)).toBe(true);
+  expect(await oldWorker.handlers.get(API_CHANNEL)!(event(oldWorker, 8), 'tabs.query', [])).toBe(false);
+  expect(oldWorker.sent).not.toContainEqual(['cos.workerReplaced', [9]]);
+  expect(newerWorker.tasks).toHaveLength(1);
   expect(await newerWorker.handlers.get(API_CHANNEL)!(event(newerWorker, 9), 'app.slotBinding', ['b'.repeat(32)])).toBe(true);
+  // CosBrowser.authorize() is called only after app.slotBinding issues a native proof.
+  channel.link.authorize(9);
+  expect(oldWorker.tasks[0]!.ended).toBe(true);
+  expect(oldWorker.sent).toContainEqual(['cos.workerReplaced', [9]]);
+  expect(oldWorker.handlers.has(API_CHANNEL)).toBe(false);
+  expect(newerWorker.tasks[0]!.ended).toBe(false);
   expect(await newerWorker.handlers.get(API_CHANNEL)!({}, 'app.slotBinding', ['b'.repeat(32)])).toBe(false);
   expect(await newerWorker.handlers.get(API_CHANNEL)!({ ...event(newerWorker, 9), session: {} }, 'app.slotBinding', ['b'.repeat(32)])).toBe(false);
   expect(await newerWorker.handlers.get(API_CHANNEL)!({ ...event(newerWorker, 9), serviceWorker: oldWorker.value }, 'app.slotBinding', ['b'.repeat(32)])).toBe(false);
@@ -206,15 +218,21 @@ it('delivers tab events only to the natively bound generation, holding them whil
   channel.send('tabs.onCreated', [{ id: 1 }]);
   expect(old.sent).toHaveLength(1);
   channel.statusChanged(22, 'running');
+  expect(old.tasks[0]!.ended).toBe(false);
+  expect(old.sent).not.toContainEqual(['cos.workerReplaced', [22]]);
   channel.send('tabs.onRemoved', [1, {}]);
-  expect(old.sent).toHaveLength(1);
+  expect(old.sent.filter(([name]) => name === 'tabs.onCreated')).toHaveLength(1);
+  expect(old.sent.filter(([name]) => name === 'tabs.onRemoved')).toHaveLength(0);
   expect(newer.sent).toHaveLength(0);
   channel.authorize(21); // Old generation cannot reactivate after successor appeared.
-  expect(old.sent).toHaveLength(1);
+  expect(old.sent.filter(([name]) => name === 'tabs.onCreated')).toHaveLength(1);
+  expect(old.sent).not.toContainEqual(['cos.workerReplaced', [22]]);
   channel.authorize(22);
+  expect(old.sent).toContainEqual(['cos.workerReplaced', [22]]);
+  expect(old.tasks[0]!.ended).toBe(true);
   expect(newer.sent.map(([name]) => name)).toEqual(['tabs.onRemoved']);
   channel.send('tabs.onUpdated', [2]);
-  expect(old.sent).toHaveLength(1);
+  expect(old.sent.filter(([name]) => name === 'tabs.onCreated')).toHaveLength(1);
   expect(newer.sent.map(([name]) => name)).toEqual(['tabs.onRemoved', 'tabs.onUpdated']);
 });
 

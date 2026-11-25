@@ -20,7 +20,7 @@ import { logInfo, logWarn } from './logger.js';
 import { onSessionChange } from './session/recorder.js';
 import type { CompanySnapshot } from '../shared/company.js';
 import { getConfig } from './config.js';
-import { browserAllowedInSlot, owningSlot, prepareRescueSlot } from './slot-routing.js';
+import { browserCarriesChatsInSlot, owningSlot, prepareRescueSlot } from './slot-routing.js';
 import type { ChatSlot } from '../shared/slots.js';
 
 const KEY = 'resume-newchat-fallback';
@@ -848,7 +848,7 @@ export function startResumeNewChatFallback(sourceSessionId: string, sourceConver
     const verified = (await savedBrowserOrigins()).find(row => row.token === failedToken);
     if (!ownerSlot || !verified || verified.browserId !== sourceBrowserId ||
         (verified.slot ?? 1) !== ownerSlot ||
-        !browserAllowedInSlot(ownerSlot, sourceBrowserId)) return false;
+        !browserCarriesChatsInSlot(ownerSlot, sourceBrowserId)) return false;
     const jobs = await load();
     await retireRescuesSupersededByContinuation(jobs, sourceSessionId);
     await releaseOrphanedReservations(jobs);
@@ -898,7 +898,7 @@ export async function resumeNewChatBrowserAllowed(inputId: string, browserId: st
   const persisted = (await savedBrowserOrigins()).find(row => row.token === job.failedToken);
   if (!slot || (job.sourceSlot ?? 1) !== slot ||
       (persisted?.slot ?? 1) !== slot || persisted?.browserId !== browserId ||
-      !browserAllowedInSlot(slot, browserId)) return false;
+      !browserCarriesChatsInSlot(slot, browserId)) return false;
   const source = await getSession(job.sourceSessionId);
   return !!source && source.conversationId === job.sourceConversationId &&
     source.lastHandoffId === job.handoffId && !source.archivedAt &&

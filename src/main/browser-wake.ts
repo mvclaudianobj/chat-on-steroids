@@ -6,7 +6,7 @@ import { logInfo } from './logger.js';
 type WakeTopic = 'wake' | 'browser-control' | `approval:${string}` | 'activity' | `activity:${string}`;
 const subscribers = new Set<(topic: WakeTopic) => void>();
 /** The CoS browser's own copy of the extension, or the one in the person's browser. */
-export type WakeHost = 'cos' | 'browser';
+export type WakeHost = 'cos' | 'browser' | 'accessory';
 export function wakeBrowserWork(topic: WakeTopic = 'wake'): void {
   for (const wake of subscribers) wake(topic);
 }
@@ -104,7 +104,7 @@ export function attachBrowserWake(server: http.Server, allowed: (request: http.I
     if (url.pathname !== '/wake' || !allowed(request) || sockets.clients.size >= 8) { socket.destroy(); return; }
     const host = url.searchParams.get('host');
     sockets.handleUpgrade(request, socket, head, (client) => {
-      if (host === 'cos' || host === 'browser') hosts.set(client, host);
+      if (host === 'cos' || host === 'browser' || host === 'accessory') hosts.set(client, host);
       const generation = epoch;
       let authenticating = false;
       const deadline = setTimeout(() => client.terminate(), 5000);

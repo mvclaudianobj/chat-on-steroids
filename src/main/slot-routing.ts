@@ -8,7 +8,7 @@
  */
 import { getConfig } from './config.js';
 import { getSession } from './session/store.js';
-import { CHAT_SLOTS, slotAllowsExternalBrowser, type ChatSlot, type SlotConfig, type SlotConnection } from '../shared/slots.js';
+import { CHAT_SLOTS, type ChatSlot, type SlotConfig, type SlotConnection } from '../shared/slots.js';
 import { embeddedBrowserBindingMatches } from './cos-browser/slot-connection.js';
 import { externalBrowserSlotConnected } from './external-browser-slot.js';
 
@@ -97,17 +97,13 @@ export function getConfiguredSlotBrowserConfig(slot: 2 | 3): SlotConfig | null {
  * In legacy single-slot mode the existing selected-browser gate remains in
  * charge; a configured multi-slot installation must have a live unique proof.
  */
-export function browserAllowedInSlot(slot: ChatSlot, browserId: string | null): boolean {
+export function browserCarriesChatsInSlot(slot: ChatSlot, browserId: string | null): boolean {
   if (!browserId || !getSlotRoutingConfig(slot)) return false;
   // A configured embedded browser must be bound by that partition's native
   // worker IPC. A spoofed HTTP browserId alone is insufficient.
   const config = getSlotRoutingConfig(slot);
   if (installed && config?.browser === 'cos') {
-    if (embeddedBrowserBindingMatches(slot, browserId)) return true;
-    if (!slotAllowsExternalBrowser(config) || !externalBrowserSlotConnected(slot, browserId)) return false;
-    const duplicate = CHAT_SLOTS.some(candidate => candidate !== slot &&
-      (embeddedBrowserBindingMatches(candidate, browserId) || externalBrowserSlotConnected(candidate, browserId)));
-    return !duplicate;
+    return embeddedBrowserBindingMatches(slot, browserId);
   }
   if (!installed) {
     // Once non-default profiles are configured, no browser may be guessed
@@ -125,10 +121,27 @@ export function browserAllowedInSlot(slot: ChatSlot, browserId: string | null): 
   return matches.length === 1 && matches[0] === slot;
 }
 
+/** A chat is carried only by its configured browser. External Chrome is never
+ * promoted to chat ownership when the slot's primary browser is the embedded COS. */
+/** Compatibility name for existing callers; all routing code should state chat custody explicitly. */
+export const browserAllowedInSlot = browserCarriesChatsInSlot;
+
+/** Navigation tools can use the paired external Chrome as an accessory without
+ * granting it any chat, input, approval, repair, or continuation custody. */
+export function browserServesToolsInSlot(slot: ChatSlot, browserId: string | null): boolean {
+  if (browserCarriesChatsInSlot(slot, browserId)) return true;
+  if (!browserId) return false;
+  const config = getSlotRoutingConfig(slot);
+  if (!config || config.browser !== 'cos' ||
+      !externalBrowserSlotConnected(slot, browserId)) return false;
+  return !CHAT_SLOTS.some(candidate => candidate !== slot &&
+    (embeddedBrowserBindingMatches(candidate, browserId) || externalBrowserSlotConnected(candidate, browserId)));
+}
+
 export function slotOfObservedBrowser(browserId: string | null): ChatSlot | null {
   if (!installed) return 1; // Legacy tab-policy projection, not account ownership.
   if (!browserId) return null;
-  const matches = CHAT_SLOTS.filter(slot => browserAllowedInSlot(slot, browserId));
+  const matches = CHAT_SLOTS.filter(slot => browserCarriesChatsInSlot(slot, browserId));
   return matches.length === 1 ? matches[0]! : null;
 }
 
@@ -136,6 +149,6 @@ export function slotConnection(slot: ChatSlot): SlotConnection {
   if (!installed || !getSlotRoutingConfig(slot))
     return { slot, state: 'disconnected', browserId: null, seenAt: null };
   const row = installed.connection(slot);
-  return row?.slot === slot && row.browserId && browserAllowedInSlot(slot, row.browserId)
+  return row?.slot === slot && row.browserId && browserCarriesChatsInSlot(slot, row.browserId)
     ? row : { slot, state: 'disconnected', browserId: null, seenAt: null };
 }

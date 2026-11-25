@@ -10,7 +10,7 @@ import { requestCorrelation } from '../session/correlation.js';
 import { nativeSlotRequestProof } from '../slot-request-proof.js';
 import { nativeSlotBrowserBinding, nativeSlotBrowserBindingMatches,
   nativeSlotBrowserClaimProofMatches } from '../slot-browser-binding.js';
-import { browserAllowedInSlot } from '../slot-routing.js';
+import { browserCarriesChatsInSlot } from '../slot-routing.js';
 import { getConfig } from '../config.js';
 import { slotVaultGeneration } from '../marks-vault-approval.js';
 import type { PluginSlotProof, NativePluginSlotVerification } from '../plugins/slot-policy.js';
@@ -61,7 +61,7 @@ export async function noteAttributedPluginIngress(input: {
   const owner = getConfig().ui.slots?.[slot];
   if (!route.isCurrent() || current?.sessionId !== correlation.sessionId ||
       current.conversationId !== correlation.conversationId || nativeNow !== native ||
-      !browserAllowedInSlot(slot, native.browserId) || !nativeSlotBrowserClaimProofMatches(slot, native.browserId) || !binding ||
+      !browserCarriesChatsInSlot(slot, native.browserId) || !nativeSlotBrowserClaimProofMatches(slot, native.browserId) || !binding ||
       binding.bindingId !== native.bindingId || binding.bindingEpoch !== native.bindingEpoch ||
       !owner?.enabled || owner.setupProfileId !== route.setupProfileId) return false;
   const now = Date.now();
@@ -107,7 +107,7 @@ function witnessed(proof: PluginSlotProof): { route: Readonly<InboundSlotRoute>;
       native.sessionId !== sessionId || native.conversationId !== conversationId ||
       native.slot !== proof.slot || native.bindingId !== proof.bindingId ||
       native.bindingEpoch !== proof.bindingEpoch ||
-      !browserAllowedInSlot(proof.slot, native.browserId)) return null;
+      !browserCarriesChatsInSlot(proof.slot, native.browserId)) return null;
   const browser = nativeSlotBrowserBinding(proof.slot, native.browserId);
   if (!browser || browser.bindingId !== proof.bindingId ||
       browser.bindingEpoch !== proof.bindingEpoch) return null;
@@ -157,7 +157,7 @@ export function currentNativePluginReceipt(receipt: NativePluginSlotVerification
   const { proof } = receipt;
   if (lease.route.slot !== proof.slot || lease.route.setupProfileId !== proof.setupProfileId ||
       lease.route.endpointGeneration !== proof.endpoint ||
-      !browserAllowedInSlot(proof.slot, lease.browserId)) return false;
+      !browserCarriesChatsInSlot(proof.slot, lease.browserId)) return false;
   const binding = nativeSlotBrowserBinding(proof.slot, lease.browserId);
   const correlation = requestCorrelation(receipt.requestId);
   const native = nativeSlotRequestProof(receipt.requestId);
@@ -192,7 +192,7 @@ export function nativePluginWitnessForSlot(slot: 2 | 3): Readonly<{
       requestCorrelation(ingress.requestId)?.conversationId === ingress.conversationId &&
       nativeSlotRequestProof(ingress.requestId)?.slot === slot &&
       nativeSlotRequestProof(ingress.requestId)?.browserId === ingress.browserId &&
-      browserAllowedInSlot(slot, ingress.browserId) &&
+      browserCarriesChatsInSlot(slot, ingress.browserId) &&
       nativeSlotBrowserClaimProofMatches(slot, ingress.browserId) &&
       nativeSlotBrowserBindingMatches(slot, ingress.browserId, ingress.bindingId, ingress.bindingEpoch) &&
       getConfig().ui.slots?.[slot]?.setupProfileId === ingress.setupProfileId &&

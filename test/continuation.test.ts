@@ -56,6 +56,9 @@ const {
   abortContinuation,
   abortContinuationNow,
   closeUncertainDestinationByCeoNow,
+  continuationNeedingDecisionForSession,
+  requireUncertainDestinationDecisionNow,
+  resolveUncertainDestinationDecisionNow,
   unresolvedDestinationForSession,
   uncertainClosureBlocksAutoResume,
   UNCERTAIN_SEND_CEO_CLOSED,
@@ -189,6 +192,51 @@ async function readyContinuation(automatic = false, sourceChat = CHAT_A): Promis
 }
 
 describe('CEO resolution of a dispatched destination with no return receipt', () => {
+  it('releases the source after bounded recovery, persists needs-decision, and never replays the brief', async () => {
+    const sourceChat = 'ceo-uncertain-terminal-source';
+    const { sessionId, token } = await readyContinuation(true, sourceChat);
+    await claimContinuationNow(token, 'ambiguous-browser-command');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(continuationForSession(sessionId)?.state).toBe('claimed');
+
+    expect(await requireUncertainDestinationDecisionNow(sessionId, token, 'wrong-source')).toBe(false);
+    expect(await requireUncertainDestinationDecisionNow(sessionId, token, sourceChat)).toBe(true);
+    expect(continuationNeedingDecisionForSession(sessionId)).toMatchObject({
+      state: 'needs-decision', destinationSend: { state: 'dispatched-unresolved', conversationId: null, messageId: null }
+    });
+    expect(continuationForSession(sessionId)).toBeNull();
+    expect((await getSession(sessionId))?.conversationId).toBe(sourceChat);
+    expect(uncertainClosureBlocksAutoResume(sessionId, sourceChat)).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(false);
+
+    const durable = snapshotContinuations();
+    await restoreContinuations(durable);
+    expect(continuationNeedingDecisionForSession(sessionId)).toMatchObject({ state: 'needs-decision' });
+    expect(await resolveUncertainDestinationDecisionNow(sessionId, 'stale-token', sourceChat, 'resume-here')).toBe(false);
+    expect(await resolveUncertainDestinationDecisionNow(sessionId, token, sourceChat, 'resume-here')).toBe(true);
+    expect(continuationByToken(token)).toMatchObject({ state: 'aborted',
+      destinationSend: { state: 'dispatched-unresolved', conversationId: null, messageId: null } });
+    expect(uncertainClosureBlocksAutoResume(sessionId, sourceChat)).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(false);
+  });
+
+  it('accepts a late exact bootstrap receipt while a needs-decision ticket is still unresolved', async () => {
+    const sourceChat = 'ceo-uncertain-late-proof-source';
+    const destinationChat = 'ceo-uncertain-late-proof-dest';
+    const { sessionId, token } = await readyContinuation(true, sourceChat);
+    await claimContinuationNow(token, 'late-proof-browser-command');
+    expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+    expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+    expect(await requireUncertainDestinationDecisionNow(sessionId, token, sourceChat)).toBe(true);
+    const proof = await recoverContinuationFromRecordedBootstrap(
+      destinationChat, 'late-exact-bootstrap-message', resumeBootstrapText(SAMPLE_BRIEF, token));
+    expect(proof).toMatchObject({ status: 'committed', conversationId: destinationChat });
+    expect((await getSession(sessionId))?.conversationId).toBe(destinationChat);
+    expect(continuationByToken(token)).toMatchObject({ state: 'committed', to: destinationChat,
+      destinationSend: { state: 'sent', conversationId: destinationChat, messageId: 'late-exact-bootstrap-message' } });
+  });
+
   it('cannot close a fresh or pre-Send ticket; a late exact receipt wins before confirmation', async () => {
     // Use a dedicated source: resetSessionStoreForTests() clears only memory;
     // this suite retains durable sessions across cases to exercise restarts.

@@ -29,7 +29,7 @@ import type { ChatSlot } from '../../shared/slots.js';
 import { cosPartitionForSlot, cosToolbarPartitionForSlot, additionalCosSlot } from './slot-partitions.js';
 import { bindEmbeddedSlotBrowser, clearEmbeddedSlotBrowser, embeddedBrowserBindingMatches,
   embeddedSlotBindingRefusalReason, nativeEmbeddedSlotClaimProof,
-  rebindEmbeddedSlotBrowser, suspendEmbeddedSlotClaimProof } from './slot-connection.js';
+  rebindEmbeddedSlotBrowser, revalidateEmbeddedSlotBrowser, suspendEmbeddedSlotClaimProof } from './slot-connection.js';
 import { mainText } from '../main-texts.js';
 import { installEmbeddedSlotSignInProbe, observeEmbeddedSlotSignIn, clearEmbeddedSlotSignInObservation, clearNativeSlotAccount } from '../slot-native-account.js';
 import { boundEmbeddedBrowser } from './slot-connection.js';
@@ -553,7 +553,8 @@ export class CosBrowser {
         (origin.incarnation !== this.bindingWorkerIncarnation ||
           (embeddedBrowserBindingMatches(this.slot, id) &&
             nativeEmbeddedSlotClaimProof(this.slot, id) === null));
-      const mode = rotated ? 'rebind' : 'bind';
+      const sameBrowser = embeddedBrowserBindingMatches(this.slot, id);
+      const mode = rotated ? (sameBrowser ? 'revalidate' : 'rebind') : 'bind';
       const running = this.running();
       const refusal = embeddedSlotBindingRefusalReason(this.slot, id, running, mode);
       if (refusal) {
@@ -561,9 +562,11 @@ export class CosBrowser {
         logWarn(`cos browser: slot ${this.slot} app.slotBinding refused reason=${refusal} mode=${mode} worker-version=${origin.versionId} incarnation=${origin.incarnation} host-running=${running} browser-id=${browserIdShape}`);
         return { ok: true, value: null };
       }
-      const accepted = rotated
-        ? rebindEmbeddedSlotBrowser(this.slot, id, running)
-        : bindEmbeddedSlotBrowser(this.slot, id, running);
+      const accepted = mode === 'revalidate'
+        ? revalidateEmbeddedSlotBrowser(this.slot, id, running)
+        : mode === 'rebind'
+          ? rebindEmbeddedSlotBrowser(this.slot, id, running)
+          : bindEmbeddedSlotBrowser(this.slot, id, running);
       if (accepted) {
         this.bindingWorkerVersionId = origin.versionId;
         this.bindingWorkerIncarnation = origin.incarnation;

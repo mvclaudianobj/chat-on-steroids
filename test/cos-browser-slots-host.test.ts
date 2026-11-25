@@ -76,8 +76,10 @@ vi.mock('../src/main/cos-browser/sign-in-transfer.js', () => ({
 const { CosBrowser } = await import('../src/main/cos-browser/host.js');
 const { callChromeApi } = await import('../src/main/cos-browser/chrome-api.js');
 const { resetEmbeddedSlotBindingsForTests, embeddedBrowserBindingMatches, nativeEmbeddedSlotBinding,
-  nativeEmbeddedSlotClaimProof } =
+  nativeEmbeddedSlotClaimProof, embeddedSlotClaimProofMatches } =
   await import('../src/main/cos-browser/slot-connection.js');
+const { observeNativeSlotRequest, nativeSlotRequestProof, resetNativeSlotRequestProofsForTests } =
+  await import('../src/main/slot-request-proof.js');
 const assets = (slot: 1 | 2 | 3) => ({
   slot, preloadDir: '/synthetic/preload', rendererDir: '/synthetic/renderer',
   rendererUrl: () => null
@@ -86,6 +88,7 @@ const issuedBinding = (slot: 1 | 2 | 3) => ({ ok: true,
   value: { proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: slot === 1 ? null : 8765 + slot - 1, slot } });
 beforeEach(() => {
   electron.sessions.clear(); electron.fromPartition.mockClear(); electron.windowsCreated = 0; resetEmbeddedSlotBindingsForTests();
+  resetNativeSlotRequestProofsForTests();
   vi.mocked(logInfo).mockClear(); vi.mocked(logWarn).mockClear();
 });
 
@@ -93,11 +96,15 @@ beforeEach(() => {
 function workerFor(slot: 1 | 2 | 3, versionId: number) {
   const ses = electron.sessions.get(cosPartitionForSlot(slot))!;
   const listeners = new Map<string, (event: unknown, name: string, args: unknown[]) => Promise<unknown>>();
+  const installedHandlers = new Map<string, (event: unknown, name: string, args: unknown[]) => Promise<unknown>>();
   const worker = {
     scope: 'chrome-extension://companion-extension/', isDestroyed: () => false,
     send: vi.fn(), startTask: () => ({ end: vi.fn() }),
     ipc: {
-      handle: (channel: string, handler: (event: unknown, name: string, args: unknown[]) => Promise<unknown>) => listeners.set(channel, handler),
+      handle: (channel: string, handler: (event: unknown, name: string, args: unknown[]) => Promise<unknown>) => {
+        listeners.set(channel, handler);
+        installedHandlers.set(channel, handler);
+      },
       removeHandler: (channel: string) => listeners.delete(channel)
     }
   };
@@ -107,7 +114,9 @@ function workerFor(slot: 1 | 2 | 3, versionId: number) {
   const changed = ses.serviceWorkers.on.mock.calls.find(([name]) => name === 'running-status-changed')?.[1];
   expect(changed).toBeTypeOf('function');
   changed({ versionId, runningStatus: 'running' });
-  const call = (name: string, args: unknown[]) => listeners.get(API_CHANNEL)!({
+  // A call already dispatched before removeHandler may finish after retirement. Keep
+  // the installed closure so the host can prove it refuses that stale generation.
+  const call = (name: string, args: unknown[]) => installedHandlers.get(API_CHANNEL)!({
     type: 'service-worker', versionId, serviceWorker: worker, session: ses
   }, name, args);
   return { bind: (id: string) => call('app.slotBinding', [id]), call, sent: worker.send };
@@ -447,6 +456,38 @@ describe('per-slot embedded Chromium hosts', () => {
     two.stop();
   });
 
+  it('revalidates a restarted Slot 2 worker without invalidating exact MCP requests', async () => {
+    const two = new CosBrowser(assets(2));
+    two.activateByOwner();
+    await two.start();
+    const ses = electron.fromPartition(cosPartitionForSlot(2));
+    const id = 'e'.repeat(32);
+    const firstWorker = workerFor(2, 82);
+    const first = await firstWorker.bind(id) as { value: { proof: string } };
+    const binding = nativeEmbeddedSlotBinding(2, id)!;
+    expect(observeNativeSlotRequest({ requestId: 'wfr_during_worker_restart', slot: 2,
+      browserId: id, conversationId: 'chat-slot-2', sessionId: 'session-slot-2',
+      bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch })).toBe(true);
+
+    const statusChanged = ses.serviceWorkers.on.mock.calls.find(([name]) => name === 'running-status-changed')?.[1] as (...args: unknown[]) => void;
+    expect(statusChanged).toBeTypeOf('function');
+    statusChanged!({ versionId: 82, runningStatus: 'stopping' });
+    statusChanged!({ versionId: 82, runningStatus: 'stopped' });
+    expect(embeddedSlotClaimProofMatches(2, id, first.value.proof)).toBe(false);
+
+    const nextWorker = workerFor(2, 83);
+    const next = await nextWorker.bind(id) as { value: { proof: string } };
+    expect(next.value.proof).not.toBe(first.value.proof);
+    expect(nativeEmbeddedSlotBinding(2, id)).toEqual(binding);
+    expect(embeddedSlotClaimProofMatches(2, id, next.value.proof)).toBe(true);
+    expect(nativeSlotRequestProof('wfr_during_worker_restart')).toMatchObject({
+      slot: 2, browserId: id, bindingId: binding.bindingId, bindingEpoch: binding.bindingEpoch
+    });
+    const info = vi.mocked(logInfo).mock.calls.map(([message]) => String(message)).join('\n');
+    expect(info).toContain('app.slotBinding accepted mode=revalidate worker-version=83 incarnation=2 proof=issued');
+    two.stop();
+  });
+
   it('keeps a concurrent rebind and bind idempotent for one successor incarnation', async () => {
     const two = new CosBrowser(assets(2));
     two.activateByOwner();
@@ -540,7 +581,7 @@ describe('per-slot embedded Chromium hosts', () => {
     const newerBinding = await next.bind(id) as { ok: boolean; value: { proof: string; bridgePort: number | null; slot: number } };
     expect(newerBinding.value).toMatchObject({ proof: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), bridgePort: null, slot: 1 });
     expect(newerBinding.value.proof).not.toBe(oldBinding.value.proof);
-    expect(nativeEmbeddedSlotBinding(1, id)!.bindingEpoch).toBe(before.bindingEpoch + 1);
+    expect(nativeEmbeddedSlotBinding(1, id)).toEqual(before);
     expect(next.sent).toHaveBeenCalledWith('cos-browser:event', 'tabs.onCreated', [{ id: 7 }]);
     expect(await old.call('tabs.remove', [7])).toEqual({ ok: false, message: 'Stale embedded extension worker generation.' });
     expect(await next.call('tabs.create', [{ url: 'https://chatgpt.com/' }])).toEqual({ ok: true, value: 'tabs.create' });
@@ -548,7 +589,7 @@ describe('per-slot embedded Chromium hosts', () => {
     expect(vi.mocked(callChromeApi).mock.calls.length).toBe(callsBefore + 2);
     one.stop();
   });
-  it('revokes a stopping worker immediately and renews its proof after a same-version restart', async () => {
+  it('revokes a stopping worker and reissues its claim after a same-version restart without changing slot identity', async () => {
     const one = new CosBrowser(assets(1));
     await one.start();
     const id = 'e'.repeat(32);
@@ -565,7 +606,7 @@ describe('per-slot embedded Chromium hosts', () => {
     const after = (await native.bind(id) as { value: { proof: string; bridgePort: number | null; slot: number } }).value.proof;
     expect(after).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(after).not.toBe(before);
-    expect(nativeEmbeddedSlotBinding(1, id)!.bindingEpoch).toBe(firstEpoch + 1);
+    expect(nativeEmbeddedSlotBinding(1, id)!.bindingEpoch).toBe(firstEpoch);
     one.stop();
   });
 });

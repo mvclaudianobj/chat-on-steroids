@@ -138,6 +138,8 @@ export type ContinuationState =
   | 'claimed'
   /** The durable commit intent has landed; the rebind is in flight. */
   | 'committing'
+  /** The destination Send is ambiguous and bounded pickup recovery is exhausted. */
+  | 'needs-decision'
   | 'committed'
   | 'aborted';
 
@@ -292,6 +294,8 @@ interface Continuation {
   briefRetries: number;
   /** Durable count and deadline for replacement pages that never reached Send. */
   openingFailures: number;
+  /** Durable count of quiet automatic destination pickups whose Send remains ambiguous. */
+  ambiguousRecoveryPickups: number;
   openingRetryAt: number | null;
   /** Project pre-Send retries use three attempts; old unrelated browser pickups retain two. */
   openingRetryLimit: number;
@@ -350,6 +354,7 @@ const byToken = new Map<string, Continuation>();
 const recoveredPreSendClaims = new Set<string>();
 const openingBySession = new Map<string, Promise<ContinuationView>>();
 const commitLocks = new Map<string, { to: string; promise: Promise<ContinuationCommitResult> }>();
+const uncertainDecisionLocks = new Set<string>();
 const checkpointLocks = new Map<string, Promise<unknown>>();
 export const CONTINUATIONS_STATE = 'continuations';
 const RESUME_SHADOW_COLLISION = 'the replacement chat already belongs to another local session';
@@ -430,6 +435,7 @@ interface ContinuationRecord {
   automatic?: boolean;
   briefRetries?: number;
   openingFailures?: number;
+  ambiguousRecoveryPickups?: number;
   openingRetryAt?: number | null;
   openingRetryLimit?: number;
   openingFailureCommandId?: string | null;
@@ -479,6 +485,7 @@ function durableRecord(entry: Continuation): ContinuationRecord {
     automatic: entry.automatic,
     briefRetries: entry.briefRetries,
     openingFailures: entry.openingFailures,
+    ambiguousRecoveryPickups: entry.ambiguousRecoveryPickups,
     openingRetryAt: entry.openingRetryAt,
     openingRetryLimit: entry.openingRetryLimit,
     openingFailureCommandId: entry.openingFailureCommandId,
@@ -568,6 +575,7 @@ function publishRecord(entry: Continuation, record: ContinuationRecord): void {
   entry.automatic = record.automatic === true;
   entry.briefRetries = record.briefRetries ?? 0;
   entry.openingFailures = record.openingFailures ?? 0;
+  entry.ambiguousRecoveryPickups = record.ambiguousRecoveryPickups ?? 0;
   entry.openingRetryAt = record.openingRetryAt ?? null;
   entry.openingRetryLimit = record.automatic === true ? 3 : record.openingRetryLimit === 3 ? 3 : 2;
   entry.openingFailureCommandId = record.openingFailureCommandId ?? null;
@@ -668,6 +676,7 @@ export interface ContinuationView {
   automatic: boolean;
   briefRetries: number;
   openingFailures: number;
+  ambiguousRecoveryPickups: number;
   openingRetryAt: number | null;
   openingRetryLimit: number;
   openingFailureCommandId: string | null;
@@ -699,6 +708,7 @@ const view = (entry: Continuation): ContinuationView => ({
   automatic: entry.automatic,
   briefRetries: entry.briefRetries,
   openingFailures: entry.openingFailures,
+  ambiguousRecoveryPickups: entry.ambiguousRecoveryPickups,
   openingRetryAt: entry.openingRetryAt,
   openingRetryLimit: entry.openingRetryLimit,
   openingFailureCommandId: entry.openingFailureCommandId,
@@ -742,7 +752,7 @@ const expired = (entry: Continuation, now = Date.now()): boolean =>
     : now - entry.touchedAt >= manualWaitingTtlMs(entry.state, entry.requestedModel);
 
 const isOpen = (entry: Continuation): boolean =>
-  entry.state !== 'committed' && entry.state !== 'aborted' && !expired(entry);
+  entry.state !== 'needs-decision' && entry.state !== 'committed' && entry.state !== 'aborted' && !expired(entry);
 
 function sweep(): void {
   for (const entry of [...byToken.values()]) {
@@ -752,6 +762,12 @@ function sweep(): void {
     // declared dead and had released the very handover it was carrying. The deadline applies
     // to *waiting*, and once the durable phase starts there is nothing left to wait for.
     if (entry.state === 'committing' || commitLocks.has(entry.token) || checkpointLocks.has(entry.token)) continue;
+    if (entry.state === 'needs-decision') {
+      // This is an unresolved user decision, not a retry ticket or a terminal receipt.
+      // Keep its card and audit checkpoint across arbitrarily long idle periods/restarts.
+      recoveredPreSendClaims.delete(entry.token);
+      continue;
+    }
     if (entry.state === 'committed' || entry.state === 'aborted') {
       recoveredPreSendClaims.delete(entry.token);
       // Kept briefly so a repeated ack can be answered with "already done" rather than with
@@ -778,6 +794,99 @@ export function continuationForSession(sessionId: string): ContinuationView | nu
   return null;
 }
 
+/** A terminal ambiguous destination remains visible to the owning chat after restart. */
+export function continuationNeedingDecisionForSession(sessionId: string): ContinuationView | null {
+  sweep();
+  const entry = [...byToken.values()].reverse().find(row => row.sessionId === sessionId && row.state === 'needs-decision');
+  return entry ? view(entry) : null;
+}
+
+/** Persist one quiet pickup of an ambiguous automatic destination before spending its retry budget. */
+export async function noteUncertainDestinationRecoveryPickupNow(
+  sessionId: string, token: string, from: string
+): Promise<number | null> {
+  return withCheckpointLock(token, async () => {
+    const entry = byToken.get(token);
+    if (!entry || entry.sessionId !== sessionId || entry.from !== from || principalUnknown(entry) ||
+        entry.state !== 'claimed' || !entry.automatic || !entry.handoffId || !entry.claimedBy ||
+        entry.destinationSend.state !== 'dispatched-unresolved' ||
+        entry.destinationSend.conversationId !== null || entry.destinationSend.messageId !== null ||
+        commitLocks.has(token) || uncertainDecisionLocks.has(token)) return null;
+    const source = await getSession(sessionId);
+    if (!source || source.conversationId !== from || source.lastHandoffId !== entry.handoffId || commitLocks.has(token)) return null;
+    const nextCount = Math.min(entry.openingRetryLimit, entry.ambiguousRecoveryPickups + 1);
+    await transitionNow(entry, current => ({ ...current, ambiguousRecoveryPickups: nextCount }));
+    return nextCount;
+  });
+}
+
+/** Exhausted destination recovery becomes terminal without asserting whether Send succeeded. */
+export async function requireUncertainDestinationDecisionNow(
+  sessionId: string, token: string, from: string
+): Promise<boolean> {
+  return withCheckpointLock(token, async () => {
+    const entry = byToken.get(token);
+    if (!entry || entry.sessionId !== sessionId || entry.from !== from || principalUnknown(entry) ||
+        entry.state !== 'claimed' || !entry.handoffId || !entry.claimedBy ||
+        entry.destinationSend.state !== 'dispatched-unresolved' ||
+        entry.destinationSend.conversationId !== null || entry.destinationSend.messageId !== null ||
+        commitLocks.has(token) || uncertainDecisionLocks.has(token)) return false;
+    const source = await getSession(sessionId);
+    if (!source || source.conversationId !== from || source.lastHandoffId !== entry.handoffId ||
+        commitLocks.has(token)) return false;
+    uncertainDecisionLocks.add(token);
+    try {
+      await transitionNow(entry, current => ({ ...current, state: 'needs-decision',
+        error: 'destination Send remains unconfirmed after bounded recovery; awaiting user decision' }));
+      endResumeClaim(token);
+      cancelPrimeTransfer(from);
+      await recordNote(sessionId,
+        'Compact & Resume: o destino não confirmou o envio após as tentativas de recuperação. O chat de origem foi liberado; confira o destino ou escolha como continuar. O briefing não será reenviado automaticamente.',
+        token).catch(() => undefined);
+      logWarn(`continuation ${token.slice(0, 8)} requires a human decision after bounded destination recovery; source released without replay`);
+      return true;
+    } finally {
+      uncertainDecisionLocks.delete(token);
+    }
+  });
+}
+
+export type UncertainDestinationChoice = 'resume-here' | 'discard';
+export const UNCERTAIN_SEND_RESUME_HERE = 'envio não esclarecido — usuário escolheu continuar no chat de origem; briefing preservado; sem reenvio automático';
+export const UNCERTAIN_SEND_DISCARDED = 'envio não esclarecido — usuário descartou o Compact & Resume; briefing preservado; sem reenvio automático';
+
+/** Explicit user resolution releases the ambiguity and preserves the dispatched checkpoint. */
+export async function resolveUncertainDestinationDecisionNow(
+  sessionId: string, token: string, from: string, choice: UncertainDestinationChoice
+): Promise<boolean> {
+  if (choice !== 'resume-here' && choice !== 'discard') return false;
+  return withCheckpointLock(token, async () => {
+    const entry = byToken.get(token);
+    if (!entry || entry.sessionId !== sessionId || entry.from !== from || principalUnknown(entry) ||
+        entry.state !== 'needs-decision' || !entry.handoffId ||
+        entry.destinationSend.state !== 'dispatched-unresolved' ||
+        entry.destinationSend.conversationId !== null || entry.destinationSend.messageId !== null ||
+        commitLocks.has(token) || uncertainDecisionLocks.has(token)) return false;
+    const source = await getSession(sessionId);
+    if (!source || source.conversationId !== from || source.lastHandoffId !== entry.handoffId ||
+        commitLocks.has(token)) return false;
+    uncertainDecisionLocks.add(token);
+    try {
+      await transitionNow(entry, current => ({ ...current, state: 'aborted',
+        error: choice === 'resume-here' ? UNCERTAIN_SEND_RESUME_HERE : UNCERTAIN_SEND_DISCARDED }));
+      endResumeClaim(token);
+      cancelPrimeTransfer(from);
+      await recordNote(sessionId, choice === 'resume-here'
+        ? 'Compact & Resume: o usuário escolheu continuar neste chat. O briefing permanece salvo; não foi reenviado.'
+        : 'Compact & Resume: o usuário descartou esta tentativa. O briefing e o estado ambíguo do envio permanecem no histórico; nada foi reenviado.', token).catch(() => undefined);
+      logInfo(`continuation ${token.slice(0, 8)} resolved by user choice=${choice}; ambiguous Send checkpoint preserved`);
+      return true;
+    } finally {
+      uncertainDecisionLocks.delete(token);
+    }
+  });
+}
+
 /** A failed pre-Send handoff remains recoverable after restart, even when no command survives. */
 export function failedResumeForSession(sessionId: string): ContinuationView | null {
   sweep();
@@ -799,17 +908,18 @@ export const UNCERTAIN_SEND_CEO_CLOSED = 'envio não esclarecido — encerrado m
  * generate another potentially duplicate briefing in the same source chat. */
 export function uncertainClosureBlocksAutoResume(sessionId: string, from: string): boolean {
   return [...byToken.values()].some(entry => entry.sessionId === sessionId &&
-    entry.from === from && entry.state === 'aborted' &&
-    entry.error === UNCERTAIN_SEND_CEO_CLOSED &&
+    entry.from === from && (entry.state === 'needs-decision' ||
+      (entry.state === 'aborted' && [UNCERTAIN_SEND_CEO_CLOSED, UNCERTAIN_SEND_RESUME_HERE,
+        UNCERTAIN_SEND_DISCARDED].includes(entry.error ?? ''))) &&
     entry.destinationSend.state === 'dispatched-unresolved');
 }
 
 export function unresolvedDestinationForSession(sessionId: string, now = Date.now()): ContinuationView | null {
-  const entry = continuationForSession(sessionId);
-  return entry && entry.state === 'claimed' && entry.handoffId &&
+  const entry = continuationForSession(sessionId) ?? continuationNeedingDecisionForSession(sessionId);
+  return entry && (entry.state === 'claimed' || entry.state === 'needs-decision') && entry.handoffId &&
     entry.destinationSend.state === 'dispatched-unresolved' &&
     entry.destinationSend.conversationId === null && entry.destinationSend.messageId === null &&
-    now - entry.touchedAt >= 15 * 60_000 ? entry : null;
+    (entry.state === 'needs-decision' || now - entry.touchedAt >= 15 * 60_000) ? entry : null;
 }
 
 /** The only administrative exit from an old ambiguous destination dispatch.
@@ -880,12 +990,15 @@ export interface AccountMigrationContinuationRef {
   sessionId: string;
   from: string;
   to: string | null;
-  state: ContinuationState;
+  state: Exclude<ContinuationState, 'needs-decision'>;
   sourceSend: ContinuationSendCheckpoint;
   migrationCorrelation: AccountMigrationCorrelation | null;
 }
 
-function accountMigrationRef(entry: Continuation): AccountMigrationContinuationRef {
+function accountMigrationRef(entry: Continuation): AccountMigrationContinuationRef | null {
+  // Account migration's commit hook consumes only migration states; a terminal ambiguous
+  // Compact & Resume ticket must never appear to own or transfer a migration seat.
+  if (entry.state === 'needs-decision') return null;
   return {
     token: entry.token,
     sessionId: entry.sessionId,
@@ -1168,6 +1281,7 @@ function makeContinuation(
     automatic,
     briefRetries: 0,
     openingFailures: 0,
+    ambiguousRecoveryPickups: 0,
     openingRetryAt: null,
     // Automatic compact tickets share the opening phase's three-pickup budget.
     // Manual resumes keep their shorter, explicit retry/recreate contract.
@@ -1621,7 +1735,8 @@ export async function retryResumeOpeningNow(token: string, maxAttempts: number):
 export async function bindContinuationDestinationMessageNow(
   token: string,
   conversationId: string,
-  messageId: string
+  messageId: string,
+  allowTerminalDecisionProof = false
 ): Promise<boolean> {
   if (!conversationId || !messageId || conversationId.length > 256 || messageId.length > 200) return false;
   return withCheckpointLock(token, async () => {
@@ -1642,7 +1757,10 @@ export async function bindContinuationDestinationMessageNow(
     // message it typed. Recording that message for the committed destination moves nothing, and
     // it is the resume boundary the page feed needs (where A's rows stop).
     const committedHere = entry.state === 'committed' && entry.to === conversationId;
-    if (!isOpen(entry) && !committedHere) return false;
+    // A bounded-recovery ticket may still receive exact native proof late. Recording this
+    // exact message is read-only with respect to ownership; commit below still rechecks A.
+    const decisionProof = allowTerminalDecisionProof && entry.state === 'needs-decision';
+    if (!isOpen(entry) && !committedHere && !decisionProof) return false;
     if (entry.destinationSend.state !== 'dispatched-unresolved') return false;
     await transitionNow(entry, (current) => ({
       ...current,
@@ -2632,7 +2750,9 @@ async function commitContinuationUnlocked(
     }
     return reconcileCommitting(entry, toConversationId);
   }
-  if (!isOpen(entry) || (entry.state !== 'awaiting-chat' && entry.state !== 'claimed')) {
+  const lateExactDecisionProof = entry.state === 'needs-decision' && entry.destinationSend.state === 'sent' &&
+    entry.destinationSend.conversationId === toConversationId && !!entry.destinationSend.messageId;
+  if ((!isOpen(entry) || (entry.state !== 'awaiting-chat' && entry.state !== 'claimed')) && !lateExactDecisionProof) {
     return { status: 'rejected', reason: 'the continuation is not ready to commit' };
   }
 
@@ -2731,7 +2851,7 @@ export async function recoverContinuationFromRecordedBootstrap(
   const entry = byToken.get(marker.token);
   if (!entry || principalUnknown(entry) || !entry.handoffId || !entry.claimedBy || toConversationId === entry.from ||
       !resumeBootstrapMatches(recorded, entry.summary)) return null;
-  if (entry.state !== 'claimed' && entry.state !== 'committing' && entry.state !== 'committed') return null;
+  if (entry.state !== 'claimed' && entry.state !== 'needs-decision' && entry.state !== 'committing' && entry.state !== 'committed') return null;
   if (entry.destinationSend.state !== 'dispatched-unresolved' && entry.destinationSend.state !== 'sent') return null;
   // Never stamp a different destination onto a commit that is already in flight or
   // complete. The authoritative commit may have selected B before this journal for C
@@ -2740,7 +2860,7 @@ export async function recoverContinuationFromRecordedBootstrap(
       entry.to !== toConversationId) {
     return { status: 'rejected', reason: 'another replacement chat already owns the continuation' };
   }
-  if (!await bindContinuationDestinationMessageNow(marker.token, toConversationId, messageId)) {
+  if (!await bindContinuationDestinationMessageNow(marker.token, toConversationId, messageId, true)) {
     return { status: 'rejected', reason: 'the recorded resume message conflicts with the destination checkpoint' };
   }
   return commitContinuationResult(marker.token, toConversationId);
@@ -2875,6 +2995,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
     'awaiting-chat',
     'claimed',
     'committing',
+    'needs-decision',
     'committed',
     'aborted'
   ]);
@@ -2933,6 +3054,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       automatic: raw.automatic === true,
       briefRetries: Number.isSafeInteger(raw.briefRetries) && raw.briefRetries! >= 0 && raw.briefRetries! <= 8 ? raw.briefRetries! : 0,
       openingFailures: Number.isSafeInteger(raw.openingFailures) && raw.openingFailures! >= 0 && raw.openingFailures! <= 50 ? raw.openingFailures! : 0,
+      ambiguousRecoveryPickups: Number.isSafeInteger(raw.ambiguousRecoveryPickups) && raw.ambiguousRecoveryPickups! >= 0 && raw.ambiguousRecoveryPickups! <= 3 ? raw.ambiguousRecoveryPickups! : 0,
       openingRetryAt: Number.isFinite(raw.openingRetryAt) && raw.openingRetryAt! > 0 ? raw.openingRetryAt! : null,
       openingRetryLimit: raw.automatic === true ? 3 : raw.openingRetryLimit === 3 ? 3 : 2,
       openingFailureCommandId: typeof raw.openingFailureCommandId === 'string' &&
@@ -2986,7 +3108,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
       // restart: this process has watched the handover for exactly no time.
       entry.askedAt = typeof raw.askedAt === 'number' && Number.isFinite(raw.askedAt) ? raw.askedAt : now;
     }
-    const waitingExpired = entry.state !== 'committed' && entry.state !== 'aborted' && expired(entry, now);
+    const waitingExpired = entry.state !== 'needs-decision' && entry.state !== 'committed' && entry.state !== 'aborted' && expired(entry, now);
     let handoffProvenanceConflict = false;
     if (entry.handoffId) {
       try {
@@ -3089,7 +3211,7 @@ export async function restoreContinuations(snapshot: ContinuationSnapshot | null
         entry.error = 'Recovery found an unexpected session attachment and refused to guess a chat.';
         cancelPrimeTransfer(entry.from);
       }
-    } else if (entry.state !== 'aborted') {
+    } else if (entry.state !== 'aborted' && entry.state !== 'needs-decision') {
       if (waitingExpired) {
         // Terminal records are retained up to 2× TTL so duplicate/replayed acknowledgements can
         // still be answered consistently, but a nonterminal wait gets only the actual 10-minute
@@ -3140,6 +3262,7 @@ export function resetContinuationsForTests(): void {
   recoveredPreSendClaims.clear();
   openingBySession.clear();
   commitLocks.clear();
+  uncertainDecisionLocks.clear();
   checkpointLocks.clear();
   recoveryHooks = {};
   continuationAdmissionFence = null;

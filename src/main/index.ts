@@ -78,10 +78,11 @@ import { installMixedRuntime } from './mixed-mode/runtime-host.js';
 import { onSessionAutomationChange, sessionActiveTurnFor, sessionActivityExpiresAt, sessionControlsFor, sessionHoldsTurn, setBrowserOpener, setBrowserWorkArea, setSessionAutomation, shutdownBridge, startBridge, stopSessionTurn } from './bridge.js';
 import { setStuckNotifier, setApprovalWaitingNotifier } from './stuck-notice.js';
 import { findSessionByConversation, flushSessions, getSession, initSessionStore, listSessions, onCommittedTurnEnd, onCommittedTurnStart, readRecentEvents, setRecordingStorageLimit } from './session/store.js';
-import { runDueSchedules, type RunnerDeps } from './scheduled-runs.js';
+import { runDueSchedules, safeFailureReason, type RunnerDeps } from './scheduled-runs.js';
 import { startProjectTaskPoolRuntime, stopProjectTaskPoolRuntime } from './project-task-pool-loop.js';
 import { deliveryProof, enqueueInput, listInputs } from './session/input.js';
 import { createTurnNotifier } from './turn-notifications.js';
+import { clickFinishedChatNotification, finishedNoticeRetention } from './finished-notification-click.js';
 import { createOutboundTurnWatcher } from './notification-events.js';
 import { getWhatsAppWebStatus, getWhatsAppWebDeliveryStatus, resumeWhatsAppWeb, sendWhatsAppWeb, setWhatsAppWebInbound, stopWhatsAppWeb } from './notification-whatsapp-web.js';
 import { voiceStudio } from './voice-studio.js';
@@ -547,11 +548,20 @@ setFinishNotifier((title, body, sessionId, turnId) => {
   const notice = new Notification({ title: shown(title), body: shown(body), actions: [
     { type: 'button', text: mainText('Send Automatic Goal') }, { type: 'button', text: mainText('Write Directly') }
   ] });
-  notice.on('click', write);
+  notice.on('click', () => clickFinishedChatNotification(process.platform, {
+    openAppChat: write,
+    openBrowserChat: async () => {
+      logInfo('finish notice: clicked; requesting the recorded browser chat');
+      await openSessionChat(sessionId);
+      logInfo('finish notice: browser reveal request dispatched (window focus not confirmed)');
+    },
+    onBrowserFailure: error => logWarn(`finish notice: browser activation failed (${safeFailureReason(error)})`)
+  }));
   notice.on('action', (details) => {
     if (details.actionIndex === 0) void requestSessionFinishGoal(sessionId, turnId).catch(error => logWarn(`Finish goal: ${error.message}`));
     else if (details.actionIndex === 1) write();
   });
+  finishedNoticeRetention.retain(notice);
   notice.show();
   return true;
 });
@@ -1110,13 +1120,22 @@ void app.whenReady().then(async () => {
     phone: event => { if (!markspanelAccessBlocked()) { soundCue('finished', event.sessionId); void pushToPhone({ kind: 'finished', ...event }); } },
     show: (title, body, sessionId) => {
       const notice = new Notification({ title, body });
-      notice.on('click', () => {
-        showWindow();
-        if (!window) return;
-        const target = window.webContents;
-        const open = (): void => { if (!target.isDestroyed()) target.send('session:write', sessionId); };
-        if (target.isLoadingMainFrame()) target.once('did-finish-load', open); else open();
-      });
+      notice.on('click', () => clickFinishedChatNotification(process.platform, {
+        openAppChat: () => {
+          showWindow();
+          if (!window) return;
+          const target = window.webContents;
+          const open = (): void => { if (!target.isDestroyed()) target.send('session:write', sessionId); };
+          if (target.isLoadingMainFrame()) target.once('did-finish-load', open); else open();
+        },
+        openBrowserChat: async () => {
+          logInfo('turn notice: clicked; requesting the recorded browser chat');
+          await openSessionChat(sessionId);
+          logInfo('turn notice: browser reveal request dispatched (window focus not confirmed)');
+        },
+        onBrowserFailure: error => logWarn(`turn notice: browser activation failed (${safeFailureReason(error)})`)
+      }));
+      finishedNoticeRetention.retain(notice);
       notice.show();
     }
   });

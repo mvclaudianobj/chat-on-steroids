@@ -7,7 +7,7 @@ import { nativeSlotRequestProof } from '../slot-request-proof.js';
 import { requestCorrelation } from '../session/correlation.js';
 import { nativeSlotBrowserBinding } from '../slot-browser-binding.js';
 import { sessionSlotAuthorityRevision } from '../session/store.js';
-import { browserAllowedInSlot } from '../slot-routing.js';
+import { browserCarriesChatsInSlot } from '../slot-routing.js';
 import type { PluginSlotProof } from './slot-policy.js';
 
 export function verifyNativePluginSlot(proof: PluginSlotProof): boolean {
@@ -26,7 +26,7 @@ export function verifyNativePluginSlot(proof: PluginSlotProof): boolean {
       native.requestId !== requestId || native.slot !== proof.slot ||
       native.bindingId !== proof.bindingId || native.bindingEpoch !== proof.bindingEpoch ||
       correlated.sessionId !== native.sessionId || correlated.conversationId !== native.conversationId ||
-      !browserAllowedInSlot(proof.slot, native.browserId)) return false;
+      !browserCarriesChatsInSlot(proof.slot, native.browserId)) return false;
 
   const choice = getConfig().ui.slots?.[proof.slot];
   const activeSetup = choice?.setupProfileId ?? (proof.slot === 1 ? getConfig().tunnel.profileId ?? 'default' : null);

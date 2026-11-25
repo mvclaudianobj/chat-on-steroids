@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "Подключить"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Подключиться к Chat Marks"
+  },
   "popup_copied": {
     "message": "скопировано"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Приложение доступно · порт $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Вспомогательный Chrome · слот $1 · порт 8701 · инструменты навигации"
+  },
+  "popup_accessory_busy": {
+    "message": "Аксессуар Chrome · порт 8701 · используется слотом $1"
+  },
+  "popup_accessory_free": {
+    "message": "Аксессуар Chrome · порт 8701 · свободен"
+  },
+  "popup_accessory_release": {
+    "message": "Освободить аксессуар Chrome"
   },
   "popup_state_disconnected": {
     "message": "Отключено"

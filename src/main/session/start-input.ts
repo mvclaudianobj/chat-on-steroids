@@ -3,29 +3,32 @@ import { connect, getStatus, onStatusChange } from '../connection.js';
 import { startBridge } from '../bridge.js';
 import { wakeBrowserUrl, resetBrowserStartupForTests } from '../browser-startup.js';
 import { getConfig } from '../config.js';
+import { logInfo } from '../logger.js';
 import { getSlotRoutingConfig, owningSlot, slotConnection, slotRoutingReady } from '../slot-routing.js';
 import { enqueueInput, enqueuePreparedOpening, cancelInput, listInputs, noteInputStartupError, requeueNeverOfferedResumeOpening, retireRemovedOpening, type InputArgs, type InputEntry } from './input.js';
 
-async function wakeBrowser(entry: InputEntry, retry = false): Promise<void> {
+async function wakeBrowser(entry: InputEntry, signal: AbortSignal, retry = false): Promise<void> {
   const ownerSlot = await owningSlot(entry.sessionId ?? entry.id);
   const slot = entry.openingSlot ?? ownerSlot;
   if (slotRoutingReady()) {
-    if (!slot)
-      throw new Error('O slot de origem desta sessão não pôde ser confirmado.');
-    if (entry.openingSlot && entry.openingSlot !== ownerSlot)
-      throw new Error('A identidade do slot de abertura mudou.');
+    if (!slot) throw new Error('O slot de origem desta sessão não pôde ser confirmado.');
+    if (entry.openingSlot && entry.openingSlot !== ownerSlot) throw new Error('A identidade do slot de abertura mudou.');
     if (slotConnection(slot).state === 'connected') return;
-    // Slot 1 retains its existing external browser launch while the extension
-    // starts. Embedded and additional slots never borrow the global OS browser.
     if (slot !== 1 || getSlotRoutingConfig(slot)?.browser === 'cos')
       throw new Error('O navegador do slot da sessão não está conectado ou não tem identidade comprovada.');
   } else if (slot !== null && slot !== 1) {
-    // A confirmed slot 2/3 opening must remain queued if main did not install
-    // the routing authority, even while the global browser is available.
     throw new Error('Roteamento de slots indisponível. O navegador do slot adicional não foi aberto.');
   }
   const marker = `cos-input=${encodeURIComponent(entry.id)}`;
-  return wakeBrowserUrl(entry.conversationId ? `https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}` : `https://chatgpt.com/?${marker}#${marker}`, retry, getConfig().ui.backgroundChats === true);
+  return wakeBrowserUrl(entry.conversationId ? `https://chatgpt.com/c/${encodeURIComponent(entry.conversationId)}` : `https://chatgpt.com/?${marker}#${marker}`, retry, getConfig().ui.backgroundChats === true, {
+    current: async () => {
+      const queued = !signal.aborted && (await listInputs()).some(row => row.id === entry.id && row.state === 'queued');
+      // Reading the outbox also yields: cancellation/shutdown may have revoked this exact attempt.
+      const current = !signal.aborted && queued;
+      if (!current) logInfo('input startup: skipped browser launch because the input was cancelled, claimed or startup stopped');
+      return current;
+    }
+  });
 }
 /**
  * Connection setup, not the browser, stopped this send (#882 VM test, 2026-10-04: a fresh install
@@ -62,9 +65,9 @@ async function ready(signal?: AbortSignal): Promise<void> {
   if (!await startBridge()) throw new Error('The browser bridge could not start.');
   signal?.throwIfAborted();
 }
-async function deliver(entry: InputEntry, retry = false): Promise<InputEntry> {
+async function deliver(entry: InputEntry, signal: AbortSignal, retry = false): Promise<InputEntry> {
   try {
-    await wakeBrowser(entry, retry);
+    await wakeBrowser(entry, signal, retry);
     return await noteInputStartupError(entry.id, null) ?? entry;
   } catch (error) {
     return await noteInputStartupError(entry.id, `Message queued. Browser startup failed: ${(error as Error).message}`) ?? entry;
@@ -87,7 +90,7 @@ async function startAcceptedInput(entry: InputEntry, controller: AbortController
     controller.signal.throwIfAborted();
     const current = (await listInputs()).find(row => row.id === entry.id);
     controller.signal.throwIfAborted();
-    if (current?.state === 'queued') await deliver(current);
+    if (current?.state === 'queued') await deliver(current, controller.signal);
   } catch (error) {
     if (!controller.signal.aborted) await noteInputStartupError(entry.id, startupError(error));
   } finally {
@@ -157,7 +160,7 @@ export async function retryQueuedInputBrowser(id: string): Promise<InputEntry | 
     await ready(controller.signal);
     const entry = (await listInputs()).find(row => row.id === id);
     controller.signal.throwIfAborted();
-    return entry?.state === 'queued' ? await deliver(entry, true) : null;
+    return entry?.state === 'queued' ? await deliver(entry, controller.signal, true) : null;
   } catch (error) {
     if (controller.signal.aborted) return null;
     return await noteInputStartupError(id, startupError(error));

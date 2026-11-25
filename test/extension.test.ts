@@ -27,6 +27,64 @@ beforeAll(async () => {
   backgroundSource = backgroundSource.replace(/\r\n/g, '\n');
 });
 
+it.each([
+  { state: 'active', replies: true, reason: null },
+  { state: 'background', replies: true, reason: null },
+  { state: 'replaced', replies: true, reason: 'document-changed' },
+  { state: 'navigated', replies: true, reason: 'document-changed' },
+  { state: 'terminal', replies: true, reason: 'document-changed' },
+  { state: 'duplicate after reply', replies: true, reason: 'document-changed' },
+  { state: 'duplicate', replies: false, reason: 'multiple-matching-tabs' },
+  { state: 'discarded', replies: false, reason: 'tab-unavailable' },
+  { state: 'private only', replies: false, reason: 'no-matching-tab' }
+])('checks only a uniquely matching live Web title document ($state)', async ({ state, replies, reason }) => {
+  const source = readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8');
+  const code = source.slice(source.indexOf('async function checkWebChatTitle('), source.indexOf('async function maintainOnce()'));
+  const conversationId = '11111111-1111-4111-8111-111111111111';
+  const id = '22222222-2222-4222-8222-222222222222';
+  const target = { id: 7, status: 'complete', url: 'https://chatgpt.com/c/' + conversationId,
+    active: state === 'active', incognito: state === 'private only', discarded: state === 'discarded' };
+  const other = { ...target, id: 8, url: 'https://chatgpt.com/c/another-chat', active: !target.active, incognito: false };
+  const duplicate = { ...target, id: 9 };
+  const initial = [other, target, ...(state === 'duplicate' ? [duplicate] : [])];
+  const terminalDocuments: Record<string, string> = {};
+  let reads = 0;
+  const query = vi.fn(async ({ active }: { active?: boolean }) => {
+    const afterReply = reads++ > 0;
+    let tabs: Array<typeof target & { pendingUrl?: string }> = initial;
+    if (afterReply) {
+      if (state === 'terminal') terminalDocuments['7'] = 'doc-one';
+      if (state === 'replaced') tabs = [other, duplicate];
+      if (state === 'navigated') tabs = [other, { ...target, pendingUrl: other.url }];
+      if (state === 'duplicate after reply') tabs = [other, target, duplicate];
+    }
+    return active ? tabs.filter(tab => tab.active) : tabs;
+  });
+  const call = vi.fn(async () => ({ ok: true }));
+  const tabReply = vi.fn(async () => ({ title: 'Current Web title' }));
+  const ownerStart = source.indexOf('function ownsDocument(');
+  const ownership = source.slice(ownerStart, source.indexOf('async function markTerminal(', ownerStart));
+  const check = vm.runInNewContext(ownership + code + '\ncheckWebChatTitle', {
+    chrome: { tabs: { query } }, CHATGPT_TAB_URLS: ['https://chatgpt.com/*'],
+    connectionEpoch: 1, token: 'fixture', disconnected: false,
+    cleanConversationId: (value: string) => value, conversationFromUrl: (url: string) => url.split('/').at(-1),
+    tabDocuments: { '7': 'doc-one' }, tabEpochs: { '7': 1 },
+    terminalDocuments, retiredDocuments: {}, tabReply, call
+  });
+  await check({ id, conversationId });
+  if (replies) {
+    expect(tabReply).toHaveBeenCalledExactlyOnceWith(7, { type: 'clf-check-web-chat-title', conversationId }, { documentId: 'doc-one' }, 3000);
+  } else {
+    expect(tabReply).not.toHaveBeenCalled();
+  }
+  expect(call).toHaveBeenCalledExactlyOnceWith('/browser/web-chat-title', {
+    method: 'POST', body: JSON.stringify({
+      id, conversationId, title: reason ? null : 'Current Web title',
+      ...(reason ? { reason } : {})
+    })
+  });
+});
+
 describe('extension release metadata', () => {
   it('keeps the app package, bundled extension and bridge protocol on the same release', async () => {
     const pkg = JSON.parse(await fs.readFile(path.join(process.cwd(), 'package.json'), 'utf8')) as { version: string };
@@ -535,6 +593,8 @@ function loadWorker(options: {
   debuggerApi?: Record<string, unknown>;
   /** Chrome's tab-group API with these groups; omitted, the browser has none. */
   tabGroups?: Array<{ id: number; windowId: number; title?: string; collapsed?: boolean }>;
+  /** Observe maintenance wake-up of the real browser-control pump without a Chrome process. */
+  browserControlPump?: () => Promise<void> | void;
   /** Native slot binding owned by the built-in browser partition. */
   cosWorker?: { call(name: string, args: unknown[]): Promise<unknown> };
   clock?: { Date?: DateConstructor; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout };
@@ -675,7 +735,7 @@ function loadWorker(options: {
   const activeTabsSource = options.debuggerApi ? readFileSync('extension/active-tabs.js', 'utf8').replace('export function', 'function') : '';
   vm.runInNewContext(activeTabsSource + backgroundSource.replace(/^import .*$/gm, ''), {
     // The browser-control module is imported in the real worker; with a debugger it is asked for one.
-    ...(options.debuggerApi ? { createBrowserControl: () => ({ pump: async () => undefined, event: async () => undefined }) } : {}),
+    ...(options.debuggerApi ? { createBrowserControl: () => ({ pump: async () => { await options.browserControlPump?.(); }, event: async () => undefined }) } : {}),
     ...(options.WebSocket ? { WebSocket: options.WebSocket } : {}),
     ...(options.clock?.Date ? { Date: options.clock.Date } : {}),
     chrome,
@@ -849,6 +909,40 @@ it('renews a refused built-in Slot 2 proof immediately and retries only port 876
   expect(fetches.every(row => row.url.startsWith('http://127.0.0.1:8766/'))).toBe(true);
 });
 
+it('renews a stale Slot 2 proof on an authenticated request after a worker rebind', async () => {
+  const bindings: string[] = [];
+  const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+  const cosWorker = { call: vi.fn(async (name: string) => {
+    if (name !== 'app.slotBinding') throw new Error(`unexpected native call ${name}`);
+    const proof = bindings.length === 0 ? 'A'.repeat(43) : 'B'.repeat(43);
+    bindings.push(proof);
+    return { proof, bridgePort: 8766, slot: 2 };
+  }) };
+  let statusCalls = 0;
+  const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    requests.push({ url: input, headers });
+    if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true });
+    if (input.endsWith('/status')) {
+      statusCalls++;
+      return statusCalls === 1 ? response(403, { error: 'slot_port_proof_mismatch' })
+        : response(200, { ok: true, repairs: [] });
+    }
+    return response(404, {});
+  });
+  const worker = loadWorker({ local: new FakeStorageArea({ port: 8765, token: 'paired-token' }),
+    session: new FakeStorageArea(), fetch, cosWorker });
+
+  const status = await worker.sendPopup({ type: 'status' });
+  expect(status.connected).toBe(true);
+  await worker.fireAlarm();
+  expect(bindings).toEqual(['A'.repeat(43), 'B'.repeat(43)]);
+  const statusRequests = requests.filter(row => row.url.endsWith('/status'));
+  expect(statusRequests).toHaveLength(2);
+  expect(statusRequests.map(row => row.headers['x-extension-slot-proof'])).toEqual(bindings);
+  expect(statusRequests.every(row => new URL(row.url).port === '8766')).toBe(true);
+});
+
 it('reports that an external Chrome profile needs explicit Slot 2 authorization', async () => {
   const fetch = vi.fn(async (_input: string) => response(403, { error: 'external_browser_not_configured_for_slot' }));
   const worker = loadWorker({ local: new FakeStorageArea({ requestedSlot: 2 }), session: new FakeStorageArea(), fetch });
@@ -856,6 +950,94 @@ it('reports that an external Chrome profile needs explicit Slot 2 authorization'
   expect(status.connected).toBe(false);
   expect(status.pairError).toEqual({ error: 'external_browser_not_enabled' });
   expect(fetch.mock.calls.map(call => new URL(String(call[0])).port)).toEqual(['8766']);
+});
+
+it('routes the default external Chrome extension to the sole configured external slot', async () => {
+  const local = new FakeStorageArea();
+  const session = new FakeStorageArea();
+  const fetch = vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname !== '/hello') return response(503, {});
+    if (url.port === '8765') return response(403, { error: 'external_browser_not_configured_for_slot',
+      externalBrowserSlot: 2, externalBrowserPort: 8766 });
+    return response(200, { app: 'chat-on-steroids', paired: false, slot: 2 });
+  });
+  const worker = loadWorker({ local, session, fetch });
+
+  const status = await worker.sendPopup({ type: 'status' });
+
+  expect(status).toMatchObject({ connected: true, paired: false, selectedSlot: 2, port: 8766 });
+  expect(fetch.mock.calls.map(([input]) => new URL(String(input)).port)).toEqual(['8765', '8766']);
+  expect(local.data).toMatchObject({ requestedSlot: 2, port: 8766, token: null });
+});
+
+it('redirects an internal Slot 2 Chrome accessory to fixed port 8701 and keeps the slot header', async () => {
+  const local = new FakeStorageArea({ requestedSlot: 2 });
+  const session = new FakeStorageArea();
+  const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    requests.push({ url: input, headers });
+    const url = new URL(input);
+    if (url.pathname !== '/hello') return response(503, {});
+    if (url.port === '8766') return response(200, { app: 'chat-on-steroids', paired: false, slot: 2,
+      accessory: true, accessoryPort: 8701 });
+    return response(200, { app: 'chat-on-steroids', paired: false, slot: 2, accessory: true });
+  });
+  const worker = loadWorker({ local, session, fetch });
+
+  const status = await worker.sendPopup({ type: 'status' });
+
+  expect(status).toMatchObject({ connected: true, paired: false, selectedSlot: 2, port: 8701, accessory: true });
+  expect(requests.map(row => new URL(row.url).port)).toEqual(['8766', '8701']);
+  expect(requests.every(row => row.headers['x-extension-slot'] === '2')).toBe(true);
+  expect(local.data).toMatchObject({ requestedSlot: 2, port: 8701, accessoryMode: true });
+});
+
+it('reconnects a paired Chrome accessory on fixed port 8701 after a worker restart', async () => {
+  const instance = '0123456789abcdef0123456789abcdef';
+  const local = new FakeStorageArea({ requestedSlot: 2, port: 8701, token: 'persisted-accessory-token',
+    appInstance: instance, accessoryMode: true });
+  const requests: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    requests.push({ url: input, headers });
+    return response(200, { app: 'chat-on-steroids', version: '2.1.55.1', bridge: BRIDGE_PROTOCOL,
+      compatible: true, paired: true, slot: 2, accessory: true, accessoryPort: 8701, instance });
+  });
+  // A fresh MV3 worker is built around the same persisted local storage.
+  const restartedWorker = loadWorker({ local, session: new FakeStorageArea(), fetch });
+  const status = await restartedWorker.sendPopup({ type: 'status' });
+  expect(status).toMatchObject({ connected: true, paired: true, selectedSlot: 2, port: 8701, accessory: true });
+  expect(requests.map(row => row.url)).toEqual([
+    'http://127.0.0.1:8701/hello', 'http://127.0.0.1:8701/browser/presence', 'http://127.0.0.1:8701/status'
+  ]);
+  expect(requests.every(row => row.headers['x-extension-slot'] === '2' &&
+    row.headers['x-extension-accessory'] === 'true')).toBe(true);
+  expect(local.data).toMatchObject({ requestedSlot: 2, port: 8701, token: 'persisted-accessory-token', accessoryMode: true });
+});
+
+it('resumes accessory browser-control polling on the next maintenance alarm after MV3 idle', async () => {
+  const instance = '0123456789abcdef0123456789abcdef';
+  const local = new FakeStorageArea({ requestedSlot: 2, port: 8701, token: 'persisted-accessory-token',
+    appInstance: instance, accessoryMode: true });
+  const requests: string[] = [];
+  const pump = vi.fn(async () => undefined);
+  const fetch = vi.fn(async (input: string) => {
+    const route = new URL(input).pathname;
+    requests.push(route);
+    return response(200, { app: 'chat-on-steroids', version: '2.1.55.1', bridge: BRIDGE_PROTOCOL,
+      compatible: true, paired: true, slot: 2, accessory: true, accessoryPort: 8701,
+      accessoryWakeConnected: false, accessoryPollRequested: true, instance });
+  });
+  const worker = loadWorker({ local, session: new FakeStorageArea(), fetch, browserControlPump: pump,
+    debuggerApi: { onEvent: { addListener() {} }, onDetach: { addListener() {} } } });
+
+  await worker.fireAlarm();
+
+  expect(requests).toContain('/status');
+  expect(pump).toHaveBeenCalled();
+  expect(requests.filter(route => route === '/status')).toHaveLength(1);
 });
 
 it('defaults an external profile without a slot to Slot 1, then honors an explicit Slot 2', async () => {
@@ -6688,6 +6870,75 @@ it.each([true, false])('rejects another chat from the repair page check (streami
   await repair([{ conversationId, token: 'switched-chat', reason: 'unattributed' }], {});
   expect(reload).not.toHaveBeenCalled();
   expect(call).toHaveBeenCalledExactlyOnceWith('/status?repairFailed=switched-chat&repairAction=reloaded&why=changed&detail=other-chat');
+});
+
+it('leaves a Temporary Chat open when recovery would reload it', async () => {
+  const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}?temporary-chat=true` };
+  const reload = vi.fn();
+  const call = vi.fn(async () => ({ ok: true }));
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    URL,
+    tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
+    conversationForTab: (value: { url?: string }) => new URL(value.url!).pathname.split('/c/')[1] ?? null,
+    createChatTab: vi.fn(), call, tabReply: async () => ({ ok: true, conversationId, streaming: false, assistantError: false }),
+    chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
+    CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
+  });
+
+  await repair([{ conversationId, token: 'temporary-repair', reason: 'unattributed' }], {});
+
+  expect(reload).not.toHaveBeenCalled();
+  expect(call).toHaveBeenCalledExactlyOnceWith('/status?repaired=temporary-repair&repairAction=preserved&preservedFor=temporary-chat');
+});
+
+it('keeps the temporary destination URL when a normal tab starts navigating there', async () => {
+  const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const tab = { id: 76, url: `https://chatgpt.com/c/${conversationId}`,
+    pendingUrl: `https://chatgpt.com/c/${conversationId}?temporary-chat=true` };
+  const reload = vi.fn();
+  const call = vi.fn(async () => ({ ok: true }));
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
+    conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1]?.split(/[?#]/)[0] ?? null,
+    createChatTab: vi.fn(), call,
+    tabReply: async () => ({ ok: true, conversationId, streaming: false, assistantError: false }),
+    chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
+    CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
+  });
+
+  await repair([{ conversationId, token: 'temporary-navigation', reason: 'unattributed' }], {});
+
+  expect(reload).not.toHaveBeenCalled();
+  expect(call).toHaveBeenCalledExactlyOnceWith('/status?repaired=temporary-navigation&repairAction=preserved&preservedFor=temporary-chat');
+});
+
+it('keeps a Temporary Chat open when its pending destination is a regular chat', async () => {
+  const conversationId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const tab = { id: 76,
+    url: `https://chatgpt.com/c/${conversationId}?temporary-chat=true`,
+    pendingUrl: `https://chatgpt.com/c/${conversationId}` };
+  const reload = vi.fn();
+  const call = vi.fn(async () => ({ ok: true }));
+  const source = backgroundSource.slice(backgroundSource.indexOf('async function performBrowserRepairs('),
+    backgroundSource.indexOf('\nfunction conversationStillOpen('));
+  const repair = vm.runInNewContext(`${source}\nperformBrowserRepairs`, {
+    tabConversations: { '76': conversationId }, tabDocuments: { '76': 'live-document' },
+    conversationForTab: (value: { url?: string }) => value.url?.split('/c/')[1]?.split(/[?#]/)[0] ?? null,
+    createChatTab: vi.fn(), call,
+    tabReply: async () => ({ ok: true, conversationId, streaming: false, assistantError: false }),
+    chrome: { tabs: { query: async () => [tab], reload, get: async () => tab, update: vi.fn() } },
+    CHATGPT_TAB_URLS: ['https://chatgpt.com/*']
+  });
+
+  await repair([{ conversationId, token: 'leaving-temporary-chat', reason: 'unattributed' }], {});
+
+  expect(reload).not.toHaveBeenCalled();
+  expect(call).toHaveBeenCalledExactlyOnceWith('/status?repaired=leaving-temporary-chat&repairAction=preserved&preservedFor=temporary-chat');
 });
 
 /**

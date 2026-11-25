@@ -1,7 +1,7 @@
 import { browserPage, boundedBrowserValue, browserFramePoint } from './browser-control-page.js';
 
 /** One browser-lifetime tab custodian. No selected-tab fallback and no action replay. */
-export function createBrowserControl(chrome, transport, protectedTab = () => false) {
+export function createBrowserControl(chrome, transport, protectedTab = () => false, host = 'chrome-accessory') {
   const KEY = 'cosBrowserControl';
   const tabs = new Map();
   const STREAM_BYTES = 4 * 1024 * 1024, STREAM_PAGE_BYTES = 256 * 1024;
@@ -453,6 +453,19 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
     if (a === 'dialog') {
       if (typeof args.accept !== 'boolean' || !state.dialog) error('BROWSER_DIALOG_REQUIRED: inspect pending dialog and specify accept.');
       await input(state,'Page.handleJavaScriptDialog',{ accept:args.accept,promptText:args.text || '' },command);
+    } else if (a === 'resize') {
+      if (!Number.isInteger(args.width) || !Number.isInteger(args.height) || args.width < 320 || args.width > 4096 || args.height < 200 || args.height > 4096)
+        error('BROWSER_RESIZE_INVALID: width must be 320–4096 and height 200–4096.');
+      await input(state,'Emulation.setDeviceMetricsOverride',{width:args.width,height:args.height,deviceScaleFactor:1,mobile:false},command);
+    } else if (a === 'drop') {
+      if (!args.ref || !args.data || typeof args.data !== 'object' || Array.isArray(args.data)) error('BROWSER_DROP_REQUIRED: pass a target ref and MIME-typed string data.');
+      const entries = Object.entries(args.data);
+      if (!entries.length || entries.length > 16 || entries.some(([mimeType,value]) => !mimeType || mimeType.length > 100 || typeof value !== 'string' || value.length > 20000))
+        error('BROWSER_DROP_DATA_INVALID: supply up to 16 MIME strings, each at most 20,000 characters.');
+      const target = await point(state,{ref:args.ref},command);
+      if (target.__sessionId) error('BROWSER_DROP_FRAME_UNSUPPORTED: data drop is only supported in the top frame.');
+      const data = {items:entries.map(([mimeType,value])=>({mimeType,data:value})),files:[],dragOperationsMask:1};
+      for (const type of ['dragEnter','dragOver','drop']) await input(state,'Input.dispatchDragEvent',{type,x:target.x,y:target.y,data},command);
     } else if (a === 'key') {
       const key = keyEvents(args.key);
       if (args.ref) {
@@ -479,15 +492,16 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       await page(state,'select',{ref:args.ref,frameId:state.refFrames?.get(args.ref),values:args.values},command);
     } else {
       const from = await point(state,args,command);
+      const modifierBits = (args.modifiers || []).reduce((bits,name) => bits | ({Alt:1,Control:2,Meta:4,Shift:8,ControlOrMeta:/Mac/.test(navigator.platform || '')?4:2}[name] || 0),0);
       if (a === 'scroll') {
         await input(state,'Input.dispatchMouseEvent',{type:'mouseWheel',...from,deltaX:args.deltaX || 0,deltaY:args.deltaY || 0},command);
       } else {
-        await input(state,'Input.dispatchMouseEvent',{type:'mouseMoved',...from},command);
+        await input(state,'Input.dispatchMouseEvent',{type:'mouseMoved',...from,modifiers:modifierBits},command);
         if (a === 'click') {
           const button = args.button || 'left';
           for (let count = 1; count <= (args.clickCount || 1); count++) {
-            await input(state,'Input.dispatchMouseEvent',{type:'mousePressed',...from,button,clickCount:count},command);
-            await send(state,'Input.dispatchMouseEvent',{type:'mouseReleased',...from,button,clickCount:count});
+            await input(state,'Input.dispatchMouseEvent',{type:'mousePressed',...from,button,clickCount:count,modifiers:modifierBits},command);
+            await send(state,'Input.dispatchMouseEvent',{type:'mouseReleased',...from,button,clickCount:count,modifiers:modifierBits});
           }
         } else if (a === 'drag') {
           const to = await point(state,{ref:args.toRef,x:args.toX,y:args.toY,screenshotId:args.screenshotId},command);
@@ -507,17 +521,33 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
   }
   async function screenshot(state,args,command) {
     const pageId = state.pageId;
-    const metrics = await send(state,'Page.getLayoutMetrics');
-    const viewport = metrics.cssVisualViewport;
-    const rect = args.fullPage ? metrics.cssContentSize : {x:viewport.pageX,y:viewport.pageY,width:viewport.clientWidth,height:viewport.clientHeight};
-    if (!(rect.width > 0 && rect.height > 0) || rect.width > 100000 || rect.height > 100000) error('BROWSER_CAPTURE_DIMENSIONS');
-    const scale = Math.min(1,1600/Math.max(rect.width,rect.height));
-    const width = Math.round(rect.width*scale),height = Math.round(rect.height*scale);
-    const result = await send(state,'Page.captureScreenshot',{format:'jpeg',quality:80,fromSurface:true,captureBeyondViewport:args.fullPage === true,clip:{...rect,scale}},undefined,command);
-    if (state.pageId !== pageId) error('BROWSER_PAGE_STALE: screenshot crossed navigation.');
-    if (!result.data || result.data.length > 1_600_000) error('BROWSER_SCREENSHOT_TOO_LARGE');
-    const shot = {id:id(),pageId,width,height,scale,viewport,fullPage:args.fullPage === true}; state.screenshot = shot;
-    return { value:{tabId:handle(state.tabId),pageId,screenshotId:shot.id,width,height,scale,fullPage:shot.fullPage},image:{mimeType:'image/jpeg',data:result.data} };
+    // Chrome can leave a background renderer without a composited surface. Briefly
+    // bring the exact owned page forward for capture, then restore the user's prior
+    // tab/window only if they have not selected something else in the meantime.
+    const active = (await chrome.tabs.query({active:true,lastFocusedWindow:true}).catch(() => []))[0];
+    const restoreFocus = active && active.id !== state.tabId ? active : null;
+    if (restoreFocus) await send(state,'Page.bringToFront',{},undefined,command);
+    try {
+      const metrics = await send(state,'Page.getLayoutMetrics',{},undefined,command);
+      const viewport = metrics.cssVisualViewport;
+      const rect = args.fullPage ? metrics.cssContentSize : {x:viewport.pageX,y:viewport.pageY,width:viewport.clientWidth,height:viewport.clientHeight};
+      if (!(rect.width > 0 && rect.height > 0) || rect.width > 100000 || rect.height > 100000) error('BROWSER_CAPTURE_DIMENSIONS');
+      const scale = Math.min(1,1600/Math.max(rect.width,rect.height));
+      const width = Math.round(rect.width*scale),height = Math.round(rect.height*scale);
+      const result = await send(state,'Page.captureScreenshot',{format:'jpeg',quality:80,fromSurface:true,captureBeyondViewport:args.fullPage === true,clip:{...rect,scale}},undefined,command);
+      if (state.pageId !== pageId) error('BROWSER_PAGE_STALE: screenshot crossed navigation.');
+      if (!result.data || result.data.length > 1_600_000) error('BROWSER_SCREENSHOT_TOO_LARGE');
+      const shot = {id:id(),pageId,width,height,scale,viewport,fullPage:args.fullPage === true}; state.screenshot = shot;
+      return { value:{tabId:handle(state.tabId),pageId,screenshotId:shot.id,width,height,scale,fullPage:shot.fullPage},image:{mimeType:'image/jpeg',data:result.data} };
+    } finally {
+      if (restoreFocus && Number.isSafeInteger(restoreFocus.id)) {
+        const current = (await chrome.tabs.query({active:true,lastFocusedWindow:true}).catch(() => []))[0];
+        if (current?.id === state.tabId) {
+          await chrome.tabs.update(restoreFocus.id,{active:true}).catch(() => {});
+          if (Number.isSafeInteger(restoreFocus.windowId)) await chrome.windows?.update(restoreFocus.windowId,{focused:true}).catch(() => {});
+        }
+      }
+    }
   }
   const streamCurrent = (state,row,capture) => tabs.get(state.tabId) === state &&
     state.networkEpoch === row.networkEpoch && state.network.get(row.requestId) === row && state.streams.get(row.requestId) === capture;
@@ -962,7 +992,7 @@ export function createBrowserControl(chrome, transport, protectedTab = () => fal
       if (!ack.ok && ack.status !== 409) return;
       receipt = null; await save();
     }
-    const poll = await transport('/browser-control',{method:'POST',body:JSON.stringify({action:'poll',browserId,name:/Edg\//.test(navigator.userAgent) ? 'Edge' : 'Chrome / Chromium',enabled})});
+    const poll = await transport('/browser-control',{method:'POST',body:JSON.stringify({action:'poll',browserId,name:/Edg\//.test(navigator.userAgent) ? 'Edge' : 'Chrome / Chromium',host,enabled})});
     if (!poll.ok) { if (poll.status === 401 || poll.status === 426) await revoke(); return; }
     policy = poll.data.policy;
     if (epoch !== poll.data.epoch) { await Promise.all([...tabs.values()].map(release)); epoch = poll.data.epoch; await save(); }

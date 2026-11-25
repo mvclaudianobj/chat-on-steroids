@@ -320,7 +320,8 @@ function paintCalls(page) {
 // ------------------------------------------------------------------- rendering
 
 function paintHeader(status) {
-  $('slotPicker').hidden = status?.embedded === true;
+  const accessory = status?.accessory === true;
+  $('slotPicker').hidden = status?.embedded === true || accessory;
   if (status && status.selectedSlot !== undefined)
     $('slotSelect').value = status.selectedSlot === null ? '' : String(status.selectedSlot);
   const connected = status && status.connected === true;
@@ -339,20 +340,36 @@ function paintHeader(status) {
       ? t('popup_state_disconnected', 'Disconnected')
       : !connected
         ? t('popup_state_app_not_reachable', 'App not reachable')
-        : ready
+        : ready && accessory
+          ? status.accessoryLease?.slot
+            ? t('popup_accessory_busy', 'Chrome accessory · port 8701 · in use by Slot $1', status.accessoryLease.slot)
+            : t('popup_accessory_free', 'Chrome accessory · port 8701 · free')
+          : ready
           // Health + pairing prove reachability, not the recorder/command flow.
           ? t('popup_state_app_reachable_port', 'App reachable · Port $1', status.port)
           : t('popup_state_port_connecting', 'Port $1 · connecting', status.port);
 
   // The one state with nothing to click at the top: say what to do instead of a grey pill alone.
-  $('appHint').hidden = !(status && !connected && !off);
+  const slotDisabled = status?.pairError?.error === 'external_browser_not_enabled';
+  $('appHint').hidden = !(status && !connected && !off && !slotDisabled);
   if (status?.embedded !== true && status?.selectedSlot === null)
     $('appHint').textContent = t('popup_slot_selection_help', 'Choose the slot assigned to this browser profile. Chat Marks will ask you to approve the connection.');
   else if ($('appHint').dataset.slotHelp === 'true')
     $('appHint').textContent = t('popup_app_not_running_help', 'Make sure Chat Marks is open on this computer. The extension connects on its own.');
   $('appHint').dataset.slotHelp = status?.embedded !== true && status?.selectedSlot === null ? 'true' : 'false';
-  $('retryBtn').hidden = ready || incompatible;
-  $('retryBtn').textContent = off ? t('popup_connect', 'Connect') : t('popup_try_again', 'Try again');
+  $('retryBtn').hidden = incompatible || (paired && ready);
+  $('retryBtn').textContent = paired
+    ? t('popup_try_again', 'Try again')
+    : t('popup_connect_to_chat_marks', 'Connect to Chat Marks');
+  $('accessoryControls').hidden = !ready || !accessory;
+  if (ready && accessory) {
+    const owner = status.accessoryLease?.slot;
+    $('accessoryLeaseState').textContent = owner
+      ? t('popup_accessory_busy', 'Chrome accessory · port 8701 · in use by Slot $1', owner)
+      : t('popup_accessory_free', 'Chrome accessory · port 8701 · free');
+    $('accessoryReleaseBtn').hidden = !owner;
+    $('accessoryReleaseBtn').disabled = !owner;
+  }
   return ready;
 }
 
@@ -655,9 +672,15 @@ $('more').addEventListener('toggle', () => paintDetails(latest.status, latest.ta
 $('retryBtn').addEventListener('click', async () => {
   $('retryBtn').disabled = true;
   // A failed pairing call must not leave the button disabled until the popup is reopened (2026-11-01).
-  try { await chrome.runtime.sendMessage({ type: 'pair' }); } catch { /* The next status says what happened. */ }
+  try { await chrome.runtime.sendMessage({ type: 'pair', explicit: true }); } catch { /* The next status says what happened. */ }
   finally { $('retryBtn').disabled = false; }
   await refresh().catch(() => undefined);
+});
+
+$('accessoryReleaseBtn').addEventListener('click', async () => {
+  $('accessoryReleaseBtn').disabled = true;
+  try { await chrome.runtime.sendMessage({ type: 'releaseAccessoryLease' }); }
+  finally { await refresh().catch(() => undefined); }
 });
 
 $('overwriteToggle').addEventListener('change', async () => {

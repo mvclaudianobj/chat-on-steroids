@@ -43,10 +43,12 @@ import { appDraftFingerprints, loadAppDraftFingerprints, noteHandoutTyped, remem
 import { armProjectCreate, bindChatToLinkedProject, claimProjectCreate, completeProjectCreate, failProjectCreate, getProject, markProjectGone, pendingProjectCreates } from './projects.js';
 import { wakeBrowserUrl } from './browser-startup.js';
 let browserWake: ReturnType<typeof attachBrowserWake> | null = null;
+let chromeAccessoryWake: ReturnType<typeof attachBrowserWake> | null = null;
 let dropAutomaticCompactionTurnEnd: (() => void) | null = null;
 import { browserWindowBounds, currentBrowserWorkArea } from './browser-window-layout.js';
 export { setBrowserWorkArea } from './browser-window-layout.js';
 import { pendingBrowserPreferenceRequest, acknowledgeBrowserPreferences } from './browser-preferences.js';
+import { acceptWebChatTitle, offerWebChatTitleCheck } from './web-chat-title.js';
 import { sessionFinishHeld, releaseSessionFinish, getSessionFinishDraft, sessionFinishWaiting } from './session/finish.js';
 import { observeUsage } from './session/usage.js';
 import { inBrowserDelivery, automaticSendKind, heldBySendCheck, holdInputForSendCheck, pendingBrowserInputs, onInputChange, claimBrowserInput, releaseUnhandedBrowserInputClaim, acknowledgeBrowserInput, bindBrowserInputProject, failBrowserInput, lostBrowserOpening, completeBrowserDecision, listInputs, fileSilenceInput, fileRecoveryInput, filePromisedStepContinue, advanceRecoveryInput, hasQueuedAfterTurnInput, inputBeforeGoal, pendingQueuedPickups, queuedInputOfferBlocker, setProjectHomeResumeProbe, reserveProjectHomeForResume, releaseProjectHomeResumeReservation, continueAsOrdinaryMessage, recordQueuedPickupAttemptNow, syncQueuedPickupRecoveryNow, deferSilenceInput, revokeSilenceInputs, withdrawOwnContinuesAfterStop, endRecoveryInput, failBranchInput, retryUnclaimedInput, failInputsForDeletedConversation, ownUnsentTexts, ownSentResidue, retireMismatchedRecoveryInput, noteInputHeld } from './session/input.js';
@@ -89,7 +91,7 @@ import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
 import { extensionAppearance } from './extension-appearance.js';
 import { effectiveCapabilities, getConfig, updateConfig } from './config.js';
-import { browserAllowedInSlot, getSlotRoutingConfig, owningSlot, slotRoutingReady,
+import { browserCarriesChatsInSlot, getSlotRoutingConfig, owningSlot, slotRoutingReady,
   slotConnection, type SlotRoutingBackend,
   installSlotRoutingBackend, resetSlotRoutingForTests } from './slot-routing.js';
 import { slotAllowsExternalBrowser, type ChatSlot } from '../shared/slots.js';
@@ -99,7 +101,7 @@ import { boundEmbeddedBrowser, embeddedBrowserBindingMatches, embeddedSlotClaimP
   successorEmbeddedBrowser } from './cos-browser/slot-connection.js';
 import { observeNativeSlotRequest } from './slot-request-proof.js';
 import { nativeSlotBrowserBinding } from './slot-browser-binding.js';
-import { BROWSER_BRIDGE_AUTO_PORTS } from '../shared/browser-bridge.js';
+import { BROWSER_BRIDGE_AUTO_PORTS, CHROME_ACCESSORY_BRIDGE_PORT } from '../shared/browser-bridge.js';
 import { bridgePortSelection, bridgePortSelectionForSlots } from './bridge-ports.js';
 import { bridgeInstance } from './bridge-instance.js';
 import { isNewer, type Config } from '../shared/types.js';
@@ -307,6 +309,10 @@ import {
   migrationPrincipalUnknown,
   withContinuationCheckpointAdmission,
   continuationForSession,
+  continuationNeedingDecisionForSession,
+  requireUncertainDestinationDecisionNow,
+  noteUncertainDestinationRecoveryPickupNow,
+  resolveUncertainDestinationDecisionNow,
   unresolvedDestinationForSession,
   closeUncertainDestinationByCeoNow,
   uncertainClosureBlocksAutoResume,
@@ -842,7 +848,7 @@ function resumeBrowser(home: string | null = null, requester: string | null = nu
   const shipped = shippedExtensionBuild();
   const eligible = [...extensionVersions].filter(([id, row]) =>
     id !== 'unknown' && now - row.seenAt < BROWSER_PRESENT_MS &&
-    browserAllowedInSlot(slot, id) &&
+    browserCarriesChatsInSlot(slot, id) &&
     (!shipped || row.build === shipped) &&
     (row.host === 'cos' || (row.host === 'browser' &&
       (selected === 'cos' || (selected === 'firefox') === (row.engine === 'gecko')))));
@@ -955,7 +961,7 @@ async function slotAllowsSession(browserId: string | null, sessionId: string | n
     conversation ? await findSessionByConversation(conversation, { requireUnique: true }).catch(() => null) : null;
   if (!session || (conversation && session.conversationId !== conversation)) return false;
   const slot = await owningSlot(session.id);
-  return slot !== null && browserAllowedInSlot(slot, browserId);
+  return slot !== null && browserCarriesChatsInSlot(slot, browserId);
 }
 
 async function slotAllowsInput(browserId: string | null,
@@ -972,7 +978,7 @@ async function slotAllowsInput(browserId: string | null,
   if (!session || (own && input.conversationId &&
       session.conversationId && session.conversationId !== input.conversationId)) return false;
   const slot = await owningSlot(session.id);
-  return !!slot && browserAllowedInSlot(slot, browserId);
+  return !!slot && browserCarriesChatsInSlot(slot, browserId);
 }
 
 type InputSlotClaimAuthority = { sessionId: string; slot: ChatSlot; epoch: string; revision: number } | null;
@@ -990,7 +996,7 @@ async function inputSlotClaimAuthority(browserId: string | null,
   if (!session || (own && input.conversationId && session.conversationId && session.conversationId !== input.conversationId)) return false;
   const authority = await slotAuthorityOfSession(session.id).catch(() => null);
   const slot = await owningSlot(session.id);
-  if (!authority || slot === null || authority.slot !== slot || !browserAllowedInSlot(slot, browserId)) return false;
+  if (!authority || slot === null || authority.slot !== slot || !browserCarriesChatsInSlot(slot, browserId)) return false;
   return { sessionId: session.id, slot, epoch: authority.epoch, revision: sessionSlotAuthorityRevision(session.id) };
 }
 
@@ -1001,7 +1007,7 @@ async function inputSlotClaimStillCurrent(browserId: string | null, snapshot: In
     slotAuthorityOfSession(snapshot.sessionId).catch(() => null), owningSlot(snapshot.sessionId)
   ]);
   return !!authority && authority.slot === snapshot.slot && authority.epoch === snapshot.epoch && slot === snapshot.slot &&
-    sessionSlotAuthorityRevision(snapshot.sessionId) === snapshot.revision && browserAllowedInSlot(snapshot.slot, browserId);
+    sessionSlotAuthorityRevision(snapshot.sessionId) === snapshot.revision && browserCarriesChatsInSlot(snapshot.slot, browserId);
 }
 
 /** Two service workers can share a persisted browserId and bearer token.
@@ -1107,7 +1113,8 @@ function browserOf(req: http.IncomingMessage): string | null {
 }
 type ExternalPairResult = { credential: string; generation: number } | { error: 'browser_profile_assigned_to_another_slot' } | null;
 const externalPairFlights = new Map<string, Promise<ExternalPairResult>>();
-async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGeneration: number): Promise<ExternalPairResult> {
+async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGeneration: number,
+  accessory = false): Promise<ExternalPairResult> {
   const key = `${slot}:${browserId}`;
   const running = externalPairFlights.get(key);
   if (running) return running;
@@ -1125,11 +1132,17 @@ async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGenera
     if (([1, 2, 3] as const).some(candidate => candidate !== slot && boundEmbeddedBrowser(candidate) === browserId))
       return { error: 'browser_profile_assigned_to_another_slot' };
     const before = getSlotRoutingConfig(slot);
-    if (!before || !slotAllowsExternalBrowser(before) || (slot !== 1 && before.enabled !== true)) return null;
+    if (!before || (accessory ? before.browser !== 'cos' : !slotAllowsExternalBrowser(before)) ||
+        (slot !== 1 && before.enabled !== true)) return null;
+    const replacingProfile = existingId !== null && existingId !== browserId;
     const choice = await dialog.showMessageBox({
       type: 'question', title: mainText('Pair external browser · Slot {0}').replace('{0}', String(slot)),
       message: mainText('Allow this Chrome profile to use browser slot {0}?').replace('{0}', String(slot)),
-      detail: mainText('The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.').replace('{0}', browserId.slice(-8)),
+      detail: [
+        mainText('The exact slot is determined by this local port. This grants browser access only; it does not prove the signed-in ChatGPT account. Profile ID ending: {0}.').replace('{0}', browserId.slice(-8)),
+        ...(replacingProfile ? [mainText('This will replace the Chrome profile currently paired to slot {0}. Previous profile ID ending: {1}.')
+          .replace('{0}', String(slot)).replace('{1}', existingId.slice(-8))] : [])
+      ].join('\n\n'),
       buttons: [mainText('Cancel'), mainText('Allow this browser profile')], defaultId: 0, cancelId: 0, noLink: true
     });
     if (choice.response !== 1 || bridgeShutdownRequested || !authorizationCurrent() ||
@@ -1148,6 +1161,15 @@ async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGenera
   })();
   externalPairFlights.set(key, work);
   try { return await work; } finally { if (externalPairFlights.get(key) === work) externalPairFlights.delete(key); }
+}
+function webTitleBrowser(req: http.IncomingMessage): string | null {
+  const browser = browserOf(req);
+  if (!browser || staleCompanion(req)) return null;
+  const selected = getConfig().ui.chatBrowser;
+  if (selected === 'cos') return chosenBuiltInBrowser(req) ? browser : null;
+  return req.headers['x-extension-host'] === 'browser' &&
+    geckoExtension(req) === (selected === 'firefox') &&
+    externalExtension?.browserId === browser ? browser : null;
 }
 const browserSeenAt = new Map<string, number>();
 /** Until when a browser's extension reloads into a new build; it takes no new message meanwhile. */
@@ -1169,6 +1191,7 @@ function extensionReloading(req: http.IncomingMessage): boolean {
 const OPENING_CUSTODY_MS = 60_000;
 /** New-chat inputs and the one browser each was first handed to. */
 const openingCustody = new Map<string, string>();
+const loggedChatCarriers = new Set<string>();
 
 /**
  * Whether another browser holds this new-chat input. With the extension in two browsers both
@@ -1218,11 +1241,11 @@ export async function requestJarvisNativePlayback(input: {
   let documentId: string | null = null;
   if (input.action === 'stop' || input.action === 'status') {
     if (!active || active.conversationId !== input.conversationId || active.messageId !== input.messageId ||
-        active.slot !== slot || !browserAllowedInSlot(slot, active.browserId)) return null;
+        active.slot !== slot || !browserCarriesChatsInSlot(slot, active.browserId)) return null;
     browserId = active.browserId; tabId = active.tabId; documentId = active.documentId;
   } else {
     const holders = [...browserJarvisChats].filter(([browser, chats]) => chats.has(input.conversationId) &&
-      Date.now() - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS && browserAllowedInSlot(slot, browser)).map(([browser]) => browser);
+      Date.now() - (browserSeenAt.get(browser) ?? 0) < OPENING_CUSTODY_MS && browserCarriesChatsInSlot(slot, browser)).map(([browser]) => browser);
     if (holders.length !== 1) return null;
     browserId = holders[0]!;
   }
@@ -1365,7 +1388,7 @@ async function approvalRevealRefusal(entry: ApprovalRevealTarget): Promise<strin
   const config = getSlotRoutingConfig(slot);
   const connection = slotConnection(slot);
   if (!config || connection.state !== 'connected' || connection.browserId !== entry.browserId ||
-      !browserAllowedInSlot(slot, entry.browserId) || config.browser !== entry.browser ||
+      !browserCarriesChatsInSlot(slot, entry.browserId) || config.browser !== entry.browser ||
       (config.profileId ?? null) !== entry.profileId || (config.enabled === true) !== entry.enabled)
     return approvalRevealMessage('disconnected');
   const observed = extensionVersions.get(entry.browserId);
@@ -1396,7 +1419,7 @@ async function approvalRevealRefusal(entry: ApprovalRevealTarget): Promise<strin
       (latestConfig.enabled === true) !== entry.enabled) return approvalRevealMessage('profile');
   const current = slotConnection(entry.slot);
   if (current.state !== 'connected' || current.browserId !== entry.browserId ||
-      !browserAllowedInSlot(entry.slot, entry.browserId)) return approvalRevealMessage('disconnected');
+      !browserCarriesChatsInSlot(entry.slot, entry.browserId)) return approvalRevealMessage('disconnected');
   const latestObserved = extensionVersions.get(entry.browserId);
   const latestRevealAt = revealBrowsers.get(entry.browserId);
   const latestHostMatches = latestConfig.browser === 'cos'
@@ -1431,7 +1454,7 @@ export async function requestApprovalCardReveal(target: {
   const config = getSlotRoutingConfig(slot);
   const connection = slotConnection(slot);
   const browserId = connection.browserId;
-  if (!config || connection.state !== 'connected' || !browserId || !browserAllowedInSlot(slot, browserId))
+  if (!config || connection.state !== 'connected' || !browserId || !browserCarriesChatsInSlot(slot, browserId))
     throw new Error(approvalRevealMessage('disconnected'));
   const slotAuthorityRevision = sessionSlotAuthorityRevision(session.id);
   const requestId = randomUUID();
@@ -1524,7 +1547,7 @@ export async function revealChatInBrowser(conversationId: string, requestedSlot?
 }
 
 function takeReveals(browser: string | null): string[] {
-  const taken = pendingReveals.filter(entry => browserAllowedInSlot(entry.slot, browser) &&
+  const taken = pendingReveals.filter(entry => browserCarriesChatsInSlot(entry.slot, browser) &&
     !chatHeldElsewhere(entry.conversationId, browser));
   for (const entry of taken) {
     pendingReveals.splice(pendingReveals.indexOf(entry), 1);
@@ -2363,7 +2386,7 @@ function json(res: http.ServerResponse, status: number, body: unknown, origin: s
   };
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-slot-proof';
+    headers['access-control-allow-headers'] = 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-accessory, x-extension-engine, x-extension-slot-proof';
     headers['access-control-allow-methods'] = 'GET, POST, OPTIONS';
   }
   res.writeHead(status, headers);
@@ -2605,7 +2628,10 @@ function tooLarge(res: http.ServerResponse, origin: string | null): void {
 
 function rateLimited(): boolean {
   const now = Date.now();
-  if (now - requestWindow.start > 60_000) requestWindow = { start: now, count: 0 };
+  // A clock corrected backwards leaves the window starting in the future; it would never close.
+  const behind = requestWindow.start - now;
+  if (behind >= 1000) logInfo(`bridge: the clock moved back ${Math.round(behind / 1000)} s; the request limit starts counting again`);
+  if (now < requestWindow.start || now - requestWindow.start > 60_000) requestWindow = { start: now, count: 0 };
   requestWindow.count += 1;
   return requestWindow.count > RATE_LIMIT;
 }
@@ -3907,7 +3933,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
   if (!opened) throw new Error('This summary can no longer be used. Start Compact & Resume again.');
   if (sourceBrowser) {
     const slot = await owningSlot(sessionId);
-    if (!slot || !browserAllowedInSlot(slot, sourceBrowser)) throw new Error(slotRefusal(slot));
+    if (!slot || !browserCarriesChatsInSlot(slot, sourceBrowser)) throw new Error(slotRefusal(slot));
     await persistResumeSourceBrowser(opened.token, sourceBrowser, slot);
   }
   queueResumeCommand(sessionId, opened.token, sourceBrowser);
@@ -4033,7 +4059,8 @@ export async function openWaitingChatInBackground(conversationId: string, sessio
     logInfo(`recovery: ${conversationId} is already observed in slot ${slot}; probing history without opening another tab`);
     return true;
   }
-  return queueBrowserRecovery(conversationId, sessionId, `no-tab:history-wait:${wakeAt}`, 'no-tab');
+  return queueBrowserRecovery(conversationId, sessionId, `no-tab:history-wait:${wakeAt}`, 'no-tab', 0, now,
+    undefined, true, slot);
 }
 /** Account migration's fence: a running turn, local tool or native approval card on the current chat. */
 export function accountMigrationBusy(summary: SessionSummary): boolean {
@@ -4177,20 +4204,48 @@ const goalSlotWaits = new Map<string, { at: number; paused: boolean }>();
 /** Ready Goal messages held at the native Send by Chats working at once; true while ChatGPT's pause holds them. */
 const goalSendSlotWaits = new Map<string, boolean>();
 
-async function handle(req: http.IncomingMessage, res: http.ServerResponse, listenerSlot: ChatSlot = 1): Promise<void> {
+async function handle(req: http.IncomingMessage, res: http.ServerResponse, listenerSlot: ChatSlot = 1,
+  accessoryListener = false): Promise<void> {
   const receivedAt = Date.now();
   const { ok: originAllowed, origin } = originOf(req);
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const route = url.pathname;
 
+  const chromeAccessory = accessoryListener;
+  if (chromeAccessory) {
+    const requestedSlot = Number(req.headers['x-extension-slot']);
+    if (requestedSlot !== 1 && requestedSlot !== 2 && requestedSlot !== 3)
+      return json(res, 400, { error: 'slot_required' }, origin);
+    listenerSlot = requestedSlot;
+    const requestedConfig = getSlotRoutingConfig(listenerSlot);
+    if (requestedConfig?.browser !== 'cos')
+      return json(res, 403, { error: 'chrome_accessory_not_enabled_for_slot', slot: listenerSlot }, origin);
+    if (route === '/hello' || route === '/pair' || route === '/status')
+      logInfo(`chrome accessory: ${route} slot=${listenerSlot} result=received`);
+  }
+
   const slotConfig = getSlotRoutingConfig(listenerSlot);
-  const externalSlot = slotRoutingReady() && slotAllowsExternalBrowser(slotConfig);
+  // The fixed-port accessory is authorized by its explicit encrypted pairing, not
+  // by the per-slot external-browser toggle. That toggle controls chat custody;
+  // this listener only transports short-lived browser-tool RPCs.
+  const externalSlot = slotRoutingReady() && (chromeAccessory
+    ? slotConfig?.browser === 'cos'
+    : slotAllowsExternalBrowser(slotConfig));
   // Capture before any request-body or secure-storage await. A revoke must invalidate
   // an older /pair request even while its HTTP body is still arriving.
   const externalRequestGeneration = externalSlot ? externalBrowserAuthorizationGeneration(listenerSlot) : null;
   let externalAuthorizationGeneration: number | null = null;
   if (req.method !== 'OPTIONS' && slotRoutingReady() && req.headers['x-extension-host'] === 'browser' && !externalSlot) {
-    return json(res, 403, { error: 'external_browser_not_configured_for_slot' }, origin);
+    // A single installed Chrome extension defaults to Slot 1. If exactly one other
+    // enabled slot owns an external profile, tell discovery its real listener so the
+    // default profile can pair there without guessing or exposing credentials.
+    const eligible = ([1, 2, 3] as const).filter(slot => slot !== listenerSlot &&
+      slotAllowsExternalBrowser(getSlotRoutingConfig(slot)));
+    const target = eligible.length === 1 ? eligible[0]! : null;
+    const redirectPort = target === null ? null : target === 1
+      ? bridgePort() : secondaryBridgeServers.get(target)?.port ?? null;
+    return json(res, 403, { error: 'external_browser_not_configured_for_slot',
+      ...(target !== null && redirectPort !== null ? { externalBrowserSlot: target, externalBrowserPort: redirectPort } : {}) }, origin);
   }
   if (req.method !== 'OPTIONS' && req.headers['x-extension-host'] === 'cos' && slotConfig?.browser !== 'cos')
     return json(res, 403, { error: 'built_in_browser_not_configured_for_slot' }, origin);
@@ -4229,7 +4284,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine, x-extension-slot-proof',
+      'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-accessory, x-extension-engine, x-extension-slot, x-extension-slot-proof',
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       // Chrome asks for this before letting an extension reach a loopback address.
       'access-control-allow-private-network': 'true',
@@ -4259,9 +4314,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     if (externalSlot && req.headers['x-extension-host'] === 'browser') {
       const browserId = browserOf(req);
       const paired = !!browserId && await externalBrowserCredential(listenerSlot, browserId) !== null;
+      if (chromeAccessory) logInfo(`chrome accessory: /hello slot=${listenerSlot} result=${paired ? 'paired' : 'needs-approval'}`);
       return json(res, 200, { app: 'chat-on-steroids', version: APP_VERSION, bridge: BRIDGE_PROTOCOL,
         compatible: extensionProtocol(req) === null ? null : protocolCompatible(req), paired,
-        disconnected: false, slot: listenerSlot, instance: await bridgeInstance() }, origin);
+        disconnected: false, slot: listenerSlot, accessory: slotConfig?.browser === 'cos',
+        accessoryPort: slotConfig?.browser === 'cos' && chromeAccessoryServer?.listening ? chromeAccessoryBoundPort : null,
+        accessoryWakeConnected: chromeAccessory ? chromeAccessoryWake?.connected('accessory') === true : undefined,
+        accessoryPollRequested: chromeAccessory && browserControl.accessoryNeedsPoll(browserId ?? '') && chromeAccessoryWake?.connected('accessory') !== true,
+        instance: await bridgeInstance() }, origin);
     }
     const stored = await getSecret('bridgeToken');
     return json(
@@ -4299,7 +4359,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const storage = await secureStorageStatus();
       if (!pairingCurrent()) return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
       if (!storage.available) return json(res, 503, { error: 'secure_storage_unavailable' }, origin);
-      const pairing = await pairExternalSlot(listenerSlot, browserId, pairingGeneration);
+      const pairing = await pairExternalSlot(listenerSlot, browserId, pairingGeneration, chromeAccessory);
       if (pairing && 'error' in pairing)
         return json(res, 409, { error: pairing.error }, origin);
       if (pairing) pairingGeneration = pairing.generation;
@@ -4311,6 +4371,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const instance = await bridgeInstance();
       if (!pairingCurrent())
         return json(res, 409, { error: 'native_approval_required_or_denied' }, origin);
+      if (chromeAccessory) logInfo(`chrome accessory: /pair slot=${listenerSlot} result=accepted`);
       return json(res, 200, { token: pairing.credential, instance }, origin);
     }
     const credentialEpoch = browserCredentialEpoch;
@@ -4408,6 +4469,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
   // consume the browser's shared budget before failing origin/authentication.
   if (rateLimited()) return json(res, 429, { error: 'rate_limited' }, origin);
   if (noteBrowserSeen(req, listenerSlot)) changed();
+
+  // Chrome accessory mode has no chat custody. Only browser-control RPCs and an
+  // empty status heartbeat may pass this boundary.
+  if (chromeAccessory) {
+    if (route === '/status' && req.method === 'POST') {
+      const lastLogged = chromeAccessoryStatusLogAt.get(listenerSlot) ?? 0;
+      if (Date.now() - lastLogged >= BROWSER_PRESENT_MS) {
+        chromeAccessoryStatusLogAt.set(listenerSlot, Date.now());
+        logInfo(`chrome accessory: /status slot=${listenerSlot} result=accepted`);
+      }
+      return json(res, 200, { ok: true, accessory: true, slot: listenerSlot,
+        language: getConfig().ui.language ?? null, appearance: extensionAppearance(),
+        accessoryLease: browserControl.accessoryLeaseStatus(),
+        accessoryWakeConnected: chromeAccessoryWake?.connected('accessory') === true,
+        accessoryPollRequested: browserControl.accessoryNeedsPoll(browserOf(req) ?? '') && chromeAccessoryWake?.connected('accessory') !== true }, origin);
+    }
+    if (route !== '/browser-control' || req.method !== 'POST')
+      return json(res, 403, { error: 'chrome_accessory_route_forbidden' }, origin);
+  }
 
   // Only an explicit login operation accepts a session. Never put cookies in diagnostics,
   // command journals, status snapshots, recorder events or HTTP error descriptions.
@@ -4519,12 +4599,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const body = await readBody(req) as Record<string, unknown>;
     if (!body || typeof body.browserId !== 'string' || !/^[a-f\d-]{36}$/i.test(body.browserId))
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
+    if (body.action === 'release-lease') {
+      const released = browserControl.releaseAccessoryLease('manual', body.browserId);
+      logInfo(`chrome accessory: lease release requested slot=${listenerSlot} result=${released ? 'released' : 'already-free-or-not-owner'}`);
+      return json(res, released ? 200 : 409, { ok: released, accessoryLease: browserControl.accessoryLeaseStatus() }, origin);
+    }
+    const controlSlot = getSlotRoutingConfig(listenerSlot);
+    // The fixed-port accessory has already passed this slot's encrypted profile
+    // credential check above. It is a tool transport only: requiring chat-browser
+    // ownership/presence here incorrectly rejects a valid accessory (and can never
+    // grant it chat custody).
+    if (!chromeAccessory && req.headers['x-extension-host'] === 'browser' && controlSlot?.browser === 'cos' &&
+        controlSlot.externalBrowserEnabled === true)
+      return json(res, 409, { error: 'chrome_accessory_fixed_port_required', port: CHROME_ACCESSORY_PORT }, origin);
     // The authenticated extension profile id in the header and this body's UUID are
     // separate identities: the latter belongs to extension/browser-control.js. Slot custody
     // comes from this listener plus the profile credential; the broker scopes that UUID by it.
     if (body.action === 'poll' && typeof body.enabled === 'boolean' && typeof body.name === 'string') {
       const caps = effectiveCapabilities(getConfig());
-      return json(res, 200, { ...browserControl.poll(listenerSlot, body.browserId, body.name, body.enabled), policy: { read: caps.screen, write: caps.control } }, origin);
+      const transport = req.headers['x-extension-host'] === 'cos' ? 'cos' : 'chrome-accessory';
+      try {
+        const result = browserControl.poll(listenerSlot, body.browserId, body.name, body.enabled, transport);
+        if (chromeAccessory) logInfo(`chrome accessory: /browser-control poll slot=${listenerSlot} transport=${transport} enabled=${body.enabled} status=200 requests=${result.requests.length}`);
+        return json(res, 200, { ...result, policy: { read: caps.screen, write: caps.control } }, origin);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'poll_failed';
+        if (chromeAccessory) logWarn(`chrome accessory: /browser-control poll slot=${listenerSlot} transport=${transport} enabled=${body.enabled} status=503 error=${reason}`);
+        return json(res, 503, { error: 'browser_control_unavailable' }, origin);
+      }
     }
     if (typeof body.id !== 'string' || typeof body.epoch !== 'string' || body.id.length > 100 || body.epoch.length > 100)
       return json(res, 400, { error: 'invalid_browser_request' }, origin);
@@ -4537,6 +4639,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         return sessionId ? [{ owner, sessionId }] : [];
       });
       const command = await browserControl.claim(listenerSlot, body.browserId, body.id, body.epoch, proofs);
+      if (command)
+        logInfo(`tools: ${command.tool} slot=${command.slot} via=${chromeAccessory ? 'chrome-accessory' : 'cos'}`);
       return json(res, command ? 200 : 409, { command }, origin);
     }
     if (body.action === 'check') {
@@ -4567,7 +4671,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     if (!Array.isArray(body?.['projects']) || body['projects'].length > 400) return json(res, 400, { error: 'bad_request' }, origin);
     const browserId = browserOf(req);
     const slot = slotRoutingReady() ? observedSlotForTabPolicy(browserId) : 1;
-    if (!slot || !browserAllowedInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    if (!slot || !browserCarriesChatsInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     const changed = await noteChatgptProjects(body['projects'] as Array<{ id: unknown; name: unknown }>, Date.now(), body['workspace'], slot, browserId);
     return json(res, 200, { ok: true, changed }, origin);
   }
@@ -4606,7 +4710,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
     const browserId = browserOf(req);
     const slot = slotRoutingReady() ? observedSlotForTabPolicy(browserId) : 1;
-    if (!slot || !browserAllowedInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
+    if (!slot || !browserCarriesChatsInSlot(slot, browserId)) return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     const accountProof = await chatgptAccountForSlot(slot);
     if (slot !== 1 && !accountProof) return json(res, 409, { error: 'slot_account_unverified' }, origin);
     const accountHash = accountProof?.accountHash;
@@ -4646,6 +4750,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     }
     return json(res, ok ? 200 : 409, { ok }, origin);
   }
+  if (route === '/browser/web-chat-title' && req.method === 'POST') {
+    const body = await readBody(req, 2048);
+    const browser = webTitleBrowser(req);
+    const accepted = browser !== null && acceptWebChatTitle(browser, body);
+    return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
+  }
+
   if (route === '/browser/preferences' && req.method === 'POST') {
     const accepted = acknowledgeBrowserPreferences(await readBody(req));
     return json(res, accepted ? 200 : 409, { ok: accepted }, origin);
@@ -4735,7 +4846,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const session = await findSessionByConversation(id, { includeHistorical: true, requireUnique: true }).catch(() => null);
       if (!session || !session.chatIds.includes(id)) return false;
       const slot = await owningSlot(session.id);
-      return slot !== null && browserAllowedInSlot(slot, browserId);
+      return slot !== null && browserCarriesChatsInSlot(slot, browserId);
     }));
     const jarvisOpenSet = new Set(jarvisConversations.filter((_, index) => approvedJarvis[index]));
     const ownedLive = (await Promise.all(live.map(async row =>
@@ -4769,8 +4880,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const repairAction = url.searchParams.get('repairAction');
     const action = repairAction === 'reloaded' || repairAction === 'reopened' || repairAction === 'resumed' ||
       repairAction === 'preserved' || repairAction === 'present' ? repairAction : null;
+    const temporaryChat = action === 'preserved' && url.searchParams.get('preservedFor') === 'temporary-chat';
     if (repaired) {
-      await confirmRepair(repaired.slice(0, 64), action, browserId);
+      await confirmRepair(repaired.slice(0, 64), action, browserId, temporaryChat);
     } else if (repairFailed) {
       await failRepairAttempt(repairFailed.slice(0, 64), action, url.searchParams.get('why'), url.searchParams.get('detail')?.slice(0, 80) ?? null, url.searchParams.get('approval') === '1');
     }
@@ -4784,7 +4896,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const revival = revivals[0] ?? null;
     const inputRows = await listInputs();
     const browser = browserId;
-    if (browser) browserSeenAt.set(browser, Date.now());
+    if (browser) {
+      const previousSeenAt = browserSeenAt.get(browser) ?? 0;
+      browserSeenAt.set(browser, Date.now());
+      if (chromeAccessory && Date.now() - previousSeenAt >= BROWSER_PRESENT_MS)
+        logInfo(`chrome accessory: /status slot=${listenerSlot} result=accepted`);
+    }
     if (browser && req.method === 'POST') {
       browserChats.set(browser, openSet);
       browserJarvisChats.set(browser, jarvisOpenSet);
@@ -4806,11 +4923,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       (await resumeNewChatBrowserAllowed(input.id, browser)) &&
       (!otherBrowser || await resumeNewChatPinnedToBrowser(input.id, browser)) ? input : null)))
       .filter((input): input is NonNullable<typeof input> => input !== null);
+    for (const input of pendingInputs) {
+      const sessionId = inputRows.find(row => row.id === input.id)?.sessionId;
+      if (!sessionId) continue;
+      const slot = await owningSlot(sessionId);
+      if (!slot || getSlotRoutingConfig(slot)?.browser !== 'cos' || !browser ||
+          !embeddedBrowserBindingMatches(slot, browser) || loggedChatCarriers.has(input.id)) continue;
+      loggedChatCarriers.add(input.id);
+      while (loggedChatCarriers.size > 500) loggedChatCarriers.delete(loggedChatCarriers.values().next().value!);
+      logInfo(`routing: chat ${input.conversationId ?? sessionId} slot=${slot} carrier=cos`);
+    }
     const ownedInputRows = (await Promise.all(inputRows.map(async row =>
       await slotAllowsInput(browser, row) ? row : null)))
       .filter((row): row is NonNullable<typeof row> => row !== null);
     const pendingIds = new Set((await pendingBrowserInputs()).map(input => input.id));
     for (const id of openingCustody.keys()) if (!pendingIds.has(id)) openingCustody.delete(id);
+    const titleBrowser = req.method === 'POST' ? webTitleBrowser(req) : null;
+    const webChatTitleCheck = titleBrowser ? offerWebChatTitleCheck(titleBrowser) : undefined;
     return json(
       res,
       200,
@@ -4828,6 +4957,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
           [surface, apps.map(({ appId, linkId, name }) => ({ appId, linkId, name }))])),
         pluginRefreshRequests: otherBrowser ? [] : (await authorizedPluginRefreshPublications(getConfig().ui.autoRefreshPlugins === true)).map(({ surface, schemaId, connectorName }) => ({ surface, schemaId, connectorName })),
         browserPreferenceRequest: pendingBrowserPreferenceRequest(),
+        ...(webChatTitleCheck ? { webChatTitleCheck } : {}),
         projectCreateRequests: !takesWork || !observedSlotForTabPolicy(browser)
           ? [] : await pendingProjectCreates(observedSlotForTabPolicy(browser)!),
         inputOpeningIds: ownedInputRows.filter(row => !['sent', 'failed', 'cancelled'].includes(row.state)).map(row => row.id),
@@ -4861,16 +4991,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         browserWorkArea: currentBrowserWorkArea(),
         browserWindowBounds: browserWindowBounds(),
         jarvisPlaybackRequests: [...jarvisPlaybackRequests.values()].filter(row => row.browserId === browser &&
-          browserAllowedInSlot(row.slot, browser) && (row.action === 'play' || (row.tabId !== null && row.documentId !== null)))
+          browserCarriesChatsInSlot(row.slot, browser) && (row.action === 'play' || (row.tabId !== null && row.documentId !== null)))
           .map(({ id, action, sessionId, conversationId, messageId, turnId, tabId, documentId }) =>
             ({ id, action, sessionId, conversationId, messageId, ...(turnId ? { turnId } : {}), ...(tabId !== null ? { tabId } : {}),
               ...(documentId !== null ? { documentId } : {}) })),
         commands: slotRoutingReady()
-          ? commands.filter(row => row.slot && browserAllowedInSlot(row.slot, browser)).length
+          ? commands.filter(row => row.slot && browserCarriesChatsInSlot(row.slot, browser)).length
           : commands.length,
         // Rendering custody follows the actual command ledger, including its retirement.
         commandIds: commands.filter(row => !slotRoutingReady() ||
-          (row.slot !== undefined && row.slot !== null && browserAllowedInSlot(row.slot, browser)))
+          (row.slot !== undefined && row.slot !== null && browserCarriesChatsInSlot(row.slot, browser)))
           .map(command => command.id),
         revival: takesWork ? revival : null,
         revivals: takesWork ? revivals : [],
@@ -4914,7 +5044,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const pageUnavailable = request?.action === 'play' && tabId === -1 && documentId === 'unknown' &&
       (outcome === 'unavailable' || outcome === 'refused');
     const reason = typeof body['reason'] === 'string' && /^[a-zA-Z0-9:._-]{1,100}$/.test(body['reason']) ? body['reason'] : null;
-    if (!request || !browser || request.browserId !== browser || !browserAllowedInSlot(request.slot, browser) ||
+    if (!request || !browser || request.browserId !== browser || !browserCarriesChatsInSlot(request.slot, browser) ||
         body['conversationId'] !== request.conversationId || body['messageId'] !== request.messageId ||
         (!pageUnavailable && (tabId === null || !documentId)) ||
         (request.action === 'play' && !['played', 'absent', 'unavailable', 'refused'].includes(String(outcome))) ||
@@ -4975,6 +5105,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const raw = await readBody(req);
     const id = raw && typeof raw === 'object' ? conversationId((raw as Record<string, unknown>)['conversationId']) : null;
     if (!id) return json(res, 400, { error: 'invalid_request' }, origin);
+    browserControl.releaseAccessoryLeaseForConversation(id);
     const ended = await failInputsForDeletedConversation(id);
     logWarn(`bridge: ChatGPT says chat ${id} was deleted${ended ? `; ${ended} waiting message(s) ended` : ''}`);
     return json(res, 200, { ok: true, ended }, origin);
@@ -5406,7 +5537,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       // Slot 1 just because a Slot 2/3 page sent an unverified /correlations.
       if ((sessionSlot !== null && sessionSlot !== 1) || (observedSlot !== null && observedSlot !== 1)) {
         if (!originBrowser || !sessionSlot || sessionSlot !== observedSlot ||
-            !browserAllowedInSlot(sessionSlot, originBrowser) ||
+            !browserCarriesChatsInSlot(sessionSlot, originBrowser) ||
             !nativeSlotBrowserBinding(sessionSlot, originBrowser))
           return json(res, 409, { error: 'slot_request_owner_unverified' }, origin);
       }
@@ -5471,7 +5602,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const binding = ownerSlot && browserId ? nativeSlotBrowserBinding(ownerSlot, browserId) : null;
     if (sessionId && ownerSlot && ownerSlot === browserSlot && browserId &&
         (ownerSlot === 1 || binding !== null) &&
-        (!slotRoutingReady() || browserAllowedInSlot(ownerSlot, browserId))) {
+        (!slotRoutingReady() || browserCarriesChatsInSlot(ownerSlot, browserId))) {
       for (const requestId of confirmed) {
         const exact = requestCorrelation(requestId);
         if (exact?.sessionId !== sessionId || exact.conversationId !== id) continue;
@@ -5516,7 +5647,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const slot = owner ? await owningSlot(owner.id) : null;
       if (!owner || (known && known.conversationId !== id) ||
           (staged && staged.conversationId && staged.conversationId !== id) ||
-          !slot || !browserAllowedInSlot(slot, browser))
+          !slot || !browserCarriesChatsInSlot(slot, browser))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
     }
     // Normal worker binding happens on the exact command ACK. `/events` is the lost-ACK
@@ -6880,7 +7011,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const session = checkpoint ? await getSession(checkpoint.sessionId).catch(() => null) :
         id ? await findSessionByConversation(id, { requireUnique: true }).catch(() => null) : null;
       const slot = session ? await owningSlot(session.id) : null;
-      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+      if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req)))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
     }
     if (checkpoint && (migrationPrincipalUnknown(checkpointToken) || accountMigrationPrincipalBlocked(checkpoint.sessionId, checkpoint.from)) &&
@@ -7859,7 +7990,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       if (command.spec.conversationId !== reportedConversation) continue;
       if (slotRoutingReady()) {
         const slot = await ensureCommandSlot(command);
-        if (!slot || !browserAllowedInSlot(slot, browserOf(req))) continue;
+        if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req))) continue;
       }
       const revival = revivalFor(command.spec.agent, command.spec.runId);
       if (!revival || revival.conversationId !== reportedConversation) continue;
@@ -7895,7 +8026,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const command = commands.find((entry) => entry.id === wanted);
     if (command && slotRoutingReady()) {
       const slot = await ensureCommandSlot(command);
-      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+      if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req)))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
       if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
@@ -8158,7 +8289,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     if (slotRoutingReady()) {
       const slot = await ensureCommandSlot(command);
-      if (!slot || !browserAllowedInSlot(slot, browserOf(req)) || !authority.isCurrent())
+      if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req)) || !authority.isCurrent())
         return json(res, 409, { error: 'slot_browser_unverified' }, origin);
     }
     if (command.spec.type === 'stop' || command.owner !== client || command.claimedAt === null ||
@@ -8339,7 +8470,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const command = commands.find(entry => entry.id === body['id']);
     if (command && slotRoutingReady()) {
       const slot = await ensureCommandSlot(command);
-      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+      if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req)))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
       if (!currentEmbeddedHttpGeneration(req) || (claimAuthority && !claimAuthority.isCurrent()))
         return json(res, 409, { error: 'slot_browser_unverified' }, origin);
@@ -8427,7 +8558,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const ownedCommand = commands.find((command) => command.id === id) ?? null;
     if (ownedCommand && slotRoutingReady()) {
       const slot = await ensureCommandSlot(ownedCommand);
-      if (!slot || !browserAllowedInSlot(slot, browserOf(req)))
+      if (!slot || !browserCarriesChatsInSlot(slot, browserOf(req)))
         return json(res, 409, { error: 'slot_browser_unverified', message: slotRefusal(slot) }, origin);
     }
     if (ownedCommand && !currentAckAuthority(ownedCommand))
@@ -9145,6 +9276,21 @@ const bridgeDrains = new Set<Promise<void>>();
 const secondaryBridgeServers = new Map<2 | 3, {
   server: http.Server; port: number; wake: ReturnType<typeof attachBrowserWake>
 }>();
+const testChromeAccessoryPort = Number(process.env.CLF_TEST_CHROME_ACCESSORY_PORT);
+const accessoryBridgeTestMode = process.env.VITEST === 'true';
+const CHROME_ACCESSORY_PORT = accessoryBridgeTestMode
+  ? Number.isInteger(testChromeAccessoryPort) && testChromeAccessoryPort >= 1024 && testChromeAccessoryPort <= 65535
+    ? testChromeAccessoryPort : 0
+  : CHROME_ACCESSORY_BRIDGE_PORT;
+let chromeAccessoryServer: http.Server | null = null;
+let chromeAccessoryBoundPort = 0;
+const chromeAccessoryStatusLogAt = new Map<ChatSlot, number>();
+
+/** The accessory listener uses an ephemeral loopback port in tests so it cannot touch a live app. */
+export function chromeAccessoryPortForTests(): number | null {
+  return accessoryBridgeTestMode && chromeAccessoryServer?.listening && chromeAccessoryBoundPort > 0
+    ? chromeAccessoryBoundPort : null;
+}
 let dropSpawnRequestListener: (() => void) | null = null;
 let dropReviveRequestListener: (() => void) | null = null;
 let dropWorkerChatReadyListener: (() => void) | null = null;
@@ -9584,6 +9730,8 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   // not module evaluation. Their durable acceptance still owns expiry.
   pickupWatchFloor = Date.now();
   compactionWatchFloor = pickupWatchFloor;
+  await startChromeAccessoryBridge().catch(error =>
+    logWarn(`chrome accessory bridge unavailable on 127.0.0.1:${CHROME_ACCESSORY_PORT}: ${error instanceof Error ? error.message : String(error)}`));
   bridgeRecovering = false;
   // Anything restored from the previous run goes out now rather than waiting for a
   // browser to come and ask.
@@ -9681,7 +9829,7 @@ export async function stopBridge(): Promise<void> {
     // server that request is keeping (or is about to bring) up.
     if (bridgeDesiredRunning || epoch !== bridgeLifecycleEpoch) return;
     const instance = server;
-    if (!instance) { await Promise.all(bridgeDrains); return; }
+    if (!instance) { await Promise.all([stopChromeAccessoryBridge(), ...bridgeDrains]); return; }
     browserWake?.dispose();
     browserWake = null;
     browserControl.reset();
@@ -9726,7 +9874,7 @@ export async function stopBridge(): Promise<void> {
     dropAutomaticCompactionTurnEnd?.();
     dropAutomaticCompactionTurnEnd = null;
     clearUnattributedIncident();
-    await Promise.all([drainBridgeListener(instance), ...bridgeDrains]);
+    await Promise.all([drainBridgeListener(instance), stopChromeAccessoryBridge(), ...bridgeDrains]);
     logInfo('bridge stopped');
     changed();
   });
@@ -9736,6 +9884,62 @@ export async function stopBridge(): Promise<void> {
   } finally {
     if (bridgeStopRequest === request) bridgeStopRequest = null;
   }
+}
+
+/** One fixed extension port for accessory-only navigation tools across slots. */
+async function startChromeAccessoryBridge(): Promise<void> {
+  if (chromeAccessoryServer?.listening) return;
+  const instance = http.createServer((req, res) => {
+    if (chromeAccessoryServer !== instance || bridgeRecovering || !bridgeDesiredRunning) {
+      json(res, 503, { error: 'bridge_recovering', retryable: true }, originOf(req).origin);
+      return;
+    }
+    handle(req, res, 1, true).catch((err: Error) => {
+      if (err instanceof ExternalAuthorizationRevokedError) return json(res, 401, { error: 'slot_browser_unauthorised' }, originOf(req).origin);
+      logWarn(`chrome accessory request failed: ${err.message}`);
+      if (!res.headersSent) json(res, 500, { error: 'internal' }, originOf(req).origin);
+    });
+  });
+  instance.headersTimeout = 15_000;
+  instance.requestTimeout = 30_000;
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: NodeJS.ErrnoException): void => { instance.removeListener('listening', onListening); reject(error); };
+    const onListening = (): void => { instance.removeListener('error', onError); resolve(); };
+    instance.once('error', onError);
+    instance.once('listening', onListening);
+    instance.listen(CHROME_ACCESSORY_PORT, '127.0.0.1');
+  });
+  const address = instance.address();
+  if (!address || typeof address === 'string') throw new Error('Chrome accessory bridge has no TCP address');
+  chromeAccessoryBoundPort = address.port;
+  instance.on('error', error => logWarn(`chrome accessory bridge error: ${error.message}`));
+  chromeAccessoryServer = instance;
+  chromeAccessoryWake = attachBrowserWake(instance, req => {
+    if (chromeAccessoryServer !== instance || bridgeRecovering || !bridgeDesiredRunning || !originOf(req).ok) return false;
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const slot = Number(url.searchParams.get('slot'));
+    const browser = url.searchParams.get('browser') ?? '';
+    return url.pathname === '/wake' && url.searchParams.get('host') === 'accessory' &&
+      url.searchParams.get('accessory') === '1' && (slot === 1 || slot === 2 || slot === 3) &&
+      getSlotRoutingConfig(slot)?.browser === 'cos' && /^[a-z0-9]{16,64}$/.test(browser);
+  }, async (candidate, req) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const slot = Number(url.searchParams.get('slot'));
+    const browser = url.searchParams.get('browser') ?? '';
+    return (slot === 1 || slot === 2 || slot === 3) &&
+      await externalBrowserAuthorized(slot, browser, candidate);
+  });
+  logInfo(`chrome accessory bridge listening on 127.0.0.1:${chromeAccessoryBoundPort}`);
+}
+
+async function stopChromeAccessoryBridge(): Promise<void> {
+  const instance = chromeAccessoryServer;
+  if (!instance) return;
+  chromeAccessoryServer = null;
+  chromeAccessoryBoundPort = 0;
+  chromeAccessoryWake?.dispose();
+  chromeAccessoryWake = null;
+  await drainBridgeListener(instance);
 }
 
 /** Final app teardown: stop the bridge and permanently reject later starts in this process. */
@@ -10331,6 +10535,8 @@ export interface ResumeJobView {
   canRecreate?: boolean;
   /** Human-only escape hatch; never use to infer that the destination was not sent. */
   canResolveUncertain?: boolean;
+  /** Terminal ambiguous destination that has released source inputs and needs a user choice. */
+  decisionRequired?: boolean;
   pickup?: { state: 'waiting' | 'offered' | 'claimed'; route: 'extension' | 'browser-opener'; host?: 'cos' | 'browser' | 'unknown'; version?: string; build?: string | null };
 }
 
@@ -10360,7 +10566,7 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
   // A current B always wins over an old aborted A. After restart the in-memory
   // session token is gone, but the failed pre-Send WAL still owns the recovery button.
   const entry = continuationForSession(sessionId) ??
-    (token ? continuationByToken(token) : null) ?? failedResumeForSession(sessionId);
+    (token ? continuationByToken(token) : null) ?? continuationNeedingDecisionForSession(sessionId) ?? failedResumeForSession(sessionId);
   if (!entry) return null;
   const command = commands.find((cmd) => cmd.spec.type === 'resume' && cmd.spec.sessionId === sessionId);
   const browser = command?.progress?.browserId ? extensionVersions.get(command.progress.browserId) : null;
@@ -10378,7 +10584,7 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
   const stage: ResumeStage =
     entry.state === 'committed'
       ? 'done'
-      : entry.state === 'aborted'
+      : entry.state === 'aborted' || entry.state === 'needs-decision'
         ? 'failed'
         : entry.error === 'project-home-draft-blocked' && !command
           ? 'failed'
@@ -10410,19 +10616,52 @@ export function resumeJobFor(sessionId: string): ResumeJobView | null {
       (entry.state === 'aborted'
         ? !entry.recreatedFrom && preSendAbandonRescuable(entry)
         : entry.state === 'awaiting-summary' || entry.state === 'awaiting-chat'),
-    canResolveUncertain: unresolvedDestinationForSession(sessionId)?.token === entry.token
+    canResolveUncertain: unresolvedDestinationForSession(sessionId)?.token === entry.token,
+    decisionRequired: entry.state === 'needs-decision'
   };
+}
+
+/** One exact app-owned resume child may be opened; ambiguity never guesses between chats. */
+export async function uncertainResumeDestinationSessionFor(
+  sessionId: string, token: string
+): Promise<{ id: string; conversationId: string } | null> {
+  const entry = continuationNeedingDecisionForSession(sessionId);
+  if (!entry || entry.token !== token || entry.destinationSend.state !== 'dispatched-unresolved') return null;
+  const candidates = (await indexedSessions()).filter(row => row.id !== sessionId && !row.archivedAt &&
+    row.origin?.kind === 'resume' && row.origin.fromSessionId === sessionId && !!row.conversationId &&
+    !isApiConversationId(row.conversationId));
+  return candidates.length === 1
+    ? { id: candidates[0]!.id, conversationId: candidates[0]!.conversationId! }
+    : null;
+}
+
+export async function resolveUncertainResumeChoice(
+  sessionId: string, token: string, choice: 'resume-here' | 'discard'
+): Promise<boolean> {
+  const entry = continuationNeedingDecisionForSession(sessionId);
+  if (!entry || entry.token !== token) return false;
+  const resolved = await resolveUncertainDestinationDecisionNow(sessionId, token, entry.from, choice);
+  if (!resolved) return false;
+  for (const command of commands.filter(row => row.spec.type === 'resume' &&
+    row.spec.token === token && row.spec.sessionId === sessionId))
+    retire(command, `user resolved uncertain Compact & Resume: ${choice}`);
+  if (compactionWatch.get(entry.from)?.token === token) compactionWatch.delete(entry.from);
+  const repair = repairsInFlight.get(entry.from);
+  if (repair?.reason === 'compaction' && repair.episode.startsWith(`compaction:${token}:`)) repairsInFlight.delete(entry.from);
+  changed();
+  return true;
 }
 
 /** Read-only status for a native CEO challenge. No browser fetch, tab scan or
  * outgoing message is involved. */
 export function oldUncertainResumeForCeo(sessionId: string): {
   sessionId: string; token: string; from: string; touchedAt: number;
-  state: 'claimed'; destination: 'dispatched-unresolved';
+  state: 'claimed' | 'needs-decision'; destination: 'dispatched-unresolved';
 } | null {
   const entry = unresolvedDestinationForSession(sessionId);
   return entry ? { sessionId, token: entry.token, from: entry.from,
-    touchedAt: entry.touchedAt, state: 'claimed', destination: 'dispatched-unresolved' } : null;
+    touchedAt: entry.touchedAt, state: entry.state === 'needs-decision' ? 'needs-decision' : 'claimed',
+    destination: 'dispatched-unresolved' } : null;
 }
 
 /** Called ONLY from the protected native CEO IPC after gesture + revalidation. */
@@ -10476,16 +10715,16 @@ async function provenRescueSourceBrowser(sessionId: string, token: string, from:
   ]);
   const inProcess = resumeSourceBrowserByToken.get(token);
   if (durable && ownerSlot && durableSlot === ownerSlot &&
-      browserAllowedInSlot(ownerSlot, durable) &&
+      browserCarriesChatsInSlot(ownerSlot, durable) &&
       (!inProcess || inProcess === durable)) return durable;
   // An older ticket may predate the durable token→browser write. After restart,
   // recover that missing fact only from one currently observed holder of A in
   // the session's own slot. Multiple profiles, stale tabs, or a conflicting
   // in-process claim remain ambiguous and never inherit the briefing.
-  if (!durable && ownerSlot && (!inProcess || browserAllowedInSlot(ownerSlot, inProcess))) {
+  if (!durable && ownerSlot && (!inProcess || browserCarriesChatsInSlot(ownerSlot, inProcess))) {
     const holders = chatHolders(from);
     const holder = holders.length === 1 ? holders[0] : null;
-    if (holder && (!inProcess || inProcess === holder) && browserAllowedInSlot(ownerSlot, holder)) {
+    if (holder && (!inProcess || inProcess === holder) && browserCarriesChatsInSlot(ownerSlot, holder)) {
       try {
         await persistResumeSourceBrowser(token, holder, ownerSlot);
         const [latestSlot, latestOrigin] = await Promise.all([
@@ -10493,7 +10732,7 @@ async function provenRescueSourceBrowser(sessionId: string, token: string, from:
         ]);
         if (latestSlot === ownerSlot && latestOrigin === holder &&
             chatHolders(from).length === 1 && chatHolders(from)[0] === holder &&
-            browserAllowedInSlot(ownerSlot, holder)) {
+            browserCarriesChatsInSlot(ownerSlot, holder)) {
           rescueOriginRefusals.delete(token);
           logInfo(`bridge: resgate ${token.slice(0, 8)} reidentified its source browser from one live holder in Slot ${ownerSlot}`);
           return holder;
@@ -10768,7 +11007,9 @@ async function askForTheTabToWakeIn(command: Command, lifecycle: number): Promis
   if (!current() || !session || session.conversationId !== spec.conversationId ||
     !departureAllowsRepair(session) || !tabRecoveryWanted(spec.conversationId) ||
     (!session.activeTurnId && session.lastTurnOutcome === 'stopped')) return;
-  if (queueBrowserRecovery(spec.conversationId, session.id, `no-tab:wake:${command.id}`, 'no-tab')) {
+  const ownerSlot = await owningSlot(session.id);
+  if (queueBrowserRecovery(spec.conversationId, session.id, `no-tab:wake:${command.id}`, 'no-tab', 0,
+    Date.now(), undefined, true, ownerSlot ?? undefined)) {
     logInfo(`bridge: ${spec.agent} (${spec.conversationId}) has no tab for its pending wake — asking the browser to open it once`);
   }
 }
@@ -10837,7 +11078,7 @@ function nativePlacementBrowser(command: Command): string | undefined {
   if (!assigned || command.owner || command.progress?.handoutAt || !command.slot ||
       getSlotRoutingConfig(command.slot)?.browser !== 'cos') return assigned;
   const replacement = successorEmbeddedBrowser(command.slot, assigned);
-  return replacement && browserAllowedInSlot(command.slot, replacement) ? replacement : assigned;
+  return replacement && browserCarriesChatsInSlot(command.slot, replacement) ? replacement : assigned;
 }
 
 /** The only bridge-facing hook to Ester's durable slot store and the observed
@@ -11170,7 +11411,7 @@ async function captureCompactionBrief(
         void recordNote(sessionId,
           'Compact & Resume: ChatGPT produced three incomplete handoffs. The app saved a recovery brief from the recorded session history and is opening the next chat.', token);
         const sourceSlot = await owningSlot(sessionId);
-        if (slotRoutingReady() && (!sourceSlot || !browserAllowedInSlot(sourceSlot, requestingBrowser)))
+        if (slotRoutingReady() && (!sourceSlot || !browserCarriesChatsInSlot(sourceSlot, requestingBrowser)))
           return { status: 409, body: { error: 'slot_browser_unverified', message: slotRefusal(sourceSlot) } };
         await persistResumeSourceBrowser(token, requestingBrowser, sourceSlot);
         queueResumeCommand(sessionId, token, requestingBrowser);
@@ -11236,7 +11477,7 @@ async function captureCompactionBrief(
     };
   }
   const sourceSlot = await owningSlot(sessionId);
-  if (slotRoutingReady() && (!sourceSlot || !browserAllowedInSlot(sourceSlot, requestingBrowser)))
+  if (slotRoutingReady() && (!sourceSlot || !browserCarriesChatsInSlot(sourceSlot, requestingBrowser)))
     return { status: 409, body: { error: 'slot_browser_unverified', message: slotRefusal(sourceSlot) } };
   await persistResumeSourceBrowser(token, requestingBrowser, sourceSlot);
   const command = queueResumeCommand(sessionId, token, requestingBrowser);
@@ -11370,7 +11611,7 @@ async function pendingBrowserPlacement(conversationId: string | null, browser: s
     // and without spending a pickup, until the live one ends or its lease runs out.
     !(entry.spec.type === 'resume' && projectHomeHeldByOther(commandProject(entry), entry)) &&
     (!slotRoutingReady() || (entry.slot !== undefined && entry.slot !== null &&
-      browserAllowedInSlot(entry.slot, browser))) &&
+      browserCarriesChatsInSlot(entry.slot, browser))) &&
     (!entry.placement.browserId || nativePlacementBrowser(entry) === browser) &&
     (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
       (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
@@ -11392,7 +11633,7 @@ async function pendingBrowserPlacement(conversationId: string | null, browser: s
       command.placement?.conversationId !== offerConversationAtElection || command.slot !== slotAtElection ||
       command.claimedAt !== claimedAtElection || command.owner !== null ||
       (!slotRoutingReady() ? false : command.slot === null || command.slot === undefined ||
-        !browserAllowedInSlot(command.slot, browser))) {
+        !browserCarriesChatsInSlot(command.slot, browser))) {
     if (project) releaseProjectHomeResumeReservation(project, command.id);
     return null;
   }
@@ -13036,7 +13277,8 @@ function queueBrowserRecovery(
   endedTurns = 0,
   now = Date.now(),
   assistantSource?: Repair['assistantSource'],
-  notifyBrowser = true
+  notifyBrowser = true,
+  expectedSlot?: ChatSlot
 ): boolean {
   // A blocked chat is one the user took this app's hands off, and every repair here is a hand
   // going back on: a reload restarts the rogue page's turn machinery, and a reopen gives a
@@ -13048,6 +13290,19 @@ function queueBrowserRecovery(
   if (!sessionId || !workerRecoveryAllowed(conversationId) || isChatBlocked(conversationId) || stopRequestedFor(conversationId)) return false;
   // Already answered: this chat has no page, and a fresh episode cannot change that.
   if (pagelessChats.has(conversationId)) return false;
+  // A fresh, authenticated observation is stronger than an older no-tab trigger.
+  // Do not hand the same chat to the browser repeatedly after it already confirmed
+  // that its existing tab is open; the absence proof is now stale.
+  if (reason === 'no-tab' && expectedSlot !== undefined && [...browserTabObservations.entries()].some(([browserId, observation]) => {
+    const seenAt = browserSeenAt.get(browserId) ?? 0;
+    return observation.generation === tabObservationGeneration && observation.open.has(conversationId) &&
+      observation.slot === expectedSlot && observedSlotForTabPolicy(browserId) === expectedSlot &&
+      now - observation.observedAt >= 0 && now - observation.observedAt < BROWSER_PRESENT_MS &&
+      now - seenAt >= 0 && now - seenAt < BROWSER_PRESENT_MS;
+  })) {
+    logInfo(`bridge: no-tab recovery for ${conversationId} skipped; its tab was recently observed open`);
+    return false;
+  }
   // The turn's one error reload, already spent. Checked before the episode and state guards
   // below because it outlives both: those forget a repair the moment its episode changes, and
   // the whole point here is that a *new* error on the same broken turn buys nothing.
@@ -13796,9 +14051,10 @@ async function browserTabPolicy(visible: Set<string>, slot: ChatSlot | null) {
     // Reuse the normal no-tab repair path (which carries slot ownership and
     // Retry-After fencing) instead of leaving the outbox waiting for a page.
     if (!openConversations.has(id) && reopenableInputChats.has(id)) {
+      const ownerSlot = await owningSlot(current.id);
       queueBrowserRecovery(id, current.id,
         `no-tab:new-work:${inputs.filter(row => row.conversationId === id && ['queued', 'browser', 'decision'].includes(row.state)).map(row => row.id).sort().join(',')}`,
-        'no-tab', 0);
+        'no-tab', 0, Date.now(), undefined, true, ownerSlot ?? undefined);
     }
   }
   // A cancelled send remains a tombstone, not a renderer lease. Only the durable
@@ -14758,7 +15014,10 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       // for asking, the durable dispatch stamp for writing. The brief's landing has no stamp
       // of its own, and at a quarter-hour cadence the sweep's half-minute lag does not matter.
       const since = Math.max(compactionWatchFloor, phase === 'asking' ? entry.openedAt : phase === 'writing' ? (entry.askedAt ?? now) : now);
-      watch = { token: entry.token, phase, attempts: 0, nextAt: since + COMPACTION_PICKUPS[phase].every };
+      watch = { token: entry.token, phase,
+        attempts: phase === 'opening' && entry.automatic && entry.destinationSend.state === 'dispatched-unresolved'
+          ? entry.ambiguousRecoveryPickups : 0,
+        nextAt: since + COMPACTION_PICKUPS[phase].every };
       compactionWatch.set(entry.from, watch);
     }
     const schedule = COMPACTION_PICKUPS[phase];
@@ -14803,6 +15062,23 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       }
     }
     if (now < watch.nextAt) continue;
+    if (phase === 'opening' && entry.automatic &&
+        entry.destinationSend.state === 'dispatched-unresolved' && watch.attempts >= entry.openingRetryLimit) {
+      // The last page pickup gets one normal opening interval to report exact evidence.
+      // After that, stop hourly reloads and release A; only a positive exact destination
+      // receipt or an explicit user decision may settle this ambiguous Send.
+      if (await requireUncertainDestinationDecisionNow(entry.sessionId, entry.token, entry.from)) {
+        compactionWatch.delete(entry.from);
+        if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
+        changed();
+        continue;
+      }
+      const latest = continuationByToken(entry.token);
+      if (!latest || latest.state !== 'claimed' || latest.destinationSend.state !== 'dispatched-unresolved') {
+        compactionWatch.delete(entry.from);
+        continue;
+      }
+    }
     // The handoff request is sent when the source turn has finished. While that turn still works,
     // a pickup only reloads a busy page and spends the budget: on 2026-10-12 an automatic ticket
     // filed mid-turn spent all ten pickups on a generating page, wrote "Trying to reload chat to
@@ -14953,14 +15229,29 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
     watch.streamLost = false;
     watch.attempts += 1;
     if (watch.slow) watch.slowQueuedAt = now;
-    const hourlyOpening = phase === 'opening' && entry.automatic && watch.attempts >= schedule.attempts;
+    let ambiguousExhausted = false;
+    if (quiet) {
+      const persistedPickups = await noteUncertainDestinationRecoveryPickupNow(entry.sessionId, entry.token, entry.from);
+      if (persistedPickups === null) continue;
+      watch.attempts = persistedPickups;
+      ambiguousExhausted = persistedPickups >= entry.openingRetryLimit;
+    }
+    const hourlyOpening = phase === 'opening' && entry.automatic && watch.attempts >= schedule.attempts && !ambiguousExhausted;
     watch.nextAt = now + (hourlyOpening ? AUTOMATIC_OPENING_SLOW_MS : schedule.every);
-    if (hourlyOpening && !watch.told) {
+    if (ambiguousExhausted && !watch.told) {
+      watch.told = true;
+      logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} has no destination receipt after ${entry.openingRetryLimit} pickups; stopping retries and requiring a user decision`);
+    } else if (hourlyOpening && !watch.told) {
       watch.told = true;
       logWarn(`bridge: compaction ticket ${entry.token.slice(0, 8)} for ${entry.from} could not open its new chat after ${schedule.attempts} pickups — trying once an hour`);
     }
     if (quiet) {
       logInfo(`bridge: compaction ticket ${entry.token.slice(0, 8)} ${phase} pickup ${watch.attempts} of ${schedule.attempts}: its new chat has not reported back and its send is not replayed`);
+      if (ambiguousExhausted && await requireUncertainDestinationDecisionNow(entry.sessionId, entry.token, entry.from)) {
+        compactionWatch.delete(entry.from);
+        if (repairsInFlight.get(entry.from)?.reason === 'compaction') repairsInFlight.delete(entry.from);
+        changed();
+      }
       continue;
     }
     queued = true;
@@ -15024,7 +15315,9 @@ async function queueMissingTab(conversationId: string, working: boolean, now = D
   if (!slot && !goalActiveFor(conversationId) && (session.toolCalls ?? 0) === 0) return declined('it has never called a tool');
   if (!working && slot?.role !== 'worker' && !(goalActiveFor(conversationId) && goalPendingReplyFor(conversationId))) return declined('no turn is running in it');
   const wentAt = slot?.detachedAt ?? session.endedAt ?? now;
-  if (queueBrowserRecovery(conversationId, session.id, `no-tab:${wentAt}`, 'no-tab', 0, now)) {
+  const ownerSlot = await owningSlot(session.id);
+  if (queueBrowserRecovery(conversationId, session.id, `no-tab:${wentAt}`, 'no-tab', 0, now,
+    undefined, true, ownerSlot ?? undefined)) {
     logInfo(`bridge: ${name} has no tab — asking the browser to open the exact chat once`);
   } else {
     declined('a browser action for it is already pending');
@@ -15784,10 +16077,11 @@ function attributionRepairCurrent(repair: Repair, session: SessionSummary | null
  * nothing and closes nothing, which is the only safe reading of it.
  */
 async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'resumed' | 'preserved' | 'present' | null,
-  browserId: string | null): Promise<void> {
+  browserId: string | null, temporaryChat = false): Promise<void> {
   for (const [conversationId, repair] of repairsInFlight) {
     if (repair.state === 'handed' && repair.token === token) {
       if (!compactionRepairCurrent(conversationId, repair)) { repairsInFlight.delete(conversationId); return; }
+      if (temporaryChat) logInfo(`bridge: ${conversationId}: Temporary Chat, not reloaded`);
       if (action === 'present') {
         // The chat had a tab again by the time the browser acted, usually the one a worker wake
         // just opened. Nothing was reloaded, so nothing is waiting to come back (#864).
@@ -15880,7 +16174,7 @@ async function confirmRepair(token: string, action: 'reloaded' | 'reopened' | 'r
       await updateRepairProgress(
         conversationId,
         repair,
-        `${action === 'reopened' ? 'Reopened' : action === 'resumed' ? 'Resumed' : 'Reloaded'} chat to ${repairPurpose(repair).to}.`
+        temporaryChat ? `Kept the recovered chat open instead of reloading while ${repairPurpose(repair).during}.` : `${action === 'reopened' ? 'Reopened' : action === 'resumed' ? 'Resumed' : 'Reloaded'} chat to ${repairPurpose(repair).to}.`
       );
       return;
     }

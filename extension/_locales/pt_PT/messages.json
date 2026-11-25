@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "Ligar"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Ligar ao Chat Marks"
+  },
   "popup_copied": {
     "message": "copiado"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "App acessível · Porta $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome acessório · Slot $1 · porta 8701 · ferramentas de navegação"
+  },
+  "popup_accessory_busy": {
+    "message": "Acessório Chrome · porta 8701 · em uso pelo Slot $1"
+  },
+  "popup_accessory_free": {
+    "message": "Acessório Chrome · porta 8701 · livre"
+  },
+  "popup_accessory_release": {
+    "message": "Libertar acessório Chrome"
   },
   "popup_state_disconnected": {
     "message": "Desligado"

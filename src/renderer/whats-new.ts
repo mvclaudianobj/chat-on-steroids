@@ -65,6 +65,16 @@ const CHAT_MARKS_2_1_54_30: Release = {
 };
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.55.1': {
+    lead: () => t("Restore a turn's edited files with Community v2.1.55 features, paired Chrome browser tools and safer chat handoffs."),
+    highlights: [
+      { icon: 'i-lock', title: () => t("Community v2.1.55 features"), text: () => t("Includes turn file restore, Skills management, per-chat storage, and safer crash recovery.") },
+      { icon: 'i-browser', title: () => t("Use paired Chrome for Playwright"), text: () => t("Supported Playwright tools use the persistent paired Chrome accessory on port 8701, with one tab per chat. File upload and unsafe code tools are explicitly unsupported.") },
+      { icon: 'i-agents', title: () => t("Keep one worker after a slot rebind"), text: () => t("Once a replacement proves the new slot binding, the previous embedded worker stops polling and cannot act with stale ownership.") },
+      { icon: 'i-retry', title: () => t("Resolve uncertain Compact & Resume sends"), text: () => t("When delivery to the destination is uncertain, the handoff waits for a decision rather than resending and risking a duplicate.") }
+    ]
+  },
+
   '2.1.54.33': CHAT_MARKS_2_1_54_33,
   '2.1.54.31': CHAT_MARKS_2_1_54_31,
   '2.1.54.30': CHAT_MARKS_2_1_54_30,

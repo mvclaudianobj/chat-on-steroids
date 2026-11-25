@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "연결"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Chat Marks에 연결"
+  },
   "popup_copied": {
     "message": "복사됨"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "앱 연결됨 · 포트 $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome 보조 브라우저 · 슬롯 $1 · 포트 8701 · 탐색 도구"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome 액세서리 · 포트 8701 · 슬롯 $1에서 사용 중"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome 액세서리 · 포트 8701 · 사용 가능"
+  },
+  "popup_accessory_release": {
+    "message": "Chrome 액세서리 해제"
   },
   "popup_state_disconnected": {
     "message": "연결 끊김"

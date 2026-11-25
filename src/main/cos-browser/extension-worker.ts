@@ -122,6 +122,11 @@ export class ExtensionWorkerLink {
     if (this.closed || this.newestVersionId !== versionId ||
         !this.workers.has(versionId)) return;
     this.boundVersionId = versionId;
+    // A newer worker's lifecycle event revokes old authority immediately, but its browserId
+    // has not yet passed the partition-owned app.slotBinding proof. Keep the old worker linked
+    // until that proof succeeds so there is no split-brain gap (and no premature shutdown when
+    // the successor cannot bind). authorize() is called only after that native bind is accepted.
+    this.retireOlderWorkers(versionId);
     this.flush();
   }
 
@@ -158,6 +163,12 @@ export class ExtensionWorkerLink {
   }
 
   private attach(versionId: number, running: boolean): void {
+    // A delayed Chromium status event for a retired generation must never
+    // reinstall its IPC handler after its successor has taken ownership.
+    if (this.newestVersionId !== null && versionId < this.newestVersionId) {
+      this.retireWorker(versionId);
+      return;
+    }
     const worker = this.registry.getWorkerFromVersionID(versionId);
     if (!worker) {
       if (running && !this.stopping.has(versionId) &&
@@ -248,6 +259,32 @@ export class ExtensionWorkerLink {
     if (timer) clearTimeout(timer);
     this.attachRetryTimers.delete(versionId);
     this.attachRetryAttempts.delete(versionId);
+  }
+
+  /** The old extension worker must stop its HTTP polling as well as lose IPC custody. */
+  private retireOlderWorkers(successorVersionId: number): void {
+    for (const versionId of this.workers.keys())
+      if (versionId < successorVersionId) this.retireWorker(versionId, successorVersionId);
+  }
+
+  private retireWorker(versionId: number, successorVersionId?: number): void {
+    this.clearAttachRetry(versionId);
+    this.ready.delete(versionId);
+    this.stopping.add(versionId);
+    const worker = this.workers.get(versionId);
+    if (worker && !worker.isDestroyed()) {
+      if (successorVersionId !== undefined) {
+        // Give the extension a final, one-way notice to close its wake socket
+        // and terminate this exact service-worker incarnation.
+        worker.send(EVENT_CHANNEL, 'cos.workerReplaced', [successorVersionId]);
+      }
+      worker.ipc.removeHandler(API_CHANNEL);
+    }
+    try { this.keepAlive.get(versionId)?.end(); } catch { /* worker already stopped */ }
+    this.keepAlive.delete(versionId);
+    this.workers.delete(versionId);
+    this.incarnations.delete(versionId);
+    this.awaitingReplacement.delete(versionId);
   }
 
   private live(): WorkerLike[] {

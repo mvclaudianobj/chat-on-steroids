@@ -13,7 +13,7 @@ import { conversationAttachment } from '../session/store.js';
 import { compactingConversation } from '../session/continuation.js';
 import { dormantWorkerNotice, endedWorkerNotice, retiredWorkerForConversation } from '../agents.js';
 import { requestCorrelation } from '../session/correlation.js';
-import { owningSlot } from '../slot-routing.js';
+import { getSlotRoutingConfig, owningSlot } from '../slot-routing.js';
 
 const tabId = z.string().regex(/^[a-f\d-]{36}:\d+$/i).describe('Exact tabId returned by browser_tabs.');
 const pageId = z.string().uuid('Expected top-level pageId UUID.').describe('Top-level pageId UUID returned by attach, snapshot or screenshot; distinct from frameId and element refs. Navigation invalidates it.');
@@ -24,7 +24,7 @@ const bounded = z.number().int().min(1).max(200);
 
 const declarations: Record<BrowserTool, { description: string; inputSchema: z.ZodType }> = {
   browser_tabs: {
-    description: 'Browser tab management through the companion extension. Operations include listing, attaching, opening, releasing and closing tabs. Results include tab identity, title, URL, attachment state and pending navigation state. DOM snapshots are available for attached and protected tabs; attachment, input, screenshots and diagnostics use the owned tab context. External browser plugins use separate tabs and handles.',
+    description: 'Browser tab management through the companion extension. The app routes this request using the calling chat session slot, preferring a Chrome profile paired to that slot; if none is connected, a single connected Chrome profile can serve it. Operations include listing, attaching, opening, releasing and closing tabs. Results include tab identity, title, URL, attachment state and pending navigation state. DOM snapshots are available for attached and protected tabs; attachment, input, screenshots and diagnostics use the owned tab context. External browser plugins use separate tabs and handles.',
     inputSchema: z.object({ action: z.enum(['list', 'attach', 'new', 'release', 'close']), browserId: z.string().uuid().optional(), tabId: tabId.optional(), url: z.string().max(8192).optional(),
       filter:z.string().max(200).optional().describe('List: match title or URL.'),offset:z.number().int().min(0).max(100000).default(0),limit:z.number().int().min(1).max(500).default(100) }).strict()
       .superRefine((v, c) => { if (['attach', 'release', 'close'].includes(v.action) && !v.tabId) c.addIssue({ code: 'custom', path: ['tabId'], message: 'Required for this action' }); })
@@ -43,16 +43,19 @@ const declarations: Record<BrowserTool, { description: string; inputSchema: z.Zo
       .superRefine((v,c) => { if (v.action === 'url' && !v.url) c.addIssue({ code: 'custom', path: ['url'], message: 'URL required' }); })
   },
   browser_action: {
-    description: 'Performs background tab interaction: click, hover, fill, type, select, key chords, scroll, drag and JavaScript dialogs. Targets can be DOM refs or viewport screenshot coordinates. Ref input resolves the live element; stale pages and obstructed targets return errors. The operation does not change the OS cursor or clipboard.',
-    inputSchema: z.object({ ...target, action: z.enum(['click', 'hover', 'fill', 'type', 'select', 'key', 'scroll', 'drag', 'dialog']), ref: ref.optional(), ...point,
+    description: 'Performs background tab interaction: click, hover, fill, type, select, key chords, scroll, drag, MIME data drop, viewport resize and JavaScript dialogs. Targets can be DOM refs or viewport screenshot coordinates. Ref input resolves the live element; stale pages and obstructed targets return errors. The operation does not change the OS cursor or clipboard.',
+    inputSchema: z.object({ ...target, action: z.enum(['click', 'hover', 'fill', 'type', 'select', 'key', 'scroll', 'drag', 'drop', 'resize', 'dialog']), ref: ref.optional(), ...point,
       text: z.string().max(24000).optional(), key: z.string().max(100).optional().describe('Character or case-insensitive named key (Enter/Return, Escape/Esc, Tab, Space, arrows), optionally Control/Shift/Alt/Meta+key. Optional ref focuses that exact target first; otherwise uses current page focus.'),
       holdMs: z.number().int().min(0).max(2000).optional().describe('Key hold duration in milliseconds. The key is released in the same call; default behavior is a tap.'), values: z.array(z.string().max(1000)).max(50).optional(),
       button: z.enum(['left','middle','right']).default('left'), clickCount: z.number().int().min(1).max(3).default(1),
+      modifiers: z.array(z.enum(['Alt','Control','ControlOrMeta','Meta','Shift'])).max(5).optional(),
+      data: z.record(z.string().max(100), z.string().max(20000)).optional(),
+      width: z.number().int().min(320).max(4096).optional(), height: z.number().int().min(200).max(4096).optional(),
       deltaX: z.number().finite().min(-10000).max(10000).optional(), deltaY: z.number().finite().min(-10000).max(10000).optional(),
       toRef: ref.optional(), toX: z.number().finite().min(0).max(10000).optional(), toY: z.number().finite().min(0).max(10000).optional(), accept: z.boolean().optional()
     }).strict().superRefine((v,c) => {
       const need = (condition: boolean, field: string, message: string) => { if (!condition) c.addIssue({code:'custom',path:[field],message}); };
-      if (['click','hover','scroll','drag'].includes(v.action)) need(!!v.ref || (v.x !== undefined && v.y !== undefined && !!v.screenshotId),'ref','Use a DOM ref or x/y with screenshotId');
+      if (['click','hover','scroll','drag','drop'].includes(v.action)) need(!!v.ref || (v.x !== undefined && v.y !== undefined && !!v.screenshotId),'ref','Use a DOM ref or x/y with screenshotId');
       if (['fill','type','select'].includes(v.action)) need(!!v.ref,'ref','Editable/select ref required');
       if (['fill','type'].includes(v.action)) need(v.text !== undefined,'text','Text required (empty fill clears the field)');
       if (v.action === 'select') need(v.values !== undefined,'values','Values required');
@@ -60,6 +63,11 @@ const declarations: Record<BrowserTool, { description: string; inputSchema: z.Zo
       if (v.holdMs !== undefined) need(v.action === 'key','holdMs','Only supported for key input');
       if (v.action === 'dialog') need(v.accept !== undefined,'accept','Specify accept');
       if (v.action === 'drag') need(!!v.toRef || (v.toX !== undefined && v.toY !== undefined && !!v.screenshotId),'toRef','Destination ref or coordinates required');
+      if (v.action === 'drop') need(!!v.data && Object.keys(v.data).length > 0,'data','MIME-typed string data required');
+      if (v.action === 'resize') { need(v.width !== undefined,'width','Width is required'); need(v.height !== undefined,'height','Height is required'); }
+      if (v.action !== 'click' && v.modifiers !== undefined) need(false,'modifiers','Modifiers are only supported for click');
+      if (v.action !== 'drop' && v.data !== undefined) need(false,'data','Data is only supported for drop');
+      if (v.action !== 'resize' && (v.width !== undefined || v.height !== undefined)) need(false,'width','Width and height are only supported for resize');
     })
   },
   browser_evaluate: {
@@ -111,7 +119,9 @@ export function registerBrowserTools(reg: SurfaceRegistrar): void {
           return attached === 'current' && !isChatBlocked(chat) && !compactingConversation(chat) &&
             !retiredWorkerForConversation(chat) && !dormantWorkerNotice(chat) && !endedWorkerNotice(chat) && effectiveCapabilities(getConfig())[capability];
         };
-        const result = await browserControl.execute(tool, args, owner, exact?.conversationId ?? caller?.conversationId ?? null, allowed, slot);
+        const preferredTransport = getSlotRoutingConfig(slot)?.browser === 'cos' ? 'chrome-accessory' : undefined;
+        const result = await browserControl.execute(tool, args, owner, exact?.conversationId ?? caller?.conversationId ?? null, allowed, slot,
+          transport => logInfo(`tools: ${tool} slot=${slot} via=${transport}`), preferredTransport);
         if (result.error) return fail(result.error);
         if (tool === 'browser_network' && result.value && typeof result.value === 'object') {
           const value = result.value as Record<string, unknown>;

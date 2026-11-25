@@ -21,7 +21,7 @@ vi.mock('../src/main/session/blocked-chats.js',()=>({isChatBlocked:()=>state.blo
 vi.mock('../src/main/session/continuation.js',()=>({compactingConversation:()=>false}));
 vi.mock('../src/main/agents.js',()=>({dormantWorkerNotice:()=>null,endedWorkerNotice:()=>null,retiredWorkerForConversation:()=>null}));
 vi.mock('../src/main/codex/view-image.js',()=>({validateImageBytes:state.image}));
-vi.mock('../src/main/slot-routing.js',()=>({owningSlot:async()=>state.slot}));
+vi.mock('../src/main/slot-routing.js',()=>({owningSlot:async()=>state.slot,getSlotRoutingConfig:()=>undefined}));
 import { registerBrowserTools } from '../src/main/mcp/tools-browser.js';
 
 function registrar() {

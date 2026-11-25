@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { completedLegacyProfileFor, rebaseMigratedPluginRecord } from '../legacy-data-migration.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ToolSchema } from '@modelcontextprotocol/core';
 import { Client, ProtocolError, SdkError, SdkErrorCode, SdkHttpError, StreamableHTTPClientTransport, UnauthorizedError, type Tool, type CallToolResult } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -21,6 +21,7 @@ import { logInfo, logWarn } from '../logger.js';
 import { SURFACES, surfaceDefinition } from '../mcp/surfaces.js';
 import { getConfig } from '../config.js';
 import { currentCall } from '../mcp/call-context.js';
+import { callPlaywrightAccessory, previousPlaywrightTarget, rememberPlaywrightTarget } from './playwright-accessory.js';
 import { slotPluginAdmission, currentPluginSlotVerification, nativePluginSlotVerificationAdmitted,
   type PluginSlotProof, type NativePluginSlotVerification } from './slot-policy.js';
 import { issueNativePluginSlotReceipt } from '../mcp/plugin-native-authority.js';
@@ -406,6 +407,12 @@ export class PluginManager {
     if (admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
     const abort = new AbortController();
     const signal = AbortSignal.any([AbortSignal.timeout(row.longestCallSeconds * 1000), abort.signal]);
+    const accessoryResult = await callPlaywrightAccessory(name, args,
+      row.source.kind === 'npm' && row.source.package === '@playwright/mcp');
+    if (accessoryResult) {
+      if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+      return this.redactResult(accessoryResult);
+    }
     let settle!: () => void;
     const active = { slot: proof.slot as 2 | 3, abort,
       settled: new Promise<void>(resolve => { settle = resolve; }) };
@@ -421,7 +428,7 @@ export class PluginManager {
       const secrets = await this.scopedCredentials(row, proof);
       if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
       {
-        const launch = { command: row.launch.command, args: row.launch.args };
+        const launch = { command: row.launch.command, args: [...row.launch.args] };
         // CLI source arguments are installation-global and can carry a bearer
         // token without a recognizable key name; only approved env-based
         // credential delivery can be isolated for secondary accounts.
@@ -429,16 +436,25 @@ export class PluginManager {
           arg.includes('=') || arg.startsWith('--header') || arg.startsWith('-H')))
           return deny('PLUGIN_SLOT_CONFIGURATION_UNAVAILABLE');
         const env = pluginEnvironment();
-        if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp')
-          setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
-        for (const [key, value] of Object.entries(secrets))
-          setEnvValue(env, key, value);
         // Each slot has private writable state. A shared cwd would leak tokens
         // from a plugin's own session/cache even if the environment were clean.
         const slotEpoch = getConfig().ui.slots?.[proof.slot]?.pluginPolicyEpoch ?? 0;
         const data = path.join(this.root, row.id, 'slot-data', String(proof.slot),
           proof.setupProfileId, String(slotEpoch));
         await fs.mkdir(data, { recursive: true, mode: 0o700 });
+        const callContext = currentCall();
+        const chatId = callContext?.caller.sessionId;
+        if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp') {
+          setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
+          if (chatId) {
+            const profile = path.join(data, 'browser-profiles', createHash('sha256').update(chatId).digest('hex').slice(0, 32));
+            await fs.mkdir(profile, { recursive: true, mode: 0o700 });
+            setEnvValue(env, 'PLAYWRIGHT_MCP_USER_DATA_DIR', profile);
+            launch.args.push(`--user-data-dir=${profile}`);
+          }
+        }
+        for (const [key, value] of Object.entries(secrets))
+          setEnvValue(env, key, value);
         // Many plugin SDKs resolve cookies/credential caches relative to HOME,
         // not cwd. Never let the secondary process inherit Slot 1's home.
         const home = path.join(data, 'home');
@@ -461,10 +477,24 @@ export class PluginManager {
       if (signal.aborted || admitted(row.id) || !row.enabled || !this.records.includes(row))
         return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
       const callTimeout = row.longestCallSeconds * 1000;
+      const callContext = currentCall();
+      const chatId = callContext?.caller.sessionId;
+      const lastTarget = row.source.kind === 'npm' && row.source.package === '@playwright/mcp' && chatId
+        ? previousPlaywrightTarget(chatId) : null;
+      if (lastTarget && name !== 'browser_navigate' &&
+          !(name === 'browser_tabs' && ['new', 'close'].includes(String(args.action)))) {
+        const restored = await client.callTool({ name: 'browser_navigate', arguments: { url: lastTarget } }, {
+          timeout: callTimeout, maxTotalTimeout: callTimeout, signal,
+          onprogress: () => {}, toolDefinition: tools.find(candidate => candidate.name === 'browser_navigate')
+        });
+        if (restored.isError) return deny('PLAYWRIGHT_PAGE_RESTORE_FAILED: the prior page could not be reopened in this chat profile.');
+      }
       const result = await client.callTool({ name, arguments: args }, {
         timeout: callTimeout, maxTotalTimeout: callTimeout,
         signal, onprogress: () => {}, toolDefinition: tool
       });
+      if (!result.isError && name === 'browser_navigate' && typeof args.url === 'string' && chatId)
+        rememberPlaywrightTarget(chatId, args.url);
       if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
       if (Buffer.byteLength(JSON.stringify(result)) > 16 * 1024 * 1024)
         return deny('PLUGIN_RESULT_TOO_LARGE');
@@ -1451,6 +1481,12 @@ export class PluginManager {
       // acquisition awaited. This is the last gate before callTool side effects.
       const blocked = admitted(row.id);
       if (blocked) return refused(blocked);
+      const accessoryResult = await callPlaywrightAccessory(name, args,
+        row.source.kind === 'npm' && row.source.package === '@playwright/mcp');
+      if (accessoryResult) {
+        if (admitted(row.id) !== null) return refused('PLUGIN_PERMISSION_REVOKED: permission changed during the browser operation.');
+        return this.redactResult(accessoryResult);
+      }
       // Supply our bounded discovery result: SDK validates output against it without
       // rediscovery or the modern header-mismatch retry path for ambiguous mutations.
       const callTimeout = row.longestCallSeconds * 1000;

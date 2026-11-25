@@ -15,7 +15,7 @@ import { logWarn } from './logger.js';
 import { listProjects } from './projects.js';
 import { CHATGPT_PROJECT_ID, type ChatgptProjectChoice } from '../shared/projects.js';
 import type { ChatSlot } from '../shared/slots.js';
-import { browserAllowedInSlot, getSlotRoutingConfig, slotConnection, slotRoutingReady } from './slot-routing.js';
+import { browserCarriesChatsInSlot, getSlotRoutingConfig, slotConnection, slotRoutingReady } from './slot-routing.js';
 import { nativeEmbeddedSlotBinding } from './cos-browser/slot-connection.js';
 
 export const CHATGPT_PROJECT_CATALOG = 'chatgpt-projects';
@@ -104,7 +104,7 @@ function cleanName(value: unknown): string {
 export function noteChatgptProjects(reported: ReadonlyArray<{ id: unknown; name: unknown }>, now = Date.now(), workspace: unknown = null, slot: ChatSlot = 1, browserId: string | null = null): Promise<boolean> {
   const operation = writes.then(async () => {
     if (slot !== 1 || browserId) {
-      if (!browserAllowedInSlot(slot, browserId)) return false;
+      if (!browserCarriesChatsInSlot(slot, browserId)) return false;
     }
     if (browserId) observedBrowsers.set(slot, browserId);
     const space = spaceOf(workspace);
@@ -163,7 +163,7 @@ export async function chatgptAccountForSlot(slot: ChatSlot): Promise<SlotAccount
   const connection = slotConnection(slot);
   const browserId = connection.state === 'connected' ? connection.browserId :
     (!slotRoutingReady() && slot === 1 ? observedBrowsers.get(slot) ?? null : null);
-  if (!browserId || !browserAllowedInSlot(slot, browserId)) return null;
+  if (!browserId || !browserCarriesChatsInSlot(slot, browserId)) return null;
   // Browser custody comes from the live slot connection, not from the project-list
   // report: that report is intentionally sent only on change/daily and may be absent
   // for a personal account. Its workspace field is not account identity.

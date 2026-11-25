@@ -2706,7 +2706,10 @@ var CLF_DOM = (() => {
       matchingOwners: uniqueOwners.length,
       appDraftHashes: app.length,
       resumeHashes: resume.length,
-      totalHashes: app.length + resume.length
+      totalHashes: app.length + resume.length,
+      // Counts and length are diagnostics only; only the exact fingerprint journal above authorizes clearing.
+      draftLength: Math.min(120_000, exact.length),
+      storedBriefs: app.length + resume.length
     };
   }
   async function rememberAppDraft(scope, text) {
@@ -4480,7 +4483,14 @@ var CLF_DOM = (() => {
     // The shell trigger needs MAIN ownership proof. A cold account can hydrate
     // after the first reply, so DOM readiness must refresh that proof as well.
     const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000);
-    const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
+    const key = (node, value) => {
+      if (!node || !stillCurrent()) return false;
+      node.focus();
+      const init = { key: value, code: value, bubbles: true, cancelable: true };
+      node.dispatchEvent(new KeyboardEvent('keydown', init));
+      node.dispatchEvent(new KeyboardEvent('keyup', init));
+      return true;
+    };
     return {
       state,
       openingRefusal: () => openingRefusal,
@@ -4510,7 +4520,8 @@ var CLF_DOM = (() => {
           const button = await readyTrigger();
           const beforeEnter = await read();
           const selectedBefore = beforeEnter?.choices.find(choice => choice.bucket === beforeEnter.currentBucket);
-          const nativeBefore = button?.getAttribute('data-selected-reasoning-effort');          if (!key(button, 'Enter')) return null;
+          const nativeBefore = button?.getAttribute('data-selected-reasoning-effort');
+          if (!key(button, 'Enter')) return null;
           if (!await wait(openPicker, 1500)) {
             if (!stillCurrent()) return null;
             // A cold or background button may remount during hydration or ignore synthetic Enter
@@ -4526,7 +4537,8 @@ var CLF_DOM = (() => {
                 selectedBefore.effort !== selectedAfter.effort);
             if (changedSelection || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
               openingRefusal = 'changed'; return null;
-            }            if (!openPicker()) {
+            }
+            if (!openPicker()) {
               const reopened = retryButton !== button && key(retryButton, 'Enter') && await wait(openPicker, 1000);
               if (!stillCurrent()) return null;
               if (!reopened && !openPicker()) {
@@ -4540,7 +4552,8 @@ var CLF_DOM = (() => {
                     selectedAfter.effort !== selectedRetry.effort);
                 if (retryChanged || nativeBefore !== retryButton.getAttribute('data-selected-reasoning-effort')) {
                   openingRefusal = 'changed'; return null;
-                }                retryButton.click();
+                }
+                retryButton.click();
                 if (!await wait(openPicker, 1500)) return null;
               }
             }
@@ -4751,25 +4764,28 @@ var CLF_DOM = (() => {
       return trigger?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
         trigger.getAttribute('data-clf-picker-route') === location.pathname;
     };
+    const nativeReasoningMatches = (effort, nativeOwned) => {
+      // Fiber can retain High while the separate native control says Medium or
+      // disappears. Preserve the old layout and non-standard effort mappings.
+      const native = nativeOwned ? modelPickerTrigger() : null;
+      return !nativeOwned || !['none', 'low', 'medium', 'high'].includes(effort) ||
+        (native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
+          native.getAttribute('data-clf-picker-route') === location.pathname &&
+          native.getAttribute('data-selected-reasoning-effort') === effort);
+    };
     const confirmAfterClose = async (expected, version, nativeOwned) => {
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
       const after = await readPickerState(); observe(after);
       const current = after?.choices.find(choice => choice.bucket === after.currentBucket);
       if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
-      // Fiber can retain High after the separate native trigger says Medium or
-      // disappears. Preserve the old layout and non-standard effort mappings.
-      const native = nativeOwned ? modelPickerTrigger() : null;
-      const nativeMatches = !nativeOwned || !['none', 'low', 'medium', 'high'].includes(current?.effort) ||
-        (native?.getAttribute('data-composer-navigation-target') === 'reasoning' &&
-          native.getAttribute('data-clf-picker-route') === location.pathname &&
-          native.getAttribute('data-selected-reasoning-effort') === current.effort);
       return after?.version === version && current?.available === true &&
         current.id === expected.id && current.familyId === expected.familyId &&
-        current.effort === expected.effort && nativeMatches ||
+        current.effort === expected.effort && nativeReasoningMatches(current.effort, nativeOwned || nativeReasoningOwned()) ||
         selectionFailed('the model or reasoning effort changed after closing the picker', 'changed');
     };    let result = false;
     const choose = async () => {
       if (!model && !effort) return true;
+      let nativeOwned = nativeReasoningOwned();
       // The page's own picker state, read without opening anything. A worker tab opens with its model
       // in the address and ChatGPT applies it; opening the picker only to prove that left its closing
       // animation unfinished in a hidden, throttled tab, its focus scope hid the composer, and every
@@ -4777,17 +4793,22 @@ var CLF_DOM = (() => {
       if (!document.querySelector(PICKER)) {
         const passive = await readPickerState(); observe(passive);
         const now = passive?.choices.find(choice => choice.bucket === passive.currentBucket);
-        if (now?.available && (!model || now.id === model || now.familyId === model) && (!effort || now.effort === effort)) {
+        nativeOwned = nativeOwned || nativeReasoningOwned();
+        if (!stillCurrent()) return selectionFailed('the chat changed meanwhile', 'owner-lost');
+        if (now?.available && (!model || now.id === model || now.familyId === model) &&
+            (!effort || now.effort === effort) && nativeReasoningMatches(now.effort, nativeOwned)) {
           trace.resolved = pair(now); trace.selected = pair(now); return stillCurrent();
         }
       }
       phase('open');
-      const ui = modelPickerAccess(stillCurrent, observe, phase), original = await ui.open();
+      const ui = modelPickerAccess(stillCurrent, state => { observe(state); nativeOwned = nativeOwned || nativeReasoningOwned(); }, phase), original = await ui.open();
       if (!original) {
         // Keep the existing user-visible failure wording; the structured log
         // distinguishes a guarded selection drift from an unreadable picker.
-        selectionFailed('the picker did not open or could not be read', ui.openingRefusal() || 'unreadable');        phase('close'); trace.closed = await ui.close(); return false;
+        selectionFailed('the picker did not open or could not be read', ui.openingRefusal() || 'unreadable');
+        phase('close'); trace.closed = await ui.close(); return false;
       }
+      nativeOwned = nativeOwned || nativeReasoningOwned();
       // Account-evaluated exact selection is already proof; visiting unrelated
       // versions can reset it or fail unnecessarily. Captions and denied choices
       // do not qualify, and native closure still has to succeed.
@@ -4795,14 +4816,14 @@ var CLF_DOM = (() => {
       if (current?.available && (current.id === model || current.familyId === model) &&
           (!effort || current.effort === effort)) {
         trace.resolved = pair(current); trace.selected = pair(current);
-        const nativeOwned = nativeReasoningOwned();
         phase('close'); const closed = trace.closed = await ui.close();
         if (!closed) return selectionFailed('the picker did not close', 'close-failed');
         return confirmAfterClose(current, original.version, nativeOwned);
       }
       // A native control observed before selection must still be corroborated at close,
       // even if provider transitions remove its ownership marker in the meantime.
-      let selected = false, closed = false, expectedChoice = null, expectedVersion = null, nativeOwned = nativeReasoningOwned();      try {
+      let selected = false, closed = false, expectedChoice = null, expectedVersion = null;
+      try {
         // Exact provider slug is preferred. Existing saved display slugs may resolve
         // only to an actually observed, available pair; never to an account default.
         const name = normalizeModelLabel(model);
@@ -4872,7 +4893,8 @@ var CLF_DOM = (() => {
         const confirmed = after?.choices.find(c => c.bucket === after.currentBucket);
         trace.selected = pair(confirmed);
         selected = stillCurrent() && confirmed?.available === true && confirmed.id === choice.id && confirmed.effort === choice.effort;
-        if (selected) { expectedChoice = choice; expectedVersion = wanted.version; }        if (!selected) selectionFailed(!stillCurrent() ? 'the chat changed meanwhile'
+        if (selected) { expectedChoice = choice; expectedVersion = wanted.version; }
+        if (!selected) selectionFailed(!stillCurrent() ? 'the chat changed meanwhile'
           : `the picker showed ${confirmed ? `${String(confirmed.id).slice(0, 24)}/${confirmed.effort}` : 'nothing readable'} after choosing ${String(choice.id).slice(0, 24)}/${choice.effort}`, !stillCurrent() ? 'owner-lost' : 'mismatch');
       } finally {
         if (!selected) {
@@ -4892,7 +4914,8 @@ var CLF_DOM = (() => {
         phase('close'); closed = trace.closed = await ui.close();
       }
       if (selected && !closed) return selectionFailed('the picker did not close', 'close-failed');
-      return selected && closed && confirmAfterClose(expectedChoice, expectedVersion, nativeOwned);    };
+      return selected && closed && confirmAfterClose(expectedChoice, expectedVersion, nativeOwned);
+    };
     try { result = await choose(); return result; }
     finally {
       if (!result && !modelSelectionWhy) selectionFailed(!stillCurrent() ? 'the chat changed meanwhile' : 'the selection was not confirmed', !stillCurrent() ? 'owner-lost' : 'unknown');

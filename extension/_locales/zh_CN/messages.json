@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "连接"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "连接到 Chat Marks"
+  },
   "popup_copied": {
     "message": "已复制"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "应用可连接 · 端口 $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome 辅助浏览器 · 槽位 $1 · 端口 8701 · 导航工具"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome 辅助浏览器 · 8701 端口 · 槽位 $1 正在使用"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome 辅助浏览器 · 8701 端口 · 空闲"
+  },
+  "popup_accessory_release": {
+    "message": "释放 Chrome 辅助浏览器"
   },
   "popup_state_disconnected": {
     "message": "已断开连接"

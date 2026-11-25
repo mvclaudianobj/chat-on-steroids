@@ -782,6 +782,9 @@
   "popup_connect": {
     "message": "Bağlan"
   },
+  "popup_connect_to_chat_marks": {
+    "message": "Chat Marks'a bağlan"
+  },
   "popup_copied": {
     "message": "kopyalandı"
   },
@@ -958,6 +961,18 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Uygulamaya erişilebilir · Bağlantı noktası $1"
+  },
+  "popup_chrome_accessory": {
+    "message": "Chrome yardımcı · Slot $1 · bağlantı noktası 8701 · gezinme araçları"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome aksesuarı · 8701 bağlantı noktası · Slot $1 kullanıyor"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome aksesuarı · 8701 bağlantı noktası · boş"
+  },
+  "popup_accessory_release": {
+    "message": "Chrome aksesuarını serbest bırak"
   },
   "popup_state_disconnected": {
     "message": "Bağlantı kesildi"

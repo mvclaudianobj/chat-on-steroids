@@ -48,8 +48,8 @@ export const pluginCatalog: PluginCatalogEntry[] = [
     fields: [],
     tools: ['browser_navigate', 'browser_snapshot', 'browser_click', 'browser_fill_form', 'browser_tabs', 'browser_take_screenshot'],
     instructions: [
-      'Install Node.js 20+ and Google Chrome.',
-      'This integration launches its own browser. External processes have your operating-system permissions.',
+      'When a paired Chrome accessory is connected for this chat’s slot, browser tools use that Chrome profile and its existing sign-in state. Tabs opened by this chat are kept for that chat.',
+      'Without a paired Chrome accessory, this integration uses its own Playwright browser. External processes have your operating-system permissions.',
     ],
   },
   {

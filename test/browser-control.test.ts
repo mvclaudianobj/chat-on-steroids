@@ -14,6 +14,18 @@ function setup() {
 afterEach(() => { brokers.splice(0).forEach(b => b.reset()); vi.useRealTimers(); });
 
 describe('browser RPC custody', () => {
+  it('reports which browser transport actually claims navigation tools', async () => {
+    const broker = new BrowserControlBroker(() => {}); brokers.push(broker);
+    const epoch = broker.poll(2, browser, 'Embedded Slot 2', true, 'cos').epoch;
+    const route = vi.fn();
+    const work = broker.execute('browser_tabs', { action: 'list' }, 'session:A', 'chat-A', async () => true, 2, route);
+    expect(route).toHaveBeenCalledWith('cos');
+    const [request] = broker.poll(2, browser, 'Embedded Slot 2', true, 'cos').requests;
+    await broker.claim(2, browser, request!, epoch);
+    broker.result(2, browser, request!, epoch, { value: { tabs: [] } });
+    await work;
+  });
+
   it('hands out one exact browser/principal claim, never a duplicate', async () => {
     const {broker,epoch,wake} = setup();
     const work = broker.execute('browser_action',{tabId:`${browser}:12`,action:'click'},'session:A','chat-A',async () => true,slot);
@@ -21,7 +33,7 @@ describe('browser RPC custody', () => {
     expect(wake).toHaveBeenCalledOnce();
     expect(await broker.claim(slot,other,request!,epoch)).toBeNull();
     const command = await broker.claim(slot,browser,request!,epoch);
-    expect(command).toMatchObject({owner:'session:A',conversationId:'chat-A',args:{tabId:12}});
+    expect(command).toMatchObject({slot:1,owner:'session:A',conversationId:'chat-A',args:{tabId:12}});
     expect(await broker.claim(slot,browser,request!,epoch)).toBeNull();
     expect(broker.poll(slot,browser,'Test Chrome',true).requests).toEqual([]);
     expect(broker.result(slot,other,request!,epoch,{value:'foreign'})).toBe(false);
@@ -30,24 +42,103 @@ describe('browser RPC custody', () => {
     expect(broker.result(slot,browser,request!,epoch,{value:'duplicate'})).toBe(false);
   });
 
-  it('keeps pending requests isolated by owning slot and revokes one slot without affecting another', async () => {
+  it('routes a Slot 1 browser tool through the paired accessory transport without changing chat custody', async () => {
+    const broker = new BrowserControlBroker();
+    const profile = '33333333-3333-4333-8333-333333333333';
+    const embedded = '44444444-4444-4444-8444-444444444444';
+    const { epoch } = broker.poll(2, profile, 'Paired Chrome', true, 'chrome-accessory');
+    broker.poll(1, embedded, 'Embedded Slot 1', true, 'cos');
+    const route = vi.fn();
+    const work = broker.execute('browser_snapshot', {}, 'session:slot-one',
+      'conversation-slot-one', async () => true, 1, route, 'chrome-accessory');
+    const [request] = broker.poll(2, profile, 'Paired Chrome', true, 'chrome-accessory').requests;
+    expect(broker.poll(1, embedded, 'Embedded Slot 1', true, 'cos').requests).toEqual([]);
+    expect(route).toHaveBeenCalledWith('chrome-accessory');
+    const command = await broker.claim(2, profile, request!, epoch);
+    expect(command).toMatchObject({ slot: 1, owner: 'session:slot-one', conversationId: 'conversation-slot-one' });
+    expect(broker.result(2, profile, request!, epoch, { value: { title: 'BluePex' } })).toBe(true);
+    await expect(work).resolves.toEqual({ value: { title: 'BluePex' } });
+    broker.reset();
+  });
+
+  it('routes a Slot 2 request through the one connected Chrome profile while retaining slot custody', async () => {
     const {broker,epoch}=setup();
-    const slot1=broker.execute('browser_tabs',{action:'list'},'session:one',null,async()=>true,1);
-    const slot2Client=broker.poll(2,browser,'Chrome',true);
-    const slot2=broker.execute('browser_tabs',{action:'list'},'session:two',null,async()=>true,2);
-    const id1=broker.poll(1,browser,'Chrome',true).requests[0]!;
-    const id2=slot2Client.requests[0] ?? broker.poll(2,browser,'Chrome',true).requests[0]!;
-    expect(id2).not.toBe(id1);
-    expect(await broker.claim(2,browser,id1,epoch)).toBeNull();
-    expect(await broker.claim(1,browser,id2,epoch)).toBeNull();
-    expect(broker.browsers(1)).toHaveLength(1);
-    expect(broker.browsers(2)).toHaveLength(1);
+    let allowed = true;
+    const slot2Work=broker.execute('browser_tabs',{action:'list'},'session:two','chat-two',async()=>allowed,2);
+    const id=broker.poll(1,browser,'Chrome',true).requests[0]!;
+    expect(id).toBeTruthy();
+    expect(broker.poll(2,browser,'Chrome',true).requests).toEqual([id]);
+    const command=await broker.claim(2,browser,id,epoch);
+    expect(command).toMatchObject({slot:2,owner:'session:two',conversationId:'chat-two'});
+    expect(await broker.check(2,browser,id,epoch)).toBe(true);
+    allowed = false;
+    expect(await broker.check(2,browser,id,epoch)).toBe(false);
+    expect(broker.result(1,browser,id,epoch,{value:'foreign route'})).toBe(false);
+    expect(broker.result(2,browser,id,epoch,{value:'ok'})).toBe(true);
+    expect(await slot2Work).toEqual({value:'ok'});
+
+    const revoked=broker.execute('browser_tabs',{action:'list'},'session:two','chat-two',async()=>true,2);
     broker.revokeSlot(2);
-    expect(await slot2).toMatchObject({error:expect.stringContaining('PERMISSION_REVOKED')});
-    expect(await broker.claim(2,browser,id2,epoch)).toBeNull();
-    expect(await broker.claim(1,browser,id1,epoch)).toMatchObject({owner:'session:one'});
-    broker.result(1,browser,id1,epoch,{value:'ok'});
-    expect(await slot1).toEqual({value:'ok'});
+    expect(await revoked).toMatchObject({error:expect.stringContaining('PERMISSION_REVOKED')});
+  });
+
+  it('holds an exclusive accessory lease for one slot and rejects a competing slot immediately', async () => {
+    const broker = new BrowserControlBroker(() => {}); brokers.push(broker);
+    const profile = '55555555-5555-4555-8555-555555555555';
+    const {epoch} = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory');
+    const slotOne = broker.execute('browser_snapshot',{},'session:one','chat-one',async()=>true,1,undefined,'chrome-accessory');
+    expect(broker.accessoryLeaseStatus()).toMatchObject({ slot: 1 });
+    expect(broker.accessoryNeedsPoll(profile)).toBe(true);
+    await expect(broker.execute('browser_tabs',{action:'list'},'session:two','chat-two',async()=>true,2,undefined,'chrome-accessory'))
+      .resolves.toMatchObject({error:expect.stringContaining('em uso pelo Slot 1')});
+    const requests = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory').requests;
+    expect(requests).toHaveLength(1);
+    const command = await broker.claim(2,profile,requests[0]!,epoch);
+    expect(command).toMatchObject({slot:1,owner:'session:one',conversationId:'chat-one'});
+    expect(broker.result(2,profile,requests[0]!,epoch,{value:{readBy:'slot-one'}})).toBe(true);
+    await expect(slotOne).resolves.toEqual({value:{readBy:'slot-one'}});
+    expect(broker.accessoryNeedsPoll(profile)).toBe(false);
+    expect(broker.releaseAccessoryLease('manual',profile)).toBe(true);
+    const slotTwo = broker.execute('browser_tabs',{action:'list'},'session:two','chat-two',async()=>true,2,undefined,'chrome-accessory');
+    const next = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory').requests[0]!;
+    expect(await broker.claim(2,profile,next,epoch)).toMatchObject({slot:2,owner:'session:two'});
+    expect(broker.result(2,profile,next,epoch,{value:{readBy:'slot-two'}})).toBe(true);
+    await expect(slotTwo).resolves.toEqual({value:{readBy:'slot-two'}});
+  });
+
+  it('expires an idle accessory lease before admitting the next slot', async () => {
+    vi.useFakeTimers();
+    const broker = new BrowserControlBroker(() => {}, 120_000); brokers.push(broker);
+    const profile = '55555555-5555-4555-8555-555555555555';
+    const {epoch} = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory');
+    const first = broker.execute('browser_snapshot',{},'session:one','chat-one',async()=>true,1,undefined,'chrome-accessory');
+    const request = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory').requests[0]!;
+    await broker.claim(2,profile,request,epoch);
+    broker.result(2,profile,request,epoch,{value:'done'});
+    await first;
+    await vi.advanceTimersByTimeAsync(120_001);
+    expect(broker.accessoryLeaseStatus()).toBeNull();
+    broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory');
+    const second = broker.execute('browser_tabs',{action:'list'},'session:two','chat-two',async()=>true,2,undefined,'chrome-accessory');
+    const next = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory').requests[0]!;
+    expect(await broker.claim(2,profile,next,epoch)).toMatchObject({slot:2});
+    broker.result(2,profile,next,epoch,{value:'ok'});
+    await expect(second).resolves.toEqual({value:'ok'});
+  });
+
+  it('prefers a Chrome profile paired with the requesting slot when multiple profiles are connected', async () => {
+    const {broker,epoch}=setup();
+    broker.poll(2,other,'Slot 2 Chrome',true);
+    const work=broker.execute('browser_tabs',{action:'list'},'session:two',null,async()=>true,2);
+    const slot1Requests=broker.poll(1,browser,'Chrome',true).requests;
+    const slot2Requests=broker.poll(2,other,'Slot 2 Chrome',true).requests;
+    expect(slot1Requests).toEqual([]);
+    expect(slot2Requests).toHaveLength(1);
+    const id=slot2Requests[0]!;
+    const command=await broker.claim(2,other,id,epoch);
+    expect(command).toMatchObject({slot:2,owner:'session:two'});
+    broker.result(2,other,id,epoch,{value:'slot 2'});
+    expect(await work).toEqual({value:'slot 2'});
   });
 
   it('does not publish a claim after revocation or an A/B lifecycle replacement', async () => {
@@ -99,7 +190,10 @@ describe('browser RPC custody', () => {
   it('lists competing browsers instead of guessing one and rejects old tab handles', async () => {
     const {broker} = setup(); broker.poll(slot,other,'Edge',true);
     const list = await broker.execute('browser_tabs',{action:'list'},'A',null,async () => true,slot);
-    expect(list.value).toMatchObject({browsers:expect.arrayContaining([{id:browser,name:'Test Chrome',enabled:true,slot},{id:other,name:'Edge',enabled:true,slot}])});
+    expect(list.value).toMatchObject({browsers:expect.arrayContaining([
+      {id:browser,name:'Test Chrome',enabled:true,slot,transport:'chrome-accessory'},
+      {id:other,name:'Edge',enabled:true,slot,transport:'chrome-accessory'}
+    ])});
     expect(await broker.execute('browser_action',{tabId:'123'},'A',null,async () => true,slot)).toMatchObject({error:expect.stringContaining('TAB_INVALID')});
   });
 

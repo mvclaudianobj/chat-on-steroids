@@ -44,18 +44,32 @@ it('declares Chrome locale placeholders and loads the shared i18n helper before 
   expect((popup!.window as any).CLF_I18N.t('missing_key', 'Port $1', 8765)).toBe('Port 8765');
 });
 
+it('shows a prominent Connect to Chat Marks action until the Chrome profile is paired', () => {
+  const document = openPopup({ popup_connect_to_chat_marks: 'Conectar ao Chat Marks' }, 'pt-BR');
+  const connect = document.getElementById('retryBtn') as HTMLButtonElement;
+  (popup!.window as any).paintHeader({ connected: true, paired: false, compatible: true, port: 8766, selectedSlot: 2 });
+  expect(connect.hidden).toBe(false);
+  expect(connect.textContent).toBe('Conectar ao Chat Marks');
+  expect(connect.closest('.connection-actions')).not.toBeNull();
+  (popup!.window as any).paintHeader({ connected: true, paired: true, compatible: true, port: 8766, selectedSlot: 2 });
+  expect(connect.hidden).toBe(true);
+});
+
 it('explains how to enable a Chrome extension for a built-in browser slot', () => {
   const document = openPopup();
-  (popup!.window as any).paintAlert({ pairError: { error: 'external_browser_not_enabled' } }, null);
+  const status = { connected: false, paired: false, selectedSlot: 2, pairError: { error: 'external_browser_not_enabled' } };
+  (popup!.window as any).paintHeader(status);
+  (popup!.window as any).paintAlert(status, null);
   expect(document.querySelector('#alert')?.textContent).toContain('Settings → Slots');
   expect(document.querySelector('#alert')?.textContent).toContain('Allow Chrome extension on this slot');
+  expect((document.getElementById('appHint') as HTMLElement).hidden).toBe(true);
 });
 
 it('uses chrome.i18n for static and dynamic popup text in a non-English locale', () => {
   const document = openPopup({
     popup_section_session_capture: 'Oturum kaydı',
     popup_state_app_reachable_port: 'Uygulamaya erişiliyor · Port $1',
-    popup_connect: 'Bağlan',
+    popup_connect_to_chat_marks: 'Chat Marks’a bağlan',
     popup_copy_chat_id: 'Sohbet kimliğini kopyala',
     popup_call_details: '$1 — bulundu $2 · uygulama alındısı $3 · sahip $4 · araç etkinliği $5',
     popup_yes: 'evet',
@@ -69,7 +83,7 @@ it('uses chrome.i18n for static and dynamic popup text in a non-English locale',
   (popup!.window as any).paintHeader({ connected: true, paired: true, compatible: true, port: 8765 });
   expect(document.getElementById('state')!.textContent).toBe('Uygulamaya erişiliyor · Port 8765');
   (popup!.window as any).paintHeader({ connected: true, paired: false, disconnected: true, compatible: true, port: 8765 });
-  expect(document.getElementById('retryBtn')!.textContent).toBe('Bağlan');
+  expect(document.getElementById('retryBtn')!.textContent).toBe('Chat Marks’a bağlan');
 
   const requestId = 'wfr_raw_runtime_id';
   (popup!.window as any).paintCalls({ trace: [{ requestId, read: 1, sent: 1, confirmed: true, tool: 'runtime_tool' }] });
@@ -94,10 +108,33 @@ it('localizes external slot selection labels and guidance', () => {
   expect(document.getElementById('appHint')!.textContent).toBe('Selecione o slot deste perfil e aprove a conexão no Chat Marks.');
 });
 
+it('shows the exclusive Chrome accessory lease and lets the popup release it', async () => {
+  const document = openPopup({
+    popup_accessory_free: 'Chrome acessório · porta 8701 · livre',
+    popup_accessory_busy: 'Chrome acessório · porta 8701 · em uso pelo Slot $1',
+    popup_accessory_release: 'Liberar Chrome acessório'
+  }, 'pt-BR');
+  const paint = (popup!.window as any).paintHeader;
+  paint({ connected: true, paired: true, compatible: true, accessory: true, selectedSlot: 2, accessoryLease: null });
+  expect((document.getElementById('slotPicker') as HTMLElement).hidden).toBe(true);
+  expect((document.getElementById('accessoryControls') as HTMLElement).hidden).toBe(false);
+  expect(document.getElementById('state')!.textContent).toBe('Chrome acessório · porta 8701 · livre');
+  expect((document.getElementById('accessoryReleaseBtn') as HTMLButtonElement).hidden).toBe(true);
+  paint({ connected: true, paired: true, compatible: true, accessory: true, selectedSlot: 2, accessoryLease: { slot: 1 } });
+  expect(document.getElementById('state')!.textContent).toBe('Chrome acessório · porta 8701 · em uso pelo Slot 1');
+  const sent: unknown[] = [];
+  (popup!.window as any).chrome.runtime.sendMessage = async (message: unknown) => { sent.push(message); return { ok: true }; };
+  document.getElementById('accessoryReleaseBtn')!.click();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(sent).toContainEqual({ type: 'releaseAccessoryLease' });
+});
+
 it('provides every new slot-selection message in all shipped locale catalogs', async () => {
   const required = ['popup_slot_picker_label', 'popup_slot_choose', 'popup_slot_1', 'popup_slot_2', 'popup_slot_3',
     'popup_slot_selection_help', 'popup_slot_selection_error', 'popup_slot_approval_declined', 'popup_slot_not_selected',
-    'popup_slot_profile_assigned_elsewhere'];
+    'popup_slot_profile_assigned_elsewhere', 'popup_connect_to_chat_marks', 'popup_accessory_free',
+    'popup_accessory_busy', 'popup_accessory_release'];
   const locales = ['en', 'de', 'es', 'fr', 'ja', 'ko', 'pt_BR', 'pt_PT', 'ru', 'tr', 'vi', 'zh_CN', 'zh_TW'];
   for (const locale of locales) {
     const catalog = JSON.parse(await readFile(new URL(`../extension/_locales/${locale}/messages.json`, import.meta.url), 'utf8'));
@@ -132,7 +169,7 @@ it('reports only app reachability from compatible health and pairing', () => {
   expect(hint.textContent).toBe('Make sure Chat Marks is open on this computer. The extension connects on its own.');
   expect(document.getElementById('unpairBtn')).toBeNull();
   (popup!.window as any).paintHeader({ connected: true, paired: false, disconnected: true, compatible: true, port: 8765 });
-  expect(document.getElementById('retryBtn')!.textContent).toBe('Connect');
+  expect(document.getElementById('retryBtn')!.textContent).toBe('Connect to Chat Marks');
   expect((document.getElementById('retryBtn') as HTMLButtonElement).hidden).toBe(false);
   expect(hint.hidden).toBe(true);
   (popup!.window as any).paintHeader({ connected: true, paired: true, compatible: true, port: 8765 });
@@ -272,8 +309,11 @@ it('enables Try again again when the pairing call fails', async () => {
   (popup!.window as any).paintHeader({ connected: false, paired: false });
   const retry = document.getElementById('retryBtn') as HTMLButtonElement;
   expect(retry.hidden).toBe(false);
-  (popup!.window as any).chrome.runtime.sendMessage = async (message: { type: string }) => {
-    if (message.type === 'pair') throw new Error('Could not establish connection. Receiving end does not exist.');
+  (popup!.window as any).chrome.runtime.sendMessage = async (message: { type: string; explicit?: boolean }) => {
+    if (message.type === 'pair') {
+      expect(message.explicit).toBe(true);
+      throw new Error('Could not establish connection. Receiving end does not exist.');
+    }
     return null;
   };
   retry.click();

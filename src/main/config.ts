@@ -224,7 +224,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
   // so a default that did not already satisfy that relation would be a state the UI cannot
   // produce: the red line would move the first time anyone opened the panel and saved.
   limitTokens: Math.round((DEFAULT_CONTEXT_THRESHOLD * 4) / 3),
-  storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB
+  storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB,
+  checkWebChatTitles: false
 };
 
 /**
@@ -634,6 +635,10 @@ const configSchema = z.object({
         .optional()
         .default(DEFAULT_SESSIONS.advisoryTokens),
       limitTokens: z.number().int().min(10_000).max(4_000_000).optional().default(DEFAULT_SESSIONS.limitTokens),
+      checkWebChatTitles: z.boolean().optional().catch(() => {
+        logWarn('config: repaired invalid Web title check setting (defaulted to off)');
+        return false;
+      }).default(false),
       storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB)
     })
     // `record` and `retainDays` remain readable for old configs and wire compatibility, but
@@ -641,7 +646,7 @@ const configSchema = z.object({
     // extension/config writers and direct updateConfig callers at one boundary.
     .transform((sessions) => ({ ...sessions, record: true, retainDays: 0 }))
     .optional()
-    .default({ ...DEFAULT_SESSIONS, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB }),
+    .default(() => ({ ...DEFAULT_SESSIONS, checkWebChatTitles: DEFAULT_SESSIONS.checkWebChatTitles ?? false, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB })),
   compaction: z
     .object({
       auto: z.boolean().optional().default(DEFAULT_COMPACTION.auto),

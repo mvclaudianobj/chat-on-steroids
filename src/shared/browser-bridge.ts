@@ -1,4 +1,5 @@
 /** Ports discoverable by the companion extension without additional host permissions. */
+export const CHROME_ACCESSORY_BRIDGE_PORT = 8701;
 export const BROWSER_BRIDGE_PORTS = [8765, 8766, 8767, 8768, 8769] as const;
 /**
  * Where Auto looks when 8765-8769 are all taken (#1314). Windows can reserve whole blocks of

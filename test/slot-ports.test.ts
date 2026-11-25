@@ -1,12 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { Config } from '../src/shared/types.js';
 import { defaultSecondarySlotPorts, secondarySlotPortCandidates } from '../src/main/slot-ports.js';
+import { CHROME_ACCESSORY_BRIDGE_PORT } from '../src/shared/browser-bridge.js';
 
 function config(slots: Partial<NonNullable<Config['ui']['slots']>> | undefined): Config {
   return { ui: { browserBridgePort: 'auto', slots } } as unknown as Config;
 }
 
 describe('dedicated secondary slot ports', () => {
+  it('keeps the external Chrome accessory on one fixed port, separate from chat listeners', () => {
+    expect(CHROME_ACCESSORY_BRIDGE_PORT).toBe(8701);
+    expect(CHROME_ACCESSORY_BRIDGE_PORT).not.toBe(defaultSecondarySlotPorts(2).bridgePort);
+    expect(CHROME_ACCESSORY_BRIDGE_PORT).not.toBe(defaultSecondarySlotPorts(3).bridgePort);
+  });
   it('assigns stable, distinct bridge and MCP defaults to each slot', () => {
     expect(defaultSecondarySlotPorts(2)).toEqual({ bridgePort: 8766, mcpPort: 49_760 });
     expect(defaultSecondarySlotPorts(3)).toEqual({ bridgePort: 8767, mcpPort: 49_761 });

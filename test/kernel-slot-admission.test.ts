@@ -27,7 +27,8 @@ import { currentCall } from '../src/main/mcp/call-context.js';
 import { observeRequestCorrelation, requestCorrelation, resetCorrelationRegistryForTests } from '../src/main/session/correlation.js';
 import { installSlotRoutingBackend, resetSlotRoutingForTests } from '../src/main/slot-routing.js';
 import { observeNativeSlotRequest, resetNativeSlotRequestProofsForTests } from '../src/main/slot-request-proof.js';
-import { bindEmbeddedSlotBrowser, nativeEmbeddedSlotBinding, resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
+import { bindEmbeddedSlotBrowser, nativeEmbeddedSlotBinding, revalidateEmbeddedSlotBrowser,
+  suspendEmbeddedSlotClaimProof, resetEmbeddedSlotBindingsForTests } from '../src/main/cos-browser/slot-connection.js';
 import { withInboundRequestId } from '../src/main/mcp/inbound.js';
 import { getConfig } from '../src/main/config.js';
 import * as logger from '../src/main/logger.js';
@@ -92,16 +93,22 @@ it('admits Slot 2 only when the native browser binding and exact MCP route gener
     const admitted = await call();
     expect(admitted.isError, JSON.stringify(admitted)).not.toBe(true);
     expect(executed).toHaveBeenCalledOnce();
+    suspendEmbeddedSlotClaimProof(2);
+    expect(nativeEmbeddedSlotBinding(2, BROWSER_ID)).toEqual(binding);
+    expect(revalidateEmbeddedSlotBrowser(2, BROWSER_ID, true)).toBe(true);
+    const recovered = await call();
+    expect(recovered.isError, JSON.stringify(recovered)).not.toBe(true);
+    expect(executed).toHaveBeenCalledTimes(2);
     validRoute = false;
     const stale = await call();
     expect(stale.isError).toBe(true);
     expect(JSON.stringify(stale)).toContain(MCP_SLOT_PROOF_REQUIRED);
-    expect(executed).toHaveBeenCalledOnce();
+    expect(executed).toHaveBeenCalledTimes(2);
     validRoute = true;
     route = { ...route, slot: 1 as const };
     const crossed = await call();
     expect(JSON.stringify(crossed)).toContain('This chat is bound to Slot 2, but the request arrived through Slot 1');
-    expect(executed).toHaveBeenCalledOnce();
+    expect(executed).toHaveBeenCalledTimes(2);
   } finally {
     if (savedProfile === undefined) delete config.ui.slots![2].setupProfileId;
     else config.ui.slots![2].setupProfileId = savedProfile;

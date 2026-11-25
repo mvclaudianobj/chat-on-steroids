@@ -252,10 +252,18 @@ async function send(rawBody: unknown): Promise<ActionReply> {
   let queued = false;
   let busy = false;
   if (body.sessionId === undefined) {
+    const held = await readSession(body.id);
+    if (held?.conversationId) {
+      if (isApiChat(held)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different message');
+      const delivered = held.userMessages > 0;
+      logInfo('control API: message ' + body.id + (delivered ? ' refused as already delivered: its chat exists and recorded its first message'
+        : ' refused: its chat exists with a ChatGPT conversation but never recorded the first message'));
+      throw delivered
+        ? new RequestError(409, 'already_delivered', 'the chat ' + body.id + ' already exists: this message was delivered; read it from GET /v1/sessions/' + body.id)
+        : new RequestError(409, 'not_delivered', 'the chat ' + body.id + ' was opened but this message was not delivered; send it again to that chat with POST /v1/inputs {"sessionId":"' + body.id + '"} and a new id');
+    }
     if (projectId !== undefined && !(await getProject(projectId))) throw new RequestError(404, 'project_not_found');
-    // The new chat is filed under the message id; a chat already there (an API chat this id created) is not reopened.
-    if (await readSession(body.id)) throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');
-  } else {
+    if (held) throw new RequestError(409, 'id_conflict', 'this id belongs to a different chat');  } else {
     const session = await readSession(body.sessionId);
     if (!session) throw new RequestError(404, 'session_not_found');
     await controllable(body.sessionId);

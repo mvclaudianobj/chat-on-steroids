@@ -115,6 +115,7 @@ const {
   BROWSER_RECOVERY_COOLDOWN_MS,
   NAVIGATION_RECOVERY_COOLDOWN_MS,
   DEFAULT_PORTS,
+  chromeAccessoryPortForTests,
   revealChatInBrowser,
   followChatInBackground,
   notifyBrowserActivity,
@@ -165,8 +166,10 @@ const {
   commitContinuation,
   continuationByToken,
   continuationForSession,
+  continuationNeedingDecisionForSession,
   dispatchContinuationDestinationSendNow,
   openContinuationNow,
+  snapshotContinuations,
   setContinuationRecoveryHooks,
   restoreContinuations
 } = await import('../src/main/session/continuation.js');
@@ -307,7 +310,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string; endpoint?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; accessory?: boolean; userAgent?: string; endpoint?: string; slot?: ChatSlot } = {}
 ): Promise<Reply> {
   const url = new URL(path, options.endpoint ?? base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -321,6 +324,8 @@ function request(
   if (options.browser) headers['x-extension-browser'] = options.browser;
   if (options.host) headers['x-extension-host'] = options.host;
   if (options.engine) headers['x-extension-engine'] = options.engine;
+  if (options.accessory) headers['x-extension-accessory'] = 'true';
+  if (options.slot) headers['x-extension-slot'] = String(options.slot);
   if (options.userAgent) headers['user-agent'] = options.userAgent;
   if (payload !== null) {
     headers['content-type'] = 'application/json';
@@ -577,6 +582,37 @@ describe('explicit CoS sign-in transfer over the paired bridge', () => {
   });
 });
 
+it('offers a one-shot Web title check over the paired bridge and rejects another browser', async () => {
+  await pair();
+  const before = getConfig();
+  const { acceptWebChatTitle, cancelWebChatTitleCheck, readWebChatTitle } = await import('../src/main/web-chat-title.js');
+  const conversationId = randomUUID();
+  const options = { browser: 'titlecheckbrowser001', host: 'browser' };
+  try {
+    await saveConfig({ ...before, ui: { ...before.ui, chatBrowser: 'chrome' },
+      sessions: { ...before.sessions, checkWebChatTitles: true } });
+    const check = readWebChatTitle(conversationId);
+    const body = { openConversations: [conversationId] };
+    await saveConfig({ ...getConfig(), ui: { ...getConfig().ui, chatBrowser: 'firefox' } });
+    expect((await request('POST', '/status', { ...options, body })).body.webChatTitleCheck).toBeUndefined();
+    const firefox = { ...options, browser: 'firefoxtitlebrowser01', engine: 'gecko' };
+    const status = await request('POST', '/status', { ...firefox, body });
+    const offer = status.body.webChatTitleCheck;
+    expect(offer).toEqual({ id: expect.any(String), conversationId });
+    expect((await request('POST', '/status', { ...firefox, body })).body.webChatTitleCheck).toBeUndefined();
+    const answer = { ...offer, title: 'Sample Web title' };
+    expect((await request('POST', '/browser/web-chat-title', { ...firefox, auth: null, body: answer })).status).toBe(401);
+    expect((await request('POST', '/browser/web-chat-title', { ...firefox, browser: 'othercheckbrowser001', body: answer })).status).toBe(409);
+    expect((await request('POST', '/browser/web-chat-title', { ...firefox, engine: undefined, body: answer })).status).toBe(409);
+    expect((await request('POST', '/browser/web-chat-title', { ...firefox, body: answer })).status).toBe(200);
+    await expect(check).resolves.toBe('Sample Web title');
+    expect(acceptWebChatTitle(firefox.browser, answer)).toBe(false);
+  } finally {
+    cancelWebChatTitleCheck();
+    await saveConfig(before);
+  }
+});
+
 describe('direct browser control over the paired bridge', () => {
   it('retains Jarvis playback custody when native Stop is refused, allowing status and retry', async () => {
     await pair();
@@ -679,6 +715,27 @@ describe('direct browser control over the paired bridge', () => {
     expect(matching.status).toBe(200);
   });
 
+  it('names the existing profile that explicit pairing will replace', async () => {
+    const currentBrowserId = installVerifiedSlotOneBrowser();
+    const nextBrowserId = 'differentchromeprofileforreplacement';
+    const headers = { engine: 'chrome', host: 'browser' };
+    try {
+      const first = await request('POST', '/pair', { ...headers, browser: currentBrowserId, auth: null,
+        body: { explicit: true } });
+      expect(first.status).toBe(200);
+      const showPairPrompt = vi.mocked(dialog.showMessageBox);
+      showPairPrompt.mockClear();
+      const replacement = await request('POST', '/pair', { ...headers, browser: nextBrowserId, auth: null,
+        body: { explicit: true } });
+      expect(replacement.status).toBe(200);
+      const options = showPairPrompt.mock.calls[0]?.[0];
+      expect(options?.detail).toContain('This will replace the Chrome profile currently paired to slot 1.');
+      expect(options?.detail).toContain(currentBrowserId.slice(-8));
+    } finally {
+      await revokeExternalBrowser(1);
+    }
+  });
+
   it('explains when an external Chrome profile is already assigned to another slot', async () => {
     const browserId = 'onechromeprofilecannotownbothslots';
     const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`, browser: 'chrome',
@@ -778,6 +835,84 @@ describe('direct browser control over the paired bridge', () => {
       await stopSecondarySlotBridge(2);
       await stopSecondarySlotBridge(3);
       for (const slot of [1, 2, 3] as const) await revokeExternalBrowser(slot);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
+  it('pairs the fixed Chrome accessory in an internal-browser slot and serves navigation without chat custody', async () => {
+    browserControl.reset();
+    await revokeExternalBrowser(2);
+    const accessoryPort = chromeAccessoryPortForTests();
+    expect(accessoryPort, 'the test accessory listener must bind to a private loopback port').not.toBeNull();
+    const browserId = `slot2chromeaccessory${randomUUID().replaceAll('-', '')}`;
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`,
+      browser: 'cos', externalBrowserEnabled: false, profileId: `profile-${slot}`,
+      tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    const accessory = `http://127.0.0.1:${accessoryPort}`;
+    const profileOptions = { browser: browserId, host: 'browser', engine: 'chrome', accessory: true, slot: 2 as const };
+    let result: Promise<unknown> | null = null;
+    const showPairPrompt = vi.mocked(dialog.showMessageBox);
+    showPairPrompt.mockClear();
+    try {
+      const hello = await request('POST', '/hello', { endpoint: accessory, ...profileOptions, auth: null });
+      expect(hello.status).toBe(200);
+      expect(hello.body).toMatchObject({ accessory: true, accessoryPort, slot: 2 });
+      const paired = await request('POST', '/pair', { endpoint: accessory, ...profileOptions, auth: null,
+        body: { explicit: true } });
+      expect(paired.status, JSON.stringify(paired.body)).toBe(200);
+      expect(showPairPrompt).toHaveBeenCalledTimes(1);
+      const auth = paired.body.token as string;
+
+      const heartbeat = await request('POST', '/status', { endpoint: accessory, ...profileOptions, auth,
+        body: { openConversations: ['must-not-be-observed'], canReveal: true } });
+      expect(heartbeat.status).toBe(200);
+      expect(heartbeat.body).toMatchObject({ accessory: true, slot: 2 });
+      expect(heartbeat.body).not.toHaveProperty('inputs');
+      expect(heartbeat.body).not.toHaveProperty('repairs');
+
+      // The same slot-scoped browser RPC is accepted on 8701 and rejected on its chat listener.
+      const controlId = randomUUID();
+      const poll = { action: 'poll', browserId: controlId, name: 'Chrome accessory Slot 2', enabled: true };
+      const routed = await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions, auth, body: poll });
+      expect(routed.status).toBe(200);
+      expect(browserControl.browsers(2)).toEqual([expect.objectContaining({ id: controlId, slot: 2, transport: 'chrome-accessory', enabled: true })]);
+      expect(getLog().some(entry => entry.message.includes('chrome accessory: /browser-control poll slot=2 transport=chrome-accessory enabled=true status=200'))).toBe(true);
+      expect((await request('POST', '/browser-control', { endpoint: `http://127.0.0.1:${port2}`,
+        ...profileOptions, auth, body: poll })).status).toBe(403);
+
+      // Slot 2's Chrome identity/token cannot be replayed as Slot 1 on the shared listener.
+      expect((await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions,
+        slot: 1, auth, body: poll })).status).toBe(401);
+      result = browserControl.execute('browser_snapshot', { tabId: `${controlId}:17` },
+        'session:slot-2-accessory-test', 'slot-2-conversation', async () => true, 2);
+      const withWork = await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions, auth, body: poll });
+      expect(withWork.body.requests).toHaveLength(1);
+      const command = await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions, auth,
+        body: { action: 'claim', browserId: controlId, id: withWork.body.requests[0], epoch: withWork.body.epoch } });
+      expect(command.status).toBe(200);
+      expect(command.body.command).toMatchObject({ tool: 'browser_snapshot', conversationId: 'slot-2-conversation' });
+      expect(getLog().some(entry => entry.message === 'tools: browser_snapshot slot=2 via=chrome-accessory')).toBe(true);
+      expect((await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions, auth,
+        body: { action: 'result', browserId: controlId, id: withWork.body.requests[0], epoch: withWork.body.epoch,
+          result: { value: { title: 'Slot 2 page' } } } })).status).toBe(200);
+      await expect(result).resolves.toEqual({ value: { title: 'Slot 2 page' } });
+
+      // The exclusive lease stays with Slot 2 between tool calls; Slot 1 is refused
+      // immediately until the owner releases it or the two-minute idle lease expires.
+      result = browserControl.execute('browser_snapshot', { tabId: `${controlId}:18` },
+        'session:slot-1-accessory-test', 'slot-1-conversation', async () => true, 1);
+      const slot1Poll = await request('POST', '/browser-control', { endpoint: accessory, ...profileOptions, auth, body: poll });
+      expect(slot1Poll.body.requests).toHaveLength(0);
+      await expect(result).resolves.toMatchObject({ error: expect.stringContaining('em uso pelo Slot 2') });
+      expect(getLog().some(entry => entry.message === 'tools: browser_snapshot slot=1 via=chrome-accessory rejected=busy owner=2')).toBe(true);
+    } finally {
+      browserControl.reset();
+      if (result) await result;
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
       const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
     }
   });
@@ -959,7 +1094,7 @@ describe('direct browser control over the paired bridge', () => {
       expect(reply.status).toBe(401);
       expect(reply.body).toMatchObject({ error: 'slot_browser_unauthorised' });
       expect(browserControl.browsers(2)).toEqual([]);
-      expect(browserControl.browsers(3)).toEqual([{ id: otherClientId, name: 'Slot 3 Chrome', enabled: true, slot: 3 }]);
+      expect(browserControl.browsers(3)).toEqual([{ id: otherClientId, name: 'Slot 3 Chrome', enabled: true, slot: 3, transport: 'chrome-accessory' }]);
       expect((await request('POST', '/browser-control', { endpoint: endpoint2, browser: ids[2], host: 'browser',
         engine: 'chrome', auth: token2, body: { action: 'poll', browserId: randomUUID(), name: 'Old token', enabled: true } })).status).toBe(401);
     } finally {
@@ -1040,6 +1175,48 @@ describe('direct browser control over the paired bridge', () => {
 });
 
 describe('who is allowed to talk to it', () => {
+  // 2026-11-20: the request window opened at a clock reading that was later corrected backwards (a
+  // wrong clock set right, a resumed VM). `now - start` stayed negative, the window never closed,
+  // and every later request counted against it until the clock caught up: the extension got 429 for
+  // as long as the correction was big.
+  it('does not lock the extension out when the clock is corrected backwards', async () => {
+    await pair();
+    const logger = await import('../src/main/logger.js');
+    const info = vi.spyOn(logger, 'logInfo');
+    const real = Date.now();
+    let now = real + 60 * 60_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      expect((await request('GET', '/status')).status).toBe(200);
+      now = real;
+      // Three minutes of ordinary traffic (400 a minute, 1,200 in all) after the correction.
+      const statuses = new Set<number>();
+      for (let minute = 0; minute < 3; minute += 1) {
+        for (let index = 0; index < 400; index += 1) statuses.add((await request('GET', '/status')).status);
+        now += 61_000;
+      }
+      expect([...statuses]).toEqual([200]);
+      // One line says why the count started again, not one per request.
+      expect(info.mock.calls.map(([line]) => String(line)).filter(line => line.includes('the clock moved back'))).toEqual([
+        'bridge: the clock moved back 3600 s; the request limit starts counting again'
+      ]);
+    } finally { clock.mockRestore(); info.mockRestore(); }
+  });
+
+  it('still refuses more than 900 requests inside one minute, and allows them again the next minute', async () => {
+    await pair();
+    const real = Date.now();
+    let now = real;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      let refused = 0;
+      for (let index = 0; index < 930; index += 1) if ((await request('GET', '/status')).status === 429) refused += 1;
+      expect(refused).toBeGreaterThan(0);
+      now += 61_000;
+      expect((await request('GET', '/status')).status).toBe(200);
+    } finally { clock.mockRestore(); }
+  });
+
   it('logs only bounded close-outbox decision codes and only once per extension report', async () => {
     await pair();
     const logger = await import('../src/main/logger.js');
@@ -3794,9 +3971,8 @@ describe('automatic compaction', () => {
     } finally { vi.useRealTimers(); }
   });
 
-  // 2026-11-14 (#2184, Goal chat at 1M tokens, 2.1.53): the brief was written and the new chat's Send was dispatched, but
-  // the chat never reported back; the browser attempt was released and the ticket stayed claimed. A dispatched send is
-  // ambiguous, so automatic recovery must not send the same brief in a second chat.
+  // A dispatched Send with no receipt stays ambiguous: after bounded pickups the source is
+  // released to an explicit decision, and the brief is never replayed into another chat.
   it.each([
     ['loop', 'dispatched-unresolved', false],
     ['off', 'dispatched-unresolved', false],
@@ -3831,9 +4007,14 @@ describe('automatic compaction', () => {
         expect(continuationByToken(ticket)?.state).toBe('aborted');
         expect(continuationForSession(sessionId)).toMatchObject({ state: 'awaiting-chat' });
       } else {
-        expect(continuationByToken(ticket)?.state).toBe('claimed');
-        if (sendState === 'dispatched-unresolved') expect(log.some(message => message.includes(
-          `compaction ticket ${ticket.slice(0, 8)} does not continue from the saved summary: ${automation === 'loop' ? 'the destination Send is still unresolved' : 'Goal and Loop are off for this chat'}`))).toBe(true);
+        if (sendState === 'dispatched-unresolved') {
+          expect(continuationByToken(ticket)).toMatchObject({ state: 'needs-decision',
+            destinationSend: { state: 'dispatched-unresolved', conversationId: null, messageId: null } });
+          expect(continuationForSession(sessionId)).toBeNull();
+          expect(resumeJobFor(sessionId)).toMatchObject({ decisionRequired: true, busy: false });
+        } else {
+          expect(continuationByToken(ticket)?.state).toBe('claimed');
+        }
       }
     } finally { vi.useRealTimers(); }
   });
@@ -5478,6 +5659,42 @@ describe('automatic compaction', () => {
       await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
       expect(await takeRepair()).toBeNull();
       expect(continuationByToken(token)).toMatchObject({ automatic: true, state: 'awaiting-summary' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps an asking compaction pending and retries after a Temporary Chat reload is skipped', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const conversationId = 'a1a1a1a1-0000-4000-8000-00000000ac0d';
+      await request('POST', '/events', {
+        body: { conversationId, events: [{ kind: 'user_message', time: Date.now(), text: 'manual handoff', messageId: 'temporary-pickup' }] }
+      });
+      const filed = await request('POST', '/compact', { body: { conversationId, ticket: true, automatic: true } });
+      const token = filed.body.token as string;
+
+      const takeRepair = async () => {
+        await sweepStaleSwarm(Date.now());
+        return (await request('GET', '/status')).body.repairs?.[0] as { conversationId: string; reason: string; token: string } | undefined;
+      };
+
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      const first = await takeRepair();
+      expect(first).toMatchObject({ conversationId, reason: 'compaction' });
+      await request('GET', `/status?repaired=${first!.token}&repairAction=preserved&preservedFor=temporary-chat`);
+
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary' });
+      expect(getLog().some(entry => entry.message === `bridge: ${conversationId}: Temporary Chat, not reloaded`)).toBe(true);
+      expect(getLog().some(entry => entry.message.includes(`compaction ticket ${token.slice(0, 8)} asking pickup 1 of 5`))).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      const retry = await takeRepair();
+      expect(retry).toMatchObject({ conversationId, reason: 'compaction' });
+      expect(retry!.token).not.toBe(first!.token);
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-summary' });
+      expect(getLog().some(entry => entry.message.includes(`compaction ticket ${token.slice(0, 8)} asking pickup 2 of 5`))).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -10312,6 +10529,42 @@ describe('targeted open', () => {
     }
   });
 
+  it('moves an ambiguous automatic destination to needs-decision after three durable pickups', async () => {
+    vi.useFakeTimers();
+    try {
+      setBrowserOpener(async url => { opened.push(url); });
+      await pair();
+      const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa2', 'ambiguous brief');
+      expect(await claimContinuationNow(token, 'ambiguous-browser-command')).not.toBeNull();
+      expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+      expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+
+      await sweepStaleSwarm(Date.now()); // establish the opening phase's normal 15-minute cadence
+      for (let pickup = 1; pickup <= 3; pickup++) {
+        await vi.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
+        await sweepStaleSwarm(Date.now());
+        expect(continuationByToken(token)?.destinationSend.state).toBe('dispatched-unresolved');
+        if (pickup < 3) expect(continuationForSession(sessionId)?.state).toBe('claimed');
+        if (pickup === 1) {
+          const saved = snapshotContinuations();
+          expect(saved.entries.find(row => row.token === token)?.ambiguousRecoveryPickups).toBe(1);
+          await restoreContinuations(saved);
+          expect(continuationByToken(token)?.ambiguousRecoveryPickups).toBe(1);
+        }
+      }
+      expect(continuationForSession(sessionId)).toBeNull();
+      expect(continuationNeedingDecisionForSession(sessionId)).toMatchObject({ state: 'needs-decision',
+        destinationSend: { state: 'dispatched-unresolved' } });
+      expect((await getSession(sessionId))?.conversationId).toBe('69999999-7777-8888-9999-aaaaaaaaaaa2');
+      expect(resumeJobFor(sessionId)).toMatchObject({ decisionRequired: true, busy: false });
+      expect(pendingCommands().filter(row => row.what.startsWith('resume:'))).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+      await sweepStaleSwarm(Date.now());
+      expect(pendingCommands().filter(row => row.what.startsWith('resume:'))).toHaveLength(0);
+      expect(continuationNeedingDecisionForSession(sessionId)?.state).toBe('needs-decision');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('withdraws a cancelled resume so no tab opens for it afterwards', async () => {
     setBrowserOpener(async (url) => {
       opened.push(url);
@@ -14368,6 +14621,23 @@ describe('unattributed activity recovery', () => {
     const retry = await maintenance();
     expect(retry?.reason).toBe('assistant-error');
     expect((await request('POST', '/repairs/claim', { body: { token: retry!.token } })).body.allowed).toBe(true);
+  });
+
+  it('logs a Temporary Chat repair that the extension leaves open', async () => {
+    await pair();
+    await events(PRIME, [
+      { kind: 'user_message', time: Date.now(), messageId: 'temporary-question', text: 'Keep working' },
+      openTurn('temporary-answer'),
+      { kind: 'chat_error', time: Date.now(), turnId: 'temporary-answer', text: 'Connection interrupted', recoverable: true }
+    ]);
+    const repair = await maintenance();
+    expect(repair?.reason).toBe('assistant-error');
+    expect((await request('POST', '/repairs/claim', { body: { token: repair!.token } })).body.allowed).toBe(true);
+
+    await request('GET', `/status?repaired=${repair!.token}&repairAction=preserved&preservedFor=temporary-chat`);
+
+    expect(getLog().some(entry => entry.message === `bridge: ${PRIME}: Temporary Chat, not reloaded`)).toBe(true);
+    expect(await maintenance()).toBeNull();
   });
 
   it('does not refund error recovery when reload remints a generation for the same authored question', async () => {
