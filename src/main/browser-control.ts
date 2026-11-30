@@ -178,7 +178,10 @@ export class BrowserControlBroker {
     delete args.browserId;
     const id = randomUUID();
     const command: BrowserCommand = { id, epoch: this.epoch, slot, owner, conversationId, tool, args, expiresAt: Date.now() + BROWSER_LIMITS.timeoutMs };
-    return new Promise(resolve => {
+    // Which browser answered (community #482), from the broker's own record of the poll; `transport` already says
+    // whether it is the built-in browser (cos) or the Chrome accessory.
+    const answered = { id: browserId, name: client.name, slot: client.slot, transport: client.transport };
+    const result = await new Promise<BrowserResult>(resolve => {
       const timer = setTimeout(() => p.finish({ error: p.claimed
         ? 'BROWSER_RESULT_UNCONFIRMED: the operation was dispatched but its result was not received. Inspect the tab before repeating any action.'
         : 'BROWSER_NOT_DISPATCHED: the extension did not claim this request before its deadline.' }), BROWSER_LIMITS.timeoutMs);
@@ -191,6 +194,13 @@ export class BrowserControlBroker {
       this.pending.set(id, p);
       this.wake();
     });
+    // A tab list says which browser answered, whether or not others are connected. The broker states it from
+    // its own record of the poll, so the extension's reply cannot name another browser.
+    const value = result.value;
+    if (tool === 'browser_tabs' && args.action === 'list' && value && typeof value === 'object' && !Array.isArray(value)) {
+      return { ...result, value: { ...value, browser: answered } };
+    }
+    return result;
   }
 
   reset(): void {

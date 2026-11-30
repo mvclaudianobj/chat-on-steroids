@@ -103,7 +103,7 @@ describe('browser RPC custody', () => {
     const next = broker.poll(2,profile,'Paired Chrome accessory',true,'chrome-accessory').requests[0]!;
     expect(await broker.claim(2,profile,next,epoch)).toMatchObject({slot:2,owner:'session:two'});
     expect(broker.result(2,profile,next,epoch,{value:{readBy:'slot-two'}})).toBe(true);
-    await expect(slotTwo).resolves.toEqual({value:{readBy:'slot-two'}});
+    await expect(slotTwo).resolves.toMatchObject({value:{readBy:'slot-two',browser:{slot:2,transport:'chrome-accessory'}}});
   });
 
   it('expires an idle accessory lease before admitting the next slot', async () => {
@@ -197,6 +197,24 @@ describe('browser RPC custody', () => {
     expect(await broker.execute('browser_action',{tabId:'123'},'A',null,async () => true,slot)).toMatchObject({error:expect.stringContaining('TAB_INVALID')});
   });
 
+  // #482 on the Chat Marks slot model: the browser list carries each browser's transport, and a tab list
+  // names the browser that answered from the broker's own record of the poll, never from the reply.
+  it('names the browser that answered a tab list, with its slot and transport (#482)', async () => {
+    const {broker,epoch} = setup();
+    const work = broker.execute('browser_tabs',{action:'list'},'A',null,async () => true,slot);
+    const [request] = broker.poll(slot,browser,'Test Chrome',true).requests;
+    await broker.claim(slot,browser,request!,epoch);
+    broker.result(slot,browser,request!,epoch,{value:{browserId:browser,tabs:[],total:0}});
+    expect(await work).toEqual({value:{browserId:browser,tabs:[],total:0,browser:{id:browser,name:'Test Chrome',slot,transport:'chrome-accessory'}}});
+  });
+  it('does not add the browser to results that are not a tab list, and keeps the extension\'s own fields', async () => {
+    const {broker,epoch} = setup();
+    const work = broker.execute('browser_tabs',{action:'attach',tabId:`${browser}:3`},'A',null,async () => true,slot);
+    const [request] = broker.poll(slot,browser,'Test Chrome',true).requests;
+    await broker.claim(slot,browser,request!,epoch);
+    broker.result(slot,browser,request!,epoch,{value:{attached:true}});
+    expect(await work).toEqual({value:{attached:true}});
+  });
   it('treats JavaScript, new tabs and close as writes and bounds result bytes', async () => {
     expect(browserToolWrites('browser_tabs',{action:'list'})).toBe(false);
     expect(browserToolWrites('browser_tabs',{action:'new'})).toBe(true);
