@@ -653,15 +653,25 @@ const RELEASES: Readonly<Record<string, Release>> = {
   }
 };
 
+/**
+ * The entry a version paints. A Marks patch release (X.Y.Z.N) without its own entry shows the
+ * highlights of the community release it integrates (X.Y.Z), under its own version number.
+ */
+function releaseEntry(version: string): Release | undefined {
+  if (Object.hasOwn(RELEASES, version)) return RELEASES[version];
+  const base = /^(\d+\.\d+\.\d+)\.\d+$/.exec(version)?.[1];
+  return base && Object.hasOwn(RELEASES, base) ? RELEASES[base] : undefined;
+}
+
 export function hasHighlights(version: string): boolean {
-  return version === '2.1.48.4' || version === '2.1.48.3' || version === '2.1.46.1' || version === '2.1.47.1' || Object.hasOwn(RELEASES, version);
+  return version === '2.1.48.4' || version === '2.1.48.3' || releaseEntry(version) !== undefined;
 }
 
 /** Paints the dialog for one version; separate from showing it so a check can paint any entry. */
 export function paintWhatsNew(version: string): boolean {
   // The Marks patch releases retain community highlights while showing their own version
   // and opening its own release notes.
-  const release = RELEASES[version === '2.1.47.1' ? '2.1.47' : version === '2.1.46.1' ? '2.1.46' : version];
+  const release = releaseEntry(version);
   if (!release) return false;
   ui($('whatsNewVersion'), 'textContent', () => t('Version {0}', [version]));
   ui($('whatsNewLead'), 'textContent', release.lead);
@@ -730,12 +740,16 @@ export function initWhatsNew(current: string | null, lastSeen: string | undefine
   wire(dialog);
   // After the window has painted its first state, so the dialog opens over a settled app. Another
   // open dialog wins; the version is recorded only once this one has really been shown.
-  window.setTimeout(() => {
-    if (dialog.open || document.querySelector('dialog[open]')) return;
+  // Another dialog (the unfinished-recovery prompt, for one) goes first; this one waits until it
+  // closes instead of being skipped for the whole session.
+  const show = (): void => {
+    if (dialog.open) return;
+    if (document.querySelector('dialog[open]')) { window.setTimeout(show, 500); return; }
     dialog.showModal();
     snapToPixels(dialog);
     // Enter answers it at once; the focus ring appears only once the keyboard is used.
     $('whatsNewDone').focus({ focusVisible: false } as FocusOptions);
     void run(window.api.markWhatsNewSeen());
-  }, 600);
+  };
+  window.setTimeout(show, 600);
 }

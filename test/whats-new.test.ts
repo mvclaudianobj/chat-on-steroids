@@ -48,3 +48,13 @@ describe('the version a start records', () => {
     expect(loaded.ui.theme).toBe(defaultConfig().ui.theme);
   });
 });
+
+describe('Marks patch releases', () => {
+  it('show the highlights of the community release they integrate', async () => {
+    const { hasHighlights } = await import('../src/renderer/whats-new.js');
+    expect(hasHighlights('2.1.57.1')).toBe(true);
+    expect(hasHighlights('2.1.56.1')).toBe(true);
+    expect(hasHighlights('2.1.57')).toBe(true);
+    expect(hasHighlights('9.9.9.1')).toBe(false);
+  });
+});
