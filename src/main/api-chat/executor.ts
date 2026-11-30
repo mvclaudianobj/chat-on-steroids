@@ -283,7 +283,7 @@ export async function sendApiChat(sessionId: string, text: string, fetchImpl?: t
     const localContext = engine === 'marksllm'
       ? boundedMarksLlmMessages(model, await apiChatContext(session.id), text) : null;
     const messages: ApiChatMessage[] = localContext?.messages ??
-      [{ role: 'system', content: [await systemPrompt(session.id), await brainContextBlock(text)].filter(Boolean).join('\n\n') },
+      [{ role: 'system', content: [await systemPrompt(session.id), await brainContextBlock(text, undefined, undefined, session.id)].filter(Boolean).join('\n\n') },
         ...await apiChatContext(session.id), { role: 'user', content: text }];
     const startedAt = Date.now();
     // Open in the ledger before the boundary exists, so a crash after it is always closed.

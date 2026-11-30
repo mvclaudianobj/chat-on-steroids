@@ -7,6 +7,7 @@
 // it is older than src/; it used to wait out its timeout, or pass against old code.
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { buildProblem, needsBuild } from './ui-build-state.mjs';
@@ -36,7 +37,9 @@ const TIMEOUT_MS = Number.isFinite(requestedTimeout) && requestedTimeout >= 15_0
 
 // How each check has to be started, where that differs from `electron <script>`.
 const special = {
+  'verify-app-display-name.cjs': { command: process.execPath, args: linuxTestFlags },
   'verify-chat-edits.cjs': { command: process.execPath, args: linuxTestFlags },
+  'verify-host-approval-electron.cjs': { command: process.execPath, args: linuxTestFlags },
   'verify-shell-runtime.cjs': { command: process.execPath, args: [] },
   'verify-pet-performance.cjs': { command: process.execPath, args: ['current', '--check'] }
 };
@@ -96,7 +99,10 @@ for (const name of scripts) {
       ? [...linuxTestFlags, ...how.args, path.join('scripts', name)]
       : [path.join('scripts', name), ...how.args], {
       cwd: root, env, timeoutMs: TIMEOUT_MS,
-      profileRoot: name === 'verify-workspace-terminal.cjs' ? path.join(root, 'outputs/terminal-acceptance') : undefined
+      profileRoot: name === 'verify-workspace-terminal.cjs' ? path.join(root, 'outputs/terminal-acceptance')
+        : name === 'verify-host-approval-electron.cjs' ? os.tmpdir() : undefined,
+      profileEnvName: name === 'verify-host-approval-electron.cjs' ? 'COS_HOST_APPROVAL_TEMP' : undefined,
+      isElectron: how.command === electron
     });
   let outcome = await run();
   const first = outcome;

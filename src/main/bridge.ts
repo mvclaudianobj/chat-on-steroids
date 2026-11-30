@@ -34,7 +34,7 @@ import { messageReferences } from '../shared/session.js';
 import { turnTrace } from '../shared/turn-trace.js';
 import { checkAutomaticSend, SEND_CHECK_RETRY_MS } from './send-check.js';
 import { publishBrowserDecision, authorizeBrowserInput, sessionInputPolicy, collectRecordedBrowserDecision, fileRotationInput, fileRotationContinueAfterStop, rotationDelivery, withdrawUnsentRotation, type InputActivity } from './session/input.js';
-import { callHoldOpen, holdCalls } from './rotation-hold.js';
+import { afterCallsAnswered, callHoldOpen, holdCalls } from './rotation-hold.js';
 import { authorizedPluginRefreshPublications, hasRequestedPluginRefresh, pendingPluginRefreshes, claimPluginRefresh, requireManualPluginRefresh, completePluginRefresh, failPluginRefresh } from './plugin-refresh.js';
 import { attachBrowserWake, wakeActivityWork, wakeBrowserWork } from './browser-wake.js';
 import { noteRouteExistingChatSend, tunnelRouteSettling } from './tunnel/route-settle.js';
@@ -109,7 +109,7 @@ import type { PluginSurface } from '../shared/plugin-refresh.js';
 import { getSecret, secureStorageStatus, setSecret } from './secrets.js';
 import { approveExternalBrowser, externalBrowserAuthorized, externalBrowserCredential, externalBrowserId,
   cachedExternalBrowserId, noteExternalBrowserSeen, authenticatedExternalBrowserSeenAt,
-  externalBrowserAuthorizationGeneration, externalBrowserAuthorizationIsCurrent } from './external-browser-slot.js';
+  externalBrowserAuthorizationGeneration, externalBrowserAuthorizationIsCurrent, revokeExternalBrowser } from './external-browser-slot.js';
 import {
   acceptGoalReplyNow,
   astraFinishOnly,
@@ -165,6 +165,7 @@ import {
   recordNote,
   recordProgress,
   ResumeDestinationPendingError,
+  endUnreachableTurn,
   restoreRecordedConversation,
   setCallAttributionListener,
   type ChatObservation,
@@ -397,10 +398,13 @@ const RATE_LIMIT = 900;
 export const COMMAND_DEADLINE_MS = 90_000;
 /** A missing redemption ends this one opening attempt; it never licenses another tab.
  * The absolute invitation lifetime also bounds commands waiting behind another bootstrap.
- * 45 s, not the original 20: a fresh ChatGPT tab on a slower machine takes about 15 s at the
- * 90th percentile, and two worker tabs loading beside other tabs both missed 20 s (VM, 2026-10-06). */
-export const WORKER_REDEEM_MS = 45_000;
-export const WORKER_BOOTSTRAP_LIMIT_MS = 120_000;
+ * 120 s: it was 20 s, then 45 s (a fresh tab takes about 15 s at the 90th percentile, and two worker
+ * tabs beside other tabs both missed 20 s, VM 2026-10-06). 45 s still cut off real runs: two
+ * reports (#2270, #2298) show fresh workers failed at exactly 45 s, 15 s before the 60 s fallback
+ * tab could run, and a worker that did start on the same machine took 62 s to its first call. */
+export const WORKER_REDEEM_MS = 120_000;
+/** Absolute fresh-worker lifetime from the invitation: page redemption, then the ordinary page/send deadline. */
+export const WORKER_BOOTSTRAP_LIMIT_MS = WORKER_REDEEM_MS + COMMAND_DEADLINE_MS;
 /**
  * How long a worker's page that reported Send has for its receipt (#1086). On a loaded machine
  * pages said "sending the task" and the app gave the workers up at the ordinary deadline anyway,
@@ -617,7 +621,7 @@ interface Command {
    * only step names and times: never text, titles or addresses. `opened` says who was asked to
    * open the tab; `step` is the last stage the page reported after it picked up the command.
    */
-  progress?: { opened?: 'browser' | 'os'; browserId?: string; step?: CommandStep; stepAt?: number; handoutAt?: number };
+  progress?: { opened?: 'browser' | 'os'; browserId?: string; step?: CommandStep; stepAt?: number; handoutAt?: number; /** When a stage that moved the deadline was reported; a repeated stage leaves it alone. */ stageAt?: number };
   /** Ephemeral picker telemetry: never persisted, replayed, or used to extend a deadline. */
   modelSelection?: ModelSelectionDiagnostic;
 }
@@ -1914,7 +1918,10 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     portOverridden: bridgePortSelection().overridden,
     error: bridgeError,
     port,
-    paired: stored !== null && stored !== BROWSER_DISCONNECTED,
+    // Since slots (2.1.54.31) the person's own browser pairs per slot: the popup's Connect plus
+    // the app's native approval stores Slot 1's external credential, never the legacy token. A
+    // fresh install therefore has only that grant, and Setup waited on the legacy token forever.
+    paired: (stored !== null && stored !== BROWSER_DISCONNECTED) || await externalBrowserId(1) !== null,
     // Seen for the user: a recent request, or the authenticated wake channel held open. The
     // extension makes requests only while it has a chat to serve, so a browser with no ChatGPT
     // tab open went "missing" a minute after start although it was connected all along.
@@ -2355,6 +2362,9 @@ export async function unpair(): Promise<void> {
   cosSignInTransfer.cancel();
   await withBrowserCredentials(async () => {
     await setSecret('bridgeToken', BROWSER_DISCONNECTED);
+    // Disconnect also withdraws Slot 1's external-browser grant, which status counts as paired:
+    // the person reconnects with the popup's Connect and the app's approval, as on first run.
+    await revokeExternalBrowser(1);
     lastSeenAt = null;
     if (externalExtension) externalExtension.seenAt = null;
     cosExtensionSeenAt = null;
@@ -3587,15 +3597,41 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   changed();
   return { ended: ended.length > 0, resumeGoesOn };
 }
+/**
+ * Whether the record's open turn is one nobody can end: it is not running, no page holds it, no tool call of it
+ * runs, no Stop is already queued for it, and no browser reports the chat open.
+ */
+async function turnNoPageHolds(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
+  if (!turnId) return false;
+  const session = await getSession(sessionId);
+  if (session?.conversationId !== conversationId || session.activeTurnId !== turnId || await conversationWasSuperseded(conversationId)) return false;
+  if (chatHolders(conversationId).length > 0 || runningToolCalls(conversationId) > 0) return false;
+  if (commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === turnId)) return false;
+  return await stoppableTurn(sessionId) === null;
+}
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
-  options: { rotation?: boolean; from?: string } = {}): Promise<SessionControlsView> {
+  options: { rotation?: boolean; from?: string; expectedConversationId?: string } = {}): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
   const assertCurrent = async () => {
     const latest = await getSession(sessionId);
     if (latest?.conversationId !== id || latest.activeTurnId !== expectedTurnId || !expectedTurnId ||
         await conversationWasSuperseded(id) || await stoppableTurn(sessionId) !== expectedTurnId) throw new Error('active_turn_changed');
   };
+  // A Stop shown for another chat than the session's now (a Compact & Resume moved it) is not this chat's to end.
+  if (!options.rotation && (options.expectedConversationId === undefined || options.expectedConversationId === id) &&
+      await turnNoPageHolds(sessionId, id, expectedTurnId)) {
+    // The record holds a turn open that no page runs or holds, and none reports this chat: ChatGPT cannot be
+    // asked to stop anything, and nothing else would ever end it (#2284). The person's Stop ends it in the record.
+    const before = await sessionControlsFor(sessionId);
+    if (await endUnreachableTurn(sessionId, id, expectedTurnId, 'the person stopped this turn; no browser page held the chat',
+        () => chatHolders(id).length === 0 && runningToolCalls(id) === 0)) {
+      await endOwnWorkAfterStop(sessionId, expectedTurnId, before, options.from ?? 'the app');
+      logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} ended it in the record: no browser page held the chat`);
+      changed();
+      return sessionControlsFor(sessionId);
+    }
+  }
   await assertCurrent();
   if (!options.rotation) {
     // A turn the stopped request reopened is the person's to stop: what the app still owed after its own
@@ -8487,7 +8523,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     // Final failure details share the continuation step, so a delayed telemetry RPC cannot lose them.
     if (step === 'model-unconfirmed') observeModelSelection(command, body.modelSelection);
     const previousProgress = command.progress;
-    command.progress = { ...command.progress, step, stepAt: Date.now() };
+    const previousStep = command.progress?.step;
+    const advanced = previousStep === undefined || COMMAND_STEPS.indexOf(step) > COMMAND_STEPS.indexOf(previousStep);
+    command.progress = { ...command.progress, step, stepAt: Date.now(), ...(advanced || step === 'sending' ? { stageAt: Date.now() } : {}) };
     if (IRREVERSIBLE_COMMAND_STEPS.has(step)) {
       if (!await persistCommandProgressNow(command, claimAuthority)) {
         command.progress = previousProgress;
@@ -8505,10 +8543,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         `${[wanted?.model, wanted?.reasoningEffort].filter(Boolean).join(' ') || 'its model'} could not be confirmed in the picker, and a resume is not abandoned for it`);
     }
     if (command.spec.type === 'resume' && command.timer && continuationByToken(command.spec.token)?.automatic) armDeadline(command);
-    // A worker about to send gets its receipt window, and its page learns the new deadline (#1086).
-    if (command.spec.type === 'worker' && step === 'sending') {
+    // A fresh worker page that moves on to a later stage is alive: a hidden tab can spend most of the
+    // ordinary window mounting the composer or the picker, and failing it the moment it advances makes a
+    // false failed worker that starts seconds later through the late-ACK path. Re-armed only when the
+    // stage is a later one, so one stuck report repeated can never keep an invitation alive; the
+    // absolute bootstrap limit in commandDeadlineDelay() still ends the whole attempt.
+    // A worker about to send gets its receipt window. Its page learns the new deadline from the reply, for
+    // every stage that moved it, not only for `sending`: a page that kept the deadline it redeemed under
+    // would give up while the app still allows it to run (#1086, #2270).
+    if (command.spec.type === 'worker' && (advanced || step === 'sending')) {
       armDeadline(command);
-      return json(res, 200, { ok: true, expiresAt: Date.now() + Math.max(1, commandDeadlineDelay(command)) }, origin);
+      const delay = Math.max(1, commandDeadlineDelay(command));
+      logInfo(`bridge: ${specKey(command.spec)} reported ${step}; its deadline is ${Math.round(delay / 1000)}s from now`);
+      return json(res, 200, { ok: true, expiresAt: Date.now() + delay }, origin);
     }
     return json(res, 200, { ok: true }, origin);
   }
@@ -8532,15 +8579,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
     const rawDetail = typeof body['detail'] === 'string' ? body['detail'] : '';
     // The page loaded the chat, redeemed the command and failed before Send (#1086).
     const transientFailure = rawDetail === 'transient';
-    const projectEntryDetail = /^project-entry:[a-z0-9:=.-]{1,146}$/.test(rawDetail)
-      ? rawDetail.slice('project-entry:'.length)
-      // Previously shipped Project pages could include an editor id (#) or a
-      // long label in a typed timeout. Accept only its bounded, known timeout
-      // prefix; never echo the legacy tail or treat another failure as a timeout.
-      : /^project-entry:(source-ready-timeout|transition-timeout):last=(source-not-ready|source-route|source-route-rewritten|source-turns-remain|composer-not-ready|candidate-count-[0-9]{1,3})(?=[:#]|$)/.exec(rawDetail)?.[0]
-        ?.slice('project-entry:'.length).replace(/[:#]$/, '') ?? null;
-    const projectEntryPreSend = projectEntryDetail !== null &&
-      /^(?:composer-has-foreign-text|user-interrupted|invalid-entry|current-lost|wrong-route-(?:before|after)-click|(?:source-ready|transition)-timeout:last=[a-z0-9:=.-]+)$/.test(projectEntryDetail);
+    // Project-entry diagnostics are structured evidence, not page text. Keep only a bounded
+    // safe alphabet; unknown characters are masked and the raw detail never reaches logs.
+    const projectEntryRaw = rawDetail.startsWith('project-entry:') ? rawDetail.slice('project-entry:'.length) : '';
+    const projectEntryDetail = projectEntryRaw
+      ? projectEntryRaw.slice(0, 400).replace(/[^A-Za-z0-9:=._-]/g, '_') : null;
+    // Only known pre-Send outcomes may release/retry a resume. The broader bounded diagnostic
+    // above is for logs; it is not itself proof that sending never began.
+    const projectEntryPreSend = /^(?:project-entry:(?:composer-has-foreign-text|user-interrupted|invalid-entry|current-lost|wrong-route-(?:before|after)-click|(?:source-ready|transition)-timeout:last=(?:source-not-ready|source-route|source-route-rewritten|source-turns-remain|composer-not-ready|candidate-count-[0-9]{1,3})(?=[:#]|$)))/.test(rawDetail);
     const client = typeof body['client'] === 'string' ? body['client'].slice(0, 64) : '';
     const conversation = conversationId(body['conversationId']);
     const priorReceipt = receiptFor(id);
@@ -9629,7 +9675,7 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   dropReviveRequestListener?.();
   dropReviveRequestListener = onReviveRequest((revivals: WorkerRevival[]) => {
     for (const revival of revivals) {
-      // ChatGPT shows no message box in an archived chat: one this app archived is restored first.
+      // Restore a chat archived here before queuing more work for its worker.
       if (!readyForWake(revival.conversationId)) continue;
       queueWorkerRevival(revival.id, revival.conversationId, revival.messageIds, revival.runId);
     }
@@ -11237,18 +11283,20 @@ export function commandUrl(
   // so a copied link, a history entry or a synced tab is worth nothing on its own.
   // A requested model rides the query only: it selects the chat's model at open and is
   // never part of the identity the page redeems with. An unknown slug is ChatGPT's to
-  // ignore — the chat then opens with the account default. Reasoning rides beside it as
-  // declared creation intent, forwarded independently: it never selects or changes the
-  // model, and whether ChatGPT applies it is proven by the chat's own picker state, not
-  // by this URL.
+  // ignore — the chat then opens with the account default. A requested reasoning level
+  // rides instead of it, as declared creation intent: the page picks and verifies the model
+  // itself in the picker, and whether ChatGPT applied the level is proven by the chat's own
+  // picker state, not by this URL.
   //
   // A cold Project-home load can fail in ChatGPT's locked-chat loader. Enter through the
   // source chat and let its native Project link initialize the fresh Project composer.
   const entry = normalizeProjectId(project) && conversationId(sourceConversationId);
   const marker = `clf=${encodeURIComponent(id)}${entry ? '&clf_project=1' : ''}`;
   const params = [marker];
-  if (model) params.push(`model=${encodeURIComponent(model)}`);
+  // A reasoning level rides alone: with a model param beside it ChatGPT reverts the level when the
+  // picker closes (#2085, #2287). The page selects and verifies the model itself in the picker.
   if (reasoningEffort) params.push(`reasoning_effort=${encodeURIComponent(reasoningEffort)}`);
+  else if (model) params.push(`model=${encodeURIComponent(model)}`);
   if (temporaryChat && !entry) params.push('temporary-chat=true');
   const base = entry ? chatUrl(entry) : 'https://chatgpt.com/';
   return `${base}?${params.join('&')}#${marker}`;
@@ -13141,7 +13189,8 @@ const UNCLAIMED_REPAIR_OFFERS = 10;
 /** Stuck repairs whose chat was already shown once (session and episode), so it is shown only once. */
 const unclaimedChatShown = new Set<string>();
 /** Which of those a chat's last show belongs to, and when it went out, so a failed show is given back. */
-const unclaimedChatShownFor = new Map<string, { key: string; at: number }>();
+interface ChatShow { key: string; at: number; givenBack?: boolean }
+const unclaimedChatShownFor = new Map<string, ChatShow>();
 /** Shows of one stuck repair the browser could not carry out: one more try, then the page-less verdict. */
 const unclaimedChatShowFailures = new Map<string, number>();
 /** A browser that cannot show a chat says so within seconds; a report later than this is not about that show. */
@@ -13157,7 +13206,18 @@ const SHOW_RETRIES_PER_REPAIR = 1;
 export function unclaimedChatShowFailed(conversationId: string, now = Date.now()): void {
   const shown = unclaimedChatShownFor.get(conversationId);
   if (!shown || now - shown.at > SHOW_FAILURE_REPORT_MS) return;
-  unclaimedChatShownFor.delete(conversationId);
+  giveBackShow(conversationId, shown);
+}
+
+/**
+ * One show that did not happen is given back: the episode it belonged to may show once more. It acts on the
+ * show it was handed, never on whichever show the chat has now, so a late miss of an older episode cannot
+ * release or charge a newer one (CodeRabbit on #2304).
+ */
+function giveBackShow(conversationId: string, shown: ChatShow): void {
+  if (shown.givenBack) return;
+  shown.givenBack = true;
+  if (unclaimedChatShownFor.get(conversationId) === shown) unclaimedChatShownFor.delete(conversationId);
   const failures = (unclaimedChatShowFailures.get(shown.key) ?? 0) + 1;
   unclaimedChatShowFailures.set(shown.key, failures);
   if (unclaimedChatShowFailures.size > 500) unclaimedChatShowFailures.delete(unclaimedChatShowFailures.keys().next().value!);
@@ -13182,7 +13242,8 @@ function showUnclaimedChatOnce(conversationId: string, repair: Repair): boolean 
       stopRequestedFor(conversationId) || getConfig().ui.browserOnly === true ||
       !browserWakeConnected() || !revealCapable()) return false;
   unclaimedChatShown.add(key);
-  unclaimedChatShownFor.set(conversationId, { key, at: Date.now() });
+  const show: ChatShow = { key, at: Date.now() };
+  unclaimedChatShownFor.set(conversationId, show);
   if (unclaimedChatShown.size > 500) unclaimedChatShown.delete(unclaimedChatShown.values().next().value!);
   if (unclaimedChatShownFor.size > 500) unclaimedChatShownFor.delete(unclaimedChatShownFor.keys().next().value!);
   repair.offers = 1;
@@ -13190,7 +13251,12 @@ function showUnclaimedChatOnce(conversationId: string, repair: Repair): boolean 
   void recordNote(repair.sessionId, 'The browser did not pick up this chat\'s recovery, so the app is showing its tab to go on.')
     .catch(() => undefined);
   void revealChatInBrowser(conversationId).then(shown => {
-    if (!shown) logWarn(`bridge: no browser took ${conversationId} to show it; its recovery is offered ${UNCLAIMED_REPAIR_OFFERS} more times`);
+    if (shown) return;
+    logWarn(`bridge: no browser took ${conversationId} to show it; its recovery is offered ${UNCLAIMED_REPAIR_OFFERS} more times`);
+    // A show nobody took shows nothing (#2284: the app was too busy for the browser's poll to land in the four
+    // seconds the show waits). It counts as a failed show: tried once more when the offers run out again. This
+    // is the app's own timeout, so the age limit of a browser's late report does not apply to it.
+    giveBackShow(conversationId, show);
   });
   return true;
 }
@@ -15614,7 +15680,9 @@ function noteCallAttribution(
         // still find it and file the continue (CodeRabbit on #1954).
         const fenceSaved = armRotationFence(conversationId, sourceTurnId);
         logInfo(`turn rotation: ${conversationId} — ChatGPT offered no Send for the continue; stopping turn ${sourceTurnId} after this result to continue in a fresh one`);
-        const timer = setTimeout(() => {
+        // Half a second after the answers have gone out, not after this call was attributed: a slow
+        // recording kept the answer back past that, and a Stop during a running call reruns it (#2238).
+        const startStop = () => { const timer = setTimeout(() => {
           void fenceSaved.then(saved => {
             if (!saved) {
               void clearRotationFence(conversationId);
@@ -15628,7 +15696,8 @@ function noteCallAttribution(
             logWarn(`turn rotation: ${conversationId} — could not stop turn ${sourceTurnId}: ${String(error)}`);
           });
         }, ROTATION_STOP_DELAY_MS);
-        timer.unref?.();
+        timer.unref?.(); };
+        if (!afterCallsAnswered(conversationId, startStop)) startStop();
       } else {
       let filedId: string | null = null;
       const deps: RotationDeps = { ...turnRotationDeps, file: async (session, turn) => {
@@ -16581,6 +16650,15 @@ function armPlacementFallback(command: Command): void {
   const spec = command.spec;
   const timer = setTimeout(() => {
     const current = commands.find((entry) => entry.id === command.id);
+    // A worker's placement the browser already took is that browser's own tab, opened and only slow:
+    // a second one would run the task twice. The command ends at its deadline if that tab never comes (#2300).
+    if (current && current === command && current.owner === null && current.spec.type === 'worker' && current.placement === undefined) {
+      logInfo(
+        `bridge: the browser collected ${specKey(current.spec)} and its page has not redeemed yet — ` +
+          'waiting for it until the command deadline instead of opening a second tab'
+      );
+      return;
+    }
     if (!current || current !== command || current.owner !== null || current.spec !== spec ||
         current.placement !== offered || current.progress?.opened === 'os') return;
     if (slotRoutingReady()) { wakeBrowserWork(); return; } // No OS fallback across slot profiles.
@@ -16769,9 +16847,13 @@ function commandDeadlineDelay(command: Command, now = Date.now()): number {
       const redeemBy = Math.max(command.claimedAt + WORKER_REDEEM_MS, lastBrowserLaunchAt + BROWSER_LAUNCH_GRACE_MS);
       return Math.min(redeemBy, limit) - now;
     }
-    const ordinary = Math.min(command.claimedAt + COMMAND_DEADLINE_MS, limit);
-    // A page that said it is sending may already have delivered the task; its receipt gets a window.
     const { step, stepAt } = command.progress ?? {};
+    // Once the page owns the command, each later stage it reports gets the ordinary budget from its
+    // own report instead of from the offer, so a page that redeemed late is not failed at once. The
+    // invitation's absolute limit stays the ceiling.
+    const progressed = command.progress?.stageAt !== undefined ? command.progress.stageAt + COMMAND_DEADLINE_MS : command.claimedAt + COMMAND_DEADLINE_MS;
+    const ordinary = Math.min(Math.max(command.claimedAt + COMMAND_DEADLINE_MS, progressed), limit);
+    // A page that said it is sending may already have delivered the task; its receipt gets a window.
     return (step === 'sending' && stepAt !== undefined ? Math.max(ordinary, stepAt + WORKER_SENDING_GRACE_MS) : ordinary) - now;
   }
   const claimedAt = command.claimedAt ?? now;
@@ -16906,7 +16988,7 @@ function observeModelSelection(command: Command, value: unknown): boolean {
     (trace.selected && (trace.after?.model !== trace.selected.model || trace.after?.effort !== trace.selected.effort));
   const line = `bridge: model selection command=${command.id} type=${command.spec.type} owner=${specKey(command.spec)} ${JSON.stringify(trace)}`;
   if (trace.outcome === 'failed' || (trace.outcome === 'confirmed' && changed)) logWarn(line);
-  else if (trace.outcome === 'confirmed' && trace.attempt > 1) logInfo(line);
+  else if (trace.outcome === 'confirmed' && (trace.attempt > 1 || trace.skippedVersions?.length)) logInfo(line);
   return true;
 }
 

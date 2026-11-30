@@ -57,13 +57,13 @@ it('releases inherited pipes after the close deadline and allows the next check'
   expect(child.stdout.destroyed && child.stderr.destroyed).toBe(true);
   expect(child.unref).toHaveBeenCalledOnce();
   child.emit('close', null, 'SIGKILL');
-  expect(existsSync(leftBehind)).toBe(true);
+  expect(existsSync(leftBehind)).toBe(false);
   const next = fakeChild();
   const subsequent = start(path.dirname(leftBehind));
   expect(spawnedProfile()).not.toBe(leftBehind);
   next.emit('close', 0, null);
   expect(await subsequent).toEqual({ code: 0, output: '' });
-  expect(existsSync(leftBehind)).toBe(true);
+  expect(existsSync(leftBehind)).toBe(false);
 });
 
 it('removes only this check’s profile after its child closes', async () => {
@@ -81,6 +81,39 @@ it('removes only this check’s profile after its child closes', async () => {
     expect(existsSync(profile)).toBe(false);
   }
   expect(process.listenerCount('SIGINT')).toBe(before);
+});
+
+it('passes a private Chromium user-data directory before the Electron app entrypoint', async () => {
+  const root = profileRoot();
+  const child = fakeChild();
+  const pending = runUiCheck('/opt/electron/dist/electron', ['scripts/fixture.cjs'], {
+    env: {}, timeoutMs: 50, profileRoot: root, isElectron: true
+  });
+  const [profileArg, entrypoint] = vi.mocked(spawn).mock.lastCall![1] as [string, string];
+  expect(profileArg).toMatch(/^--user-data-dir=/);
+  expect(entrypoint).toBe('scripts/fixture.cjs');
+  const profile = profileArg.slice('--user-data-dir='.length);
+  expect(existsSync(profile)).toBe(true);
+  child.emit('close', 0, null);
+  await expect(pending).resolves.toEqual({ code: 0, output: '' });
+  expect(existsSync(profile)).toBe(false);
+});
+
+it('kills the test tree and removes its private profile on SIGINT', async () => {
+  const root = profileRoot();
+  const child = fakeChild();
+  const kill = vi.spyOn(process, 'kill').mockReturnValue(true);
+  const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+  const pending = start(root);
+  const profile = spawnedProfile();
+  const interrupt = process.listeners('SIGINT').at(-1);
+  expect(interrupt).toBeTypeOf('function');
+  (interrupt as () => void)();
+  expect(kill).toHaveBeenCalledWith(-child.pid, 'SIGKILL');
+  child.emit('close', null, 'SIGKILL');
+  await expect(pending).resolves.toMatchObject({ code: 'signal SIGKILL' });
+  expect(existsSync(profile)).toBe(false);
+  expect(exit).toHaveBeenCalledWith(130);
 });
 
 it.each([

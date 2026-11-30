@@ -102,7 +102,7 @@ it('keeps recorded DIL surfaces on CoS tokens across themes and high-contrast pa
 
 it('finds settings on every settings page by name, description and section, never a row its page hides', () => {
   const entries = collectSettings(document);
-  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'cluster', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage', 'approvals', 'brain', 'jarvis', 'modules', 'notifications', 'remote-hosts']));
+  expect(new Set(entries.map(entry => entry.tab))).toEqual(new Set(['home', 'setup', 'general', 'appearance', 'cluster', 'agents-goal', 'agents-models', 'agents-workers', 'agents-tools', 'agents-browser', 'usage', 'approvals', 'brain', 'jarvis', 'modules', 'network-vnc', 'notifications', 'remote-hosts']));
   const [finish] = searchSettings(entries, '  SESSION FINISH  ', 'en');
   expect([finish!.title, finish!.page, finish!.section, finish!.tab]).toEqual(['Session finish', 'Goal & Loop', 'Keep the turn open', 'agents-goal']);
   expect(finish!.target.contains(document.getElementById('finishTool'))).toBe(true);

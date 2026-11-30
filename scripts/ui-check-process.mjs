@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { createProfile, removeProfile } from './ui-check-profile.cjs';
 
@@ -21,13 +22,19 @@ function stopTree(child) {
   if (result.status !== 0 && result.status !== 128) throw new Error(`taskkill exited with ${result.status}`);
 }
 
-export function runUiCheck(command, args, { cwd, env, timeoutMs, profileRoot }) {
+export function runUiCheck(command, args, { cwd, env, timeoutMs, profileRoot, profileEnvName = 'COS_TERMINAL_CHECK_PROFILE', isElectron = false }) {
   return new Promise(resolve => {
-    let profile, child;
+    let profile, child, interruptedBy = null, interruptTimer, treeStopped = false;
     try {
-      if (profileRoot) profile = createProfile(profileRoot);
-      child = spawn(command, args, {
-        cwd, env: profile ? { ...env, COS_TERMINAL_CHECK_PROFILE: profile } : env,
+      // Electron's generic Chromium profile is opened before an app script can call
+      // app.setPath('userData'). Always isolate it at process launch for visual checks.
+      if (profileRoot || isElectron) {
+        profile = createProfile(profileRoot ?? os.tmpdir());
+      }
+      const isolatedArgs = profile && isElectron
+        ? ['--user-data-dir=' + profile, ...args] : args;
+      child = spawn(command, isolatedArgs, {
+        cwd, env: profile ? { ...env, ...(profileRoot ? { [profileEnvName]: profile } : {}) } : env,
         windowsHide: true, detached: process.platform !== 'win32'
       });
     } catch (error) {
@@ -38,19 +45,32 @@ export function runUiCheck(command, args, { cwd, env, timeoutMs, profileRoot }) 
     let output = '', unhandled = false, timedOut = false, settled = false, closeTimer;
     // Keep Ctrl-C/termination working after placing the check in a separate group.
     const interrupt = signal => {
-      try { stopTree(child); } catch (error) { console.warn('Could not stop interrupted UI check:', error.message); }
-      process.exit(signal === 'SIGINT' ? 130 : 143);
+      interruptedBy = signal;
+      try { stopTree(child); treeStopped = true; } catch (error) { console.warn('Could not stop interrupted UI check:', error.message); }
+      // Let the child close so normal cleanup runs. If pipes remain inherited, the
+      // group was already killed; release them and its private profile after a bound.
+      interruptTimer = setTimeout(() => {
+        if (!treeStopped) {
+          try { stopTree(child); treeStopped = true; }
+          catch (error) { console.warn('Could not stop interrupted UI check:', error.message); }
+        }
+        if (profile && treeStopped) removeProfile(profile);
+        process.exit(signal === 'SIGINT' ? 130 : 143);
+      }, CLOSE_WAIT_MS);
     };
-    process.once('SIGINT', interrupt);
-    process.once('SIGTERM', interrupt);
+    const onSigint = () => interrupt('SIGINT');
+    const onSigterm = () => interrupt('SIGTERM');
+    process.once('SIGINT', onSigint);
+    process.once('SIGTERM', onSigterm);
     const keep = chunk => { unhandled ||= /UnhandledPromiseRejection/.test(String(chunk)); output = (output + chunk).slice(-4000); };
     const finish = (code, closed) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer); clearTimeout(closeTimer);
-      process.removeListener('SIGINT', interrupt);
-      process.removeListener('SIGTERM', interrupt);
-      if (closed && profile) removeProfile(profile);
+      if (interruptTimer) clearTimeout(interruptTimer);
+      process.removeListener('SIGINT', onSigint);
+      process.removeListener('SIGTERM', onSigterm);
+      if (profile && (closed || treeStopped)) removeProfile(profile);
       if (!closed) {
         keep('\nUI check did not close after termination; releasing its output pipes.');
         child.stdout.destroy(); child.stderr.destroy(); child.unref();
@@ -61,11 +81,12 @@ export function runUiCheck(command, args, { cwd, env, timeoutMs, profileRoot }) 
     child.on('error', error => keep(String(error)));
     child.once('close', (code, signal) => {
       finish(timedOut ? 'timeout' : code === 0 && unhandled ? 'unhandled rejection' : code ?? `signal ${signal}`, true);
+      if (interruptedBy) process.exit(interruptedBy === 'SIGINT' ? 130 : 143);
     });
     const timer = setTimeout(() => {
       timedOut = true;
       closeTimer = setTimeout(() => finish('timeout', false), CLOSE_WAIT_MS);
-      try { stopTree(child); }
+      try { stopTree(child); treeStopped = true; }
       catch (error) { keep(`\nUI check tree termination failed: ${error}`); }
     }, timeoutMs);
   });

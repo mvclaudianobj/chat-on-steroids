@@ -176,6 +176,8 @@ const entrySchema = inputArgs.extend({
   pickupRetryCount: z.number().int().nonnegative().optional(),
   /** Times a Send the page proved untaken (its exact text still in the composer) was requeued. */
   notTakenRetries: z.number().int().nonnegative().optional(),
+  /** A cold new/temporary chat can requeue this exact never-authorized model failure only once. */
+  modelUnconfirmedRetries: z.number().int().min(0).max(1).optional().catch(1),
   /** Browser reload budget for this exact queued input; survives app restart. */
   pickupRecovery: z.object({ attempts: z.number().int().min(0).max(BROWSER_PICKUP_ATTEMPT_LIMIT),
     nextAt: z.number().int().positive().optional(), stoppedAt: z.number().int().positive().optional() }).optional(),
@@ -3559,6 +3561,23 @@ export function failBrowserInput(id: string, owner: string, error: string, detai
     const current = await load();
     const entry = current.find((row) => row.id === id && row.owner === owner && row.state === 'browser');
     if (!entry || companionOf(current, entry)) return false;
+    // The first picker on a new/temporary chat may fail before the page has mounted it.
+    // Unlike a missing receipt after Send, this specific code is reported *before* text
+    // insertion and authorization. Persist one replay of the SAME outbox id and claim,
+    // never a new user message. A spent Send authorization, delivery receipt, companion,
+    // changed chat or unrelated picker error cannot grant this retry.
+    if (detail === 'model-unconfirmed' && entry.requiresAuthorization === true &&
+        entry.sendAuthorizedAt === undefined && entry.deliveredAt === undefined && entry.messageId === undefined &&
+        (entry.opening === true || entry.lifetime === 'temporary-planner' || entry.conversationId === null) &&
+        !entry.companionInputId && !entry.edit && !entry.recovery && !entry.directTurn &&
+        (entry.modelUnconfirmedRetries ?? 0) === 0) {
+      logWarn(`input ${entry.id}: native model picker was not confirmed before Send; requeued exact never-authorized input once`);
+      return commit(current.map(row => row === entry ? {
+        ...row, state: 'queued', owner: null, offeredAt: undefined, claimBindingId: undefined,
+        requiresAuthorization: undefined, completedTurnId: undefined, deliveryText: undefined,
+        error: undefined, dueAt: Date.now() + 1200, modelUnconfirmedRetries: 1
+      } : row));
+    }
     // ChatGPT showed Stop and offered no Send for a fresh-turn continue; nothing was sent. The call
     // held for it answers now, and a later tool result may try again (turn-rotation.ts).
     if (entry.purpose === 'rotation' && entry.sendAuthorizedAt === undefined && error === ROTATION_DECLINED) {

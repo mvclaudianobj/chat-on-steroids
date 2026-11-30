@@ -82,6 +82,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
   const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
   const maybe = <T extends HTMLElement>(id: string): T | null => document.getElementById(id) as T | null;
   const button = find<HTMLButtonElement>('jarvisTalk');
+  const pauseSpeech = maybe<HTMLButtonElement>('jarvisPauseSpeech');
   const status = find<HTMLElement>('jarvisSettingsStatus');
   const targetLabel = maybe<HTMLElement>('jarvisActiveChat');
   const readiness = maybe<HTMLElement>('jarvisReadiness');
@@ -401,6 +402,8 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
       providerSpeaks: providerSpeaks(), localSpeaks: localSpeaks(), systemSpeech: systemSpeech() });
   };
   const liveStreams = new Set<JarvisProgressiveAudio>();
+  let activeAudio: HTMLAudioElement | null = null;
+  const retainedAudioUrls = new Map<string, () => void>();
   type RouteReply = { ok: true; data: { g4f1: boolean; g4f2: boolean; error: string | null } } | { ok: false; error: string };
   const routedApi = api as AppApi & {
     jarvisVoiceRouteStatus?: (routing: JarvisVoiceRouting) => Promise<RouteReply>;
@@ -542,22 +545,47 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         return;
       }
       const audio = new Audio(item.url);
+      activeAudio = audio;
       let settled = false;
-      const done = (error?: unknown): void => {
+      const done = (error?: unknown, revoke = true): void => {
         if (settled) return;
         settled = true;
+        if (activeAudio === audio) activeAudio = null;
         audio.onended = audio.onerror = audio.onplaying = null;
-        URL.revokeObjectURL(item.url);
+        if (revoke) {
+          retainedAudioUrls.delete(item.url);
+          URL.revokeObjectURL(item.url);
+        } else retainedAudioUrls.set(item.url, () => URL.revokeObjectURL(item.url));
         if (error) reject(error); else resolve();
       };
       audio.onplaying = () => recordFirstPlaying(metric);
       audio.onended = () => { if (!signal.aborted) recordEnded(metric); done(); };
       audio.onerror = () => done(new Error('Audio playback failed'));
-      signal.addEventListener('abort', () => { audio.pause(); done(); }, { once: true });
-      void audio.play().catch(error => { if (!signal.aborted) done(error); });
-    })
+      signal.addEventListener('abort', () => {
+        audio.pause();
+        if (settled) {
+          retainedAudioUrls.get(item.url)?.();
+          retainedAudioUrls.delete(item.url);
+        } else done();
+      }, { once: true });
+      void audio.play().then(() => { if (speech.paused) audio.pause(); }).catch(error => {
+        if (signal.aborted) return;
+        if (speech.paused && error instanceof Error && error.name === 'AbortError') done(error, false);
+        else done(error);
+      });
+    }),
+    pause: () => {
+      activeAudio?.pause();
+      for (const stream of liveStreams) stream.pause();
+      if (systemSpeechApi()) speechSynthesis.pause();
+    },
+    resume: () => {
+      if (activeAudio) void activeAudio.play().catch(() => undefined);
+      for (const stream of liveStreams) stream.resume();
+      if (systemSpeechApi()) speechSynthesis.resume();
+    }
   }, {
-    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); },
+    speaking: active => { if (active) setPhase('speaking'); else if (phase === 'speaking') setPhase(answer ? 'thinking' : 'idle'); paintSpeechPause(); },
     drained: () => {
       nativeFallbackSpeech = false;
       if (manualAnswer) { manualAnswer = null; manualState(); }
@@ -569,6 +597,17 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
         segment: detail.segment, attempt: detail.attempt, retrying: detail.retrying });
       if (!detail.retrying) status.textContent = t('Jarvis could not speak part of the answer.');
     }
+  });
+  const paintSpeechPause = (): void => {
+    if (!pauseSpeech) return;
+    pauseSpeech.hidden = !speech.speaking;
+    pauseSpeech.setAttribute('aria-pressed', String(speech.paused));
+    pauseSpeech.textContent = t(speech.paused ? 'Resume' : 'Pause');
+  };
+  pauseSpeech?.addEventListener('click', () => {
+    if (!speech.speaking) return;
+    if (speech.paused) speech.resume(); else speech.pause();
+    paintSpeechPause();
   });
   /** Barge-in or cancel: stop the voice now, wherever it comes from. */
   const silence = (reason: JarvisTrace['reason']): void => {
@@ -593,6 +632,7 @@ export function initJarvis(api: AppApi, selected: () => JarvisSelection | null, 
     playbackMetric = null;
     nativeFallbackSpeech = false;
     speech.stop();
+    paintSpeechPause();
     for (const stream of liveStreams) stream.cancel();
     liveStreams.clear();
     void api.jarvisSpeakCancel?.().catch(() => undefined);

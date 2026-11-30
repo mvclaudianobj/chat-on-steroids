@@ -35,6 +35,27 @@ describe('H1a local Brain store', () => {
     configureBrainForTests(file);
     expect((await brainSearchAgent('marks2','capture')).map(row => row.id)).toEqual([second.id]);
   });
+  it('isolates model-facing agent memories by exact slot incarnation while leaving the explicit list global', async () => {
+    fixture();
+    const slotOne = await brainSaveAgent('marks1', 'decision', 'BluePex course decision belongs to slot one', {
+      sessionId: 'session-one', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    });
+    const slotTwo = await brainSaveAgent('marks1', 'decision', 'BluePex course decision belongs to slot one', {
+      sessionId: 'session-two', slot: 2, slotAuthorityEpoch: 'epoch-two'
+    });
+    expect(slotTwo.id).not.toBe(slotOne.id);
+    expect((await brainSearchAgent('marks1', 'BluePex course', 6, { chatIdentity: { slot: 2, slotAuthorityEpoch: 'epoch-two' } }))
+      .map(row => row.id)).toEqual([slotTwo.id]);
+    expect((await brainListAgent('marks1', { chatIdentity: { slot: 1, slotAuthorityEpoch: 'epoch-one' } }))
+      .map(row => row.id)).toEqual([slotOne.id]);
+    expect(await brainSearchAgent('marks1', 'BluePex course', 6, { chatIdentity: null })).toEqual([]);
+    expect((await brainSearchAgent('marks1', 'BluePex course', 6, { chatIdentity: { slot: 2, slotAuthorityEpoch: 'epoch-two' }, includeHistory: true }))
+      .map(row => row.id)).toEqual(expect.arrayContaining([slotOne.id, slotTwo.id]));
+    expect(await brainListAgent('marks1')).toHaveLength(2);
+    await expect(brainSaveAgent('marks1', 'decision', 'Replacement from another slot', {
+      slot: 2, slotAuthorityEpoch: 'epoch-two', supersedes: slotOne.id
+    })).rejects.toThrow(/another slot incarnation/);
+  });
   it('atomically supersedes an agent handoff and allows exact undo across restarts', async () => {
     const file = fixture();
     const original = await brainSaveAgent('marks1','next-step','Investigate automatic Brain receipts');
@@ -85,6 +106,25 @@ describe('H1a local Brain store', () => {
     expect((await brainSearch('integracao')).map(x => x.id)).toContain(first.id);
     expect((await brainStatus()).count).toBe(1);
     expect(await brainDoctor()).toEqual({ available: true, quickCheck: true, fts: true });
+  });
+
+  it('scopes model-facing chat recall to one exact slot incarnation while preserving explicit shared memories', async () => {
+    fixture();
+    const slotOne = await brainSave({ content: 'BluePex course notes are private to slot one', provenance: {
+      source: 'chat', sessionId: 'session-one', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    } });
+    const slotTwo = await brainSave({ content: 'BluePex course notes are private to slot two', provenance: {
+      source: 'chat', sessionId: 'session-two', slot: 2, slotAuthorityEpoch: 'epoch-two'
+    } });
+    const shared = await brainSave({ content: 'BluePex course uses a shared account', provenance: { source: 'user' } });
+
+    expect((await brainSearch('BluePex course', 6, { chatIdentity: { slot: 2, slotAuthorityEpoch: 'epoch-two' } }))
+      .map(row => row.id)).toEqual(expect.arrayContaining([slotTwo.id, shared.id]));
+    expect((await brainSearch('BluePex course', 6, { chatIdentity: { slot: 2, slotAuthorityEpoch: 'epoch-two' } }))
+      .map(row => row.id)).not.toContain(slotOne.id);
+    expect((await brainSearch('BluePex course', 6, { chatIdentity: null })).map(row => row.id)).toEqual([shared.id]);
+    // The explicit user Brain panel keeps its intentional cross-chat search behavior.
+    expect((await brainSearch('BluePex course')).map(row => row.id)).toEqual(expect.arrayContaining([slotOne.id, slotTwo.id, shared.id]));
   });
 
   it('updates and soft-deletes memories without showing deleted content in search', async () => {

@@ -53,6 +53,27 @@ export const pluginCatalog: PluginCatalogEntry[] = [
     ],
   },
   {
+    id: 'opendesign',
+    name: 'OpenDesign',
+    description: 'Local design tools and skills through the OpenDesign MCP server.',
+    icon: 'opendesign',
+    color: '#7057d9',
+    // Resolved by PluginManager to a verified OpenDesign wrapper at install time.
+    // Never use the ambiguous system command `od` as a default executable.
+    source: { kind: 'command', command: '__chatmarks_opendesign__', args: ['mcp', '--daemon-url', 'http://127.0.0.1:7456'] },
+    homepage: 'https://github.com/nexu-io/open-design',
+    license: 'Apache-2.0',
+    fields: [],
+    tools: ['list_skills', 'list_plugins', 'create_project', 'start_run'],
+    instructions: [
+      'Install OpenDesign locally with Node.js 24 and pnpm 10.33, then start its local daemon.',
+      'Chat Marks connects only to the loopback daemon at 127.0.0.1:7456. OpenDesign tools run locally with your operating-system permissions.',
+      'OpenDesign skills are listed from the plugin and read on demand; Chat Marks does not copy their files.',
+      'Use the OpenDesign plugin tools to run a Skill; Chat Marks does not execute a Skill by merely listing or reading it.',
+      'Chat Marks disables optional analytics when it starts the OpenDesign MCP process. OpenDesign Go is not part of this plugin.',
+    ],
+  },
+  {
     id: 'fetch',
     name: 'Web Fetch',
     description: 'Fetch web pages and convert their content for model consumption.',

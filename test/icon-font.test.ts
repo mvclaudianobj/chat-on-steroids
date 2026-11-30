@@ -35,6 +35,13 @@ function drawnGlyphs(): Set<string> {
   return glyphs;
 }
 
+function mappedGlyphs(): Map<string, string> {
+  return new Map([
+    ...[...codepoints(iconsCss, 'ph')].map(([name, point]) => [`ph:${name}`, point] as const),
+    ...[...codepoints(iconsCss, 'ph-fill')].map(([name, point]) => [`ph-fill:${name}`, point] as const)
+  ]);
+}
+
 it('resolves every icon name the renderer uses through the one vocabulary in dom.ts', () => {
   const renderer = new URL('../src/renderer/', import.meta.url);
   const used = new Set<string>();
@@ -45,11 +52,15 @@ it('resolves every icon name the renderer uses through the one vocabulary in dom
   expect([...used].filter(name => !vocabulary.has(name))).toEqual([]);
 });
 
+it('maps every Phosphor class used by renderer pages and scripts', () => {
+  const used = drawnGlyphs();
+  const mapped = mappedGlyphs();
+  expect(used).toContain('ph:network');
+  expect([...used].filter(name => !mapped.has(name))).toEqual([]);
+});
+
 it('maps exactly the glyphs the renderer draws, at the codepoints the bundled Phosphor font defines', () => {
-  const mapped = new Map([
-    ...[...codepoints(iconsCss, 'ph')].map(([name, point]) => [`ph:${name}`, point] as const),
-    ...[...codepoints(iconsCss, 'ph-fill')].map(([name, point]) => [`ph-fill:${name}`, point] as const)
-  ]);
+  const mapped = mappedGlyphs();
   expect([...drawnGlyphs()].sort()).toEqual([...mapped.keys()].sort());
   // A package update may renumber glyphs; the copy here must follow the package, not memory.
   const official = { ph: codepoints(packageCss('regular'), 'ph'), 'ph-fill': codepoints(packageCss('fill'), 'ph-fill') };

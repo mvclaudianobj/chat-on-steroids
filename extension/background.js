@@ -2006,6 +2006,16 @@ function commandReasoningEffort(value) {
   const effort = typeof value === 'string' ? value.trim().toLowerCase() : '';
   return effort && COMMAND_REASONING_EFFORTS.includes(effort) ? effort : null;
 }
+/**
+ * The query parameters that choose a chat's model and reasoning level at open. A reasoning level
+ * rides alone: when the opening address also names a model, ChatGPT puts the level back to the
+ * default as the picker closes (#2085, #2287). The page selects and verifies the model itself in
+ * the picker, so the address only has to carry the level. With no level, the model rides as before.
+ */
+function openingModelParams(model, effort) {
+  if (effort) return [`reasoning_effort=${encodeURIComponent(effort)}`];
+  return model ? [`model=${encodeURIComponent(model)}`] : [];
+}
 
 function deferredRevivalId(value) {
   return commandMarkerId(value);
@@ -4879,10 +4889,20 @@ async function performBrowserRepairs(repairs, policy) {
         // where the watchdog keeps interrupting the recovery it is meant to help. Ask the current
         // document to retry its own ticket first; only an unavailable/stale page falls through to
         // the reload path below. The content script still has to pass every source Stop/Send fence.
+        // The page may wait up to four seconds for its in-flight activity request, then read the feed once (#2245).
         const resumed = await tabReply(target.id,
-          { type: 'clf-resume-compaction', conversationId }, documentId ? { documentId } : undefined);
+          { type: 'clf-resume-compaction', conversationId }, documentId ? { documentId } : undefined, 8000);
         if (resumed?.accepted === true) {
           await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=resumed`);
+          continue;
+        }
+        // That wait can be seconds long: the person may have moved this tab since the check above, and
+        // the reload below must not land on another chat.
+        const afterAsk = await chrome.tabs.get(target.id);
+        const movedOn = afterAsk.pendingUrl ? 'navigating' : conversationForTab(afterAsk) !== conversationId ? 'other-chat'
+          : tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
+        if (movedOn) {
+          await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(movedOn)}`);
           continue;
         }
       }
@@ -4960,8 +4980,23 @@ async function performBrowserRepairs(repairs, policy) {
           continue;
         }
       }
-      if (target && [target.pendingUrl, target.url].some(url => /[?&]temporary-chat=true(?:[&#]|$)/.test(url || ''))) {
+      // The scan is older than the page replies above, which can take seconds each: read the tab again
+      // for the reload and for the temporary-chat rule, so neither acts on where the tab used to be.
+      // A tab that cannot be read now is gone or unreadable: the scan's view stands, as the reload will say.
+      const fresh = target ? await chrome.tabs.get(target.id).catch(() => null) : null;
+      const seen = fresh ?? target;
+      if (seen && [seen.pendingUrl, seen.url].some(url => /[?&]temporary-chat=true(?:[&#]|$)/.test(url || ''))) {
         await call(`/status?repaired=${encodeURIComponent(token)}&repairAction=preserved&preservedFor=temporary-chat`);
+        continue;
+      }
+      // conversationForTab falls back to the registry for a page without a chat in its address: a tab the
+      // scan saw in a chat and that now shows another route (the new-chat page) is not that chat any more.
+      const scannedInChat = Boolean(target && /\/c\/[^/?#]+/.test(target.url || ''));
+      const movedOn = !fresh ? null : fresh.pendingUrl ? 'navigating'
+        : (scannedInChat && conversationFromUrl(fresh.url) !== conversationId) || conversationForTab(fresh) !== conversationId ? 'other-chat'
+        : documentId && tabDocuments[String(target.id)] !== documentId ? 'new-document' : null;
+      if (movedOn) {
+        await call(`/status?repairFailed=${encodeURIComponent(token)}&repairAction=${repairAction}&why=changed&detail=${encodeURIComponent(movedOn)}`);
         continue;
       }
       if (target) await chrome.tabs.reload(target.id);
@@ -6454,7 +6489,9 @@ const HANDLERS = {
         ? { modelSelection: message.modelSelection } : {}) };
     if (step === 'model-diagnostic') return { ok: queueModelDiagnostic(body, source) };
     const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
-    return { ok: result.ok === true };
+    // A worker's later stage can move its deadline; the page needs the new one (older apps send none).
+    const expiresAt = result.data?.expiresAt;
+    return { ok: result.ok === true, ...(Number.isFinite(expiresAt) && expiresAt > 0 ? { expiresAt } : {}) };
   },
   /** The marked page asking for the one command it was opened for. */
   async redeem(message) {
@@ -7074,8 +7111,7 @@ async function placeSuccessorChat(raw, tabId) {
     const effort = commandReasoningEffort(raw.reasoningEffort);
     const query = [marker];
     if (raw.temporaryChat === true) query.push('temporary-chat=true');
-    if (model) query.push(`model=${encodeURIComponent(model)}`);
-    if (effort) query.push(`reasoning_effort=${encodeURIComponent(effort)}`);
+    query.push(...openingModelParams(model, effort));
     let created;
     try {
       created = await createChatTab(`https://chatgpt.com/?${query.join('&')}#${marker}`, true);
@@ -7123,8 +7159,7 @@ async function placeSuccessorChat(raw, tabId) {
       const reasoningEffort = commandReasoningEffort(raw && raw.reasoningEffort);
       const query = [marker];
       if (raw.temporaryChat === true) query.push('temporary-chat=true');
-      if (model) query.push(`model=${encodeURIComponent(model)}`);
-      if (reasoningEffort) query.push(`reasoning_effort=${encodeURIComponent(reasoningEffort)}`);
+      query.push(...openingModelParams(model, reasoningEffort));
       let created;
       try {
         created = await createChatTab(`${base}?${query.join('&')}#${marker}`, false, raw.active !== false);
@@ -7159,8 +7194,7 @@ async function placeSuccessorChat(raw, tabId) {
   const reasoningEffort = commandReasoningEffort(raw && raw.reasoningEffort);
   const query = [marker];
   if (raw.temporaryChat === true) query.push('temporary-chat=true');
-  if (model) query.push(`model=${encodeURIComponent(model)}`);
-  if (reasoningEffort) query.push(`reasoning_effort=${encodeURIComponent(reasoningEffort)}`);
+  query.push(...openingModelParams(model, reasoningEffort));
   // A chat in the app's own tab group sits in the user's window (#128): its successor joins that
   // group without being selected, since selecting it would switch what the user is looking at.
   const grouped = await inAppGroup(home).catch(() => false);

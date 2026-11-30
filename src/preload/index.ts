@@ -5,6 +5,7 @@ import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/wo
 import type { ApprovalCardView } from '../shared/approval-wait.js';
 import type { ApprovalRereadResult } from '../main/approval-reread.js';
 import type { ApprovalBlanketGrant } from '../main/approval-blanket.js';
+import type { NetworkVncStatus, NetworkVncSettingsPatch, NetworkVncConnectRequest, NetworkVncDisconnectRequest, NetworkVncStartRequest, NetworkVncCell, NetworkVncBulkStartRequest, NetworkVncTakeoverRequest } from '../shared/network-vnc.js';
 import type { DictationEvent } from '../shared/dictation.js';
 import type { ChatModelCatalog } from '../shared/chat-models.js';
 import type { GoalModel } from '../shared/goal-reasoning.js';
@@ -25,7 +26,8 @@ import type { MarksAgencyCatalog } from '../shared/marks-agency-agents.js';
 import type { RunningToolActivity, SessionChange, SessionSearchReply, SessionSearchLocation, SessionBookmark, ChatEdits, ToolEditReview } from '../shared/session.js';
 import type { TurnTrace } from '../shared/turn-trace.js';
 import type { AgentOutputEvent, RunningExecProcess } from '../shared/background-exec.js';
-import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch } from '../shared/plugins.js';
+import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch, OpenDesignStatus, OpenDesignCli,
+  OpenDesignCliPlan, OpenDesignCliResult, OpenDesignCliUndoResult } from '../shared/plugins.js';
 /**
  * The entire renderer-facing API.
  *
@@ -1003,6 +1005,10 @@ const api = {
   },
   openLegalNotices: () => call<void>('plugins:legalNotices'),
   pluginsSnapshot: () => call<PluginSnapshot>('plugins:snapshot'),
+  openDesignStatus: () => call<OpenDesignStatus>('plugins:openDesignStatus'),
+  openDesignCliPlan: () => call<OpenDesignCliPlan>('plugins:openDesignCliPlan'),
+  openDesignCliApply: (selected: OpenDesignCli[]) => call<OpenDesignCliResult>('plugins:openDesignCliApply', { selected }),
+  openDesignCliUndo: () => call<OpenDesignCliUndoResult>('plugins:openDesignCliUndo'),
   pluginsInstall: (request: PluginInstallRequest) => call<PluginSnapshot>('plugins:install', request),
   pluginsConfigure: (id: string, patch: PluginConfigPatch) => call<PluginSnapshot>('plugins:configure', { id, patch }),
   pluginsRestart: (id: string) => call<PluginSnapshot>('plugins:restart', { id }),
@@ -1073,6 +1079,15 @@ const api = {
     return () => ipcRenderer.removeListener('computerControl:changed', wrapped);
   },
   linuxMonitorsGet: () => call<import('../shared/linux-monitors.js').LinuxMonitorState>('desktop:linuxMonitors'),
+  networkVncStatus: () => call<NetworkVncStatus>('networkVnc:status'),
+  networkVncSettings: (patch: NetworkVncSettingsPatch) => call<import('../shared/network-vnc.js').NetworkVncSettings>('networkVnc:settings', patch),
+  networkVpnConnect: (request: NetworkVncConnectRequest) => call<NetworkVncStatus>('networkVnc:connect', request),
+  networkVpnDisconnect: (request: NetworkVncDisconnectRequest) => call<NetworkVncStatus>('networkVnc:disconnect', request),
+  networkVncStart: (request: NetworkVncStartRequest) => call<NetworkVncCell>('networkVnc:start', request),
+  networkVncStartBulk: (request: NetworkVncBulkStartRequest) => call<NetworkVncCell[]>('networkVnc:startBulk', request),
+  networkVncTakeover: (request: NetworkVncTakeoverRequest) => call<NetworkVncCell>('networkVnc:takeover', request),
+  networkVncLog: (port: number) => call<string>('networkVnc:log', { port }),
+  networkVncStop: (port?: number) => call<NetworkVncStatus>('networkVnc:stop', port === undefined ? {} : { port }),
   linuxMonitorsSet: (monitorIds: string[]) =>
     call<import('../shared/linux-monitors.js').LinuxMonitorState>('desktop:linuxMonitorsSet', { monitorIds }),
   /** Explicit one-time GNOME screenshot consent check, never returns the screenshot itself. */
@@ -1166,7 +1181,7 @@ const api = {
   },
   brain: (action: string, payload?: unknown) => {
     // Chat Marks: model memory administration is a fixed local-only IPC action list.
-    const allowed: string[] = ['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.autoList','memories.autoDelete','memories.autoUndo','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', ...BRAIN_IMPORT_ACTIONS];
+    const allowed: string[] = ['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.autoList','memories.autoDelete','memories.autoUndo','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', 'claudeMem.status', 'claudeMem.runtime', 'claudeMem.search', 'claudeMem.observer.status', 'claudeMem.observer.configure', 'claudeMem.observer.setKey', 'claudeMem.hooks.status', 'claudeMem.hooks.plan', 'claudeMem.hooks.apply', 'claudeMem.hooks.undo', 'claudeMem.batch', 'claudeMem.cancel', ...BRAIN_IMPORT_ACTIONS];
     if (!allowed.includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown Brain action' });
     return call<unknown>('marksBrain:request', { action, payload });
   },

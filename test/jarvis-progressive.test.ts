@@ -22,6 +22,7 @@ class FakeAudio {
   static playAttempts = 0;
   static delayPlay = false;
   static abortPendingOnCancel = false;
+  static abortPendingOnPause = false;
   static releasePlay: (() => void) | null = null;
   static rejectPendingPlay: (() => void) | null = null;
   constructor() { FakeAudio.created.push(this); }
@@ -47,6 +48,7 @@ class FakeAudio {
   }
   pause(): void {
     this.paused = true;
+    if (FakeAudio.abortPendingOnPause) FakeAudio.rejectPendingPlay?.();
     if (FakeAudio.abortPendingOnCancel) FakeAudio.rejectPendingPlay?.();
   }
   load(): void { FakeAudio.loaded++; }
@@ -91,6 +93,7 @@ afterEach(() => {
   FakeAudio.playAttempts = 0;
   FakeAudio.delayPlay = false;
   FakeAudio.abortPendingOnCancel = false;
+  FakeAudio.abortPendingOnPause = false;
   FakeAudio.releasePlay = null;
   FakeAudio.rejectPendingPlay = null;
   FakeBuffer.appended = [];
@@ -184,6 +187,47 @@ describe('Jarvis incremental audio playback', () => {
     FakeAudio.releasePlay?.();
     expect(first).toHaveBeenCalledOnce();
     player.cancel(); await playing;
+  });
+
+  it('pauses and resumes the same progressive Audio without disposing the stream', async () => {
+    const player = prepare();
+    const controller = new AbortController();
+    const playing = player.play(controller.signal);
+    send({ requestId: 'turn-a', type: 'start', mime: 'audio/mpeg' });
+    FakeMediaSource.last!.open();
+    send({ requestId: 'turn-a', type: 'chunk', bytes: new Uint8Array([1, 2, 3]) });
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(1));
+    const original = FakeAudio.created[0]!;
+    player.pause(); expect(original.paused).toBe(true);
+    player.resume(); await vi.waitFor(() => expect(original.paused).toBe(false));
+    expect(FakeAudio.created).toHaveLength(1); expect(disposed).toBe(0);
+    send({ requestId: 'turn-a', type: 'end' });
+    original.finish(); await playing;
+    expect(disposed).toBe(1); expect(FakeAudio.created).toHaveLength(1);
+  });
+
+  it.each([false, true])('recovers the same progressive Audio after pause AbortError (resume before rejection: %s)', async resumeBeforeRejection => {
+    const player = prepare();
+    FakeAudio.delayPlay = true;
+    FakeAudio.abortPendingOnPause = true;
+    const playing = player.play(new AbortController().signal);
+    send({ requestId: 'turn-a', type: 'start', mime: 'audio/mpeg' });
+    FakeMediaSource.last!.open();
+    send({ requestId: 'turn-a', type: 'chunk', bytes: new Uint8Array([1, 2, 3]) });
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(1));
+    player.pause();
+    if (resumeBeforeRejection) player.resume();
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(resumeBeforeRejection ? 2 : 1));
+    if (!resumeBeforeRejection) player.resume();
+    await vi.waitFor(() => expect(FakeAudio.playAttempts).toBe(2));
+    expect(FakeAudio.created).toHaveLength(1);
+    expect(disposed).toBe(0);
+    FakeAudio.releasePlay?.();
+    await Promise.resolve();
+    player.cancel();
+    await playing;
+    expect(disposed).toBe(1);
+    expect(FakeAudio.playAttempts).toBe(2);
   });
   it('drops repeated end and late chunks after the provider completed an MSE segment', async () => {
     const player = prepare();

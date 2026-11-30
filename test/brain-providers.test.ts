@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,15 +8,18 @@ import { removeTempDir } from './helpers.js';
 import { brainSettingsSchema, type BrainSettings } from '../src/shared/brain.js';
 
 let settings: BrainSettings = brainSettingsSchema.parse({});
+const sessionOwners = vi.hoisted(() => new Map<string, any>());
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => settings }));
+vi.mock('../src/main/session/store.js', () => ({ getSession: async (id: string) => sessionOwners.get(id) ?? null }));
 vi.mock('../src/main/markspanel-auth.js', () => ({ markspanelBrainSession: async () => ({ access: 'panel-bearer-value', id: 'panel-user-1' }) }));
 // These provider transport fixtures test remote API behavior, not the separate
 // MarksPanel authorization boundary. Keep that boundary explicit and synthetic.
 vi.mock('../src/main/markspanel-ipc-guard.js', () => ({ requireMarkspanelAccess: () => undefined }));
 
 const { configureVaultForTests, createVault, putVault, listVault } = await import('../src/main/marks-vault.js');
-const { configureBrainForTests, brainSave, brainGet } = await import('../src/main/brain/store.js');
-const { combinedRecall, mergeRecall, providerStatuses, syncSavedMemory, formatRecall } = await import('../src/main/brain/recall.js');
+const brainStore = await import('../src/main/brain/store.js');
+const { configureBrainForTests, brainSave, brainGet } = brainStore;
+const { combinedRecall, configureClaudeMemRecall, mergeRecall, providerStatuses, syncSavedMemory, retryClaudeMemSavedMemorySync, deleteRemoteCopy, formatRecall } = await import('../src/main/brain/recall.js');
 const { findMarksCodeCredential } = await import('../src/main/brain/provider-keys.js');
 
 const MASTER = 'correct horse battery staple';
@@ -77,7 +81,7 @@ beforeAll(async () => {
   await brainSave({ content: 'Local note: the project uses pnpm workspaces' });
 });
 let localKey: string | null = null;
-afterEach(() => { for (const list of Object.values(seen)) list.length = 0; aiWrites.length = 0; marksHang = false; });
+afterEach(() => { configureClaudeMemRecall(null); sessionOwners.clear(); for (const list of Object.values(seen)) list.length = 0; aiWrites.length = 0; marksHang = false; });
 afterAll(async () => {
   for (const server of servers) await new Promise(resolve => server.close(resolve));
   // Releasing the SQLite connection is essential on Windows; unlinking an
@@ -97,6 +101,130 @@ function configure(overrides: { remoteRecall?: boolean; remoteSync?: boolean; ai
 }
 
 describe('Brain H1b providers', () => {
+  it('uses claude-mem first only for the explicit slot, then falls back to Brain SQLite', async () => {
+    configure({ remoteRecall: false });
+    const searched: number[] = [];
+    let historyCalls = 0;
+    configureClaudeMemRecall({
+      save: async () => undefined,
+      deleteObservation: async () => undefined,
+      discoverSessionObservations: async () => [],
+      recall: async (slot: 1 | 2 | 3, _query, _limit, options) => {
+        searched.push(slot);
+        const slotHit = { id: `claude-mem:slot:${slot}:row`, namespace: `slot:${slot}` as const, content: 'Native dynamic memory' };
+        if (!options?.includeHistory) return [slotHit];
+        historyCalls++;
+        return [slotHit, { id: 'claude-mem:history:row', namespace: 'history' as const, content: 'Legacy memory' }];
+      },
+      searchHistory: async () => { historyCalls++; return [{ id: 'claude-mem:history:row', namespace: 'history', content: 'Legacy memory' }]; }
+    });
+    const scoped = await combinedRecall('pnpm', { slot: 2, slotAuthorityEpoch: 'epoch-two' });
+    expect(searched).toEqual([2]);
+    expect(scoped.items.map(item => item.id)).toEqual(['claude-mem:slot:2:row', expect.stringMatching(/^[0-9a-f-]+$/)]);
+    const unscoped = await combinedRecall('pnpm');
+    expect(searched).toEqual([2]);
+    expect(unscoped.items.every(item => item.id !== 'claude-mem:slot:2:row')).toBe(true);
+    expect(historyCalls).toBe(0);
+    const explicit = await combinedRecall('pnpm', { slot: 2, slotAuthorityEpoch: 'epoch-two', includeHistory: true });
+    expect(historyCalls).toBe(1);
+    expect(explicit.items.some(item => item.id === 'claude-mem:history:row')).toBe(true);
+    const unboundExplicit = await combinedRecall('pnpm', { includeHistory: true });
+    expect(historyCalls).toBe(2);
+    expect(unboundExplicit.items.some(item => item.id === 'claude-mem:history:row')).toBe(true);
+    configureClaudeMemRecall(null);
+  });
+
+  it('keeps another slot chat memory out of ordinary recall while retaining shared and explicit history', async () => {
+    configure({ remoteRecall: true });
+    await brainSave({ content: 'Slot one secret BluePex course memo', provenance: {
+      source: 'chat', sessionId: 'slot-one-session', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    } });
+    await brainSave({ content: 'Shared BluePex course account preference', provenance: { source: 'user' } });
+    configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [],
+      searchHistory: async () => [], recall: async (_slot, _query, _limit, options) =>
+      options?.includeHistory ? [{ id: 'claude-mem:history:explicit', content: 'legacy BluePex history', namespace: 'history' }] : [] });
+
+    const ordinary = await combinedRecall('BluePex course', { slot: 2, slotAuthorityEpoch: 'epoch-two' });
+    expect(ordinary.remote).toBe(false);
+    expect(ordinary.items.map(item => item.content)).toContain('Shared BluePex course account preference');
+    expect(ordinary.items.map(item => item.content)).not.toContain('Slot one secret BluePex course memo');
+    expect(ordinary.items.some(item => item.id === 'claude-mem:history:explicit')).toBe(false);
+
+    const explicit = await combinedRecall('BluePex history', { slot: 2, slotAuthorityEpoch: 'epoch-two', includeHistory: true });
+    expect(explicit.remote).toBe(true);
+    expect(explicit.items.map(item => item.content)).toContain('legacy BluePex history');
+    expect(explicit.items.map(item => item.content)).not.toContain('Slot one secret BluePex course memo');
+    configureClaudeMemRecall(null);
+  });
+
+  it('never queries a slot namespace without a valid authority epoch', async () => {
+    configure({ remoteRecall: true });
+    const slotCalls: number[] = [];
+    let historyCalls = 0;
+    configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [], recall: async slot => {
+      slotCalls.push(slot);
+      return [{ id: `claude-mem:slot:${slot}:row`, content: 'slot memory', namespace: `slot:${slot}` }];
+    }, searchHistory: async () => {
+      historyCalls++;
+      return [{ id: 'claude-mem:history:explicit', content: 'legacy history', namespace: 'history' }];
+    } });
+
+    const missingEpoch = await combinedRecall('legacy', { slot: 2 });
+    expect(missingEpoch.remote).toBe(false);
+    expect(missingEpoch.items.some(item => item.id.startsWith('claude-mem:slot:'))).toBe(false);
+    expect(slotCalls).toEqual([]);
+    expect(historyCalls).toBe(0);
+
+    const explicitHistory = await combinedRecall('legacy', { slot: 2, slotAuthorityEpoch: '', includeHistory: true });
+    expect(explicitHistory.items.some(item => item.id === 'claude-mem:history:explicit')).toBe(true);
+    expect(explicitHistory.remote).toBe(true);
+    expect(slotCalls).toEqual([]);
+    expect(historyCalls).toBe(1);
+    configureClaudeMemRecall(null);
+  });
+
+  it('waits for the slot memory worker before querying durable SQLite, and falls back after worker failure', async () => {
+    configure({ remoteRecall: false });
+    const order: string[] = [];
+    let finishWorker!: () => void;
+    const workerGate = new Promise<void>(resolve => { finishWorker = resolve; });
+    const originalSearch = brainStore.brainSearch.bind(brainStore);
+    const searchSpy = vi.spyOn(brainStore, 'brainSearch').mockImplementation(async (...args) => {
+      order.push('sqlite');
+      return originalSearch(...args);
+    });
+    try {
+      configureClaudeMemRecall({
+        save: async () => undefined,
+        deleteObservation: async () => undefined,
+        discoverSessionObservations: async () => [],
+        recall: async () => {
+          order.push('claude-mem');
+          await workerGate;
+          return [{ id: 'claude-mem:first', namespace: 'slot:1', content: 'Worker memory' }];
+        },
+        searchHistory: async () => []
+      });
+      const pending = combinedRecall('pnpm', { slot: 1, slotAuthorityEpoch: 'epoch-one' });
+      expect(order).toEqual(['claude-mem']);
+      finishWorker();
+      const result = await pending;
+      expect(order).toEqual(['claude-mem', 'sqlite']);
+      expect(result.items.map(item => item.content)).toContain('Worker memory');
+      expect(result.items.some(item => item.content.includes('project uses pnpm'))).toBe(true);
+
+      order.length = 0;
+      configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [],
+        recall: async () => { order.push('claude-mem'); throw new Error('offline'); }, searchHistory: async () => [] });
+      const fallback = await combinedRecall('pnpm', { slot: 1, slotAuthorityEpoch: 'epoch-one' });
+      expect(order).toEqual(['claude-mem', 'sqlite']);
+      expect(fallback.items.some(item => item.content.includes('project uses pnpm'))).toBe(true);
+    } finally {
+      configureClaudeMemRecall(null);
+      searchSpy.mockRestore();
+    }
+  });
+
   it('keeps recall local, with no request, until remote recall is on', async () => {
     configure({ remoteRecall: false });
     const result = await combinedRecall('pnpm');
@@ -168,17 +296,131 @@ describe('Brain H1b providers', () => {
   it('syncs a saved memory only with remote sync on, and records the remote id', async () => {
     configure({ remoteSync: false });
     const memory = await brainSave({ content: 'Sync candidate memory' });
-    expect(await syncSavedMemory(memory)).toEqual([]);
+    expect(await syncSavedMemory(memory)).toEqual([{ source: 'claudeMem', ok: false, error: 'Exact slot identity unavailable; kept local' }]);
     expect(aiWrites).toHaveLength(0);
     configure({ remoteSync: true });
     const results = await syncSavedMemory(memory);
-    expect(results).toEqual([{ source: 'aiMemory', ok: true }, { source: 'marksApi', ok: true }]);
+    expect(results).toEqual([{ source: 'aiMemory', ok: true }, { source: 'marksApi', ok: true },
+      { source: 'claudeMem', ok: false, error: 'Exact slot identity unavailable; kept local' }]);
     expect(aiWrites[0]).toMatchObject({ path: `notes/chat-marks-${memory.contentHash.slice(0, 16)}.md`, body: '# Sync candidate memory\n\nSync candidate memory\n' });
     expect(seen.marks!.find(row => row.url === '/memories/human')!.body).toMatchObject({ content: 'Sync candidate memory', source_name: 'chat-marks', type: 'semantic' });
     expect((await brainGet(memory.id))!.remote).toMatchObject({ provider: 'marksApi', remoteId: 'remote-77' });
     // Imported memories never leave the machine.
     const imported = await brainSave({ content: 'Imported memory', provenance: { source: 'import' } });
     expect(await syncSavedMemory(imported)).toEqual([]);
+  });
+
+  it('queues slot-proven /remember saves while claude-mem is down, retries idempotently, and cascades deletion', async () => {
+    configure({ remoteSync: false });
+    const memory = await brainSave({ content: 'Slot two saved note', provenance: {
+      source: 'chat', sessionId: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'epoch-two'
+    } });
+    sessionOwners.set('slot-two-session', { id: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'epoch-two' });
+    expect(await syncSavedMemory(memory)).toEqual([{ source: 'claudeMem', ok: false, pending: true, error: 'Worker unavailable; queued for retry' }]);
+    expect(await brainStore.brainListClaudeMemSavedPending()).toHaveLength(1);
+    await brainStore.brainSetRemote(memory.id, { provider: 'marksApi', remoteId: 'marks-remote-keep', syncedAt: 1 });
+    const saves: any[] = [], deletes: string[] = [];
+    let nextRemoteId = 12345;
+    configureClaudeMemRecall({
+      save: async record => { saves.push(record); return String(nextRemoteId++); },
+      deleteObservation: async id => { deletes.push(id); },
+      discoverSessionObservations: async () => [], recall: async () => [], searchHistory: async () => []
+    });
+    await retryClaudeMemSavedMemorySync();
+    await retryClaudeMemSavedMemorySync();
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toMatchObject({ namespace: 'slot:2', sessionId: 'slot-two-session', role: 'user' });
+    expect(await brainStore.brainListClaudeMemSavedPending()).toHaveLength(0);
+    expect((await brainGet(memory.id))!.remote).toMatchObject({ provider: 'claudeMem', links: [
+      { provider: 'marksApi', remoteId: 'marks-remote-keep' }, { provider: 'claudeMem', remoteId: '12345' }
+    ] });
+    const updated = await brainStore.brainUpdate(memory.id, { content: 'Edited slot two saved note' });
+    expect(updated).not.toBeNull();
+    expect(await syncSavedMemory(updated!)).toEqual([{ source: 'claudeMem', ok: true }]);
+    expect(saves).toHaveLength(2);
+    expect(deletes).toEqual(['12345']);
+    expect(await brainStore.brainListClaudeMemSavedDeletes()).toEqual([]);
+    configureClaudeMemRecall(null);
+    await deleteRemoteCopy(updated!);
+    expect(await brainStore.brainListClaudeMemSavedDeletes()).toEqual(['12346']);
+    configureClaudeMemRecall({
+      save: async () => undefined, deleteObservation: async id => { deletes.push(id); },
+      discoverSessionObservations: async () => [], recall: async () => [], searchHistory: async () => []
+    });
+    await retryClaudeMemSavedMemorySync();
+    expect(deletes).toEqual(['12345', '12346']);
+    expect(await brainStore.brainListClaudeMemSavedDeletes()).toEqual([]);
+  });
+
+  it('drops stale claude-mem retries after the session moves to another slot epoch', async () => {
+    configure({ remoteSync: false });
+    const memory = await brainSave({ content: 'Must stay local after reassignment', provenance: {
+      source: 'chat', sessionId: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'old-epoch'
+    } });
+    await brainStore.brainQueueClaudeMemSaved(memory.id, { memoryId: memory.id, sessionId: 'slot-two-session', slot: 2, slotEpoch: 'old-epoch' });
+    sessionOwners.set('slot-two-session', { id: 'slot-two-session', slot: 1, slotAuthorityEpoch: 'new-epoch' });
+    const saves: unknown[] = [];
+    configureClaudeMemRecall({ save: async row => { saves.push(row); return '12345'; }, deleteObservation: async () => undefined,
+      discoverSessionObservations: async () => [], recall: async () => [], searchHistory: async () => [] });
+    await retryClaudeMemSavedMemorySync();
+    expect(saves).toEqual([]);
+    expect(await brainStore.brainListClaudeMemSavedPending()).toEqual([]);
+    expect(await brainGet(memory.id)).toMatchObject({ content: 'Must stay local after reassignment' });
+  });
+
+  it('drops a stale claude-mem retry on the idempotent-link fast path after an epoch change', async () => {
+    configure({ remoteSync: false });
+    const memory = await brainSave({ content: 'Stale idempotent save', provenance: {
+      source: 'chat', sessionId: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'old-epoch'
+    } });
+    const owner = { memoryId: memory.id, sessionId: 'slot-two-session', slot: 2 as const, slotEpoch: 'old-epoch' };
+    const fingerprint = createHash('sha256').update(JSON.stringify([memory.id, memory.contentHash, 2, 'old-epoch'])).digest('hex');
+    await brainStore.brainAckClaudeMemSaved({ memoryId: memory.id, slot: 2, slotEpoch: 'old-epoch', fingerprint, remoteId: '12345' });
+    await brainStore.brainQueueClaudeMemSaved(memory.id, owner);
+    let slotReads = 0;
+    sessionOwners.set('slot-two-session', {
+      id: 'slot-two-session',
+      get slot() { return ++slotReads === 1 ? 2 : 1; },
+      slotAuthorityEpoch: 'old-epoch'
+    });
+    const saves: unknown[] = [];
+    configureClaudeMemRecall({ save: async row => { saves.push(row); return 'new-remote'; }, deleteObservation: async () => undefined,
+      discoverSessionObservations: async () => [], recall: async () => [], searchHistory: async () => [] });
+    await retryClaudeMemSavedMemorySync();
+    expect(saves).toEqual([]);
+    expect(await brainStore.brainListClaudeMemSavedPending()).toEqual([]);
+    expect(slotReads).toBe(2);
+    expect(await brainGet(memory.id)).toMatchObject({ content: 'Stale idempotent save' });
+  });
+
+  it('clears a duplicate pending claude-mem retry when its current idempotent link exists', async () => {
+    configure({ remoteSync: false });
+    const memory = await brainSave({ content: 'Idempotent saved note', provenance: {
+      source: 'chat', sessionId: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'epoch-two'
+    } });
+    const owner = { memoryId: memory.id, sessionId: 'slot-two-session', slot: 2 as const, slotEpoch: 'epoch-two' };
+    sessionOwners.set('slot-two-session', { id: 'slot-two-session', slot: 2, slotAuthorityEpoch: 'epoch-two' });
+    const fingerprint = createHash('sha256').update(JSON.stringify([memory.id, memory.contentHash, 2, 'epoch-two'])).digest('hex');
+    await brainStore.brainAckClaudeMemSaved({ memoryId: memory.id, slot: 2, slotEpoch: 'epoch-two', fingerprint, remoteId: '20002' });
+    await brainStore.brainQueueClaudeMemSaved(memory.id, owner);
+    const saves: unknown[] = [];
+    configureClaudeMemRecall({ save: async row => { saves.push(row); return '20003'; }, deleteObservation: async () => undefined,
+      discoverSessionObservations: async () => [], recall: async () => [], searchHistory: async () => [] });
+    await retryClaudeMemSavedMemorySync();
+    expect(saves).toEqual([]);
+    expect(await brainStore.brainListClaudeMemSavedPending()).toEqual([]);
+    expect(await brainStore.brainGetClaudeMemSavedLink(memory.id, 2, 'epoch-two')).toMatchObject({ remoteId: '20002', fingerprint });
+  });
+
+  it('keeps durable save retries isolated by slot identity for the same memory', async () => {
+    const memory = await brainSave({ content: 'Shared note with explicit slot destinations' });
+    await brainStore.brainQueueClaudeMemSaved(memory.id, { memoryId: memory.id, sessionId: 'slot-one-session', slot: 1, slotEpoch: 'epoch-one' });
+    await brainStore.brainQueueClaudeMemSaved(memory.id, { memoryId: memory.id, sessionId: 'slot-two-session', slot: 2, slotEpoch: 'epoch-two' });
+    expect(await brainStore.brainListClaudeMemSavedPending()).toHaveLength(2);
+    await brainStore.brainAckClaudeMemSaved({ memoryId: memory.id, slot: 1, slotEpoch: 'epoch-one', fingerprint: 'a'.repeat(64), remoteId: '20001' });
+    const pending = await brainStore.brainListClaudeMemSavedPending();
+    expect(pending).toMatchObject([{ memoryId: memory.id, sessionId: 'slot-two-session', slot: 2, slotEpoch: 'epoch-two' }]);
+    await brainStore.brainRemoveClaudeMemSavedLinks(memory.id);
   });
 
   it('shows provider status for Doctor and Sources with the OpenViking start hint', async () => {

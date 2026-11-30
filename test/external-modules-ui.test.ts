@@ -63,7 +63,7 @@ describe('VoiceStudio in-app confirmations', () => {
     proto.close = function () { this.open = false; this.removeAttribute('open'); this.dispatchEvent(new mounted.dom.window.Event('close')); };
     const nativeConfirm = vi.spyOn(mounted.dom.window, 'confirm').mockImplementation(() => { throw new Error('native confirm used'); });
     const button = (action: string) => mounted.parent.querySelector<HTMLButtonElement>(`[data-module="voice-studio"] [data-action="${action}"]`)!;
-    const modal = () => mounted.dom.window.document.querySelector<HTMLDialogElement>('dialog.plugin-dialog');
+    const modal = () => mounted.dom.window.document.querySelector<HTMLDialogElement>('dialog.app-dialog');
     return { ...mounted, api, button, modal, nativeConfirm };
   }
 
@@ -73,7 +73,7 @@ describe('VoiceStudio in-app confirmations', () => {
     ctx.button(action).click();
     await vi.waitFor(() => expect(ctx.modal()).not.toBeNull());
     const dialog = ctx.modal()!;
-    const buttons = dialog.querySelectorAll<HTMLButtonElement>('button');
+    const buttons = dialog.querySelectorAll<HTMLButtonElement>('.app-dialog-actions button');
     expect(buttons).toHaveLength(2);
     expect(buttons[1]!.classList.contains('pet-delete-confirm')).toBe(action === 'uninstall');
     expect(dialog.querySelector('p')?.textContent).toMatch(action === 'uninstall' ? /voice profiles will be preserved/i : /AGPL-3.0/i);
@@ -89,7 +89,7 @@ describe('VoiceStudio in-app confirmations', () => {
     await ctx.ui.refresh();
     ctx.button(action).click();
     await vi.waitFor(() => expect(ctx.modal()).not.toBeNull());
-    ctx.modal()!.querySelectorAll<HTMLButtonElement>('button')[1]!.click();
+    ctx.modal()!.querySelectorAll<HTMLButtonElement>('.app-dialog-actions button')[1]!.click();
     await vi.waitFor(() => expect(ctx.api.moduleAction).toHaveBeenCalledWith('voice-studio', action));
     expect(ctx.api.moduleAction).toHaveBeenCalledTimes(1);
     expect(ctx.nativeConfirm).not.toHaveBeenCalled();

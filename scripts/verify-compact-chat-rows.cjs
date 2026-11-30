@@ -62,6 +62,9 @@ app.whenReady().then(async () => {
   await server.listen();
   win = new BrowserWindow({show:false,width:1280,height:820,webPreferences:{sandbox:true,offscreen:true,backgroundThrottling:false,partition:fixturePartition}});
   const errors=[];
+  const windowEvents=[];
+  win.on('blur',()=>windowEvents.push('blur'));
+  win.on('resize',()=>windowEvents.push('resize'));
   win.webContents.on('console-message',e=>{if(e.level==='error'&&!BENIGN_RENDERER_ERRORS.includes(e.message))errors.push(e.message);});
   const js=code=>win.webContents.executeJavaScript(code);
   const until=async expression=>{for(const deadline=Date.now()+15000;Date.now()<deadline;){if(await js(expression))return;await pause(40);}throw new Error('Timed out: '+expression);};
@@ -296,7 +299,21 @@ app.whenReady().then(async () => {
   await key('Space');
   await until(`window.__compactTargetRow()?.classList.contains('is-sel')`);
   assert.equal(await js(`window.__compactTargetRow()?.classList.contains('is-sel')`),true,'Space selects an unselected chat');
+  // The test resizes the native window several times; restore its Xvfb focus before
+  // opening a menu, whose production lifecycle intentionally closes on window blur.
+  win.focus();win.webContents.focus();
+  await new Promise(resolve=>{
+    let timer;
+    const finish=()=>{clearTimeout(timer);win.removeListener('resize',resized);resolve();};
+    const resized=()=>{clearTimeout(timer);timer=setTimeout(finish,500);};
+    win.on('resize',resized);timer=setTimeout(finish,500);
+  });
   await js(`window.__compactTargetRow().querySelector('.row-menu-button').click()`);
+  const menuProbe=await js(`(()=>{const row=window.__compactTargetRow(),button=row?.querySelector('.row-menu-button');return {target:window.__compactTargetRowId,rowConnected:!!row?.isConnected,
+    expanded:button?.getAttribute('aria-expanded'),menuCount:document.querySelectorAll('.row-menu').length,
+    tooltip:!!document.querySelector('#sessionTooltip'),active:document.activeElement?.className,
+    errors:${JSON.stringify(errors)},windowEvents:${JSON.stringify(windowEvents)}}})()`);
+  if(!menuProbe.menuCount)throw new Error('Row menu did not open: '+JSON.stringify(menuProbe));
   await until(`document.querySelector('.row-menu')`);
   assert.equal(await js(`window.__compactTargetRow().querySelector('.row-menu-button').getAttribute('aria-expanded')`),'true');
   assert.deepEqual(errors,[],'No unexpected renderer console errors');

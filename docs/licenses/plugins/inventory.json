@@ -1,5 +1,24 @@
 [
   {
+    "id": "opendesign",
+    "name": "OpenDesign v0.27.2",
+    "package": "open-design",
+    "version": "0.27.2",
+    "license": "Apache-2.0",
+    "notices": [
+      {
+        "file": "open-design-LICENSE",
+        "sha256": "9d95806a26532623360eb84bb17d298f394b55ef73fb4c0796d99b4319b2b0da"
+      },
+      {
+        "file": "open-design-NOTICE",
+        "sha256": "01b2df2f3742c7bc358680036887e0863597576e26c16f1b3e0fa14aa327e187"
+      }
+    ],
+    "bundledWithApp": false,
+    "repository": "https://github.com/nexu-io/open-design/tree/open-design-v0.27.2"
+  },
+  {
     "id": "memory",
     "package": "@modelcontextprotocol/server-memory",
     "version": "2026.8.31",

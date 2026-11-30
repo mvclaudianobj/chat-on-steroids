@@ -92,7 +92,7 @@ export function validGitHubSkillOrigin(value: unknown): value is GitHubSkillOrig
 }
 
 export type SkillScope = 'managed' | 'repo' | 'user' | 'system' | 'admin';
-export type SkillSource = 'managed' | 'repo-agents' | 'project-codex' | 'project-claude' | 'user-agents' | 'codex-home' | 'codex-plugin' | 'claude-home' | 'claude-plugin' | 'bundled' | 'admin';
+export type SkillSource = 'managed' | 'repo-agents' | 'project-codex' | 'project-claude' | 'user-agents' | 'codex-home' | 'codex-plugin' | 'claude-home' | 'claude-plugin' | 'bundled' | 'admin' | 'opendesign-plugin';
 export type CodexPluginSource =
   | { source: 'remote'; id: string }
   | { source: 'local' }
@@ -129,6 +129,11 @@ export interface ClaudePluginSkillProvenance {
   /** Package-relative directory below the plugin's `skills/` root. */
   skillPath: string;
 }
+/** OpenDesign catalog identity and the metadata revision used to resolve its MCP resource. */
+export interface OpenDesignSkillProvenance {
+  skillId: string;
+  revision: string;
+}
 export interface SkillMetadata {
   displayName?: string;
   shortDescription?: string;
@@ -145,6 +150,7 @@ export interface LibrarySkill extends SkillSummary, SkillMetadata {
   codexPlugin?: CodexPluginSkillProvenance;
   /** Present only for a Skill from an enabled Claude Code plugin. */
   claudePlugin?: ClaudePluginSkillProvenance;
+  openDesign?: OpenDesignSkillProvenance;
 }
 export interface SkillLibrary {
   skills: LibrarySkill[];

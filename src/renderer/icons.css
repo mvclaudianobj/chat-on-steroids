@@ -98,6 +98,7 @@
 .ph.ph-magnifying-glass-plus::before { content: '\e310'; }
 .ph.ph-microphone::before { content: '\e326'; }
 .ph.ph-monitor::before { content: '\e32e'; }
+.ph.ph-network::before { content: '\edde'; }
 .ph.ph-palette::before { content: '\e6c8'; }
 .ph.ph-paw-print::before { content: '\e648'; }
 .ph.ph-pencil-simple::before { content: '\e3b4'; }

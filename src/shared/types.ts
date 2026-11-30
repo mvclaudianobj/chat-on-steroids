@@ -509,6 +509,8 @@ export interface McpSettings {
    * OS-backed secret store; turning it off forgets them.
    */
   persistentUrls?: boolean;
+  /** Omit informational identity notices when unattributed calls are allowed. Off by default. */
+  suppressUnattributedNotices?: boolean;
 }
 
 /** The opt-in local control API for an agent watching this app (`src/main/control-api.ts`). */
@@ -961,6 +963,8 @@ export function browserExtensionRequired(_config: Pick<Config, 'sessions' | 'mul
 }
 
 export interface AppState {
+  /** Main-owned display key. Optional for older state snapshots; never a profile identity. */
+  displayName?: 'Chat Marks' | 'Chat Marks (dev)';
   config: Config;
   /** Live allowlisted interface choices and listener status; never authority to change the bind. */
   controlApiRuntime?: import('./control-api.js').ControlApiRuntime;

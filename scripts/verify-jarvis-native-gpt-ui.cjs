@@ -19,6 +19,7 @@ const fixture = `(() => {
     provider:{baseUrl:'https://synthetic.voice.test/v1',sttMode:'transcriptions',sttModel:'whisper-1',ttsModel:'fake-tts',voice:'alloy'}}));
   const orig=window.api;
   const f=window.composerFixture;
+  let currentAudio=null;
   f.summary.title='Normal ChatGPT test conversation';
   f.summary.selectedModel.model='gpt-6-sol';
   let stops=0;
@@ -26,6 +27,8 @@ const fixture = `(() => {
   const metrics={sends:[],spoken:[],stt:[],consentCalls:[],cliproxyCalls:0,modalCalls:0,
     holdStt:false,resumeStt:null,get microphoneStops(){return stops;}};
   window.jarvisNativeSmoke=metrics;
+  metrics.finishAudio=()=>currentAudio?.finish();
+  metrics.audioPaused=()=>currentAudio?.paused ?? null;
   window.alert=()=>{metrics.modalCalls++;};
   window.confirm=()=>{metrics.modalCalls++;return false;};
   Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{getUserMedia:async()=>({getTracks:()=>[{stop:()=>{stops++;}}]})}});
@@ -38,7 +41,7 @@ const fixture = `(() => {
   window.MediaRecorder=Recorder;
   URL.createObjectURL=()=> 'blob:synthetic-jarvis';
   URL.revokeObjectURL=()=>{};
-  window.Audio=class {play(){Promise.resolve().then(()=>this.onended?.());return Promise.resolve();} pause(){} };
+  window.Audio=class {constructor(){this.paused=true;currentAudio=this;}play(){this.paused=false;this.onplaying?.();return Promise.resolve();}pause(){this.paused=true;}finish(){this.onended?.();} };
   const ok=data=>Promise.resolve({ok:true,data});
   const methods={
     getState:async()=>{const r=await orig.getState();r.data.config=fixtureMerge(fixtureDefaults,r.data.config);r.data.config.ui={...r.data.config.ui,language:'en'};return r;},
@@ -92,7 +95,7 @@ app.whenReady().then(async () => {
   win=new BrowserWindow({show:false,width:1200,height:860,webPreferences:{sandbox:true,offscreen:true,backgroundThrottling:false}});
   const errors=[];
   win.webContents.on('console-message',event=>{if(event.level==='error'&&!BENIGN_RENDERER_ERRORS.includes(event.message))errors.push(event.message);});
-  const js=code=>win.webContents.executeJavaScript(code);
+  const js=code=>win.webContents.executeJavaScript(code).catch(error=>{console.error('executeJavaScript failed:',code,error);throw error;});
   const until=async expression=>{for(const deadline=Date.now()+18000;Date.now()<deadline;){if(await js(expression))return;await pause(80);}throw Error('Timed out: '+expression);};
   await win.loadURL(server.resolvedUrls.local[0]);
   await pause(300);
@@ -112,6 +115,17 @@ app.whenReady().then(async () => {
   await pause(100);
   await js(`window.dispatchEvent(new KeyboardEvent('keyup',{bubbles:true,code:'F8'}))`);
   await until(`window.jarvisNativeSmoke?.spoken?.includes('Correct native answer.')`);
+  await until(`document.getElementById('jarvisPauseSpeech')?.hidden===false`);
+  assert.equal(await js(`document.getElementById('jarvisPauseSpeech').textContent`),'Pause');
+  await js(`document.getElementById('jarvisPauseSpeech').click()`);
+  assert.equal(await js(`document.getElementById('jarvisPauseSpeech').getAttribute('aria-pressed')`),'true');
+  assert.equal(await js(`window.jarvisNativeSmoke.audioPaused()`),true);
+  assert.equal(await js(`document.getElementById('jarvisPauseSpeech').textContent`),'Resume');
+  await js(`document.getElementById('jarvisPauseSpeech').click()`);
+  assert.equal(await js(`document.getElementById('jarvisPauseSpeech').getAttribute('aria-pressed')`),'false');
+  assert.equal(await js(`window.jarvisNativeSmoke.audioPaused()`),false);
+  await js(`window.jarvisNativeSmoke.finishAudio()`);
+  await until(`document.getElementById('jarvisPauseSpeech').hidden===true`);
   const result=await js(`(()=>{const m=window.jarvisNativeSmoke;const f=window.composerFixture;const sent=m.sends[0];const question=f.events.find(e=>e.kind==='user_message'&&e.inputId===sent.id);const link=Object.entries(f.summary.timelineTurns??{}).find(([turn,row])=>row.questionId===question?.messageId);return {stt:m.stt,sends:m.sends,spoken:m.spoken,stops:m.microphoneStops,consents:m.consentCalls,cliproxy:m.cliproxyCalls,modals:m.modalCalls,question,linkedTurn:link?.[0],linkedQuestion:link?.[1]?.questionId,matchingAnswer:f.events.some(e=>e.kind==='assistant_message'&&e.turnId===link?.[0])};})()`);
   assert.deepEqual(result.stt,['provider']);
   assert.equal(result.sends.length,1);
@@ -144,6 +158,6 @@ app.whenReady().then(async () => {
   assert.equal(revoked.grants.at(-1),false);
   assert.equal(await js(`document.getElementById('jarvisTalk').disabled`),true);
   assert.deepEqual(errors,[]);
-  console.log('PASS Electron synthetic native ChatGPT: consent IPC, native inputId/turn correlation, exact-turn TTS, stale STT revoked and microphone stopped; no CLIProxy, modal, physical mic or account.');
+  console.log('PASS Electron synthetic native ChatGPT: consent IPC, native inputId/turn correlation, exact-turn TTS, Jarvis pause/resume UI and audio state, stale STT revoked and microphone stopped; no CLIProxy, modal, physical mic or account.');
   win.destroy();await server.close();fs.rmSync(temp,{recursive:true,force:true});app.exit(0);
 }).catch(async error=>{console.error(error);if(win&&!win.isDestroyed())win.destroy();await server?.close();fs.rmSync(temp,{recursive:true,force:true});app.exit(1);});

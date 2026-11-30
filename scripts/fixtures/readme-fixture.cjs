@@ -11,6 +11,7 @@ const fixture = (demo, sidebar) => `
   addEventListener('unhandledrejection', event => console.error(event.reason?.stack || event.reason));
   // ?lang=de and so on: the Sidebar layout pictures are taken once per language.
   const LANG = new URLSearchParams(location.search).get('lang') || 'en';
+  const ATLAS = new URLSearchParams(location.search).get('atlas') === '1';
   try { localStorage.setItem('cos.ui.language', LANG); } catch {}
   // The stills look at a task four minutes in; the demo starts it now.
   const T0 = ${demo} ? Date.now() : Date.now() - 4 * 60_000;
@@ -43,7 +44,7 @@ const fixture = (demo, sidebar) => `
   ${fixtureConfigSource()}
   const config = fixtureConfig({ roots: [{ name: 'demo-app', path: '/Users/you/Projects/demo-app' }, { name: 'design-tokens', path: '/Users/you/Projects/design-tokens' }],
     tunnel: { kind: 'openai', tunnelId: 'tunnel_0123456789abcdef0123456789abcdef', desktopTunnelId: '', binaryPath: '' },
-    ui: { theme: 'dark', autoConnect: false, chatBrowser: 'chrome', defaultChatModel: 'gpt-6', defaultChatReasoning: 'high' }, multiAgent: { enabled: true, maxWorkers: 2 } });
+    ui: { theme: 'dark', autoConnect: false, chatBrowser: 'chrome', defaultChatModel: 'gpt-6', defaultChatReasoning: 'high', lastSeenVersion: '2.1.36' }, multiAgent: { enabled: true, maxWorkers: 2 } });
   const surface = (id, connectorName, tools) => ({ id, connectorName, description: connectorName, cardSummary: '', optional: id !== 'core', available: true,
     localUrl: 'http://127.0.0.1:8765/mcp/' + id, publicUrl: null, tools, state: 'live', detail: '', lastRequestAt: Date.now() - 4000, lastToolCallAt: Date.now() - 4000 });
   const state = { config, hasApiKey: true, hasGoalKey: false, resolvedBinary: null,
@@ -125,7 +126,12 @@ const fixture = (demo, sidebar) => `
     getSessionControls: () => ok({ automation: 'off', blocked: '', job: null, plan: plan(), activeTurnId: ended() ? null : 'turn-1' }),
     listInputs: () => ok([]), runningTools: () => ok([]), listPausedHelpers: () => ok([]),
     onSessionChanged: fn => { window.changed = fn; return () => {}; }, onStateChanged: fn => { window.pushState = fn; return () => {}; },
-    getSwarm: () => ok(swarm()), onSwarmChanged: fn => { (window.swarmListeners ??= []).push(fn); return () => {}; }, getChatModels: () => ok(models)
+    getSwarm: () => ok(swarm()), onSwarmChanged: fn => { (window.swarmListeners ??= []).push(fn); return () => {}; }, getChatModels: () => ok(models),
+    cliStatus: () => ok(ATLAS ? [{ id: 'claude', name: 'Claude Code', version: '1.0.0', latest: null, installed: true, enabled: true,
+      running: false, supported: true, detail: 'ready', external: true, managed: true, updateAvailable: false }] : []),
+    cliSessions: () => ok([]), onCliEvent: () => () => {}, onTerminalEvent: () => () => {}, onAgentOutput: () => () => {},
+    onRemoteApprovalsChanged: () => () => {}, onRemoteCredentialNeeded: () => () => {}, onRemoteMasterKeyNeeded: () => () => {},
+    onRemoteHostOperation: () => () => {}
   }, { get: (target, key) => key in target ? target[key] : () => ok(null) });
   await import('/main.ts');
   // A running app repaints on every state update; one more paint settles first-paint badges.
@@ -143,7 +149,13 @@ const fixture = (demo, sidebar) => `
 /** A Vite server for the production renderer whose /fixture.html runs the fixture in place of the app's entry script. */
 async function fixtureServer({ demo = false, sidebar = false } = {}) {
   const { createServer } = await import('vite');
-  const server = await createServer({ configFile: false, logLevel: 'error', root: path.join(root, 'src/renderer'), server: { host: '127.0.0.1', port: 0, hmr: false, fs: { allow: [root, fs.realpathSync(path.join(root, 'node_modules'))] } },
+  // Linked worktrees can intentionally keep dependencies in the main checkout.
+  // Allow only this repository's shared node_modules so Vite can serve its font assets.
+  const sharedNodeModules = path.resolve(root, '../../node_modules');
+  const phosphorAssets = path.join(root, 'node_modules/@phosphor-icons/web/src');
+  const allowedModules = [path.join(root, 'node_modules'), sharedNodeModules, phosphorAssets]
+    .filter(candidate => fs.existsSync(candidate)).map(candidate => fs.realpathSync(candidate));
+  const server = await createServer({ configFile: false, logLevel: 'error', root: path.join(root, 'src/renderer'), server: { host: '127.0.0.1', port: 0, hmr: false, fs: { allow: [root, ...allowedModules] } },
     plugins: [{ name: 'readme-fixture', configureServer(vite) { vite.middlewares.use('/fixture.html', async (_req, res) => {
       // The production page without its entry script, which the fixture replaces.
       const entry = '<script type="module" src="./main.ts"></script>';

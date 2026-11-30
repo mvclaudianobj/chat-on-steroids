@@ -255,3 +255,62 @@
 @media(max-width:550px){.company-dialog-settings form{padding:14px}.company-dialog-settings{max-height:94vh}
  .company-settings-tabs{margin-inline:-4px}.company-settings-tab{padding:9px 12px}
  .company-dialog-settings .company-dialog-actions{flex-wrap:wrap;justify-content:flex-start}}
+
+/* Company shares the Lot 2 dialog and settings-section layout. Domain content
+   remains intact; only spacing, fluid sizing and scroll containment change. */
+.company-shell {padding:36px 36px 70px;min-width:0}
+.company-header {align-items:flex-start;flex-wrap:wrap;gap:16px 24px;margin-bottom:28px}
+.company-header h1 {font-size:calc(30px * var(--text-scale,1));line-height:1.2}
+.company-header p {font-size:calc(14px * var(--text-scale,1));line-height:1.6}
+.company-header-actions,.company-mode-actions {gap:8px 12px}
+.company-metric,.company-column,.company-room,.company-observe-panel {border-radius:var(--r-md)}
+.company-metric {padding:20px 24px;min-width:0}
+.company-toolbar {flex-wrap:wrap;align-items:flex-start;gap:12px 16px;margin-bottom:24px}
+.company-views {flex-wrap:wrap;max-width:100%}
+.company-bottom,.company-office,.company-observe-list {gap:16px}
+.company-observe-panel {padding:16px;border:1px solid var(--line);background:var(--card)}
+.company-observe-head {flex-wrap:wrap;gap:12px;margin-bottom:12px}
+.company-observe-list {padding:8px 0 12px}
+.company-observe-events {margin:12px 0 0;padding:12px 12px 12px 28px;background:var(--sunk);border-radius:var(--r-sm);line-height:1.6}
+.company-dialog.app-dialog {width:min(560px,calc(100vw - 32px));max-height:min(86dvh,900px);overflow:hidden}
+.company-dialog.app-dialog.company-dialog-settings {width:min(820px,calc(100vw - 32px))}
+.company-dialog.app-dialog[open] {display:flex;flex-direction:column}
+.company-dialog.app-dialog #companyForm {display:flex;flex:1 1 auto;min-height:0;flex-direction:column;padding:0;overflow:hidden}
+.company-dialog.app-dialog .app-dialog-head {flex:0 0 auto;margin:0;padding:20px 24px 16px;border-bottom:1px solid var(--line);gap:12px}
+.company-dialog.app-dialog .app-dialog-head h2 {margin:0;font-size:calc(20px * var(--text-scale,1));min-width:0;overflow-wrap:anywhere}
+.company-dialog.app-dialog .app-dialog-body {flex:1 1 auto;min-height:0;overflow:auto;padding:20px 24px;scrollbar-gutter:stable;overscroll-behavior:contain}
+.company-dialog.app-dialog .app-dialog-actions {flex:0 0 auto;margin:0;padding:16px 24px;border-top:1px solid var(--line);background:var(--card);flex-wrap:wrap}
+.company-dialog.app-dialog .app-dialog-actions .btn {max-width:100%;white-space:normal}
+.company-dialog.app-dialog .company-field {margin:0;gap:8px;font-size:calc(12px * var(--text-scale,1))}
+.company-dialog.app-dialog .app-dialog-body > .company-field + .company-field {margin-top:12px}
+.company-dialog.app-dialog .app-dialog-body > .company-dialog-hint {margin:12px 0;line-height:1.6}
+.company-dialog.app-dialog .company-roles {margin-top:24px;padding-top:20px}
+.company-dialog.app-dialog .company-role-row {padding:14px 0;gap:12px;min-width:0}
+.company-dialog.app-dialog .company-role-row .company-field {margin:0}
+.company-dialog.app-dialog .company-settings-tabs {margin:0 0 20px;gap:8px}
+.company-dialog.app-dialog .company-settings-panel {padding:4px 0 16px}
+.company-dialog.app-dialog .company-settings-panel > :first-child {margin-top:0}
+.company-dialog.app-dialog .company-settings-panel > :last-child {margin-bottom:0}
+@media(max-width:980px){.company-shell{padding:24px 20px 48px}.company-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.company-header{gap:16px}.company-toolbar{gap:12px}}
+@media(max-width:550px){.company-dialog.app-dialog .app-dialog-head,.company-dialog.app-dialog .app-dialog-body,.company-dialog.app-dialog .app-dialog-actions{padding-inline:16px}.company-dialog.app-dialog .company-role-row{grid-template-columns:minmax(0,1fr)}.company-shell{padding:20px 16px 44px}}
+.company-bottom > .settings-surface {min-width:0;padding:20px 24px;border-color:var(--line);border-radius:var(--r-md);background:var(--card)}
+.company-bottom > .settings-surface h2 {margin:0 0 16px;font-size:calc(16px * var(--text-scale,1));line-height:1.35;gap:12px}
+.company-bottom > .settings-surface #companyCeo,.company-bottom > .settings-surface #companyActivity {display:grid;gap:12px;min-width:0}
+.company-bottom > .settings-surface .company-ceo-action {border-radius:var(--r-sm);padding:12px 16px;line-height:1.5}
+.company-bottom > .settings-surface .company-event {margin:0;align-items:flex-start;gap:12px;min-width:0;line-height:1.5}
+.company-bottom > .settings-surface .company-event > * {min-width:0}
+.company-bottom > .settings-surface .company-event p {overflow-wrap:anywhere;line-height:1.5}
+@media(max-width:980px){.company-bottom{grid-template-columns:minmax(0,1fr)}.company-bottom > .settings-surface{padding:16px 20px}}
+
+/* Rodada 2 / Layout A: Company modal fields fill their assigned grid cell. */
+.company-dialog.app-dialog :is(.company-field, .company-role-row, .company-settings-panel) {min-width:0;}
+.company-dialog.app-dialog .company-field > :is(input:not([type='checkbox']):not([type='radio']),select,textarea) {
+  display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;
+}
+.company-dialog.app-dialog .company-field > textarea {min-height:96px;resize:vertical;}
+.company-dialog.app-dialog :is(.company-dialog-actions,.company-settings-operations) {flex-wrap:wrap;gap:8px 12px;}
+.company-dialog.app-dialog :is(.company-dialog-actions,.company-settings-operations) .btn {max-width:100%;white-space:normal;}
+@media(max-width:900px) {
+  .company-dialog.app-dialog .company-role-row {grid-template-columns:minmax(0,1fr);}
+  .company-dialog.app-dialog .company-role-row > :is(h4,.company-dialog-hint) {grid-column:1;}
+}

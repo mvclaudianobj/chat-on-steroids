@@ -65,6 +65,33 @@ const CHAT_MARKS_2_1_54_30: Release = {
 };
 
 const RELEASES: Readonly<Record<string, Release>> = {
+  '2.1.56': {
+    lead: () => t("Stuck turns you can end, Goal chats that don't stall, a steadier model choice, and long recordings that open fast."),
+    highlights: [
+      { icon: 'i-stop', title: () => t("Stop ends a stuck turn"), text: () => t("A Stop for a turn no browser page holds now ends it, so queued messages go out again.") },
+      { icon: 'i-agents', title: () => t("Goal chats don't stall"), text: () => t("A short answer that ends while Goal is still sending its last message now gets its next message.") },
+      { icon: 'i-gear', title: () => t("A steadier model choice"), text: () => t("A reasoning level you ask for opens the chat directly, and a native Enter that already set it counts.") },
+      { icon: 'i-bolt', title: () => t("Long recordings open fast"), text: () => t("A very long chat's recording opens in under a second, not minutes, and no line is dropped.") }
+    ]
+  },
+  '2.1.55.2': {
+    lead: () => t('A tidier Settings and simpler chat creation.'),
+    highlights: [
+      { icon: 'i-chat', title: () => t('Temporary chats stay in New chat'), text: () => t('The duplicate sidebar button is removed; both temporary chat choices remain in the New chat menu.') },
+      { icon: 'i-browser', title: () => t('Change slot at a glance'), text: () => t('The shorter label fits the menu while its tooltip keeps the full explanation.') },
+      { icon: 'i-gear', title: () => t('Collapse Settings groups'), text: () => t('Groups with subpages remember their state and open automatically for the active page.') },
+      { icon: 'i-check-circle', title: () => t('Settings and Company share a layout'), text: () => t('Shared spacing, typography and appearance tokens make sections, lists, cards and modals easier to scan.') }
+    ]
+  },
+  '2.1.55': {
+    lead: () => t("Restore a turn's edited files, manage Skills from their cards, free storage per chat, and safer saves after a crash."),
+    highlights: [
+      { icon: 'i-retry', title: () => t("Restore a turn"), text: () => t("Changed files can put a turn's edited files back, with Undo in Review.") },
+      { icon: 'i-skill', title: () => t("Manage installed Skills"), text: () => t("Pause, re-enable or reveal an installed Skill from its card menu.") },
+      { icon: 'i-chart', title: () => t("Free space per chat"), text: () => t("The storage dialog shows what one chat uses and frees its images or long texts.") },
+      { icon: 'i-lock', title: () => t("Safer after a crash"), text: () => t("Chat groups, settings imports and edit checkpoints stay consistent when a save or move is interrupted.") }
+    ]
+  },
   '2.1.55.1': {
     lead: () => t("Restore a turn's edited files with Community v2.1.55 features, paired Chrome browser tools and safer chat handoffs."),
     highlights: [

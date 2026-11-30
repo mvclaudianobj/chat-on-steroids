@@ -706,3 +706,156 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .new-chat-slot-choice > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .new-chat-slot-choice select { flex: 0 1 110px; width: 110px; max-width: 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-slot-mark { display: inline-flex; align-items: center; justify-content: center; border: 1px solid currentColor; border-radius: 4px; padding: 1px 4px; font-size: .66em; opacity: .74; white-space: nowrap; }
+
+/* Shared Settings disclosure groups: native buttons, token colors and keyboard focus. */
+.app[data-screen='settings'] #tabs .tabs-group { margin-top: 8px; }
+.app[data-screen='settings'] #tabs .tabs-group-toggle { display: flex; justify-content: space-between; width: 100%; padding: 8px 12px; color: var(--ink); font-weight: 650; background: var(--sunk); border-radius: var(--r-sm); }
+.app[data-screen='settings'] #tabs .tabs-group-toggle:hover { background: var(--hover); }
+.app[data-screen='settings'] #tabs .tabs-group-toggle .tabs-group-label { padding: 0; color: inherit; font-size: calc(12px * var(--text-scale, 1)); letter-spacing: .03em; text-transform: none; }
+.app[data-screen='settings'] #tabs .tabs-group-toggle .disclosure-chevron { flex: none; transition: transform 140ms ease; }
+.app[data-screen='settings'] #tabs .tabs-group-toggle[aria-expanded='true'] .disclosure-chevron { transform: rotate(90deg); }
+.app[data-screen='settings'] #tabs .tabs-group-items { display: flex; flex-direction: column; gap: 3px; padding: 4px 0 2px 8px; }
+.app[data-screen='settings'] #tabs .tabs-group-items[hidden] { display: none; }
+.app[data-screen='settings'] #tabs .tabs-group :is(button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .app[data-screen='settings'] #tabs .tabs-group-toggle .disclosure-chevron { transition: none; } }
+
+/* Shared Settings sections for the Overview and Modules visual audit. Domain-specific
+   grids and the Setup wizard retain their own layout; typography, surfaces and rows
+   follow the canonical Workspace/Appearance rhythm without new palette tokens. */
+.settings-standard-page .settings-section { min-width: 0; }
+.settings-standard-page .settings-section > .settings-section-head { margin-bottom: 12px; }
+.settings-standard-page .settings-list-surface {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 18px;
+  align-content: start;
+}
+.settings-standard-page .settings-list-surface > :first-child { margin-top: 0; }
+.settings-standard-page .settings-list-surface > :last-child { margin-bottom: 0; }
+.settings-standard-page .settings-section-head > div { min-width: 0; }
+.settings-standard-page .settings-section-head :is(h2, h3) { overflow-wrap: anywhere; }
+.settings-standard-page .settings-section-head .btn { white-space: normal; }
+/* Setup's language controls are part of the page heading. Its next section should
+   still start at the shared 28px rhythm, matching every other Settings page. */
+.settings-standard-page .setup-heading.settings-page-head { margin-bottom: 28px; }
+@media (max-width: 520px) {
+  .settings-standard-page .settings-list-surface { padding: 12px 16px; }
+}
+/* An inset subsection is used for content within an existing Settings surface.
+   It keeps the first heading/list away from the edge, including in Brain's library. */
+.settings-standard-page .settings-surface-section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.settings-standard-page .settings-surface-section > :is(h2, h3, p) { margin: 0; }
+.settings-standard-page .settings-surface-section > :is(h2, h3) {
+  font-size: calc(16px * var(--text-scale, 1));
+  line-height: 1.35;
+  font-weight: 650;
+}
+@media (max-width: 520px) {
+  .settings-standard-page .settings-surface-section { padding: 12px 16px; }
+}
+/* Lot 5 — Agents + Insight: inherit the canonical Settings rhythm and tokens.
+   Scoping is intentional: Overview and Modules have independent owners. */
+.automation-content > .automation-page-head {
+  margin:0 0 30px;
+  padding:0;
+}
+.automation-content > .automation-page-head h1 {
+  font-size:calc(30px * var(--text-scale,1));line-height:1.2;
+}
+.automation-content > .automation-page-head p {
+  margin:9px 0 0;line-height:1.6;
+}
+.automation-content > .automation-section-head {
+  display:flex;align-items:flex-end;gap:12px 16px;
+  margin:28px 0 12px;min-height:0;
+}
+.automation-content > .automation-page-head + .automation-section-head {margin-top:0}
+.automation-content > .automation-section-head .settings-section-title {
+  margin:0;font-size:calc(16px * var(--text-scale,1));line-height:1.35;font-weight:650;
+}
+.automation-content > .automation-section-head p {margin:4px 0 0;line-height:1.5}
+.automation-content > .settings-surface.pane {
+  min-width:0;padding:8px 20px;border-radius:var(--r-lg);background:var(--card);
+}
+.automation-content > .settings-surface.pane > :first-child {margin-top:0}
+.automation-content > .settings-surface.pane > :last-child {margin-bottom:0}
+.automation-content > .settings-surface.pane > .setting {
+  box-sizing:border-box;min-height:64px;padding:14px 0;gap:12px 20px;
+}
+.automation-content > .settings-surface.pane > .setting:first-child {padding-top:16px}
+.automation-content > .settings-surface.pane > .setting:last-child {padding-bottom:16px}
+.automation-content > .settings-surface.pane :is(input,select,textarea) {min-width:0;max-width:100%}
+.automation-content > .settings-surface.pane .setting-text {min-width:0;overflow-wrap:anywhere}
+.automation-content > .settings-surface.pane .setting-text :is(b,em) {line-height:1.5}
+.automation-content > .settings-surface.pane :is(.step-actions,.automation-actions) {
+  display:flex;justify-content:flex-end;gap:8px 12px;flex-wrap:wrap;
+}
+.automation-content .worktree-cleanup-surface {padding:8px 20px}
+.automation-content .worktree-cleanup-section {margin-top:28px}
+.automation-content .worktree-cleanup-section > .settings-section-head {margin-bottom:12px}
+.usage-panel .usage-content > .settings-page-head,
+.activity-panel .activity-content > .settings-page-head {margin-bottom:30px}
+.usage-panel .usage-summary {margin-bottom:28px;border-radius:var(--r-lg)}
+.usage-panel .usage-summary > div {min-width:0;padding:20px 16px}
+.usage-panel .usage-sections {gap:28px}
+.usage-panel .usage-section > .settings-section-head {margin:0 0 12px;gap:12px 16px}
+.usage-panel .usage-message-surface {padding:20px 22px;gap:16px 24px}
+.usage-panel .usage-message-surface > :first-child {margin-top:0}
+.usage-panel .usage-message-surface :is(.usage-limits,.usage-message-counts) {min-width:0}
+.usage-panel .usage-heatmap-surface {padding:20px 22px}
+.usage-panel .usage-formula-panel {padding:16px 20px;margin-bottom:20px}
+.usage-panel .usage-formula-panel > summary {min-height:28px}
+.activity-panel .activity-content {gap:0;min-width:0}
+.activity-panel .activity-content > .card {min-width:0;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--card)}
+.activity-panel .activity-content > .card:not(.update-readiness) {padding:20px 24px}
+.activity-panel .update-readiness {margin-bottom:24px;padding:20px 24px;gap:12px}
+.activity-panel .update-readiness > h2 {font-size:calc(16px * var(--text-scale,1));line-height:1.35}
+.activity-panel .activity-content .acts {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+.activity-panel .activity-content .acts .btn {max-width:100%}
+@container settings-content (max-width:660px) {
+  .automation-content > .settings-surface.pane {padding-inline:16px}
+  .automation-content > .settings-surface.pane > .setting {flex-wrap:wrap;gap:12px}
+  .automation-content > .settings-surface.pane > .setting .setting-text {flex:1 1 100%}
+  .usage-panel .usage-message-surface,.usage-panel .usage-heatmap-surface {padding-inline:16px}
+}
+@media(max-width:980px) {
+  .usage-panel .usage-summary > div {padding:16px 12px}
+  .activity-panel .activity-content > .card:not(.update-readiness),
+  .activity-panel .update-readiness {padding-inline:18px}
+}
+
+/* Rodada 2 / Layout A: full-width form controls in Settings grid cells.
+   Exclude checkboxes, radios, short numeric controls and inline action rows. */
+.app[data-screen='settings'] :is(.settings-page-content, .settings-surface, .brain-fields, .notification-channel-fields, .notification-center-timing, .mixed-step-fields)
+  :is(.field, .brain-fields > label, .notification-center-field, .mixed-step-fields > label, .llm-module-content > label) { min-width: 0; }
+.app[data-screen='settings'] :is(.settings-page-content, .settings-surface, .brain-fields, .notification-channel-fields, .notification-center-timing, .mixed-step-fields)
+  :is(.field, .brain-fields > label, .notification-center-field, .mixed-step-fields > label, .llm-module-content > label)
+  > :is(input:not([type='checkbox']):not([type='radio']), select, textarea),
+.app[data-screen='settings'] .slot-settings-fields .slot-field > :is(input:not([type='number']), select) {
+  width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box;
+}
+.app[data-screen='settings'] :is(.settings-page-content, .settings-surface) :is(.field, .notification-center-field) > textarea,
+.app[data-screen='settings'] :is(.brain-editor, .llm-module-content, .mixed-step-fields) textarea {
+  display: block; width: 100%; min-width: 0; box-sizing: border-box; min-height: 96px; resize: vertical;
+}
+/* The content column is narrower than the outer window when Settings has a sidebar. */
+@container settings-content (max-width: 680px) {
+  .brain-fields, .notification-center-timing, .notification-channel-fields,
+  .notification-channel-events, .notification-channel-fields > .notification-secret-row, .llm-roles,
+  .mixed-step-fields { grid-template-columns: minmax(0, 1fr); }
+  .notification-secret-row > .btn { grid-column: auto; justify-self: start; }
+}
+@media (max-width: 900px) {
+  .app[data-screen='settings'] :is(.brain-fields, .notification-center-timing, .notification-channel-fields, .notification-channel-events, .mixed-step-fields, .llm-roles) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app[data-screen='settings'] :is(.settings-section-head, .notification-channel-actions, .modules-service-actions, .api-chat-key, .api-chat-model) {flex-wrap: wrap;gap: 8px 12px;}
+  .app[data-screen='settings'] :is(.settings-section-head, .notification-channel-actions, .modules-service-actions) .btn {max-width: 100%;white-space: normal;}
+}

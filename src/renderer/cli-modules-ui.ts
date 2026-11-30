@@ -3,7 +3,7 @@ import type { AppApi } from '../preload/index.js';
 import type { CliSession } from '../main/cli-modules.js';
 import { createWorkspaceTerminal, type TerminalTransport } from './workspace-terminal.js';
 import { openRowMenu, type RowMenuItem } from './row-menu.js';
-import { t, ui, uiText } from './i18n.js';
+import { t, ui } from './i18n.js';
 import { chatTypeIcon, chatTypeMark, moduleMark } from './chat-types.js';
 import { createUpstreamManageUi, type UpstreamManageUi } from './upstream-manage-ui.js';
 import { findProjectGroup } from './project-group-locator.js';
@@ -40,16 +40,6 @@ export function createCliModulesUi(api: AppApi, hooks: {
   const sidebar = document.getElementById('cliModuleChats')!;
   const sidebarPrimary = document.getElementById('sidebarPrimary')!;
   const newChatBtn = document.getElementById('newChat')!;
-  // Keep the established one-click New Chat behavior. Offer temporary creation as
-  // its own adjacent action even when no external chat engine is installed.
-  const tempChatBtn = document.createElement('button');
-  tempChatBtn.type = 'button';
-  tempChatBtn.id = 'newTemporaryChat';
-  tempChatBtn.className = 'btn sidebar-primary-link';
-  // Named like its neighbours (New chat, Plugins…): an icon alone did not say what it opens.
-  tempChatBtn.append(chatTypeMark('temporary', 'temporary-chat-icon'), uiText(() => t('Temporary chat')));
-  tempChatBtn.addEventListener('click', () => document.dispatchEvent(new Event('marks:temporary-chat')));
-  newChatBtn.after(tempChatBtn);
   const chatBody = document.getElementById('chatBody')!;
   const composer = document.getElementById('composer');
   const composerDock = document.getElementById('composerDock');

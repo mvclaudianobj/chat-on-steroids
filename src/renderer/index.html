@@ -2,12 +2,13 @@
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
-    <title>Chat Marks</title>
+    <title data-app-display-name>Chat Marks</title>
     <link rel="stylesheet" href="./icons.css" />
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./scheduled.css" />
     <link rel="stylesheet" href="./settings.css" />
     <link rel="stylesheet" href="./brain.css" />
+    <link rel="stylesheet" href="./network-vnc.css" />
     <link rel="stylesheet" href="./company.css" />
     <link rel="stylesheet" href="./dictation.css" />
     <!-- Last: override legacy top-aligned dialogs from every feature stylesheet. -->
@@ -23,10 +24,10 @@
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-resize" id="sidebarResize" role="separator" tabindex="0" aria-label="Chat list width" aria-orientation="vertical" aria-controls="sidebar" title="Drag to resize · Double-click to reset"></div>
         <button class="btn" id="backToChat" type="button" hidden><i class="ico ph ph-arrow-left" aria-hidden="true"></i><span>Back to chat</span></button>
-        <div class="sidebar-brand"><span class="mark"><img class="marks-app-icon" src="./browser-icons/cos.png" alt="" /></span><strong>Chat Marks</strong><button class="btn sidebar-brand-seen" id="markAllSeen" type="button" title="Mark all as seen" aria-label="Mark all as seen" hidden><i class="ico ph ph-checks" aria-hidden="true"></i></button><button class="btn sidebar-brand-search" id="searchChatsButton" type="button" aria-haspopup="dialog" aria-controls="searchDialog" title="Search chats" aria-label="Search chats"><i class="ico ph ph-magnifying-glass" aria-hidden="true"></i></button></div>
+        <div class="sidebar-brand"><span class="mark"><img class="marks-app-icon" src="./browser-icons/cos.png" alt="" /></span><strong data-app-display-name>Chat Marks</strong><button class="btn sidebar-brand-seen" id="markAllSeen" type="button" title="Mark all as seen" aria-label="Mark all as seen" hidden><i class="ico ph ph-checks" aria-hidden="true"></i></button><button class="btn sidebar-brand-search" id="searchChatsButton" type="button" aria-haspopup="dialog" aria-controls="searchDialog" title="Search chats" aria-label="Search chats"><i class="ico ph ph-magnifying-glass" aria-hidden="true"></i></button></div>
         <div class="sidebar-primary" id="sidebarPrimary">
           <button class="btn new-chat" id="newChat" type="button"><i class="ico ph ph-pencil-simple" aria-hidden="true"></i>New chat</button>
-          <label class="new-chat-slot-choice" id="newChatSlotChoice" hidden><span>New chat browser slot</span><select id="newChatSlot" aria-label="New chat browser slot"><option value="1">Slot 1</option></select></label>
+          <label class="new-chat-slot-choice" id="newChatSlotChoice" hidden><span>Change slot</span><select id="newChatSlot" aria-label="New chat browser slot"><option value="1">Slot 1</option></select></label>
           <button class="btn sidebar-primary-link" id="sidebarPlugins" data-sidebar-page="plugins" type="button"><i class="ico ph ph-puzzle-piece" aria-hidden="true"></i>Plugins</button>
           <button class="btn sidebar-primary-link" id="sidebarSkills" data-sidebar-page="skills" type="button"><i class="ico ph ph-cube" aria-hidden="true"></i>Skills</button>
           <button class="btn sidebar-primary-link" id="sidebarScheduled" data-sidebar-page="scheduled" type="button"><i class="ico ph ph-clock" aria-hidden="true"></i>Scheduled</button>
@@ -41,7 +42,10 @@
       </div>
       <div class="settings-find-results" id="settingsFindResults" aria-live="polite" hidden></div>
       <nav id="tabs" aria-label="Settings navigation" hidden>
-        <button class="is-sel" data-tab="home" type="button">
+        <div class="tabs-group" role="group" aria-labelledby="tabsOverviewLabel" data-settings-group="overview" data-group-label="Overview">
+          <button class="tabs-group-toggle" type="button" aria-expanded="true" aria-controls="tabsOverviewItems"><span class="tabs-group-label" id="tabsOverviewLabel">Overview</span><svg class="disclosure-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></button>
+          <div class="tabs-group-items" id="tabsOverviewItems">
+<button class="is-sel" data-tab="home" type="button">
           <i class="ico ph ph-house" aria-hidden="true"></i>Workspace
         </button>
         <button data-tab="general" type="button"><i class="ico ph ph-sliders-horizontal" aria-hidden="true"></i>General</button>
@@ -49,34 +53,46 @@
         <button data-tab="notifications" type="button"><i class="ico ph ph-bell" aria-hidden="true"></i>Notifications</button>
         <button data-tab="approvals" type="button"><i class="ico ph ph-shield-check" aria-hidden="true"></i>Approvals<span id="approvalNavBadge" class="approval-nav-badge" aria-hidden="true" hidden></span></button>
         <button data-tab="remote-hosts" type="button"><i class="ico ph ph-monitor" aria-hidden="true"></i>Remote hosts</button>
+        <button data-tab="network-vnc" type="button"><i class="ico ph ph-network" aria-hidden="true"></i>Network & remote access</button>
 <button data-tab="setup" type="button">
           <i class="ico ph ph-list-checks" aria-hidden="true"></i>Setup
           <span class="badge" id="setupBadge" hidden></span>
         </button>
-        <button data-tab="settings" type="button">
-          <i class="ico ph ph-robot" aria-hidden="true"></i>Agents &amp; automation
-        </button>
         <button data-tab="brain" type="button"><i class="ico ph ph-brain" aria-hidden="true"></i>Brain</button>
-        <button data-tab="modules" type="button"><i class="ico ph ph-squares-four" aria-hidden="true"></i>Modules</button>
+        <button data-tab="appearance" type="button"><i class="ico ph ph-sun" aria-hidden="true"></i>Appearance</button>
+        <button data-tab="cluster" type="button"><i class="ico ph ph-git-branch" aria-hidden="true"></i>Cluster</button>
+          </div>
+        </div>
+        <div class="tabs-group" role="group" aria-labelledby="tabsModulesLabel" data-settings-group="modules" data-group-label="Modules">
+          <button class="tabs-group-toggle" type="button" aria-expanded="true" aria-controls="tabsModulesItems"><span class="tabs-group-label" id="tabsModulesLabel">Modules</span><svg class="disclosure-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></button>
+          <div class="tabs-group-items" id="tabsModulesItems">
+<button data-tab="modules" type="button"><i class="ico ph ph-squares-four" aria-hidden="true"></i>Modules</button>
         <button id="moduleCliNav" class="modules-subnav" data-module-page="module-cli-proxy" type="button" aria-label="CLIProxyAPI" translate="no" hidden>
           <i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i><span translate="no">CLIProxyAPI</span>
         </button>
-        <button data-tab="appearance" type="button"><i class="ico ph ph-sun" aria-hidden="true"></i>Appearance</button>
-        <button data-tab="cluster" type="button"><i class="ico ph ph-git-branch" aria-hidden="true"></i>Cluster</button>
-        <div class="tabs-group" role="group" aria-labelledby="tabsAgentsLabel">
-          <span class="tabs-group-label" id="tabsAgentsLabel">Agents</span>
-          <button data-tab="agents-goal" type="button"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i>Goal &amp; Loop</button>
+          </div>
+        </div>
+        <div class="tabs-group" role="group" aria-labelledby="tabsAgentsLabel" data-settings-group="agents" data-group-label="Agents">
+          <button class="tabs-group-toggle" type="button" aria-expanded="true" aria-controls="tabsAgentsItems"><span class="tabs-group-label" id="tabsAgentsLabel">Agents</span><svg class="disclosure-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></button>
+          <div class="tabs-group-items" id="tabsAgentsItems">
+<button data-tab="settings" type="button">
+          <i class="ico ph ph-robot" aria-hidden="true"></i>Agents &amp; automation
+        </button>
+<button data-tab="agents-goal" type="button"><i class="ico ph ph-arrows-clockwise" aria-hidden="true"></i>Goal &amp; Loop</button>
           <button data-tab="agents-models" type="button"><i class="ico ph ph-brain" aria-hidden="true"></i>Models</button>
           <button data-tab="agents-workers" type="button"><i class="ico ph ph-robot" aria-hidden="true"></i>Workers</button>
           <button data-tab="agents-tools" type="button"><i class="ico ph ph-shield-check" aria-hidden="true"></i>Tools &amp; access</button>
           <button data-tab="agents-browser" type="button"><i class="ico ph ph-globe-hemisphere-west" aria-hidden="true"></i>Browser</button>
+          </div>
         </div>
-        <div class="tabs-group" role="group" aria-labelledby="tabsInsightLabel">
-          <span class="tabs-group-label" id="tabsInsightLabel">Insight</span>
-          <button data-tab="usage" type="button"><i class="ico ph ph-chart-line" aria-hidden="true"></i>Usage</button>
+        <div class="tabs-group" role="group" aria-labelledby="tabsInsightLabel" data-settings-group="insight" data-group-label="Insight">
+          <button class="tabs-group-toggle" type="button" aria-expanded="true" aria-controls="tabsInsightItems"><span class="tabs-group-label" id="tabsInsightLabel">Insight</span><svg class="disclosure-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg></button>
+          <div class="tabs-group-items" id="tabsInsightItems">
+<button data-tab="usage" type="button"><i class="ico ph ph-chart-line" aria-hidden="true"></i>Usage</button>
           <button data-tab="activity" type="button">
             <i class="ico ph ph-activity" aria-hidden="true"></i>Activity
           </button>
+          </div>
         </div>
       </nav>
         <section class="sidebar-sessions">
@@ -257,12 +273,12 @@
              App-wide behavior that is not part of connecting. It used to sit in Setup › Advanced,
              where nobody looking for "how chats behave" would open it. Shares the Appearance
              page's layout classes. -->
-        <section class="panel appearance-panel general-panel scroll" data-panel="general" aria-labelledby="generalTitle">
+        <section class="panel settings-standard-page appearance-panel general-panel scroll" data-panel="general" aria-labelledby="generalTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="generalTitle">General</h1><p>How the app behaves day to day. Changes apply immediately.</p></div>
             </header>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Chats</h2><p>What you see while ChatGPT answers, and what your messages carry.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Follow new output</b><em>Stay at the end of the chat while answers grow, here and on ChatGPT. Scrolling up pauses it.</em></span><input id="followOutput" type="checkbox" /></label>
@@ -283,7 +299,7 @@
                 <label class="setting"><span class="setting-text"><b>Mention Plugins instead of Core</b><em>Ordinary messages the app sends mention Chat Marks Plugins. Goal, Loop, workers and recovery always mention Core. Messages you send in ChatGPT itself are unchanged.</em></span><input id="mentionPlugins" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section" id="phonePushSettings">
+            <section class="settings-section appearance-section" id="phonePushSettings">
               <header class="settings-section-head"><div><h2>Phone notifications</h2><p>Hear about your chats on your phone while you are away from this computer.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Send notifications to your phone</b><em>Through ntfy, a Telegram bot of your own, or both.</em></span><input id="phonePushEnabled" type="checkbox" /></label>
@@ -314,21 +330,21 @@
                 </div>
               </div>
             </section>
-            <section class="appearance-section" id="privacySettings">
+            <section class="settings-section appearance-section" id="privacySettings">
               <header class="settings-section-head"><div><h2>Privacy</h2><p>What ChatGPT gets to see on this computer.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Hide secrets from ChatGPT</b><em>API keys, tokens, private keys and passwords in what tools return are replaced with a short note before ChatGPT sees them. Your files stay as they are. A project can turn this off in its menu.</em></span><input id="secretsShield" type="checkbox" /></label>
                 <label class="setting" id="privacyScreenshotsSetting"><span class="setting-text"><b>Screenshot only the active window</b><em>For privacy, ChatGPT's screenshots show the window in front instead of the whole screen.</em></span><input id="privacyScreenshots" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section" id="backupSettings">
+            <section class="settings-section appearance-section" id="backupSettings">
               <header class="settings-section-head"><div><h2>Backup</h2><p>Keep a copy of your settings, or move them to another computer.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <div class="setting"><span class="setting-text"><b>Export settings</b><em>Saves your settings to a file. Folders and this computer's connection to ChatGPT stay out.</em></span><button class="btn" id="exportSettings" type="button">Export…</button></div>
                 <div class="setting"><span class="setting-text"><b>Import settings</b><em>Takes the settings from a backup file. You see how many change before anything does.</em></span><button class="btn" id="importSettings" type="button">Import…</button></div>
               </div>
             </section>
-            <section class="appearance-section" id="dataBackupSettings">
+            <section class="settings-section appearance-section" id="dataBackupSettings">
               <header class="settings-section-head"><div><h2>Backup and restore</h2><p>Daily backups of your Chat Marks data, kept on this computer only. Nothing is uploaded.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Automatic daily backup</b><em>If Chat Marks is closed at that time, the backup is made when it opens.</em></span><input id="dataBackupEnabled" type="checkbox" /></label>
@@ -341,13 +357,13 @@
                 <p class="muted">Restoring asks for your confirmation here and cannot be started by agents or other apps.</p>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>MarksPanel account</h2><p>Manage access to this installation of Chat Marks.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <div class="setting"><span class="setting-text"><b>Sign out from MarksPanel</b><em>Clears the encrypted local login and closes Chat Marks. You will authenticate on the next start.</em></span><button id="marksPanelLogout" type="button" class="btn">Sign out</button></div>
               </div>
             </section>
-            <section class="appearance-section" id="aboutSection">
+            <section class="settings-section appearance-section" id="aboutSection">
               <header class="settings-section-head"><div><h2>About</h2><p>The versions of this installation, for a support message.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <div class="setting"><span class="setting-text"><b>App version</b></span><code id="aboutApp"></code></div>
@@ -357,7 +373,7 @@
                 <div class="setting"><span class="setting-text"><b>Support information</b><em>Copies these versions and your platform.</em></span><button class="btn" id="aboutCopy" type="button">Copy</button></div>
               </div>
             </section>
-            <section class="appearance-section" id="marksVault">
+            <section class="settings-section appearance-section" id="marksVault">
               <header class="settings-section-head"><div><h2>Chat Marks Vault</h2><p>Encrypted secrets: your master password is required only for recovery and administration. Chats never receive secret values.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <p id="vaultStatus" role="status">Checking vault…</p>
@@ -376,11 +392,12 @@
                 <div id="vaultPending" role="region" aria-label="Pending vault approvals"></div>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>For developers</h2><p>Troubleshooting details and access for tools on this computer.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Developer mode</b><em>Show turn boundaries and recovery events in the chat.</em></span><input id="developerMode" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Keep plugin URLs across restarts</b><em>For your own tunnel, such as a named Cloudflare tunnel, whose URL ChatGPT stores. The local port stays the same too, so the tunnel can point at it. Anyone with that URL can use your Chat Marks plugins until you turn this off. Needs secure storage.</em><em id="mcpPortMoved" class="is-warn" role="status" hidden></em></span><input id="mcpPersistentUrls" type="checkbox" /></label>
+                <label class="setting"><span class="setting-text"><b>Suppress unattributed call notices</b><em>For standalone MCP clients: omit the informational identity notice when unattributed calls are allowed. Permissions and tool errors are unchanged.</em></span><input id="mcpSuppressUnattributedNotices" type="checkbox" /></label>
                 <label class="setting"><span class="setting-text"><b>Local control API</b><em>Let agents on this computer read app status and chats.</em></span><input id="controlApiEnabled" type="checkbox" /></label>
                 <div class="setting setting-text-field"><label class="setting-text" for="controlApiBind"><b>Local control API address</b><em>Loopback is the default. Choose a current private IPv4 on WireGuard (wg_zt) or Tailscale only when another trusted device needs access. The app does not change firewall rules.</em><em id="controlApiBindStatus" role="status"></em></label><div class="setting-text-control"><select id="controlApiBind" aria-describedby="controlApiBindStatus"><option value="{&quot;kind&quot;:&quot;loopback&quot;}">Only this computer (127.0.0.1)</option></select></div></div>
                 <label class="setting"><span class="setting-text"><b>Allow actions</b><em>Let those agents also send messages, start new chats and cancel messages. Needs the local control API.</em></span><input id="controlApiAllowActions" type="checkbox" disabled /></label>
@@ -393,12 +410,67 @@
           </div>
         </section>
 
-        <section class="panel appearance-panel scroll" data-panel="cluster" aria-labelledby="clusterTitle">
+        <section class="panel settings-standard-page network-vnc-panel scroll" data-panel="network-vnc" aria-labelledby="networkVncTitle">
+          <div class="settings-page-content network-vnc-content">
+            <header class="settings-page-head"><h1 id="networkVncTitle">Network &amp; remote access</h1><p>Manage VPN connections and optionally share this desktop over an authenticated VPN-only VNC connection.</p></header>
+            <section class="settings-section" aria-labelledby="networkCardsTitle">
+              <header class="settings-section-head"><div><h2 id="networkCardsTitle">VPN networks</h2><p>Connected VPN interfaces and IPv4 addresses are shown here. Administrator actions use the system authorization prompt.</p></div><button class="btn" id="networkVncRefresh" type="button">Refresh status</button></header>
+              <div class="network-vnc-network-grid" id="networkVncNetworks">
+                <article class="settings-surface network-vnc-network" data-network="wireguard">
+                  <header><div><h3>WireGuard</h3><p data-network-status>No connected interface detected</p></div><span class="network-vnc-state" data-network-state>—</span></header>
+                  <dl><div><dt>Package</dt><dd data-network-package>Not checked</dd></div><div><dt>Interface</dt><dd data-network-interface>—</dd></div><div><dt>IPv4</dt><dd data-network-ip>—</dd></div><div><dt>Peers</dt><dd data-network-peers>—</dd></div></dl>
+                  <div class="network-vnc-actions"><button class="btn" type="button" disabled data-action="wireguard-import">Import .conf</button><button class="btn" type="button" disabled data-action="wireguard-up">Connect</button><button class="btn" type="button" disabled data-action="wireguard-down">Disconnect</button></div>
+                </article>
+                <article class="settings-surface network-vnc-network" data-network="zerotier">
+                  <header><div><h3>ZeroTier</h3><p data-network-status>No connected interface detected</p></div><span class="network-vnc-state" data-network-state>—</span></header>
+                  <dl><div><dt>Package</dt><dd data-network-package>Not checked</dd></div><div><dt>Interface</dt><dd data-network-interface>—</dd></div><div><dt>IPv4</dt><dd data-network-ip>—</dd></div><div><dt>Network / peers</dt><dd data-network-peers>—</dd></div></dl>
+                  <div class="network-vnc-actions"><label for="networkVncZeroTierId">Network ID</label><input id="networkVncZeroTierId" type="text" inputmode="text" maxlength="32" autocomplete="off" disabled /><button class="btn" type="button" disabled data-action="zerotier-join">Join</button><button class="btn" type="button" disabled data-action="zerotier-leave">Leave</button></div>
+                </article>
+                <article class="settings-surface network-vnc-network" data-network="tailscale">
+                  <header><div><h3>Tailscale</h3><p data-network-status>No connected interface detected</p></div><span class="network-vnc-state" data-network-state>—</span></header>
+                  <dl><div><dt>Package</dt><dd data-network-package>Not checked</dd></div><div><dt>Interface</dt><dd data-network-interface>—</dd></div><div><dt>IPv4</dt><dd data-network-ip>—</dd></div><div><dt>Peers</dt><dd data-network-peers>—</dd></div></dl>
+                  <div class="network-vnc-actions"><button class="btn" type="button" disabled data-action="tailscale-up">Connect / sign in</button><button class="btn" type="button" disabled data-action="tailscale-down">Disconnect</button></div>
+                </article>
+              </div>
+              <p class="network-vnc-note" id="networkVncStatus" role="status" aria-live="polite">No network commands have been run by this page.</p>
+            </section>
+            <section class="settings-section" aria-labelledby="networkVncServerTitle">
+              <header class="settings-section-head"><div><h2 id="networkVncServerTitle">Remote desktop server (VNC)</h2><p>VNC is off by default. Each network and monitor has its own authenticated endpoint, bound only to that VPN IPv4.</p></div></header>
+              <div class="settings-surface network-vnc-vnc">
+                <label class="setting"><span class="setting-text"><b>Enable VNC server</b><em>Allow explicit starts for selected network × monitor cells. A VNC password must already be saved in Cofre K.</em></span><input id="networkVncEnabled" type="checkbox" disabled /></label>
+                <label class="setting"><span class="setting-text"><b>Start with Chat Marks</b><em>Off by default. Starts only endpoints owned by Chat Marks after explicit opt-in.</em></span><input id="networkVncStartWithApp" type="checkbox" disabled /></label>
+                <div class="network-vnc-actions network-vnc-bulk"><button class="btn" type="button" id="networkVncStartAll" disabled>Start all</button><button class="btn" type="button" id="networkVncStopAll" disabled>Stop all</button></div>
+                <div class="network-vnc-fields network-vnc-defaults">
+                  <label for="networkVncPortWg">WireGuard base port</label><input id="networkVncPortWg" type="number" min="5900" max="5999" value="5904" disabled />
+                  <label for="networkVncPortTs">Tailscale base port</label><input id="networkVncPortTs" type="number" min="5900" max="5999" value="5907" disabled />
+                  <label for="networkVncPortZt">ZeroTier base port</label><input id="networkVncPortZt" type="number" min="5900" max="5999" value="5910" disabled />
+                </div>
+                <p class="network-vnc-note">A password is mandatory and is read from Cofre K; this page never asks to display it. Legacy listeners without authentication are never stopped automatically.</p>
+              </div>
+            </section>
+            <section class="settings-section" aria-labelledby="networkVncMatrixTitle">
+              <header class="settings-section-head"><div><h2 id="networkVncMatrixTitle">Network × monitor matrix</h2><p>Each cell is one port. Network rows show interface, IPv4, scale and monitor clipping geometry.</p></div></header>
+              <div class="settings-surface network-vnc-matrix-wrap">
+                <div class="network-vnc-matrix-scroll"><table class="network-vnc-matrix" id="networkVncMatrix"><thead><tr><th scope="col">Network / interface</th><th scope="col">DP-1-0</th><th scope="col">eDP-1</th><th scope="col">HDMI-1-0</th></tr></thead><tbody><tr><td colspan="4">No connected VPN interfaces or active monitors were detected.</td></tr></tbody></table></div>
+              </div>
+            </section>
+            <section class="settings-section" aria-labelledby="networkVncLegacyTitle">
+              <header class="settings-section-head"><div><h2 id="networkVncLegacyTitle">Existing listeners</h2><p>Listeners not owned by Chat Marks are never terminated without an explicit takeover confirmation.</p></div></header>
+              <div class="settings-surface network-vnc-legacy" id="networkVncLegacy"><p>No external listener inventory has been provided by the backend.</p></div>
+            </section>
+            <section class="settings-section" aria-labelledby="networkVncLogTitle">
+              <header class="settings-section-head"><div><h2 id="networkVncLogTitle">Server log</h2><p>Local diagnostics contain process state and reasons, never credentials or private keys.</p></div><button class="btn" type="button" id="networkVncCopyLogPath" disabled>Copy log path</button></header>
+              <div class="settings-surface network-vnc-log"><code id="networkVncLogPath">Log path unavailable</code><pre id="networkVncLog" role="log" aria-live="polite">No server log available.</pre></div>
+            </section>
+          </div>
+        </section>
+
+        <section class="panel settings-standard-page appearance-panel scroll" data-panel="cluster" aria-labelledby="clusterTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="clusterTitle">Cluster</h1><p>Local installation identity and cluster settings.</p></div>
             </header>
-            <section class="appearance-section" id="clusterSection">
+            <section class="settings-section appearance-section" id="clusterSection">
               <header class="settings-section-head"><div><h2>Cluster identity</h2><p>Local installation identity. Cluster networking and enrollment remain disabled in this phase.</p></div></header>
               <div class="settings-surface pane appearance-settings-card" id="clusterSettings">
                 <div class="setting"><span class="setting-text"><b>Installation ID</b><em>Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><code id="clusterIdentity"></code></div>
@@ -411,12 +483,12 @@
         </section>
 
         <!-- Chat Marks: H1a local-first Brain, independent of remote providers and imported history. -->
-        <section class="panel appearance-panel jarvis-panel scroll" data-panel="jarvis" aria-labelledby="jarvisTitle">
+        <section class="panel settings-standard-page appearance-panel jarvis-panel scroll" data-panel="jarvis" aria-labelledby="jarvisTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="jarvisTitle">Jarvis</h1><p>Speak with ChatGPT normal (Chat Marks GPT) or an optional CLIProxy chat on Linux, macOS and Windows.</p></div>
             </header>
-            <section class="appearance-section" id="jarvisSettings">
+            <section class="settings-section appearance-section" id="jarvisSettings">
               <header class="settings-section-head"><div><h2>Jarvis with ChatGPT normal</h2><p>Select a normal ChatGPT conversation, enable Jarvis and consent to microphone use. Return to the chat and hold its Jarvis microphone or your chosen key to speak.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <div class="jarvis-chat-target"><p id="jarvisActiveChat" role="status" aria-live="polite">No ChatGPT conversation selected.</p><button id="jarvisGoToChat" type="button" class="btn">Go to selected chat</button></div>
@@ -440,7 +512,7 @@
                 <p id="jarvisSettingsStatus" role="status" aria-live="polite"></p>
               </div>
             </section>
-            <section class="appearance-section" id="jarvisLocalSettings">
+            <section class="settings-section appearance-section" id="jarvisLocalSettings">
               <header class="settings-section-head"><div><h2>Local voice (offline)</h2><p>Install verified whisper.cpp and Piper releases in your user profile, without administrator privileges.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Whisper model</b><em>Base downloads faster; small generally recognizes speech more accurately.</em></span><select id="jarvisLocalModel"><option value="base">Base</option><option value="small">Small</option></select></label>
@@ -460,7 +532,7 @@
                 <p id="jarvisLocalStatus" role="status" aria-live="polite">Checking installed local engines…</p>
               </div>
             </section>
-            <section class="appearance-section" id="jarvisProviderSettings">
+            <section class="settings-section appearance-section" id="jarvisProviderSettings">
               <header class="settings-section-head"><div><h2>Voice provider</h2><p>An OpenAI-compatible speech service for transcription and spoken replies. Keys are kept in the vault, bound to this address.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>Preset</b><em>Fills in the public settings only; you still enter your own keys.</em></span><select id="jarvisProviderPreset"><option value="">Custom</option><option value="g4f.space" translate="no">g4f.space</option><option value="Google Gemini TTS" translate="no">Google Gemini (microphone + voice PT-BR)</option></select></label>
@@ -479,7 +551,7 @@
                 <p id="jarvisProviderStatus" role="status" aria-live="polite"></p>
               </div>
             </section>
-            <section class="appearance-section" id="jarvisRoutingSettings">
+            <section class="settings-section appearance-section" id="jarvisRoutingSettings">
               <header class="settings-section-head"><div><h2>TTS routing: Gemini + G4F</h2><p>Choose the fallback order for spoken replies. Your four Gemini keys remain in the provider vault, and both G4F profiles have separate credentials.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting"><span class="setting-text"><b>TTS routing order</b><em>Off uses the current provider. Gemini first or G4F first tries the preferred group, then the other when permitted.</em></span><select id="jarvisRoutingMode"><option value="off">Off</option><option value="gemini-first">Gemini first</option><option value="g4f-first">G4F first</option></select></label>
@@ -499,30 +571,30 @@
             </section>
           </div>
         </section>
-        <section class="panel appearance-panel brain-panel scroll" data-panel="brain" aria-labelledby="brainTitle">
+        <section class="panel settings-standard-page appearance-panel brain-panel scroll" data-panel="brain" aria-labelledby="brainTitle">
           <div class="appearance-content settings-page-content" id="brainSettings">
             <header class="settings-page-head"><h1 id="brainTitle"><i class="ico ph ph-brain" aria-hidden="true"></i>Brain</h1><p>Search and manage memories stored on this computer.</p></header>
             <p id="brainRefreshWarning" class="brain-warning" role="alert" hidden></p>
-            <section class="appearance-section brain-approvals" id="brainApprovalsSection">
+            <section class="settings-section appearance-section brain-approvals" id="brainApprovalsSection">
               <header class="settings-section-head"><div><h2>Save approvals</h2><p>Review pending model requests before they become memories.</p></div><button class="btn" id="brainPendingRefresh" type="button">Refresh</button></header>
               <div id="brainPending" class="settings-surface brain-output" role="region" aria-label="Pending memory saves"></div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Memory status</h2><p>Your local memory is private and stays on this device.</p></div><button class="btn" id="brainRefresh" type="button">Refresh</button></header>
               <div class="settings-surface brain-overview"><p id="brainStatus" role="status">Checking local memory…</p><p id="brainCount"></p><p id="brainSize"></p></div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Diagnosis</h2><p>Check the local database, full-text search, and available connections.</p></div><button class="btn" id="brainDoctorRun" type="button">Run diagnosis</button></header>
               <div id="brainDoctor" class="settings-surface brain-output" role="status">Run diagnosis to check Brain.</div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Sources</h2><p>Local memories and the providers you enabled.</p></div></header>
               <div id="brainSources" class="settings-surface brain-output" role="status">Local database</div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Memories</h2><p>Search, review, edit, delete, or export your saved memories.</p></div><button class="btn" id="brainExport" type="button">Export JSONL</button></header>
               <div class="settings-surface brain-library">
-                <section aria-label="Automatically saved memories">
+                <section class="settings-surface-section" aria-label="Automatically saved memories">
                   <h3>Automatically saved memories</h3>
                   <p>Review automatically saved facts. You can edit, remove, or undo a removal.</p>
                   <div id="brainAutoSavedList" class="brain-results" role="region" aria-label="Automatically saved memories"></div>
@@ -544,8 +616,9 @@
                 </form>
               </div>
             </section>
-            <section class="appearance-section" id="brainImport"></section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section" id="brainDynamicMemory"></section>
+            <section class="settings-section appearance-section" id="brainImport"></section>
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Brain options</h2><p>Model access and automatic context remain disabled until you enable them.</p></div></header>
               <div class="settings-surface pane appearance-settings-card" id="brainOptions">
                 <label class="setting"><span class="setting-text"><b>ChatGPT memory tools</b><em>Allow ChatGPT chats to search and request saving local memories.</em></span><input id="brainChatgptTools" type="checkbox" /></label>
@@ -560,23 +633,23 @@
                 <label class="setting"><span class="setting-text"><b>Automatic memory context</b><em>Add relevant local memories to API chat turns and to the opening ChatGPT message.</em></span><input id="brainAutoInject" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Memory providers</h2><p>Optional remote sources, off by default. Nothing leaves this computer until you enable a provider and remote recall or remote sync. Keys are kept in the vault.</p></div></header>
               <div id="brainProviders" class="settings-surface brain-providers"></div>
             </section>
           </div>
         </section>
 
-        <section class="panel appearance-panel notifications-panel scroll" data-panel="notifications" aria-labelledby="notificationsTitle">
+        <section class="panel settings-standard-page appearance-panel notifications-panel scroll" data-panel="notifications" aria-labelledby="notificationsTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="notificationsTitle">Notifications</h1><p>Manage notifications and delivery channels.</p></div>
             </header>
-            <section class="appearance-section" aria-labelledby="approvalStyleTitle">
+            <section class="settings-section appearance-section" aria-labelledby="approvalStyleTitle">
               <header class="settings-section-head"><div><h2 id="approvalStyleTitle">Tool approval requests</h2><p>Choose how pending decisions appear without interrupting the current screen.</p></div></header>
               <div class="settings-surface pane appearance-settings-card"><label class="setting"><span class="setting-text"><b>Approval requests</b><em>Approval cards remain in each chat and are also available in the central inbox.</em></span><select id="approvalNoticeStyle"><option value="discreet">Discreet (default)</option><option value="highlighted">Highlighted</option></select></label></div>
             </section>
-            <section class="appearance-section notification-center" id="notificationCenterSection" aria-labelledby="notificationCenterTitle">
+            <section class="settings-section appearance-section notification-center" id="notificationCenterSection" aria-labelledby="notificationCenterTitle">
               <header class="settings-section-head">
                 <div><h2 id="notificationCenterTitle"><i class="ico ph ph-bell" aria-hidden="true"></i> Notification center</h2><p>Send important Chat Marks events through email, Telegram or WhatsApp. Each channel has its own recipients and event rules.</p></div>
               </header>
@@ -588,31 +661,32 @@
           </div>
         </section>
 
-        <section class="panel appearance-panel scroll" data-panel="approvals" aria-labelledby="approvalsTitle">
+        <section class="panel settings-standard-page appearance-panel scroll" data-panel="approvals" aria-labelledby="approvalsTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="approvalsTitle">Approvals</h1><p>Review every visible ChatGPT approval, then manage remembered project approvals.</p></div>
             </header>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Pending ChatGPT approvals</h2>
                 <p>Common, suspicious, data-sharing, second-step and unrecognized cards appear here. Open the originating chat to decide and, when eligible, remember the decision; unknown or incomplete requests are never approved automatically.</p>
               </div></header>
-              <div id="approvalInboxList" class="approval-inbox-list" aria-live="polite"><p class="empty">Loading pending approvals…</p></div>
+              <div id="approvalInboxList" class="settings-surface settings-list-surface approval-inbox-list" aria-live="polite"><p class="empty">Loading pending approvals…</p></div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Saved project approvals</h2>
                 <p>Limited to the same project, agent, plugin, tool and action. Revocation or a change of ownership ends access; suspicious categories require explicit CEO opt-in.</p>
               </div></header>
-              <div id="projectApprovalGrantsList" aria-live="polite"></div>
+              <div id="projectApprovalGrantsList" class="settings-surface settings-list-surface" aria-live="polite"></div>
             </section>
           </div>
         </section>
 
-        <section class="panel appearance-panel scroll" data-panel="remote-hosts" aria-labelledby="remoteHostsTitle">
+        <section class="panel settings-standard-page appearance-panel scroll" data-panel="remote-hosts" aria-labelledby="remoteHostsTitle">
           <div class="appearance-content settings-page-content" id="remoteHosts">
             <header class="settings-page-head"><h1 id="remoteHostsTitle">Remote hosts</h1><p>Saved connections. SSH uses your system key or agent.</p></header>
-            <section class="appearance-section"><div class="settings-surface pane appearance-settings-card">
-              <div class="setting"><h2 id="remoteFormTitle">New host</h2><button class="btn" id="remoteNew" type="button" hidden>Cancel editing / New host</button></div>
+            <section class="settings-section appearance-section">
+              <header class="settings-section-head"><div><h2 id="remoteFormTitle">New host</h2></div><button class="btn" id="remoteNew" type="button" hidden>Cancel editing / New host</button></header>
+              <div class="settings-surface pane appearance-settings-card">
               <label class="setting"><span class="setting-text"><b>Name</b></span><input id="remoteName" autocomplete="off" /></label>
               <label class="setting"><span class="setting-text"><b>Type</b></span><select id="remoteType"><option value="ssh">SSH</option><option value="winrm">WinRM (coming later)</option><option value="powershell">PowerShell (coming later)</option><option value="whm">WHM (coming later)</option><option value="custom">Custom (coming later)</option></select></label>
               <label class="setting"><span class="setting-text"><b>Host</b></span><input id="remoteAddress" autocomplete="off" /></label>
@@ -631,19 +705,19 @@
             </div></section>
           </div>
         </section>
-        <section class="panel appearance-panel modules-panel scroll" data-panel="modules" aria-labelledby="modulesTitle">
+        <section class="panel settings-standard-page appearance-panel modules-panel scroll" data-panel="modules" aria-labelledby="modulesTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head">
               <h1 id="modulesTitle">Modules</h1>
               <p>Manage optional local services from one place. Each module keeps its own settings and console.</p>
             </header>
-            <section class="appearance-section" aria-labelledby="claudeNativeLoopSettingsTitle">
+            <section class="settings-section appearance-section" aria-labelledby="claudeNativeLoopSettingsTitle">
               <header class="settings-section-head"><div><h2 id="claudeNativeLoopSettingsTitle">Claude Code native /loop</h2><p>Separate from Chat Marks Goal/Loop.</p></div></header>
               <div class="settings-surface pane">
                 <label class="setting"><span class="setting-text"><b>Enable native /loop for new Claude chats</b><em>Off by default. Native scheduled work keeps the Claude process open and may consume usage. Closing Chat Marks ends the scheduler; verify tasks after a restart. Each chat has its own switch.</em></span><input id="claudeNativeLoopDefault" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section" aria-labelledby="cliProxyTitle">
+            <section class="settings-section appearance-section" aria-labelledby="cliProxyTitle">
               <header class="settings-section-head">
                 <div><h2 id="cliProxyTitle" translate="no"><i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i>CLIProxyAPI</h2><p>Local API proxy and its existing management console.</p></div>
                 <button class="btn" id="moduleRefresh" type="button"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i>Refresh status</button>
@@ -681,19 +755,19 @@
                 <p id="moduleCliError" class="modules-error" role="alert" hidden></p>
               </div>
             </section>
-            <section class="appearance-section" aria-labelledby="marksExtensionsTitle">
+            <section class="settings-section appearance-section" aria-labelledby="marksExtensionsTitle">
               <header class="settings-section-head"><div><h2 id="marksExtensionsTitle">Marks extensions</h2><p>Future Marks plugins, skills and modules will appear here for installation and activation.</p></div></header>
             </section>
           </div>
         </section>
 
-        <section class="panel appearance-panel modules-panel scroll" data-panel="module-cli-proxy" aria-labelledby="moduleCliPageTitle">
+        <section class="panel settings-standard-page appearance-panel modules-panel scroll" data-panel="module-cli-proxy" aria-labelledby="moduleCliPageTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head">
               <h1 id="moduleCliPageTitle" translate="no"><i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i>CLIProxyAPI</h1>
               <p>Open the existing CLIProxyAPI console. Change its local address if you use another port.</p>
             </header>
-            <section class="appearance-section" aria-labelledby="moduleCliConsoleTitle">
+            <section class="settings-section appearance-section" aria-labelledby="moduleCliConsoleTitle">
               <header class="settings-section-head"><div><h2 id="moduleCliConsoleTitle">Management console</h2><p>Local API proxy and its existing management console.</p></div></header>
               <div class="settings-surface modules-service">
                 <div class="modules-service-overview">
@@ -714,13 +788,13 @@
           </div>
         </section>
 
-        <section class="panel appearance-panel scroll" data-panel="appearance" id="appearancePanel" aria-labelledby="appearanceTitle">
+        <section class="panel settings-standard-page appearance-panel scroll" data-panel="appearance" id="appearancePanel" aria-labelledby="appearanceTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
               <div><h1 id="appearanceTitle">Appearance</h1><p>Make this workspace yours. Changes appear immediately.</p></div>
               <button class="btn" id="appearanceReset" type="button"><i class="ico ph ph-arrow-clockwise" aria-hidden="true"></i>Reset appearance</button>
             </header>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Preview</h2><p>See changes as you adjust the workspace.</p></div></header>
               <div class="appearance-preview" aria-label="Appearance preview">
                 <div class="appearance-preview-sidebar"><img class="marks-app-icon brand-icon" src="./browser-icons/cos.png" alt="" /><span></span><span class="is-selected"></span><span></span></div>
@@ -731,7 +805,7 @@
                 </div>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Colors</h2><p>Fine-tune background and accent colors for the selected theme.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
               <label class="setting"><span class="setting-text"><b>Theme</b><em>Light and dark keep their own colors.</em></span><select id="appearanceTheme"><option value="light">Light</option><option value="dark">Dark</option><option value="system">Same as system</option></select></label>
@@ -745,7 +819,7 @@
               <label class="setting"><span class="setting-text"><b>Translucent sidebar</b><em>Blend your sidebar color softly into the background.</em></span><input id="appearanceTranslucent" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Typography</h2><p>Choose how text reads throughout the workspace.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
               <label class="setting"><span class="setting-text"><b>Font</b></span><select id="appearanceFont"><option value="system">System default</option><option value="sans">Sans serif</option><option value="serif">Serif</option><option value="mono">Monospace</option><option value="legible">Atkinson Hyperlegible</option></select></label>
@@ -753,13 +827,13 @@
               <label class="setting"><span class="setting-text"><b>Line spacing</b><em>Space between the lines of chat messages.</em></span><span class="appearance-range"><input id="appearanceLineSpacing" type="range" min="100" max="200" step="10" aria-label="Line spacing" /><output id="appearanceLineSpacingValue" for="appearanceLineSpacing"></output></span></label>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Accessibility</h2><p>Help for screen readers.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
               <label class="setting"><span class="setting-text"><b>Announce finished replies</b><em>Your screen reader says “Reply finished” when a reply in the open chat ends.</em></span><input id="announceTurns" type="checkbox" /></label>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Layout</h2><p>Choose how your chats are arranged in the sidebar.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
               <div class="setting layout-setting"><span class="setting-text"><b id="sidebarLayoutTitle">Sidebar layout</b><em>Switch at any time. Your chats stay as they are.</em></span>
@@ -776,7 +850,7 @@
               </div>
               </div>
             </section>
-            <section class="appearance-section">
+            <section class="settings-section appearance-section">
               <header class="settings-section-head"><div><h2>Preferences</h2><p>Language and setup profiles stay independent of appearance.</p></div></header>
               <div class="settings-surface pane appearance-settings-card">
                 <label class="setting" for="uiLanguage"><span class="setting-text"><b>Language</b><em>Changes the app interface immediately. Your messages stay as written.</em></span><select id="uiLanguage" class="language-select" translate="no"><option value="de" lang="de">Deutsch</option><option value="en" lang="en">English</option><option value="es" lang="es">Español</option><option value="fr" lang="fr">Français</option><option value="pt-BR" lang="pt-BR">Português (Brasil)</option><option value="pt-PT" lang="pt-PT">Português (Portugal)</option><option value="ru" lang="ru">Русский</option><option value="tr" lang="tr">Türkçe</option><option value="vi" lang="vi">Tiếng Việt</option><option value="ja" lang="ja">日本語</option><option value="ko" lang="ko">한국어</option><option value="zh-CN" lang="zh-CN">简体中文</option><option value="zh-TW" lang="zh-TW">繁體中文</option></select></label>
@@ -854,10 +928,10 @@
             <div id="companyBoard" class="company-board" aria-label="Requests by status"></div>
             <div id="companyOffice" class="company-office" hidden></div>
             <section id="companyRpg" class="company-rpg" aria-label="RPG company view" hidden></section>
-            <section id="companyObservePanel" class="company-surface company-observe-panel" aria-label="Worker observability"></section>
-            <div class="company-bottom"><section class="company-surface"><h2>CEO desk <span class="company-panel-ornament">↗</span></h2><div id="companyCeo"></div></section><section class="company-surface"><h2>Activity <span class="company-panel-ornament">↗</span></h2><div id="companyActivity"></div></section></div>
+            <section id="companyObservePanel" class="company-surface settings-surface company-observe-panel" aria-label="Worker observability"></section>
+            <div class="company-bottom"><section class="company-surface settings-surface"><h2>CEO desk <span class="company-panel-ornament">↗</span></h2><div id="companyCeo"></div></section><section class="company-surface settings-surface"><h2>Activity <span class="company-panel-ornament">↗</span></h2><div id="companyActivity"></div></section></div>
           </div>
-          <dialog class="company-dialog" id="companyDialog"><form method="dialog" id="companyForm"><div class="company-dialog-head"><h2 id="companyDialogTitle">Request details</h2><button type="button" id="companyClose" class="btn" aria-label="Close">×</button></div><div id="companyDialogContent"></div><div class="company-dialog-actions" id="companyDialogActions"></div></form></dialog>
+          <dialog class="company-dialog app-dialog" id="companyDialog" aria-labelledby="companyDialogTitle"><form method="dialog" id="companyForm"><header class="company-dialog-head app-dialog-head"><h2 id="companyDialogTitle">Request details</h2><button type="button" id="companyClose" class="btn app-dialog-close" aria-label="Close">×</button></header><div id="companyDialogContent" class="app-dialog-body"></div><footer class="company-dialog-actions app-dialog-actions" id="companyDialogActions"></footer></form></dialog>
         </section>
         <section class="panel plugins-panel pets-panel" data-panel="pets">
           <div class="plugins-content">
@@ -938,7 +1012,7 @@
           </div>
         </section>
         <!-- ============================================================ Home -->
-        <section class="panel" data-panel="home">
+        <section class="panel settings-standard-page" data-panel="home">
           <div class="settings-page-content workspace-content">
             <header class="settings-page-head workspace-page-head">
               <h1>Workspace</h1>
@@ -1043,7 +1117,7 @@
         </section>
 
         <!-- =========================================================== Setup -->
-        <section class="panel setup-panel scroll" data-panel="setup">
+        <section class="panel settings-standard-page setup-panel scroll" data-panel="setup">
           <div class="sheet settings-page-content">
             <div class="setup-heading settings-page-head">
               <div><h1 id="setupTitle">Setup</h1><p>Connect your workspace to ChatGPT.</p></div>
@@ -1166,6 +1240,7 @@
                         <li data-install-engine="chromium"><div><b id="extensionStepLoad">Click Load unpacked and choose the extension folder</b><button class="btn btn-solid setup-tunnel-open" id="bridgeFolder" type="button"><i class="ico ph ph-folder" aria-hidden="true"></i><span>Open extension folder</span></button>
                           <figure class="ext-figure" id="extensionPictureLoad"></figure></div></li>
                         <li><div><b id="extensionStepChatGpt">Open ChatGPT in your browser</b><button class="btn btn-quiet" id="openChatGptBrowser" type="button"><span>Open ChatGPT</span><i class="ico ph ph-arrow-square-out" aria-hidden="true"></i></button></div></li>
+                        <li><div><b id="extensionStepConnect">Click the Chat Marks extension icon, choose Connect to Chat Marks, then allow this browser in the window Chat Marks opens</b></div></li>
                       </ol>
                       <details class="extension-help"><summary><svg class="disclosure-chevron details-chevron" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.5 10.5 8 6 12.5"></path></svg>Need help?</summary><div class="extension-meta"><p class="extension-folder" id="extensionPath"></p><button class="btn btn-quiet" id="bridgeDownload" type="button">Download extension ZIP</button><p id="bridgeState" class="muted"></p></div></details>
                     </div>
@@ -1494,7 +1569,7 @@
               </button>
               <span class="mark"><img class="marks-app-icon" src="./browser-icons/cos.png" alt="" /></span>
               <span class="title">
-                Chat Marks
+                <span data-app-display-name>Chat Marks</span>
                 <span id="headerSub">Not set up yet</span>
               </span>
               <span class="state">
@@ -2028,7 +2103,7 @@
                   </details>
                   <button id="createPlan" type="button"><i class="ico ph ph-list-checks" aria-hidden="true"></i><span>Plan</span></button>
                   <button class="composer-dictation-button" id="dictationButton" type="button" aria-label="Start dictation" aria-pressed="false" aria-describedby="dictationStatus" data-state="idle" title="Start dictation" hidden disabled><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button>
-                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
+                  <button class="composer-dictation-button" id="jarvisTalk" type="button" aria-label="Hold to speak to Jarvis" aria-pressed="false" aria-describedby="jarvisStatus" data-state="idle" title="Hold to speak to Jarvis" hidden><i class="ico ph ph-microphone" aria-hidden="true"></i><span class="dictation-recording-dot" aria-hidden="true"></span></button><button id="jarvisPauseSpeech" type="button" class="btn jarvis-chat-action" aria-pressed="false" hidden>Pause</button><button id="jarvisSetupChat" type="button" class="btn jarvis-chat-action" aria-describedby="jarvisStatus" hidden>Set up Jarvis</button><button id="jarvisCreateCliProxyChat" type="button" class="btn jarvis-chat-action" hidden>Open optional CLIProxy chat</button><button id="jarvisReturnChat" type="button" class="btn jarvis-chat-action" hidden>Return to previous chat</button><span class="jarvis-state" id="jarvisStatus" role="status" aria-live="polite" data-state="idle" hidden></span>
                 </div>
                 <div class="context-meter" id="contextMeter">
                   <span id="contextMeterNotice" class="sr-only" role="status" aria-live="polite"></span>

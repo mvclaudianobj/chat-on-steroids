@@ -54,9 +54,11 @@ app.whenReady().then(async () => {
   const text=id=>js(`document.getElementById(${JSON.stringify(id)}).textContent`);
   const until=async expression=>{for(const deadline=Date.now()+15000;Date.now()<deadline;){if(await js(expression))return;await pause(40);}throw new Error('Timed out: '+expression);};
   const answerConfirmation=async accepted=>{
-    await until(`!!document.querySelector('.plugin-dialog[open]')`);
-    const question=await js(`(()=>{const d=document.querySelector('.plugin-dialog[open]');return d?d.querySelector('.plugin-dialog-head h2')?.textContent+' '+(d.querySelector('.plugin-dialog-body p')?.textContent||''):''})()`);
-    await js(`document.querySelector('.plugin-dialog[open] ${accepted?'.btn-solid':'.btn'}').click()`);
+    await until(`!!document.querySelector('dialog.app-dialog[open]')`);
+    const question=await js(`(()=>{const d=document.querySelector('dialog.app-dialog[open]');return d?d.querySelector('.app-dialog-head h2')?.textContent+' '+(d.querySelector('.app-dialog-body p')?.textContent||''):''})()`);
+    await js(accepted
+      ? "document.querySelector('dialog.app-dialog[open] .app-dialog-actions .btn-solid').click()"
+      : "document.querySelector('dialog.app-dialog[open] .app-dialog-actions .btn:not(.btn-solid)').click()");
     return question;
   };
   const settle=async()=>{await js(`document.getAnimations().forEach(a=>{if(a.effect.getTiming().iterations!==Infinity)a.finish()})`);await pause(180);};

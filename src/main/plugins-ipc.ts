@@ -7,6 +7,10 @@ import { refreshPluginPublication } from './connection.js';
 import { rearmPluginRefresh } from './plugin-refresh.js';
 import { dialogLabel, mainText } from './main-texts.js';
 import { MAX_PLUGIN_LONGEST_CALL_SECONDS } from '../shared/plugins.js';
+import { openDesignStatus } from './plugins/open-design.js';
+import { applyOpenDesignCli, planOpenDesignCli, undoOpenDesignCli } from './plugins/open-design-cli.js';
+import { detectOpenDesignExecutable } from './plugins/open-design.js';
+import os from 'node:os';
 import type { PluginSnapshot } from '../shared/plugins.js';
 
 async function credentialSnapshot(): Promise<PluginSnapshot> {
@@ -48,6 +52,40 @@ export function registerPluginIpc(
     if (error) throw new Error('Could not open the bundled Third-party Notices file.');
   });
   handle('plugins:snapshot', credentialSnapshot);
+  handle('plugins:openDesignStatus', async () => openDesignStatus());
+  const openDesignState = () => path.join(app.getPath('userData'), 'state', 'open-design-cli-integration.json');
+  handle('plugins:openDesignCliPlan', async () => planOpenDesignCli(os.homedir(), openDesignState()));
+  handle('plugins:openDesignCliApply', async payload => {
+    const input = z.object({ selected: z.array(z.enum(['claude', 'codex'])).min(1).max(2) }).strict().parse(payload);
+    const executable = await detectOpenDesignExecutable();
+    if (!executable) throw new Error('OpenDesign was not found. Install its local CLI before configuring Claude or Codex.');
+    const plan = await planOpenDesignCli(os.homedir(), openDesignState());
+    const selected = plan.targets.filter(target => input.selected.includes(target.cli));
+    if (selected.some(target => target.state === 'unsafe')) throw new Error('A selected CLI configuration is unsafe; no files were changed.');
+    if (selected.some(target => target.state === 'configured' || target.state === 'managed' || target.state === 'changed'))
+      throw new Error('A selected CLI already has an OpenDesign entry or a managed change. Existing configuration was left untouched.');
+    const detail = selected.map(target => `${target.path}\n  ${mainText(target.state === 'missing' ? 'Create a new configuration.' : 'Add the OpenDesign MCP server while preserving existing settings.')}`).join('\n\n');
+    const options = { type: 'warning' as const, title: mainText('Configure OpenDesign in CLI'),
+      message: mainText('Add OpenDesign to the selected CLI configuration?'), detail,
+      buttons: [mainText('Cancel'), mainText('Apply')], defaultId: 0, cancelId: 0, noLink: true };
+    const owner = getWindow();
+    const confirmation = owner && !owner.isDestroyed()
+      ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
+    if (confirmation.response !== 1) return { applied: [], skipped: [], cancelled: true };
+    return applyOpenDesignCli({ home: os.homedir(), stateFile: openDesignState(), selected: input.selected,
+      executable, confirmed: true });
+  });
+  handle('plugins:openDesignCliUndo', async () => {
+    const options = { type: 'warning' as const, title: mainText('Undo OpenDesign CLI setup'),
+      message: mainText('Restore the saved Claude and Codex configurations?'),
+      detail: mainText('Files changed after setup will be left untouched.'),
+      buttons: [mainText('Cancel'), mainText('Undo')], defaultId: 0, cancelId: 0, noLink: true };
+    const owner = getWindow();
+    const confirmation = owner && !owner.isDestroyed()
+      ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
+    return confirmation.response === 1
+      ? undoOpenDesignCli(os.homedir(), openDesignState()) : { restored: [], skipped: [], cancelled: true };
+  });
   handle('plugins:install', async payload => { await pluginManager.install(install.parse(payload)); return credentialSnapshot(); });
   handle('plugins:configure', async payload => {
     const input = identity.extend({ patch }).strict().parse(payload);

@@ -483,6 +483,8 @@ beforeEach(async () => {
   writeDurableSoon('bridge-commands', null);
   await flushDurable();
   await setSecret('bridgeToken', '');
+  // Slot 1's external-browser grant also counts as paired (fresh-install Setup); start each test without it.
+  await (await import('../src/main/external-browser-slot.js')).revokeExternalBrowser(1);
   token = null;
 });
 
@@ -1418,6 +1420,19 @@ describe('who is allowed to talk to it', () => {
       expect(changed).toHaveBeenCalledTimes(2);
       expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.2', present: false, paired: false });
     } finally { unsubscribe(); }
+  });
+
+  it('counts a fresh install\'s Slot 1 external-browser approval as paired and withdraws it on unpair', async () => {
+    // 2.1.54.31 moved the person's own browser to per-slot pairing: the popup's Connect plus the
+    // native approval stores Slot 1's external credential and never the legacy token. Setup waited
+    // on the legacy token, so a fresh install never left "Waiting for the browser extension".
+    const { approveExternalBrowser, externalBrowserId } = await import('../src/main/external-browser-slot.js');
+    expect((await bridgeStatus()).paired).toBe(false);
+    await approveExternalBrowser(1, 'freshinstallchrome00001');
+    expect((await bridgeStatus()).paired).toBe(true);
+    await unpair();
+    expect(await externalBrowserId(1)).toBeNull();
+    expect((await bridgeStatus()).paired).toBe(false);
   });
 
   it('binds a loopback port only', () => {
@@ -3671,6 +3686,63 @@ describe('automatic compaction', () => {
       expect((await sessionControlsFor(session.id)).pageless).toBe(true);
     } finally { const closed = once(socket, 'close'); socket.close(); await closed; }
   });
+
+  // #2284 (2026-11-25, 09:29:56): "no browser took <chat> to show it". The show waits four seconds for a browser to
+  // poll; a busy app or a sleeping service worker misses that, nothing was shown, and the one show the chat gets
+  // was spent. A show no browser took is not a show: it is tried once more, like a show the browser reported failed.
+  it('shows a Loop chat again when no browser took the first show within its wait', async () => {
+    const { setSessionAutomation } = await import('../src/main/bridge.js');
+    await pair();
+    const browser = 'eeeeeeeeeeeeeeee5555';
+    const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+    await once(socket, 'open');
+    const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
+    try {
+      const conversationId = randomUUID();
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'user_message', time: Date.now(), text: 'Continue this task', messageId: 'show-missed' },
+        { kind: 'turn_start', time: Date.now(), turnId: 'show-missed-turn' }
+      ] } });
+      const session = (await findSessionByConversation(conversationId))!;
+      await setSessionAutomation(session.id, 'loop');
+      await request('POST', '/events', { body: { conversationId, events: [
+        { kind: 'chat_error', time: Date.now(), turnId: 'show-missed-turn', recoverable: true,
+          text: 'Connection interrupted. Waiting for the complete answer' }
+      ] } });
+      await settled();
+      const reveals: string[] = [];
+      // A poll that can show chats takes a waiting show; one that says nothing about it leaves the show waiting.
+      const poll = async (canReveal: boolean): Promise<boolean> => {
+        const body = (await request('POST', '/status', { browser, body: { openConversations: [], canReveal } })).body;
+        reveals.push(...(body.reveals ?? []));
+        return (body.repairs as Array<{ conversationId: string }>).some(row => row.conversationId === conversationId);
+      };
+      const logged = (text: string) => getLog().filter(entry => entry.message.includes(text)).length;
+      const shows = () => getLog().filter(entry => entry.message.includes(conversationId) && entry.message.includes('showing its tab once before giving up')).length;
+      const missed = () => logged(`no browser took ${conversationId} to show it`);
+      // The browser has shown it can show chats, then stays away while the offers run out and the show goes out.
+      await poll(true);
+      for (let pass = 0; pass < 40 && shows() < 1; pass++) await poll(false);
+      expect(shows(), 'the chat was never shown').toBe(1);
+      // CodeRabbit on #2304: the wait ends late on a loaded or sleeping computer. The app's own timeout is not a
+      // browser's late report, so a clock a minute and more ahead must not spend the retry.
+      const realNow = Date.now.bind(Date);
+      const ahead = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 70_000);
+      try { await vi.waitFor(() => expect(missed(), 'the first show was never given up on').toBe(1), { timeout: 8_000 }); }
+      finally { ahead.mockRestore(); }
+      // Nobody took it: the show is tried once more, and the second one is again left alone.
+      for (let pass = 0; pass < 40 && shows() < 2; pass++) await poll(false);
+      expect(shows(), 'a show no browser took was not tried again').toBe(2);
+      expect(logged(`the browser could not show ${conversationId}; it is shown again`), 'a missed show writes one line that says it is tried again').toBe(1);
+      await vi.waitFor(() => expect(missed()).toBe(2), { timeout: 8_000 });
+      // Missed twice: no third show, and the chat ends page-less as before.
+      let offered = true;
+      for (let pass = 0; pass < 60 && offered; pass++) offered = await poll(false) || (await poll(false));
+      expect(shows()).toBe(2);
+      expect(reveals).toEqual([]);
+      expect((await sessionControlsFor(session.id)).pageless).toBe(true);
+    } finally { const closed = once(socket, 'close'); socket.close(); await closed; }
+  }, 40_000);
 
   it('stops offering a repair the browser never claims, and says the chat has no page', async () => {
     await pair();
@@ -10362,6 +10434,26 @@ describe('targeted open', () => {
     expect((await redeem(second!.id, 'tab-2')).text).toContain('the kept brief');
   });
 
+  it.each([
+    ['a long reason', 'transition-timeout:last=composer-not-ready:draft=handoff-residue:clears=2:chips=1:typed=54160:brief=54160:tail=unrelated-text-after-the-brief:route=source-conversation:attempt=3',
+      'transition-timeout:last=composer-not-ready:draft=handoff-residue:clears=2:chips=1:typed=54160:brief=54160:tail=unrelated-text-after-the-brief:route=source-conversation:attempt=3'],
+    ['a reason with other characters', 'source-ready-timeout:last=Composer_Not_Ready (draft=brief)', 'source-ready-timeout:last=Composer_Not_Ready__draft=brief_'],
+    ['a reason over 400 characters', `transition-timeout:${'ab:'.repeat(127)}TAIL`, `transition-timeout:${'ab:'.repeat(127)}`],
+  ] as const)('logs bounded Project-entry diagnostics, also for %s', async (_name, reason, logged) => {
+    setBrowserOpener(async url => { opened.push(url); });
+    await pair();
+    const { sessionId, token } = await compactedSession('68888888-7777-8888-9999-abcdef012345', 'the logged brief');
+    const first = queueResume(sessionId, token)!;
+    await waitForOpened(1, 10_000);
+    await redeem(first.id, 'tab-1');
+    const prior = new Set(getLog());
+    const ack = await request('POST', '/commands/ack', { body: { id: first.id, client: 'tab-1', status: 'failed',
+      error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail: `project-entry:${reason}` } });
+    expect(ack.status).toBe(200);
+    const line = getLog().find(entry => !prior.has(entry) && entry.level === 'warn' && entry.message.includes('failed: project entry'))?.message ?? '';
+    expect(line).toMatch(new RegExp(`failed: project entry ${logged}$`));
+  });
+
   it('keeps Project-entry failures on the separate three-failure quiet path', async () => {
     vi.useFakeTimers();
     try {
@@ -10660,8 +10752,9 @@ describe('a command that runs out of time says how far its page got', () => {
       await pair();
       spawn({ workers: [{ task: 'write the audit' }], caller: { conversationId: PRIME_CHAT } });
       const bootstrap = await redeem();
-      expect((await step(bootstrap.id, 'composer')).body).toEqual({ ok: true });
-      expect((await step(bootstrap.id, 'model')).body).toEqual({ ok: true });
+      // Each stage that moves a worker on tells its page the new deadline (the page keeps the latest).
+      expect((await step(bootstrap.id, 'composer')).body).toEqual({ ok: true, expiresAt: expect.any(Number) });
+      expect((await step(bootstrap.id, 'model')).body).toEqual({ ok: true, expiresAt: expect.any(Number) });
       const prior = new Set(getLog());
       await vi.advanceTimersByTimeAsync(COMMAND_DEADLINE_MS - 1_000);
       expect((await request('POST', '/commands/step', { body: { id: bootstrap.id, client: 'tab-1',
@@ -10697,6 +10790,19 @@ describe('a command that runs out of time says how far its page got', () => {
     expect(lines).toHaveLength(2);
     expect(lines[0]!.message).toContain('"outcome":"failed"');
     expect(lines[1]!.message).toContain('"outcome":"confirmed"');
+  });
+
+  // #2305: a selection that confirmed on the versions it could read says which it skipped, in one log line.
+  it('logs a confirmed model selection that skipped a version it could not read', async () => {
+    await pair();
+    spawn({ workers: [{ task: 'write the audit' }], caller: { conversationId: PRIME_CHAT } });
+    const bootstrap = await redeem(); await step(bootstrap.id, 'model');
+    const confirmed = pickerTrace({ phase: 'close', outcome: 'confirmed', closed: true, skippedVersions: ['6.1 Sol'],
+      selected: { model: 'gpt-5-6-thinking', effort: 'high' }, after: { model: 'gpt-5-6-thinking', effort: 'high' }, resolved: { model: 'gpt-5-6-thinking', effort: 'high' } });
+    expect((await request('POST', '/commands/step', { body: { id: bootstrap.id, client: 'tab-1', step: 'model-diagnostic', modelSelection: confirmed } })).body.ok).toBe(true);
+    const lines = getLog().filter(entry => entry.message.includes(`model selection command=${bootstrap.id}`));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.message).toContain('"skippedVersions":["6.1 Sol"]');
   });
 
   // #1086 (2.1.41, Windows VM under load): pages reported "sending the task" and the app gave the workers
@@ -10750,7 +10856,7 @@ describe('a command that runs out of time says how far its page got', () => {
       spawn({ workers: [{ task: 'write the audit' }], caller: { conversationId: PRIME_CHAT } });
       await vi.waitFor(() => expect(opened.length).toBeGreaterThan(0));
       const prior = new Set(getLog());
-      await vi.advanceTimersByTimeAsync(COMMAND_DEADLINE_MS + 1_000);
+      await vi.advanceTimersByTimeAsync(WORKER_REDEEM_MS + 1_000);
       expect(giveUp(prior, 'worker:')).toContain('opened through the operating system, and no page with the extension picked up its task');
     } finally { vi.useRealTimers(); }
   });
@@ -11026,10 +11132,104 @@ describe('a worker chat that never opens', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  // #2270 and #2298: two reports of the same cut-off. Fresh workers were declared failed exactly 45 s after
+  // the browser was offered their chat, 15 s before the app's own fallback tab could run, and a successful
+  // worker on the same machine took 62 s from opening to its first call. A worker whose page redeems
+  // after the old window is a worker, not a failure.
+  it('lets a page that is slower than 45 s still pick up its worker task', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'very slow page' }], caller: { conversationId: PRIME_CHAT } });
+      await vi.waitFor(() => expect(opened).toHaveLength(1), { timeout: 10_000 });
+      const id = new URL(opened[0]!).searchParams.get('clf')!;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.state).not.toBe('failed');
+      expect((await redeem(id)).agent).toBe('worker-1');
+      expect(opened).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // The same reports: a page that redeems after 90 s (the ordinary deadline counted from the offer) was
+  // failed at once, however much it still had to do. Each new stage it reports is proof it is alive.
+  it('gives a late-redeeming page the ordinary time for each new stage it reports, and tells the page', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'late page' }], caller: { conversationId: PRIME_CHAT } });
+      await vi.waitFor(() => expect(opened).toHaveLength(1), { timeout: 10_000 });
+      const id = new URL(opened[0]!).searchParams.get('clf')!;
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect((await redeem(id, 'tab-late')).agent).toBe('worker-1');
+      const state = () => swarmState().agents.find(agent => agent.id === 'worker-1')?.state;
+      const stage = (step: string) => request('POST', '/commands/step', { body: { id, client: 'tab-late', step } });
+      const composer = await stage('composer');
+      expect(composer.body.ok).toBe(true);
+      // The page is told its new deadline (about 90 s from this report), not only a worker about to send:
+      // a page that kept the deadline it redeemed under would give up while the app still waits.
+      expect(composer.body.expiresAt).toBeGreaterThan(Date.now() + 80_000);
+      expect(getLog().some(line => line.message.includes('reported composer; its deadline is'))).toBe(true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(state()).toBe('invited');
+      const model = await stage('model');
+      expect(model.body.ok).toBe(true);
+      // The same stage again moves nothing: no new deadline, nothing kept alive by repeating it.
+      expect((await stage('model')).body.expiresAt).toBeUndefined();
+      // Capped by the invitation's absolute limit (210 s), not by the stage's own 90 s.
+      expect(model.body.expiresAt).toBeLessThanOrEqual(Date.now() + 50_000 + 1_000);
+      await vi.advanceTimersByTimeAsync(WORKER_BOOTSTRAP_LIMIT_MS - 160_000 - 1_000);
+      expect(state()).toBe('invited');
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(state()).not.toBe('invited');
+    } finally { vi.useRealTimers(); }
+  });
+
   it("keeps the page's redeem retries as long as the app waits for them", () => {
     const content = readFileSync('extension/content.js', 'utf8');
     const window = Number(/const REDEEM_RETRY_WINDOW_MS = ([\d_]+);/.exec(content)?.[1]?.replace(/_/g, ''));
     expect(window).toBe(WORKER_REDEEM_MS);
+  });
+
+  // CodeRabbit on #2300: with the 120 s window, the 60 s fallback of the offered placement now runs for a worker
+  // whose tab the browser took and is only slow (a real worker took 62 s from opening to its first call). It
+  // opened the task a second time. A placement nobody collected still falls back to the app's own opening.
+  describe('the 60 s placement fallback', () => {
+    const withWake = async (body: (socket: WebSocket) => Promise<void>) => {
+      await pair();
+      await request('GET', '/status');
+      const socket = new WebSocket(base.replace('http:', 'ws:') + '/wake', { origin: EXTENSION_ORIGIN });
+      await once(socket, 'open');
+      const authenticated = once(socket, 'message'); socket.send(token!); await authenticated;
+      try { await body(socket); } finally { const closed = once(socket, 'close'); socket.close(); await closed; }
+    };
+
+    it('does not open a second tab for a worker the browser took and whose tab is only slow', async () => {
+      vi.useFakeTimers();
+      try {
+        await withWake(async () => {
+          spawn({ workers: [{ task: 'slow tab' }], caller: { conversationId: PRIME_CHAT } });
+          let placement: any;
+          await vi.waitFor(async () => { placement ||= (await request('GET', '/status')).body.placement; expect(placement?.id).toBeTruthy(); }, { timeout: 10_000 });
+          await vi.advanceTimersByTimeAsync(70_000);
+          expect(opened, 'the browser opened that tab itself; a second one would run the task twice').toEqual([]);
+          expect(getLog().some(entry => entry.message.includes('collected') && entry.message.includes('command deadline')),
+            'a skipped fallback writes one line that says it waits and why').toBe(true);
+          expect((await redeem(placement.id)).agent).toBe('worker-1');
+        });
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('opens a worker nobody collected from here after a minute', async () => {
+      vi.useFakeTimers();
+      try {
+        await withWake(async () => {
+          spawn({ workers: [{ task: 'nobody polls' }], caller: { conversationId: PRIME_CHAT } });
+          await vi.waitFor(() => expect(pendingCommands()).toHaveLength(1), { timeout: 10_000 });
+          await vi.advanceTimersByTimeAsync(61_000);
+          await vi.waitFor(() => expect(opened).toHaveLength(1), { timeout: 10_000 });
+        });
+      } finally { vi.useRealTimers(); }
+    });
   });
 
   it('fails an unredeemed opening without duplicating it or holding its sibling', async () => {
@@ -11041,6 +11241,9 @@ describe('a worker chat that never opens', () => {
       const first = new URL(opened[0]!).searchParams.get('clf')!;
       const second = new URL(opened[1]!).searchParams.get('clf')!;
       expect((await redeem(second)).agent).toBe('worker-2');
+      // worker-2's page sent its task: it is a running worker, so only the unredeemed opening runs out.
+      expect((await request('POST', '/commands/ack', { body: { id: second, status: 'sent', agent: 'worker-2',
+        conversationId: 'cdcdcdcd-6666-4444-3333-222222222222' } })).status).toBe(200);
       await vi.advanceTimersByTimeAsync(WORKER_REDEEM_MS + 1_000);
       await vi.waitFor(() => expect(opened).toHaveLength(2));
       expect(second).not.toBe(first);
@@ -11055,9 +11258,9 @@ describe('a worker chat that never opens', () => {
    * The absolute clock a still-`invited` worker lives under.
    *
    * A command still in line has no clock of its own; the limit is absolute from the invitation,
-   * so no combination of a late hand-out and a fresh lease can keep the slot past two minutes.
+   * so no combination of a late hand-out and a fresh lease can keep the slot past WORKER_BOOTSTRAP_LIMIT_MS.
    */
-  it('stops holding a slot invited two minutes after the invitation, however late its chat opens', async () => {
+  it('stops holding a slot invited at the absolute bootstrap limit after the invitation, however late its chat opens', async () => {
     vi.useFakeTimers();
     const previous = getConfig();
     try {
@@ -17617,6 +17820,33 @@ describe('restarting the bridge', () => {
       Date.now = realNow;
     }
   });
+
+  // CodeRabbit on #2300: a repeated stage must not move the deadline, also not when a stop/start recomputes it.
+  it('keeps the stage deadline after a stop/start when the same stage was reported again', async () => {
+    await pair();
+    spawn({ workers: [{ task: 'work' }], caller: { conversationId: PRIME_CHAT } });
+    await waitForOpened(1, 10_000);
+    const leased = await redeem();
+    const realNow = Date.now;
+    const leasedAt = realNow();
+    const at = (seconds: number) => { Date.now = () => leasedAt + seconds * 1000; };
+    try {
+      at(20);
+      expect((await request('POST', '/commands/step', { body: { id: leased.id, client: 'tab-1', step: 'model' } })).body.expiresAt).toBeGreaterThan(0);
+      at(80);
+      // The same stage again: no new deadline, and nothing the restart below may count from.
+      expect((await request('POST', '/commands/step', { body: { id: leased.id, client: 'tab-1', step: 'model' } })).body.expiresAt).toBeUndefined();
+      await stopBridge();
+      at(115);
+      const port = await startBridge();
+      base = `http://127.0.0.1:${port}`;
+      // The model stage was reported at 20 s, so its 90 s ended at 110 s.
+      expect(pendingCommands()).toEqual([]);
+      expect(swarmStateForCaller({ conversationId: PRIME_CHAT }).agents.find((entry) => entry.id === 'worker-1')?.state).toBe('failed');
+    } finally {
+      Date.now = realNow;
+    }
+  });
 });
 
 // -------------------------------------------------------------------- goal loop
@@ -20484,6 +20714,68 @@ describe('app requests to stop one exact active turn', () => {
     expect((await request('GET', '/status')).body.stopTurns).toEqual([]);
     expect((await getSession(sessionId))?.activeTurnId).toBe('stop-turn-two');
     expect((await getSession(sessionId))?.finishTurn?.released).toBe(false);
+  });
+  it('ends a turn in the record when Stop names it and no page holds the chat, and releases what waited behind it (#2284)', async () => {
+    // Seen 2026-11-25: recovery gave up with no page, the app restarted, and the record kept the turn open
+    // for 71 minutes: queued messages were never offered and Stop answered "not running".
+    const { stopSessionTurn, sessionControlsFor, setSessionAutomation } = await import('../src/main/bridge.js');
+    const conversationId = 'e8888888-aaaa-4bbb-8ccc-111111111111';
+    vi.useFakeTimers();
+    try {
+      const sessionId = await active(conversationId, 'orphan-turn');
+      await setSessionAutomation(sessionId, 'loop');
+      resetRecorderForTests(); // The restart: the process no longer remembers a page that ran the turn.
+      await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+      expect(await sessionControlsFor(sessionId)).toMatchObject({ activeTurnId: null, heldTurnId: null });
+      expect((await getSession(sessionId))?.activeTurnId).toBe('orphan-turn');
+      await expect(stopSessionTurn(sessionId, 'another-turn')).rejects.toThrow('active_turn_changed');
+      await stopSessionTurn(sessionId, 'orphan-turn');
+      expect((await getSession(sessionId))?.activeTurnId).toBeNull();
+      const ended = (await readEvents(sessionId, { kinds: ['turn_end'] })).filter(event => event.kind === 'turn_end');
+      expect(ended).toEqual([expect.objectContaining({ turnId: 'orphan-turn', outcome: 'stopped', source: 'app' })]);
+      // The app's own work ends as a Stop ends it, and no Stop is left for a page that is not there.
+      expect((await sessionControlsFor(sessionId)).automation).toBe('off');
+      expect((await request('GET', '/status')).body.stopTurns).toEqual([]);
+      // A second Stop finds nothing open.
+      await expect(stopSessionTurn(sessionId, 'orphan-turn')).rejects.toThrow('active_turn_changed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('ends an unheld turn once when two Stops arrive together (CodeRabbit on #2291)', async () => {
+    const { stopSessionTurn } = await import('../src/main/bridge.js');
+    const { promises: fs } = await import('node:fs');
+    const conversationId = 'e8888888-aaaa-4bbb-8ccc-222222222222';
+    vi.useFakeTimers();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const append = fs.appendFile.bind(fs);
+    let spy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const sessionId = await active(conversationId, 'twice-turn');
+      resetRecorderForTests();
+      await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+      // The first end is held at its write; the second Stop arrives while it is in flight.
+      spy = vi.spyOn(fs, 'appendFile').mockImplementation((async (...args: Parameters<typeof fs.appendFile>) => {
+        if (String(args[0]).includes(sessionId) && String(args[0]).endsWith('events.jsonl')) { entered(); await gate; }
+        return append(...args);
+      }) as typeof fs.appendFile);
+      const first = stopSessionTurn(sessionId, 'twice-turn');
+      await writing;
+      const second = stopSessionTurn(sessionId, 'twice-turn').then(() => 'ended', () => 'refused');
+      await vi.advanceTimersByTimeAsync(50);
+      release();
+      await first;
+      expect(await second).toBe('refused');
+      const ends = (await readEvents(sessionId, { kinds: ['turn_end'] })).filter(event => event.kind === 'turn_end' && event.turnId === 'twice-turn');
+      expect(ends).toHaveLength(1);
+    } finally {
+      release();
+      spy?.mockRestore();
+      vi.useRealTimers();
+    }
   });
   it('ends the app\'s own Loop when Stop names a turn no longer running, and asks ChatGPT to stop nothing (Haz on #1883)', async () => {
     const { stopSessionTurn, endOwnWorkAfterStop, sessionControlsFor } = await import('../src/main/bridge.js');

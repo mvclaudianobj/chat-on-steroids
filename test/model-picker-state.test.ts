@@ -41,8 +41,11 @@ it('switches the observed Work surface to Chat once without relying on translate
   expect(await api.prepareChatModelSurface()).toBe(true); expect(click).toHaveBeenCalledTimes(1);
   expect(await api.prepareChatModelSurface()).toBe(true); expect(click).toHaveBeenCalledTimes(1);
 });
-function fixture(versionCaption = '', closeDelay: number | null = 0, openWith: 'keydown' | 'keyup' = 'keydown') {
-  page = new JSDOM('<form><div id="prompt-textarea" contenteditable="true"></div><div data-testid="composer-trailing-actions"><button type="button" aria-haspopup="menu">Denkaufwand</button><button data-testid="send-button">Senden</button></div></form>', { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
+function fixture(versionCaption = '', closeDelay: number | null = 0, openWith: 'keydown' | 'keyup' = 'keydown', lateKind?: 'new' | 'temporary') {
+  const markup = lateKind ? readFileSync(new URL('./fixtures/chatgpt-late-model-picker.html', import.meta.url), 'utf8') :
+    '<form><div id="prompt-textarea" contenteditable="true"></div><div data-testid="composer-trailing-actions"><button type="button" aria-haspopup="menu">Denkaufwand</button><button data-testid="send-button">Senden</button></div></form>';
+  page = new JSDOM(markup, { url: 'https://chatgpt.com/', runScripts: 'outside-only' });
+  if (lateKind) page.window.document.querySelector('main')!.dataset.chatKind = lateKind;
   const win = page.window, doc = win.document;
   Object.defineProperty(win.HTMLElement.prototype, 'getClientRects', { value() { return this.hidden ? [] : [{}]; } });
   win.postMessage = (data: unknown) => queueMicrotask(() => win.dispatchEvent(new win.MessageEvent('message', { data, source: win as unknown as Window, origin: win.location.origin })));
@@ -58,6 +61,7 @@ function fixture(versionCaption = '', closeDelay: number | null = 0, openWith: '
   (trigger as any).__reactFiber$test = { memoizedProps: props, return: null };
   const actions = vi.fn();
   let frozen = false;
+  const unreachable = new Set<string>(), disabled = new Set<string>();
   const render = () => {
     let panel = doc.querySelector('[data-testid="composer-intelligence-picker-content"]') as HTMLElement;
     if (!panel) { panel = doc.createElement('div'); panel.dataset.testid = 'composer-intelligence-picker-content'; doc.body.append(panel); }
@@ -66,7 +70,9 @@ function fixture(versionCaption = '', closeDelay: number | null = 0, openWith: '
     panel.querySelector('[aria-expanded]')!.addEventListener('click', () => {
       panel.innerHTML = '';
       for (const version of versions) {
+        if (unreachable.has(version.id)) continue;
         const row = doc.createElement('div'); row.setAttribute('role', 'menuitemradio');
+        if (disabled.has(version.id)) row.setAttribute('aria-disabled', 'true');
         const content = doc.createElement('div'), heading = doc.createElement('div'), name = doc.createElement('div');
         name.textContent = version.displayTextForIntelligence; heading.append(name); content.append(heading); row.append(content);
         if (versionCaption) { const caption = doc.createElement('div'); caption.textContent = versionCaption; content.append(caption); }
@@ -91,7 +97,7 @@ function fixture(versionCaption = '', closeDelay: number | null = 0, openWith: '
     if (closeDelay) win.setTimeout(close, closeDelay); else close();
   });
   win.eval(fiberSource); win.eval(domSource);
-  return { api: (win as any).CLF_DOM, state, props, selections, versions, actions, freeze: () => { frozen = true; } };
+  return { api: (win as any).CLF_DOM, state, props, selections, versions, actions, renderPicker: render, unreachable, disabled, freeze: () => { frozen = true; } };
 }
 it('confirms the exact selected pair without moving through other model versions', async () => {
   const f = fixture('', 30);
@@ -903,6 +909,133 @@ it('confirms a picker of exactly 48 versions or lanes and refuses one of 49 (#19
   }
 });
 
+// #2305 (2026-11-27, Windows 11, Pro): ChatGPT moved its older models into an "Older models" submenu. Their
+// versions are still in the page's state but have no row in the version list, so reading one failed, and that one
+// unreadable version made every selection and the whole catalog fail ("a model version could not be read"; the
+// log named "6.1 Sol"). A version that cannot be read is skipped and named; the others still decide.
+const withOlderVersion = () => {
+  const f = fixture();
+  f.versions.push({ id: 'older', displayTextForIntelligence: '6.1 Sol', enabled: true });
+  f.selections.push([]);
+  f.unreachable.add('older');
+  return f;
+};
+it('selects on a readable version when another version has no row in the list (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'future-model', thinkingEffort: 'ultra' });
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'confirmed', skippedVersions: ['older'] });
+});
+it('refuses, rather than substitutes, an effort the readable versions lack while a version could not be read (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failure: 'unreadable', failedPhase: 'enumerate-version', failedVersion: 'older' });
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking' });
+});
+it('says a model may be in the version it could not read, not that the account lacks it (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('missing-model', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failure: 'unreadable', failedVersion: 'older' });
+});
+it('discovers the models of the readable versions and names the version it skipped (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), failures: string[] = [];
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([
+    { id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] },
+    { id: 'future-model', label: 'Neues Modell', efforts: ['low', 'ultra'], aliases: ['future-model'] }
+  ]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+it('keeps the current version\'s models when every other version has no row (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.unreachable.add('future');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+});
+it('never leaves the picker on another version when the current version has no row to return to (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.unreachable.add('latest');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+it('does not leave a current version whose only row is disabled, since that row cannot be used to return (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), failures: string[] = [];
+  f.disabled.add('latest');
+  const result = f.api.inspectModelSettings(() => true, (reason: string) => failures.push(reason));
+  await vi.runAllTimersAsync();
+  expect(await result).toEqual([{ id: 'gpt-5-6-thinking', label: 'GPT-5.6 Sol', efforts: ['medium', 'high'], aliases: ['gpt-5-6-thinking'] }]);
+  expect(failures).toEqual(['versions_skipped']);
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+});
+
+// Selection must not move the picker off the opening version unless that version's row can bring it back (Haz and
+// CodeRabbit on #2307): with no way back, a request that fails after leaving could not restore the chat's model.
+it.each(['unreachable', 'disabled'] as const)('does not leave an opening version whose row cannot bring the picker back, and refuses a model that is elsewhere (%s) (#2305)', async kind => {
+  vi.useFakeTimers();
+  const f = fixture(), reports: unknown[] = [];
+  f[kind].add('latest');
+  const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.selectedVersionEntry.id).toBe('latest'); expect(f.state.currentBucket).toBe(2);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failure: 'unreadable', restore: 'confirmed' });
+});
+it.each(['unreachable', 'disabled'] as const)('still selects an effort of the opening version when its own row cannot be used (%s) (#2305)', async kind => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f[kind].add('latest');
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'medium');
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.selectedVersionEntry.id).toBe('latest');
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking', thinkingEffort: 'standard' });
+});
+
+// CodeRabbit on #2307: a model-only request reads the opening version too, and an alias never stands in for an
+// exact match that an unreadable version may hold.
+it('selects an exact model-only request on the opening version without opening the list when its row is missing (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  (f.selections[0]![2] as any).availability = { status: 'available' };
+  f.unreachable.add('latest');
+  const result = f.api.selectModelSettings('gpt-6-pro', null);
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(f.actions).not.toHaveBeenCalledWith('version');
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-6-pro' });
+});
+it('refuses a display-name match as unreadable while a version that may hold the exact model could not be read (#2305)', async () => {
+  vi.useFakeTimers();
+  const f = withOlderVersion(), reports: unknown[] = [];
+  const result = f.api.selectModelSettings('GPT-5.6 Sol', 'medium', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failure: 'unreadable', failedVersion: 'older' });
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'gpt-5-6-thinking', thinkingEffort: 'extended' });
+});
+
 // #2085: diagnostic callbacks observe the real selector, including early returns and cleanup.
 it('reports the failed selection phase and exact restoration without leaking provider props', async () => {
   const f = fixture(), reports: unknown[] = [];
@@ -933,7 +1066,8 @@ it('retains the failing version separately from subsequent restore and close pha
   const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
   await vi.runAllTimersAsync(); expect(await result).toBe(false);
   expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ failedPhase: 'enumerate-version',
-    failedVersion: 'future', phase: 'close', restore: 'failed', closed: true });
+    failedVersion: 'future', phase: 'close', restore: 'confirmed', closed: true });
+  // A picker that never left the opening version is already home, so there is nothing to restore (#2305).
 });
 it('distinguishes a slider failure from failed restoration and preserves the last observed pair', async () => {
   vi.useFakeTimers();
@@ -1125,6 +1259,48 @@ it.each([false, true])('uses bounded fallback with unreadable pre-Enter Fiber st
   if (!hydrates) expect(diagnostic).toMatchObject({ failure: 'unreadable', failedPhase: 'read' });
 });
 
+// #2298: a native Enter that moves the effort without mounting the menu was refused as drift even when it moved
+// the effort to exactly the one asked for, so a wake or a worker start reported an unconfirmed picker while the
+// page already showed the request.
+it('accepts a native Enter that moves the effort to the requested one without opening the menu', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = nativeReasoningTrigger();
+  trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+  f.state.currentBucket = 1; f.state.currentSelection = f.selections[0]![0]!;
+  const clicks = vi.fn(); trigger.addEventListener('click', clicks);
+  doc.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.target !== trigger) return;
+    event.stopImmediatePropagation();
+    trigger.setAttribute('data-selected-reasoning-effort', 'high');
+    f.state.currentBucket = 2; f.state.currentSelection = f.selections[0]![1]!;
+  }, true);
+  const reports: unknown[] = [];
+  const result = f.api.selectModelSettings('gpt-5-6-thinking', 'high', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(clicks).not.toHaveBeenCalled();
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'confirmed', selected: { model: 'gpt-5-6-thinking', effort: 'high' } });
+  expect(doc.querySelector('[data-testid="composer-intelligence-picker-content"]')).toBeNull();
+});
+
+it('still refuses a native Enter that moves the effort while the requested model is another one', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), doc = page.window.document, trigger = nativeReasoningTrigger();
+  const clicks = vi.fn(); trigger.addEventListener('click', clicks);
+  doc.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.target !== trigger) return;
+    event.stopImmediatePropagation();
+    trigger.setAttribute('data-selected-reasoning-effort', 'medium');
+    f.state.currentBucket = 1; f.state.currentSelection = f.selections[0]![0]!;
+  }, true);
+  const reports: unknown[] = [];
+  const result = f.api.selectModelSettings('future-model', 'low', () => true, (value: unknown) => reports.push(value));
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(false);
+  expect(clicks).not.toHaveBeenCalled();
+  expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failedPhase: 'open', failure: 'changed' });
+});
+
 it('refuses click when previously absent native effort appears after Enter without a portal', async () => {
   vi.useFakeTimers();
   const f = fixture(), trigger = page.window.document.querySelector('button')!;
@@ -1243,4 +1419,49 @@ it('never clicks an owned control if Enter changed account-selected Fiber state 
   const result = f.api.selectModelSettings('future-model', 'ultra', () => true, (value: unknown) => reports.push(value));
   await vi.runAllTimersAsync(); expect(await result).toBe(false); expect(clicked).not.toHaveBeenCalled();
   expect(modelSelectionDiagnostic.parse(reports.at(-1))).toMatchObject({ outcome: 'failed', failedPhase: 'open', failure: 'changed' });
+});
+
+// A new/temporary ChatGPT composer can be interactive several seconds before its
+// account-owned picker portal is mounted. Reproduction needs no browser profile/port.
+it.each(['new', 'temporary'] as const)('waits for late model picker on a %s draft before the first send', async kind => {
+  vi.useFakeTimers();
+  const f = fixture('', 0, 'keydown', kind), doc = page.window.document, win = page.window;
+  const trigger = doc.querySelector<HTMLButtonElement>('form button')!;
+  let queued = false;
+  trigger.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || queued) return;
+    queued = true;
+    event.stopImmediatePropagation();
+    win.setTimeout(() => {
+      doc.querySelector('main')!.setAttribute('data-picker-hydration', 'ready');
+      f.renderPicker();
+    }, 4900);
+  }, true);
+  const result = f.api.selectModelSettings('future-model', 'ultra');
+  await vi.runAllTimersAsync();
+  expect(await result).toBe(true);
+  expect(queued).toBe(true);
+  expect(doc.querySelector('main')?.getAttribute('data-picker-hydration')).toBe('ready');
+  expect(f.state.currentSelection).toMatchObject({ modelSlug: 'future-model', thinkingEffort: 'ultra' });
+});
+
+it('confirms current model and reasoning without opening a late picker on a temporary draft', async () => {
+  const f = fixture('', 0, 'keydown', 'temporary');
+  const trigger = page.window.document.querySelector<HTMLButtonElement>('form button')!;
+  const opened = vi.fn();
+  trigger.addEventListener('keydown', event => { if (event.key === 'Enter') opened(); });
+  expect(await f.api.selectModelSettings('gpt-5-6-thinking', 'high')).toBe(true);
+  expect(opened).not.toHaveBeenCalled();
+});
+
+it('keeps the model-unconfirmed failure translated in each of the 12 extension catalogs', () => {
+  const languages = ['de','es','fr','ja','ko','pt_BR','pt_PT','ru','tr','vi','zh_CN','zh_TW'];
+  const fallback = 'Requested model or reasoning could not be confirmed';
+  for (const lang of languages) {
+    const catalog = JSON.parse(readFileSync(new URL(`../extension/_locales/${lang}/messages.json`, import.meta.url), 'utf8'));
+    const message = catalog.content_delivery_model_unconfirmed?.message as string | undefined;
+    expect(message, lang).toBeTruthy();
+    expect(message, lang).not.toBe(fallback);
+    expect(message, lang).not.toMatch(/\(the picker did not open/i);
+  }
 });

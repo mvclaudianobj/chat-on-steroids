@@ -8,5 +8,5 @@ exports.createProfile = root => {
 
 exports.removeProfile = profile => {
   try { rmSync(profile, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 }); }
-  catch (error) { console.warn('Could not remove temporary terminal check profile:', error.message); }
+  catch (error) { console.warn('Could not remove temporary UI check profile:', error.message); }
 };

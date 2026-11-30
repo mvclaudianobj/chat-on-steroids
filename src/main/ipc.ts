@@ -7,6 +7,7 @@ import { requestNativeMarksLlmConsent } from './marksllm-consent.js';
 import { localLlmDownloadableModel } from '../shared/local-llm.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
+import { appBrand } from './app-brand.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
@@ -41,6 +42,7 @@ import { queueWorkerArchives, workerArchiveFinishDelayMs, readyForWake } from '.
 import { registerDictationIpc } from './dictation.js';
 import { enableComputerControl, currentComputerControl, stopComputerControl, stopAllComputerControl, desktopConnectorUsedInChat, issueComputerControlCommandTicket, consumeComputerControlCommandTicket, type ComputerControlMode } from './computer/control-session.js';
 import { linuxMonitors } from './computer/linux-native.js';
+import { configureNetworkVnc, connectNetworkVpn, disconnectNetworkVpn, networkVncStatus, startNetworkVnc, stopNetworkVnc, startNetworkVncBulk, takeoverLegacyNetworkVnc, readNetworkVncLog } from './network-vnc.js';
 import { linuxGnomePortalCompatible, linuxScreenCaptureAvailable, linuxSession } from './computer/linux-availability.js';
 import { resolveLinuxMonitorIds, type LinuxMonitorState } from '../shared/linux-monitors.js';
 import { registerRemoteHostsIpc } from './remote/hosts-ipc.js';
@@ -464,7 +466,11 @@ const settingsPatch = z.object({
     endSleepingWorkerProcesses: z.boolean().optional(),
     archiveWorkerChats: z.boolean().optional()
   }),
-  mcp: z.object({ instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS), persistentUrls: z.boolean().optional() }).strict().optional(),
+  mcp: z.object({
+    instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS),
+    persistentUrls: z.boolean().optional(),
+    suppressUnattributedNotices: z.boolean().optional()
+  }).strict().optional(),
   controlApi: z.object({ enabled: z.boolean(), bind: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('loopback') }).strict(),
     z.object({ kind: z.literal('overlay'), interfaceName: z.string().regex(/^(?:wg_zt(?:\d+)?|tailscale.*)$/), address: z.string().refine(isIPv4, 'Expected an IPv4 address') }).strict()
@@ -590,8 +596,13 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
     ...(wanted.connectorSuffix === undefined ? {} : {
       connectorSuffix: pick(current.connectorSuffix ?? '', base.connectorSuffix ?? '', wanted.connectorSuffix)
     }),
-    mcp: wanted.mcp ? { instructions: pick(current.mcp.instructions, base.mcp?.instructions ?? '', wanted.mcp.instructions),
-      persistentUrls: pick(current.mcp.persistentUrls === true, base.mcp?.persistentUrls === true, wanted.mcp.persistentUrls ?? current.mcp.persistentUrls === true) } : current.mcp,
+    mcp: wanted.mcp ? {
+      instructions: pick(current.mcp.instructions, base.mcp?.instructions ?? '', wanted.mcp.instructions),
+      persistentUrls: pick(current.mcp.persistentUrls === true, base.mcp?.persistentUrls === true, wanted.mcp.persistentUrls ?? current.mcp.persistentUrls === true),
+      suppressUnattributedNotices: wanted.mcp.suppressUnattributedNotices === undefined
+        ? current.mcp.suppressUnattributedNotices === true
+        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices)
+    } : current.mcp,
     controlApi,
     projects,
     capabilities,
@@ -833,6 +844,7 @@ function resolvedBinary(config: Config): string | null {
 async function buildState(): Promise<AppState> {
   const config = getConfig();
   return {
+    displayName: appBrand.displayName,
     config,
     controlApiRuntime: controlApiRuntime(config.controlApi.enabled, config.controlApi.bind ?? { kind: 'loopback' }),
     closedTabCounts: automaticClosedTabCounts(),
@@ -1045,6 +1057,63 @@ export function personsMessage(entry: InputEntry): boolean {
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void,
   isQuitting: () => boolean = () => false): void {
   registerSlotRuntimeIpc(getWindow, isQuitting);
+  handle('networkVnc:status', async (_payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    return networkVncStatus();
+  });
+  handle('networkVnc:settings', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const patch = z.object({ enabled: z.boolean().optional(), startWithApp: z.boolean().optional(),
+      basePorts: z.object({ wireguard: z.number().int().min(5900).max(5997).optional(), tailscale: z.number().int().min(5900).max(5997).optional(), zerotier: z.number().int().min(5900).max(5997).optional() }).strict().optional(),
+      scales: z.object({ wireguard: z.number().min(0.25).max(1).optional(), tailscale: z.number().min(0.25).max(1).optional(), zerotier: z.number().min(0.25).max(1).optional() }).strict().optional() }).strict().parse(payload);
+    return configureNetworkVnc(patch);
+  });
+  handle('networkVnc:connect', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.discriminatedUnion('provider', [
+      z.object({ provider: z.literal('wireguard'), interfaceName: z.string().regex(/^wg[A-Za-z0-9_=+.-]{0,13}$/) }).strict(),
+      z.object({ provider: z.literal('zerotier'), networkId: z.string().regex(/^[a-f0-9]{16}$/i) }).strict(),
+      z.object({ provider: z.literal('tailscale') }).strict()
+    ]).parse(payload);
+    await connectNetworkVpn(request); return networkVncStatus();
+  });
+  handle('networkVnc:disconnect', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.discriminatedUnion('provider', [
+      z.object({ provider: z.literal('wireguard'), interfaceName: z.string().regex(/^wg[A-Za-z0-9_=+.-]{0,13}$/) }).strict(),
+      z.object({ provider: z.literal('zerotier'), networkId: z.string().regex(/^[a-f0-9]{16}$/i) }).strict(),
+      z.object({ provider: z.literal('tailscale') }).strict()
+    ]).parse(payload);
+    await disconnectNetworkVpn(request); return networkVncStatus();
+  });
+  handle('networkVnc:start', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ interfaceName: z.string().regex(/^[A-Za-z0-9_=+.-]{1,15}$/),
+      address: z.string().regex(/^(?:\d{1,3}\.){3}\d{1,3}$/), monitorId: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+      port: z.number().int().min(5900).max(5999), provider: z.enum(['wireguard','zerotier','tailscale']).optional() }).strict().parse(payload);
+    return startNetworkVnc(request);
+  });
+  handle('networkVnc:startBulk', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ scope: z.enum(['all','network']), provider: z.enum(['wireguard','zerotier','tailscale']).optional() }).strict().parse(payload);
+    if (request.scope === 'network' && !request.provider) throw new Error('Network is required');
+    return startNetworkVncBulk(request as import('../shared/network-vnc.js').NetworkVncBulkStartRequest);
+  });
+  handle('networkVnc:takeover', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ port: z.number().int().min(5900).max(5999), pid: z.number().int().min(2), confirm: z.literal(true) }).strict().parse(payload);
+    return takeoverLegacyNetworkVnc(request);
+  });
+  handle('networkVnc:log', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ port: z.number().int().min(5900).max(5999) }).strict().parse(payload);
+    return readNetworkVncLog(request.port);
+  });
+  handle('networkVnc:stop', async (payload, event) => {
+    if (!ownerFrame(event)) throw new Error('Window not authorized');
+    const request = z.object({ port: z.number().int().min(5900).max(5999).optional() }).strict().parse(payload ?? {});
+    await stopNetworkVnc(request.port); return networkVncStatus();
+  });
   // Pure read-only preflight. Unlike the other module actions, this channel has
   // no install/start path; only the authenticated app main frame may query it.
   const approvalBatchCandidates = async (originSessionId?:string, everything=false):Promise<BatchCandidate[]> => {
@@ -4013,7 +4082,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const before = found ? { ...found, conversationId: expectedConversationId ?? found.conversationId }
       : expectedConversationId ? { conversationId: expectedConversationId, automation: 'off' as const } : null;
     try {
-      return await stopSessionTurn(id, expectedTurnId);
+      return await stopSessionTurn(id, expectedTurnId, expectedConversationId ? { expectedConversationId } : {});
     } catch (error) {
       if (!(error instanceof Error) || error.message !== 'active_turn_changed') throw error;
       // The answer Stop showed for is no longer running: the app's own work still stops (Haz on #1883),

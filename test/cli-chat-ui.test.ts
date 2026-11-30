@@ -168,6 +168,7 @@ it('opens one New chat menu whose ChatGPT item keeps the app\'s own new chat', a
   const chatgpt = vi.fn();
   dom.window.document.getElementById('newChat')!.addEventListener('click', chatgpt);
   createCliModulesUi(statusOf(true), { showTab: () => undefined, openChatView: () => undefined, workspace: () => null });
+  expect(dom.window.document.getElementById('newTemporaryChat')).toBeNull();
   await vi.waitFor(() => expect(dom.window.document.getElementById('newChat')?.getAttribute('aria-haspopup')).toBe('menu'));
   dom.window.document.getElementById('newChat')!.click();
   expect(chatgpt).not.toHaveBeenCalled();

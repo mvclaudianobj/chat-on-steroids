@@ -1,0 +1,46 @@
+.network-vnc-content { display: grid; align-content: start; gap: 28px; min-width: 0; }
+.network-vnc-content > .settings-page-head { margin-bottom: 0; }
+.network-vnc-network-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.network-vnc-network { display: grid; align-content: start; gap: 14px; padding: 16px; min-width: 0; }
+.network-vnc-network > header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; }
+.network-vnc-network h3 { margin: 0; color: var(--ink); font-size: calc(16px * var(--text-scale, 1)); line-height: 1.35; }
+.network-vnc-network header p { margin: 4px 0 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5; }
+.network-vnc-state { flex: 0 0 auto; padding: 3px 8px; border: 1px solid var(--line); border-radius: var(--pill); color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); }
+.network-vnc-network dl { display: grid; gap: 8px; margin: 0; min-width: 0; }
+.network-vnc-network dl > div { display: grid; grid-template-columns: minmax(5.5rem, .65fr) minmax(0, 1fr); gap: 8px; min-width: 0; }
+.network-vnc-network dt { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.network-vnc-network dd { margin: 0; min-width: 0; color: var(--ink); font-size: calc(12px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.network-vnc-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; }
+.network-vnc-actions .btn { max-width: 100%; white-space: normal; }
+.network-vnc-actions label { flex: 1 1 100%; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.network-vnc-actions input { flex: 1 1 12rem; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.network-vnc-note { margin: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.55; overflow-wrap: anywhere; }
+.network-vnc-vnc { display: grid; gap: 12px; padding: 16px 20px; min-width: 0; }
+.network-vnc-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; align-items: center; min-width: 0; }
+.network-vnc-fields > label { min-width: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); }
+.network-vnc-fields > :is(input, select) { width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.network-vnc-ports { display: grid; gap: 8px; padding: 12px 16px; min-width: 0; }
+.network-vnc-ports > p { margin: 0; color: var(--soft); }
+.network-vnc-log { display: grid; gap: 8px; padding: 12px 16px; min-width: 0; }
+.network-vnc-log code { overflow-wrap: anywhere; color: var(--soft); }
+.network-vnc-log pre { max-height: 240px; overflow: auto; margin: 0; padding: 10px; border-radius: var(--r-sm); background: var(--sunk); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; font-size: calc(11px * var(--text-scale, 1)); line-height: var(--line-spacing, 1.5); }
+@media (max-width: 1100px) { .network-vnc-network-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 900px) { .network-vnc-fields { grid-template-columns: minmax(0, 1fr); } .network-vnc-vnc { padding: 14px 16px; } }
+.network-vnc-bulk { justify-content: flex-start; }
+.network-vnc-matrix-wrap { min-width: 0; overflow: hidden; }
+.network-vnc-matrix-scroll { width: 100%; overflow-x: auto; }
+.network-vnc-matrix { width: 100%; min-width: 760px; border-collapse: collapse; table-layout: fixed; }
+.network-vnc-matrix th, .network-vnc-matrix td { padding: 12px; border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+.network-vnc-matrix thead th { color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); font-weight: 600; }
+.network-vnc-matrix tbody th { width: 190px; font-size: calc(13px * var(--text-scale, 1)); }
+.network-vnc-matrix tbody tr:last-child > * { border-bottom: 0; }
+.network-vnc-row-meta { display: grid; gap: 4px; color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); font-weight: 400; }
+.network-vnc-cell { display: grid; gap: 8px; min-width: 0; }
+.network-vnc-cell-head { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.network-vnc-cell-state { color: var(--soft); font-size: calc(11px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.network-vnc-cell-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.network-vnc-cell-actions .btn { white-space: normal; }
+.network-vnc-legacy { padding: 12px 16px; }
+.network-vnc-legacy p { margin: 0; color: var(--soft); }
+.network-vnc-defaults { max-width: 720px; }
+.network-vnc-matrix input[type=checkbox] { flex: 0 0 auto; }

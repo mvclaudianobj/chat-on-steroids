@@ -2072,6 +2072,62 @@ describe('browser decision lifetime', () => {
     await rejection;
     expect((await listInputs())[0]?.state).toBe('failed');
   });
+  it('requeues an exact new-chat input once only before any Send authorization', async () => {
+    const opening = await enqueueInput(input({ sessionId: null }));
+    expect(opening).toMatchObject({ opening: true, conversationId: null });
+    const first = await claimBrowserInput(opening.id, 'new-document', null, true);
+    expect(first).toMatchObject({ id: opening.id, requiresAuthorization: true });
+    const error = 'Requested model or reasoning could not be confirmed';
+    expect(await failBrowserInput(opening.id, 'new-document', error, 'model-unconfirmed')).toBe(true);
+    const replay = (await listInputs()).find(row => row.id === opening.id)!;
+    expect(replay).toMatchObject({ state: 'queued', owner: null, modelUnconfirmedRetries: 1 });
+    expect(replay.sendAuthorizedAt).toBeUndefined();
+    expect(replay.deliveredAt).toBeUndefined();
+    expect(replay.messageId).toBeUndefined();
+    expect(await claimBrowserInput(opening.id, 'premature', null, true)).toBeNull();
+    now += 1200;
+    expect(await claimBrowserInput(opening.id, 'second-document', null, true)).toMatchObject({ id: opening.id, modelUnconfirmedRetries: 1 });
+    expect(await failBrowserInput(opening.id, 'new-document', error, 'model-unconfirmed')).toBe(false);
+    expect(await failBrowserInput(opening.id, 'second-document', error, 'model-unconfirmed')).toBe(true);
+    expect((await listInputs()).find(row => row.id === opening.id)).toMatchObject({ state: 'failed', modelUnconfirmedRetries: 1 });
+    expect(await claimBrowserInput(opening.id, 'third-document', null, true)).toBeNull();
+  });
+
+  it('never requeues after Send authorization or for an existing-chat model error', async () => {
+    const error = 'Requested model or reasoning could not be confirmed';
+    const existing = await enqueueInput(input());
+    await claimBrowserInput(existing.id, 'existing', binding.conversationId, true);
+    expect(await failBrowserInput(existing.id, 'existing', error, 'model-unconfirmed')).toBe(true);
+    expect((await listInputs()).find(row => row.id === existing.id)?.state).toBe('failed');
+    const opening = await enqueueInput(input({ sessionId: null }));
+    await claimBrowserInput(opening.id, 'authorized-document', null, true);
+    const rows = await listInputs();
+    await writeDurableNow('session-input', rows.map(row => row.id === opening.id ? { ...row, sendAuthorizedAt: now } : row));
+    resetInputForTests();
+    expect(await failBrowserInput(opening.id, 'authorized-document', error, 'model-unconfirmed')).toBe(true);
+    const after = (await listInputs()).find(row => row.id === opening.id)!;
+    expect(after.state).toBe('failed');
+    expect(after.modelUnconfirmedRetries).toBeUndefined();
+    expect(deliveryProof(after)).toBe('unconfirmed');
+  });
+
+  it('keeps a temporary planner waiter pending until its single outbox retry fails', async () => {
+    const controller = new AbortController();
+    const answer = requestBrowserDecision('Plan a safe action', controller.signal, { lifetime: 'temporary-planner' });
+    await vi.waitFor(async () => expect((await listInputs()).length).toBe(1));
+    const row = (await listInputs())[0]!;
+    await claimBrowserInput(row.id, 'temporary-one', null, true);
+    const error = 'Requested model or reasoning could not be confirmed';
+    expect(await failBrowserInput(row.id, 'temporary-one', error, 'model-unconfirmed')).toBe(true);
+    expect((await listInputs())[0]).toMatchObject({ state: 'queued', modelUnconfirmedRetries: 1 });
+    now += 1200;
+    expect(await claimBrowserInput(row.id, 'temporary-two', null, true)).toMatchObject({ id: row.id });
+    const rejected = expect(answer).rejects.toThrow('goal_helper_model_unconfirmed: ' + error);
+    expect(await failBrowserInput(row.id, 'temporary-two', error, 'model-unconfirmed')).toBe(true);
+    await rejected;
+    expect((await listInputs())[0]?.state).toBe('failed');
+  });
+
   // 2026-11-01: only the picker failed; nothing was typed, so Goal may ask again.
   it('rejects a helper whose model the page could not confirm with its own retryable code', async () => {
     const controller = new AbortController();

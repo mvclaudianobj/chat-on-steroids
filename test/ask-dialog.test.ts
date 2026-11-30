@@ -22,12 +22,14 @@ afterEach(() => { Object.assign(globalThis, previous); dom.window.close(); });
 
 it('uses the in-app modal, focuses Cancel safely, and returns true only after OK', async () => {
   const result = askConfirm('Confirm', 'First line\nSecond line');
-  const dialog = dom.window.document.querySelector<HTMLDialogElement>('dialog.plugin-dialog')!;
+  const dialog = dom.window.document.querySelector<HTMLDialogElement>('dialog.app-dialog')!;
   expect(dialog.open).toBe(true);
+  expect(dialog.getAttribute('aria-labelledby')).toBe(dialog.querySelector('.app-dialog-head h2')?.id);
+  expect(dialog.querySelector('.app-dialog-close')?.getAttribute('aria-label')).toBe('Close');
   expect(dialog.querySelector('p')?.textContent).toBe('First line\nSecond line');
   expect(dialog.querySelector('p')?.style.whiteSpace).toBe('pre-wrap');
-  expect(dom.window.document.activeElement).toBe(dialog.querySelectorAll('button')[0]);
-  expect(dialog.querySelectorAll('button')[1]?.textContent).toBe('OK');
+  expect(dom.window.document.activeElement).toBe(dialog.querySelector('.app-dialog-actions button'));
+  expect([...dialog.querySelectorAll('.app-dialog-actions button')].map(button => button.textContent)).toEqual(['Cancel', 'OK']);
   expect(await chooseInAppConfirm(dom, true)).toContain('Second line');
   expect(await result).toBe(true);
 });
@@ -43,6 +45,13 @@ it('Cancel and Esc both decline without leaving a modal behind', async () => {
   dialog.close();
   expect(await escaped).toBe(false);
   expect(dom.window.document.querySelector('dialog')).toBeNull();
+});
+
+it('the shared header close button dismisses a confirmation as a cancellation', async () => {
+  const result = askConfirm('Confirm', 'Close operation');
+  dom.window.document.querySelector<HTMLButtonElement>('.app-dialog-close')!.click();
+  expect(await result).toBe(false);
+  expect(dom.window.document.querySelector('dialog.app-dialog')).toBeNull();
 });
 
 it('opens a password form immediately after confirming; typing and an empty optional password both work', async () => {
@@ -81,7 +90,7 @@ it('conceals an exposed password on close and Cancel never returns the secret', 
   input.value = 'synthetic-secret';
   dialog.querySelector<HTMLButtonElement>('.plugin-password-eye')!.click();
   expect(input.type).toBe('text');
-  dialog.querySelector<HTMLButtonElement>('button.btn')!.click();
+  dialog.querySelector<HTMLButtonElement>('.app-dialog-actions button.btn')!.click();
   expect(input.type).toBe('password');
   expect(await result).toBeNull();
 });

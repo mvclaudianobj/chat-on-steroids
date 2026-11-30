@@ -14,12 +14,13 @@ export function installInAppDialog(dom: JSDOM): void {
 
 export async function chooseInAppConfirm(dom: JSDOM, accepted: boolean): Promise<string> {
   const dialog = await vi.waitFor(() => {
-    const found = [...dom.window.document.querySelectorAll<HTMLDialogElement>('dialog.plugin-dialog')].find(node => node.querySelectorAll('button').length === 2);
+    const found = [...dom.window.document.querySelectorAll<HTMLDialogElement>('dialog.app-dialog')]
+      .find(node => node.querySelectorAll('.app-dialog-actions button').length === 2);
     expect(found).not.toBeNull();
     return found!;
   });
   const message = dialog.querySelector('p')?.textContent ?? '';
-  const buttons = dialog.querySelectorAll<HTMLButtonElement>('button');
+  const buttons = dialog.querySelectorAll<HTMLButtonElement>('.app-dialog-actions button');
   expect(buttons).toHaveLength(2);
   buttons[accepted ? 1 : 0]!.click();
   await vi.waitFor(() => expect(dialog.isConnected).toBe(false));
@@ -33,6 +34,9 @@ export function autoAnswerInAppDialog(dom: JSDOM): void {
   dom.window.HTMLDialogElement.prototype.showModal = function () {
     base.call(this);
     const accepted = dom.window.confirm(this.querySelector('p')?.textContent ?? '');
-    queueMicrotask(() => this.querySelectorAll<HTMLButtonElement>('button')[accepted ? 1 : 0]?.click());
+    const buttons = this.querySelectorAll<HTMLButtonElement>('.app-dialog-actions button').length
+      ? this.querySelectorAll<HTMLButtonElement>('.app-dialog-actions button')
+      : this.querySelectorAll<HTMLButtonElement>('button');
+    queueMicrotask(() => buttons[accepted ? 1 : 0]?.click());
   };
 }

@@ -64,6 +64,37 @@ describe('Jarvis sentence splitting for streamed answers', () => {
 });
 
 describe('Jarvis speech queue', () => {
+  it('pauses the current segment without cancelling synthesis and resumes queued sentences in order', async () => {
+    const played: string[] = [];
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const pause = vi.fn(); const resume = vi.fn(); const drained = vi.fn();
+    const queue = new JarvisSpeechQueue<string>({
+      synthesize: async text => text,
+      play: async text => { played.push(text); const gate = deferred(); gates.set(text, gate); await gate.promise; },
+      pause, resume
+    }, { drained });
+    queue.enqueue(['First.', 'Second.', 'Third.'], 'turn');
+    await vi.waitFor(() => expect(played).toEqual(['First.']));
+    queue.pause(); expect(queue.paused).toBe(true); expect(pause).toHaveBeenCalledOnce();
+    gates.get('First.')!.resolve(); await tick();
+    expect(played).toEqual(['First.']); expect(drained).not.toHaveBeenCalled();
+    queue.resume(); expect(queue.paused).toBe(false); expect(resume).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.']));
+    gates.get('Second.')!.resolve(); await tick();
+    await vi.waitFor(() => expect(played).toEqual(['First.', 'Second.', 'Third.']));
+    gates.get('Third.')!.resolve();
+    await vi.waitFor(() => expect(drained).toHaveBeenCalledOnce());
+  });
+
+  it('stop revokes a paused generation and cannot resume stale playback', async () => {
+    const played: string[] = []; const gate = deferred();
+    const queue = new JarvisSpeechQueue<string>({ synthesize: async text => text,
+      play: async text => { played.push(text); await gate.promise; } });
+    queue.enqueue(['Old.']); await vi.waitFor(() => expect(played).toEqual(['Old.']));
+    queue.pause(); queue.stop(); queue.resume(); gate.resolve(); await tick();
+    expect(played).toEqual(['Old.']); expect(queue.paused).toBe(false);
+  });
+
   it('revokes a pending generation and cannot play stale synthesis after stop', async () => {
     const late = deferred();
     const played: string[] = [];

@@ -3,10 +3,10 @@ import type { SessionEvent } from '../src/shared/session.js';
 
 // Chat Marks live test: `/remember` memorizes the chat it is called in. Main resolves that chat,
 // says whether its model has memory tools, and saves with the chat's provenance and project scope.
-const electron = vi.hoisted(() => ({ handlers: new Map<string, (event: unknown, input: unknown) => Promise<unknown>>() }));
+const electron = vi.hoisted(() => ({ handlers: new Map<string, (event: unknown, input: unknown) => Promise<unknown>>(), showMessageBox: vi.fn(async () => ({ response: 0 })) }));
 vi.mock('electron', () => ({
   BrowserWindow: class {},
-  dialog: { showSaveDialog: vi.fn() },
+  dialog: { showSaveDialog: vi.fn(), showMessageBox: electron.showMessageBox },
   ipcMain: { handle: (channel: string, handler: (event: unknown, input: unknown) => Promise<unknown>) => { electron.handlers.set(channel, handler); } }
 }));
 const store = vi.hoisted(() => ({ getSession: vi.fn(), readEvents: vi.fn(), readOverflowText: vi.fn() }));
@@ -15,6 +15,24 @@ const ledger = vi.hoisted(() => ({ storedChatRecord: vi.fn() }));
 vi.mock('../src/main/agent-engine/ledger.js', () => ledger);
 const settings = vi.hoisted(() => ({ value: { chatgptTools: false, apiChatTools: false, enginesEnabled: false, askBeforeSaving: true } }));
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => settings.value, setBrainSettings: vi.fn() }));
+const hookRuntime = vi.hoisted(() => ({
+  status: vi.fn(async () => ({ state: 'healthy', enabled: true, cliHooks: { claude: 'not-connected', codex: 'not-connected', opencode: 'unsupported' }, searchAvailable: true })),
+  plan: vi.fn(async () => ({ targets: [{ id: 'claude-settings', cli: 'claude', file: '/tmp/fake-home/.claude/settings.json', format: 'json', status: 'missing', change: 'Add Claude lifecycle hooks.' }], unsupported: [] })),
+  apply: vi.fn(async () => ({ applied: ['claude-settings'], skipped: [] })),
+  undo: vi.fn(async () => ({ restored: ['claude-settings'], skipped: [] }))
+}));
+const claudeMemImport = vi.hoisted(() => ({ status: vi.fn(async () => ({ state: 'running', done: 4, total: 9, archivedDone: 2, archivedTotal: 5,
+  historySessions: 1, excludedSessions: 1, imported: 7, skipped: 2 })), batch: vi.fn(), cancel: vi.fn() }));
+vi.mock('../src/main/brain/claude-mem-import.js', () => ({
+  claudeMemImportStatus: claudeMemImport.status, runClaudeMemImportBatch: claudeMemImport.batch, cancelClaudeMemImport: claudeMemImport.cancel
+}));
+vi.mock('../src/main/brain/claude-mem-runtime.js', () => ({
+  claudeMemRuntimeStatus: hookRuntime.status,
+  claudeMemCliHooksPlan: hookRuntime.plan,
+  applyClaudeMemCliHooks: hookRuntime.apply,
+  undoClaudeMemCliHooks: hookRuntime.undo,
+  validateSelectedCliHooks: (selected: string[]) => { if (selected.includes('opencode')) throw new Error('OpenCode unsupported'); }
+}));
 vi.mock('../src/main/brain/agent-identity.js', () => ({ brainAgentForChat: async () => null, brainAgentKind: () => 'decision' }));
 const brain = vi.hoisted(() => ({ saved: [] as unknown[] }));
 vi.mock('../src/main/brain/store.js', () => ({
@@ -47,6 +65,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   brain.saved.length = 0;
   settings.value = { chatgptTools: false, apiChatTools: false, enginesEnabled: false, askBeforeSaving: true };
+  electron.showMessageBox.mockReset().mockResolvedValue({ response: 0 });
+  hookRuntime.status.mockClear(); hookRuntime.plan.mockClear(); hookRuntime.apply.mockClear(); hookRuntime.undo.mockClear();
   store.getSession.mockImplementation(async (id: string) => sessions[id] ?? null);
   ledger.storedChatRecord.mockImplementation(async (id: string) => engines[id] ? { engine: engines[id] } : id === 'api' ? {} : undefined);
   setBrainChatDeps({ canWrite: async () => true, chatgptRefresh: async () => 'current', platform: 'linux' });
@@ -82,6 +102,14 @@ describe('the chat /remember is called in', () => {
 });
 
 describe('Brain IPC for /remember', () => {
+  it('passes the archived import progress fields through the status IPC unchanged', async () => {
+    await expect(call('claudeMem.status', {})).resolves.toEqual({ ok: true, data: {
+      state: 'running', done: 4, total: 9, archivedDone: 2, archivedTotal: 5,
+      historySessions: 1, excludedSessions: 1, imported: 7, skipped: 2
+    } });
+    expect(claudeMemImport.status).toHaveBeenCalledOnce();
+  });
+
   it('answers chat.tools for the chat the renderer names', async () => {
     await expect(call('chat.tools', { sessionId: 'native' })).resolves.toEqual({ ok: true, data: { available: false, kind: 'chatgpt', engine: 'chatgpt', reason: 'chatgpt-off' } });
     await expect(call('chat.tools', { sessionId: 'missing' })).resolves.toMatchObject({ ok: false });
@@ -115,5 +143,30 @@ describe('Brain IPC for /remember', () => {
   it('keeps memories.save a plain user save', async () => {
     await expect(call('memories.save', { content: 'Prefiro respostas curtas' })).resolves.toMatchObject({ ok: true });
     expect(brain.saved).toEqual([expect.objectContaining({ content: 'Prefiro respostas curtas', scope: 'global', provenance: { source: 'user' } })]);
+  });
+});
+
+describe('Brain IPC for reversible CLI hooks', () => {
+  it('shows selected files and changes in one main-process confirmation before applying', async () => {
+    const cancelled = await call('claudeMem.hooks.apply', { selected: ['claude'] });
+    expect(cancelled).toMatchObject({ ok: true, data: { cancelled: true } });
+    expect(electron.showMessageBox).toHaveBeenCalledWith(window, expect.objectContaining({
+      detail: expect.stringContaining('/tmp/fake-home/.claude/settings.json')
+    }));
+    expect(hookRuntime.apply).not.toHaveBeenCalled();
+    electron.showMessageBox.mockResolvedValueOnce({ response: 1 });
+    await expect(call('claudeMem.hooks.apply', { selected: ['claude'] })).resolves.toMatchObject({ ok: true, data: { applied: ['claude-settings'] } });
+    expect(hookRuntime.apply).toHaveBeenCalledWith(['claude']);
+  });
+
+  it('keeps undo behind explicit confirmation and rejects unsupported OpenCode before showing a dialog', async () => {
+    await expect(call('claudeMem.hooks.undo', {})).resolves.toMatchObject({ ok: true, data: { cancelled: true } });
+    expect(hookRuntime.undo).not.toHaveBeenCalled();
+    electron.showMessageBox.mockResolvedValueOnce({ response: 1 });
+    await expect(call('claudeMem.hooks.undo', {})).resolves.toMatchObject({ ok: true, data: { restored: ['claude-settings'] } });
+    expect(hookRuntime.undo).toHaveBeenCalledOnce();
+    const priorDialogs = electron.showMessageBox.mock.calls.length;
+    await expect(call('claudeMem.hooks.apply', { selected: ['opencode'] })).resolves.toMatchObject({ ok: false, error: expect.stringContaining('unsupported') });
+    expect(electron.showMessageBox).toHaveBeenCalledTimes(priorDialogs);
   });
 });

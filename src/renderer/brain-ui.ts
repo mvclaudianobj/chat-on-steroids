@@ -9,7 +9,7 @@ import { toast } from './dom.js';
 type Reply = { ok: true; data: unknown } | { ok: false; error: string };
 type AutoHealthCode = 'saved' | 'deduplicated' | 'no-source' | 'no-fact' | 'limit-or-repeat' |
   'approval-denied' | 'revoked' | 'unknown-engine' | 'failed';
-type BrainStatus = { available: boolean; count: number; bytes: number; chatgptRefresh?: string | null;
+type BrainStatus = { available: boolean; count: number; bytes: number; claudeMemSavedPending?: number | null; chatgptRefresh?: string | null;
   autoCaptureHealth?: { at: number; code: AutoHealthCode } | null };
 const brain = (api: AppApi, action: string, payload?: unknown): Promise<Reply> => api.brain(action, payload) as Promise<Reply>;
 async function request<T>(api: AppApi, action: string, payload?: unknown): Promise<T> {
@@ -158,7 +158,7 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
         request<BrainProviderStatus[]>(api, 'sources')
       ]);
       element('brainStatus').textContent = status.available ? t('Local memory available') : t('Local memory unavailable');
-      element('brainCount').textContent = `${t('Memories')}: ${status.count}`;
+      element('brainCount').textContent = `${t('Memories')}: ${status.count}${status.claudeMemSavedPending ? ` · ${t('Pending in claude-mem: {0}', [String(status.claudeMemSavedPending)])}` : ''}`;
       element('brainSize').textContent = `${t('Storage')}: ${Math.round(status.bytes / 1024)} KiB`;
       paintAutoHealth(status.autoCaptureHealth);
       paintSources(sources);
@@ -310,7 +310,7 @@ export function initBrainUi(api: AppApi): { refresh: () => Promise<void> } {
   return { refresh };
 }
 
-const SOURCE_LABELS: Record<BrainRecallItem['source'], string> = { local: 'Local', aiMemory: 'ai-memory', openviking: 'OpenViking', marksApi: 'Marks API' };
+const SOURCE_LABELS: Record<BrainRecallItem['source'] | 'claudeMem', string> = { local: 'Local', aiMemory: 'ai-memory', openviking: 'OpenViking', marksApi: 'Marks API', claudeMem: 'claude-mem' };
 function providerStateText(status: BrainProviderStatus): string {
   const labels: Record<BrainProviderStatus['state'], string> = { ok: 'OK', disabled: 'Off', stopped: 'Stopped', 'needs-key': 'Needs key', insecure: 'Insecure HTTP refused', unauthorized: 'Credential rejected', error: 'Error' };
   return t(labels[status.state]);
@@ -475,10 +475,13 @@ function providerPanel(api: AppApi, changed: () => void): { paint: (settings: Br
   };
 }
 
-type SavedReply = { synced?: Array<{ source: BrainRecallItem['source']; ok: boolean }> };
+type SavedReply = { synced?: Array<{ source: BrainRecallItem['source'] | 'claudeMem'; ok: boolean; pending?: boolean; error?: string }> };
 function toastSaved(saved: SavedReply | null): void {
   const synced = (saved?.synced ?? []).filter(row => row.ok).map(row => SOURCE_LABELS[row.source]);
-  toast(synced.length ? t('Memory saved and synced to {0}', [synced.join(', ')]) : t('Memory saved'));
+  const claude = saved?.synced?.find(row => row.source === 'claudeMem');
+  toast(claude?.pending ? t('Memory saved; pending in claude-mem')
+    : claude?.error ? t('Memory saved locally; claude-mem needs a chat slot')
+      : synced.length ? t('Memory saved and synced to {0}', [synced.join(', ')]) : t('Memory saved'));
 }
 
 /**

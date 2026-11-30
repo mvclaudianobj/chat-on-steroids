@@ -85,6 +85,7 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
   });
   $('companyClose').addEventListener('click', close);
   function open(heading: string): void {
+    $('companyClose').setAttribute('aria-label', t('Close'));
     title.textContent = t(heading);
     dialog.classList.toggle('company-dialog-settings', heading === 'Company settings');
     content.replaceChildren(); actions.replaceChildren(); dialog.showModal();
@@ -173,7 +174,8 @@ export function initCompanyUi(api: AppApi, openWorkerChat: (sessionId:string)=>v
     aliases.id='companyDisplayAliases';
     aliases.append(el('h3','',t('Employee aliases')),el('p','company-dialog-hint',t('Aliases affect display only. Technical IDs and permissions never change.')));
     for(const [heading,principals] of [['Employee aliases',snapshot.company.seats],['Role aliases',COMPANY_ROLES]] as const){
-      aliases.append(el('h4','',t(heading)));
+      // The section already has an Employee aliases heading; keep only the distinct role heading.
+      if (heading !== 'Employee aliases') aliases.append(el('h4','',t(heading)));
       for(const principal of principals){
         const line=el('div','company-role-row');line.dataset.principal=principal;
         const value=input((snapshot.company.seatAliases[principal]??snapshot.company.roleAliases[principal])??'');value.maxLength=60;

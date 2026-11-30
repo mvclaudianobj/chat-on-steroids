@@ -1319,6 +1319,11 @@
 
   /** Guards the settle watch and the send, so one finished turn produces one message. */
   let goalBusy = false;
+  /**
+   * A finished turn that `noteGoalTurn` had to refuse because the page was busy with another Goal step. Nothing
+   * else looks at that turn again, so it is kept and offered once the page is free (#2283).
+   */
+  let goalOwedTurn = null;
   /** When this tab started trying to type a ready draft, so a held composer eventually gives up. */
   let goalTypingSince = 0;
   /** Terminal Goal card the user dismissed. Keyed to its chat + finished turn across repaints. */
@@ -3873,12 +3878,13 @@
    * of the command the user thinks the row represents. That number is useful forensic data
    * and stays in the session record, but presenting it as a completion badge is misleading.
    * Keep concrete output metrics (line deltas, hit counts, exit failures) and suppress only
-   * the green success-duration shape in the extension. See TODO T-129.
+   * the green success-duration shape in the extension, unless the app marked the summary
+   * `ended`: it recorded that the command finished, so the duration is its own (#2239).
    */
   function displayMetric(summary) {
     const metric = summary && typeof summary.metric === 'string' ? summary.metric.trim() : '';
     if (!metric) return '';
-    if (summary.kind === 'run' && /^✓\s+\d+(?:\.\d+)?(?:ms|s|m)$/.test(metric)) return '';
+    if (summary.kind === 'run' && summary.ended !== true && /^✓\s+\d+(?:\.\d+)?(?:ms|s|m|h|d)(?:\s+\d+(?:ms|s|m|h|d))?$/.test(metric)) return '';
     return metric;
   }
 
@@ -9092,6 +9098,7 @@
           await requestGoalDraft(forTurn, () => alive && conversationId === forId && epoch === forEpoch && goalTurnId === forTurn);
         } finally {
           goalBusy = false;
+          goalIdled();
         }
       }
     } finally {
@@ -11536,6 +11543,9 @@
    * does not change a second later, so nothing retries.
    */
   function noteGoalTurn(ended, outcome, endedTurnId) {
+    // A newer generation that ends without a continuable answer supersedes a kept turn: the conversation has moved
+    // on, exactly as the app treats a different turn (#2283).
+    if (goalOwedTurn && endedTurnId && endedTurnId !== goalOwedTurn.endedTurnId && !GOAL_CONTINUABLE.has(outcome)) goalOwedTurn = null;
     // The accepted helper user receipt and current provider terminal own its result.
     // A renderer lifecycle edge must not create a second, captured-node owner.
     if (desktopDecision && desktopDecision.onTarget()) return;
@@ -11549,7 +11559,13 @@
     // One draft per generation, and this is the near half of that rule; the app holds the
     // other half against a retried request. See /goal/draft.
     if (goalTurnId === endedTurnId) return;
-    if (goalBusy) return;
+    if (goalBusy) {
+      // The previous message of this loop is still being acknowledged, or its watch is still running. A short
+      // answer can end inside that window, and no later edge would bring this turn back (#2283).
+      goalOwedTurn = { ended, outcome, endedTurnId, forId: conversationId, forEpoch: epoch };
+      return;
+    }
+    goalOwedTurn = null;
     goalTurnId = endedTurnId;
     goalRetries = 0;
     setGoalPhase('');
@@ -11559,6 +11575,15 @@
     // change caused by focusing cannot re-enter this turn and request/focus it twice.
     void ask({ type: 'focus_tab', conversationId }).catch(() => undefined);
     void watchGoalTurn(ended, endedTurnId);
+  }
+
+  /** The page stopped being busy with a Goal step: look again at the turn that ended meanwhile, if any. */
+  function goalIdled() {
+    const owed = goalOwedTurn;
+    if (!owed || goalBusy) return;
+    goalOwedTurn = null;
+    if (!alive || conversationId !== owed.forId || epoch !== owed.forEpoch) return;
+    noteGoalTurn(owed.ended, owed.outcome, owed.endedTurnId);
   }
 
   /**
@@ -11657,7 +11682,10 @@
         await stopAutomationGeneration(safe);
       })()
         .catch(() => undefined)
-        .finally(() => { if (epoch === forEpoch && conversationId === target) goalBusy = false; });
+        .finally(() => {
+          if (epoch === forEpoch && conversationId === target) goalBusy = false;
+          goalIdled();
+        });
       return;
     }
     if (goalDraft || (generating && !goalRecoveryReady(pending)) || CLF_DOM.generating()) return;
@@ -11744,6 +11772,7 @@
       goalBusy = false;
       renderControl();
       injectStage();
+      goalIdled();
     }
   }
 
@@ -11793,6 +11822,7 @@
       goalBusy = false;
       renderControl();
       injectStage();
+      goalIdled();
     }
   }
 
@@ -11904,6 +11934,7 @@
       setGoalPhase('');
     } finally {
       if (alive && epoch === forEpoch && conversationId === target) goalBusy = wasBusy;
+      goalIdled();
     }
   }
 
@@ -12068,6 +12099,7 @@
       if (!onDocument()) return;
       if (!sendAttempted && (workResumed || sourceBusy())) await deferGoalDraftForWork(draft);
       goalBusy = false;
+      goalIdled();
       // Only once the draft is spent. This marks when *this draft* first found the composer
       // in use, and the retry path above measures its two-minute patience against it — so
       // clearing it on every pull, as this used to, restarted the window each time and the
@@ -12583,7 +12615,10 @@
     return closed;
   }
 
-  function waitForComposer(timeoutMs = 12_000, stillCurrent = () => true) {
+  // `until` names the time this wait may last until, as a clock time, or null when the command has no deadline. The
+  // app can move it later while the wait runs (a stage report is answered with a later deadline), and the wait then
+  // goes on until the new time instead of ending at the one it started with (#2300).
+  function waitForComposer(timeoutMs = 12_000, stillCurrent = () => true, until = null) {
     if (!stillCurrent()) return Promise.resolve(null);
     const current = CLF_DOM.composer();
     if (current && current.isConnected && CLF_DOM.composerWritable()) return Promise.resolve(current);
@@ -12611,7 +12646,13 @@
           'data-chatgpt-composer', 'data-composer-markdown'
         ]
       });
-      timer = setTimeout(() => finish(null), timeoutMs);
+      let armedUntil = until ? until() : null;
+      const onTimer = () => {
+        const later = until ? until() : null;
+        if (later !== null && armedUntil !== null && later > armedUntil) { armedUntil = later; timer = setTimeout(onTimer, Math.max(1, later - Date.now())); return; }
+        finish(null);
+      };
+      timer = setTimeout(onTimer, timeoutMs);
       // Close the tiny race between the first lookup and installing the observer.
       check();
     });
@@ -12674,7 +12715,7 @@
   }
 
   /** Matches the app's WORKER_REDEEM_MS: past it the app has already failed the command. */
-  const REDEEM_RETRY_WINDOW_MS = 45_000;
+  const REDEEM_RETRY_WINDOW_MS = 120_000;
 
   async function deliverCommand(id, fromUrl = true, reportClaim = () => undefined, attempt = null) {
     // Which conversation, if any, this delivery is entitled to type into.
@@ -12776,7 +12817,7 @@
     // This runs before the first status reply: the command brings this install's Core identity,
     // so the bootstrap mentions this computer's own Core (see applyCoreIdentity).
     if (reply.identity) applyCoreIdentity(reply.identity);
-    const commandExpiresAt = Number.isFinite(boot.expiresAt) ? boot.expiresAt : null;
+    let commandExpiresAt = Number.isFinite(boot.expiresAt) ? boot.expiresAt : null;
     const commandAlive = () => commandExpiresAt === null || Date.now() < commandExpiresAt;
     const commandWaitMs = (fallbackMs, reserveMs = 0) => commandExpiresAt === null
       ? fallbackMs
@@ -12812,8 +12853,13 @@
     // Where this page is, so a command that runs out of time can say where it stopped. Never
     // awaited: a report must not slow or block the bootstrap, and older apps ignore it.
     let modelDiagnostic = null, modelAttempt = 0;
-    const step = (name, modelSelection) => { void ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name,
-      ...(modelSelection ? { modelSelection } : {}) }).catch(() => undefined); };
+    let lastStepReply = Promise.resolve();
+    const step = (name, modelSelection) => { lastStepReply = ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: name,
+      ...(modelSelection ? { modelSelection } : {}) }).then(reply => {
+      // The app moves a worker's deadline when it reports a later stage. Take only a later one, so a
+      // delayed older reply can never shorten what a newer one granted.
+      if (reply && Number.isFinite(reply.expiresAt) && (commandExpiresAt === null || reply.expiresAt > commandExpiresAt)) commandExpiresAt = reply.expiresAt;
+    }).catch(() => undefined); };
     // What this command is for, as the app states it. A revival names the conversation and
     // will not be typed anywhere else; the two chat-opening commands name none, and their
     // precondition is the opposite one — that this page still has no conversation at all.
@@ -12926,7 +12972,8 @@
     if (!(CLF_DOM.composerVisible() && CLF_DOM.composerWritable())) await closeAnnouncements(stillOnTarget);
     // A worker's hidden tab can take longer than 12 s to show the box on a busy machine; it has the
     // rest of its own budget, less what model, insert and Send need (#1086). A resume or wake keeps 12 s.
-    let readyComposer = await waitForComposer(boot.type === 'worker' ? commandWaitMs(12_000, 20_000) : 12_000);
+    let readyComposer = await waitForComposer(boot.type === 'worker' ? commandWaitMs(12_000, 20_000) : 12_000, () => true,
+      boot.type === 'worker' ? () => commandExpiresAt === null ? null : commandExpiresAt - 20_000 : null);
     // One that opened after the page loaded gets the same treatment, once.
     if (!readyComposer && (await closeAnnouncements(stillOnTarget)).length) readyComposer = await waitForComposer(5_000, stillOnTarget);
     // `transient`: this page redeemed the command, loaded the chat and typed nothing, so a wake
@@ -12989,7 +13036,10 @@
     // same route/command fence before inserting authored text. This is deliberately
     // after selection, because the pre-selection composer is no longer authoritative.
     if (boot.model || boot.reasoningEffort) step('composer-after-model');
-    if ((boot.model || boot.reasoningEffort) && !(await waitForComposer(commandWaitMs(12_000, 5_000), stillOnTarget))) {
+    // The app's reply to the stage just reported may carry a later deadline. Give it a moment to land, so the
+    // wait below is sized by the deadline the app now allows and not by the one this page redeemed under.
+    if (boot.model || boot.reasoningEffort) await Promise.race([lastStepReply, new Promise(resolve => setTimeout(resolve, 1_500))]);
+    if ((boot.model || boot.reasoningEffort) && !(await waitForComposer(commandWaitMs(12_000, 5_000), stillOnTarget, () => commandExpiresAt === null ? null : commandExpiresAt - 5_000))) {
       if (await failIfRetargeted()) return;
       return void (await fail(t(
         'content_bootstrap_composer_unavailable',
@@ -14369,10 +14419,11 @@
         // A limit shown meanwhile is the reason, even when its dialog was already closed.
         const limited = CLF_DOM.errors().find(error => error.blocking === true)?.text || CLF_DOM.accessNoticeSince?.(choosing);
         const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
+        if (why) console.warn('Chat Marks edit model-selection diagnostic', { reason: why });
         return fail(limited || t(
           'content_delivery_model_unconfirmed',
           'Requested model or reasoning could not be confirmed'
-        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+        ), limited ? undefined : 'model-unconfirmed');
       }
       editor = await CLF_DOM.openQuestionEdit(replaced, idle);
       if (editor.failure) { const failure = editor.failure; editor = null; return fail(EDIT_FAILURES[failure]()); }
@@ -14688,14 +14739,32 @@
       const limitation = providerLimitation();
       if (limitation) return fail(limitation);
       const choosing = Date.now();
-      if (!intoRunningTurn() && !(await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget))) {
-        // A limit shown meanwhile is the reason, even when its dialog was already closed.
-        const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
-        const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
-        return fail(limited || t(
-          'content_delivery_model_unconfirmed',
-          'Requested model or reasoning could not be confirmed'
-        ) + (why ? ` (${why})` : ''), limited ? undefined : 'model-unconfirmed');
+      if (!intoRunningTurn()) {
+        // Retry this owned delivery's PRE-SEND model confirmation once. We have not
+        // inserted, authorized or clicked Send yet, so an uncertain first picker
+        // result cannot duplicate a message. Never retry a lost owner or a usage limit.
+        let confirmed = false;
+        for (let attempt = 0; attempt < 2 && onTarget(); attempt++) {
+          if (attempt) {
+            await sleep(350);
+            if (!onTarget() || CLF_DOM.generating()) break;
+          }
+          confirmed = await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget);
+          if (confirmed || !onTarget() || providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing)) break;
+          if (attempt === 0) console.warn('Chat Marks first-send model confirmation retry', {
+            reason: CLF_DOM.modelSelectionFailure?.() || 'unreadable', attempt: 1
+          });
+        }
+        if (!confirmed) {
+          // A limit shown meanwhile is the reason, even when its dialog was closed.
+          const limited = providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing);
+          const why = limited ? '' : CLF_DOM.modelSelectionFailure?.();
+          if (why) console.warn('Chat Marks final model-selection diagnostic', { reason: why });
+          return fail(limited || t(
+            'content_delivery_model_unconfirmed',
+            'Requested model or reasoning could not be confirmed'
+          ), limited ? undefined : 'model-unconfirmed');
+        }
       }
       // Native picker closure can precede re-enabling the same editor. Wait before
       // its one insertion; a disabled editing host is not a rejected helper prompt.
@@ -15529,8 +15598,12 @@
         // A desktop Compact hands its pickup ~90 ms after opening the ticket, before this page's
         // feed has carried the job. Declining then reloaded a healthy chat, and the handoff request
         // met a composer that was not ready yet (VM 2026-10-09). Read the feed once, then decide.
+        // A request already in flight may carry the ticket: wait for it (#2245), up to four seconds. That
+        // leaves four of the worker's eight seconds for the one read of the feed that follows, so the
+        // reply is in time. Asking again while the first is open returns at once, and the page would
+        // decide on the state from before that response.
         void (async () => {
-          for (let wait = 0; pulling && wait < 15; wait++) await new Promise(resolve => setTimeout(resolve, 100));
+          for (let wait = 0; pulling && wait < 40; wait++) await new Promise(resolve => setTimeout(resolve, 100));
           await pullActivity();
         })().catch(() => {}).then(() => sendResponse({ accepted: resumePendingCompactionFromRepair(message.conversationId) }));
         return true;

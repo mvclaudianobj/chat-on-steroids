@@ -1,7 +1,7 @@
 import { ui, t, tn } from './i18n.js';
 import type { AppState } from '../shared/types.js';
 import type { SettingsPatch } from '../preload/index.js';
-import type { PluginSnapshot, PluginView, PluginCatalogEntry, PluginSource } from '../shared/plugins.js';
+import type { PluginSnapshot, PluginView, PluginCatalogEntry, PluginSource, OpenDesignCliTarget } from '../shared/plugins.js';
 import { $, disclosureChevron, el, run, toast } from './dom.js';
 import { paintSharedTunnel } from './tunnel-warning.js';
 
@@ -327,6 +327,7 @@ function showCatalog(): void {
 }
 function showRecipe(recipe: PluginCatalogEntry): void {
   const { box, body } = dialog(() => t("Set up {0}", [recipe.name])); const header = el('div', 'plugin-card-head'); header.append(art(recipe.icon), el('p', '', () => t(recipe.description))); body.append(header);
+  if (recipe.id === 'opendesign') renderOpenDesignSetup(body);
   const actions = el('div', 'plugin-actions'); body.append(actions);
   if (recipe.tools?.length) {
     const tools = el('ul', 'plugin-tool-preview'); for (const name of recipe.tools) tools.append(el('li', '', () => t(name)));
@@ -349,6 +350,49 @@ function showRecipe(recipe: PluginCatalogEntry): void {
       if (remote) { const installed = snapshot.plugins.find(plugin => plugin.catalogId === recipe.id); if (installed) showPlugin(installed); }
     }
   }, true), button(() => t("Back to plugins"), showCatalog));
+}
+function renderOpenDesignSetup(parent: HTMLElement): void {
+  let daemon: 'healthy' | 'offline' | 'unknown' = 'unknown';
+  let installed = false;
+  let version: string | null = null;
+  let targets: OpenDesignCliTarget[] = [];
+  const section = el('section', 'plugin-detail-tools');
+  section.append(el('h3', '', () => t('Local OpenDesign setup')));
+  const status = el('p', 'plugin-setup-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+  ui(status, 'textContent', () => !installed ? t('OpenDesign is not installed') : daemon === 'healthy'
+    ? `${t('OpenDesign {0}', [version ?? ''])} · ${t('Daemon ready')}`
+    : `${t('OpenDesign {0}', [version ?? ''])} · ${t('Daemon offline')}`);
+  section.append(status);
+  const rows = el('div', 'plugin-actions');
+  const claudeButton = button(() => t('Configure in Claude Code'), async () => { if (!await run(window.api.openDesignCliApply(['claude']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
+  const codexButton = button(() => t('Configure in Codex'), async () => { if (!await run(window.api.openDesignCliApply(['codex']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
+  const bothButton = button(() => t('Configure in both'), async () => { if (!await run(window.api.openDesignCliApply(['claude', 'codex']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
+  const undo = button(() => t('Undo OpenDesign CLI setup'), async () => { const result = await run(window.api.openDesignCliUndo()); if (!result) return; toast(t('OpenDesign CLI setup undone: {0} restored, {1} preserved.', [result.restored.length, result.skipped.length])); await refresh(); });
+  const detail = el('div', 'plugin-tool-preview');
+  const statusName = (state: string) => t(({ missing: 'Configuration missing', ready: 'Ready to configure', configured: 'Already configured', managed: 'Managed by Chat Marks', changed: 'Changed since setup', unsafe: 'Unsafe', unavailable: 'Automatic setup unavailable' } as Record<string,string>)[state] ?? 'Unsafe');
+  const paintTargets = () => {
+    detail.replaceChildren();
+    for (const target of targets) {
+      const item = el('li', '', `${target.cli === 'claude' ? 'Claude Code' : 'Codex'} · ${statusName(target.state)}`);
+      if (target.reason) { item.title = t(target.reason); item.append(document.createTextNode(` · ${t(target.reason)}`)); }
+      detail.append(item);
+    }
+    claudeButton.disabled = !installed || targets.find(target => target.cli === 'claude')?.state !== 'missing' && targets.find(target => target.cli === 'claude')?.state !== 'ready';
+    codexButton.disabled = !installed || targets.find(target => target.cli === 'codex')?.state !== 'missing' && targets.find(target => target.cli === 'codex')?.state !== 'ready';
+    bothButton.disabled = claudeButton.disabled && codexButton.disabled;
+    undo.disabled = !targets.some(target => target.state === 'managed' || target.state === 'changed');
+  };
+  const refresh = async (): Promise<void> => {
+    const state = await run(window.api.openDesignStatus());
+    if (state) { installed = state.installed; version = state.version; daemon = state.daemon; }
+    const plan = await run(window.api.openDesignCliPlan());
+    if (plan) targets = plan.targets;
+    paintTargets();
+  };
+  rows.append(claudeButton, codexButton, bothButton, undo);
+  section.append(detail, rows, button(() => t('Check OpenDesign status'), () => refresh()));
+  parent.append(section);
+  void refresh();
 }
 function showCustom(kind: PluginSource['kind'], path = ''): void {
   const { box, body } = dialog(() => t("Connect your MCP server")); const name = field(body, () => t("Display name"), t("My MCP server"));

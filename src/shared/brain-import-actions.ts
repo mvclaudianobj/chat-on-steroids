@@ -7,3 +7,6 @@ export const BRAIN_IMPORT_ACTIONS = [
   'history.search', 'history.read', 'archive.remove'
 ] as const;
 export type BrainImportAction = typeof BRAIN_IMPORT_ACTIONS[number];
+
+/** claude-mem dynamic layer: status is read-only; run requires a configured local sink. */
+export const CLAUDE_MEM_IMPORT_ACTIONS = ['claudeMem.status', 'claudeMem.batch', 'claudeMem.cancel'] as const;

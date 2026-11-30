@@ -27,6 +27,9 @@ import { slotPluginAdmission, currentPluginSlotVerification, nativePluginSlotVer
 import { issueNativePluginSlotReceipt } from '../mcp/plugin-native-authority.js';
 import { slotPluginSecretRef } from '../slot-vault-identity.js';
 import { onSlotVaultRevoked, slotVaultGeneration } from '../marks-vault-approval.js';
+import { detectOpenDesignExecutable, OPEN_DESIGN_ID, openDesignEnvironment,
+  OPEN_DESIGN_ARGS, parseOpenDesignSkillBody, parseOpenDesignSkills, type OpenDesignSkillRow,
+  verifyOpenDesignLaunch } from './open-design.js';
 
 /**
  * How long a local (stdio) plugin may take to start and answer MCP initialize. A Python server's
@@ -146,6 +149,8 @@ export class PluginManager {
   // an older call is waiting in the per-plugin queue.
   private permissionEpoch = 0;
   private exposureCache: ReturnType<typeof pluginExposure> | null = null;
+  private openDesignSkillCache: { live: Live; expiresAt: number; rows: OpenDesignSkillRow[] } | null = null;
+  private openDesignSkillPending: { live: Live; promise: Promise<OpenDesignSkillRow[]> } | null = null;
   private closing = false;
   private connecting = new Map<Client, StdioClientTransport | undefined>();
   private slotCalls = new Set<{
@@ -166,6 +171,7 @@ export class PluginManager {
   }
   private changed(): void {
     this.exposureCache = null;
+    this.openDesignSkillCache = null;
     this.revision++;
     for (const listener of this.listeners) listener();
   }
@@ -253,6 +259,57 @@ export class PluginManager {
       id: row.id, name: row.name, enabled: row.enabled && !['error', 'needs-auth', 'authenticating'].includes(row.status) && (row.source.auth !== 'oauth' || this.live.has(row.id)),
       tools: row.catalog, disabledTools: row.disabledTools,
     })));
+  }
+  private openDesignOwner(): { row: RecordEntry; live: Live } | null {
+    const row = this.records.find(item => item.catalogId === OPEN_DESIGN_ID && item.enabled && item.status === 'ready');
+    const live = row ? this.live.get(row.id) : undefined;
+    return row && live ? { row, live } : null;
+  }
+  /** Read-only Skills discovery is allowed only through the user's enabled, ready OpenDesign plugin. */
+  async openDesignSkills(force = false): Promise<OpenDesignSkillRow[]> {
+    const owner = this.openDesignOwner();
+    if (!owner || owner.row.disabledTools.includes('list_skills')) return [];
+    if (!force && this.openDesignSkillCache?.live === owner.live && this.openDesignSkillCache.expiresAt > Date.now())
+      return this.openDesignSkillCache.rows;
+    if (!force && this.openDesignSkillPending?.live === owner.live) return this.openDesignSkillPending.promise;
+    const tool = owner.live.tools.find(item => item.name === 'list_skills');
+    if (!tool) return [];
+    const promise = (async (): Promise<OpenDesignSkillRow[]> => {
+    try {
+      const result = await owner.live.client.callTool({ name: tool.name, arguments: {} }, {
+        timeout: 15_000, maxTotalTimeout: 15_000, signal: AbortSignal.timeout(15_000),
+        onprogress: () => {}, toolDefinition: tool,
+      });
+      if (result.isError || this.live.get(owner.row.id) !== owner.live || owner.row.status !== 'ready') return [];
+      const text = result.content.find(block => block.type === 'text')?.text;
+      if (!text || Buffer.byteLength(text) > 256_000) return [];
+      const rows = parseOpenDesignSkills(JSON.parse(text));
+      this.openDesignSkillCache = { live: owner.live, expiresAt: Date.now() + 30_000, rows };
+      return rows;
+    } catch { return []; }
+    })();
+    if (!force) {
+      this.openDesignSkillPending = { live: owner.live, promise };
+      void promise.finally(() => { if (this.openDesignSkillPending?.promise === promise) this.openDesignSkillPending = null; });
+    }
+    return promise;
+  }
+  /** Resolve a resource against a fresh catalog so stale prompt metadata cannot read another Skill. */
+  async readOpenDesignSkill(id: string, revision: string): Promise<string> {
+    const owner = this.openDesignOwner();
+    if (!owner) throw new Error('OpenDesign is not connected; reconnect the OpenDesign plugin and select the Skill again.');
+    const current = await this.openDesignSkills(true);
+    const selected = current.find(item => item.id === id && item.revision === revision);
+    if (!selected || this.live.get(owner.row.id) !== owner.live)
+      throw new Error('The OpenDesign Skill changed. Refresh the Skills list and select it again.');
+    const result = await owner.live.client.readResource({ uri: `od://skills/${encodeURIComponent(selected.id)}/SKILL.md` }, {
+      timeout: 15_000, maxTotalTimeout: 15_000, signal: AbortSignal.timeout(15_000), onprogress: () => {},
+    });
+    if (this.live.get(owner.row.id) !== owner.live || owner.row.status !== 'ready')
+      throw new Error('OpenDesign changed while the Skill was being read. Select it again.');
+    const content = result.contents.find(item => 'text' in item);
+    if (!content || !('text' in content)) throw new Error('OpenDesign did not return a text Skill resource');
+    return parseOpenDesignSkillBody(content.text);
   }
   /** Remote plugin addresses, so the app's proxy can leave the ones the system reaches directly alone. */
   remoteEndpoints(): string[] {
@@ -455,6 +512,7 @@ export class PluginManager {
         }
         for (const [key, value] of Object.entries(secrets))
           setEnvValue(env, key, value);
+        if (row.catalogId === OPEN_DESIGN_ID) Object.assign(env, openDesignEnvironment(env));
         // Many plugin SDKs resolve cookies/credential caches relative to HOME,
         // not cwd. Never let the secondary process inherit Slot 1's home.
         const home = path.join(data, 'home');
@@ -465,6 +523,9 @@ export class PluginManager {
         setEnvValue(env, 'XDG_DATA_HOME', path.join(home, '.local', 'share'));
         setEnvValue(env, 'XDG_CACHE_HOME', path.join(home, '.cache'));
         if (row.catalogId === 'memory') setEnvValue(env, 'MEMORY_FILE_PATH', path.join(data, 'memory.json'));
+        if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
+        if (row.catalogId === OPEN_DESIGN_ID)
+          await verifyOpenDesignLaunch({ command: launch.command, args: launch.args, version: row.launch.version, env });
         if (signal.aborted || admitted(row.id)) return deny('PLUGIN_SLOT_PERMISSION_REVOKED');
         transport = new StdioClientTransport({ command: launch.command, args: launch.args,
           cwd: data, env, stderr: 'ignore', maxBufferSize: 16 * 1024 * 1024 });
@@ -583,6 +644,15 @@ export class PluginManager {
       const catalog = pluginCatalog.find((p) => p.id === request.catalogId);
       let source = structuredClone(request.source ?? catalog?.source);
       if (!source) throw new Error('Choose an integration or installation source');
+      let openDesignVersion: string | undefined;
+      if (request.catalogId === OPEN_DESIGN_ID) {
+        if (request.source) throw new Error('OpenDesign must use its verified local installation');
+        const executable = await detectOpenDesignExecutable(pluginEnvironment());
+        if (!executable) throw new Error('OpenDesign was not found. Install its local CLI and daemon, then check the OpenDesign setup guide.');
+        openDesignVersion = executable.version;
+        source = { kind: 'command', command: executable.command,
+          args: [...OPEN_DESIGN_ARGS], version: executable.version };
+      }
       if (source.auth && source.kind !== 'remote') throw new Error('OAuth requires a remote source.');
       if (source.kind === 'github') source = resolveGithub(source);
       if (source.kind === 'remote') this.remoteUrl(source.url);
@@ -592,7 +662,8 @@ export class PluginManager {
         directory = await this.createGeneration(id);
       let row: RecordEntry | undefined;
       try {
-        const launch = await installSource(source, directory);
+        const installedLaunch = await installSource(source, directory);
+        const launch = openDesignVersion ? { ...installedLaunch, version: openDesignVersion, license: 'Apache-2.0' } : installedLaunch;
         if (this.closing) throw new Error('Plugin installation cancelled by shutdown');
         row = {
           id,
@@ -646,6 +717,8 @@ export class PluginManager {
     if (!limitOnly) this.authenticating.get(id)?.controller.abort();
     return this.serial(id, async () => {
       const row = this.row(id);
+      if (row.catalogId === OPEN_DESIGN_ID && (patch.source || patch.config || patch.credentials))
+        throw new Error('OpenDesign uses its verified local executable and fixed configuration; change it through OpenDesign setup.');
       const callLimit = patch.longestCallSeconds === undefined ? undefined : longestCallSeconds(patch.longestCallSeconds);
       if (limitOnly) {
         const previous = row.longestCallSeconds;
@@ -708,7 +781,14 @@ export class PluginManager {
       const row = this.row(id);
       const catalog = pluginCatalog.find((p) => p.id === row.catalogId);
       this.cancelReconnect(row.id, 'plugin update');
-      await this.replace(row, catalog?.source ?? row.source, row.config);
+      let source = catalog?.source ?? row.source;
+      if (row.catalogId === OPEN_DESIGN_ID) {
+        const executable = await detectOpenDesignExecutable(pluginEnvironment());
+        if (!executable) throw new Error('OpenDesign installation could not be verified. Check the local OpenDesign setup.');
+        source = { kind: 'command', command: executable.command,
+          args: [...OPEN_DESIGN_ARGS], version: executable.version };
+      }
+      await this.replace(row, source, row.config);
       this.changed();
       return this.snapshot();
     });
@@ -726,9 +806,13 @@ export class PluginManager {
     const directory = await this.createGeneration(row.id);
     const old = { ...row };
     try {
-      const launch = await installSource(source, directory);
+      const installedLaunch = await installSource(source, directory);
+      const launch = row.catalogId === OPEN_DESIGN_ID
+        ? { ...installedLaunch, version: source.version ?? installedLaunch.version, license: 'Apache-2.0' }
+        : installedLaunch;
       if (this.closing) throw new Error('Plugin update cancelled by shutdown');
-      const catalogId = pluginCatalog.find((p) => p.id === row.catalogId && JSON.stringify(p.source) === JSON.stringify(source))?.id;
+      const catalogId = row.catalogId === OPEN_DESIGN_ID ? OPEN_DESIGN_ID
+        : pluginCatalog.find((p) => p.id === row.catalogId && JSON.stringify(p.source) === JSON.stringify(source))?.id;
       const metadata = this.installationMetadata(launch, catalogId);
       if (metadata.fields?.some((f) => f.secret && f.key in config))
         throw new Error('Store sensitive bundle fields in secure credentials');
@@ -1050,6 +1134,7 @@ export class PluginManager {
         if (row.source.kind === 'npm' && row.source.package === '@playwright/mcp')
           setEnvValue(env, 'PLAYWRIGHT_MCP_CODEGEN', 'none');
         for (const [k, v] of Object.entries({ ...row.config, ...secrets, ...launch.env })) setEnvValue(env, k, v);
+        if (row.catalogId === OPEN_DESIGN_ID) Object.assign(env, openDesignEnvironment(env));
         const data = path.join(this.root, row.id, 'data');
         await fs.mkdir(data, { recursive: true });
         if (row.catalogId === 'memory') setEnvValue(env, 'MEMORY_FILE_PATH', path.join(data, 'memory.json'));
@@ -1057,6 +1142,10 @@ export class PluginManager {
         // into a stable cwd so replacing the installation cannot erase that data.
         signal.throwIfAborted();
         if (this.closing || !row.enabled || !this.records.includes(row)) return;
+        if (row.catalogId === OPEN_DESIGN_ID) {
+          await verifyOpenDesignLaunch({ command: launch.command, args: launch.args, version: row.launch.version, env });
+          Object.assign(env, openDesignEnvironment(env));
+        }
         transport = new StdioClientTransport({
           command: launch.command,
           args: launch.args,

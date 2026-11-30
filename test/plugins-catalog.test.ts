@@ -12,14 +12,18 @@ it('uses reviewed transitional licenses only for the exact installed distributio
   expect(reviewedPluginLicense({ ...fetch.source, version: '2099.1.0' }, 'See installed dist-info licenses')).toBe('See installed dist-info licenses');
 });
 
-it('offers seven distinct reviewed recipes with packaged local artwork', async () => {
-  expect(pluginCatalog).toHaveLength(7);
+it('offers eight distinct reviewed recipes with packaged local artwork', async () => {
+  expect(pluginCatalog).toHaveLength(8);
   expect(new Set(pluginCatalog.map(recipe => recipe.id)).size).toBe(pluginCatalog.length);
   for (const recipe of pluginCatalog) {
     if (recipe.source.kind === 'remote') {
       expect(recipe.source.auth).toBe('oauth');
       expect(recipe.source.url).toMatch(/^https:\/\//);
       expect(recipe.source.version).toBeUndefined();
+    } else if (recipe.id === 'opendesign') {
+      expect(recipe.source.kind).toBe('command');
+      expect(recipe.source.command).toBe('__chatmarks_opendesign__');
+      expect(recipe.license).toBe('Apache-2.0');
     } else expect(recipe.source.version).toMatch(/^\d+(\.\d+)+([a-z0-9.+_-]*)$/i);
     await expect(fs.access(new URL(`../src/renderer/plugin-icons/${recipe.icon}.svg`, import.meta.url))).resolves.toBeUndefined();
   }
@@ -27,7 +31,7 @@ it('offers seven distinct reviewed recipes with packaged local artwork', async (
 
 it('keeps the curated catalog focused on capabilities beyond Core file and exec tools', () => {
   expect(pluginCatalog.map(recipe => recipe.id)).toEqual([
-    'blender', 'memory', 'playwright', 'fetch', 'heygen', 'recraft', 'unity',
+    'blender', 'memory', 'playwright', 'opendesign', 'fetch', 'heygen', 'recraft', 'unity',
   ]);
   for (const recipe of pluginCatalog) {
     expect(recipe.tools?.length).toBeGreaterThan(0);
@@ -46,7 +50,10 @@ it('preserves an exact license reference for every pinned catalog distribution',
   for (const recipe of pluginCatalog) {
     const record = inventory.find(row => row.id === recipe.id)!;
     if (recipe.source.kind === 'remote') expect(record.endpoint).toBe(recipe.source.url);
-    else {
+    else if (recipe.id === 'opendesign') {
+      expect(record.package).toBe('open-design');
+      expect(record.version).toBe('0.27.2');
+    } else {
       expect(record.package).toBe(recipe.source.package);
       expect(record.version).toBe(recipe.source.version);
     }

@@ -6,6 +6,7 @@ import { logInfo } from '../logger.js';
 let settings: BrainSettings = brainSettingsSchema.parse({});
 let settingsRead = false;
 let writes: Promise<unknown> = Promise.resolve();
+const listeners = new Set<(settings: BrainSettings, previous: BrainSettings) => void | Promise<void>>();
 export function initBrainSettings(_userData: string): void {
   settings = brainSettingsSchema.parse({});
   settingsRead = false;
@@ -23,7 +24,13 @@ export async function loadBrainSettings(): Promise<BrainSettings> {
   return getBrainSettings();
 }
 export function getBrainSettings(): BrainSettings {
-  return { ...settings, autoCapture: settingsRead && settings.autoCapture };
+  return { ...settings, autoCapture: settingsRead && settings.autoCapture,
+    claudeMemEnabled: settingsRead && settings.claudeMemEnabled,
+    claudeMemCliHooksInstalled: settingsRead && settings.claudeMemCliHooksInstalled };
+}
+export function onBrainSettingsChanged(listener: (settings: BrainSettings, previous: BrainSettings) => void | Promise<void>): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 /**
  * Zod 4 fills defaults inside `.partial()`, so a parsed patch would reset every omitted setting.
@@ -34,6 +41,12 @@ function mergePatch(current: BrainSettings, input: unknown): BrainSettings {
   const raw = input as Record<string, unknown>;
   const next: Record<string, unknown> = { ...current };
   for (const key of Object.keys(raw)) {
+    if (key === 'claudeMemObserver') {
+      const value = parsed.claudeMemObserver as Record<string, unknown>;
+      const sent = raw.claudeMemObserver as Record<string, unknown> | undefined;
+      next.claudeMemObserver = { ...current.claudeMemObserver, ...Object.fromEntries(Object.keys(sent ?? {}).map(field => [field, value[field]])) };
+      continue;
+    }
     if (key !== 'providers') { next[key] = (parsed as Record<string, unknown>)[key]; continue; }
     const sent = raw.providers as Record<string, Record<string, unknown>>;
     const providers: Record<string, unknown> = { ...current.providers };
@@ -51,10 +64,15 @@ export async function setBrainSettings(input: unknown): Promise<BrainSettings> {
   const raw = input as Record<string, unknown>;
   const result = writes.then(async () => {
     const previous = settings;
+    if (Object.hasOwn(raw, 'claudeMemCliHooksInstalled')) throw new Error('CLI hook state is managed by its integration owner');
     const next = mergePatch(settings, input);
     await writeDurableNow('marks-brain-settings', next);
     settings = next;
     logInfo(`brain: settings changed (${Object.keys(raw).join(', ')})`);
+    for (const listener of listeners) {
+      try { await listener(getBrainSettings(), previous); }
+      catch { logInfo('brain: settings owner will reconcile on next startup'); }
+    }
     if (next.chatgptTools !== previous.chatgptTools) {
       const { refreshPluginPublication } = await import('../connection.js');
       refreshPluginPublication('core');

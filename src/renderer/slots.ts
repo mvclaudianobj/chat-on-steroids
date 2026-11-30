@@ -172,7 +172,7 @@ export function initSlots(api: SlotsApi, options: Options): {
     const next = safeSlot(previouslyChosen) && usable.includes(previouslyChosen) ? previouslyChosen : 1;
     picker.value = String(next);
     updatePickerHelp();
-    pickerBox.querySelector('span')!.textContent = t('New chat browser slot');
+    pickerBox.querySelector('span')!.textContent = t('Change slot');
   }
 
   function buildSlotCard(slot: ChatSlot): HTMLElement {

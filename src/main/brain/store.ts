@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { brainMemorySchema, brainSaveSchema, type BrainMemory, type BrainSaveInput } from '../../shared/brain.js';
+import { brainMemorySchema, brainRemoteLinkSchema, brainSaveSchema, type BrainMemory, type BrainSaveInput } from '../../shared/brain.js';
 import { redactSecretText } from '../redaction.js';
 import { redactVaultText } from '../marks-vault-redaction.js';
 
@@ -33,6 +33,31 @@ CREATE TABLE IF NOT EXISTS auto_capture_receipts (
 );
 CREATE INDEX IF NOT EXISTS auto_capture_by_session ON auto_capture_receipts (session_id, captured_at);
 CREATE INDEX IF NOT EXISTS auto_capture_by_day ON auto_capture_receipts (captured_at);
+CREATE TABLE IF NOT EXISTS claude_mem_observations (
+ source_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, remote_id TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS claude_mem_by_session ON claude_mem_observations (session_id);
+CREATE TABLE IF NOT EXISTS claude_mem_pending_deletes (
+ remote_id TEXT PRIMARY KEY, session_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claude_mem_deleted_sessions (
+ session_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claude_mem_pending_session_scans (
+ session_id TEXT PRIMARY KEY, queued_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claude_mem_saved_links (
+ memory_id TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3), slot_epoch TEXT NOT NULL,
+ fingerprint TEXT NOT NULL, remote_id TEXT NOT NULL UNIQUE, synced_at INTEGER NOT NULL,
+ PRIMARY KEY(memory_id, slot, slot_epoch)
+);
+CREATE TABLE IF NOT EXISTS claude_mem_saved_pending (
+ memory_id TEXT NOT NULL, session_id TEXT NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
+ slot_epoch TEXT NOT NULL, queued_at INTEGER NOT NULL, PRIMARY KEY(memory_id, slot, slot_epoch)
+);
+CREATE TABLE IF NOT EXISTS claude_mem_saved_pending_deletes (
+ remote_id TEXT PRIMARY KEY, queued_at INTEGER NOT NULL
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, title, subject, tags,
  content='memories', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS brain_ai AFTER INSERT ON memories BEGIN
@@ -93,9 +118,14 @@ const clean = (text: string) => redactVaultText(redactSecretText(text));
 const hash = (content: string) => createHash('sha256').update(content.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase()).digest('hex');
 // Automatic memories are bound to one project; equal words in two projects
 // must not deduplicate to a record belonging to another project.
-const memoryHash = (memory: { content: string; scope: string; tags: string[] }): string =>
-  hash(memory.scope.startsWith('agent:') || memory.tags.includes('auto')
+const memoryHash = (memory: { content: string; scope: string; tags: string[]; provenance: { source: string; slot?: number; slotAuthorityEpoch?: string } }): string => {
+  if (memory.provenance.source === 'chat' && memory.provenance.slot && memory.provenance.slotAuthorityEpoch)
+    return hash(`scoped:${memory.scope}:slot:${memory.provenance.slot}:${memory.provenance.slotAuthorityEpoch}\0${memory.content}`);
+  if (memory.scope.startsWith('agent:') && memory.provenance.slot && memory.provenance.slotAuthorityEpoch)
+    return hash(`scoped:${memory.scope}:slot:${memory.provenance.slot}:${memory.provenance.slotAuthorityEpoch}\0${memory.content}`);
+  return hash(memory.scope.startsWith('agent:') || memory.tags.includes('auto')
     ? `scoped:${memory.scope}\0${memory.content}` : memory.content);
+};
 function decode(row: Record<string, unknown>): BrainMemory {
   return brainMemorySchema.parse({
     id: row.id, content: row.content, title: row.title ?? undefined, subject: row.subject ?? undefined,
@@ -170,6 +200,115 @@ export async function claimBrainAutoCapture(key: string, sessionId: string): Pro
     } catch (error) { connection.exec('ROLLBACK'); throw error; }
   });
 }
+/** Record the exact upstream observation acknowledged for one imported Chat Marks event.
+ * A session tombstone wins a race with an in-flight save and turns its ACK into a delete job. */
+export async function brainRecordClaudeMemObservation(sessionId: string, sourceId: string, remoteId: string): Promise<boolean> {
+  if (!/^[a-zA-Z0-9_-]{8,120}$/.test(sessionId) || !/^[a-f0-9]{64}$/.test(sourceId) || !/^[1-9][0-9]{0,18}$/.test(remoteId))
+    throw new Error('Invalid claude-mem observation identity');
+  return serial(() => {
+    const connection = open();
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+      const deleted = connection.prepare('SELECT 1 FROM claude_mem_deleted_sessions WHERE session_id=?').get(sessionId);
+      if (deleted) {
+        connection.prepare('INSERT OR IGNORE INTO claude_mem_pending_deletes (remote_id, session_id) VALUES (?,?)').run(remoteId, sessionId);
+        connection.exec('COMMIT');
+        return true;
+      }
+      const existing = connection.prepare('SELECT remote_id FROM claude_mem_observations WHERE source_id=?').get(sourceId) as { remote_id: string } | undefined;
+      if (existing && existing.remote_id !== remoteId) {
+        connection.prepare('INSERT OR IGNORE INTO claude_mem_pending_deletes (remote_id, session_id) VALUES (?,?)').run(remoteId, sessionId);
+        connection.exec('COMMIT');
+        return true;
+      }
+      connection.prepare('INSERT OR IGNORE INTO claude_mem_observations (source_id, session_id, remote_id) VALUES (?,?,?)')
+        .run(sourceId, sessionId, remoteId);
+      connection.exec('COMMIT');
+      return false;
+    } catch (error) { connection.exec('ROLLBACK'); throw error; }
+  });
+}
+
+/** Durable deletion intent. Only upstream IDs recorded for this exact Chat Marks session move to the outbox. */
+export async function brainQueueClaudeMemSessionDeletion(sessionId: string): Promise<number> {
+  if (!/^[a-zA-Z0-9_-]{8,120}$/.test(sessionId)) throw new Error('Invalid claude-mem session identity');
+  return serial(() => {
+    const connection = open();
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+      connection.prepare('INSERT OR IGNORE INTO claude_mem_deleted_sessions (session_id, deleted_at) VALUES (?,?)').run(sessionId, Date.now());
+      connection.prepare('INSERT OR IGNORE INTO claude_mem_pending_session_scans (session_id, queued_at) VALUES (?,?)').run(sessionId, Date.now());
+      connection.prepare(`INSERT OR IGNORE INTO claude_mem_pending_deletes (remote_id, session_id)
+        SELECT remote_id, session_id FROM claude_mem_observations WHERE session_id=?`).run(sessionId);
+      connection.prepare('DELETE FROM claude_mem_observations WHERE session_id=?').run(sessionId);
+      const pending = connection.prepare('SELECT count(*) AS total FROM claude_mem_pending_deletes WHERE session_id=?').get(sessionId) as { total: number };
+      connection.exec('COMMIT');
+      return pending.total;
+    } catch (error) { connection.exec('ROLLBACK'); throw error; }
+  });
+}
+
+/** Queue legacy upstream IDs only after a complete bounded listing. */
+export async function brainQueueClaudeMemDiscoveredDeletes(sessionId: string, remoteIds: string[]): Promise<void> {
+  if (!/^[a-zA-Z0-9_-]{8,120}$/.test(sessionId) || remoteIds.length > 10_000 || remoteIds.some(id => !/^[1-9][0-9]{0,18}$/.test(id)))
+    throw new Error('Invalid claude-mem deletion discovery');
+  await serial(() => {
+    const connection = open();
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+      if (!connection.prepare('SELECT 1 FROM claude_mem_deleted_sessions WHERE session_id=?').get(sessionId))
+        throw new Error('Claude-mem session deletion was not staged');
+      const insert = connection.prepare('INSERT OR IGNORE INTO claude_mem_pending_deletes (remote_id, session_id) VALUES (?,?)');
+      for (const remoteId of remoteIds) insert.run(remoteId, sessionId);
+      connection.exec('COMMIT');
+    } catch (error) { connection.exec('ROLLBACK'); throw error; }
+  });
+}
+export async function brainListClaudeMemPendingSessionScans(limit = 8): Promise<string[]> {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 32));
+  return open().prepare('SELECT session_id FROM claude_mem_pending_session_scans ORDER BY queued_at LIMIT ?')
+    .all(safeLimit).map(row => (row as { session_id: string }).session_id);
+}
+export async function brainAckClaudeMemSessionScan(sessionId: string): Promise<void> {
+  if (!/^[a-zA-Z0-9_-]{8,120}$/.test(sessionId)) throw new Error('Invalid claude-mem session identity');
+  await serial(() => { open().prepare('DELETE FROM claude_mem_pending_session_scans WHERE session_id=?').run(sessionId); });
+}
+export async function brainListClaudeMemPendingDeletes(limit = 64): Promise<Array<{ sessionId: string; remoteId: string }>> {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 256));
+  return open().prepare('SELECT session_id AS sessionId, remote_id AS remoteId FROM claude_mem_pending_deletes ORDER BY rowid LIMIT ?')
+    .all(safeLimit) as Array<{ sessionId: string; remoteId: string }>;
+}
+export async function brainAckClaudeMemDeletion(remoteId: string): Promise<void> {
+  if (!/^[1-9][0-9]{0,18}$/.test(remoteId)) throw new Error('Invalid claude-mem observation id');
+  await serial(() => { open().prepare('DELETE FROM claude_mem_pending_deletes WHERE remote_id=?').run(remoteId); });
+}
+export async function brainClaudeMemPendingDeleteCount(): Promise<number> {
+  if (!filePath || !existsSync(filePath)) return 0;
+  return (open().prepare(`SELECT (SELECT count(*) FROM claude_mem_pending_deletes) +
+    (SELECT count(*) FROM claude_mem_pending_session_scans) AS total`).get() as { total: number }).total;
+}
+export function brainClaudeMemStoreExists(): boolean { return Boolean(filePath && existsSync(filePath)); }
+export async function brainClaudeMemSessionDeleted(sessionId: string): Promise<boolean> {
+  if (!filePath || !existsSync(filePath)) return false;
+  return Boolean(open().prepare('SELECT 1 FROM claude_mem_deleted_sessions WHERE session_id=?').get(sessionId));
+}
+export async function brainClaudeMemSessionCleanupPending(sessionId: string): Promise<boolean> {
+  if (!filePath || !existsSync(filePath)) return false;
+  const connection = open();
+  const row = connection.prepare(`SELECT
+    (SELECT count(*) FROM claude_mem_pending_deletes WHERE session_id=?) +
+    (SELECT count(*) FROM claude_mem_pending_session_scans WHERE session_id=?) AS total`).get(sessionId, sessionId) as { total: number };
+  return row.total > 0;
+}
+export async function brainClaudeMemSessionTracked(sessionId: string): Promise<boolean> {
+  if (!filePath || !existsSync(filePath)) return false;
+  const connection = open();
+  return Boolean(connection.prepare(`SELECT 1 FROM claude_mem_observations WHERE session_id=?
+    UNION ALL SELECT 1 FROM claude_mem_pending_deletes WHERE session_id=?
+    UNION ALL SELECT 1 FROM claude_mem_pending_session_scans WHERE session_id=?
+    UNION ALL SELECT 1 FROM claude_mem_deleted_sessions WHERE session_id=? LIMIT 1`).get(sessionId, sessionId, sessionId, sessionId));
+}
+
 export async function brainGet(id: string): Promise<BrainMemory | null> {
   const row = open().prepare(`SELECT ${columns} FROM memories WHERE id=? AND deleted_at IS NULL`).get(id);
   return row ? decode(row) : null;
@@ -211,27 +350,45 @@ export async function brainRestoreAuto(id: string): Promise<BrainMemory | null> 
     return decode(connection.prepare(`SELECT ${columns} FROM memories WHERE id=?`).get(id)!);
   });
 }
-/** General recall intentionally excludes employee-scoped memories. */
-export async function brainSearch(query: string, limit = 6): Promise<BrainMemory[]> {
+/** General recall intentionally excludes employee-scoped memories. Model-facing callers can
+ * additionally scope chat-derived rows to one exact slot incarnation; user and imported
+ * memories remain shared because they were explicitly saved outside a chat owner. */
+export async function brainSearch(query: string, limit = 6, options: {
+  chatIdentity?: { slot: 1 | 2 | 3; slotAuthorityEpoch: string } | null
+} = {}): Promise<BrainMemory[]> {
   const tokens = clean(query).normalize('NFC').match(/[\p{L}\p{N}]{2,}/gu)?.slice(0, 12) ?? [];
   if (!tokens.length) return [];
   const expression = tokens.map(token => `"${token.replace(/"/g, '')}"`).join(' OR ');
-  return open().prepare(`SELECT memories.* FROM memories JOIN memories_fts ON memories_fts.rowid = memories.rowid WHERE memories_fts MATCH ? AND memories.deleted_at IS NULL AND memories.scope NOT LIKE 'agent:%' ORDER BY bm25(memories_fts) LIMIT ?`).all(expression, Math.max(1, Math.min(limit, 12))).map(decode);
+  const identity = options.chatIdentity;
+  const chatScope = options.chatIdentity === undefined ? '' : identity
+    ? `AND (json_extract(memories.provenance, '$.source') <> 'chat' OR
+        (json_extract(memories.provenance, '$.slot') = ? AND json_extract(memories.provenance, '$.slotAuthorityEpoch') = ?))`
+    : `AND json_extract(memories.provenance, '$.source') <> 'chat'`;
+  const params: Array<string | number> = [expression];
+  if (identity) params.push(identity.slot, identity.slotAuthorityEpoch);
+  params.push(Math.max(1, Math.min(limit, 12)));
+  return open().prepare(`SELECT memories.* FROM memories JOIN memories_fts ON memories_fts.rowid = memories.rowid WHERE memories_fts MATCH ? AND memories.deleted_at IS NULL AND memories.scope NOT LIKE 'agent:%' ${chatScope} ORDER BY bm25(memories_fts) LIMIT ?`).all(...params).map(decode);
 }
 
 export type AgentMemoryKind = 'profile' | 'front' | 'decision' | 'sha' | 'next-step' | 'chat';
 const agentKinds: readonly AgentMemoryKind[] = ['profile', 'front', 'decision', 'sha', 'next-step', 'chat'];
 /** Agent memories reuse existing type/mode/scope and the existing unique content hash. */
 export async function brainSaveAgent(name: string, kind: AgentMemoryKind, content: string, options: {
-  title?: string; supersedes?: string; sessionId?: string; conversationId?: string; engine?: string; automatic?: boolean
+  title?: string; supersedes?: string; sessionId?: string; conversationId?: string; engine?: string; automatic?: boolean;
+  slot?: 1 | 2 | 3; slotAuthorityEpoch?: string
 } = {}, assertAuthorized?: () => void): Promise<BrainMemory> {
   return (await brainSaveAgentWithStatus(name, kind, content, options, assertAuthorized)).memory;
 }
 export async function brainSaveAgentWithStatus(name: string, kind: AgentMemoryKind, content: string, options: {
-  title?: string; supersedes?: string; sessionId?: string; conversationId?: string; engine?: string; automatic?: boolean
+  title?: string; supersedes?: string; sessionId?: string; conversationId?: string; engine?: string; automatic?: boolean;
+  slot?: 1 | 2 | 3; slotAuthorityEpoch?: string
 } = {}, assertAuthorized?: () => void): Promise<{ memory: BrainMemory; created: boolean }> {
   const scope = brainAgentScope(name);
   if (!agentKinds.includes(kind)) throw new Error('Invalid Brain agent memory kind');
+  if ((options.slot !== undefined || options.slotAuthorityEpoch !== undefined) &&
+      (!(options.slot === 1 || options.slot === 2 || options.slot === 3) ||
+       typeof options.slotAuthorityEpoch !== 'string' || !/^[a-zA-Z0-9_-]{1,120}$/.test(options.slotAuthorityEpoch)))
+    throw new Error('Invalid agent memory slot identity');
   return serial(() => {
     assertAuthorized?.();
     const connection = open();
@@ -243,6 +400,7 @@ export async function brainSaveAgentWithStatus(name: string, kind: AgentMemoryKi
       mode: kind === 'front' || kind === 'next-step' || kind === 'chat' ? 'short_term' : 'long_term',
       importance: kind === 'decision' || kind === 'next-step' ? 0.9 : 0.8,
       provenance: { source: 'chat', ...(options.sessionId ? { sessionId: options.sessionId } : {}),
+        ...(options.slot && options.slotAuthorityEpoch ? { slot: options.slot, slotAuthorityEpoch: options.slotAuthorityEpoch } : {}),
         ...(options.engine ? { engine: options.engine } : {}) } });
     const contentHash = memoryHash(candidate);
     connection.exec('BEGIN IMMEDIATE');
@@ -251,6 +409,11 @@ export async function brainSaveAgentWithStatus(name: string, kind: AgentMemoryKi
         ? connection.prepare(`SELECT ${columns} FROM memories WHERE id=? AND scope=? AND deleted_at IS NULL`).get(options.supersedes, scope)
         : null;
       if (options.supersedes && !previous) throw new Error('Agent memory to supersede not found in this scope');
+      if (previous && options.slot && options.slotAuthorityEpoch) {
+        const prior = decode(previous);
+        if (prior.provenance.slot !== options.slot || prior.provenance.slotAuthorityEpoch !== options.slotAuthorityEpoch)
+          throw new Error('Agent memory belongs to another slot incarnation');
+      }
       const duplicate = connection.prepare(`SELECT ${columns} FROM memories WHERE content_hash=? AND deleted_at IS NULL`).get(contentHash);
       if (duplicate && (!previous || String(duplicate.id) !== String(previous.id))) {
         if (options.supersedes) throw new Error('Agent memory already exists; previous memory retained');
@@ -287,17 +450,20 @@ export async function brainSaveAgentWithStatus(name: string, kind: AgentMemoryKi
 }
 
 /** Agent retrieval cannot observe another agent, project, or global memory. */
-export async function brainSearchAgent(name: string, query: string, limit = 6): Promise<BrainMemory[]> {
+export async function brainSearchAgent(name: string, query: string, limit = 6, options: {
+  chatIdentity?: { slot: 1 | 2 | 3; slotAuthorityEpoch: string } | null; includeHistory?: boolean
+} = {}): Promise<BrainMemory[]> {
   const scope = brainAgentScope(name);
   const tokens = clean(query).normalize('NFC').match(/[\p{L}\p{N}]{2,}/gu)?.slice(0, 12) ?? [];
   if (!tokens.length) return [];
   const expression = tokens.map(token => `"${token.replace(/"/g, '')}"`).join(' OR ');
   const rows = open().prepare(`SELECT memories.* FROM memories JOIN memories_fts ON memories_fts.rowid=memories.rowid
     WHERE memories_fts MATCH ? AND memories.scope=? AND memories.deleted_at IS NULL
+      ${options.chatIdentity && !options.includeHistory ? `AND json_extract(memories.provenance, '$.slot')=? AND json_extract(memories.provenance, '$.slotAuthorityEpoch')=?` : options.chatIdentity === null && !options.includeHistory ? `AND 0` : ''}
     ORDER BY bm25(memories_fts), memories.importance DESC,
       CASE memories.type WHEN 'procedural' THEN 0 WHEN 'semantic' THEN 1 ELSE 2 END,
       memories.updated_at DESC, memories.id ASC LIMIT ?`)
-    .all(expression, scope, Math.max(1, Math.min(limit, 6))).map(decode);
+    .all(expression, scope, ...(options.chatIdentity && !options.includeHistory ? [options.chatIdentity.slot, options.chatIdentity.slotAuthorityEpoch] : []), Math.max(1, Math.min(limit, 6))).map(decode);
   const found: BrainMemory[] = [];
   let remaining = 4000;
   for (const memory of rows) {
@@ -310,9 +476,15 @@ export async function brainSearchAgent(name: string, query: string, limit = 6): 
   return found;
 }
 
-export async function brainListAgent(name: string): Promise<BrainMemory[]> {
-  return open().prepare(`SELECT ${columns} FROM memories WHERE scope=? AND deleted_at IS NULL
-    ORDER BY updated_at DESC, id ASC LIMIT ?`).all(brainAgentScope(name), AGENT_MEMORY_LIMIT).map(decode);
+export async function brainListAgent(name: string, options: {
+  chatIdentity?: { slot: 1 | 2 | 3; slotAuthorityEpoch: string } | null; includeHistory?: boolean
+} = {}): Promise<BrainMemory[]> {
+  const scope = brainAgentScope(name);
+  const filter = options.chatIdentity && !options.includeHistory
+    ? `AND json_extract(provenance, '$.slot')=? AND json_extract(provenance, '$.slotAuthorityEpoch')=?`
+    : options.chatIdentity === null && !options.includeHistory ? 'AND 0' : '';
+  return open().prepare(`SELECT ${columns} FROM memories WHERE scope=? AND deleted_at IS NULL ${filter}
+    ORDER BY updated_at DESC, id ASC LIMIT ?`).all(scope, ...(options.chatIdentity && !options.includeHistory ? [options.chatIdentity.slot, options.chatIdentity.slotAuthorityEpoch] : []), AGENT_MEMORY_LIMIT).map(decode);
 }
 
 /** Explicit undo of one supersession; checks the entire exact chain before changing either row. */
@@ -386,6 +558,113 @@ export async function brainDoctor(): Promise<{ available: boolean; quickCheck: b
   } catch { return { available: false, quickCheck: false, fts: false }; }
 }
 /** Chat Marks H1b: records where a memory was synchronized; content is unchanged. */
+function mergedRemoteJson(currentRaw: string | null, nextRaw: NonNullable<BrainMemory['remote']>): string {
+  const next = brainRemoteLinkSchema.parse({ provider: nextRaw.provider, remoteId: nextRaw.remoteId, syncedAt: nextRaw.syncedAt });
+  const current = currentRaw ? brainMemorySchema.shape.remote.parse(JSON.parse(currentRaw)) : undefined;
+  const links = new Map<string, { provider: string; remoteId: string; syncedAt: number }>();
+  for (const item of current?.links ?? (current ? [current] : [])) links.set(item.provider, item);
+  links.set(next.provider, next);
+  return JSON.stringify(brainMemorySchema.shape.remote.parse({ ...next, links: [...links.values()] }));
+}
 export async function brainSetRemote(id: string, remote: NonNullable<BrainMemory['remote']>): Promise<boolean> {
-  return serial(() => open().prepare('UPDATE memories SET remote=? WHERE id=?').run(JSON.stringify(brainMemorySchema.shape.remote.parse(remote)), id).changes > 0);
+  return serial(() => {
+    const connection = open();
+    const row = connection.prepare('SELECT remote FROM memories WHERE id=? AND deleted_at IS NULL').get(id) as { remote: string | null } | undefined;
+    if (!row) return false;
+    return connection.prepare('UPDATE memories SET remote=? WHERE id=?').run(mergedRemoteJson(row.remote, remote), id).changes > 0;
+  });
+}
+
+export interface ClaudeMemSavedPending { memoryId: string; sessionId: string; slot: 1 | 2 | 3; slotEpoch: string }
+export interface ClaudeMemSavedLink { memoryId: string; slot: 1 | 2 | 3; slotEpoch: string; fingerprint: string; remoteId: string }
+const validClaudeMemSlotOwner = (input: { sessionId: string; slot: number; slotEpoch: string }): boolean =>
+  /^[a-zA-Z0-9_-]{8,120}$/.test(input.sessionId) && [1, 2, 3].includes(input.slot) && /^[a-zA-Z0-9_-]{1,120}$/.test(input.slotEpoch);
+/** Durable retry intent is allowed only for a proven chat owner; global memories stay local. */
+export async function brainQueueClaudeMemSaved(memoryId: string, owner: ClaudeMemSavedPending): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/i.test(memoryId) || !validClaudeMemSlotOwner(owner)) throw new Error('Invalid claude-mem saved-memory owner');
+  await serial(() => open().prepare(`INSERT INTO claude_mem_saved_pending(memory_id,session_id,slot,slot_epoch,queued_at)
+    SELECT id,?,?,?,? FROM memories WHERE id=? AND deleted_at IS NULL AND json_extract(provenance,'$.source') IN ('user','chat')
+    ON CONFLICT(memory_id,slot,slot_epoch) DO UPDATE SET session_id=excluded.session_id,queued_at=excluded.queued_at`)
+    .run(owner.sessionId, owner.slot, owner.slotEpoch, Date.now(), memoryId));
+}
+/** Discard only a retry whose exact saved slot owner is no longer current. */
+export async function brainDropClaudeMemSavedPending(memoryId: string, owner: Pick<ClaudeMemSavedPending, 'sessionId' | 'slot' | 'slotEpoch'>): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/i.test(memoryId) || !validClaudeMemSlotOwner(owner)) throw new Error('Invalid claude-mem saved-memory owner');
+  await serial(() => open().prepare('DELETE FROM claude_mem_saved_pending WHERE memory_id=? AND session_id=? AND slot=? AND slot_epoch=?')
+    .run(memoryId, owner.sessionId, owner.slot, owner.slotEpoch));
+}
+export async function brainListClaudeMemSavedPending(limit = 32): Promise<Array<ClaudeMemSavedPending & { memory: BrainMemory }>> {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 128));
+  return open().prepare(`SELECT p.memory_id,p.session_id,p.slot,p.slot_epoch,
+    m.id AS m_id,m.content AS m_content,m.title AS m_title,m.subject AS m_subject,m.tags AS m_tags,m.type AS m_type,m.mode AS m_mode,
+    m.importance AS m_importance,m.scope AS m_scope,m.provenance AS m_provenance,m.created_at AS m_created_at,
+    m.updated_at AS m_updated_at,m.deleted_at AS m_deleted_at,m.content_hash AS m_content_hash,m.remote AS m_remote
+    FROM claude_mem_saved_pending p JOIN memories m ON m.id=p.memory_id
+    WHERE m.deleted_at IS NULL AND json_extract(m.provenance,'$.source') IN ('user','chat')
+    ORDER BY p.queued_at,p.memory_id LIMIT ?`).all(safeLimit).map(row => {
+      const value = row as Record<string, unknown>;
+      return { memoryId: String(value.memory_id), sessionId: String(value.session_id), slot: Number(value.slot) as 1 | 2 | 3,
+        slotEpoch: String(value.slot_epoch), memory: decode({ id: value.m_id, content: value.m_content, title: value.m_title,
+          subject: value.m_subject, tags: value.m_tags, type: value.m_type, mode: value.m_mode, importance: value.m_importance,
+          scope: value.m_scope, provenance: value.m_provenance, created_at: value.m_created_at, updated_at: value.m_updated_at,
+          deleted_at: value.m_deleted_at, content_hash: value.m_content_hash, remote: value.m_remote }) };
+    });
+}
+export async function brainGetClaudeMemSavedLink(memoryId: string, slot: 1 | 2 | 3, slotEpoch: string): Promise<ClaudeMemSavedLink | null> {
+  const row = open().prepare('SELECT memory_id,slot,slot_epoch,fingerprint,remote_id FROM claude_mem_saved_links WHERE memory_id=? AND slot=? AND slot_epoch=?')
+    .get(memoryId, slot, slotEpoch) as Record<string, unknown> | undefined;
+  return row ? { memoryId: String(row.memory_id), slot: Number(row.slot) as 1 | 2 | 3, slotEpoch: String(row.slot_epoch), fingerprint: String(row.fingerprint), remoteId: String(row.remote_id) } : null;
+}
+export async function brainAckClaudeMemSaved(link: ClaudeMemSavedLink): Promise<string | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(link.memoryId) || ![1, 2, 3].includes(link.slot) || !/^[a-zA-Z0-9_-]{1,120}$/.test(link.slotEpoch) ||
+      !/^[a-f0-9]{64}$/.test(link.fingerprint) || !/^[1-9][0-9]{0,18}$/.test(link.remoteId)) throw new Error('Invalid claude-mem saved-memory receipt');
+  return serial(() => {
+    const connection = open();
+    const prior = connection.prepare('SELECT remote_id FROM claude_mem_saved_links WHERE memory_id=? AND slot=? AND slot_epoch=?')
+      .get(link.memoryId, link.slot, link.slotEpoch) as { remote_id: string } | undefined;
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+      const saved = connection.prepare(`INSERT INTO claude_mem_saved_links(memory_id,slot,slot_epoch,fingerprint,remote_id,synced_at)
+        SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM memories WHERE id=? AND deleted_at IS NULL)
+        ON CONFLICT(memory_id,slot,slot_epoch) DO UPDATE SET fingerprint=excluded.fingerprint,remote_id=excluded.remote_id,synced_at=excluded.synced_at`)
+        .run(link.memoryId, link.slot, link.slotEpoch, link.fingerprint, link.remoteId, Date.now(), link.memoryId);
+      connection.prepare('DELETE FROM claude_mem_saved_pending WHERE memory_id=? AND slot=? AND slot_epoch=?').run(link.memoryId, link.slot, link.slotEpoch);
+      if (saved.changes === 0) {
+        connection.prepare('INSERT OR IGNORE INTO claude_mem_saved_pending_deletes(remote_id,queued_at) VALUES (?,?)').run(link.remoteId, Date.now());
+        connection.exec('COMMIT');
+        return link.remoteId;
+      }
+      const current = connection.prepare('SELECT remote FROM memories WHERE id=?').get(link.memoryId) as { remote: string | null };
+      connection.prepare('UPDATE memories SET remote=? WHERE id=?').run(mergedRemoteJson(current.remote,
+        { provider: 'claudeMem', remoteId: link.remoteId, syncedAt: Date.now() }), link.memoryId);
+      if (prior && prior.remote_id !== link.remoteId) connection.prepare('INSERT OR IGNORE INTO claude_mem_saved_pending_deletes(remote_id,queued_at) VALUES (?,?)').run(prior.remote_id, Date.now());
+      connection.exec('COMMIT');
+      return prior && prior.remote_id !== link.remoteId ? prior.remote_id : null;
+    } catch (error) { connection.exec('ROLLBACK'); throw error; }
+  });
+}
+export async function brainAckClaudeMemSavedDelete(remoteId: string): Promise<void> {
+  await serial(() => open().prepare('DELETE FROM claude_mem_saved_pending_deletes WHERE remote_id=?').run(remoteId));
+}
+export async function brainListClaudeMemSavedDeletes(limit = 32): Promise<string[]> {
+  return open().prepare('SELECT remote_id FROM claude_mem_saved_pending_deletes ORDER BY queued_at LIMIT ?')
+    .all(Math.max(1, Math.min(Math.floor(limit), 128))).map(row => (row as { remote_id: string }).remote_id);
+}
+export async function brainClaudeMemSavedPendingCount(): Promise<number> {
+  return (open().prepare('SELECT count(*) AS total FROM claude_mem_saved_pending').get() as { total: number }).total;
+}
+export async function brainRemoveClaudeMemSavedLinks(memoryId: string): Promise<string[]> {
+  return serial(() => {
+    const connection = open();
+    const links = connection.prepare('SELECT remote_id FROM claude_mem_saved_links WHERE memory_id=?').all(memoryId) as Array<{ remote_id: string }>;
+    connection.exec('BEGIN IMMEDIATE');
+    try {
+      const insert = connection.prepare('INSERT OR IGNORE INTO claude_mem_saved_pending_deletes(remote_id,queued_at) VALUES (?,?)');
+      for (const row of links) insert.run(row.remote_id, Date.now());
+      connection.prepare('DELETE FROM claude_mem_saved_links WHERE memory_id=?').run(memoryId);
+      connection.prepare('DELETE FROM claude_mem_saved_pending WHERE memory_id=?').run(memoryId);
+      connection.exec('COMMIT');
+      return links.map(row => row.remote_id);
+    } catch (error) { connection.exec('ROLLBACK'); throw error; }
+  });
 }

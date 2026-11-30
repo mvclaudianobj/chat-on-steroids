@@ -28,7 +28,7 @@ const skeleton = `<!doctype html><html><body>
   <p id="jarvisSettingsStatus"></p><p id="jarvisProviderStatus"></p><textarea id="chatInput"></textarea>
   <p id="jarvisActiveChat" role="status"></p><p id="jarvisReadiness" role="status"></p>
   <span id="jarvisModelInfo"></span><button id="jarvisGoToChat"></button><button id="jarvisSetupChat" hidden></button>
-  <button id="jarvisTalk" hidden type="button" aria-pressed="false"></button><span id="jarvisStatus" hidden></span>
+  <button id="jarvisTalk" hidden type="button" aria-pressed="false"></button><button id="jarvisPauseSpeech" hidden type="button" aria-pressed="false">Pause</button><span id="jarvisStatus" hidden></span>
   <button id="jarvisRefreshAudio" type="button"></button>
   <button id="jarvisCreateCliProxyChat" hidden type="button"></button><button id="jarvisReturnChat" hidden type="button"></button>
   </body></html>`;
@@ -707,10 +707,31 @@ describe('Jarvis automatic voice for typed ChatGPT messages', () => {
     await f.nativeEvents([q], link);
     await f.nativeEvents([q, answerRow, completed('native-stop-turn', 4)], link);
     expect(f.nativeSpeak).toHaveBeenCalledOnce();
-    expect(page!.window.document.getElementById('jarvisPauseSpeech')).toBeNull();
+    expect(f.element<HTMLButtonElement>('jarvisPauseSpeech').hidden).toBe(true);
     f.hold(); await f.flush();
     expect(f.nativeStop).toHaveBeenCalledWith(chatA.id, chatA.conversationId, 'native-stop-answer');
     expect(f.element<HTMLElement>('jarvisStatus').textContent).not.toContain('Speaking');
+  });
+
+  it('pauses and resumes conventional provider audio without stopping or replaying its turn', async () => {
+    const f = await fixture({ selected: chatA });
+    const q = question('pause-audio-q', 1);
+    const link = turns('pause-audio-q', 'pause-audio-turn', 2);
+    await f.nativeEvents([q], link);
+    await f.nativeEvents([q, answer('pause-audio-answer', 'pause-audio-turn', 'Resposta convencional para pausar.', 3), completed('pause-audio-turn', 4)], link);
+    await vi.waitFor(() => expect(f.players).toHaveLength(1));
+    const pause = f.element<HTMLButtonElement>('jarvisPauseSpeech');
+    expect(pause.hidden).toBe(false);
+    pause.click();
+    expect(f.players[0]!.paused).toBe(true);
+    expect(pause.getAttribute('aria-pressed')).toBe('true');
+    expect(pause.textContent).toBe('Resume');
+    pause.click();
+    expect(f.players[0]!.paused).toBe(false);
+    expect(f.players[0]!.playAttempts).toBe(2);
+    expect(pause.getAttribute('aria-pressed')).toBe('false');
+    expect(f.speak).toHaveBeenCalledOnce();
+    expect(f.sendInput).not.toHaveBeenCalled();
   });
 });
 

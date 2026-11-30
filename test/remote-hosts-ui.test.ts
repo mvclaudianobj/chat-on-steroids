@@ -82,7 +82,7 @@ it('returns to create mode after a successful save without reusing the edited id
 });
 it('requires explicit confirmation for an edited address and cancel leaves profile unchanged',async()=>{
   edit();input('remoteName').value='server2';input('remoteAddress').value='changed.example';input('remoteSave').click();await tick();
-  const dialog=dom.window.document.querySelector<HTMLDialogElement>('dialog.plugin-dialog')!;
+  const dialog=dom.window.document.querySelector<HTMLDialogElement>('dialog.app-dialog')!;
   expect(dialog).not.toBeNull();
   expect(dom.window.document.activeElement?.textContent).toBe('Cancel');
   expect(await chooseInAppConfirm(dom,false)).toContain('marks2');

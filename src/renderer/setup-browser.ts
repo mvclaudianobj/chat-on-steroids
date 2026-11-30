@@ -76,6 +76,9 @@ export function initBrowserSetup(actions: {
     }
     $('browserExtensionStage').querySelector<HTMLElement>('.extension-help')!.hidden = gecko;
     ui($('extensionStepChatGpt'), 'textContent', () => t('Open ChatGPT in {0}', [label]));
+    // Since slots, the person's own browser pairs only on the popup's explicit Connect and the
+    // app's native approval; without this step a fresh install waited on the extension forever.
+    ui($('extensionStepConnect'), 'textContent', () => t('Click the Chat Marks extension icon in {0}, choose {1}, then allow this browser in the window Chat Marks opens', [label, quoted(t('Connect to Chat Marks'))]));
     if (external === 'firefox') return;
     const chromium = external;
     ui($('extensionStepOpen'), 'textContent', () => t('Open the extensions page in {0}', [label]));

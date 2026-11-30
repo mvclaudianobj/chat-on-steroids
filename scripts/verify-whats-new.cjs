@@ -30,7 +30,7 @@ app.whenReady().then(async () => {
     });
     const state = {config,hasApiKey:false,hasGoalKey:false,resolvedBinary:null,
       status:{state:'disconnected',surfaces:[]},bridge:{running:false,paired:false,present:false},
-      update:{current:params.get('version')||'2.1.54',latest:null,stage:'idle'}};
+      update:{current:params.get('version')||'2.1.56',latest:null,stage:'idle'}};
     const ok=data=>Promise.resolve({ok:true,data});
     window.seenCalls=0; window.openedLinks=[];
     window.api=new Proxy({getState:()=>ok(state),getLog:()=>ok([]),listProjects:()=>ok([]),
@@ -71,7 +71,7 @@ app.whenReady().then(async () => {
     const inkInsets=element=>sharedInkInsets(win,js,element);
 
     for (const theme of ['dark','light']) {
-      await open(`lang=en&theme=${theme}&seen=2.1.54&version=${appVersion}`);
+      await open(`lang=en&theme=${theme}&seen=2.1.55&version=${appVersion}`);
       await until(`document.getElementById('whatsNewDialog').open`);
       // Measure only once every entry animation has finished: a row still sliding up reads as an
       // icon sitting low in its badge.
@@ -82,10 +82,10 @@ app.whenReady().then(async () => {
           title:document.getElementById('whatsNewTitle').textContent,version:document.getElementById('whatsNewVersion').textContent,
           lead:document.getElementById('whatsNewLead').textContent,focus:document.activeElement.id,ring:document.activeElement.matches(':focus-visible'),
           sideways:list.scrollWidth>list.clientWidth,fits:list.scrollHeight<=list.clientHeight,clipped:[...list.querySelectorAll('b,span')].some(e=>e.scrollWidth>e.clientWidth+1)}})()`);
-      assert.equal(view.items,4,'Four highlights for 2.1.55.1');
+      assert.equal(view.items,4,'Four highlights for 2.1.56');
       assert.equal(view.title,"What's new");
       assert.equal(view.version,`Version ${appVersion}`);
-      assert.match(view.lead,/^Restore a turn.s edited files/);
+      assert.match(view.lead,/^Stuck turns you can end/);
       assert.equal(view.focus,'whatsNewDone','"Got it" has the focus');
       assert.equal(view.ring,false,'It opens without a focus ring; the keyboard brings one');
       assert.ok(Math.abs(view.left-view.right)<=1 && Math.abs(view.top-view.bottom)<=1,'The dialog is centred: '+JSON.stringify(view));
@@ -133,7 +133,7 @@ app.whenReady().then(async () => {
     await until(`!document.getElementById('whatsNewDialog').open`);
 
     // German, the longest of the catalogs here: translated, nothing cut, the actions in view.
-    await open(`lang=de&seen=2.1.54&version=${appVersion}`);
+    await open(`lang=de&seen=2.1.55&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     const de=await js(`(()=>{const list=document.getElementById('whatsNewList'),a=document.querySelector('.whats-new-actions').getBoundingClientRect();
@@ -145,7 +145,7 @@ app.whenReady().then(async () => {
     await shot('whats-new-de.png');
 
     // Escape dismisses it the same way.
-    await open(`lang=en&seen=2.1.54&version=${appVersion}`);
+    await open(`lang=en&seen=2.1.55&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     win.webContents.sendInputEvent({type:'keyDown',keyCode:'Escape'}); win.webContents.sendInputEvent({type:'keyUp',keyCode:'Escape'});
@@ -153,7 +153,7 @@ app.whenReady().then(async () => {
 
     // A short window: the list scrolls inside the dialog and both actions stay in view.
     win.setContentSize(720,460);
-    await open(`lang=en&seen=2.1.54&version=${appVersion}`);
+    await open(`lang=en&seen=2.1.55&version=${appVersion}`);
     await until(`document.getElementById('whatsNewDialog').open`);
     await pause(1100);
     const short=await js(`(()=>{const d=document.getElementById('whatsNewDialog').getBoundingClientRect(),a=document.querySelector('.whats-new-actions').getBoundingClientRect(),l=document.getElementById('whatsNewList');

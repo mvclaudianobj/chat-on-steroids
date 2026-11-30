@@ -15,10 +15,12 @@ if (!process.versions.electron) {
   const path = require('node:path');
   const { spawn } = require('node:child_process');
   const { removeHostApprovalFixture } = require('./fixtures/host-approval-cleanup.cjs');
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chat-marks-host-card-'));
+  const temp = process.env.COS_HOST_APPROVAL_TEMP ?? fs.mkdtempSync(path.join(os.tmpdir(), 'chat-marks-host-card-'));
   const env = { ...process.env, COS_HOST_APPROVAL_TEMP: temp };
   delete env.ELECTRON_RUN_AS_NODE;
-  const argv = [...(process.platform === 'linux' ? ['--no-sandbox'] : []), '--lang=en-US', __filename];
+  const electronUserData = path.join(temp, 'electron-userData');
+  const argv = [...(process.platform === 'linux' ? ['--no-sandbox'] : []),
+    `--user-data-dir=${electronUserData}`, '--lang=en-US', __filename];
   const child = spawn(require('electron'), argv, { env, stdio:'inherit', windowsHide:true });
   let completed = false;
   const finish = async (code) => {
@@ -49,6 +51,10 @@ const esbuild = require('esbuild');
 const root = path.resolve(__dirname, '..');
 const temp = process.env.COS_HOST_APPROVAL_TEMP;
 if (!temp || !fs.existsSync(temp)) throw new Error('Run the Electron approval fixture through its Node parent');
+// The authority bundle lives under the temporary profile. Resolve its external
+// packages from this checkout without consulting the caller's HOME or config.
+process.env.NODE_PATH = [path.join(root, 'node_modules'), process.env.NODE_PATH].filter(Boolean).join(path.delimiter);
+require('node:module').Module._initPaths();
 for (const [env, relative] of Object.entries({ HOME:'home', XDG_CONFIG_HOME:'config', XDG_CACHE_HOME:'cache', XDG_DATA_HOME:'data' })) {
   process.env[env] = path.join(temp, relative);
   fs.mkdirSync(process.env[env], { recursive:true });
@@ -70,6 +76,7 @@ const bundleOptions = {
 let approval;
 const rows = [];
 const notices = [];
+const decisions = [];
 const deps = {
   record:async (sessionId,progressId,text,anchor) => { rows.push({sessionId,progressId,text}); return anchor ?? {seq:1,time:1}; },
   notify:sessionId => { notices.push(sessionId); },
@@ -91,27 +98,40 @@ async function run() {
     assert.equal(payload.id,sessionId);
     return {ok:true,data:approval.approvalCardView(conversationId)};
   });
-  ipcMain.handle('sessions:answerApproval', (_event,payload) => {
-    assert.equal(payload.id,sessionId);
-    return {ok:true,data:approval.requestApprovalAnswer(conversationId,payload.cardId,payload.choice)};
+  ipcMain.handle('sessions:confirmHeldCard', (_event,payload) => {
+    assert.deepEqual(payload,{id:sessionId,cardId:'host-card-first',choice:'allow-once'});
+    const result=approval.requestApprovalAnswer(conversationId,payload.cardId,'allow');
+    decisions.push(result);
+    return result.ok ? {ok:true,data:{filed:true}} : {ok:false,error:result.error};
   });
-  window = new BrowserWindow({show:false, width:800, height:500, webPreferences:{
+  window = new BrowserWindow({show:true, width:800, height:500, webPreferences:{
     preload:path.join(root,'out/preload/index.js'), sandbox:true,
     contextIsolation:true, nodeIntegration:false, backgroundThrottling:false
   }});
-  const html = '<!doctype html><html lang="pt-BR"><body><main><h1>Permissão sintética</h1><button id="send">Permitir uma vez</button></main></body></html>';
-  await window.loadURL('data:text/html;charset=UTF-8,' + encodeURIComponent(html));
+  const preloadErrors = [];
+  window.webContents.on('preload-error', (_event, preloadPath, error) => preloadErrors.push(`${preloadPath}: ${error.message}`));
+  const fixtureHtml = path.join(temp, 'approval-fixture.html');
+  fs.writeFileSync(fixtureHtml, '<!doctype html><html lang="pt-BR"><body><main><h1>Permissão sintética</h1><div class="approval-card"><button id="allow" data-session-id="synthetic-session" data-card-id="host-card-first" data-approval-choice="allow-once">Permitir uma vez</button></div></main></body></html>');
+  await window.loadFile(fixtureHtml);
   const renderer = code => window.webContents.executeJavaScript(code);
-  assert.equal(await renderer('typeof window.api.approvalCard'), 'function');
-  assert.equal(await renderer('typeof window.api.answerApproval'), 'function');
+  assert.equal(await renderer('typeof window.api.approvalCard'), 'function', JSON.stringify(preloadErrors));
+  // No renderer-facing method can manufacture CEO consent.
+  assert.equal(await renderer('typeof window.api.answerApproval'), 'undefined');
 
   const now = Date.now();
   await approval.noteApprovalCard(conversationId,true,sessionId,deps,now,card('host-card-first'));
   const first = await renderer(`window.api.approvalCard(${JSON.stringify(sessionId)})`);
   assert.equal(first.data.id,'host-card-first');
   assert.equal(first.data.allow,true);
-  const sent = await renderer(`window.api.answerApproval(${JSON.stringify(sessionId)},'host-card-first','allow')`);
-  assert.equal(sent.data.ok,true);
+  await renderer(`document.getElementById('allow').click()`);
+  assert.equal(decisions.length,0,'Synthetic DOM click cannot authorize');
+  const rect=await renderer(`(()=>{const r=document.getElementById('allow').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+  window.webContents.sendInputEvent({type:'mouseMove',x:rect.x,y:rect.y});
+  window.webContents.sendInputEvent({type:'mouseDown',button:'left',clickCount:1,x:rect.x,y:rect.y});
+  window.webContents.sendInputEvent({type:'mouseUp',button:'left',clickCount:1,x:rect.x,y:rect.y});
+  for(let i=0;i<100&&decisions.length===0;i++)await new Promise(resolve=>setTimeout(resolve,25));
+  assert.equal(decisions.length,1,'Trusted Electron input reaches the isolated preload consent handler');
+  assert.equal(decisions[0].ok,true);
   const queued = approval.approvalAnswerFor(conversationId);
   assert.deepEqual({cardId:queued.cardId,choice:queued.choice},{cardId:'host-card-first',choice:'allow'});
   assert.equal(approval.settleApprovalAnswer(conversationId,queued.token,'dismissed'),true);
@@ -122,13 +142,9 @@ async function run() {
   assert.equal(second.data.answer,null);
   const waiting = rows.filter(row => row.text.includes('waiting for you'));
   assert.equal(new Set(waiting.map(row=>row.progressId)).size,2);
-  const stale = await renderer(`window.api.answerApproval(${JSON.stringify(sessionId)},'host-card-first','allow')`);
-  assert.equal(stale.data.error,'card_changed');
   assert.equal(approval.settleApprovalAnswer(conversationId,queued.token,'dismissed'),false);
-  const unsupported = await renderer(`window.api.answerApproval(${JSON.stringify(sessionId)},'host-card-second','always')`);
-  assert.equal(unsupported.data.error,'bad_choice');
   assert.equal(approval.approvalAnswerFor(conversationId),null);
-  console.log('Synthetic Electron approval assertions passed (two distinct host episodes, old-token replay blocked, no always grant)');
+  console.log('Synthetic Electron approval assertions passed (untrusted DOM click blocked; trusted native click required; no renderer consent API)');
 }
 
 // Destroy the renderer and retire the two synthetic handlers before exiting.
@@ -136,7 +152,7 @@ async function run() {
 function finish(code) {
   if (window && !window.isDestroyed()) window.destroy();
   ipcMain.removeHandler('sessions:approvalCard');
-  ipcMain.removeHandler('sessions:answerApproval');
+  ipcMain.removeHandler('sessions:confirmHeldCard');
   app.exit(code);
 }
 run().then(() => finish(0), error => {

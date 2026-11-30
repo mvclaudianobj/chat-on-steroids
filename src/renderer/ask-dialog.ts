@@ -1,4 +1,7 @@
 import { t } from './i18n.js';
+import { createUiDialog } from './ui-dialog.js';
+
+let nextAskFormId = 0;
 
 /**
  * A small in-app form for the few questions that used `window.prompt`: Electron does not implement
@@ -20,20 +23,10 @@ export function askConfirm(title: string, message: string, okLabel: string = t('
   const danger = typeof options === 'boolean' ? options : options.danger === true;
   const initialFocus = typeof options === 'boolean' ? 'cancel' : (options.initialFocus ?? 'cancel');
   return new Promise(resolve => {
-    const dialog = document.createElement('dialog');
-    dialog.className = 'plugin-dialog';
-    const head = document.createElement('div');
-    head.className = 'plugin-dialog-head';
-    const heading = document.createElement('h2');
-    heading.textContent = title;
-    head.append(heading);
-    const body = document.createElement('div');
-    body.className = 'plugin-dialog-body';
+    const { dialog, body, actions } = createUiDialog(title);
     const description = document.createElement('p');
     description.style.whiteSpace = 'pre-wrap';
     description.textContent = message;
-    const actions = document.createElement('div');
-    actions.className = 'pet-delete-actions';
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'btn';
@@ -43,8 +36,7 @@ export function askConfirm(title: string, message: string, okLabel: string = t('
     ok.className = danger ? 'btn btn-solid pet-delete-confirm file-dialog-danger' : 'btn btn-solid';
     ok.textContent = okLabel;
     actions.append(cancel, ok);
-    body.append(description, actions);
-    dialog.append(head, body);
+    body.append(description);
     let accepted = false;
     cancel.addEventListener('click', () => dialog.close());
     ok.addEventListener('click', () => { accepted = true; dialog.close(); });
@@ -57,15 +49,9 @@ export function askConfirm(title: string, message: string, okLabel: string = t('
 
 export function askFields(title: string, fields: AskField[], submit: string = t('OK')): Promise<string[] | null> {
   return new Promise(resolve => {
-    const dialog = document.createElement('dialog');
-    dialog.className = 'plugin-dialog';
-    const head = document.createElement('div');
-    head.className = 'plugin-dialog-head';
-    const heading = document.createElement('h2');
-    heading.textContent = title;
-    head.append(heading);
+    const { dialog, body, actions } = createUiDialog(title);
     const form = document.createElement('form');
-    form.className = 'plugin-dialog-body';
+    form.id = `ui-dialog-form-${++nextAskFormId}`;
     const inputs = fields.map(field => {
       const label = document.createElement('label');
       label.className = 'plugin-field';
@@ -122,8 +108,6 @@ export function askFields(title: string, fields: AskField[], submit: string = t(
       form.append(label);
       return input;
     });
-    const actions = document.createElement('div');
-    actions.className = 'pet-delete-actions';
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'btn';
@@ -132,9 +116,9 @@ export function askFields(title: string, fields: AskField[], submit: string = t(
     ok.type = 'submit';
     ok.className = 'btn btn-solid';
     ok.textContent = submit;
+    ok.setAttribute('form', form.id);
     actions.append(cancel, ok);
-    form.append(actions);
-    dialog.append(head, form);
+    body.append(form);
     let answer: string[] | null = null;
     const close = () => { if (dialog.open) dialog.close(); };
     cancel.addEventListener('click', close);

@@ -656,6 +656,7 @@ describe('three-slot renderer controls', () => {
     const view = initSlots(api as never, { toast: text => errors.push(text) });
     await view.refresh();
     const picker = document.getElementById('newChatSlot') as HTMLSelectElement;
+    expect(document.querySelector('#newChatSlotChoice span')?.textContent).toBe('Change slot');
     expect([...picker.options].map(option => option.textContent)).toEqual(['Slot 1', 'Slot 2']);
     expect(picker.options[1]!.title).toBe(`Slot 2: ${longLabel}`);
     expect(picker.title).toBe('Slot 1: Slot 1');

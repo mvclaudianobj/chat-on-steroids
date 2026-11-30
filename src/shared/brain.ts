@@ -4,6 +4,8 @@ import { z } from 'zod';
 export const brainProvenanceSchema = z.object({
   source: z.enum(['user', 'chat', 'import']),
   sessionId: z.string().max(120).optional(),
+  slot: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  slotAuthorityEpoch: z.string().regex(/^[a-zA-Z0-9_-]{1,120}$/).optional(),
   engine: z.string().max(80).optional(),
   importedFrom: z.object({ source: z.string().max(80), sourceId: z.string().max(200) }).strict().optional()
 }).strict();
@@ -19,13 +21,14 @@ export const brainSaveSchema = z.object({
   provenance: brainProvenanceSchema.default({ source: 'user' })
 }).strict();
 export type BrainSaveInput = z.input<typeof brainSaveSchema>;
+export const brainRemoteLinkSchema = z.object({ provider: z.string().max(80), remoteId: z.string().max(200), syncedAt: z.number().int().nonnegative() }).strict();
 export const brainMemorySchema = brainSaveSchema.extend({
   id: z.string().uuid(),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   deletedAt: z.number().int().nonnegative().optional(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/),
-  remote: z.object({ provider: z.string().max(80), remoteId: z.string().max(200), syncedAt: z.number().int().nonnegative() }).strict().optional()
+  remote: brainRemoteLinkSchema.extend({ links: z.array(brainRemoteLinkSchema).max(8).optional() }).strict().optional()
 });
 export type BrainMemory = z.infer<typeof brainMemorySchema>;
 
@@ -65,6 +68,16 @@ export const brainProvidersSchema = z.object({
   marksApi: brainMarksApiSchema.prefault({})
 }).strict();
 export type BrainProviders = z.infer<typeof brainProvidersSchema>;
+/** claude-mem's observer is separate from Brain's remote recall/sync providers. */
+export const CLAUDE_MEM_OBSERVER_PROVIDERS = ['chatmarks', 'gemini', 'openrouter', 'anthropic'] as const;
+export type ClaudeMemObserverProvider = typeof CLAUDE_MEM_OBSERVER_PROVIDERS[number];
+export const claudeMemObserverSchema = z.object({
+  provider: z.enum(CLAUDE_MEM_OBSERVER_PROVIDERS).default('chatmarks'),
+  model: z.string().trim().max(160).default(''),
+  /** Consent is bound to the exact third-party provider; null means no external use is allowed. */
+  consentFor: z.enum(['gemini', 'openrouter', 'anthropic']).nullable().default(null)
+}).strict();
+export type ClaudeMemObserverSettings = z.infer<typeof claudeMemObserverSchema>;
 export interface BrainProviderStatus {
   id: BrainProviderId | 'local';
   label: string;
@@ -103,6 +116,10 @@ export const brainSettingsSchema = z.object({
   remoteSync: z.boolean().default(false),
   enginesEnabled: z.boolean().default(false),
   historySearch: z.boolean().default(false),
+  /** Local Chat Marks memory can run independently from optional external CLI hooks. */
+  claudeMemEnabled: z.boolean().default(true),
+  claudeMemObserver: claudeMemObserverSchema.prefault({}),
+  claudeMemCliHooksInstalled: z.boolean().default(false),
   providers: brainProvidersSchema.prefault({})
 }).strict();
 export type BrainSettings = z.infer<typeof brainSettingsSchema>;

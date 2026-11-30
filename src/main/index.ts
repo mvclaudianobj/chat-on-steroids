@@ -2,6 +2,7 @@ import './dev-profile.js';
 import { LEGACY_PROFILE_NAMES, migrateLegacyData } from './legacy-data-migration.js';
 import { migrationCopy } from './legacy-data-migration-copy.js';
 import { abortPublishedCliInstallations } from './cli-source-install.js';
+import { appBrand, refreshNativeBrand } from './app-brand.js';
 import { closeRemoteSessions } from './remote/ssh.js';
 import { browserExtensionRequired, isNewer } from '../shared/types.js';
 import { sendDesktopInput, stopInputStartup } from './session/start-input.js';
@@ -59,7 +60,8 @@ import { initMarksVault, warmVaultRedaction } from './marks-vault.js';
 import { initDataBackup, startDataBackupScheduler, stopDataBackupScheduler } from './data-backup-ipc.js';
 import { applyPendingDataRestoreAtStartup } from './data-backup-pending.js';
 import { initBrain } from './brain/store.js';
-import { initBrainSettings, loadBrainSettings } from './brain/settings.js';
+import { getBrainSettings, initBrainSettings, loadBrainSettings, onBrainSettingsChanged } from './brain/settings.js';
+import { reconfigureClaudeMemRuntime, startClaudeMemRuntime, stopClaudeMemRuntime } from './brain/claude-mem-runtime.js';
 import { startBrainAutoCapture, drainBrainAutoCaptures } from './brain/auto-capture.js';
 import { initBrainEngineMcp, stopBrainEngineMcp } from './brain/engine-mcp.js';
 import { mainText, mainTextTranslations, onMainTextsChange, restoreMainTextTranslations } from './main-texts.js';
@@ -87,6 +89,7 @@ import { createOutboundTurnWatcher } from './notification-events.js';
 import { getWhatsAppWebStatus, getWhatsAppWebDeliveryStatus, resumeWhatsAppWeb, sendWhatsAppWeb, setWhatsAppWebInbound, stopWhatsAppWeb } from './notification-whatsapp-web.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
+import { initNetworkVnc, startNetworkVncOnAppStart, stopNetworkVnc } from './network-vnc.js';
 import { shutdownMarksLlm } from './marksllm-runtime.js';
 import { createWhatsAppDuplex, lastRelayableWhatsAppAnswer, completedWhatsAppAnswers } from './whatsapp-duplex.js';
 import { redactSecretText } from './redaction.js';
@@ -297,7 +300,7 @@ async function recoverMarksPanel(reason: MarkspanelAccessLoss): Promise<void> {
       await mobilePanel?.stop();
       mobilePanel = null;
     })(), stopAgentRuntimeGc(), stopBrainEngineMcp()] },
-    { name: 'auth process cleanup', budgetMs: 15_000, run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb({ strict: true }), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), pluginManager.close(), Promise.resolve().then(() => closeRemoteSessions()), Promise.resolve().then(() => loadedCosBrowser()?.stop())] },
+    { name: 'auth process cleanup', budgetMs: 15_000, run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb({ strict: true }), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), stopClaudeMemRuntime(), pluginManager.close(), Promise.resolve().then(() => closeRemoteSessions()), Promise.resolve().then(() => loadedCosBrowser()?.stop())] },
     { name: 'auth recorder flush', budgetMs: 10_000, run: () => [flushRecorder()] },
     { name: 'auth durable flush', budgetMs: 10_000, run: () => [flushSessions(), flushDurable()] }
   ], { info: logInfo, warn: logWarn, error: logError });
@@ -400,7 +403,7 @@ function createWindow(): void {
     ...(process.platform === 'darwin' ? { titleBarStyle: 'hidden' as const, titleBarOverlay: true } : {}),
     // Painted before the renderer loads, so a dark window never flashes white.
     backgroundColor: windowBackgroundForTheme(shownTheme(getConfig().ui.theme), getConfig().ui.appearance),
-    title: 'Chat Marks',
+    title: mainText(appBrand.displayName),
     webPreferences: {
       zoomFactor: UI_BASE_ZOOM,
       preload: path.join(__dirname, '../preload/index.js'),
@@ -685,7 +688,7 @@ function refreshTray(): void {
   const label = mainText(connected ? 'Connected' : offline ? (getStatus().offlineCause === 'service' ? 'OpenAI outage' : 'No internet') : 'Not connected');
   tray.setImage(trayIcon(running));
   // Not lowercased: that would break translated nouns ("Keine Internetverbindung").
-  tray.setToolTip(`Chat Marks — ${label}`);
+  tray.setToolTip(`${mainText(appBrand.displayName)} — ${label}`);
   const cosBrowser = loadedCosBrowser();
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -877,6 +880,7 @@ void app.whenReady().then(async () => {
   initSecretsPath(userData);
   initCluster(userData);
   initMarksVault(userData);
+  initNetworkVnc(userData);
   // The backup folder is made from the data folder the app really uses; nothing assumes its name.
   initDataBackup({ userData, defaultParent: app.getPath('documents'), appVersion: app.getVersion() });
   // Chat Marks: initialize the local Brain paths without reading any other app's data.
@@ -915,10 +919,19 @@ void app.whenReady().then(async () => {
   catch { logWarn('Legacy remote project names could not be migrated; existing names preserved'); }
   try { await loadBrainSettings(); }
   catch { logWarn('Brain settings unavailable; all model-facing Brain integrations remain disabled'); }
+  onBrainSettingsChanged(async (next, previous) => {
+    if (next.claudeMemEnabled === previous.claudeMemEnabled &&
+        JSON.stringify(next.claudeMemObserver) === JSON.stringify(previous.claudeMemObserver)) return;
+    await reconfigureClaudeMemRuntime({ enabled: next.claudeMemEnabled,
+      observerSettings: next.claudeMemObserver,
+      userData, appPath: app.getAppPath(), resourcesPath: process.resourcesPath, packaged: app.isPackaged });
+  });
   startupTiming.restore(await readDurable<unknown>(STARTUP_STATE));
   // Do not activate background Brain capture before authentication/recovery consent.
   savedWindowBounds = await readDurable<unknown>(WINDOW_BOUNDS_STATE);
   restoreMainTextTranslations(await readDurable<unknown>(MAIN_TEXTS_STATE));
+  refreshNativeBrand(window);
+  onMainTextsChange(() => refreshNativeBrand(window));
   await loadConnectorIdentity();
   if (windowActivation.isDisabled()) return;
   initControlApiPath(userData);
@@ -930,6 +943,7 @@ void app.whenReady().then(async () => {
   await restoreChatModels();
   if (windowActivation.isDisabled()) return;
   await loadConfig();
+  if (process.platform === 'linux') void startNetworkVncOnAppStart().catch(() => logWarn('network-vnc: optional startup was skipped'));
   // Restore/recovery and all bridge sends must see the same durable slot owner.
   // This is earlier than the first startBridge(), including IPC-triggered starts.
   installProductionSlotRouting();
@@ -985,6 +999,10 @@ void app.whenReady().then(async () => {
     catch { logError('MarksPanel recovery hold could not be cleared'); quitAfterAuthSuspension(); return; }
   }
   markStartup('account');
+  const brainSettings = getBrainSettings();
+  void startClaudeMemRuntime({ enabled: brainSettings.claudeMemEnabled, userData,
+    observerSettings: brainSettings.claudeMemObserver,
+    appPath: app.getAppPath(), resourcesPath: process.resourcesPath, packaged: app.isPackaged });
   stopBrainAutoCapture = startBrainAutoCapture();
   if (windowActivation.isDisabled()) return;
   await warmVaultRedaction();
@@ -1805,7 +1823,7 @@ app.on('will-quit', (event) => {
       {
         name: 'process cleanup',
         budgetMs: 15_000,
-        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), shutdownPetOverlay(), stopWhatsAppWeb(), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), pluginManager.close(),
+        run: () => [unifiedExecManager.terminateAllProcesses(), workspaceTerminalsExited(), stopComputerHelper(), stopNetworkVnc(), shutdownPetOverlay(), stopWhatsAppWeb(), voiceStudio.action('stop'), meshLlm.action('stop'), shutdownMarksLlm(), stopClaudeMemRuntime(), pluginManager.close(),
           // SFTP sessions of projects on a server (#1469): their ssh would outlive the app on Windows.
           Promise.resolve().then(() => closeRemoteSessions()),
           Promise.resolve().then(() => loadedCosBrowser()?.stop())]

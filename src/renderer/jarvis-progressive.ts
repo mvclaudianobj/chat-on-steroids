@@ -18,6 +18,8 @@ export class JarvisProgressiveAudio {
   private playing = false;
   private playbackRequested = false;
   private playbackStarting = false;
+  private paused = false;
+  private pauseEpoch = 0;
   private source: MediaSource | null = null;
   private buffer: SourceBuffer | null = null;
   private audio: HTMLAudioElement | null = null;
@@ -94,6 +96,18 @@ export class JarvisProgressiveAudio {
     });
   }
 
+  pause(): void {
+    this.paused = true;
+    this.pauseEpoch++;
+    this.audio?.pause();
+  }
+
+  resume(): void {
+    if (!this.paused || this.stopped) return;
+    this.paused = false;
+    this.pump();
+  }
+
   /** Silences immediately and forgets late network chunks, even for prefetched sentences. */
   cancel(): void {
     if (this.stopped) return;
@@ -163,7 +177,8 @@ export class JarvisProgressiveAudio {
   }
 
   private startPlayback(): void {
-    if (!this.audio || this.stopped || !this.playbackRequested || !this.audio.paused || this.playbackStarting) return;
+    if (!this.audio || this.stopped || this.paused || !this.playbackRequested || !this.audio.paused || this.playbackStarting) return;
+    const pauseEpoch = this.pauseEpoch;
     this.playbackStarting = true;
     void this.audio.play()
       .then(() => {
@@ -172,6 +187,10 @@ export class JarvisProgressiveAudio {
       .catch(error => {
         this.playbackStarting = false;
         if (this.stopped) return;
+        if (this.pauseEpoch !== pauseEpoch && error instanceof Error && error.name === 'AbortError') {
+          if (!this.paused) this.pump();
+          return;
+        }
         this.fail(error);
       });
   }

@@ -187,7 +187,7 @@ export async function prepareSessionPrompt(text: string, scope: PromptScope = {}
       agent = await brainAgentForChat(session.id, session.conversationId).catch(() => null);
     }
   }
-  const memory = scope.brainContext ? await brainContextBlock(authored, undefined, agent ?? undefined) : '';
+  const memory = scope.brainContext ? await brainContextBlock(authored, undefined, agent ?? undefined, scope.sessionId ?? undefined) : '';
   const controlMode = scope.getDesktopControlMode ? await scope.getDesktopControlMode() : scope.desktopControlMode ?? null;
   const core = [coreBase, controlMode ? desktopControlInstructions(controlMode) : ''].filter(Boolean).join('\n\n');
   if (memory) {

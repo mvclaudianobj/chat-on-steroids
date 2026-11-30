@@ -67,6 +67,16 @@ const rules: Array<{ kind: Category; expression: RegExp }> = [
 ];
 const dateEvidence = /(?:\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b20\d{2}\b|\b(?:janeiro|fevereiro|mar[cç]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b)/i;
 
+type ProvenSlotIdentity = { slot: 1 | 2 | 3; slotAuthorityEpoch: string } | null;
+function provenSlotIdentity(value: { slot?: number; slotAuthorityEpoch?: string }): ProvenSlotIdentity {
+  return (value.slot === 1 || value.slot === 2 || value.slot === 3) &&
+      typeof value.slotAuthorityEpoch === 'string' && /^[a-zA-Z0-9_-]{1,120}$/.test(value.slotAuthorityEpoch)
+    ? { slot: value.slot, slotAuthorityEpoch: value.slotAuthorityEpoch } : null;
+}
+function sameProvenSlotIdentity(left: ProvenSlotIdentity, right: ProvenSlotIdentity): boolean {
+  return left === null ? right === null : right !== null && left.slot === right.slot && left.slotAuthorityEpoch === right.slotAuthorityEpoch;
+}
+
 /** Exported to verify negative fixtures and explicit high-confidence decisions. */
 export function classifyAutoMemory(raw: string): AutoMemoryCandidate | null {
   const content = raw.normalize('NFC').trim().replace(/\s+/g, ' ');
@@ -89,7 +99,8 @@ export function classifyAutoMemory(raw: string): AutoMemoryCandidate | null {
 
 /** Verify the question is the exact authored message this committed turn answered. */
 async function sourceQuestion(sessionId: string, conversationId: string, end: End): Promise<{
-  text: string; messageId: string; scope: string; projectId: string | undefined
+  text: string; messageId: string; scope: string; projectId: string | undefined;
+  slot?: 1 | 2 | 3; slotAuthorityEpoch?: string
 } | null> {
   if (!end.turnId || !conversationId || end.continued || end.outcome !== 'completed') return null;
   const summary = await getSession(sessionId);
@@ -106,7 +117,8 @@ async function sourceQuestion(sessionId: string, conversationId: string, end: En
       (question.origin ?? question.seq) >= end.seq || start.seq >= end.seq) return null;
   if (question.inputId?.startsWith('input:') || question.source === 'mcp') return null;
   return { text: question.authoredText ?? question.message.text, messageId: questionId,
-    scope: brainProjectScope(summary.projectId), projectId: summary.projectId };
+    scope: brainProjectScope(summary.projectId), projectId: summary.projectId,
+    ...(provenSlotIdentity(summary) ?? {}) };
 }
 
 /** Invoked by the store only for new durable event writes, never at app startup. */
@@ -146,6 +158,7 @@ async function captureBrainTurnInner(sessionId: string, conversationId: string |
   const ends = await readRecentEvents(sessionId, 80, { kinds: ['turn_end'] });
   const latest = ends.find(row => row.kind === 'turn_end' && row.turnId === end.turnId);
   if (!current || current.conversationId !== conversationId || current.projectId !== source.projectId ||
+      !sameProvenSlotIdentity(provenSlotIdentity(current), provenSlotIdentity(source)) ||
       current.endedAt || latest?.kind !== 'turn_end' || latest.outcome !== 'completed') {
     await recordHealth('revoked', attempt); return;
   }
@@ -153,14 +166,17 @@ async function captureBrainTurnInner(sessionId: string, conversationId: string |
   const engine = isApiConversationId(conversationId) ? await chatEngine(sessionId) : 'chatgpt';
   if (!engine || markspanelAccessBlocked()) { await recordHealth('unknown-engine', attempt); return; }
   const agent = await brainAgentForChat(sessionId, conversationId);
+  if (agent && (!source.slot || !source.slotAuthorityEpoch)) { await recordHealth('revoked', attempt); return; }
   const kind = candidate.tags.includes('project') ? 'front'
     : candidate.tags.includes('preference') ? 'profile' : 'decision';
   const { memory, created } = agent
     ? await brainSaveAgentWithStatus(agent, kind, candidate.content,
-      { title: candidate.title, sessionId, conversationId, engine, automatic: true },
+      { title: candidate.title, sessionId, conversationId, engine, automatic: true,
+        ...(source.slot && source.slotAuthorityEpoch ? { slot: source.slot, slotAuthorityEpoch: source.slotAuthorityEpoch } : {}) },
       () => { requireMarkspanelAccess(); assertBrainAgentOwner(agent, sessionId, conversationId); })
     : await brainSaveWithStatus({ ...candidate, scope: source.scope, importance: 0.8,
-      provenance: { source: 'chat', sessionId, engine } }, requireMarkspanelAccess);
+      provenance: { source: 'chat', sessionId, engine,
+        ...(source.slot && source.slotAuthorityEpoch ? { slot: source.slot, slotAuthorityEpoch: source.slotAuthorityEpoch } : {}) } }, requireMarkspanelAccess);
   await recordHealth(created ? 'saved' : 'deduplicated', attempt);
   if (created) for (const listener of autoSavedListeners) listener(memory.id);
 }

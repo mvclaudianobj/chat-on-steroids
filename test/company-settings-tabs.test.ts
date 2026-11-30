@@ -43,6 +43,10 @@ it('keeps five accessible settings panels and routes existing actions to their o
     expect(panels[index]!.hidden).toBe(index !== 0);
   }
   expect(panels[0]!.querySelector('#companyRoleSettings')).not.toBeNull();
+  const aliasSection = panels[0]!.querySelector('#companyDisplayAliases')!;
+  expect([...aliasSection.querySelectorAll('h3,h4')].map(heading => heading.textContent)).toEqual([
+    'Employee aliases', 'Role aliases'
+  ]);
   tabs[1]!.click();
   expect(panels[1]!.querySelector('#companyChatBindings')).not.toBeNull();
   expect(panels[1]!.hidden).toBe(false);
@@ -89,4 +93,22 @@ it('supports arrow/Home/End, remembers the chosen panel and does not install tab
   w.document.getElementById('companyNewRequest')!.click();
   expect(dialog.querySelector('[role="tablist"]')).toBeNull();
   expect(dialog.classList.contains('company-dialog-settings')).toBe(false);
+});
+
+
+it('uses the shared accessible modal frame and keeps settings actions outside its scrolling body', async () => {
+  const { w } = await mount();
+  w.document.getElementById('companySettings')!.click();
+  const dialog = w.document.getElementById('companyDialog') as HTMLDialogElement;
+  expect(dialog.classList.contains('app-dialog')).toBe(true);
+  expect(dialog.getAttribute('aria-labelledby')).toBe('companyDialogTitle');
+  expect(dialog.querySelector('header.app-dialog-head #companyDialogTitle')).not.toBeNull();
+  expect(dialog.querySelector('#companyClose.app-dialog-close')?.getAttribute('aria-label')).toBe('Close');
+  expect(dialog.querySelector('div.app-dialog-body #companyRoleSettings')).not.toBeNull();
+  expect(dialog.querySelector('footer.app-dialog-actions #companyDialogActions')).toBeNull(); // footer itself carries id
+  expect(dialog.querySelector('footer#companyDialogActions.app-dialog-actions')).not.toBeNull();
+  expect(dialog.querySelector('.app-dialog-body #companyDialogActions')).toBeNull();
+  w.document.getElementById('companyClose')!.click();
+  expect(dialog.open).toBe(false);
+  expect(w.document.activeElement?.id).toBe('companySettings');
 });

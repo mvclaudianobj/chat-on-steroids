@@ -67,9 +67,9 @@ describe('committed turn to local FTS', () => {
     }
     throw new Error('Approval did not appear');
   }
-  async function turn(message: string, outcome: 'completed' | 'failed' = 'completed') {
+  async function turn(message: string, outcome: 'completed' | 'failed' = 'completed', slot?: 1 | 2 | 3) {
     const conversationId = `cosapi-${randomUUID()}`;
-    const session = await createSession({ title: 'Fixture', conversationId });
+    const session = await createSession({ title: 'Fixture', conversationId, ...(slot ? { slot } : {}) });
     const turnId = randomUUID();
     const text = { text: message, truncated: false, chars: message.length };
     await upsertMessageEvent(session.id, { time: Date.now(), source: 'app', kind: 'user_message', messageId: `api-user:${turnId}`, message: text });
@@ -98,6 +98,14 @@ describe('committed turn to local FTS', () => {
     expect(await brainSearch('escuro')).toHaveLength(1);
     expect(saved[0]!.remote).toBeUndefined();
     expect(await brainAutoHealth()).toMatchObject({ code: 'limit-or-repeat' });
+  });
+  it('preserves legacy slot owners without an authority epoch as unscoped chat history', async () => {
+    const legacy = await turn('Prefiro usar SQLite em todos os meus projetos locais atualmente.', 'completed', 2);
+    await captureBrainTurn(legacy.session.id, legacy.conversationId, legacy.end);
+    const [memory] = await brainList();
+    expect(memory).toMatchObject({ provenance: { source: 'chat', sessionId: legacy.session.id } });
+    expect(memory!.provenance).not.toHaveProperty('slot');
+    expect(memory!.provenance).not.toHaveProperty('slotAuthorityEpoch');
   });
   it('defaults off for fresh and partial migrated settings, without rewriting persisted opt-outs', async () => {
     expect(brainSettingsSchema.parse({}).autoCapture).toBe(false);

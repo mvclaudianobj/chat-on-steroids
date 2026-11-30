@@ -7,6 +7,8 @@ import { currentLanguage, ui, uiText, t, tn, initLanguage, onLanguageChange, set
 import { initSettingsBackup } from './settings-backup-dialog.js';
 import { initDataBackupUi } from './data-backup-ui.js';
 import { initLayoutPreviews } from './layout-previews.js';
+import { applyAppBrand } from './app-brand.js';
+import { APP_DISPLAY_NAME } from '../shared/app-brand-name.js';
 import { workerName } from './agent-panel.js';
 import { primaryShiftShortcut, primaryShortcut } from './shortcuts.js';
 import { desktopAccessProblem, paintDesktopAccessNotice } from './desktop-access-notice.js';
@@ -47,6 +49,7 @@ import { initSlots } from './slots.js';
 import { presentSetupReadyChecks, presentSetupWizardStep } from './setup-wizard-view.js';
 import { initProjectApprovalGrantsUi } from './approval-grants-ui.js';
 import { resolveSettingsTab } from './settings-tabs.js';
+import { initSettingsNavGroups } from './settings-nav-groups.js';
 import { matchesWords } from './palette.js';
 import { installNotificationCenter } from './notification-center.js';
 import { initJarvis } from './jarvis.js';
@@ -91,10 +94,12 @@ import { paintSharedTunnel } from './tunnel-warning.js';
 import { initMarksModulesUi } from './marks-modules-ui.js';
 import { initMarksVaultUi } from './marks-vault.js';
 import { initBrainUi } from './brain-ui.js';
+import { mountClaudeMemUi } from './claude-mem-ui.js';
 import { initSessionImportUi } from './session-import-ui.js';
 import { initCompanyUi } from './company-ui.js';
 import { mountBrainImport } from './brain-import-ui.js';
 import { initRemoteHostsUi } from './remote-hosts.js';
+import { initNetworkVncUi } from './network-vnc-ui.js';
 import { initClusterUi } from './cluster-ui.js';
 import { paintMarksCompatibility } from './platform-compat-ui.js';
 import { initAboutCopy, paintAbout } from './about-ui.js';
@@ -127,6 +132,7 @@ initLayoutPreviews();
 initMarksVaultUi(api);
 // Chat Marks: the local Brain page shares the Settings navigation and app IPC.
 const brainUi = initBrainUi(api);
+const claudeMemUi = mountClaudeMemUi(api);
 initSessionImportUi(api, () => selectedChatSession()?.id ?? null);
 const companyUi = initCompanyUi(api, sessionId => { showTab('chat'); void selectChatSession(sessionId); },
   sessionId => {
@@ -139,6 +145,7 @@ const companyUi = initCompanyUi(api, sessionId => { showTab('chat'); void select
 // Chat Marks H2: old-history search and confirmed imports on the Brain page.
 const brainImportUi = mountBrainImport(api, { showTab: name => showTab(name), selectChat: selectChatSession });
 initRemoteHostsUi(api);
+initNetworkVncUi(api as unknown as import('./network-vnc-ui.js').NetworkApi);
 initClusterUi(api);
 // Composer key hints name this computer's keys only: a Windows user never reads ⌘ first.
 ui($('followUpHint'), 'textContent', () => t('What a message you send while ChatGPT works does by default. {0} sends it the other way.', [primaryShiftShortcut(t('Enter'))]));
@@ -360,6 +367,7 @@ function placePermissions(tab: string): void {
 /** Set once the tour exists (below); leaving the chat screen ends a running tour quietly. */
 let stopTour: () => void = () => undefined;
 let refreshApprovalInbox: () => void = () => undefined;
+const revealSettingsNavGroup = initSettingsNavGroups($('tabs'));
 function showTab(requested: string): void {
   const { tab: initialName, agentPage } = resolveSettingsTab(requested);
   let name = initialName;
@@ -367,7 +375,7 @@ function showTab(requested: string): void {
   if (name === 'slots') name = 'setup'; // Existing deep links remain valid, without a second Slots page.
   if (name === 'setup') void slotsUi.refresh(true);
   if (name === 'company') void companyUi.refresh();
-  if (name === 'brain') { void brainUi.refresh(); void brainImportUi.refresh(); }
+  if (name === 'brain') { void brainUi.refresh(); void brainImportUi.refresh(); void claudeMemUi.refresh(); }
   if (name !== 'chat') stopTour();
   if (name === 'skills') openSkillsLibrary();
   placePermissions(name);
@@ -399,6 +407,7 @@ function showTab(requested: string): void {
     tab.classList.toggle('is-sel', tab.dataset.tab === name);
   }
   marksModulesUi.paintNavigation(name);
+  revealSettingsNavGroup(name);
   for (const item of document.querySelectorAll<HTMLElement>('[data-sidebar-page]')) item.classList.toggle('is-sel', item.dataset.sidebarPage === name);
   for (const panel of document.querySelectorAll<HTMLElement>('.panel')) {
     panel.classList.toggle('is-active', panel.dataset.panel === (agentPage ? 'chat' : name));
@@ -1243,7 +1252,11 @@ function save(over: { readOnly?: boolean; theme?: ThemeChoice; appearance?: Appe
     projects: { codeCheckpoints: $<HTMLInputElement>('codeCheckpoints').checked },
     ...chatPatch,
     // After the chat patch, which still carries the stored mcp settings it no longer edits.
-    mcp: { instructions: previous.mcp?.instructions ?? '', persistentUrls: $<HTMLInputElement>('mcpPersistentUrls').checked }
+    mcp: {
+      instructions: previous.mcp?.instructions ?? '',
+      persistentUrls: $<HTMLInputElement>('mcpPersistentUrls').checked,
+      suppressUnattributedNotices: $<HTMLInputElement>('mcpSuppressUnattributedNotices').checked
+    }
   };
   requestedSettings = patch;
 
@@ -1349,6 +1362,9 @@ async function saveSnapshot(patch: SettingsPatch, previous: AppState['config']):
     }
     if (state && (!requestedSettings || requestedSettings.projects?.codeCheckpoints === patch.projects?.codeCheckpoints)) {
       $<HTMLInputElement>('codeCheckpoints').checked = state.config.projects?.codeCheckpoints === true;
+    }
+    if (state && (!requestedSettings || requestedSettings.mcp?.suppressUnattributedNotices === patch.mcp?.suppressUnattributedNotices)) {
+      $<HTMLInputElement>('mcpSuppressUnattributedNotices').checked = state.config.mcp?.suppressUnattributedNotices === true;
     }
     // And the secrets shield: an unticked switch left by a refused save must not turn it off later.
     if (state && (!requestedSettings || requestedSettings.ui.secretsShield === patch.ui.secretsShield)) {
@@ -2028,6 +2044,7 @@ function presentedStatus(status: AppState['status']): AppState['status'] {
 }
 
 function apply(next: AppState, passive = false): void {
+  applyAppBrand(next.displayName ?? APP_DISPLAY_NAME);
   // An older key/status response must not restore a profile retired by a newer switch.
   if ((next.config.tunnel.profileEpoch ?? 0) < (state?.config.tunnel.profileEpoch ?? 0)) return;
   applyPluginsState(next);
@@ -2366,6 +2383,12 @@ function apply(next: AppState, passive = false): void {
   paintControlApiBind(next, previousState);
   applyChecked($<HTMLInputElement>('codeCheckpoints'), config.projects?.codeCheckpoints === true, previousState?.config.projects?.codeCheckpoints);
   applyChecked($<HTMLInputElement>('mcpPersistentUrls'), config.mcp?.persistentUrls === true, previousState?.config.mcp?.persistentUrls);
+  // The form owns this choice while snapshots are queued, even when a second click returns it
+  // to the previous saved value. A stale acknowledgement must not repaint it in that case.
+  // saveSnapshot restores the persisted value explicitly if a save is refused.
+  if (!requestedSettings) {
+    applyChecked($<HTMLInputElement>('mcpSuppressUnattributedNotices'), config.mcp?.suppressUnattributedNotices === true, previousState?.config.mcp?.suppressUnattributedNotices);
+  }
   // Stable URLs live only in the OS-backed secret store; without it they keep rotating.
   $<HTMLInputElement>('mcpPersistentUrls').disabled = next.secureStorage?.available === false && config.mcp?.persistentUrls !== true;
   // Another program held the kept port at this start: the tunnel must follow the new one.
@@ -3512,6 +3535,7 @@ for (const id of [
   'companyChatApproval',
   'codeCheckpoints',
   'mcpPersistentUrls',
+  'mcpSuppressUnattributedNotices',
   'privacyScreenshots',
   'phonePushEnabled',
   'phonePushTopic',

@@ -78,3 +78,14 @@ export interface PluginSnapshot {
   catalog: PluginCatalogEntry[];
   schemaRevision: number;
 }
+export interface OpenDesignStatus {
+  installed: boolean;
+  version: string | null;
+  daemon: 'healthy' | 'offline' | 'unknown';
+}
+export type OpenDesignCli = 'claude' | 'codex';
+export type OpenDesignCliState = 'missing' | 'ready' | 'configured' | 'managed' | 'changed' | 'unsafe' | 'unavailable';
+export interface OpenDesignCliTarget { cli: OpenDesignCli; state: OpenDesignCliState; path: string; reason?: string }
+export interface OpenDesignCliPlan { targets: OpenDesignCliTarget[] }
+export interface OpenDesignCliResult { applied: OpenDesignCli[]; skipped: Array<{ cli: OpenDesignCli; reason: string }>; cancelled?: boolean }
+export interface OpenDesignCliUndoResult { restored: OpenDesignCli[]; skipped: Array<{ cli: OpenDesignCli; reason: string }>; cancelled?: boolean }

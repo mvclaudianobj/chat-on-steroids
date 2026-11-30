@@ -11,6 +11,13 @@
  */
 export const MAIN_TEXTS = [
   'This also revokes the paired external browser profile for this slot.',
+  'Configure OpenDesign in CLI',
+  'Add OpenDesign to the selected CLI configuration?',
+  'Create a new configuration.',
+  'Add the OpenDesign MCP server while preserving existing settings.',
+  'Undo OpenDesign CLI setup',
+  'Restore the saved Claude and Codex configurations?',
+  'Files changed after setup will be left untouched.',
   'Workspace account verified',
   'Plugins initialized',
   'Chat and worker state restored',
@@ -228,6 +235,9 @@ export const MAIN_TEXTS = [
   'Existing files can be overwritten. No files are deleted. Secrets and common credential files are excluded.',
   'Authorize',
   'Let marks-coo press Allow once on tool approval cards in chats the Company provably owns?',
+  'Chat Marks (dev)',
+  'Chat Marks',
+  'About Chat Marks (dev)',
   'Open',
   'Show browser',
   'Hide browser',
@@ -536,7 +546,24 @@ export const MAIN_TEXTS = [
   'Disconnect external browser · Slot {0}',
   'Revoke this Chrome profile from slot {0}?',
   'This removes the slot-specific extension credential. Reconnect from that browser popup to pair again.',
-  'Revoke profile'] as const;
+  'Revoke profile',
+  'Configure CLI memory hooks',
+  'Confirm the selected CLI configuration changes',
+  'Undo CLI memory hooks',
+  'Restore the saved CLI configurations?',
+  'Files changed after integration will be left untouched.',
+  'Apply',
+  'Undo',
+  'Add managed SessionStart, UserPromptSubmit, PostToolUse, and Stop hooks.',
+  'Add managed Codex lifecycle hooks from the staged v16.1.3 event contract.',
+  'Enable Codex native hooks with codex_hooks = true.',
+  'Install a managed OpenCode V1 plugin for session context, prompts, and completed tools.',
+  'Register the managed file plugin while preserving other OpenCode plugins.',
+  'This target will be created.',
+  'External memory observer',
+  'Allow claude-mem to send conversation text to this provider?',
+  'Only new memory observations are sent. Private blocks and detected credentials are removed before capture. This provider may charge for usage. Chat Marks will not sign in to a trial or subscription.',
+  'Allow this provider'] as const;
 
 export type MainText = typeof MAIN_TEXTS[number];
 

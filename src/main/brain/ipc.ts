@@ -7,17 +7,21 @@ import { z } from 'zod';
 import { dialogLabel, mainText } from '../main-texts.js';
 import { BRAIN_PROVIDER_IDS, brainSaveSchema } from '../../shared/brain.js';
 import { logInfo, logWarn } from '../logger.js';
-import { combinedRecall, deleteRemoteCopy, providerStatuses, syncSavedMemory } from './recall.js';
+import { claudeMemSearch, combinedRecall, deleteRemoteCopy, providerStatuses, syncSavedMemory } from './recall.js';
 import { importMarksCodeCredential, storeProviderKey } from './provider-keys.js';
 import { brainPendingApprovals, decideBrainSaveApproval, onBrainApprovalsChanged } from './approval.js';
-import { brainDelete, brainDoctor, brainGet, brainList, brainListAuto, brainUndoableDeleteAuto, brainRestoreAuto, brainSave, brainSearch, brainStatus, brainUpdate } from './store.js';
+import { brainClaudeMemSavedPendingCount, brainDelete, brainDoctor, brainGet, brainList, brainListAuto, brainUndoableDeleteAuto, brainRestoreAuto, brainSave, brainSearch, brainStatus, brainUpdate } from './store.js';
 import { getBrainSettings, setBrainSettings } from './settings.js';
 import { BRAIN_IMPORT_ACTIONS } from '../../shared/brain-import.js';
+import { claudeMemImportStatus, runClaudeMemImportBatch, cancelClaudeMemImport } from './claude-mem-import.js';
+import { applyClaudeMemCliHooks, claudeMemCliHooksPlan, claudeMemRuntimeStatus, undoClaudeMemCliHooks, validateSelectedCliHooks } from './claude-mem-runtime.js';
 import { isBrainImportAction, runBrainImport } from './import/ipc.js';
 import { brainChatOf, brainChatTools, brainLatestAnswer } from './chat-memory.js';
 import { onBrainAutoSaved, brainAutoHealth } from './auto-capture.js';
 import { brainAgentForChat, brainAgentKind, assertBrainAgentOwner } from './agent-identity.js';
 import { brainSaveAgent } from './store.js';
+import { claudeMemObserverHasKey, isExternalClaudeMemObserver, storeClaudeMemObserverKey } from './claude-mem-provider.js';
+import { restartClaudeMemRuntime } from './claude-mem-runtime.js';
 
 const empty = z.object({}).strict();
 const query = z.object({ query: z.string().min(1).max(1000), limit: z.number().int().min(1).max(100).optional() }).strict();
@@ -26,7 +30,7 @@ const save = brainSaveSchema.omit({ provenance: true });
 /** `/remember` in a chat: the text, and the chat whose provenance and project scope it gets. */
 const chatSave = save.omit({ scope: true }).extend({ sessionId: z.string().min(1).max(120) }).strict();
 const chatOnly = z.object({ sessionId: z.string().min(1).max(120) }).strict();
-const actionSchema = z.enum(['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.autoList','memories.autoDelete','memories.autoUndo','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', ...BRAIN_IMPORT_ACTIONS]);
+const actionSchema = z.enum(['status','doctor','sources','settings.get','settings.set','recall','memories.list','memories.autoList','memories.autoDelete','memories.autoUndo','memories.search','memories.get','memories.save','chat.tools','chat.save','chat.saveLatestAnswer','memories.update','memories.delete','memories.export','pending.list','pending.decide','providers.test','providers.setKey','providers.importMarksCode', ...BRAIN_IMPORT_ACTIONS, 'claudeMem.status', 'claudeMem.runtime', 'claudeMem.search', 'claudeMem.observer.status', 'claudeMem.observer.configure', 'claudeMem.observer.setKey', 'claudeMem.hooks.status', 'claudeMem.hooks.plan', 'claudeMem.hooks.apply', 'claudeMem.hooks.undo', 'claudeMem.batch', 'claudeMem.cancel']);
 const providerId = z.enum(BRAIN_PROVIDER_IDS);
 /** Chat Marks H1b: whether ChatGPT still has to refresh the Core plugin to see the Brain tools. */
 async function chatgptRefreshState(): Promise<string | null> {
@@ -58,7 +62,86 @@ export function registerBrainIpc(getWindow: () => BrowserWindow | null): void {
       if (isBrainImportAction(action)) return await runBrainImport(action, payload, event => { if (!window.isDestroyed()) window.webContents.send('marksBrain:progress', event); });
       let data: unknown;
       switch (action) {
-        case 'status': empty.parse(payload ?? {}); data = { ...await brainStatus(), autoCaptureHealth: await brainAutoHealth(), chatgptRefresh: await chatgptRefreshState() }; break;
+        case 'claudeMem.status': empty.parse(payload ?? {}); data = await claudeMemImportStatus(); break;
+        case 'claudeMem.runtime': empty.parse(payload ?? {}); data = await claudeMemRuntimeStatus(); break;
+        case 'claudeMem.observer.status': {
+          empty.parse(payload ?? {});
+          const observer = getBrainSettings().claudeMemObserver;
+          data = { provider: observer.provider, consented: observer.provider === 'chatmarks' || observer.consentFor === observer.provider,
+            hasKey: await claudeMemObserverHasKey(observer) };
+          break;
+        }
+        case 'claudeMem.observer.configure': {
+          const input = z.object({ provider: z.enum(['chatmarks', 'gemini', 'openrouter', 'anthropic']), model: z.string().trim().max(160).default('') }).strict().parse(payload);
+          let consentFor: 'gemini' | 'openrouter' | 'anthropic' | null = null;
+          if (isExternalClaudeMemObserver(input.provider)) {
+            const label = input.provider === 'anthropic' ? 'Anthropic API key (paid API usage may be billed separately)' : input.provider === 'gemini' ? 'Google Gemini API key' : 'OpenRouter API key';
+            const confirmation = await dialog.showMessageBox(window, { type: 'warning', title: mainText('External memory observer'),
+              message: mainText('Allow claude-mem to send conversation text to this provider?'),
+              detail: `${label}\n\n${mainText('Only new memory observations are sent. Private blocks and detected credentials are removed before capture. This provider may charge for usage. Chat Marks will not sign in to a trial or subscription.')}`,
+              buttons: [mainText('Cancel'), mainText('Allow this provider')], defaultId: 0, cancelId: 0, noLink: true });
+            if (confirmation.response !== 1) { data = { cancelled: true }; break; }
+            consentFor = input.provider;
+          }
+          await setBrainSettings({ claudeMemObserver: { provider: input.provider, model: input.model, consentFor } });
+          data = { cancelled: false, provider: input.provider, consented: input.provider === 'chatmarks' || consentFor === input.provider };
+          break;
+        }
+        case 'claudeMem.observer.setKey': {
+          const input = z.object({ provider: z.enum(['gemini', 'openrouter', 'anthropic']), value: z.string().trim().min(8).max(16384), password: z.string().min(12).max(1024) }).strict().parse(payload);
+          const observer = getBrainSettings().claudeMemObserver;
+          if (observer.provider !== input.provider || observer.consentFor !== input.provider) throw new Error('Select and explicitly approve this observer before saving its key');
+          await storeClaudeMemObserverKey(input.provider, input.value, input.password);
+          if (getBrainSettings().claudeMemEnabled) await restartClaudeMemRuntime(observer);
+          data = true;
+          break;
+        }
+        case 'claudeMem.hooks.status': empty.parse(payload ?? {}); data = await claudeMemRuntimeStatus(); break;
+        case 'claudeMem.hooks.plan': {
+          const input = z.object({ selected: z.array(z.enum(['claude', 'codex', 'opencode'])).min(1).max(3) }).strict().parse(payload);
+          validateSelectedCliHooks(input.selected);
+          data = await claudeMemCliHooksPlan(input.selected);
+          break;
+        }
+        case 'claudeMem.hooks.apply': {
+          const input = z.object({ selected: z.array(z.enum(['claude', 'codex', 'opencode'])).min(1).max(3) }).strict().parse(payload);
+          validateSelectedCliHooks(input.selected);
+          const plan = await claudeMemCliHooksPlan(input.selected);
+          const targets = plan.targets.filter(target => target.status !== 'unsafe');
+          if (!targets.length) throw new Error('No selected CLI hook targets are safe to change');
+          const detail = targets.map(target => {
+            const change = target.id === 'claude-settings' ? mainText('Add managed SessionStart, UserPromptSubmit, PostToolUse, and Stop hooks.')
+              : target.id === 'codex-hooks' ? mainText('Add managed Codex lifecycle hooks from the staged v16.1.3 event contract.')
+              : target.id === 'codex-config' ? mainText('Enable Codex native hooks with codex_hooks = true.')
+              : target.id === 'opencode-plugin' ? mainText('Install a managed OpenCode V1 plugin for session context, prompts, and completed tools.')
+              : target.id === 'opencode-config' ? mainText('Register the managed file plugin while preserving other OpenCode plugins.') : target.change;
+            return `${target.file}\n  ${change}${target.status === 'missing' ? ` (${mainText('This target will be created.')})` : ''}`;
+          }).join('\n\n');
+          const confirmation = await dialog.showMessageBox(window, { type: 'warning', title: mainText('Configure CLI memory hooks'),
+            message: mainText('Confirm the selected CLI configuration changes'), detail,
+            buttons: [mainText('Cancel'), mainText('Apply')], defaultId: 0, cancelId: 0, noLink: true });
+          if (confirmation.response !== 1) { data = { applied: [], skipped: [], cancelled: true }; break; }
+          data = await applyClaudeMemCliHooks(input.selected);
+          break;
+        }
+        case 'claudeMem.hooks.undo': {
+          empty.parse(payload ?? {});
+          const confirmation = await dialog.showMessageBox(window, { type: 'warning', title: mainText('Undo CLI memory hooks'),
+            message: mainText('Restore the saved CLI configurations?'),
+            detail: mainText('Files changed after integration will be left untouched.'),
+            buttons: [mainText('Cancel'), mainText('Undo')], defaultId: 0, cancelId: 0, noLink: true });
+          data = confirmation.response === 1 ? await undoClaudeMemCliHooks() : { restored: [], skipped: [], cancelled: true };
+          break;
+        }
+        case 'claudeMem.search': {
+          const input = z.object({ slot: z.union([z.literal(1), z.literal(2), z.literal(3)]), query: z.string().trim().min(1).max(1000),
+            limit: z.number().int().min(1).max(12).default(6), includeHistory: z.boolean().default(false) }).strict().parse(payload);
+          data = await claudeMemSearch(input.slot, input.query, input.limit, input.includeHistory);
+          break;
+        }
+        case 'claudeMem.batch': { const { limit } = z.object({ limit: z.number().int().min(1).max(256).default(64) }).strict().parse(payload ?? {}); data = await runClaudeMemImportBatch(limit); break; }
+        case 'claudeMem.cancel': empty.parse(payload ?? {}); cancelClaudeMemImport(); data = true; break;
+        case 'status': empty.parse(payload ?? {}); data = { ...await brainStatus(), claudeMemSavedPending: await brainClaudeMemSavedPendingCount().catch(() => null), autoCaptureHealth: await brainAutoHealth(), chatgptRefresh: await chatgptRefreshState() }; break;
         case 'doctor': empty.parse(payload ?? {}); data = { ...await brainDoctor(), providers: await providerStatuses(true), chatgptRefresh: await chatgptRefreshState() }; break;
         case 'sources': empty.parse(payload ?? {}); data = await providerStatuses(false); break;
         case 'providers.test': {
@@ -78,7 +161,11 @@ export function registerBrainIpc(getWindow: () => BrowserWindow | null): void {
           break;
         }
         case 'settings.get': empty.parse(payload ?? {}); data = getBrainSettings(); break;
-        case 'settings.set': data = await setBrainSettings(payload); break;
+        case 'settings.set': {
+          if (payload && typeof payload === 'object' && !Array.isArray(payload) && Object.hasOwn(payload, 'claudeMemObserver'))
+            throw new Error('Use the native observer consent flow to change the claude-mem provider');
+          data = await setBrainSettings(payload); break;
+        }
         case 'recall': {
           const input = query.parse(payload);
           data = await combinedRecall(input.query, { limit: Math.min(input.limit ?? 8, 12) });
@@ -125,10 +212,14 @@ export function registerBrainIpc(getWindow: () => BrowserWindow | null): void {
             ? await brainSaveAgent(agent, brainAgentKind(answer ? ['chat'] : (fields as z.infer<typeof chatSave>).tags ?? []),
               answer ?? (fields as z.infer<typeof chatSave>).content,
               { title: answer ? chat.title : (fields as z.infer<typeof chatSave>).title, sessionId: chat.sessionId,
-                conversationId: session?.conversationId ?? undefined, engine: chat.engine },
+                conversationId: session?.conversationId ?? undefined, engine: chat.engine,
+                ...((session?.slot === 1 || session?.slot === 2 || session?.slot === 3) && session.slotAuthorityEpoch
+                  ? { slot: session.slot, slotAuthorityEpoch: session.slotAuthorityEpoch } : {}) },
               () => { requireMarkspanelAccess(); assertBrainAgentOwner(agent, chat.sessionId, session!.conversationId!); })
             : await brainSave({ ...(answer ? { content: answer, title: chat.title || undefined } : fields),
-              scope: chat.scope, provenance: { source: 'chat', sessionId: chat.sessionId, engine: chat.engine } }, requireMarkspanelAccess);
+              scope: chat.scope, provenance: { source: 'chat', sessionId: chat.sessionId, engine: chat.engine,
+                ...((session?.slot === 1 || session?.slot === 2 || session?.slot === 3) && session.slotAuthorityEpoch
+                  ? { slot: session.slot, slotAuthorityEpoch: session.slotAuthorityEpoch } : {}) } }, requireMarkspanelAccess);
           logInfo(`brain: saved memory (source=chat, ${action === 'chat.save' ? 'typed' : 'latest answer'}, ${memory.content.length} chars)`);
           requireMarkspanelAccess();
           const synced = agent ? [] : await syncSavedMemory(memory);
@@ -139,6 +230,11 @@ export function registerBrainIpc(getWindow: () => BrowserWindow | null): void {
           const input = save.partial().extend({ id: z.string().uuid() }).strict().parse(payload);
           const { id, ...changes } = input;
           data = await brainUpdate(id, changes);
+          if (data) {
+            requireMarkspanelAccess();
+            const synced = await syncSavedMemory(data as Awaited<ReturnType<typeof brainSave>>);
+            data = { ...(data as object), synced };
+          }
           break;
         }
         case 'memories.delete': {

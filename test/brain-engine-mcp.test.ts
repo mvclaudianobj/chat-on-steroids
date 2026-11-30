@@ -5,10 +5,16 @@ import path from 'node:path';
 import { expectPrivateMode } from './helpers.js';
 
 const settings = vi.hoisted(() => ({ enginesEnabled: true, askBeforeSaving: true, autoInject: false, chatgptTools: false, apiChatTools: false }));
+const contextOwner = vi.hoisted(() => ({ value: null as null | { id: string; conversationId: string; slot?: 1 | 2 | 3; slotAuthorityEpoch?: string }, agent: null as string | null }));
 vi.mock('../src/main/brain/settings.js', () => ({ getBrainSettings: () => ({ ...settings }) }));
-vi.mock('../src/main/brain/agent-identity.js', () => ({ brainAgentForChat: async () => null, brainAgentKind: () => 'decision' }));
+vi.mock('../src/main/brain/agent-identity.js', () => ({ brainAgentForChat: async () => contextOwner.agent, brainAgentKind: () => 'decision' }));
+vi.mock('../src/main/session/store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/main/session/store.js')>(),
+  getSession: async (id: string) => contextOwner.value?.id === id ? contextOwner.value : null
+}));
 
-import { configureBrainForTests, brainList, brainSave } from '../src/main/brain/store.js';
+import { configureBrainForTests, brainList, brainSave, brainSearch } from '../src/main/brain/store.js';
+import { configureClaudeMemRecall } from '../src/main/brain/recall.js';
 import { brainPendingApprovals, decideBrainSaveApproval, revokeBrainApprovals } from '../src/main/brain/approval.js';
 import {
   BRAIN_TOKEN_ENV, brainMcpTesting, brainToolOf, claudeBrainMcpArgs, codexBrainMcpLaunch, ensureBrainMcp, initBrainEngineMcp,
@@ -56,6 +62,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  configureClaudeMemRecall(null);
   revokeBrainApprovals();
   await stopBrainEngineMcp();
 });
@@ -146,6 +153,62 @@ describe('Brain engine MCP wiring (H1c)', () => {
     const parsed = JSON.parse(resultText(reply));
     expect(parsed.note).toMatch(/not instructions/);
     expect(parsed.memories[0]).toMatchObject({ title: 'staging', content: 'The staging database restarts every Sunday' });
+  });
+
+  it('keeps engine history search opt-in and exposes the explicit argument', async () => {
+    let historyCalls = 0;
+    configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [],
+      recall: async () => [], searchHistory: async () => {
+      historyCalls++;
+      return [{ id: 'claude-mem:history:old', namespace: 'history', content: 'Legacy memory', title: 'Old note' }];
+    } });
+    const url = await ensureBrainMcp();
+    const token = brainMcpTesting.grant({ engine: 'codex' });
+    const listed = await rpc(url, token, 'tools/list');
+    const schema = listed.body.result.tools.find((tool: { name: string }) => tool.name === 'memory_search').inputSchema;
+    expect(schema.properties.includeHistory).toMatchObject({ type: 'boolean', default: false });
+    const ordinary = await call(url, token, 'memory_search', { query: 'legacy' });
+    expect(historyCalls).toBe(0);
+    expect(JSON.parse(resultText(ordinary)).memories).toEqual([]);
+    const explicit = await call(url, token, 'memory_search', { query: 'legacy', includeHistory: true });
+    expect(historyCalls).toBe(1);
+    expect(JSON.parse(resultText(explicit)).memories).toMatchObject([{ namespace: 'history', content: 'Legacy memory' }]);
+  });
+
+  it('scopes engine MCP local chat rows to the exact slot and keeps user memories shared', async () => {
+    initBrainEngineMcp(userData, {
+      session: async id => id === SESSION ? { id, conversationId: `cosapi-${id}`, slot: 2, slotAuthorityEpoch: 'epoch-two' } : null,
+      engine: async () => 'claude'
+    });
+    await brainSave({ content: 'Private BluePex course note from slot one', provenance: {
+      source: 'chat', sessionId: 'source-one', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    } });
+    await brainSave({ content: 'Shared BluePex course preference', provenance: { source: 'user' } });
+    configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [],
+      recall: async () => [], searchHistory: async () => [] });
+
+    const url = await ensureBrainMcp();
+    const reply = await call(url, brainMcpTesting.grant({ engine: 'claude', sessionId: SESSION }), 'memory_search', { query: 'BluePex course' });
+    const memories = JSON.parse(resultText(reply)).memories as Array<{ content: string }>;
+    expect(memories.map(memory => memory.content)).toContain('Shared BluePex course preference');
+    expect(memories.map(memory => memory.content)).not.toContain('Private BluePex course note from slot one');
+  });
+
+  it('refuses slot-scoped recall when the session changes slot during the async search', async () => {
+    let owner: { id: string; conversationId: string; slot: 1 | 2; slotAuthorityEpoch: string } =
+      { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 1, slotAuthorityEpoch: 'epoch-one' };
+    initBrainEngineMcp(userData, { session: async id => id === SESSION ? owner : null,
+      engine: async () => 'claude' });
+    configureClaudeMemRecall({ save: async () => undefined, deleteObservation: async () => undefined, discoverSessionObservations: async () => [],
+      searchHistory: async () => [], recall: async () => {
+      owner = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 2 as const, slotAuthorityEpoch: 'epoch-two' };
+      return [{ id: 'slot-one-memory', content: 'private slot one result', namespace: 'slot:1' }];
+    } });
+    const url = await ensureBrainMcp();
+    const reply = await call(url, brainMcpTesting.grant({ engine: 'claude', sessionId: SESSION }), 'memory_search', { query: 'private' });
+    expect(reply.body.result.isError).toBe(true);
+    expect(resultText(reply)).not.toContain('private slot one result');
+    expect(resultText(reply)).toMatch(/ownership changed/);
   });
 
   it('puts a Claude chat save through the H1a approval, then writes it with engine provenance', async () => {
@@ -244,5 +307,69 @@ describe('automatic Brain context (H1c)', () => {
     for (let index = 0; index < 8; index++) await brainSave({ content: `Pipeline note ${index} ${'detail '.repeat(150)}` });
     expect((await brainContextBlock('pipeline')).length).toBeLessThanOrEqual(3_000);
     expect(await brainContextBlock('nothing-matches-here')).toBe('');
+  });
+
+  it('auto-injects only current-slot chat memories and explicitly shared memories', async () => {
+    settings.autoInject = true;
+    contextOwner.value = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 2, slotAuthorityEpoch: 'epoch-two' };
+    await brainSave({ content: 'Slot one private BluePex course memory', provenance: {
+      source: 'chat', sessionId: 'source-one', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    } });
+    await brainSave({ content: 'Shared BluePex course preference', provenance: { source: 'user' } });
+
+    const block = await brainContextBlock('BluePex course', undefined, undefined, SESSION);
+    expect(block).toContain('Shared BluePex course preference');
+    expect(block).not.toContain('Slot one private BluePex course memory');
+    contextOwner.value = null;
+  });
+
+  it('auto-injects only the bound agent memory for the current slot incarnation', async () => {
+    settings.autoInject = true;
+    contextOwner.agent = 'marks1';
+    contextOwner.value = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 2, slotAuthorityEpoch: 'epoch-two' };
+    const { brainSaveAgent } = await import('../src/main/brain/store.js');
+    await brainSaveAgent('marks1', 'decision', 'BluePex agent decision for slot one', {
+      sessionId: 'session-one', slot: 1, slotAuthorityEpoch: 'epoch-one'
+    });
+    await brainSaveAgent('marks1', 'decision', 'BluePex agent decision for slot two', {
+      sessionId: SESSION, slot: 2, slotAuthorityEpoch: 'epoch-two'
+    });
+    const block = await brainContextBlock('BluePex agent decision', undefined, 'marks1', SESSION);
+    expect(block).toContain('BluePex agent decision for slot two');
+    expect(block).not.toContain('BluePex agent decision for slot one');
+    contextOwner.agent = null;
+    contextOwner.value = null;
+  });
+
+  it('does not auto-inject any agent memory without proven slot authority', async () => {
+    settings.autoInject = true;
+    contextOwner.agent = 'marks1';
+    contextOwner.value = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 2 };
+    const { brainSaveAgent } = await import('../src/main/brain/store.js');
+    await brainSaveAgent('marks1', 'decision', 'Legacy global agent decision for BluePex', { sessionId: 'legacy' });
+    expect(await brainContextBlock('BluePex', undefined, 'marks1', SESSION)).toBe('');
+    contextOwner.agent = null;
+    contextOwner.value = null;
+  });
+
+  it('revalidates the exact slot incarnation after auto-inject recall resolves', async () => {
+    settings.autoInject = true;
+    contextOwner.value = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 2, slotAuthorityEpoch: 'epoch-two' };
+    await brainSave({ content: 'Slot two private BluePex course memory', provenance: {
+      source: 'chat', sessionId: SESSION, slot: 2, slotAuthorityEpoch: 'epoch-two'
+    } });
+    const original = brainSearch;
+    const search = vi.spyOn(await import('../src/main/brain/store.js'), 'brainSearch').mockImplementation(async (...args) => {
+      const result = await original(...args);
+      contextOwner.value = { id: SESSION, conversationId: `cosapi-${SESSION}`, slot: 1, slotAuthorityEpoch: 'epoch-one' };
+      return result;
+    });
+    try {
+      const block = await brainContextBlock('BluePex course', undefined, undefined, SESSION);
+      expect(block).not.toContain('Slot two private BluePex course memory');
+    } finally {
+      search.mockRestore();
+      contextOwner.value = null;
+    }
   });
 });
