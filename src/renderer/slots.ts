@@ -241,7 +241,7 @@ export function initSlots(api: SlotsApi, options: Options): {
           t('Create a Setup profile and select it in Setup → Slot {0} before enabling.', [slot]) : '');
       card.append(head, form, note, save);
       const revokeExternal = api.slotsRevokeExternal;
-      if ((config.browser !== 'cos' || config.externalBrowserEnabled === true) && revokeExternal) {
+      if (slotAllowsExternalBrowser(config) && revokeExternal) {
         const revoke = make('button', 'btn'); revoke.type = 'button';
         revoke.textContent = t('Revoke external browser profile');
         revoke.addEventListener('click', async () => {

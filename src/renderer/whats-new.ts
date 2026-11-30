@@ -659,7 +659,8 @@ const RELEASES: Readonly<Record<string, Release>> = {
  */
 function releaseEntry(version: string): Release | undefined {
   if (Object.hasOwn(RELEASES, version)) return RELEASES[version];
-  const base = /^(\d+\.\d+\.\d+)\.\d+$/.exec(version)?.[1];
+  const parts = version.split('.');
+  const base = parts.length === 4 ? parts.slice(0, 3).join('.') : undefined;
   return base && Object.hasOwn(RELEASES, base) ? RELEASES[base] : undefined;
 }
 

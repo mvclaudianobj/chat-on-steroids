@@ -1,6 +1,6 @@
 {
   "name": "chatmarks",
-  "version": "2.1.57+1",
+  "version": "2.1.57+2",
   "description": "Local coding bridge for ChatGPT over MCP, with native desktop control and approved-folder capability limits.",
   "license": "MIT",
   "author": "Chat On Steroids",

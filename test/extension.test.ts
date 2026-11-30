@@ -545,7 +545,7 @@ interface WorkerHarness {
   /** Fires Chrome's tab URL-change lifecycle event. */
   navigateTab(tabId: number, url: string): Promise<void>;
   /** Fires the extension install/update lifecycle event. */
-  installed(reason?: string): Promise<void>;
+  installed(reason?: string, previousVersion?: string): Promise<void>;
   startup(): Promise<void>;
   /** Fires the periodic maintenance alarm this worker schedules for itself. */
   fireAlarm(name?: string): Promise<void>;
@@ -614,7 +614,7 @@ function loadWorker(options: {
   const tabRemovedListeners: Array<(tabId: number) => void> = [];
   const tabCreatedListeners: Array<(tab: { id?: number; url?: string; pendingUrl?: string }) => void> = [];
   const tabUpdatedListeners: Array<(tabId: number, changeInfo: { url?: string; status?: string }, tab?: Record<string, unknown>) => void> = [];
-  const installedListeners: Array<(details: { reason: string }) => void> = [];
+  const installedListeners: Array<(details: { reason: string; previousVersion?: string }) => void> = [];
   const startupListeners: Array<() => void> = [];
   const alarmListeners: Array<(alarm: { name: string }) => void> = [];
   const knownTabs = new Map<
@@ -684,7 +684,7 @@ function loadWorker(options: {
         }
       },
       onInstalled: {
-        addListener(fn: (details: { reason: string }) => void) {
+        addListener(fn: (details: { reason: string; previousVersion?: string }) => void) {
           installedListeners.push(fn);
         }
       },
@@ -783,8 +783,8 @@ function loadWorker(options: {
       for (const fn of startupListeners) fn();
       for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setTimeout(resolve, 0));
     },
-    async installed(reason = 'update') {
-      for (const fn of installedListeners) fn({ reason });
+    async installed(reason = 'update', previousVersion?: string) {
+      for (const fn of installedListeners) fn({ reason, ...(previousVersion ? { previousVersion } : {}) });
       await new Promise((resolve) => setTimeout(resolve, 0));
       await new Promise((resolve) => setTimeout(resolve, 0));
     },
@@ -958,7 +958,7 @@ it('reports that an external Chrome profile needs explicit Slot 2 authorization'
   expect(fetch.mock.calls.map(call => new URL(String(call[0])).port)).toEqual(['8766']);
 });
 
-it('routes the default external Chrome extension to the sole configured external slot', async () => {
+it('keeps the default external Chrome extension on Slot 1 instead of moving it to another slot', async () => {
   const local = new FakeStorageArea();
   const session = new FakeStorageArea();
   const fetch = vi.fn(async (input: string) => {
@@ -972,9 +972,19 @@ it('routes the default external Chrome extension to the sole configured external
 
   const status = await worker.sendPopup({ type: 'status' });
 
-  expect(status).toMatchObject({ connected: true, paired: false, selectedSlot: 2, port: 8766 });
-  expect(fetch.mock.calls.map(([input]) => new URL(String(input)).port)).toEqual(['8765', '8766']);
-  expect(local.data).toMatchObject({ requestedSlot: 2, port: 8766, token: null });
+  expect(status).toMatchObject({ connected: false, selectedSlot: 1 });
+  expect(fetch.mock.calls.map(([input]) => new URL(String(input)).port)).not.toContain('8766');
+  expect(local.data).toMatchObject({ requestedSlot: 1 });
+});
+
+it('starts a real version update on Slot 1 but keeps the chosen slot across a same-version Reload', async () => {
+  const fetch = vi.fn(async () => response(503, {}));
+  const local = new FakeStorageArea({ requestedSlot: 2, port: 8766, token: 'slot-two-token' });
+  const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
+  await worker.installed('update', '1.6.0');
+  expect(local.data).toMatchObject({ requestedSlot: 2 });
+  await worker.installed('update', '1.5.0');
+  await vi.waitFor(() => expect(local.data).toMatchObject({ requestedSlot: 1, port: null, token: null }));
 });
 
 it('redirects an internal Slot 2 Chrome accessory to fixed port 8701 and keeps the slot header', async () => {

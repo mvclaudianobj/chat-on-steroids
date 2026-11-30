@@ -119,7 +119,9 @@ export interface SlotsSnapshot {
 
 /** External profiles are the primary browser unless the built-in COS owns the slot. */
 export function slotAllowsExternalBrowser(config: SlotConfig | null | undefined): boolean {
-  return !!config && (config.browser !== 'cos' || config.externalBrowserEnabled === true);
+  // Slot 1 is the default every install and update starts the person's browser on: it always
+  // accepts the extension, beside the built-in browser when that is its chat browser.
+  return !!config && (config.slot === 1 || config.browser !== 'cos' || config.externalBrowserEnabled === true);
 }
 
 export interface MoveSessionToSlotRequest {

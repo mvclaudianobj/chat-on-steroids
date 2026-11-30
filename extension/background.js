@@ -1308,15 +1308,10 @@ async function helloForDiscovery(candidate) {
   return body?.slotProofRefusal ? null : body;
 }
 
-async function followUniqueExternalSlot(body, anyInstance, followedSlotRedirect) {
-  if (followedSlotRedirect || requestedSlot !== 1 ||
-      (body?.externalBrowserSlot !== 2 && body?.externalBrowserSlot !== 3) ||
-      !Number.isInteger(body.externalBrowserPort) || body.externalBrowserPort <= 0) return null;
-  requestedSlot = body.externalBrowserSlot;
-  port = body.externalBrowserPort; token = null; portCheckedAt = 0; portCompatible = null;
-  disconnected = false; pairingError = null; connectionEpoch++;
-  await persist();
-  return discoverNow(true, anyInstance, true);
+async function followUniqueExternalSlot(_body, _anyInstance, _followedSlotRedirect) {
+  // The person's browser stays on the slot it chose (Slot 1 by default). Moving it to another
+  // slot is the person's own act in the popup: disconnect, choose the slot, connect.
+  return null;
 }
 
 /**
@@ -7539,9 +7534,23 @@ async function restoreOpenChatgptTabs() {
   }
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+/** A new install or a real version update starts on Slot 1, the default; a same-version Reload keeps the choice. */
+async function defaultSlotAfterInstall(details) {
+  const reason = details?.reason;
+  const updated = reason === 'update' && details?.previousVersion !== chrome.runtime.getManifest().version;
+  if (globalThis.__cosBrowserWorker || (reason !== 'install' && !updated) || requestedSlot === 1) return;
+  closeWakeSocket();
+  requestedSlot = 1;
+  port = null; token = null; portCheckedAt = 0; portCompatible = null;
+  accessoryMode = false;
+  disconnected = false; pairingError = null; connectionEpoch++;
+  await persist();
+}
+
+chrome.runtime.onInstalled.addListener(details => {
   void restoreOpenChatgptTabs().then(() => recoverDeferredRevivals()).catch(() => undefined);
   void load()
+    .then(() => defaultSlotAfterInstall(details))
     .then(() => ensurePaired())
     .catch(() => undefined)
     .then(() => scheduleRetry());

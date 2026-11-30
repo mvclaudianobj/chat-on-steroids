@@ -9,6 +9,12 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.57.2] — Chrome stays on Slot 1, Setup continues, What's New shows again
+### 💪 Better
+- **Chrome stays on Slot 1 by default.** Slot 1 always accepts the Chrome extension, beside the built-in browser when that is its chat browser, and the extension no longer moves itself to another slot. A new install or a version update starts on Slot 1; to use another slot, disconnect in the extension and connect to the slot you choose.
+- **Setup's Continue no longer stays disabled with "Update your extension".** A browser paired on Slot 2 or 3 counts for the extension step, and its installed version is kept current, so an already updated extension no longer reads as outdated.
+- **What's New shows after updating to a Chat Marks release.** A Chat Marks release (2.1.57.2) shows the highlights of the community release it includes, and the dialog waits for the unfinished-recovery prompt to close instead of being skipped.
+
 ## [2.1.57.1] — Community 2.1.57 on the Chat Marks line
 Includes everything in the community 2.1.57 release below. Chat Marks keeps its per-slot browser transports in the browser list, which already tells the built-in browser from the Chrome accessory.
 
