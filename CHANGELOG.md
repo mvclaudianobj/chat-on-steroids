@@ -9,6 +9,10 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.57.3] — An unconnected Chrome connects to Slot 1 by itself
+### 💪 Better
+- **Chrome connects to Slot 1 when it is connected to no slot.** After the extension updates, and each time Chat Marks opens, a browser that holds no slot's connection connects to Slot 1, the default. A browser Chat Marks already allowed reconnects silently; a new one still asks for your approval in Chat Marks, once per app start. A browser connected to another slot keeps it.
+
 ## [2.1.57.2] — Chrome stays on Slot 1, Setup continues, What's New shows again
 ### 💪 Better
 - **Chrome stays on Slot 1 by default.** Slot 1 always accepts the Chrome extension, beside the built-in browser when that is its chat browser, and the extension no longer moves itself to another slot. A new install or a version update starts on Slot 1; to use another slot, disconnect in the extension and connect to the slot you choose.

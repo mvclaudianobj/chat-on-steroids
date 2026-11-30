@@ -977,14 +977,41 @@ it('keeps the default external Chrome extension on Slot 1 instead of moving it t
   expect(local.data).toMatchObject({ requestedSlot: 1 });
 });
 
-it('starts a real version update on Slot 1 but keeps the chosen slot across a same-version Reload', async () => {
+it('connects an unconnected browser to Slot 1 after a real update, but keeps a connected slot', async () => {
   const fetch = vi.fn(async () => response(503, {}));
-  const local = new FakeStorageArea({ requestedSlot: 2, port: 8766, token: 'slot-two-token' });
+  const connected = new FakeStorageArea({ requestedSlot: 2, port: 8766, token: 'slot-two-token' });
+  const kept = loadWorker({ local: connected, session: new FakeStorageArea(), fetch });
+  await kept.installed('update', '1.5.0');
+  expect(connected.data).toMatchObject({ requestedSlot: 2, token: 'slot-two-token' });
+
+  const local = new FakeStorageArea({ requestedSlot: 2 });
   const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
   await worker.installed('update', '1.6.0');
   expect(local.data).toMatchObject({ requestedSlot: 2 });
   await worker.installed('update', '1.5.0');
-  await vi.waitFor(() => expect(local.data).toMatchObject({ requestedSlot: 1, port: null, token: null }));
+  await vi.waitFor(() => expect(local.data).toMatchObject({ requestedSlot: 1, defaultSlotConnectKey: 'extension:1.6.0' }));
+});
+
+it('asks once per app run to connect an unconnected browser to Slot 1', async () => {
+  const pairs: string[] = [];
+  const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+    const url = new URL(input);
+    if (url.pathname === '/hello') return url.port === '8765' || url.port === '8766'
+      ? response(200, { app: 'chat-on-steroids', paired: false, slot: url.port === '8765' ? 1 : 2, bridge: 15, run: 'run-a' })
+      : response(503, {});
+    if (url.pathname === '/pair') { pairs.push(String(init?.body ?? '')); return response(409, { error: 'native_approval_required_or_denied' }); }
+    return response(503, {});
+  });
+  const local = new FakeStorageArea({ requestedSlot: 2 });
+  const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
+  await worker.sendPopup({ type: 'status' });
+  await vi.waitFor(() => expect(local.data).toMatchObject({ requestedSlot: 1, defaultSlotConnectKey: 'app:run-a' }));
+  await vi.waitFor(() => expect(pairs.length).toBeGreaterThan(0));
+  expect(pairs.every(body => body.includes('"explicit":true'))).toBe(true);
+  const asked = pairs.length;
+  await worker.sendPopup({ type: 'status' });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(pairs.length).toBe(asked);
 });
 
 it('redirects an internal Slot 2 Chrome accessory to fixed port 8701 and keeps the slot header', async () => {

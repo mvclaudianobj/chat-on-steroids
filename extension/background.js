@@ -1472,6 +1472,10 @@ function acceptPort(candidate, body) {
     try { connectWakeSocket(); } catch { /* the alarm retries */ }
     void pumpBrowserControl().catch(() => undefined);
   }
+  // The app opened (or reopened) and this browser is connected to no slot: connect to Slot 1.
+  if (!globalThis.__cosBrowserWorker && !token && body.paired === false && portCompatible &&
+      typeof body.run === 'string' && body.run)
+    queueDefaultSlotConnect(`app:${body.run.slice(0, 64)}`);
   return { port: candidate, paired: body.paired === true, compatible: portCompatible, version: appVersion, bridge: appProtocol,
     instance: cleanInstance(body.instance) };
 }
@@ -7534,17 +7538,45 @@ async function restoreOpenChatgptTabs() {
   }
 }
 
-/** A new install or a real version update starts on Slot 1, the default; a same-version Reload keeps the choice. */
+/**
+ * A browser connected to no slot connects to Slot 1, the default: once after a new install or a
+ * real version update, and once per run of the app it finds. A browser that holds a slot's
+ * credential keeps its slot; moving it is the person's own act in the popup. Unknown to the app,
+ * the browser still needs the person's native approval in Chat Marks; a declined approval is not
+ * asked again until the next app run or update.
+ */
+async function connectDefaultSlotIfUnconnected(key) {
+  if (globalThis.__cosBrowserWorker || token !== null || pairing) return false;
+  const stored = await chrome.storage.local.get('defaultSlotConnectKey');
+  if (stored.defaultSlotConnectKey === key) return false;
+  await chrome.storage.local.set({ defaultSlotConnectKey: key });
+  if (requestedSlot !== 1) {
+    closeWakeSocket();
+    requestedSlot = 1;
+    port = null; portCheckedAt = 0; portCompatible = null;
+    accessoryMode = false;
+  }
+  disconnected = false; pairingError = null; connectionEpoch++;
+  await persist();
+  const result = await provision(true, true);
+  return !!(result && result.ok);
+}
+
+let defaultSlotConnectQueued = false;
+function queueDefaultSlotConnect(key) {
+  if (defaultSlotConnectQueued) return;
+  defaultSlotConnectQueued = true;
+  setTimeout(() => {
+    void connectDefaultSlotIfUnconnected(key).catch(() => false)
+      .finally(() => { defaultSlotConnectQueued = false; });
+  }, 0);
+}
+
 async function defaultSlotAfterInstall(details) {
   const reason = details?.reason;
   const updated = reason === 'update' && details?.previousVersion !== chrome.runtime.getManifest().version;
-  if (globalThis.__cosBrowserWorker || (reason !== 'install' && !updated) || requestedSlot === 1) return;
-  closeWakeSocket();
-  requestedSlot = 1;
-  port = null; token = null; portCheckedAt = 0; portCompatible = null;
-  accessoryMode = false;
-  disconnected = false; pairingError = null; connectionEpoch++;
-  await persist();
+  if (reason !== 'install' && !updated) return;
+  await connectDefaultSlotIfUnconnected(`extension:${chrome.runtime.getManifest().version}`);
 }
 
 chrome.runtime.onInstalled.addListener(details => {

@@ -852,6 +852,7 @@ describe('direct browser control over the paired bridge', () => {
     try {
       const hello = await request('GET', '/hello', { browser: profile, host: 'browser', engine: 'chrome', auth: null });
       expect(hello.body.externalBrowserSlot, JSON.stringify(hello.body)).toBeUndefined();
+      expect(hello.body.run, 'a per-run id lets an unconnected browser connect to Slot 1 once per app start').toMatch(/^[0-9a-f]{24}$/);
       const reply = await request('POST', '/pair', { browser: profile, host: 'browser', engine: 'chrome', auth: null, body: { explicit: true } });
       expect(reply.status, JSON.stringify(reply.body)).toBe(200);
       expect(await externalBrowserId(1)).toBe(profile);

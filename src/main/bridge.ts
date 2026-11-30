@@ -1117,6 +1117,9 @@ function browserOf(req: http.IncomingMessage): string | null {
 }
 type ExternalPairResult = { credential: string; generation: number } | { error: 'browser_profile_assigned_to_another_slot' } | null;
 const externalPairFlights = new Map<string, Promise<ExternalPairResult>>();
+/** Changes on every app start: an unconnected browser connects to Slot 1 once per run. */
+const BRIDGE_RUN_ID = randomBytes(12).toString('hex');
+
 async function pairExternalSlot(slot: ChatSlot, browserId: string, requestGeneration: number,
   accessory = false): Promise<ExternalPairResult> {
   const key = `${slot}:${browserId}`;
@@ -4368,7 +4371,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         accessoryPort: slotConfig?.browser === 'cos' && chromeAccessoryServer?.listening ? chromeAccessoryBoundPort : null,
         accessoryWakeConnected: chromeAccessory ? chromeAccessoryWake?.connected('accessory') === true : undefined,
         accessoryPollRequested: chromeAccessory && browserControl.accessoryNeedsPoll(browserId ?? '') && chromeAccessoryWake?.connected('accessory') !== true,
-        instance: await bridgeInstance() }, origin);
+        instance: await bridgeInstance(), run: BRIDGE_RUN_ID }, origin);
     }
     const stored = await getSecret('bridgeToken');
     return json(
