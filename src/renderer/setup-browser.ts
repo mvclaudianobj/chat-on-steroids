@@ -127,7 +127,7 @@ export function initBrowserSetup(actions: {
     // The browser keeps the extension off chatgpt.com (site access "On click", a revoked Firefox
     // permission): it can pair, but nothing could ever run on a ChatGPT page.
     const blocked = live && observation?.chatgptAccess === false;
-    ready = state.bridge.running && state.bridge.paired && (live || proof !== null) && knownVersion && !outdated && !blocked;
+    ready = state.bridge.running && (state.bridge.paired || state.bridge.externalPairedOtherSlot === true) && (live || proof !== null) && knownVersion && !outdated && !blocked;
     if (!steered) phase = ready ? 'location' : 'extension';
     const cos = browser === 'cos';
     $('browserExtensionStage').hidden = phase !== 'extension';

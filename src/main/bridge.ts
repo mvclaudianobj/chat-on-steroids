@@ -1922,6 +1922,9 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     // the app's native approval stores Slot 1's external credential, never the legacy token. A
     // fresh install therefore has only that grant, and Setup waited on the legacy token forever.
     paired: (stored !== null && stored !== BROWSER_DISCONNECTED) || await externalBrowserId(1) !== null,
+    // A profile paired with another slot still has the extension installed and approved; Setup's
+    // extension step counts it, since Slot 1 may run on the built-in browser.
+    externalPairedOtherSlot: await externalBrowserId(2) !== null || await externalBrowserId(3) !== null,
     // Seen for the user: a recent request, or the authenticated wake channel held open. The
     // extension makes requests only while it has a chat to serve, so a browser with no ChatGPT
     // tab open went "missing" a minute after start although it was connected all along.
@@ -2338,7 +2341,14 @@ function noteBrowserSeen(req: http.IncomingMessage, slot: ChatSlot = 1): boolean
   if (slot !== 1 && req.headers['x-extension-host'] === 'browser') {
     if (browser) noteExternalBrowserSeen(slot, browser);
     scheduleBrowserPresence();
-    return false;
+    // The lasting install evidence Setup reads belongs to the browser, not to a slot. A profile
+    // paired with Slot 2 or 3 left it at the version it last showed on Slot 1, so after an update
+    // Setup asked to update an extension that was already current, with no way to clear it.
+    const header = req.headers['x-extension-version'];
+    const version = typeof header === 'string' ? header.slice(0, 32) : null;
+    const recorded = externalBrowserProof();
+    return browser !== null && version !== null && (!recorded || recorded.browserId === browser) &&
+      noteExternalInstalled(browser, version);
   }
   const externalAppeared = noteExternalExtension(req);
   const wasPresent = browserPresent();

@@ -841,6 +841,29 @@ describe('direct browser control over the paired bridge', () => {
     }
   });
 
+  it('lets Setup count a browser paired on Slot 2 while Slot 1 runs the built-in browser, and refreshes its installed version', async () => {
+    const profile = `slot2setupprofile${randomUUID().replaceAll('-', '')}`;
+    const config = (slot: ChatSlot): SlotConfig => ({ slot, enabled: true, label: `Slot ${slot}`,
+      browser: slot === 1 ? 'cos' : 'chrome', externalBrowserEnabled: slot !== 1, profileId: `profile-${slot}`,
+      tabsToKeepOpen: 12, closeIdleTabsMinutes: 10, historyReadBudgetPerMinute: 2 });
+    installSlotRoutingBackend({ getSlotConfig: slot => config(slot), slotOfSession: async () => null,
+      connection: slot => ({ slot, state: 'disconnected', browserId: null, seenAt: null }) });
+    const port2 = await startSecondarySlotBridge(2, [0]);
+    try {
+      expect((await bridgeStatus()).externalPairedOtherSlot).toBe(false);
+      const reply = await request('POST', '/pair', { endpoint: `http://127.0.0.1:${port2}`, browser: profile,
+        host: 'browser', engine: 'chrome', auth: null, body: { explicit: true } });
+      expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+      const status = await bridgeStatus();
+      expect(status.externalPairedOtherSlot).toBe(true);
+      expect(status.externalExtension?.proof?.version).toBe(APP_VERSION);
+    } finally {
+      await stopSecondarySlotBridge(2);
+      await revokeExternalBrowser(2);
+      const { resetSlotRoutingForTests } = await import('../src/main/slot-routing.js'); resetSlotRoutingForTests();
+    }
+  });
+
   it('pairs the fixed Chrome accessory in an internal-browser slot and serves navigation without chat custody', async () => {
     browserControl.reset();
     await revokeExternalBrowser(2);
