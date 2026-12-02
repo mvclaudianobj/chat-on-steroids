@@ -694,6 +694,21 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .slot-setup-tabs button { border: 1px solid var(--line); background: transparent; color: inherit; border-radius: 7px; padding: 6px 12px; }
 .slot-setup-tabs button[aria-selected='true'] { border-color: var(--accent, var(--line)); font-weight: 700; }
 .slot-setup-details { min-width: 0; display: grid; gap: 9px; overflow-wrap: anywhere; }
+.slot-setup-accordion { min-width: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.slot-setup-accordion-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding: 14px 16px; cursor: pointer; list-style: none; background: var(--wash); }
+.slot-setup-accordion-head::-webkit-details-marker { display: none; }
+.slot-setup-accordion-head::after { content: '›'; grid-column: 2; grid-row: 1 / span 2; color: var(--soft); font-size: 22px; transition: transform 140ms ease; }
+.slot-setup-accordion[open] > .slot-setup-accordion-head::after { transform: rotate(90deg); }
+.slot-setup-accordion-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.slot-setup-accordion-title { font-size: calc(14px * var(--text-scale, 1)); }
+.slot-setup-accordion-summary { min-width: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); overflow-wrap: anywhere; }
+.slot-setup-accordion-content { display: grid; gap: 12px; padding: 14px 16px 16px; }
+.slot-setup-wizard-section { display: grid; gap: 12px; margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--line); }
+.slot-setup-accordion-content > .setup-track { margin-top: 4px; }
+.slot-setup-accordion-content > .wizard { margin: 0; }
+.slot-setup-accordion-content .slot-settings-card { margin-top: 0; }
+.slot-setup-accordion-content .slot-scoped-wizard { margin-top: 0; }
+.slot-setup-accordion-content [hidden] { display: none !important; }
 .slot-setup-expand { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
 .slot-ready-overview { border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
 .slot-ready-overview[hidden], .slot-scoped-wizard [data-slot-setup-editor][hidden] { display: none; }
@@ -702,6 +717,7 @@ details.connector[open] > summary .connector-chevron { transform: rotate(90deg);
 .slot-setup-details .slot-setup-warning { font-weight: 600; }
 .slot-setup-details .slot-setup-plugin-list { display: flex; flex-wrap: wrap; gap: 8px; }
 .slot-setup-details .slot-setup-plugin-list label { display: flex; gap: 5px; align-items: center; }
+@media (prefers-reduced-motion: reduce) { .slot-setup-accordion-head::after { transition: none; } }
 .new-chat-slot-choice { display: flex; gap: 6px; align-items: center; width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; padding: 6px; font-size: .83em; }
 .new-chat-slot-choice[hidden] { display: none; }
 .new-chat-slot-choice > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

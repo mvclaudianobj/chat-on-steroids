@@ -5776,7 +5776,9 @@ const HANDLERS = {
     }
     // This read runs only while a person has the popup open, never in maintenance. The app owns
     // the expiring offer, so suspension/restart cannot restore an old transfer grant.
-    const signIn = found && token && !disconnected && !globalThis.__cosBrowserWorker && !accessoryMode
+    // A Chrome accessory is exactly the browser that sits next to the built-in one on Slot 1,
+    // so it must still be able to hand its finished ChatGPT login to that browser.
+    const signIn = found && token && !disconnected && !globalThis.__cosBrowserWorker
       ? await call('/cos-browser/sign-in') : null;
     // The transfer button is for a finished login only: the active tab must be ChatGPT, and
     // ChatGPT itself must confirm an account there. An offer alone does not show it.

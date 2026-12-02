@@ -32,6 +32,39 @@ it('renders server text safely and does not claim Ready before tool discovery', 
   expect(document.querySelector('.plugin-card .pill')!.textContent).toBe('Ready');
 });
 
+it('updates OpenDesign setup status after its async status and plan load', async () => {
+  setLanguage('en');
+  state = { schemaRevision: 1, plugins: [], catalog: [{
+    id: 'opendesign', name: 'OpenDesign', description: 'Local design tools and skills through the OpenDesign MCP server.',
+    icon: 'opendesign', color: '#7057d9', source: { kind: 'command', command: '__chatmarks_opendesign__', args: ['mcp'] },
+    homepage: 'https://github.com/nexu-io/open-design', license: 'Apache-2.0', instructions: [], fields: []
+  }] };
+  api.pluginsSnapshot!.mockResolvedValue({ ok: true, data: state });
+  Object.assign(api, {
+    openDesignStatus: vi.fn().mockResolvedValue({ ok: true, data: { installed: true, version: '1.0.0-mock', daemon: 'healthy' } }),
+    openDesignCliPlan: vi.fn().mockResolvedValue({ ok: true, data: { targets: [
+      { cli: 'claude', state: 'ready', path: '/fixture/.claude/.mcp.json' },
+      { cli: 'codex', state: 'changed', path: '/fixture/.codex/config.toml', reason: 'Changed since setup' }
+    ] } })
+  });
+  initPlugins(); await tick();
+  (document.getElementById('pluginsAdd') as HTMLButtonElement).click();
+  [...document.querySelectorAll<HTMLButtonElement>('#pluginDialog .plugin-catalog-card')]
+    .find(card => card.querySelector('h3')?.textContent === 'OpenDesign')!.click();
+  await tick(); await tick();
+  expect(document.querySelector('#pluginDialog .plugin-setup-status')!.textContent).toBe('OpenDesign 1.0.0-mock · Daemon ready');
+  expect(document.querySelector('#pluginDialog .plugin-tool-preview')!.textContent).toContain('Claude Code · Ready to configure');
+  const actions = document.querySelectorAll<HTMLButtonElement>('#pluginDialog .plugin-detail-tools .plugin-actions button');
+  expect([...actions].filter(node => ['Configure in Claude Code', 'Configure in both', 'Undo OpenDesign CLI setup'].includes(node.textContent ?? '')).every(node => node.classList.contains('btn-secondary'))).toBe(true);
+  expect([...actions].find(node => node.textContent === 'Undo OpenDesign CLI setup')!.classList.contains('plugin-destructive')).toBe(true);
+  expect([...document.querySelectorAll<HTMLButtonElement>('#pluginDialog .plugin-detail-tools > button')].find(node => node.textContent === 'Check OpenDesign status')!.classList.contains('btn-secondary')).toBe(true);
+  const codex = [...actions].find(node => node.textContent === 'Configure in Codex')!;
+  expect(codex.disabled).toBe(true);
+  expect(codex.getAttribute('aria-describedby')).toBe('opendesign-target-codex');
+  expect(codex.parentElement!.getAttribute('title')).toBe('Changed since setup');
+  expect(document.querySelectorAll('#opendesign-target-codex').length).toBe(1);
+});
+
 it('keeps credential edits private and stable while status updates arrive', async () => {
   initPlugins(); await tick();
   [...document.querySelectorAll('button')].find((node) => node.textContent === 'Configure')!.click();

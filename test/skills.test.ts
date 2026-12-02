@@ -45,6 +45,37 @@ async function sourceFile(relative: string, contents: string | Buffer): Promise<
 }
 
 describe('managed Skills store', () => {
+  it('excludes credentials, environment files, logs, VCS and dependency folders from local package imports', async () => {
+    const packageRoot = path.join(sources, 'filtered');
+    await fs.mkdir(path.join(packageRoot, 'resources', 'node_modules', 'dependency'), { recursive: true });
+    await fs.mkdir(path.join(packageRoot, '.ssh'), { recursive: true });
+    await fs.mkdir(path.join(packageRoot, '.aws'), { recursive: true });
+    await fs.mkdir(path.join(packageRoot, '.venv'), { recursive: true });
+    await fs.mkdir(path.join(packageRoot, '.git'), { recursive: true });
+    await fs.writeFile(path.join(packageRoot, 'SKILL.md'), '---\nname: filtered\ndescription: safe\n---\n\nBody.');
+    await fs.writeFile(path.join(packageRoot, 'credentials-private.txt'), 'synthetic secret');
+    await fs.writeFile(path.join(packageRoot, '.env'), 'TOKEN=synthetic');
+    await fs.writeFile(path.join(packageRoot, 'run.log'), 'synthetic log');
+    await fs.writeFile(path.join(packageRoot, '.npmrc'), 'synthetic auth');
+    await fs.writeFile(path.join(packageRoot, 'private.pem'), 'synthetic key');
+    await fs.writeFile(path.join(packageRoot, '.ssh', 'id_ed25519'), 'synthetic key');
+    await fs.writeFile(path.join(packageRoot, '.aws', 'credentials'), 'synthetic secret');
+    await fs.writeFile(path.join(packageRoot, 'resources', 'guide.md'), 'safe resource');
+    await fs.writeFile(path.join(packageRoot, '.venv', 'private.txt'), 'synthetic secret');
+    await fs.writeFile(path.join(packageRoot, '.git', 'config'), 'synthetic private config');
+    await fs.writeFile(path.join(packageRoot, 'resources', 'node_modules', 'dependency', 'index.js'), 'synthetic code');
+
+    const wrongRoot = path.join(userData, 'wrong-root');
+    await fs.mkdir(wrongRoot);
+    await expect(importSkillPackage(packageRoot, undefined, { excludeSensitive: true, sourceRoot: wrongRoot }))
+      .rejects.toThrow('The local Skill no longer belongs to the selected plugin folder');
+    await importSkillPackage(packageRoot, undefined, { excludeSensitive: true, sourceRoot: sources });
+    const installed = path.join(userData, 'skills', 'filtered');
+    await expect(fs.readFile(path.join(installed, 'resources', 'guide.md'), 'utf8')).resolves.toBe('safe resource');
+    for (const relative of ['credentials-private.txt', '.env', 'run.log', '.npmrc', 'private.pem', '.ssh', '.aws', '.venv', '.git', 'resources/node_modules'])
+      await expect(fs.lstat(path.join(installed, relative))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('persists disabled managed skills without editing contents, excluding both explicit and automatic selection', async () => {
     const source = await sourceFile('review.md', '# Review\n\nSafe steps.');
     await importSkillFile(source);

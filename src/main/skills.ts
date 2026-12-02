@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { rawPromises as fs, rawRealpathNative } from './rawfs.js';
+import { isContained } from './sandbox.js';
 import { effectiveCapabilities, getConfig } from './config.js';
 import { approvedManagedSkillLink, sameSkillLink, type ApprovedSkillLink } from './skill-links.js';
 import { parseSkillFrontmatter } from './skill-metadata.js';
@@ -661,10 +662,22 @@ export function importSkillFile(sourcePath: string): Promise<SkillSummary> {
   });
 }
 
-async function packageDocument(sourcePath: string, installedId?: string): Promise<{ id: string; bytes: Buffer; revision: string }> {
+async function packageDocument(sourcePath: string, installedId?: string, expectedRoot?: string): Promise<{ id: string; bytes: Buffer; revision: string }> {
   if (!path.isAbsolute(sourcePath)) throw new Error('Choose an absolute skill package folder');
   const sourceDirectory = await fs.lstat(sourcePath);
   if (!sourceDirectory.isDirectory() || sourceDirectory.isSymbolicLink()) throw new Error('Choose a real skill package folder');
+  if (expectedRoot !== undefined) {
+    if (!path.isAbsolute(expectedRoot)) throw new Error('Choose a valid local plugin folder');
+    const rootStat = await fs.lstat(expectedRoot);
+    const rootReal = process.platform === 'win32' ? await rawRealpathNative(expectedRoot) : await fs.realpath(expectedRoot);
+    const sourceReal = process.platform === 'win32' ? await rawRealpathNative(sourcePath) : await fs.realpath(sourcePath);
+    const nativeEqual = process.platform === 'win32'
+      ? (left: string, right: string) => left.toLowerCase() === right.toLowerCase()
+      : (left: string, right: string) => left === right;
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !nativeEqual(rootReal, expectedRoot) ||
+        !isContained(rootReal, sourceReal) || nativeEqual(sourceReal, rootReal))
+      throw new Error('The local Skill no longer belongs to the selected plugin folder');
+  }
   const id = installedId ?? slugSkillId(path.basename(sourcePath));
   const sourceFile = path.join(sourcePath, SKILL_FILENAME);
   const sourceStat = await fs.lstat(sourceFile);
@@ -825,9 +838,11 @@ export function linkSkillPackage(id: string, source: GitHubSkillOrigin): Promise
 }
 
 /** Publish a complete selected package using the same serialized managed-library owner. */
-export function importSkillPackage(sourcePath: string, origin?: GitHubSkillOrigin): Promise<SkillSummary> {
+export function importSkillPackage(
+  sourcePath: string, origin?: GitHubSkillOrigin, options: { excludeSensitive?: boolean; sourceRoot?: string } = {}
+): Promise<SkillSummary> {
   return serial(async () => {
-    const document = await packageDocument(sourcePath);
+    const document = await packageDocument(sourcePath, undefined, options.sourceRoot);
     const id = document.id;
     const candidateRoot = requiredRoot();
     await reconcileOrphanedDisabledIds(candidateRoot);
@@ -837,7 +852,7 @@ export function importSkillPackage(sourcePath: string, origin?: GitHubSkillOrigi
     const names = await directoryNames(candidateRoot);
     if (names.some(name => name.toLowerCase() === id.toLowerCase())) throw new Error(`Skill "${id}" already exists`);
     const { publishSkillPackage } = await import('./skill-package.js');
-    await publishSkillPackage(sourcePath, candidateRoot, id, document.bytes, originBytes(origin, document.revision));
+    await publishSkillPackage(sourcePath, candidateRoot, id, document.bytes, originBytes(origin, document.revision), options);
     const records = await scan(candidateRoot);
     const installed = records.find(record => record.summary.id === id);
     if (!installed) throw new Error('The imported package changed during publication');

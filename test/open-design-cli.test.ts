@@ -1,68 +1,128 @@
-import { createHash } from 'node:crypto';
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { applyOpenDesignCli, planOpenDesignCli, undoOpenDesignCli } from '../src/main/plugins/open-design-cli.js';
+import type { OpenDesignCli } from '../src/shared/plugins.js';
 
 const roots: string[] = [];
 async function sandbox(): Promise<{ home: string; stateFile: string }> {
   const home = await mkdtemp(path.join(os.tmpdir(), 'chatmarks-opendesign-home-'));
   roots.push(home);
-  const stateFile = path.join(home, 'app-data', 'state', 'opendesign.json');
-  return { home, stateFile };
+  return { home, stateFile: path.join(home, 'app-data', 'state', 'opendesign.json') };
 }
-const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
-describe('OpenDesign CLI setup CAS safety', () => {
-  it('fails closed before touching existing or missing CLI configs when conditional replacement is unavailable', async () => {
+function cli(home: string, calls: string[][], fail?: string) {
+  return async ({ args, home: cliHome }: { executable: string; args: string[]; home: string }): Promise<string> => {
+    expect(cliHome).toBe(home);
+    calls.push(args);
+    if (args.includes('--print')) return '{"name":"open-design"}';
+    const kind = args[2] === 'claude-code' ? 'claude' : 'codex' as OpenDesignCli;
+    if (fail === kind && !args.includes('--uninstall')) throw new Error('fake CLI failure');
+    if (kind === 'claude') {
+      const file = path.join(home, '.claude.json');
+      let config: Record<string, unknown> = {};
+      try { config = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>; } catch { /* New file. */ }
+      const servers = (config.mcpServers ?? {}) as Record<string, unknown>;
+      if (args.includes('--uninstall')) delete servers['open-design'];
+      else servers['open-design'] = { command: '/fixture/open-design-od', args: ['mcp'] };
+      config.mcpServers = servers;
+      if (Object.keys(servers).length === 0) delete config.mcpServers;
+      await writeFile(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    } else {
+      const file = path.join(home, '.codex', 'config.toml');
+      await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      let current = '';
+      try { current = await readFile(file, 'utf8'); } catch { /* New file. */ }
+      const without = current.replace(/\n?\[mcp_servers\."?open-design"?\][\s\S]*?(?=\n\[|$)/g, '').trimEnd();
+      const next = args.includes('--uninstall') ? without : `${without}${without ? '\n\n' : ''}[mcp_servers.open-design]\ncommand = "/fixture/open-design-od"\nargs = ["mcp"]`;
+      await writeFile(file, next ? `${next}\n` : '', { mode: 0o600 });
+    }
+    return 'OpenDesign MCP configuration updated';
+  };
+}
+
+const executable = { command: '/fixture/open-design-od', version: '0.27.2' };
+
+describe('OpenDesign CLI setup', () => {
+  it('uses the official CLI to install only missing registrations and records owned targets', async () => {
     const { home, stateFile } = await sandbox();
-    const config = path.join(home, '.claude.json');
-    const original = '{"theme":"dark"}\n';
-    await writeFile(config, original, { mode: 0o600 });
-    await expect(applyOpenDesignCli({ home, stateFile, selected: ['claude', 'codex'],
-      executable: { command: path.join(home, 'open-design-od'), version: '0.27.2' }, confirmed: true }))
-      .rejects.toThrow('Safe automatic CLI file updates are unavailable');
-    await expect(readFile(config, 'utf8')).resolves.toBe(original);
-    await expect(readFile(path.join(home, '.codex', 'config.toml'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(readFile(stateFile)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect((await planOpenDesignCli(home, stateFile)).targets.map(row => row.state)).toEqual(['unavailable', 'unavailable']);
+    await writeFile(path.join(home, '.claude.json'), '{"theme":"dark","mcpServers":{"other":{"command":"keep"}}}\n', { mode: 0o600 });
+    const calls: string[][] = [];
+    const runner = cli(home, calls);
+    expect((await planOpenDesignCli(home, stateFile)).targets.map(row => row.state)).toEqual(['ready', 'missing']);
+
+    const result = await applyOpenDesignCli({ home, stateFile, selected: ['claude', 'codex'], executable, confirmed: true, runner });
+    expect(result).toEqual({ applied: ['claude', 'codex'], skipped: [] });
+    expect(calls).toEqual([
+      ['mcp', 'install', 'claude-code', '--print'], ['mcp', 'install', 'claude-code'],
+      ['mcp', 'install', 'codex', '--print'], ['mcp', 'install', 'codex'],
+    ]);
+    expect(JSON.parse(await readFile(path.join(home, '.claude.json'), 'utf8'))).toMatchObject({
+      theme: 'dark', mcpServers: { other: { command: 'keep' }, 'open-design': { command: '/fixture/open-design-od' } },
+    });
+    expect((await planOpenDesignCli(home, stateFile)).targets.map(row => row.state)).toEqual(['managed', 'managed']);
   });
 
-  it('preserves the current CLI file and safety backup when undo cannot conditionally replace it', async () => {
+  it('undoes through the official CLI and preserves user changes and other MCP entries', async () => {
     const { home, stateFile } = await sandbox();
-    const config = path.join(home, '.claude.json');
-    const backupFile = path.join(`${stateFile}.backups`, 'claude-test.bak');
-    const before = '{"theme":"dark"}\n';
-    const applied = '{"theme":"dark","mcpServers":{"open-design":{"command":"/fake/od"}}}\n';
-    const newer = '{"theme":"light","mcpServers":{"open-design":{"command":"other"}}}\n';
-    await mkdir(path.dirname(config), { recursive: true, mode: 0o700 });
-    await mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
-    await mkdir(path.dirname(backupFile), { recursive: true, mode: 0o700 });
-    await chmod(path.dirname(backupFile), 0o700);
-    await writeFile(config, newer, { mode: 0o600 });
-    await writeFile(backupFile, before, { mode: 0o600 });
-    await writeFile(stateFile, `${JSON.stringify({ schema: 1, snapshots: [{ cli: 'claude', file: config, existed: true,
-      backupFile, beforeHash: hash(before), afterHash: hash(applied) }] })}\n`, { mode: 0o600 });
+    await writeFile(path.join(home, '.claude.json'), '{"theme":"dark","mcpServers":{"other":{"command":"keep"}}}\n', { mode: 0o600 });
+    const calls: string[][] = [];
+    const runner = cli(home, calls);
+    await applyOpenDesignCli({ home, stateFile, selected: ['claude'], executable, confirmed: true, runner });
 
-    const result = await undoOpenDesignCli(home, stateFile);
-    expect(result.restored).toEqual([]);
-    expect(result.skipped).toEqual([{ cli: 'claude', reason: expect.stringContaining('Safe automatic restore or deletion is unavailable') }]);
-    await expect(readFile(config, 'utf8')).resolves.toBe(newer);
-    await expect(readFile(backupFile, 'utf8')).resolves.toBe(before);
-    await expect(readFile(stateFile, 'utf8')).resolves.toContain('claude-test.bak');
+    const configFile = path.join(home, '.claude.json');
+    const config = JSON.parse(await readFile(configFile, 'utf8')) as Record<string, unknown>;
+    config.theme = 'light';
+    await writeFile(configFile, `${JSON.stringify(config)}\n`, { mode: 0o600 });
+    const result = await undoOpenDesignCli(home, stateFile, executable, runner);
+
+    expect(result).toEqual({ restored: ['claude'], skipped: [] });
+    expect(calls.at(-1)).toEqual(['mcp', 'install', 'claude-code', '--uninstall']);
+    expect(JSON.parse(await readFile(configFile, 'utf8'))).toEqual({ theme: 'light', mcpServers: { other: { command: 'keep' } } });
+    await expect(readFile(stateFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('rejects a journal whose backup escapes the application backup directory', async () => {
+  it('does not replace an OpenDesign entry that was already configured by the user', async () => {
     const { home, stateFile } = await sandbox();
-    const config = path.join(home, '.claude.json');
-    const before = '{}\n';
-    await mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
-    await writeFile(config, before, { mode: 0o600 });
-    await writeFile(stateFile, `${JSON.stringify({ schema: 1, snapshots: [{ cli: 'claude', file: config, existed: true,
-      backupFile: path.join(home, 'outside', 'claude-test.bak'), beforeHash: hash(before), afterHash: hash(before) }] })}\n`, { mode: 0o600 });
-    await expect(undoOpenDesignCli(home, stateFile)).rejects.toThrow('Invalid integration journal target');
-    await expect(readFile(config, 'utf8')).resolves.toBe(before);
+    const original = '{"mcpServers":{"open-design":{"command":"user-choice"}}}\n';
+    await writeFile(path.join(home, '.claude.json'), original, { mode: 0o600 });
+    const calls: string[][] = [];
+    const result = await applyOpenDesignCli({ home, stateFile, selected: ['claude'], executable, confirmed: true, runner: cli(home, calls) });
+    expect(result.applied).toEqual([]);
+    expect(result.skipped).toHaveLength(1);
+    expect(calls).toEqual([]);
+    await expect(readFile(path.join(home, '.claude.json'), 'utf8')).resolves.toBe(original);
+  });
+
+  it('preserves an OpenDesign entry the user edited after setup and keeps undo ownership for review', async () => {
+    const { home, stateFile } = await sandbox();
+    const configFile = path.join(home, '.claude.json');
+    const calls: string[][] = [];
+    const runner = cli(home, calls);
+    await applyOpenDesignCli({ home, stateFile, selected: ['claude'], executable, confirmed: true, runner });
+
+    const config = JSON.parse(await readFile(configFile, 'utf8')) as Record<string, unknown>;
+    const servers = config.mcpServers as Record<string, unknown>;
+    servers['open-design'] = { command: '/user/selected/od', args: ['mcp', '--custom'] };
+    await writeFile(configFile, `${JSON.stringify(config)}\n`, { mode: 0o600 });
+
+    expect((await planOpenDesignCli(home, stateFile)).targets[0]).toMatchObject({ cli: 'claude', state: 'changed' });
+    const result = await undoOpenDesignCli(home, stateFile, executable, runner);
+    expect(result).toEqual({ restored: [], skipped: [{ cli: 'claude', reason: 'OpenDesign entry changed since setup; it was preserved.' }] });
+    expect(calls.some(args => args.includes('--uninstall'))).toBe(false);
+    expect(JSON.parse(await readFile(configFile, 'utf8'))).toMatchObject({
+      mcpServers: { 'open-design': { command: '/user/selected/od', args: ['mcp', '--custom'] } },
+    });
+    await expect(readFile(stateFile, 'utf8')).resolves.toContain('claude');
+  });
+
+  it('reports CLI failure without claiming ownership of a target', async () => {
+    const { home, stateFile } = await sandbox();
+    const calls: string[][] = [];
+    const result = await applyOpenDesignCli({ home, stateFile, selected: ['codex'], executable, confirmed: true, runner: cli(home, calls, 'codex') });
+    expect(result).toEqual({ applied: [], skipped: [{ cli: 'codex', reason: 'fake CLI failure' }] });
+    await expect(readFile(stateFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

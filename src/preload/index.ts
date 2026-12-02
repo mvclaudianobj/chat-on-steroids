@@ -28,6 +28,7 @@ import type { TurnTrace } from '../shared/turn-trace.js';
 import type { AgentOutputEvent, RunningExecProcess } from '../shared/background-exec.js';
 import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch, OpenDesignStatus, OpenDesignCli,
   OpenDesignCliPlan, OpenDesignCliResult, OpenDesignCliUndoResult } from '../shared/plugins.js';
+import type { LocalPluginsSnapshot } from '../shared/local-plugins.js';
 /**
  * The entire renderer-facing API.
  *
@@ -39,7 +40,7 @@ import type { PluginSnapshot, PluginInstallRequest, PluginConfigPatch, OpenDesig
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { TurnFileChange } from '../main/session/turn-changes.js';
 import type { AppState, Capabilities, CommitFlow, CompanionDiagnostics, Config, Diagnosis, LogEntry, SettingsBackupChoice } from '../shared/types.js';
-import type { ClusterIdentityView } from '../shared/cluster.js';
+import type { ClusterCapacityView, ClusterIdentityView } from '../shared/cluster.js';
 import type { SoundCue } from '../shared/sound-cues.js';
 import type { CommitState } from '../shared/project-git.js';
 import type { ScheduledRun } from '../main/scheduled-runs.js';
@@ -1005,6 +1006,10 @@ const api = {
   },
   openLegalNotices: () => call<void>('plugins:legalNotices'),
   pluginsSnapshot: () => call<PluginSnapshot>('plugins:snapshot'),
+  pluginsLocalSnapshot: () => call<LocalPluginsSnapshot>('plugins:localSnapshot'),
+  pluginsLocalChooseDirectory: () => call<LocalPluginsSnapshot>('plugins:localChooseDirectory'),
+  pluginsLocalClearDirectory: () => call<LocalPluginsSnapshot>('plugins:localClearDirectory'),
+  pluginsLocalImportSkill: (key: string) => call<ManagedSkill[]>('plugins:localImportSkill', { key }),
   openDesignStatus: () => call<OpenDesignStatus>('plugins:openDesignStatus'),
   openDesignCliPlan: () => call<OpenDesignCliPlan>('plugins:openDesignCliPlan'),
   openDesignCliApply: (selected: OpenDesignCli[]) => call<OpenDesignCliResult>('plugins:openDesignCliApply', { selected }),
@@ -1212,10 +1217,8 @@ const api = {
     ipcRenderer.on('vault:pending-changed', wrapped);
     return () => ipcRenderer.removeListener('vault:pending-changed', wrapped);
   },
-  cluster: (action: 'view' | 'update', payload?: { nickname?: string }) =>
-    action === 'view'
-      ? call<ClusterIdentityView>('cluster:request', { action: 'view' })
-      : call<ClusterIdentityView>('cluster:request', { action: 'update', payload }),
+  cluster: (action: 'view' | 'update' | 'capacity', payload?: { nickname?: string; enabled?: boolean; shareDefaultAccount?: boolean }) =>
+    call<ClusterIdentityView | ClusterCapacityView>('cluster:request', { action, ...(payload ? { payload } : {}) }),
   remoteHosts: (action: string, payload?: unknown) => {
     if (!['list', 'save', 'delete', 'impact', 'trash', 'restore', 'test', 'install', 'cancel', 'unlock', 'prepareKey', 'credentialAnswer', 'masterKeyAnswer', 'fingerprint', 'trust', 'project', 'preview', 'import', 'pending', 'decide', 'mode', 'modeView'].includes(action)) return Promise.resolve({ ok: false as const, error: 'Unknown remote action' });
     return call<unknown>(`remoteHosts:${action}`, payload);

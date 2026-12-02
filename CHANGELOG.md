@@ -9,6 +9,16 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.57.4] — Bring the Chrome login to the built-in browser again, local plugins, OpenDesign and a uniform slot Setup
+### ✨ New
+- **Local plugins and skills.** Plugins discovers the skills and plugins already on this computer and imports the ones you pick.
+- **OpenDesign in Plugins.** Set up OpenDesign's design tools for Claude Code, Codex or both, and undo it later without touching entries you changed yourself.
+- **Marks Cluster in Settings.** An opt-in page that shows this host's status and cluster quota through your Marks account, with a stable install ID you can copy and a local nickname. Chats and memory are never shared.
+### 💪 Better
+- **The same Setup layout in every slot.** Slots 1, 2 and 3 each open from one collapsed panel with a short summary (browser, profile, connection); inside it, the slot's settings come first and its setup wizard follows, with Back on the left and Next on the right.
+### 🐛 Fixed
+- **"Bring session to Chat Marks browser" is back.** With Chrome on Slot 1 beside the built-in browser, the extension popup again offers to bring Chrome's finished ChatGPT login to the built-in browser. It still needs the app's offer and your click; every other chat route stays closed to that Chrome.
+
 ## [2.1.57.3] — An unconnected Chrome connects to Slot 1 by itself
 ### 💪 Better
 - **Chrome connects to Slot 1 when it is connected to no slot.** After the extension updates, and each time Chat Marks opens, a browser that holds no slot's connection connects to Slot 1, the default. A browser Chat Marks already allowed reconnects silently; a new one still asks for your approval in Chat Marks, once per app start. A browser connected to another slot keeps it.

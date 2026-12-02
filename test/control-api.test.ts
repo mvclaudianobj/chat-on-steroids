@@ -197,7 +197,7 @@ describe('local control API listener', () => {
     const auth = { authorization: `Bearer ${token}` };
     const before = await request(port, '/v1/cluster/identity', { headers: auth });
     expect(before.status).toBe(200);
-    expect(before.body).toMatchObject({ version: 1, nickname: '' });
+    expect(before.body).toMatchObject({ version: 2, nickname: '', enabled: false, shareDefaultAccount: false });
     expect(before.body.installationId).toMatch(/^[a-f0-9]{32}$/);
 
     expect(before.body).not.toHaveProperty('privateKey');

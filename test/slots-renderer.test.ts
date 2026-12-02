@@ -32,6 +32,7 @@ beforeEach(() => {
       <button id="setupSlotTab3" data-setup-slot="3" role="tab">Slot 3</button>
     </div>
     <div id="setupSlotDetails" role="tabpanel"></div>
+    <div id="setupWizardHome" hidden></div>
     <div id="slotsCards"></div><div id="slotDisconnectedNotice" hidden>
       <span id="slotDisconnectedText"></span><span id="slotDisconnectedBrowserStatus" role="status"></span><button data-slot-browser-open="" type="button" hidden>Open browser</button><button id="openSlotsSettings">Open Slots settings</button>
     </div><div class="sess is-sel" data-slot="1"></div>
@@ -52,11 +53,19 @@ beforeEach(() => {
   for (const name of names) {
     const step = dom.window.document.createElement('li');
     step.className = 'step'; step.dataset.step = name;
+    if (name === 'browser') step.classList.add('is-open');
     const heading = dom.window.document.createElement('h3'); heading.textContent = name;
     const body = dom.window.document.createElement('div'); body.className = 'step-body';
+    const nav = dom.window.document.createElement('div'); nav.className = 'step-nav';
+    const back = dom.window.document.createElement('button'); back.className = 'btn step-back'; back.dataset.stepNav = 'back'; back.textContent = 'Back';
+    const next = dom.window.document.createElement('button'); next.className = 'btn step-next'; next.dataset.stepNav = 'next'; next.textContent = 'Next';
+    nav.append(back, next); body.append(nav);
     step.append(heading, body); wizard.append(step);
   }
-  dom.window.document.body.append(rail, wizard);
+  const track = dom.window.document.createElement('div'); track.className = 'setup-track';
+  track.append(rail);
+  const home = dom.window.document.getElementById('setupWizardHome')!;
+  home.append(track, wizard);
   for (const prop of ['window', 'document', 'Element', 'HTMLElement', 'Node'] as const) {
     vi.stubGlobal(prop, prop === 'window' ? dom.window : dom.window[prop]);
   }
@@ -72,6 +81,50 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); dom.window.close(); });
 
 describe('three-slot renderer controls', () => {
+  it('keeps each slot wizard inside its collapsed accessible configuration accordion', async () => {
+    const { initSlots } = await import('../src/renderer/slots.js');
+    state.setup = { profiles: [
+      { id: 'default', name: 'Principal', tunnelId: 'core-one', desktopTunnelId: 'desktop-one', pluginsTunnelId: 'plugins-one', hasApiKey: true },
+      { id: 'profile-two', name: 'Second', tunnelId: 'core-two', desktopTunnelId: 'desktop-two', pluginsTunnelId: 'plugins-two', hasApiKey: true },
+      { id: 'profile-three', name: 'Third', tunnelId: 'core-three', desktopTunnelId: 'desktop-three', pluginsTunnelId: 'plugins-three', hasApiKey: true }
+    ], plugins: [] };
+    state.slots[1] = { ...slot(1), setupProfileId: 'default' };
+    state.slots[2] = { ...slot(2, true), setupProfileId: 'profile-two' };
+    state.slots[3] = { ...slot(3, true), setupProfileId: 'profile-three' };
+    const view = initSlots(api as never, { toast: text => errors.push(text) });
+    await view.refresh();
+
+    for (const slotId of [1, 2, 3] as const) {
+      if (slotId !== 1) document.querySelector<HTMLButtonElement>(`[data-setup-slot="${slotId}"]`)!.click();
+      const accordion = document.querySelector<HTMLDetailsElement>('#setupSlotDetails [data-slot-accordion]')!;
+      const head = accordion.querySelector<HTMLElement>(':scope > summary')!;
+      expect(accordion.open).toBe(false);
+      expect(head.getAttribute('aria-expanded')).toBe('false');
+      expect(head.getAttribute('aria-controls')).toBe(accordion.querySelector(':scope > .slot-setup-accordion-content')?.id);
+      expect(head.textContent).toContain(`Slot ${slotId}`);
+      const wizard = slotId === 1 ? accordion.querySelector<HTMLElement>('#wizard')
+        : accordion.querySelector<HTMLElement>(`[data-slot-wizard="${slotId}"] .wizard`);
+      expect(wizard).not.toBeNull();
+      expect(wizard!.closest('[data-slot-accordion]')).toBe(accordion);
+      const next = wizard!.querySelector<HTMLButtonElement>('.step[data-step="browser"] .step-nav .step-next');
+      expect(next).not.toBeNull();
+      expect(next!.textContent).toContain('Next');
+      expect(wizard!.querySelector('.step.is-open .step-body')).not.toBeNull();
+      const wizardNavigation = wizard!.querySelector('.step[data-step="folder"] .step-nav');
+      expect(wizardNavigation?.querySelector('.step-back')).not.toBeNull();
+      expect(wizardNavigation?.querySelector('.step-next')).not.toBeNull();
+      const content = accordion.querySelector<HTMLElement>(':scope > .slot-setup-accordion-content')!;
+      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Save slot settings')).toHaveLength(1);
+      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Save Setup profile and plugins')).toHaveLength(1);
+      if (slotId === 1) expect(wizard!.closest('.slot-scoped-wizard')).not.toBeNull();
+      if (slotId === 2) expect(next!.classList.contains('btn-solid')).toBe(true);
+      head.click();
+      expect(accordion.open).toBe(true);
+      await vi.waitFor(() => expect(head.getAttribute('aria-expanded')).toBe('true'));
+    }
+    expect(errors).toHaveLength(0);
+  });
+
   it('B: renders live runtime per slot without equating connected tunnels with verified account or plugin', async () => {
     const { initSlots } = await import('../src/renderer/slots.js');
     state.setup = { profiles: [
@@ -496,7 +549,7 @@ describe('three-slot renderer controls', () => {
     await view.refresh();
     document.querySelector<HTMLButtonElement>('[data-setup-slot="2"]')!.click();
     const panel = document.getElementById('setupSlotDetails')!;
-    expect(panel.firstElementChild?.classList.contains('slot-setup-create-first')).toBe(true);
+    expect(panel.querySelector('.slot-setup-create-first')).not.toBeNull();
     expect(panel.querySelector('[data-slot-setup-create="2"]')).toBeTruthy();
     expect(panel.querySelector('[data-slot-setup-adopt="2"]')).toBeTruthy();
     const unowned = panel.querySelector<HTMLSelectElement>('[data-slot-setup-orphan]')!;
@@ -558,13 +611,16 @@ describe('three-slot renderer controls', () => {
     expect(scoped).toBeTruthy();
     expect(document.getElementById('wizard')).toBe(sourceWizard);
     expect(scoped.querySelectorAll('.wizard > .step[data-step]')).toHaveLength(8);
-    expect(scoped.querySelector('[data-slot-card="2"]')).toBeTruthy();
-    expect(scoped.querySelector('[data-slot-profile-name-edit]')).toBeTruthy();
-    expect(scoped.querySelector('[data-slot-plugin-id="p2"]')).toBeTruthy();
-    expect(scoped.textContent).toContain('API key in secure vault · Not connected');
-    expect(scoped.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.type).toBe('password');
-    expect(scoped.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.value).toBe('');
-    expect(scoped.querySelector('[data-slot-setup-key-save]')).not.toBeNull();
+    expect(scoped.querySelector('[data-slot-card="2"]')).toBeNull();
+    const accordionContent = scoped.closest('[data-slot-accordion]')?.querySelector(':scope > .slot-setup-accordion-content');
+    expect(accordionContent?.querySelector('[data-slot-card="2"]')).toBeTruthy();
+    expect(accordionContent?.querySelector('[data-slot-profile-name-edit]')).toBeTruthy();
+    expect(accordionContent?.querySelector('[data-slot-plugin-id="p2"]')).toBeTruthy();
+    expect(accordionContent?.textContent).toContain('API key in secure vault · Not connected');
+    expect(accordionContent?.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.type).toBe('password');
+    expect(accordionContent?.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.value).toBe('');
+    expect(accordionContent?.querySelector('[data-slot-setup-key-save]')).not.toBeNull();
+    expect(scoped.querySelector('[data-slot-profile-name-edit]')).toBeNull();
     scoped.querySelector<HTMLButtonElement>('[data-rail-step="connect"]')!.click();
     expect(scoped.querySelector<HTMLElement>('.step[data-step="connect"]')!.hidden).toBe(false);
     expect(scoped.querySelector<HTMLElement>('.step[data-step="browser"]')!.hidden).toBe(true);
@@ -574,11 +630,13 @@ describe('three-slot renderer controls', () => {
     expect(scoped.querySelector<HTMLElement>('[data-slot-runtime-ready]')?.textContent).toContain('Not verified');
     document.querySelector<HTMLButtonElement>('[data-setup-slot="3"]')!.click();
     const third = document.querySelector<HTMLElement>('[data-slot-wizard="3"]')!;
-    expect(third.querySelector('[data-slot-card="3"]')).toBeTruthy();
+    expect(third.querySelector('[data-slot-card="3"]')).toBeNull();
+    const thirdContent = third.closest('[data-slot-accordion]')?.querySelector(':scope > .slot-setup-accordion-content');
+    expect(thirdContent?.querySelector('[data-slot-card="3"]')).toBeTruthy();
     expect(third.querySelectorAll('.wizard > .step[data-step]')).toHaveLength(8);
-    expect((third.querySelector('[data-slot-profile-name-edit]') as HTMLInputElement).value).toBe('Independent Three');
-    expect(third.querySelector('[data-slot-setup-key-save]')).not.toBeNull();
-    expect(third.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.type).toBe('password');
+    expect((thirdContent?.querySelector('[data-slot-profile-name-edit]') as HTMLInputElement).value).toBe('Independent Three');
+    expect(thirdContent?.querySelector('[data-slot-setup-key-save]')).not.toBeNull();
+    expect(thirdContent?.querySelector<HTMLInputElement>('[data-slot-setup-key-input]')?.type).toBe('password');
     expect(third.querySelector('[data-slot-runtime-action="test"][data-slot-runtime-slot="3"]')).toBeTruthy();
     document.querySelector<HTMLButtonElement>('[data-setup-slot="1"]')!.click();
     expect(document.querySelector('[data-slot-wizard]')).toBeNull();
@@ -723,7 +781,7 @@ describe('three-slot renderer controls', () => {
     const panel = document.getElementById('setupSlotDetails')!;
     expect(panel.querySelector('[data-slot-setup-name]')).not.toBeNull();
     expect(panel.querySelector('[data-slot-setup-create]')).not.toBeNull();
-    expect(panel.firstElementChild?.classList.contains('slot-setup-create-first')).toBe(true);
+    expect(panel.querySelector('.slot-setup-create-first')).not.toBeNull();
     expect(panel.querySelector('[data-slot-profile-name-edit]')).toBeNull();
     expect(panel.querySelector('[data-slot-setup-profile]')).toBeNull();
     expect(panel.textContent).not.toContain('Choose an existing Setup profile.');

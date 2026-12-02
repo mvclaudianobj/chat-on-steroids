@@ -4535,7 +4535,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         accessoryWakeConnected: chromeAccessoryWake?.connected('accessory') === true,
         accessoryPollRequested: browserControl.accessoryNeedsPoll(browserOf(req) ?? '') && chromeAccessoryWake?.connected('accessory') !== true }, origin);
     }
-    if (route !== '/browser-control' || req.method !== 'POST')
+    // The login hand-off to the built-in browser is the other thing an accessory exists for:
+    // it is the external browser beside that built-in one, and the transfer still needs the
+    // app's own offer plus a click in the popup.
+    const signInTransfer = route === '/cos-browser/sign-in' && (req.method === 'GET' || req.method === 'POST');
+    if (!signInTransfer && (route !== '/browser-control' || req.method !== 'POST'))
       return json(res, 403, { error: 'chrome_accessory_route_forbidden' }, origin);
   }
 

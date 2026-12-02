@@ -1,8 +1,8 @@
 import { ipcMain, type BrowserWindow } from 'electron';
 import { z } from 'zod';
-import { clusterIdentityView, updateClusterIdentity } from './cluster.js';
+import { clusterCapacity, clusterIdentityView, updateClusterIdentity } from './cluster.js';
 
-/** Main-frame only; C1 exposes local identity and no enrollment/remote cluster operation. */
+/** Main-frame only; credentials remain in main and capacity is read-only. */
 export function registerClusterIpc(getWindow: () => BrowserWindow | null): void {
   ipcMain.handle('cluster:request', async (event, raw: unknown) => {
     const window = getWindow();
@@ -10,15 +10,20 @@ export function registerClusterIpc(getWindow: () => BrowserWindow | null): void 
       return { ok: false, error: 'Unauthorized window' };
     try {
       const request = z.object({
-        action: z.enum(['view', 'update']),
-        payload: z.object({ nickname: z.string().max(80).optional() }).strict().optional()
+        action: z.enum(['view', 'update', 'capacity']),
+        payload: z.object({ nickname: z.string().max(80).optional(), enabled: z.boolean().optional(), shareDefaultAccount: z.boolean().optional() }).strict().optional()
       }).strict().parse(raw);
       if (request.action === 'view') return { ok: true, data: await clusterIdentityView() };
-      if (!request.payload || request.payload.nickname === undefined)
+      if (request.action === 'capacity') return { ok: true, data: await clusterCapacity() };
+      if (!request.payload || Object.keys(request.payload).length === 0)
         throw new Error('Explicit identity update required');
       return { ok: true, data: await updateClusterIdentity(request.payload) };
-    } catch {
-      return { ok: false, error: 'Cluster identity operation unavailable or invalid' };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : '';
+      const code = message === 'Default Marks account is unavailable' ? 'default-account-unavailable'
+        : message === 'Cluster capacity unavailable' ? 'capacity-unavailable'
+          : 'cluster-operation-unavailable';
+      return { ok: false, error: code };
     }
   });
 }

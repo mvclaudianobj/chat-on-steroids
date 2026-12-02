@@ -921,6 +921,16 @@ describe('direct browser control over the paired bridge', () => {
       expect(heartbeat.body).not.toHaveProperty('inputs');
       expect(heartbeat.body).not.toHaveProperty('repairs');
 
+      // The accessory is the external browser beside the built-in one, so it may still read and
+      // answer the login hand-off offer; every other chat route stays closed to it.
+      const offer = await request('GET', '/cos-browser/sign-in', { endpoint: accessory, ...profileOptions, auth });
+      expect(offer.status).not.toBe(403);
+      expect(offer.body).not.toMatchObject({ error: 'chrome_accessory_route_forbidden' });
+      const handOff = await request('POST', '/cos-browser/sign-in', { endpoint: accessory, ...profileOptions, auth, body: {} });
+      expect(handOff.body).not.toMatchObject({ error: 'chrome_accessory_route_forbidden' });
+      expect((await request('GET', '/queue', { endpoint: accessory, ...profileOptions, auth })).body)
+        .toMatchObject({ error: 'chrome_accessory_route_forbidden' });
+
       // The same slot-scoped browser RPC is accepted on 8701 and rejected on its chat listener.
       const controlId = randomUUID();
       const poll = { action: 'poll', browserId: controlId, name: 'Chrome accessory Slot 2', enabled: true };

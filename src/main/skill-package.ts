@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { rawPromises as fs, rawRealpathNative } from './rawfs.js';
 import { isContained } from './sandbox.js';
+import { isExcludedLocalResource } from './local-plugin-policy.js';
 import { SKILL_ORIGIN_FILENAME } from '../shared/skills.js';
 
 const MAX_ENTRIES = 4096;
@@ -12,8 +13,19 @@ const identical = (a: Identity, b: Identity): boolean => a.dev === b.dev && a.in
 const nativeEqual = (a: string, b: string): boolean => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 const realpath = (file: string): Promise<string> => process.platform === 'win32' ? rawRealpathNative(file) : fs.realpath(file);
 
-export async function publishSkillPackage(source: string, root: string, id: string, expectedSkill: Buffer, origin?: Buffer): Promise<void> {
+export async function publishSkillPackage(
+  source: string, root: string, id: string, expectedSkill: Buffer, origin?: Buffer,
+  options: { excludeSensitive?: boolean; sourceRoot?: string } = {}
+): Promise<void> {
   const sourceReal = await realpath(source);
+  if (options.sourceRoot !== undefined) {
+    if (!path.isAbsolute(options.sourceRoot)) throw new Error('Choose a valid local plugin folder');
+    const rootStat = await fs.lstat(options.sourceRoot);
+    const rootReal = await realpath(options.sourceRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || !nativeEqual(rootReal, options.sourceRoot) ||
+        !isContained(rootReal, sourceReal) || nativeEqual(sourceReal, rootReal))
+      throw new Error('The local Skill no longer belongs to the selected plugin folder');
+  }
   const target = path.join(root, id);
   if (!isContained(root, target) || path.dirname(target) !== root) throw new Error('Invalid skill package destination');
   const createdFiles: Array<{ file: string; identity: Identity }> = [];
@@ -65,6 +77,7 @@ export async function publishSkillPackage(source: string, root: string, id: stri
       if (++entries > MAX_ENTRIES) throw new Error('Skill package exceeds 4096 entries');
       if (depth === 0 && entry.name === 'SKILL.md') continue;
       if (depth === 0 && entry.name === SKILL_ORIGIN_FILENAME) throw new Error('Skill packages cannot supply CoS origin metadata');
+      if (options.excludeSensitive && isExcludedLocalResource(entry.name)) continue;
       const current = path.join(from, entry.name), destination = path.join(to, entry.name);
       const stat = await fs.lstat(current);
       if (stat.isSymbolicLink()) throw new Error('Skill packages cannot contain symbolic links or junctions');

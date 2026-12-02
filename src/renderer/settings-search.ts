@@ -69,7 +69,11 @@ export function collectSettings(root: ParentNode = document): SettingEntry[] {
     // Setup's steps are found by name; opening one goes to that step.
     for (const step of page.querySelectorAll<HTMLElement>('.setup-rail button[data-rail-step]')) {
       const title = words(step.querySelector('.setup-rail-label'));
-      if (title && offered(step, page)) entries.push({ tab, page: pageName, section: '', title, detail: '', target: step });
+      // Slot 1's wizard is parked in #setupWizardHome while another slot or a closed panel shows;
+      // its steps stay findable and opening one brings Slot 1's panel back first.
+      const parked = step.closest<HTMLElement>('#setupWizardHome');
+      const shown = parked ? offered(step, parked) : offered(step, page);
+      if (title && shown) entries.push({ tab, page: pageName, section: '', title, detail: '', target: step });
     }
     for (const node of page.querySelectorAll<HTMLElement>('.settings-section-head, .setting, .field > label, .perm-main')) {
       if (agentsPage && node.closest('[data-agents-page]')?.getAttribute('data-agents-page') !== agentsPage) continue;
@@ -155,7 +159,17 @@ export function initSettingsSearch(options: { open(tab: string): void; shown(): 
   const open = (entry: SettingEntry): void => {
     reset();
     options.open(entry.tab);
-    if (entry.target.matches('[data-rail-step]')) entry.target.click();
+    if (entry.target.matches('[data-rail-step]')) {
+      if (entry.target.closest('#setupWizardHome')) {
+        document.querySelector<HTMLElement>('#setupSlotTabs [data-setup-slot="1"]')?.click();
+        const panel = document.querySelector<HTMLDetailsElement>('#setupSlotDetails details.slot-setup-accordion');
+        if (panel && !panel.open) {
+          panel.open = true;
+          panel.dispatchEvent(new Event('toggle'));
+        }
+      }
+      entry.target.click();
+    }
     if (entry.target.matches('[data-setup-slot]')) entry.target.click();
     for (let details = entry.target.parentElement?.closest('details'); details; details = details.parentElement?.closest('details')) details.open = true;
     // The page is laid out once it shows; scroll and focus after that frame.

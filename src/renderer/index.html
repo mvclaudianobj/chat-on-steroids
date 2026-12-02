@@ -468,14 +468,20 @@
         <section class="panel settings-standard-page appearance-panel scroll" data-panel="cluster" aria-labelledby="clusterTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
-              <div><h1 id="clusterTitle">Cluster</h1><p>Local installation identity and cluster settings.</p></div>
+              <div><h1 id="clusterTitle">Marks Cluster</h1><p id="clusterSubtitle">Use the default Marks account to view this host's status and quota.</p></div>
             </header>
             <section class="settings-section appearance-section" id="clusterSection">
-              <header class="settings-section-head"><div><h2>Cluster identity</h2><p>Local installation identity. Cluster networking and enrollment remain disabled in this phase.</p></div></header>
-              <div class="settings-surface pane appearance-settings-card" id="clusterSettings">
-                <div class="setting"><span class="setting-text"><b>Installation ID</b><em>Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><code id="clusterIdentity"></code></div>
-                <label class="setting"><span class="setting-text"><b>Installation nickname</b><em>Optional local name shown to future cluster controls.</em></span><input id="clusterNickname" type="text" maxlength="80" autocomplete="off" spellcheck="false" /></label>
-                <button type="button" class="btn" id="clusterSave">Save cluster identity</button>
+              <header class="settings-section-head"><div><h2 id="clusterSectionTitle">Marks Cluster</h2><p id="clusterSectionDescription">Cluster status is read from the Marks account. Chat history and memory are not shared.</p></div></header>
+              <div class="settings-surface pane appearance-settings-card cluster-settings-card" id="clusterSettings">
+                <label class="setting"><span class="setting-text"><b id="clusterEnabledLabel">Enable Marks Cluster</b><em id="clusterEnabledHint">Off by default. Enables read-only host and quota status for this installation.</em></span><input id="clusterEnabled" type="checkbox" /></label>
+                <label class="setting"><span class="setting-text"><b id="clusterShareLabel">Share the default Marks account</b><em id="clusterShareHint">Uses your signed-in Marks account only to check cluster status and quota. It does not share chats or memory.</em></span><input id="clusterShareDefaultAccount" type="checkbox" disabled /></label>
+                <div class="setting"><span class="setting-text"><b id="clusterHostLabel">Host status</b><em id="clusterHostStatus">Not checked</em></span></div>
+                <div class="setting"><span class="setting-text"><b id="clusterQuotaLabel">Cluster quota</b><em id="clusterQuotaStatus">Not checked</em></span></div>
+                <button type="button" class="btn btn-secondary" id="clusterRefreshCapacity" disabled>Refresh host and quota status</button>
+                <p id="clusterCapacityStatus" role="status" aria-live="polite"></p>
+                <div class="setting"><span class="setting-text"><b id="clusterIdentityLabel">Installation ID</b><em id="clusterIdentityHint">Generated uniquely for this installation and cannot be edited or imported from a backup.</em></span><div class="cluster-identity-value"><code id="clusterIdentity"></code><button type="button" class="btn btn-secondary" id="clusterIdentityCopy">Copy</button></div></div>
+                <label class="setting"><span class="setting-text"><b id="clusterNicknameLabel">Installation nickname</b><em id="clusterNicknameHint">Optional local name shown to future cluster controls.</em></span><input id="clusterNickname" type="text" maxlength="80" autocomplete="off" spellcheck="false" /></label>
+                <button type="button" class="btn btn-secondary" id="clusterSave">Save cluster identity</button>
                 <p id="clusterStatus" role="status" aria-live="polite"></p>
               </div>
             </section>
@@ -1189,6 +1195,7 @@
               </div>
               <div id="setupSlotDetails" class="slot-setup-details" role="tabpanel" aria-live="polite"></div>
             </section>
+            <div id="setupWizardHome" hidden>
             <div class="setup-track">
               <nav class="setup-rail" aria-label="Setup steps">
                 <ol>
@@ -1508,6 +1515,7 @@
                 </div>
               </li>
             </ol>
+            </div>
 
             <details class="advanced">
               <summary>

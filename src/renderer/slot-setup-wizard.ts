@@ -199,7 +199,7 @@ export function mountSecondarySetupWizard(
     wrapper.dataset.slotTunnelDesktop = setup.desktopTunnelId;
     wrapper.dataset.slotTunnelPlugins = setup.pluginsTunnelId;
   }
-  const rail = document.querySelector<HTMLElement>('.setup-rail')?.cloneNode(true) as HTMLElement | undefined;
+  const rail = document.querySelector<HTMLElement>('#setupWizardHome .setup-rail')?.cloneNode(true) as HTMLElement | undefined;
   if (rail) {
     rail.removeAttribute('aria-label');
     rail.setAttribute('aria-label', t('Slot {0}', [slot]));
@@ -336,8 +336,10 @@ export function mountSecondarySetupWizard(
       const target = ORDER[ORDER.indexOf(name) + offset];
       if (!target) continue;
       const button = document.createElement('button');
-      button.type = 'button'; button.className = 'btn';
-      button.textContent = t(title);
+      button.type = 'button'; button.className = `btn ${offset < 0 ? 'step-back' : 'step-next btn-solid'}`;
+      if (offset < 0) button.append(Object.assign(document.createElement('i'), { className: 'ico ph ph-arrow-left', ariaHidden: 'true' }));
+      const label = document.createElement('span'); label.textContent = t(title); button.append(label);
+      if (offset > 0) button.append(Object.assign(document.createElement('i'), { className: 'ico ph ph-arrow-right', ariaHidden: 'true' }));
       button.addEventListener('click', () => show(target));
       nav.append(button);
     }

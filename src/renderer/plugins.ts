@@ -359,38 +359,63 @@ function renderOpenDesignSetup(parent: HTMLElement): void {
   const section = el('section', 'plugin-detail-tools');
   section.append(el('h3', '', () => t('Local OpenDesign setup')));
   const status = el('p', 'plugin-setup-status'); status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
-  ui(status, 'textContent', () => !installed ? t('OpenDesign is not installed') : daemon === 'healthy'
+  const statusText = () => !installed ? t('OpenDesign is not installed') : daemon === 'healthy'
     ? `${t('OpenDesign {0}', [version ?? ''])} · ${t('Daemon ready')}`
-    : `${t('OpenDesign {0}', [version ?? ''])} · ${t('Daemon offline')}`);
+    : `${t('OpenDesign {0}', [version ?? ''])} · ${t('Daemon offline')}`;
+  ui(status, 'textContent', statusText);
   section.append(status);
   const rows = el('div', 'plugin-actions');
-  const claudeButton = button(() => t('Configure in Claude Code'), async () => { if (!await run(window.api.openDesignCliApply(['claude']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
-  const codexButton = button(() => t('Configure in Codex'), async () => { if (!await run(window.api.openDesignCliApply(['codex']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
-  const bothButton = button(() => t('Configure in both'), async () => { if (!await run(window.api.openDesignCliApply(['claude', 'codex']))) return; toast(t('OpenDesign CLI configuration updated.')); await refresh(); });
-  const undo = button(() => t('Undo OpenDesign CLI setup'), async () => { const result = await run(window.api.openDesignCliUndo()); if (!result) return; toast(t('OpenDesign CLI setup undone: {0} restored, {1} preserved.', [result.restored.length, result.skipped.length])); await refresh(); });
+  const configure = async (selected: Array<'claude' | 'codex'>): Promise<void> => {
+    const result = await run(window.api.openDesignCliApply(selected));
+    if (!result) return;
+    toast(t('OpenDesign CLI setup: {0} configured, {1} unchanged.', [result.applied.length, result.skipped.length]));
+    await refresh();
+  };
+  const claudeButton = button(() => t('Configure in Claude Code'), () => configure(['claude']));
+  const codexButton = button(() => t('Configure in Codex'), () => configure(['codex']));
+  const bothButton = button(() => t('Configure in both'), () => configure(['claude', 'codex']));
+  const undo = button(() => t('Undo OpenDesign CLI setup'), async () => { const result = await run(window.api.openDesignCliUndo()); if (!result) return; toast(t('OpenDesign has been removed from {0} CLI(s); {1} unchanged.', [result.restored.length, result.skipped.length])); await refresh(); });
+  for (const control of [claudeButton, codexButton, bothButton, undo]) control.classList.add('btn-secondary');
+  undo.classList.add('plugin-destructive');
+  const codexAction = el('span', 'plugin-disabled-action');
+  codexButton.setAttribute('aria-describedby', 'opendesign-target-codex');
+  codexAction.append(codexButton);
   const detail = el('div', 'plugin-tool-preview');
   const statusName = (state: string) => t(({ missing: 'Configuration missing', ready: 'Ready to configure', configured: 'Already configured', managed: 'Managed by Chat Marks', changed: 'Changed since setup', unsafe: 'Unsafe', unavailable: 'Automatic setup unavailable' } as Record<string,string>)[state] ?? 'Unsafe');
   const paintTargets = () => {
     detail.replaceChildren();
     for (const target of targets) {
-      const item = el('li', '', `${target.cli === 'claude' ? 'Claude Code' : 'Codex'} · ${statusName(target.state)}`);
-      if (target.reason) { item.title = t(target.reason); item.append(document.createTextNode(` · ${t(target.reason)}`)); }
+      const state = statusName(target.state);
+      const reason = target.reason ? t(target.reason) : '';
+      const item = el('li', '', `${target.cli === 'claude' ? 'Claude Code' : 'Codex'} · ${state}`);
+      if (target.cli === 'codex') item.id = 'opendesign-target-codex';
+      if (reason && reason !== state) { item.title = reason; item.append(document.createTextNode(` · ${reason}`)); }
       detail.append(item);
     }
     claudeButton.disabled = !installed || targets.find(target => target.cli === 'claude')?.state !== 'missing' && targets.find(target => target.cli === 'claude')?.state !== 'ready';
     codexButton.disabled = !installed || targets.find(target => target.cli === 'codex')?.state !== 'missing' && targets.find(target => target.cli === 'codex')?.state !== 'ready';
+    if (codexButton.disabled) {
+      const codex = targets.find(target => target.cli === 'codex');
+      codexAction.title = codex?.reason ? t(codex.reason) : codex ? statusName(codex.state) : t('Automatic setup unavailable');
+    } else codexAction.removeAttribute('title');
     bothButton.disabled = claudeButton.disabled && codexButton.disabled;
     undo.disabled = !targets.some(target => target.state === 'managed' || target.state === 'changed');
   };
   const refresh = async (): Promise<void> => {
     const state = await run(window.api.openDesignStatus());
-    if (state) { installed = state.installed; version = state.version; daemon = state.daemon; }
+    if (state) {
+      installed = state.installed; version = state.version; daemon = state.daemon;
+      // Rebind after the async status arrives so language changes still translate the live state.
+      ui(status, 'textContent', statusText);
+    }
     const plan = await run(window.api.openDesignCliPlan());
     if (plan) targets = plan.targets;
     paintTargets();
   };
-  rows.append(claudeButton, codexButton, bothButton, undo);
-  section.append(detail, rows, button(() => t('Check OpenDesign status'), () => refresh()));
+  rows.append(claudeButton, codexAction, bothButton, undo);
+  const check = button(() => t('Check OpenDesign status'), () => refresh());
+  check.classList.add('btn-secondary');
+  section.append(detail, rows, check);
   parent.append(section);
   void refresh();
 }

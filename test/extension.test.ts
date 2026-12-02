@@ -1052,8 +1052,10 @@ it('reconnects a paired Chrome accessory on fixed port 8701 after a worker resta
   const restartedWorker = loadWorker({ local, session: new FakeStorageArea(), fetch });
   const status = await restartedWorker.sendPopup({ type: 'status' });
   expect(status).toMatchObject({ connected: true, paired: true, selectedSlot: 2, port: 8701, accessory: true });
+  // The popup also asks the accessory's slot for a pending login hand-off to the built-in browser.
   expect(requests.map(row => row.url)).toEqual([
-    'http://127.0.0.1:8701/hello', 'http://127.0.0.1:8701/browser/presence', 'http://127.0.0.1:8701/status'
+    'http://127.0.0.1:8701/hello', 'http://127.0.0.1:8701/browser/presence', 'http://127.0.0.1:8701/status',
+    'http://127.0.0.1:8701/cos-browser/sign-in'
   ]);
   expect(requests.every(row => row.headers['x-extension-slot'] === '2' &&
     row.headers['x-extension-accessory'] === 'true')).toBe(true);
@@ -1238,6 +1240,32 @@ describe('popup-only ChatGPT session transfer', () => {
     expect((await worker.sendPopup({ type: 'status' })).signInOffer).toBeNull();
     tab.url = 'https://chatgpt.com/';
     expect((await worker.sendPopup({ type: 'status' })).signInOffer).toEqual({ id, browser: 'brave' });
+  });
+
+  it('still offers and transfers the login when Chrome is the Slot 1 accessory beside the built-in browser', async () => {
+    const requests: any[] = [];
+    const cookies = {
+      getAllCookieStores: vi.fn(async () => [{ id: 'normal', tabIds: [41] }]),
+      getAll: vi.fn(async () => [sessionCookie])
+    };
+    const fetch = vi.fn(async (input: string, init?: Record<string, unknown>) => {
+      if (input.endsWith('/hello')) return response(200, { app: 'chat-on-steroids', paired: true, slot: 1, accessory: true, accessoryPort: 8701 });
+      if (input.endsWith('/status')) return response(200, { ok: true, accessory: true, slot: 1 });
+      if (input.endsWith('/cos-browser/sign-in')) {
+        if (init?.method === 'POST') { requests.push(JSON.parse(String(init.body))); return response(200, { ok: true, imported: true }); }
+        return response(200, { offer: { id, browser: 'chrome' } });
+      }
+      return response(404, {});
+    });
+    const tab = { id: 41, url: 'https://chatgpt.com/', active: true };
+    const worker = loadWorker({ local: new FakeStorageArea({ port: 8701, token: 'accessory-token', requestedSlot: 1, accessoryMode: true }),
+      session: new FakeStorageArea(), cookies, permissions: { contains: vi.fn(async () => true) }, fetch,
+      tabsQuery: async () => [tab], tabsGet: vi.fn(async () => tab) });
+    worker.scriptingExecuteScript.mockImplementation(async () => [{ frameId: 0, result: true }]);
+    const status = await worker.sendPopup({ type: 'status' });
+    expect(status).toMatchObject({ accessory: true, signInOffer: { id, browser: 'chrome' } });
+    expect(await worker.sendPopup({ type: 'cos_sign_in_transfer', id })).toEqual({ ok: true, imported: true });
+    expect(requests).toHaveLength(1);
   });
 
   it('offers and transfers the watched login even when another window has focus', async () => {

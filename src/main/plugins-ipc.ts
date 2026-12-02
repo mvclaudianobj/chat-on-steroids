@@ -12,6 +12,8 @@ import { applyOpenDesignCli, planOpenDesignCli, undoOpenDesignCli } from './plug
 import { detectOpenDesignExecutable } from './plugins/open-design.js';
 import os from 'node:os';
 import type { PluginSnapshot } from '../shared/plugins.js';
+import { importSkillPackage, listManagedSkills } from './skills.js';
+import { localPluginsSnapshot, resolveLocalPluginSkill, setLocalPluginsDirectory } from './local-plugins.js';
 
 async function credentialSnapshot(): Promise<PluginSnapshot> {
   const state = pluginManager.snapshot();
@@ -52,6 +54,26 @@ export function registerPluginIpc(
     if (error) throw new Error('Could not open the bundled Third-party Notices file.');
   });
   handle('plugins:snapshot', credentialSnapshot);
+  handle('plugins:localSnapshot', async () => localPluginsSnapshot());
+  handle('plugins:localChooseDirectory', async () => {
+    const options: Electron.OpenDialogOptions = { ...dialogLabel('Choose local plugin folder'), properties: ['openDirectory'] };
+    const owner = getWindow();
+    const selected = owner && !owner.isDestroyed()
+      ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+    if (selected.canceled || !selected.filePaths[0]) return localPluginsSnapshot();
+    await setLocalPluginsDirectory(selected.filePaths[0]);
+    return localPluginsSnapshot();
+  });
+  handle('plugins:localClearDirectory', async () => {
+    await setLocalPluginsDirectory(null);
+    return localPluginsSnapshot();
+  });
+  handle('plugins:localImportSkill', async payload => {
+    const { key } = z.object({ key: z.string().min(1).max(512) }).strict().parse(payload);
+    const source = await resolveLocalPluginSkill(key);
+    await importSkillPackage(source.directory, undefined, { excludeSensitive: true, sourceRoot: source.root });
+    return listManagedSkills();
+  });
   handle('plugins:openDesignStatus', async () => openDesignStatus());
   const openDesignState = () => path.join(app.getPath('userData'), 'state', 'open-design-cli-integration.json');
   handle('plugins:openDesignCliPlan', async () => planOpenDesignCli(os.homedir(), openDesignState()));
@@ -76,15 +98,17 @@ export function registerPluginIpc(
       executable, confirmed: true });
   });
   handle('plugins:openDesignCliUndo', async () => {
+    const executable = await detectOpenDesignExecutable();
+    if (!executable) throw new Error('OpenDesign was not found. Install its local CLI before undoing Claude or Codex configuration.');
     const options = { type: 'warning' as const, title: mainText('Undo OpenDesign CLI setup'),
-      message: mainText('Restore the saved Claude and Codex configurations?'),
-      detail: mainText('Files changed after setup will be left untouched.'),
+      message: mainText('Remove OpenDesign from the selected CLIs?'),
+      detail: mainText('Only the OpenDesign MCP entry will be removed; other CLI settings will be preserved.'),
       buttons: [mainText('Cancel'), mainText('Undo')], defaultId: 0, cancelId: 0, noLink: true };
     const owner = getWindow();
     const confirmation = owner && !owner.isDestroyed()
       ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
     return confirmation.response === 1
-      ? undoOpenDesignCli(os.homedir(), openDesignState()) : { restored: [], skipped: [], cancelled: true };
+      ? undoOpenDesignCli(os.homedir(), openDesignState(), executable) : { restored: [], skipped: [], cancelled: true };
   });
   handle('plugins:install', async payload => { await pluginManager.install(install.parse(payload)); return credentialSnapshot(); });
   handle('plugins:configure', async payload => {

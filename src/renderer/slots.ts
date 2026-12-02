@@ -59,8 +59,19 @@ export function initSlots(api: SlotsApi, options: Options): {
   const controlBaselines = new WeakMap<Element, string | boolean>();
   const setupDetails = document.getElementById('setupSlotDetails');
   const setupTabs = document.getElementById('setupSlotTabs');
+  const setupWizardHome = document.getElementById('setupWizardHome') ?? (() => {
+    const home = make('div'); home.id = 'setupWizardHome'; home.hidden = true;
+    document.body.append(home); return home;
+  })();
+  const canonicalWizard = document.getElementById('wizard');
+  const canonicalTrack = document.querySelector<HTMLElement>('.setup-track');
+  const parkCanonicalWizard = (): void => {
+    if (canonicalTrack) setupWizardHome.append(canonicalTrack);
+    if (canonicalWizard) setupWizardHome.append(canonicalWizard);
+  };
   let selectedSetupSlot: ChatSlot = 1;
   const secondaryWizardSteps = new Map<ChatSlot, string>();
+  const setupAccordionOpen = new Map<ChatSlot, boolean>();
   const runtimeStates = new Map<ChatSlot, SlotRuntimeState>();
   const runtimeReadGeneration = new Map<ChatSlot, number>();
   const highestRuntimeGeneration = new Map<ChatSlot, number>();
@@ -269,6 +280,8 @@ export function initSlots(api: SlotsApi, options: Options): {
   /** Setup binds an EXISTING profile; no browser profile or key is copied. */
   function renderSetup(): void {
     if (!setupDetails || !setupTabs || !snapshot) return;
+    // Keep the canonical wizard mounted with its original listeners while the selected slot UI rebuilds.
+    parkCanonicalWizard();
     const slot = selectedSetupSlot;
     // Status pushes may rebuild the view but must not restart the selected
     // secondary wizard at its first step.
@@ -290,10 +303,37 @@ export function initSlots(api: SlotsApi, options: Options): {
     }
     setupDetails.setAttribute('aria-labelledby', 'setupSlotTab' + slot);
     setupDetails.replaceChildren();
+    const browserLabel = choice.browser === 'cos' ? t('Built-in browser') : choice.browser === 'firefox'
+      ? 'Firefox' : choice.browser === 'edge' ? 'Edge' : choice.browser === 'brave' ? 'Brave' : 'Chrome';
+    const summaryProfile = profiles.find(row => row.id === choice.setupProfileId) ??
+      (slot === 1 ? profiles[0] : undefined);
+    const connectionLabel = connection.state === 'connected' ? connectedLabel(slot)
+      : connection.seenAt === null ? t('Connection not verified') : t('Disconnected');
+    const accordion = make('details', 'slot-setup-accordion');
+    accordion.id = `slotSetupAccordion${slot}`;
+    accordion.dataset.slotAccordion = String(slot);
+    const accordionHead = make('summary', 'slot-setup-accordion-head');
+    accordionHead.setAttribute('aria-controls', `slotSetupContent${slot}`);
+    const accordionTitle = make('strong', 'slot-setup-accordion-title');
+    accordionTitle.textContent = t('Configuration for Slot {0}', [String(slot)]);
+    const accordionSummary = make('span', 'slot-setup-accordion-summary');
+    accordionSummary.textContent = `${t('Browser')}: ${browserLabel} · ${t('Setup profile')}: ${summaryProfile?.name ?? '—'} · ${connectionLabel}`;
+    accordionHead.append(accordionTitle, accordionSummary);
+    const accordionContent = make('div', 'slot-setup-accordion-content');
+    accordionContent.id = `slotSetupContent${slot}`;
+    accordion.open = setupAccordionOpen.get(slot) ?? false;
+    accordionHead.setAttribute('aria-expanded', String(accordion.open));
+    accordion.addEventListener('toggle', () => {
+      accordionHead.setAttribute('aria-expanded', String(accordion.open));
+      setupAccordionOpen.set(slot, accordion.open);
+      if (accordion.open) options.selectedSetupSlot?.(slot);
+    });
+    accordion.append(accordionHead, accordionContent);
+    setupDetails.append(accordion);
     if (!snapshot.setup) {
       const unavailable = make('p');
       unavailable.textContent = t('Unavailable');
-      setupDetails.append(unavailable, buildSlotCard(slot));
+      accordionContent.append(unavailable, buildSlotCard(slot));
       return;
     }
     const boundProfile = slot === 1
@@ -304,7 +344,18 @@ export function initSlots(api: SlotsApi, options: Options): {
       const warning = make('p', 'slot-setup-warning');
       warning.setAttribute('role', 'alert');
       warning.textContent = t('This slot has an invalid Setup profile binding. Restart to repair it before selecting a profile.');
-      setupDetails.append(warning, buildSlotCard(slot));
+      const slotCard = buildSlotCard(slot);
+      accordionContent.append(warning, slotCard);
+      const keyStatus = make('p'); keyStatus.textContent = t('Unavailable');
+      const pluginStatus = make('p'); pluginStatus.textContent = t('Unavailable');
+      const browserInfo = make('p', 'slot-wizard-browser-summary');
+      browserInfo.textContent = `${t('Browser')}: ${browserLabel} · ${t('Setup profile')}: ${t('Unavailable')}`;
+      const wizardSection = make('section', 'slot-setup-wizard-section');
+      accordionContent.append(wizardSection);
+      mountSecondarySetupWizard(wizardSection, slot, snapshot, {
+        browser: browserInfo, tunnel: [warning.cloneNode(true) as HTMLElement], key: [keyStatus], plugins: [pluginStatus]
+      }, currentSecondaryStep, step => secondaryWizardSteps.set(slot, step));
+      paintRuntime(slot); void refreshBrowserStatus(slot); void refreshRuntime(slot);
       return;
     }
     if (slot !== 1 && !boundProfile) {
@@ -334,7 +385,20 @@ export function initSlots(api: SlotsApi, options: Options): {
         existing.append(labelRow(t('Existing unassigned Setup profiles'), select), use);
         creation.append(existing);
       }
-      setupDetails.append(creation, buildSlotCard(slot));
+      const slotCard = buildSlotCard(slot);
+      accordionContent.append(creation, slotCard);
+      const keyStatus = make('p'); keyStatus.textContent = t('Unavailable');
+      const pluginStatus = make('p'); pluginStatus.textContent = t('Unavailable');
+      const browserInfo = make('p', 'slot-wizard-browser-summary');
+      browserInfo.textContent = `${t('Browser')}: ${browserLabel} · ${t('Setup profile')}: —`;
+      const setupInfo = make('p');
+      setupInfo.textContent = `${t('Setup profile')}: —`;
+      const wizardSection = make('section', 'slot-setup-wizard-section');
+      accordionContent.append(wizardSection);
+      mountSecondarySetupWizard(wizardSection, slot, snapshot, {
+        browser: browserInfo, tunnel: [setupInfo], key: [keyStatus], plugins: [pluginStatus]
+      }, currentSecondaryStep, step => secondaryWizardSteps.set(slot, step));
+      paintRuntime(slot); void refreshBrowserStatus(slot); void refreshRuntime(slot);
       return;
     }
     const heading = make('strong');
@@ -486,13 +550,12 @@ export function initSlots(api: SlotsApi, options: Options): {
     const save = make('button', 'btn btn-solid');
     save.type = 'button';
     save.dataset.slotSetupSave = String(slot);
-    save.textContent = t('Save slot settings');
+    save.textContent = t('Save Setup profile and plugins');
     save.disabled = !profiles.length;
     statusText.textContent = slot === 1
       ? t('Slot 1 uses the active Setup profile.') : boundProfile?.name ?? '';
-    setupDetails.append(heading, status, fields, statusText, summary, editor, warning, pluginsLabel, pluginsBox, save);
+    accordionContent.append(heading, status, fields, statusText, summary, editor, warning);
     const slotCard = buildSlotCard(slot);
-    setupDetails.append(slotCard);
     paintProfile();
     if (slot === 2 || slot === 3) {
       const keyArea = make('div', 'slot-settings-fields slot-setup-key');
@@ -515,15 +578,31 @@ export function initSlots(api: SlotsApi, options: Options): {
       const unavailable = boundProfile?.hasApiKey === null;
       secret.disabled = saveKey.disabled = clearKey.disabled = unavailable;
       keyArea.append(keyStatus, labelRow(t('API key'), secret), saveKey, clearKey);
-      mountSecondarySetupWizard(setupDetails, slot, snapshot, {
-        browser: slotCard,
-        tunnel: [summary, editor, warning],
-        key: [keyArea],
-        plugins: [pluginsLabel, pluginsBox, save]
+      accordionContent.append(keyArea, pluginsLabel, pluginsBox, save, slotCard);
+      const browserInfo = make('p', 'slot-wizard-browser-summary');
+      browserInfo.textContent = `${t('Browser')}: ${browserLabel} · ${t('Setup profile')}: ${boundProfile?.name ?? '—'}`;
+      const keyInfo = keyStatus.cloneNode(true) as HTMLElement;
+      const pluginInfo = make('p');
+      pluginInfo.textContent = plugins.length ? plugins.map(plugin => plugin.name).join(' · ') : t('No enabled plugins.');
+      const wizardSection = make('section', 'slot-setup-wizard-section');
+      accordionContent.append(wizardSection);
+      mountSecondarySetupWizard(wizardSection, slot, snapshot, {
+        browser: browserInfo,
+        tunnel: [summary.cloneNode(true) as HTMLElement],
+        key: [keyInfo],
+        plugins: [pluginInfo]
       }, currentSecondaryStep, step => secondaryWizardSteps.set(slot, step));
       paintRuntime(slot);
       void refreshBrowserStatus(slot);
       void refreshRuntime(slot);
+    } else {
+      accordionContent.append(pluginsLabel, pluginsBox, save, slotCard);
+      const wizardSection = make('section', 'slot-setup-wizard-section');
+      accordionContent.append(wizardSection);
+      const wizardFrame = make('div', 'slot-scoped-wizard');
+      wizardSection.append(wizardFrame);
+      if (canonicalTrack) wizardFrame.append(canonicalTrack);
+      if (canonicalWizard) wizardFrame.append(canonicalWizard);
     }
   }
 

@@ -1327,6 +1327,24 @@ main {
   cursor: default;
 }
 
+.btn.btn-secondary {
+  padding: 8px 12px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-sm);
+  background: var(--card);
+  color: var(--ink);
+}
+.btn.btn-secondary:hover:not(:disabled) { background: var(--hover); }
+.btn.btn-secondary:disabled { opacity: .55; }
+.plugin-detail-tools .plugin-destructive.btn-secondary { border-color: color-mix(in srgb, var(--red) 35%, var(--edge)); background: color-mix(in srgb, var(--red-wash) 70%, var(--card)); color: var(--red); }
+.plugin-detail-tools .plugin-destructive.btn-secondary:hover:not(:disabled) { background: var(--red-wash); }
+.plugin-disabled-action { display: inline-flex; }
+
+.cluster-settings-card .setting-text em { color: var(--soft); }
+.cluster-settings-card .setting:has(> input[type='checkbox']:disabled) .setting-text { opacity: 1; }
+.cluster-identity-value { display: flex; align-items: center; gap: 8px; }
+.cluster-identity-value code { color: var(--ink); font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: text; overflow-wrap: anywhere; }
+
 .btn .ico {
   --ico: 15px;
 }
