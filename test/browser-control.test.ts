@@ -191,8 +191,8 @@ describe('browser RPC custody', () => {
     const {broker} = setup(); broker.poll(slot,other,'Edge',true);
     const list = await broker.execute('browser_tabs',{action:'list'},'A',null,async () => true,slot);
     expect(list.value).toMatchObject({browsers:expect.arrayContaining([
-      {id:browser,name:'Test Chrome',enabled:true,slot,transport:'chrome-accessory'},
-      {id:other,name:'Edge',enabled:true,slot,transport:'chrome-accessory'}
+      {id:browser,name:'Test Chrome',enabled:true,slot,transport:'chrome-accessory',host:'unknown'},
+      {id:other,name:'Edge',enabled:true,slot,transport:'chrome-accessory',host:'unknown'}
     ])});
     expect(await broker.execute('browser_action',{tabId:'123'},'A',null,async () => true,slot)).toMatchObject({error:expect.stringContaining('TAB_INVALID')});
   });
@@ -205,7 +205,7 @@ describe('browser RPC custody', () => {
     const [request] = broker.poll(slot,browser,'Test Chrome',true).requests;
     await broker.claim(slot,browser,request!,epoch);
     broker.result(slot,browser,request!,epoch,{value:{browserId:browser,tabs:[],total:0}});
-    expect(await work).toEqual({value:{browserId:browser,tabs:[],total:0,browser:{id:browser,name:'Test Chrome',slot,transport:'chrome-accessory'}}});
+    expect(await work).toEqual({value:{browserId:browser,tabs:[],total:0,browser:{id:browser,name:'Test Chrome',slot,transport:'chrome-accessory',host:'unknown'}}});
   });
   it('does not add the browser to results that are not a tab list, and keeps the extension\'s own fields', async () => {
     const {broker,epoch} = setup();

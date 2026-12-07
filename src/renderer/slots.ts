@@ -245,7 +245,7 @@ export function initSlots(api: SlotsApi, options: Options): {
       }
       const save = make('button', 'btn btn-solid'); save.type = 'button';
       save.dataset.slotSave = String(slot);
-      save.textContent = t('Save slot settings');
+      save.textContent = t(slot === 1 ? 'Save' : 'Save slot settings');
       const note = make('p', 'slot-settings-note');
       note.textContent = t('A slot is a browser partition, not proof of the signed-in account.') +
         (slot !== 1 && !config.setupProfileId ? ' ' +
@@ -550,7 +550,7 @@ export function initSlots(api: SlotsApi, options: Options): {
     const save = make('button', 'btn btn-solid');
     save.type = 'button';
     save.dataset.slotSetupSave = String(slot);
-    save.textContent = t('Save Setup profile and plugins');
+    save.textContent = t(slot === 1 ? 'Apply plugin access' : 'Save Setup profile and plugins');
     save.disabled = !profiles.length;
     statusText.textContent = slot === 1
       ? t('Slot 1 uses the active Setup profile.') : boundProfile?.name ?? '';

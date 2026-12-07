@@ -125,7 +125,7 @@ const {
   workerRevivalClaimed
 } = await import('../src/main/agents.js');
 const { startMcpServer } = await import('../src/main/mcp/server.js');
-const { spawnAgentWorkers } = await import('../src/main/agent-admission.js');
+const { spawnAgentWorkers, setWorkerMemoryProbeForTests } = await import('../src/main/agent-admission.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
 const { flushDurable, initDurableStore, readDurable, writeDurableNow, writeDurableNowIf, writeDurableSoon } = await import('../src/main/durable.js');
 const { appendEvent, createSession, getSession, findSessionByConversation, initSessionStore, readRecentEvents, requestTurnOwnershipCutoff, resetSessionStoreForTests } = await import(
@@ -174,6 +174,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   resetAgentsForTests();
+  setWorkerMemoryProbeForTests();
   resetRecorderForTests();
   resetWorkspaces();
   // The real app wires the broker's immediate persistence sink during startup. MCP endpoint
@@ -5486,6 +5487,23 @@ describe('simultaneous independent prime families', () => {
   const primeB: Caller = { conversationId: 'parallel-prime-b' };
   const recruit = (caller: Caller, count = 2) => spawn({ caller,
     workers: Array.from({ length: count }, (_, i) => ({ task: `parallel task ${i}` })) });
+
+  it('blocks fresh worker creation below 8 GiB and admits it at the threshold', async () => {
+    await setEnabled(true, 2, false, 3);
+    try {
+      setWorkerMemoryProbeForTests(async () => 7 * 1024 ** 3);
+      await expect(spawnAgentWorkers({ caller: prime, workers: [{ task: 'blocked by RAM' }] }, async () => null, () => false))
+        .rejects.toThrow(/WORKER_MEMORY_LOW.*at least 8 GiB/);
+      expect(swarmState().agents).toEqual([]);
+
+      setWorkerMemoryProbeForTests(async () => 8 * 1024 ** 3);
+      await expect(spawnAgentWorkers({ caller: prime, workers: [{ task: 'admitted at threshold' }] }, async () => null, () => false))
+        .resolves.toMatchObject({ created: [expect.objectContaining({ id: 'worker-1', role: 'worker' })] });
+    } finally {
+      setWorkerMemoryProbeForTests();
+      await setEnabled(true);
+    }
+  });
 
   it('enforces one optional admission cap across independent prime families', async () => {
     await setEnabled(true, 2, false, 3);

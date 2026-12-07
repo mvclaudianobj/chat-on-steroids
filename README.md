@@ -99,6 +99,8 @@ Move a chat into a project from its menu or by dragging it, and undo it right aw
 - **Command output in a dock.** Watch what a running command prints, read-only, and stop it with one click.
 - **Skills, plugins and pets**, 13 languages, light and dark.
 
+**MarksAI Full** has no daily limit per installation; provider-side quotas still apply. **Experimental: ChatGPT-web** is available only through OmniRoute.
+
 <p align="center">
 <img src="docs/images/model-picker.png" width="720" alt="Model and reasoning selection" />
 </p>

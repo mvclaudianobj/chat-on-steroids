@@ -12,7 +12,9 @@ vi.mock('../src/main/cli-modules.js', () => ({
   cliModuleState: async () => ({ enabled: false, command: true, binary: null })
 }));
 vi.mock('../src/main/secrets.js', () => ({
-  getSecret: async () => null, hasSecret: async () => false, setSecret: async () => undefined, secretsRevision: () => 1
+  getSecret: async () => null, hasSecret: async () => false, setSecret: async () => undefined,
+  secureStorageStatus: async () => ({ available: true, detail: null }), storedSecretsUnreadable: () => false,
+  secretsRevision: () => 1
 }));
 vi.mock('../src/main/codex-company-fence.js', () => ({ isCompanyOwnedCodexChat: vi.fn(async () => false) }));
 
@@ -84,7 +86,7 @@ describe('agent engine registry', () => {
   it('lists every engine in order; OpenCode, Codex and Claude are unavailable while their modules are off, MarksCode is retired and hidden', async () => {
     const engines = await request({ action: 'engines' }) as Array<{ id: string; available: boolean; enabled: boolean; hidden: boolean; terminal: string | null }>;
     expect(engines.map(engine => `${engine.id}:${engine.available}:${engine.enabled}:${engine.hidden}:${engine.terminal}`)).toEqual([
-      'cliproxy:true:true:false:null', 'marksllm:false:false:false:null', 'opencode:false:false:false:live', 'codex:false:false:false:live', 'claude:false:false:false:handover', 'markscode:false:false:true:null'
+      'cliproxy:true:true:false:null', 'marksai:false:false:false:null', 'marksllm:false:false:false:null', 'opencode:false:false:false:live', 'codex:false:false:false:live', 'claude:false:false:false:handover', 'markscode:false:false:true:null'
     ]);
   });
 
@@ -135,11 +137,13 @@ describe('agent engine registry', () => {
     expect(codex.send).toHaveBeenCalledTimes(1);
   });
 
-  it('creates on the named engine (CLIProxy by default) and refuses an unavailable one', async () => {
+  it('creates on the named engine and refuses an unavailable one', async () => {
     const cliproxy = fakeEngine('cliproxy');
     registry.registerAgentEngine(cliproxy);
     registry.registerAgentEngine(fakeEngine('claude', false));
-    await request({ action: 'createChat', projectId: null });
+    // Settings now default new accounts to MarksAI. This registry test covers the legacy
+    // CLIProxy path explicitly, independent of the product's configured default.
+    await request({ action: 'createChat', engine: 'cliproxy', projectId: null });
     expect(cliproxy.create).toHaveBeenCalledWith({ projectId: null });
     await expect(request({ action: 'createChat', engine: 'claude' })).rejects.toThrow('off');
     await expect(request({ action: 'createChat', engine: 'codex' })).rejects.toThrow('Enable the Codex module in Settings > Modules first');

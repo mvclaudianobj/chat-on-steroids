@@ -4,7 +4,7 @@ import { load as loadYaml } from 'js-yaml';
 // @ts-expect-error Release planner is an ESM Node script without a declaration file.
 import { releaseTargets } from '../scripts/release-targets.mjs';
 // @ts-expect-error Release artifact verification is an ESM Node script without types.
-import { RELEASE_FILES } from '../scripts/verify-release-assets.mjs';
+import { RELEASE_FILES, releaseFilesForFirefoxMode } from '../scripts/verify-release-assets.mjs';
 import { stagedArtifact, manualDownloadName, manualDownloadUrl } from '../src/main/update.js';
 import { extensionDownloadUrl } from '../src/main/version.js';
 
@@ -36,6 +36,7 @@ it('makes the published file list exactly match the release planner and the pack
   expect(targets.filter(target => target.platform === 'darwin').map(target => target.enabled)).toEqual([false, false]);
   expect(planned.some(name => name.includes('macOS'))).toBe(false);
   expect(RELEASE_FILES).toEqual([...planned, 'ChatMarks-Firefox.xpi', 'firefox-updates.json']);
+  expect(releaseFilesForFirefoxMode('omitted')).toEqual(planned);
   expect(planned.every(name => name.startsWith('ChatMarks-'))).toBe(true);
   const builder = loadYaml(read('electron-builder.yml')) as any;
   expect(builder.nsis.artifactName).toBe('ChatMarks-Setup-${arch}.${ext}');

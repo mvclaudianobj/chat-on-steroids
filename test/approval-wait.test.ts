@@ -12,7 +12,7 @@ import {
   claimGlobalGrantedAnswer, approvalBlanketClaimCandidate, claimApprovalBlanketAnswer,
   markGlobalApprovalAnswerAudited, withdrawGlobalApprovalGrantAnswers,
   rememberCeoApprovalRerenderConsent, ceoApprovalRerenderConsent, approvalRerenderSource,
-  markCeoApprovalRerenderApplied
+  markCeoApprovalRerenderApplied, approvalRerenderTargetForStaleClick, parseApprovalResult
 } from '../src/main/approval-wait.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_WAITING_TEXT, hostApprovalAttemptFailed, type ApprovalCardView } from '../src/shared/approval-wait.js';
 
@@ -252,12 +252,16 @@ describe('approval card episodes', () => {
     const original={id:'rerender-original-001',nativeRequestId:'provider-rerender-001',
       lines:['Tool request'],raw:'Tool request',complete:true,allow:true,allowEnabled:true,
       recognized:true,surfaceKind:'tool-approval' as const,
+      pageDocumentId:'12345678-1234-4234-8234-123456789abc',pageEpoch:4,
       structuredTool:{connector:'chat-marks-core',tool:'exec_command',action:'run',command:'git status',argsDigest:'a'.repeat(64)}};
     const replacement={...original,id:'rerender-replacement-001'};
     await noteApprovalCard('rerender-chat',true,'rerender-session',deps,now,original);
     rememberCeoApprovalRerenderConsent('rerender-chat','rerender-session','turn-1',original,'allow-once',now);
     await noteApprovalCards('rerender-chat',true,'rerender-session',deps,now+1,[replacement]);
     expect(approvalRerenderSource('rerender-chat',replacement.id)).toBe(original.id);
+    expect(approvalRerenderTargetForStaleClick('rerender-chat',original.id,now+1))
+      .toMatchObject({id:replacement.id,pageDocumentId:original.pageDocumentId,pageEpoch:4});
+    expect(approvalRerenderTargetForStaleClick('rerender-chat',original.id,now+1)).toBeNull();
     expect(ceoApprovalRerenderConsent('rerender-chat','wrong-session','turn-1',replacement,now+1)).toBeNull();
     expect(ceoApprovalRerenderConsent('rerender-chat','rerender-session','other-turn',replacement,now+1)).toBeNull();
     const changedArgs={...replacement,structuredTool:{...replacement.structuredTool,argsDigest:'b'.repeat(64)}};
@@ -272,7 +276,8 @@ describe('approval card episodes', () => {
     const now=Date.now();
     const original={id:'rerender-pair-old-001',nativeRequestId:'provider-rerender-pair-001',
       lines:['Tool request'],raw:'Tool request',complete:true,allow:true,recognized:true,
-      surfaceKind:'tool-approval' as const,structuredTool:{connector:'chat-marks-core',tool:'exec_command',
+      surfaceKind:'tool-approval' as const,pageDocumentId:'12345678-1234-4234-8234-123456789abc',pageEpoch:4,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',
         argsDigest:'c'.repeat(64)}};
     const replacement={...original,id:'rerender-pair-new-001'};
     await noteApprovalCard('rerender-pair-chat',true,'rerender-pair-session',deps,now,original);
@@ -280,6 +285,30 @@ describe('approval card episodes', () => {
     await noteApprovalCards('rerender-pair-chat',true,'rerender-pair-session',deps,now+1,[original,replacement]);
     expect(approvalRerenderSource('rerender-pair-chat',replacement.id)).toBeNull();
     expect(ceoApprovalRerenderConsent('rerender-pair-chat','rerender-pair-session','turn-1',replacement,now+1)).toBeNull();
+  });
+
+  it('does not re-resolve a stale click across documents or SPA epochs',async()=>{
+    const now=Date.now();
+    const original={id:'rerender-other-old-001',nativeRequestId:'provider-other-001',
+      lines:['Tool request'],raw:'Tool request',complete:true,allow:true,recognized:true,
+      surfaceKind:'tool-approval' as const,pageDocumentId:'12345678-1234-4234-8234-123456789abc',pageEpoch:4,
+      structuredTool:{connector:'chat-marks-core',tool:'exec_command',argsDigest:'d'.repeat(64)}};
+    const replacement={...original,id:'rerender-other-new-001',pageEpoch:5};
+    await noteApprovalCard('rerender-other-chat',true,'rerender-other-session',deps,now,original);
+    await noteApprovalCards('rerender-other-chat',true,'rerender-other-session',deps,now+1,[replacement]);
+    expect(approvalRerenderSource('rerender-other-chat',replacement.id)).toBeNull();
+    expect(approvalRerenderTargetForStaleClick('rerender-other-chat',original.id,now+1)).toBeNull();
+  });
+
+  it('parses bounded approval identity diagnostics and drops malformed values',()=>{
+    expect(parseApprovalResult(JSON.stringify({token:'receipt-token-001',outcome:'card_changed',diagnostic:{
+      requestedCardId:'requested-card-01',domCardIdAtPress:'dom-card-id-0001',nodeOrdinalAtPress:2,
+      pageDocumentId:'12345678-1234-4234-8234-123456789abc',pageEpoch:7
+    }}))).toMatchObject({diagnostic:{requestedCardId:'requested-card-01',domCardIdAtPress:'dom-card-id-0001',
+      nodeOrdinalAtPress:2,pageEpoch:7}});
+    expect(parseApprovalResult(JSON.stringify({token:'receipt-token-001',outcome:'card_changed',diagnostic:{
+      requestedCardId:'contains spaces',nodeOrdinalAtPress:-1,pageEpoch:1.5
+    }}))).toEqual({token:'receipt-token-001',outcome:'card_changed',diagnostic:{}});
   });
 
   it('revokes a queued project grant before claim and refuses a second simultaneous card', async () => {
@@ -1365,6 +1394,19 @@ describe('the page detector', () => {
     main.innerHTML = liveCard();
     expect(await api.answerApprovalCard(old, 'deny')).toBe('card_changed');
     } finally { vi.useRealTimers(); }
+  });
+
+  it('captures the exact approval node immediately before the native button press', async()=>{
+    const main=dom.window.document.querySelector('main')!;
+    main.innerHTML=liveCard();
+    const events:string[]=[];
+    const found=api.approvalCard() as any;
+    [...found.node.querySelectorAll('button')].find(button=>button.querySelector('kbd')?.textContent==='Esc')!
+      .addEventListener('click',()=>{events.push('click');main.innerHTML='';});
+    const result=await (api.answerApprovalCard as any)(found.node,'deny',{raw:found.text,allow:found.allow,
+      structured:found.structured,onBeforePress:()=>events.push('diagnostic')});
+    expect(events.slice(0,2)).toEqual(['diagnostic','click']);
+    expect(result).toBe('dismissed');
   });
 
   it('P1: rejects a changed structured argument inside the original native card node', async () => {

@@ -26,7 +26,7 @@ import {
   appendEvent, bindSessionProject, createSession, getSession, MAX_USER_MESSAGE_CHARS, readEvents, upsertMessageEvent
 } from '../session/store.js';
 import {
-  API_CHAT_APPROVAL_MODES, API_CONVERSATION_PREFIX, isApiConversationId, type ApiChatApprovalDecision, type ApiChatApprovalMode,
+  API_CHAT_APPROVAL_MODES, API_CONVERSATION_PREFIX, defaultMarksAiModel, isApiConversationId, type ApiChatApprovalDecision, type ApiChatApprovalMode,
   type ApiChatEffort, type ApiChatView
 } from '../../shared/api-chat.js';
 import type { SessionEvent, TurnOutcome } from '../../shared/session.js';
@@ -34,13 +34,14 @@ import { ApprovalGate, type ApprovalOutcome } from '../agent-engine/approval.js'
 import { chatRecords, engineOf, resetChatLedgerForTests, storedChatRecord, updateChatRecord, withoutTurn, type ChatRecord } from '../agent-engine/ledger.js';
 import { assistantMessageId, MAX_ASSISTANT_CHARS, storedText, userMessageId } from '../agent-engine/transcript.js';
 import { closeInterruptedTurn, recoversOwnTurns } from '../agent-engine/recovery.js';
-import { ApiChatHttpError, serializeApiCompletionRequest, streamCompletion, type ApiChatMessage, type ApiCompletion, type ApiToolCall } from './client.js';
+import { ApiChatHttpError, isRejectedApiKey, serializeApiCompletionRequest, streamCompletion, type ApiChatMessage, type ApiCompletion, type ApiToolCall } from './client.js';
 import { apiChatTools, approvalSummary, argsHash, needsApproval, parseToolCall, runApiChatTool, toolDefinitions } from './tools.js';
 import { getBrainSettings } from '../brain/settings.js';
 import { apiChatCredential, apiChatSettings, noteKeyRequired, noteModelAvailability, noteRecentModel } from './settings.js';
 import { currentMarksSystemPrompt } from '../marks-system-prompt.js';
 import { suspiciousApprovalAction } from '../approval-suspicious.js';
 import { marksLlmApiAddress, marksLlmApiCredential } from '../marksllm-api.js';
+import { MARKSAI_API_BASE, marksAiCredential, marksAiStatus, rotateMarksAiCredential } from './marksai-credentials.js';
 import type { AgentEngineId } from '../../shared/agent-engine.js';
 import { MARKSLLM_MAX_BODY_BYTES } from '../../shared/marksllm-http.js';
 
@@ -91,6 +92,7 @@ export const MAX_TOOL_STEPS = 40;
 export const DECLINED_RESULT = 'The user declined this action. It was not run.';
 
 const modelId = z.string().min(1).max(200);
+type ApiChatEngine = 'cliproxy' | 'marksai' | 'marksllm';
 
 interface RunningTurn {
   turnId: string;
@@ -111,7 +113,7 @@ let recovery: Promise<void> | null = null;
 const running = new Map<string, RunningTurn>();
 
 /** The session behind an API chat id; anything else is refused by its conversation id. */
-async function apiSession(sessionId: string, expected: 'cliproxy'|'marksllm' = 'cliproxy'): Promise<{ id: string; conversationId: string }> {
+async function apiSession(sessionId: string, expected: ApiChatEngine = 'cliproxy'): Promise<{ id: string; conversationId: string }> {
   const session = await getSession(sessionId);
   if (!session || !isApiConversationId(session.conversationId)) throw new Error('This is not an API chat');
   // The registry routes by the same record; this owner never runs another engine's chat.
@@ -126,13 +128,14 @@ async function chatRecord(sessionId: string): Promise<ChatRecord> {
   return { model: settings.model, effort: settings.effort };
 }
 
-export async function createApiChat(options: { projectId?: string | null; model?: string; sessionId?: string; engine?: 'cliproxy'|'marksllm' } = {}): Promise<ApiChatView> {
+export async function createApiChat(options: { projectId?: string | null; model?: string; sessionId?: string; engine?: ApiChatEngine } = {}): Promise<ApiChatView> {
   await recoverApiChats();
   if (options.projectId) await projectWorkspace(options.projectId);
   const settings = await apiChatSettings();
   const summary = await createSession({ ...(options.sessionId ? { reservedId: options.sessionId } : {}), title: 'New API chat', titleSource: 'fallback', conversationId: `${API_CONVERSATION_PREFIX}${randomUUID()}` });
   if (options.projectId) await bindSessionProject(summary.id, options.projectId);
-  const record: ChatRecord = { ...(options.engine === 'marksllm'?{engine:'marksllm' as const}:{}),model: options.model ?? (options.engine === 'marksllm'?null:settings.model), effort: options.engine === 'marksllm'?null:settings.effort };
+  const marksAiDefault = options.engine === 'marksai' ? defaultMarksAiModel((await marksAiStatus()).plan) : null;
+  const record: ChatRecord = { ...(options.engine && options.engine !== 'cliproxy' ? { engine: options.engine } : {}), model: options.model ?? (options.engine === 'marksllm' ? null : settings.model ?? marksAiDefault), effort: options.engine === 'marksllm' || options.engine === 'marksai' ? null : settings.effort };
   await updateChatRecord(summary.id, () => record);
   // A chat explicitly started from New chat is trusted like a composer opening, once its
   // session is durable and only while strict mode is on. A failed write leaves it untrusted:
@@ -145,7 +148,7 @@ export async function createApiChat(options: { projectId?: string | null; model?
   return apiChatView(summary.id,options.engine ?? 'cliproxy');
 }
 
-export async function apiChatView(sessionId: string, engine: 'cliproxy'|'marksllm' = 'cliproxy'): Promise<ApiChatView> {
+export async function apiChatView(sessionId: string, engine: ApiChatEngine = 'cliproxy'): Promise<ApiChatView> {
   const session = await apiSession(sessionId,engine);
   const record = await chatRecord(session.id);
   const turn = running.get(session.id);
@@ -159,10 +162,10 @@ export async function apiChatView(sessionId: string, engine: 'cliproxy'|'marksll
 export async function setApiChatSettings(
   sessionId: string,
   patch: { model?: string; effort?: ApiChatEffort | null; approval?: ApiChatApprovalMode },
-  engine: 'cliproxy'|'marksllm' = 'cliproxy'
+  engine: ApiChatEngine = 'cliproxy'
 ): Promise<ApiChatView> {
   const session = await apiSession(sessionId,engine);
-  if(engine==='marksllm'&&patch.effort!==undefined&&patch.effort!==null)throw Error('MarksLLM does not support reasoning effort');
+  if((engine==='marksllm'||engine==='marksai')&&patch.effort!==undefined&&patch.effort!==null)throw Error(`${engine === 'marksai' ? 'MarksAI' : 'MarksLLM'} does not support reasoning effort`);
   const base = await chatRecord(session.id);
   await updateChatRecord(session.id, record => ({
     ...(record ?? base),
@@ -177,7 +180,7 @@ export async function setApiChatSettings(
  * Answers the one pending approval of a chat's running turn. Only that exact id is accepted:
  * a stale, answered or different id is refused. `always` also switches the chat to `auto`.
  */
-export async function approveApiChat(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision, engine: 'cliproxy'|'marksllm' = 'cliproxy'): Promise<ApiChatView> {
+export async function approveApiChat(sessionId: string, approvalId: string, decision: ApiChatApprovalDecision, engine: ApiChatEngine = 'cliproxy'): Promise<ApiChatView> {
   const session = await apiSession(sessionId,engine);
   const gate = (): ApprovalGate | null => {
     const approvals = running.get(session.id)?.approvals;
@@ -254,7 +257,7 @@ async function systemPrompt(sessionId: string): Promise<string> {
 }
 
 /** Starts one turn. Resolves once the question is recorded; `done` settles with the turn. */
-export async function sendApiChat(sessionId: string, text: string, fetchImpl?: typeof fetch, engine: 'cliproxy'|'marksllm' = 'cliproxy'): Promise<{ turnId: string; done: Promise<TurnOutcome> }> {
+export async function sendApiChat(sessionId: string, text: string, fetchImpl?: typeof fetch, engine: ApiChatEngine = 'cliproxy'): Promise<{ turnId: string; done: Promise<TurnOutcome> }> {
   await recoverApiChats();
   if (!text.trim() || text.length > MAX_API_CHAT_INPUT_CHARS) throw new Error('Write a message of up to 100,000 characters');
   const session = await apiSession(sessionId,engine);
@@ -272,12 +275,12 @@ export async function sendApiChat(sessionId: string, text: string, fetchImpl?: t
   try {
     const record = await chatRecord(session.id);
     const settings = await apiChatSettings();
-    const model = record.model ?? (engine==='marksllm'?null:settings.model);
+    const model = record.model ?? (engine === 'marksllm' ? null : settings.model);
     if (!model) throw new Error('Choose a model for this chat first');
-    const localEndpoint = engine==='marksllm'?marksLlmApiAddress():null;
-    const endpoint = engine==='marksllm'?(localEndpoint?localEndpoint+'/v1':null):settings.endpoint;
+    const localEndpoint = engine === 'marksllm' ? marksLlmApiAddress() : null;
+    const endpoint = engine === 'marksllm' ? (localEndpoint ? localEndpoint + '/v1' : null) : engine === 'marksai' ? MARKSAI_API_BASE : settings.endpoint;
     if(!endpoint)throw Error('MarksLLM is not running');
-    const credential = engine==='marksllm'?marksLlmApiCredential():undefined;
+    const credential = engine === 'marksllm' ? marksLlmApiCredential() : undefined;
     if(engine==='marksllm'&&!credential)throw Error('MarksLLM credential unavailable');
     // Chat Marks: optional Brain context each turn (H1c, `autoInject`), framed as data.
     const localContext = engine === 'marksllm'
@@ -300,7 +303,7 @@ export async function sendApiChat(sessionId: string, text: string, fetchImpl?: t
       });
     }
     notifyChanged(session.id);
-    turn.done = runTurn(session, turn, { endpoint, model, effort: engine==='marksllm'?null:record.effort, messages, engine, ...(credential?{credential}:{}) }, fetchImpl);
+    turn.done = runTurn(session, turn, { endpoint, model, effort: engine === 'marksllm' || engine === 'marksai' ? null : record.effort, messages, engine, ...(credential?{credential}:{}) }, fetchImpl);
     return { turnId, done: turn.done };
   } catch (error) {
     if (started) await endTurn(session.id, turnId, 'failed').catch(() => undefined);
@@ -351,17 +354,32 @@ async function streamStep(sessionId: string, turn: RunningTurn, step: number, re
   };
   try {
     const tools = request.engine==='marksllm'?[]:toolDefinitions(apiChatTools());
-    const completion = await streamCompletion({
+    const options = {
       baseUrl: request.endpoint,
       key,
       request: { model: request.model, messages: request.messages, reasoningEffort: request.effort, ...(tools.length ? { tools } : {}) },
       signal: turn.abort.signal,
-      onText: text => {
+      onText: (text: string) => {
         latest = text;
         timer ??= setTimeout(flush, STREAM_WRITE_MS);
       },
       fetchImpl
-    });
+    };
+    let completion: ApiCompletion;
+    try {
+      completion = await streamCompletion(options);
+    } catch (error) {
+      // 401 arrives before the SSE body can expose text. A partial answer must never be replayed.
+      if (request.engine !== 'marksai' || latest || turn.abort.signal.aborted) throw error;
+      if (isRejectedApiKey(error)) {
+        const rotated = await rotateMarksAiCredential(fetchImpl, key);
+        completion = await streamCompletion({ ...options, key: rotated });
+      } else if (error instanceof TypeError || error instanceof ApiChatHttpError && error.status >= 500) {
+        await new Promise<void>(resolve => setTimeout(resolve, 500));
+        if (turn.abort.signal.aborted) throw error;
+        completion = await streamCompletion(options);
+      } else throw error;
+    }
     latest = completion.text;
     return completion;
   } finally {
@@ -422,7 +440,7 @@ async function runTurn(session: { id: string; conversationId: string }, turn: Ru
   try {
     // Mesh requires its own live bearer. A rejected lookup must settle the turn
     // before any completion HTTP request; CLIProxy alone permits an absent key.
-    key = request.engine==='marksllm'?request.credential ?? null:await apiChatCredential(request.endpoint);
+    key = request.engine === 'marksllm' ? request.credential ?? null : request.engine === 'marksai' ? await marksAiCredential(fetchImpl) : await apiChatCredential(request.endpoint);
     if(request.engine==='marksllm'&&!key)throw Error('MarksLLM credential unavailable');
     for (let step = 0; ; step++) {
       if (step >= MAX_TOOL_STEPS) { capped = true; break; }
@@ -446,7 +464,15 @@ async function runTurn(session: { id: string; conversationId: string }, turn: Ru
     if (turn.stopped) outcome = 'stopped';
     else {
       outcome = 'failed';
-      failure = error instanceof Error ? error.message : String(error);
+      failure = request.engine === 'marksai' && error instanceof ApiChatHttpError && error.code === 'usage_limit_exceeded'
+        ? await (async () => {
+          const quota = await marksAiStatus();
+          const limit = quota.dailyLimitUsd === null ? 'daily limit' : `US$${quota.dailyLimitUsd}/day per installation`;
+          const retry = error.retryAfter === undefined ? '' : ` Retry after ${Math.ceil(error.retryAfter)} seconds.`;
+          const reset = error.resetAt ? ` Resets at ${error.resetAt}.` : '';
+          return `MarksAI ${limit} reached.${retry}${reset}`;
+        })()
+        : error instanceof Error ? error.message : String(error);
       if (!key && error instanceof ApiChatHttpError && error.status === 401) noteKeyRequired(request.endpoint);
       await noteModelAvailability(request.endpoint, request.model, { ok: false, error: failure }).catch(() => undefined);
     }

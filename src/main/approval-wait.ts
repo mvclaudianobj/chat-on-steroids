@@ -126,6 +126,8 @@ function maybeRetry(conversationId: string, wait: Wait, now: number): void {
 export interface ApprovalCardFacts {
   id: string; lines: string[]; allow: boolean; allowEnabled?: boolean | null; raw?: string; complete?: boolean;
   recognized?: boolean; surfaceKind?: ApprovalCardView['surfaceKind']; nativeRequestId?: string;
+  /** Opaque per-document identity and SPA epoch; only used to prove an exact DOM redraw. */
+  pageDocumentId?: string; pageEpoch?: number;
   /** Structured fields from this exact native approval surface, not its descriptive words. */
   structuredTool?: { connector: string; tool: string; action?: string; command?: string; argsDigest?: string };
 }
@@ -135,9 +137,9 @@ export type ApprovalDecisionStatus = ApprovalOutcome | 'pending' | 'revoked' | n
 /** The only authority routing outcomes that may affect a tool-approval presentation. */
 export type ApprovalRoute = 'coo-auto-approve' | 'ceo' | 'held' | 'none';
 interface ApprovalAnswer { token: string; cardId: string; choice: ApprovalChoice; at: number; outcome: ApprovalOutcome | null; delivered: boolean; nativeConfirmed?: boolean; ceoSecondStep?: boolean; valid?: () => boolean; blanketGrantId?: string; projectGrantId?: string; globalGrantId?: string; globalAuditReady?: boolean; auditReady?: boolean; blanketClaimedAt?: number }
-interface ApprovalRerenderSource { fromCardId: string; toCardId: string; at: number; nativeRequestId: string; argsDigest: string }
+interface ApprovalRerenderSource { fromCardId: string; toCardId: string; at: number; nativeRequestId: string; argsDigest: string; pageDocumentId: string; pageEpoch: number; staleClickResolved?: boolean }
 type ApprovalRerenderChoice = 'allow-once' | 'chat' | 'project' | 'four-hours' | 'until-restart' | 'global-until-restart';
-interface CeoRerenderConsent { sessionId: string | null; turnId: string | null; sourceCardId: string; nativeRequestId: string;
+interface CeoRerenderConsent { sessionId: string | null; turnId: string | null; sourceCardId: string; nativeRequestId: string; pageDocumentId: string; pageEpoch: number;
   structuredTool: NonNullable<ApprovalCardFacts['structuredTool']>; choice: ApprovalRerenderChoice; at: number; applied: number }
 
 export interface ApprovalWaitDeps {
@@ -219,6 +221,10 @@ function sameNativeAction(a: ApprovalCardFacts | null | undefined, b: ApprovalCa
     (x.command ?? '') === (y.command ?? '') && a.allow && b.allow &&
     a.surfaceKind === 'tool-approval' && b.surfaceKind === 'tool-approval';
 }
+function sameDocumentNativeAction(a: ApprovalCardFacts | null | undefined, b: ApprovalCardFacts | null | undefined): boolean {
+  return sameNativeAction(a,b) && !!a?.pageDocumentId && a.pageDocumentId === b?.pageDocumentId &&
+    Number.isSafeInteger(a?.pageEpoch) && a?.pageEpoch === b?.pageEpoch;
+}
 /** The current report proves one specific native approval was replaced, not merely repeated. */
 export function approvalRerenderSource(conversationId: string, cardId: string): string | null {
   const wait = waits.get(conversationId), source = wait?.rerenderedFrom;
@@ -226,17 +232,34 @@ export function approvalRerenderSource(conversationId: string, cardId: string): 
   if (!target || !source || source.toCardId !== cardId ||
       Date.now() < source.at || Date.now() - source.at >= APPROVAL_FRESH_MS ||
       target.nativeRequestId !== source.nativeRequestId ||
-      target.structuredTool?.argsDigest !== source.argsDigest) return null;
+      target.structuredTool?.argsDigest !== source.argsDigest ||
+      target.pageDocumentId !== source.pageDocumentId || target.pageEpoch !== source.pageEpoch) return null;
   return source.fromCardId;
+}
+/** One bounded click recovery: resolve a stale UI id only to its proven same-document provider request. */
+export function approvalRerenderTargetForStaleClick(conversationId: string, staleCardId: string,
+  now = Date.now()): ApprovalCardFacts | null {
+  const wait=waits.get(conversationId), source=wait?.rerenderedFrom;
+  if(!wait||!source||source.staleClickResolved||source.fromCardId!==staleCardId||now<source.at||now-source.at>=APPROVAL_FRESH_MS)
+    return null;
+  const target=wait.card?.id===source.toCardId?wait.card:wait.extraCards?.get(source.toCardId)?.card;
+  if(!target||approvalRerenderSource(conversationId,target.id)===null||
+      target.pageDocumentId!==source.pageDocumentId||target.pageEpoch!==source.pageEpoch||
+      target.nativeRequestId!==source.nativeRequestId||target.structuredTool?.argsDigest!==source.argsDigest)
+    return null;
+  source.staleClickResolved=true;
+  return {...target,lines:[...target.lines],structuredTool:target.structuredTool?{...target.structuredTool}:undefined};
 }
 /** Record only the CEO's already-audited click and the exact provider action it covered. */
 export function rememberCeoApprovalRerenderConsent(conversationId: string, sessionId: string | null,
   turnId: string | null, card: ApprovalCardFacts, choice: ApprovalRerenderChoice, now = Date.now()): void {
   const structuredTool = card.structuredTool;
   if (!card.nativeRequestId || !structuredTool?.argsDigest || !/^[a-f0-9]{64}$/.test(structuredTool.argsDigest) ||
-      card.surfaceKind !== 'tool-approval' || !card.allow) return;
+      card.surfaceKind !== 'tool-approval' || !card.allow || !card.pageDocumentId ||
+      typeof card.pageEpoch !== 'number' || !Number.isSafeInteger(card.pageEpoch)) return;
   ceoRerenderConsents.set(conversationId,{sessionId,turnId,sourceCardId:card.id,
-    nativeRequestId:card.nativeRequestId,structuredTool:{...structuredTool},choice,at:now,applied:0});
+    nativeRequestId:card.nativeRequestId,pageDocumentId:card.pageDocumentId,pageEpoch:card.pageEpoch,
+    structuredTool:{...structuredTool},choice,at:now,applied:0});
   while (ceoRerenderConsents.size > 200) ceoRerenderConsents.delete(ceoRerenderConsents.keys().next().value!);
 }
 export function ceoApprovalRerenderConsent(conversationId: string, sessionId: string | null,
@@ -246,8 +269,10 @@ export function ceoApprovalRerenderConsent(conversationId: string, sessionId: st
   if (!consent || now < consent.at || now - consent.at >= APPROVAL_RERENDER_CONSENT_MS ||
       consent.applied >= APPROVAL_RERENDER_MAX || consent.sessionId !== sessionId || consent.turnId !== turnId ||
       consent.sourceCardId === card.id || consent.nativeRequestId !== card.nativeRequestId ||
+      consent.pageDocumentId !== card.pageDocumentId || consent.pageEpoch !== card.pageEpoch ||
       !sameNativeAction({id:consent.sourceCardId,lines:[],allow:true,nativeRequestId:consent.nativeRequestId,
-        surfaceKind:'tool-approval',structuredTool:consent.structuredTool},card) ||
+        surfaceKind:'tool-approval',pageDocumentId:consent.pageDocumentId,pageEpoch:consent.pageEpoch,
+        structuredTool:consent.structuredTool},card) ||
       !approvalRerenderSource(conversationId,card.id)) return null;
   return {sourceCardId:consent.sourceCardId,choice:consent.choice};
 }
@@ -842,10 +867,11 @@ export async function noteApprovalCards(
     wait.primarySeenAt = now;
   const replaced = previousPrimary && before?.sessionId === sessionId && !cards.some(card=>card.id===previousPrimary.id)
     ? cards.filter(card=>sameNativeAction(previousPrimary,card)) : [];
-  if (replaced.length === 1 && wait.sessionId === sessionId) {
+  if (replaced.length === 1 && wait.sessionId === sessionId && sameDocumentNativeAction(previousPrimary,replaced[0])) {
     const nextCard = replaced[0]!;
     wait.rerenderedFrom = {fromCardId:previousPrimary!.id,toCardId:nextCard.id,at:now,
-      nativeRequestId:nextCard.nativeRequestId!,argsDigest:nextCard.structuredTool!.argsDigest!};
+      nativeRequestId:nextCard.nativeRequestId!,argsDigest:nextCard.structuredTool!.argsDigest!,
+      pageDocumentId:nextCard.pageDocumentId!,pageEpoch:nextCard.pageEpoch!};
   } else if (wait.rerenderedFrom && (cards.some(card=>card.id===wait.rerenderedFrom!.fromCardId) ||
       !cards.some(card=>card.id===wait.rerenderedFrom!.toCardId))) {
     wait.rerenderedFrom = undefined;
@@ -1201,8 +1227,12 @@ export function withdrawGlobalApprovalGrantAnswers(grantId: string): number {
 }
 
 /** The answer this chat's page should carry out on its next poll, if one is waiting. */
-export function approvalAnswerFor(conversationId: string, now = Date.now()): { token: string; cardId: string; choice: ApprovalChoice; claimRequired?: boolean; nativeConfirmed?: boolean; globalApproval?: boolean; ceoSecondStep?: boolean; nativeRequestId?: string } | null {
+export function approvalAnswerFor(conversationId: string, now = Date.now()): { token: string; cardId: string; choice: ApprovalChoice; claimRequired?: boolean; nativeConfirmed?: boolean; globalApproval?: boolean; ceoSecondStep?: boolean; nativeRequestId?: string; pageDocumentId?:string; pageEpoch?:number } | null {
   const wait = waits.get(conversationId);
+  const pageFields=(card:ApprovalCardFacts|undefined)=>({
+    ...(card?.pageDocumentId?{pageDocumentId:card.pageDocumentId}:{}),
+    ...(Number.isSafeInteger(card?.pageEpoch)?{pageEpoch:card!.pageEpoch}: {})
+  });
   // Each pending card owns its answer. One transport token per page poll keeps
   // the old wire contract, and the next poll can dispatch a different card.
   if(wait)for(const extra of wait.extraCards?.values() ?? []){
@@ -1228,9 +1258,9 @@ export function approvalAnswerFor(conversationId: string, now = Date.now()): { t
       continue;
     }
     if (answer.globalGrantId) return {token:answer.token,cardId:answer.cardId,choice:answer.choice,
-      claimRequired:true,globalApproval:true};
+      ...pageFields(extra.card),claimRequired:true,globalApproval:true};
     answer.delivered=true;
-    return {token:answer.token,cardId:answer.cardId,choice:answer.choice,...(answer.nativeConfirmed
+    return {token:answer.token,cardId:answer.cardId,choice:answer.choice,...pageFields(extra.card),...(answer.nativeConfirmed
       ? { nativeConfirmed: true, ...(answer.ceoSecondStep ? {ceoSecondStep:true} : {}),
         ...(extra.card.nativeRequestId ? {nativeRequestId:extra.card.nativeRequestId} : {}) } : {})};
   }
@@ -1250,17 +1280,19 @@ export function approvalAnswerFor(conversationId: string, now = Date.now()): { t
   }
   if (answer.valid && !answer.valid()) { withdrawApprovalAnswer(conversationId, answer.token); return null; }
   if (answer.globalGrantId && answer.globalAuditReady!==true) return null;
-  if (answer.blanketGrantId) return { token: answer.token, cardId: answer.cardId, choice: answer.choice, claimRequired: true };
+  if (answer.blanketGrantId) return { token: answer.token, cardId: answer.cardId, choice: answer.choice,
+    ...pageFields(wait.card??undefined),claimRequired: true };
   if (answer.globalGrantId) return {token:answer.token,cardId:answer.cardId,choice:answer.choice,
-    claimRequired:true,globalApproval:true};
+    ...pageFields(wait.card??undefined),claimRequired:true,globalApproval:true};
   if (answer.projectGrantId) return {token:answer.token,cardId:answer.cardId,choice:answer.choice,
-    claimRequired:true,nativeConfirmed:true,
+    ...pageFields(wait.card??undefined),claimRequired:true,nativeConfirmed:true,
     ...(wait.card?.nativeRequestId?{nativeRequestId:wait.card.nativeRequestId}:{})};
   // The bridge is about to expose this token to the page. From this synchronous
   // point onward it cannot be withdrawn as though the exposure never happened.
   answer.delivered = true;
   const nativeRequestId = wait.card?.nativeRequestId;
   return { token: answer.token, cardId: answer.cardId, choice: answer.choice,
+    ...pageFields(wait.card??undefined),
     ...(answer.ceoSecondStep ? {ceoSecondStep:true} : {}),
     ...(answer.nativeConfirmed ? { nativeConfirmed: true, ...(nativeRequestId
       ? { nativeRequestId } : {}) } : {}) };
@@ -1425,23 +1457,38 @@ export function parseApprovalCard(raw: string | null): ApprovalCardFacts | null 
         ...(candidate.argsDigest !== undefined ? {argsDigest:candidate.argsDigest} : {})} : undefined;
     const surfaceKind = value.surfaceKind === 'tool-approval' || value.surfaceKind === 'second-step' ||
       value.surfaceKind === 'data-sharing' || value.surfaceKind === 'unknown' ? value.surfaceKind : 'unknown';
+    const pageDocumentId=typeof value.pageDocumentId==='string'&&/^[a-f0-9-]{36}$/i.test(value.pageDocumentId)
+      ? value.pageDocumentId : undefined;
+    const pageEpoch=typeof value.pageEpoch==='number'&&Number.isSafeInteger(value.pageEpoch)&&value.pageEpoch>=0
+      ? value.pageEpoch : undefined;
     return { id: value.id, lines, allow: value.allow === true, ...(allowEnabled === undefined ? {} : {allowEnabled}), raw: rawText.slice(0, 4000), complete, recognized,
       ...(surfaceKind ? {surfaceKind} : {}),
+      ...(pageDocumentId?{pageDocumentId}:{}),...(pageEpoch!==undefined?{pageEpoch}:{}),
       ...(nativeRequestId ? {nativeRequestId} : {}),
       ...(nativeRequestId && structuredTool ? {structuredTool} : {}) };
   } catch { return null; }
 }
 
 /** The page's report on an answer it was given, from its activity poll. */
-export function parseApprovalResult(raw: string | null): { token: string; outcome: Exclude<ApprovalOutcome, 'expired'> } | null {
-  if (!raw || raw.length > 500) return null;
+export function parseApprovalResult(raw: string | null): { token: string; outcome: Exclude<ApprovalOutcome, 'expired'>;
+  diagnostic?:{requestedCardId?:string;domCardIdAtPress?:string;nodeOrdinalAtPress?:number;pageDocumentId?:string;pageEpoch?:number} } | null {
+  if (!raw || raw.length > 1_000) return null;
   try {
-    const value = JSON.parse(raw) as { token?: unknown; outcome?: unknown };
+    const value = JSON.parse(raw) as { token?: unknown; outcome?: unknown; diagnostic?:Record<string,unknown> };
     if (typeof value?.token !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(value.token)) return null;
+    const d=value.diagnostic;
+    const diagnostic=d&&typeof d==='object'?{
+      ...(typeof d.requestedCardId==='string'&&/^[a-z0-9-]{8,64}$/i.test(d.requestedCardId)?{requestedCardId:d.requestedCardId}:{}),
+      ...(typeof d.domCardIdAtPress==='string'&&/^[a-z0-9-]{8,64}$/i.test(d.domCardIdAtPress)?{domCardIdAtPress:d.domCardIdAtPress}:{}),
+      ...(typeof d.nodeOrdinalAtPress==='number'&&Number.isSafeInteger(d.nodeOrdinalAtPress)&&d.nodeOrdinalAtPress>=0
+        ?{nodeOrdinalAtPress:d.nodeOrdinalAtPress}:{}),
+      ...(typeof d.pageDocumentId==='string'&&/^[a-f0-9-]{36}$/i.test(d.pageDocumentId)?{pageDocumentId:d.pageDocumentId}:{}),
+      ...(typeof d.pageEpoch==='number'&&Number.isSafeInteger(d.pageEpoch)&&d.pageEpoch>=0?{pageEpoch:d.pageEpoch}:{})
+    }:undefined;
     return value.outcome === 'clicked' || value.outcome === 'dismissed' || value.outcome === 'allowed' ||
       value.outcome === 'waiting-second-step' || value.outcome === 'needs-ceo' ||
       value.outcome === 'not_confirmed' || value.outcome === 'card_changed' || value.outcome === 'unavailable' || value.outcome === 'already_pressed'
-      ? { token: value.token, outcome: value.outcome } : null;
+      ? { token: value.token, outcome: value.outcome,...(diagnostic?{diagnostic}:{}) } : null;
   } catch { return null; }
 }
 

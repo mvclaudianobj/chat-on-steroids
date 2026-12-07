@@ -992,7 +992,7 @@ describe('shipped defaults', () => {
       expect(enabled, capability).toBe(expectedFreshCapability(capability, process.platform));
     }
     expect(loaded.multiAgent.enabled).toBe(true);
-    expect(loaded.multiAgent.globalMaxWorkers).toBe(0);
+    expect(loaded.multiAgent.globalMaxWorkers).toBe(3);
     expect(loaded.multiAgent.allowUnattributedCalls).toBe(true);
     expect(loaded.multiAgent.recoverAgentTabs).toBe(false);
     // Waiting for a run's own workers is a workflow preference, not a first-launch exposure
@@ -1013,7 +1013,7 @@ describe('shipped defaults', () => {
       }
       expect(config.multiAgent.enabled).toBe(true);
       expect(config.multiAgent.maxWorkers).toBe(2);
-      expect(config.multiAgent.globalMaxWorkers).toBe(0);
+      expect(config.multiAgent.globalMaxWorkers).toBe(3);
       expect(config.multiAgent.allowUnattributedCalls).toBe(true);
       expect(config.multiAgent.strictChatAllowlist).toBe(false);
       expect(config.multiAgent.recoverAgentTabs).toBe(false);
@@ -1055,7 +1055,7 @@ describe('shipped defaults', () => {
     expect(loaded.capabilities.command).toBe(false);
     expect(loaded.capabilities.control).toBe(false);
     expect(loaded.multiAgent.enabled).toBe(false);
-    expect(loaded.multiAgent.globalMaxWorkers).toBe(0);
+    expect(loaded.multiAgent.globalMaxWorkers).toBe(3);
     expect(loaded.multiAgent.allowUnattributedCalls).toBe(false);
     expect(loaded.multiAgent.strictChatAllowlist).toBe(false);
     expect(loaded.multiAgent.recoverAgentTabs).toBe(false);
@@ -1093,14 +1093,23 @@ describe('shipped defaults', () => {
     expect(settingsRecovered()).toBe(false);
   });
 
-  it('keeps the global worker admission cap off for legacy configs and preserves an explicit opt-in', async () => {
+  it('defaults the global worker admission cap to three for legacy configs and preserves explicit choices', async () => {
     const config = defaultConfig();
-    expect(config.multiAgent.globalMaxWorkers).toBe(0);
+    expect(config.multiAgent.globalMaxWorkers).toBe(3);
+    const legacy = JSON.parse(JSON.stringify(config)) as Record<string, any>;
+    delete legacy.multiAgent.globalMaxWorkers;
+    await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
+    expect((await loadConfig()).multiAgent.globalMaxWorkers).toBe(3);
     await saveConfig({
       ...config,
       multiAgent: { ...config.multiAgent, globalMaxWorkers: 5 }
     });
     expect((await loadConfig()).multiAgent.globalMaxWorkers).toBe(5);
+    await saveConfig({
+      ...config,
+      multiAgent: { ...config.multiAgent, globalMaxWorkers: 0 }
+    });
+    expect((await loadConfig()).multiAgent.globalMaxWorkers).toBe(0);
   });
 
   it('requires an explicit opt-in for new worker Git worktrees and persists either choice', async () => {

@@ -16,7 +16,7 @@ afterAll(() => { Object.assign(globalThis, { document: old }); });
 /** Engines drawn with their project's own simple mark (licence permitting) instead of a line drawing. */
 const PROJECT_MARKS = new Set(['opencode']);
 /** Engines drawn with the Phosphor glyph their Settings entry already shows. */
-const PHOSPHOR = new Map([['cliproxy', 'plug'], ['marksllm', 'monitor']]);
+const PHOSPHOR = new Map([['cliproxy', 'plug'], ['marksai', 'sparkle'], ['marksllm', 'monitor']]);
 
 it('gives every registered engine its own icon: a Chat Marks line glyph, or its project\'s own simple mark', () => {
   const icons = AGENT_ENGINE_IDS.map(chatTypeIcon);

@@ -25,7 +25,7 @@ import { getCompany } from '../company-store.js';
 import { companyApprovalOwner } from '../company-coo-approval.js';
 import { isCompanyOwnedCodexChat } from '../codex-company-fence.js';
 import { mixedChatSchema } from '../../shared/mixed-mode.js';
-import { ApiChatHttpError, streamCompletion } from './client.js';
+import { ApiChatHttpError, isRejectedApiKey, streamCompletion } from './client.js';
 import { MAX_API_CHAT_INPUT_CHARS } from './executor.js';
 import { runSlashCommand } from './slash-commands.js';
 import { automationDriver } from './automation.js';
@@ -33,6 +33,7 @@ import {
   apiChatCredential, apiChatSettings, apiChatStatus, noteKeyRequired, noteModelAvailability, setApiChatKey,
   toggleFavoriteModel, updateApiChatSettings
 } from './settings.js';
+import { connectMarksAi, MARKSAI_API_BASE, marksAiCredential, revokeMarksAi, rotateMarksAiCredential } from './marksai-credentials.js';
 
 const TEST_TIMEOUT_MS = 30_000;
 const modelId = z.string().min(1).max(200);
@@ -48,6 +49,8 @@ const request = z.discriminatedUnion('action', [
   z.object({ action: z.literal('status') }).strict(),
   z.object({ action: z.literal('engines') }).strict(),
   z.object({ action: z.literal('setKey'), key: z.string().max(4096) }).strict(),
+  z.object({ action: z.literal('marksAiConnect') }).strict(),
+  z.object({ action: z.literal('marksAiRevoke') }).strict(),
   z.object({ action: z.literal('setSettings'), settings: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ action: z.literal('toggleFavorite'), model: modelId }).strict(),
   z.object({
@@ -60,7 +63,7 @@ const request = z.discriminatedUnion('action', [
     engine: engine.optional(),
     route: route.optional()
   }).strict(),
-  z.object({ action: z.literal('test'), model: modelId.optional() }).strict(),
+  z.object({ action: z.literal('test'), model: modelId.optional(), engine: z.enum(['cliproxy', 'marksai']).optional() }).strict(),
   z.object({ action: z.literal('createChat'), projectId: z.string().uuid().nullable().optional(), model: modelId.optional(), engine: engine.optional(), route: route.optional() }).strict(),
   // `takeBackTerminal`: the user chose "Close the terminal and continue here" (Claude Code hand-over).
   z.object({ action: z.literal('send'), sessionId, text: z.string().min(1).max(MAX_API_CHAT_INPUT_CHARS), takeBackTerminal: z.literal(true).optional() }).strict(),
@@ -98,27 +101,28 @@ const request = z.discriminatedUnion('action', [
  * outcome as that model's availability. The model list alone proves nothing about either the
  * key or the model: CLIProxyAPI lists its models without a key.
  */
-export async function testApiChat(model?: string, fetchImpl?: typeof fetch): Promise<{ model: string }> {
+export async function testApiChat(model?: string, fetchImpl?: typeof fetch, engine: 'cliproxy' | 'marksai' = 'cliproxy'): Promise<{ model: string }> {
   const settings = await apiChatSettings();
   const target = model ?? settings.model;
   if (!target) throw new Error('Choose a default model first');
-  const key = await apiChatCredential(settings.endpoint);
+  const endpoint = engine === 'marksai' ? MARKSAI_API_BASE : settings.endpoint;
+  let key = engine === 'marksai' ? await marksAiCredential(fetchImpl) : await apiChatCredential(endpoint);
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), TEST_TIMEOUT_MS);
   try {
-    await streamCompletion({
-      baseUrl: settings.endpoint,
-      key,
-      request: { model: target, messages: [{ role: 'user', content: 'Reply with OK.' }] },
-      signal: abort.signal,
-      fetchImpl
-    });
-    await noteModelAvailability(settings.endpoint, target, { ok: true });
+    const options = { baseUrl: endpoint, key, request: { model: target, messages: [{ role: 'user' as const, content: 'Reply with OK.' }] }, signal: abort.signal, fetchImpl };
+    try { await streamCompletion(options); }
+    catch (error) {
+      if (engine !== 'marksai' || !isRejectedApiKey(error)) throw error;
+      key = await rotateMarksAiCredential(fetchImpl, key);
+      await streamCompletion({ ...options, key });
+    }
+    await noteModelAvailability(endpoint, target, { ok: true });
     return { model: target };
   } catch (error) {
     const message = abort.signal.aborted ? 'The API did not answer in time' : error instanceof Error ? error.message : String(error);
-    if (!key && error instanceof ApiChatHttpError && error.status === 401) noteKeyRequired(settings.endpoint);
-    await noteModelAvailability(settings.endpoint, target, { ok: false, error: message });
+    if (engine === 'cliproxy' && !key && error instanceof ApiChatHttpError && error.status === 401) noteKeyRequired(endpoint);
+    await noteModelAvailability(endpoint, target, { ok: false, error: message });
     throw new Error(message);
   } finally {
     clearTimeout(timer);
@@ -146,9 +150,12 @@ export async function chatAction(input: z.infer<typeof request>, nativeApprovedP
       const owner = agentEngine(id ?? DEFAULT_AGENT_ENGINE);
       return owner.models(chosen && ROUTED_AGENT_ENGINES.has(owner.id) ? { ...query, route: chosen } : query);
     }
-    case 'createChat': return createAgentChat(input.engine ?? DEFAULT_AGENT_ENGINE, {
+    case 'createChat': {
+      const chosen = input.engine ?? (await apiChatSettings()).defaultProvider;
+      return createAgentChat(chosen, {
       projectId: input.projectId ?? null, ...(input.model ? { model: input.model } : {}), ...(input.route ? { route: input.route } : {})
-    });
+      });
+    }
     // The turn streams on in main; the renderer follows it through session change notices.
     case 'send': {
       const owner = await engineForChat(input.sessionId);
@@ -335,9 +342,11 @@ export function registerApiChatIpc(getWindow: () => BrowserWindow | null): void 
       }
       const data = input.action === 'status' ? await apiChatStatus()
         : input.action === 'setKey' ? (await setApiChatKey(input.key), await apiChatStatus())
+          : input.action === 'marksAiConnect' ? (await connectMarksAi(), await apiChatStatus())
+            : input.action === 'marksAiRevoke' ? await (async () => { const result = await revokeMarksAi(); return { status: await apiChatStatus(), ...result }; })()
           : input.action === 'setSettings' ? (await updateApiChatSettings(input.settings), await apiChatStatus())
             : input.action === 'toggleFavorite' ? (await toggleFavoriteModel(input.model), await apiChatStatus())
-              : input.action === 'test' ? await testApiChat(input.model)
+                : input.action === 'test' ? await testApiChat(input.model, undefined, input.engine ?? (await apiChatSettings()).defaultProvider)
                 : await chatAction(input, approvedPlan, approvedCodexSession);
       return { ok: true, data };
     } catch (error) {

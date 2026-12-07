@@ -7,13 +7,14 @@
  * A chat's engine is fixed when it is created and stored in its ledger record; a record without
  * one is a `cliproxy` chat, which is every chat created before engines existed.
  */
-export const AGENT_ENGINE_IDS = ['cliproxy', 'marksllm', 'opencode', 'codex', 'claude', 'markscode'] as const;
+export const AGENT_ENGINE_IDS = ['cliproxy', 'marksai', 'marksllm', 'opencode', 'codex', 'claude', 'markscode'] as const;
 export type AgentEngineId = typeof AGENT_ENGINE_IDS[number];
 export const DEFAULT_AGENT_ENGINE: AgentEngineId = 'cliproxy';
 
 /** Brand names: shown as they are, never translated. */
 export const AGENT_ENGINE_LABELS: Readonly<Record<AgentEngineId, string>> = {
   cliproxy: 'CLIProxy',
+  marksai: 'MarksAI',
   marksllm: 'MarksLLM (local)',
   opencode: 'OpenCode',
   codex: 'Codex',

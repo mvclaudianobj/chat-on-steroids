@@ -57,9 +57,15 @@ beforeEach(() => {
     const heading = dom.window.document.createElement('h3'); heading.textContent = name;
     const body = dom.window.document.createElement('div'); body.className = 'step-body';
     const nav = dom.window.document.createElement('div'); nav.className = 'step-nav';
+    const description = dom.window.document.createElement('p'); description.textContent = `${name} step instructions`;
+    if (name === 'browser') {
+      const browserBack = dom.window.document.createElement('button');
+      browserBack.className = 'btn step-back browser-back'; browserBack.textContent = 'Back';
+      nav.append(browserBack);
+    }
     const back = dom.window.document.createElement('button'); back.className = 'btn step-back'; back.dataset.stepNav = 'back'; back.textContent = 'Back';
-    const next = dom.window.document.createElement('button'); next.className = 'btn step-next'; next.dataset.stepNav = 'next'; next.textContent = 'Next';
-    nav.append(back, next); body.append(nav);
+    const next = dom.window.document.createElement('button'); next.className = 'btn btn-solid step-next'; next.dataset.stepNav = 'next'; next.textContent = 'Next';
+    body.append(description); nav.append(back, next); body.append(nav);
     step.append(heading, body); wizard.append(step);
   }
   const track = dom.window.document.createElement('div'); track.className = 'setup-track';
@@ -109,15 +115,20 @@ describe('three-slot renderer controls', () => {
       const next = wizard!.querySelector<HTMLButtonElement>('.step[data-step="browser"] .step-nav .step-next');
       expect(next).not.toBeNull();
       expect(next!.textContent).toContain('Next');
-      expect(wizard!.querySelector('.step.is-open .step-body')).not.toBeNull();
+      const openBody = wizard!.querySelector<HTMLElement>('.step.is-open .step-body');
+      expect(openBody?.children.length).toBeGreaterThan(1);
+      if (slotId === 1) expect(openBody?.querySelector('.step-nav .step-back')).not.toBeNull();
+      expect(openBody?.querySelector('.step-nav .step-next')).not.toBeNull();
       const wizardNavigation = wizard!.querySelector('.step[data-step="folder"] .step-nav');
       expect(wizardNavigation?.querySelector('.step-back')).not.toBeNull();
       expect(wizardNavigation?.querySelector('.step-next')).not.toBeNull();
       const content = accordion.querySelector<HTMLElement>(':scope > .slot-setup-accordion-content')!;
-      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Save slot settings')).toHaveLength(1);
-      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Save Setup profile and plugins')).toHaveLength(1);
+      const slotSaveLabel = slotId === 1 ? 'Save' : 'Save slot settings';
+      const setupSaveLabel = slotId === 1 ? 'Apply plugin access' : 'Save Setup profile and plugins';
+      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === slotSaveLabel)).toHaveLength(1);
+      expect([...content.querySelectorAll('button')].filter(button => button.textContent?.trim() === setupSaveLabel)).toHaveLength(1);
       if (slotId === 1) expect(wizard!.closest('.slot-scoped-wizard')).not.toBeNull();
-      if (slotId === 2) expect(next!.classList.contains('btn-solid')).toBe(true);
+      expect(next!.classList.contains('btn-solid')).toBe(true);
       head.click();
       expect(accordion.open).toBe(true);
       await vi.waitFor(() => expect(head.getAttribute('aria-expanded')).toBe('true'));

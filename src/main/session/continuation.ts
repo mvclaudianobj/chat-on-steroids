@@ -2903,10 +2903,7 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(
-  token: string,
-  reason: string,
-  expectedPreSend?: {
+type ExpectedPreSendAbort = {
     sessionId: string;
     from: string;
     historySeq?: number;
@@ -2915,12 +2912,30 @@ export async function abortContinuationNow(
     allowProvenUndeliveredAutomaticSource?: boolean;
     /** A confirmed hourly reload with no brief may retire an unresolved automatic source dispatch; ACK still races under this lock. */
     allowConfirmedMissingBriefAutomaticSource?: boolean;
-  }
+};
+export type ExpectedDestinationAbort = {
+    sessionId: string;
+    from: string;
+    states: readonly ContinuationSendState[];
+    validate?: (current: Readonly<ContinuationRecord>) => boolean | Promise<boolean>;
+};
+export async function abortContinuationNow(
+  token: string,
+  reason: string,
+  expectedPreSendOrDestinationStates?: ExpectedPreSendAbort | ExpectedDestinationAbort | readonly ContinuationSendState[]
 ): Promise<boolean> {
+  const destinationStates = Array.isArray(expectedPreSendOrDestinationStates)
+    ? expectedPreSendOrDestinationStates as readonly ContinuationSendState[] : undefined;
+  const expectedObject = !destinationStates ? expectedPreSendOrDestinationStates as ExpectedPreSendAbort | ExpectedDestinationAbort | undefined : undefined;
+  const expectedDestination = expectedObject && 'states' in expectedObject ? expectedObject : undefined;
+  const expectedPreSend = expectedObject && !expectedDestination ? expectedObject as ExpectedPreSendAbort : undefined;
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
     if (entry.state === 'committed' || entry.state === 'aborted') return false;
+    if (expectedDestination && (entry.sessionId !== expectedDestination.sessionId || entry.from !== expectedDestination.from ||
+        !expectedDestination.states.includes(entry.destinationSend.state) ||
+        (expectedDestination.validate && !await expectedDestination.validate(durableRecord(entry))))) return false;
     // A user-visible saved-summary override may retire only an unsent source ticket.
     // The unattended recovery path may additionally retire an exact automatic ticket after
     // the reloaded page proves that ChatGPT never accepted the source prompt.
@@ -2953,6 +2968,9 @@ export async function abortContinuationNow(
         return true;
       });
     }
+    // Read under the lock: a caller that decided from an earlier copy of the ticket must not end one whose new chat has
+    // reported its message meanwhile (#2336).
+    if (destinationStates && !destinationStates.includes(entry.destinationSend.state)) return false;
     if (entry.automatic) {
       const source = await getSession(entry.sessionId);
       // The dispatched handoff may already be a new turn. Refuse that current

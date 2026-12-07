@@ -49,7 +49,7 @@ const engineList = (available: string[] = ['cliproxy'], extra: Partial<Record<st
 
 function apiMock(over: Record<string, unknown> = {}) {
   return {
-    apiChatStatus: vi.fn(async () => ({ ok: true as const, data: { endpoint: 'http://127.0.0.1:18081/v1', model: 'gpt-5', effort: null, favorites: [], recents: [], hasKey: true, detected: true, keyRequired: false } })),
+    apiChatStatus: vi.fn(async () => ({ ok: true as const, data: { endpoint: 'http://127.0.0.1:18081/v1', defaultProvider: 'cliproxy', model: 'gpt-5', effort: null, favorites: [], recents: [], hasKey: true, detected: true, keyRequired: false, marksAi: { connected: false, hostId: null, plan: null, quotaScope: null, dailyLimitUsd: null } } })),
     // Main's engine registry: only CLIProxy is available; the reserved engines are listed unavailable.
     apiChatEngines: vi.fn(async () => ({ ok: true as const, data: engineList() })),
     apiChatCreate: vi.fn(async () => ({ ok: true as const, data: view() })),
@@ -234,8 +234,33 @@ it('opens Modules instead of creating a chat while no default model is set', asy
   const chats = createApiChatUi(api, { showTab, workspace: () => null });
   await chats.create();
   expect(api.apiChatCreate).not.toHaveBeenCalled();
-  expect(showTab).toHaveBeenCalledWith('modules');
+  expect(showTab).toHaveBeenCalledWith('agents-models');
   expect(dom.window.document.querySelector('.toast')?.textContent).toContain('default CLIProxy model');
+});
+
+it('creates the default API chat on MarksAI when Settings selects it', async () => {
+  const api = apiMock({ apiChatStatus: vi.fn(async () => ({ ok: true as const, data: {
+    endpoint: 'http://127.0.0.1:18081/v1', defaultProvider: 'marksai', model: 'MarksAI-1.0.0', effort: null,
+    favorites: [], recents: [], hasKey: false, detected: null, keyRequired: false,
+    marksAi: { connected: true, hostId: 'chatmarks:123e4567-e89b-42d3-a456-426614174000', plan: 'default', quotaScope: 'per_installation', dailyLimitUsd: 0.25 }
+  } })) });
+  const chats = createApiChatUi(api, { showTab: vi.fn(), workspace: () => null, selectedChat: () => null });
+  await chats.create();
+  expect(api.apiChatCreate).toHaveBeenCalledWith({ projectId: null, engine: 'marksai' });
+});
+
+it('asks the user to connect MarksPanel instead of falling back when MarksAI is the disconnected default', async () => {
+  const api = apiMock({ apiChatStatus: vi.fn(async () => ({ ok: true as const, data: {
+    endpoint: 'http://127.0.0.1:18081/v1', defaultProvider: 'marksai', model: 'MarksAI-1.0.0', effort: null,
+    favorites: [], recents: [], hasKey: false, detected: null, keyRequired: false,
+    marksAi: { connected: false, hostId: null, plan: null, quotaScope: null, dailyLimitUsd: null }
+  } })) });
+  const showTab = vi.fn();
+  const chats = createApiChatUi(api, { showTab, workspace: () => null, selectedChat: () => null });
+  expect(await chats.create()).toBeNull();
+  expect(api.apiChatCreate).not.toHaveBeenCalled();
+  expect(showTab).toHaveBeenCalledWith('agents-models');
+  expect(dom.window.document.querySelector('.toast')?.textContent).toContain('Connect a MarksPanel account to use MarksAI.');
 });
 
 it('sends an API chat through apiChatSend and clears the composer; other chats keep the normal path', async () => {

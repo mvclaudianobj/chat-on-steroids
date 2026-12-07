@@ -317,6 +317,7 @@
   }
 
   let conversationId = null;
+  const approvalPageDocumentId = crypto.randomUUID();
   const jarvisNativePlaybackTargets = new Map();
   const jarvisPlaybackTargetKey = (session, conversation, message) => `${session}:${conversation}:${message}`;
   /** Chats ChatGPT said it deleted (`cos-conversation-deleted`, below). The same text is in src/shared/chat-error.ts. */
@@ -7588,6 +7589,7 @@
       cards.push({ id: identity.id, fingerprint, lines: identity.lines, raw: text,
         ...(card.allowEnabled !== undefined ? { allowEnabled: card.allowEnabled } : {}),
         nativeRequestId, structuredTool, recognized, surfaceKind,
+        pageDocumentId: approvalPageDocumentId, pageEpoch: epoch,
         structured, complete: recognized && card.complete === true && !!structured, allow: card.allow, node: card.node,
         seenAt: now, order: identity.order });
     }
@@ -7599,8 +7601,18 @@
     if (!answer || typeof answer.token !== 'string' || approvalTokensDone.has(answer.token)) return;
     // Do not evict a live fence to admit another token: a delayed replay could
     // otherwise press the same card twice before the host's answer TTL expires.
+    const diagnostic = (card, atPress = null) => ({ requestedCardId:answer.cardId,
+      domCardIdAtPress:atPress?.id ?? card?.id ?? null,
+      nodeOrdinalAtPress:Number.isSafeInteger(atPress?.order) ? atPress.order : Number.isSafeInteger(card?.order) ? card.order : null,
+      pageDocumentId:approvalPageDocumentId, pageEpoch:epoch });
+    if ((answer.pageDocumentId && answer.pageDocumentId !== approvalPageDocumentId) ||
+        (Number.isSafeInteger(answer.pageEpoch) && answer.pageEpoch !== epoch)) {
+      approvalResults.push({ token: answer.token, outcome: 'unavailable', diagnostic:diagnostic(null) });
+      setTimeout(() => void pullActivity(), 400);
+      return;
+    }
     if (approvalTokensDone.size >= APPROVAL_FENCE_MAX) {
-      approvalResults.push({ token: answer.token, outcome: 'unavailable' });
+      approvalResults.push({ token: answer.token, outcome: 'unavailable', diagnostic:diagnostic(null) });
       setTimeout(() => void pullActivity(), 400);
       return;
     }
@@ -7654,7 +7666,7 @@
     // click into a trusted browser gesture. Leave it untouched for the CEO.
     if (claimed && !duplicate && eligible && modalSecondStep) {
       CLF_DOM.focusPendingApproval(current.nativeRequestId || answer.nativeRequestId || null);
-      approvalResults.push({ token: answer.token, outcome: 'needs-ceo' });
+      approvalResults.push({ token: answer.token, outcome: 'needs-ceo', diagnostic:diagnostic(current) });
       setTimeout(() => void pullActivity(), 400);
       return;
     }
@@ -7665,12 +7677,17 @@
       if (physicalKey) approvalCardsPressed.set(physicalKey, Date.now());
     }
     const beforeEpoch = epoch, beforeConversation = conversationId;
+    let pressIdentity = null;
     const outcome = !claimed ? 'unavailable' : duplicate ? 'already_pressed' : !room ? 'unavailable' : eligible
       ? await CLF_DOM.answerApprovalCard(card.node, answer.choice,
           { raw: card.raw, allow: card.allow, structured: card.structured,
             cardId: answer.cardId, conversationId: beforeConversation,
             globalApproval: answer.globalApproval === true,
             ceoSecondStep: answer.ceoSecondStep === true,
+            onBeforePress: () => {
+              const live=currentApprovalCards().find(item=>item.node===card.node);
+              pressIdentity=live?{id:live.id,order:live.order}:null;
+            },
             ...(answer.nativeRequestId ? { nativeRequestId: answer.nativeRequestId } : {}) }) : 'card_changed';
     // `unavailable` is reported only when no native control was pressed (or the
     // exact live card could not be claimed). Release the physical-card fence so
@@ -7692,7 +7709,7 @@
     if (epoch === beforeEpoch && conversationId === beforeConversation &&
         (outcome === 'needs-ceo' || outcome === 'not_confirmed'))
       CLF_DOM.focusPendingApproval(card?.nativeRequestId || answer.nativeRequestId || null);
-    approvalResults.push({ token: answer.token, outcome });
+    approvalResults.push({ token: answer.token, outcome, diagnostic:diagnostic(card,pressIdentity) });
     // Preserve every token receipt until acknowledged; overlapping answers must not overwrite each other.
     if (outcome === 'dismissed') latestApprovalCards = latestApprovalCards.filter(item => item.id !== answer.cardId);
     setTimeout(() => void pullActivity(), 400);
@@ -11101,17 +11118,40 @@
       // React may replace the editor node while the durable send permit is pending.
       // Reacquire the current editable composer and verify the exact frozen prompt: an
       // unchanged draft survives remounts, while changed or user-owned text still fails closed.
-      const sendComposer = editable();
-      if (!sameSource() || !sendComposer || squeeze(CLF_DOM.composerText(sendComposer)) !== squeeze(prompt)) {
-        CLF_DOM.clearPromptExact(prompt);
+      let sendComposer = editable();
+      let awaitedRemount = false;
+      if (!sendComposer && automaticTicket && sameSource()) {
+        awaitedRemount = true;
+        // This is still the pre-dispatch checkpoint. A React editor remount cannot
+        // cancel a durable automatic ticket or prove that its text was changed.
+        console.info('Chat On Steroids: automatic handoff waiting for the source editor to remount.');
+        sendComposer = await waitPageView(editable, () => current() && sameSource(), INTERRUPT_WAIT_MS);
+      }
+      if (!current()) {
+        console.info('Chat On Steroids: source handoff stopped because the source document or chat changed.');
+        return;
+      }
+      if (!sameSource()) {
+        console.info('Chat On Steroids: source handoff stopped because the source chat changed.');
         return void (await abandonBeforeSend(
-          t(
-            'content_compact_message_box_changed_preserved',
-            'The message box changed before the handoff could be sent. Its draft was preserved.'
-          ),
+          t('content_compact_chat_changed_preparing', 'The chat changed while preparing the handoff. Nothing was sent.'),
           true
         ));
       }
+      if (!sendComposer) {
+        console.info('Chat On Steroids: source editor still unavailable; automatic handoff remains pre-dispatch.');
+        return void (await abandonBeforeSend(
+          t('content_compact_message_box_changed_preserved', 'The message box changed before the handoff could be sent. Its draft was preserved.')
+        ));
+      }
+      if (squeeze(CLF_DOM.composerText(sendComposer)) !== squeeze(prompt)) {
+        console.info('Chat On Steroids: source handoff stopped because the draft changed before dispatch.');
+        return void (await abandonBeforeSend(
+          t('content_compact_message_box_changed_preserved', 'The message box changed before the handoff could be sent. Its draft was preserved.'),
+          true
+        ));
+      }
+      if (awaitedRemount) console.info('Chat On Steroids: source handoff editor remounted with the original draft; proceeding to dispatch.');
       rememberUserSend();
       const sent = await sendSubmittedText(current, true, async stillSending => {
         if (!stillSending() || !current() || !sameSource()) return false;
@@ -14739,6 +14779,21 @@
       const limitation = providerLimitation();
       if (limitation) return fail(limitation);
       const choosing = Date.now();
+      let selectionCatalog;
+      let selectionCatalogStatus = 'passive';
+      // Fresh-page ownership was established before the claim. Native composer
+      // hydration can create a local turn shell while selecting or typing; that
+      // shell is not navigation away from the claimed opening. Keep checking the
+      // exact marker and document lifetime, not the absence of all turn nodes.
+      const catalogPageCurrent = () => onTarget() && freshMarker() &&
+        (project ? CLF_DOM.projectHomeId() === project : location.pathname === '/');
+      const collectSelectionCatalog = reply?.data?.collectSelectionCatalog === true && !target && !message.branch && !temporary &&
+        !input.recovery && input.purpose !== 'decision' && catalogPageCurrent();
+      const collectCatalog = models => { if (catalogPageCurrent()) selectionCatalog = models; };
+      const selectionDiagnostic = trace => {
+        if (trace.phase === 'enumerate-version') selectionCatalogStatus = 'incomplete';
+        else if (trace.phase === 'open' && selectionCatalogStatus === 'passive') selectionCatalogStatus = 'picker_without_enumeration';
+      };
       if (!intoRunningTurn()) {
         // Retry this owned delivery's PRE-SEND model confirmation once. We have not
         // inserted, authorized or clicked Send yet, so an uncertain first picker
@@ -14749,7 +14804,9 @@
             await sleep(350);
             if (!onTarget() || CLF_DOM.generating()) break;
           }
-          confirmed = await CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget);
+          confirmed = await (collectSelectionCatalog
+            ? CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget, selectionDiagnostic, collectCatalog)
+            : CLF_DOM.selectModelSettings(input.model, input.reasoningEffort, onTarget));
           if (confirmed || !onTarget() || providerLimitation() || CLF_DOM.accessNoticeSince?.(choosing)) break;
           if (attempt === 0) console.warn('Chat Marks first-send model confirmation retry', {
             reason: CLF_DOM.modelSelectionFailure?.() || 'unreadable', attempt: 1
@@ -14878,7 +14935,9 @@
         // Preserve the outbox's revocable claim until the actual native Send is ready.
         if (input.recovery && !await recoveryPageUnfinished(() => sendCurrent() && onTarget() && draft.current(), withdrawWhy)) return false;
         authorizing = true;
-        authorization = ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, authorize: true });
+        authorization = ask({ type: 'desktop_input', id: input.id, owner: input.owner, conversationId: target, authorize: true,
+          ...(collectSelectionCatalog && catalogPageCurrent() && sendCurrent() && draft.current()
+            ? selectionCatalog ? { selectionCatalog } : { selectionCatalogStatus } : {}) });
         const authorized = await authorization;
         if (authorized?.data?.ok !== true) noteWithdraw('app-refused');
         if (!sendCurrent() || authorized?.data?.ok !== true || !onTarget() || !draft.current()) { noteWithdraw(onTarget() ? 'lease-lost' : offTarget()); return false; }
@@ -15378,7 +15437,7 @@
   }
   function catalogPageBlocker() {
     if (!alive) return 'page_changed';
-    if (desktopInputBusy) return 'input_busy';
+    if (desktopInputBusy || pendingTools > 0) return 'input_busy';
     if (generating || CLF_DOM.generating()) return 'generating';
     if (!CLF_DOM.composer()) return 'composer_missing';
     if (!CLF_DOM.composerVisible()) return 'composer_hidden';
@@ -15406,7 +15465,7 @@
     if (!current() || !catalogPageReady()) return false;
     // Work swaps the composer as well as its picker. Complete that owned transition
     // before binding the exact Chat composer used by the remaining inspection.
-    const switchCurrent = () => current() && !generating && !CLF_DOM.generating() && !desktopInputBusy &&
+    const switchCurrent = () => current() && !generating && !CLF_DOM.generating() && !desktopInputBusy && pendingTools === 0 &&
       !CLF_DOM.hasComposerAttachments() && !CLF_DOM.composerText()?.trim();
     if (!await CLF_DOM.prepareChatModelSurface(switchCurrent) || !switchCurrent()) {
       if (switchCurrent()) await ask({ type: 'model_catalog', nonce: message.nonce, models: null, error: 'picker_unavailable' });
@@ -15415,11 +15474,16 @@
     if (!CLF_DOM.composer()) await waitPageView(catalogPageReady, switchCurrent, 5000);
     const composer = CLF_DOM.composer(), draftText = CLF_DOM.composerText(composer);
     const attachments = CLF_DOM.hasComposerAttachments();
-    const onTarget = () => current() && catalogPageReady() &&
-      CLF_DOM.composer() === composer && CLF_DOM.composerText(composer) === draftText && CLF_DOM.hasComposerAttachments() === attachments;
+    const route = location.pathname;
+    // Busy state and request expiry stop inspection, but do not transfer the
+    // same document's picker to another operation. The DOM adapter additionally
+    // refuses cleanup after trusted user input or a replacement picker.
+    const cleanupCurrent = () => alive && epoch === ownedEpoch && location.pathname === route && CLF_DOM.composer() === composer;
+    const onTarget = () => current() && cleanupCurrent() && catalogPageReady() &&
+      CLF_DOM.composerText(composer) === draftText && CLF_DOM.hasComposerAttachments() === attachments;
     if (!onTarget()) return false;
       let error;
-      const models = await CLF_DOM.inspectModelSettings(() => onTarget() && Date.now() < message.expiresAt, reason => { error ??= reason; }).catch(() => { error ??= 'inspection_failed'; return null; });
+      const models = await CLF_DOM.inspectModelSettings(onTarget, reason => { error ??= reason; }, cleanupCurrent).catch(() => { error ??= 'inspection_failed'; return null; });
       if (!onTarget()) return false;
       const result = await ask({ type: 'model_catalog', nonce: message.nonce, models, error });
       return result?.ok === true;
@@ -15959,6 +16023,7 @@
       noteGoalTurn,
       maybeSendGoalReply,
       GOAL_STABLE_MS,
+      INTERRUPT_WAIT_MS,
       emit,
       flush,
       observe,

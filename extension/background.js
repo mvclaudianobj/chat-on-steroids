@@ -5402,6 +5402,9 @@ function approvalQuery(message) {
         complete: card.complete === true, allow: card.allow === true,
         recognized:card.recognized===true,
         surfaceKind:['tool-approval','second-step','data-sharing','unknown'].includes(card.surfaceKind)?card.surfaceKind:'unknown',
+        ...(typeof card.pageDocumentId === 'string' && /^[a-f0-9-]{36}$/i.test(card.pageDocumentId)
+          ? { pageDocumentId:card.pageDocumentId } : {}),
+        ...(Number.isSafeInteger(card.pageEpoch) && card.pageEpoch >= 0 ? { pageEpoch:card.pageEpoch } : {}),
         ...(card.allowEnabled === null || typeof card.allowEnabled === 'boolean'
           ? { allowEnabled: card.allowEnabled } : {}),
         ...(typeof card.nativeRequestId === 'string' && /^[a-zA-Z0-9:_-]{8,128}$/.test(card.nativeRequestId)
@@ -5411,7 +5414,9 @@ function approvalQuery(message) {
               typeof card.structuredTool.tool === 'string' ? {structuredTool:card.structuredTool} : {}) } : {}) }
     : null;
   const inaccessible = card => ({ id: card.id, lines: [], raw: '', complete: false, allow: false,
-    recognized:false,surfaceKind:'unknown',allowEnabled:false });
+    recognized:false,surfaceKind:'unknown',allowEnabled:false,
+    ...(card.pageDocumentId ? {pageDocumentId:card.pageDocumentId} : {}),
+    ...(Number.isSafeInteger(card.pageEpoch) ? {pageEpoch:card.pageEpoch} : {}) });
   const encoded = value => encodeURIComponent(JSON.stringify(value));
   const single = compact(message.approvalCard);
   if (single) {
@@ -5420,13 +5425,22 @@ function approvalQuery(message) {
     query += `&approvalCard=${encoded(legacy)}`;
   }
   const result = message.approvalResult;
+  const compactResult = entry => {
+    const d=entry?.diagnostic;
+    return {token:entry.token.slice(0,64),outcome:entry.outcome.slice(0,20),
+      ...(d&&typeof d==='object'?{diagnostic:{
+        ...(typeof d.requestedCardId==='string'&&/^[a-z0-9-]{8,64}$/i.test(d.requestedCardId)?{requestedCardId:d.requestedCardId}:{}),
+        ...(typeof d.domCardIdAtPress==='string'&&/^[a-z0-9-]{8,64}$/i.test(d.domCardIdAtPress)?{domCardIdAtPress:d.domCardIdAtPress}:{}),
+        ...(Number.isSafeInteger(d.nodeOrdinalAtPress)&&d.nodeOrdinalAtPress>=0?{nodeOrdinalAtPress:d.nodeOrdinalAtPress}:{}),
+        ...(typeof d.pageDocumentId==='string'&&/^[a-f0-9-]{36}$/i.test(d.pageDocumentId)?{pageDocumentId:d.pageDocumentId}:{}),
+        ...(Number.isSafeInteger(d.pageEpoch)&&d.pageEpoch>=0?{pageEpoch:d.pageEpoch}:{})
+      }}:{})};
+  };
   if (result && typeof result === 'object' && typeof result.token === 'string' && typeof result.outcome === 'string')
-    query += `&approvalResult=${encodeURIComponent(JSON.stringify({ token: result.token.slice(0, 64), outcome: result.outcome.slice(0, 20) }))}`;
+    query += `&approvalResult=${encodeURIComponent(JSON.stringify(compactResult(result)))}`;
   if (Array.isArray(message.approvalResults)) {
     const results = message.approvalResults.filter(entry => entry && typeof entry.token === 'string' &&
-      typeof entry.outcome === 'string').slice(0, 16).map(entry => ({
-      token: entry.token.slice(0, 64), outcome: entry.outcome.slice(0, 20)
-    }));
+      typeof entry.outcome === 'string').slice(0, 16).map(compactResult);
     if (results.length) query += `&approvalResults=${encoded(results)}`;
   }
   if (Array.isArray(message.approvalCards)) {
@@ -5653,8 +5667,13 @@ const HANDLERS = {
       return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
     }
     if (message.recoveryAction && message.owner !== owner) return { ok: false };
+    const catalogSource = message.authorize === true && message.owner === owner && !conversationId && !tab.incognito && ownsDocument(source);
+    const selectionCatalog = catalogSource && Array.isArray(message.selectionCatalog) && JSON.stringify(message.selectionCatalog).length <= 12000
+      ? message.selectionCatalog : undefined;
+    const selectionCatalogStatus = catalogSource && ['passive', 'picker_without_enumeration', 'incomplete'].includes(message.selectionCatalogStatus)
+      ? message.selectionCatalogStatus : undefined;
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
-      method: 'POST', body: JSON.stringify({ id, owner, conversationId, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
+      method: 'POST', body: JSON.stringify({ id, owner, conversationId, selectionCatalog, selectionCatalogStatus, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
     });
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still

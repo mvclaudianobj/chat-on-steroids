@@ -13,6 +13,7 @@ import type { ApiChatView } from '../../shared/api-chat.js';
 import { logWarn } from '../logger.js';
 import { claudeEngine } from './claude.js';
 import { cliProxyEngine } from './cliproxy.js';
+import { marksAiEngine } from './marksai.js';
 import { marksLlmEngine } from './marksllm.js';
 import { codexEngine } from './codex.js';
 import { openCodeEngine } from './opencode.js';
@@ -67,13 +68,14 @@ export function retiredEngine(id: AgentEngineId, replacement: string): AgentEngi
 const HIDDEN_ENGINES: ReadonlySet<AgentEngineId> = new Set<AgentEngineId>(['markscode']);
 const hiddenDetail = (id: AgentEngineId): string => `${AGENT_ENGINE_LABELS[id]} chats are read-only. New chats use ${AGENT_ENGINE_LABELS.opencode}.`;
 
-type ModuleEngineId = Exclude<AgentEngineId, 'cliproxy' | 'marksllm'>;
+type ModuleEngineId = Exclude<AgentEngineId, 'cliproxy' | 'marksai' | 'marksllm'>;
 const cliModuleEnabled = async (id: ModuleEngineId): Promise<boolean> => (await (await import('../cli-modules.js')).cliModuleState(id)).enabled;
 let moduleEnabledOf = cliModuleEnabled;
 
 /** Whether the CLI module behind an engine is switched on; CLIProxy has none (its endpoint decides). */
 async function moduleEnabled(id: AgentEngineId): Promise<boolean> {
   if (id === 'cliproxy') return false;
+  if (id === 'marksai') return false;
   if (id === 'marksllm') return (await import('../marksllm-runtime.js')).marksLlmRuntimeEnabled();
   try { return await moduleEnabledOf(id); }
   catch { return false; }
@@ -86,6 +88,7 @@ export function setAgentEngineModulesForTests(enabled: ((id: ModuleEngineId) => 
 
 const defaults = (): AgentEngine[] => [
   cliProxyEngine,
+  marksAiEngine,
   marksLlmEngine,
   openCodeEngine,
   codexEngine(),

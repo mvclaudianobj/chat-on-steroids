@@ -34,6 +34,9 @@ export interface ApprovalCardView {
   /** Optional provider-owned request ID. A missing ID never proves ownership;
    * native CEO consent instead fences the exact live browser cardId and node. */
   nativeRequestId?: string;
+  /** Opaque page identity used by main-process approval custody; stripped from renderer projections. */
+  pageDocumentId?: string;
+  pageEpoch?: number;
   /** Exact native approval's structured identity, not its descriptive lines. */
   structuredTool?: {connector:string;tool:string;action?:string;command?:string;argsDigest?:string};
   lines: string[];

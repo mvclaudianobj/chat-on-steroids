@@ -32,7 +32,7 @@
  * verifying would leave the same hole one layer along, so a failed verify fails the build.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { assertNoTrustBearingMacCodeSignature } from './macos-audit-utils.mjs';
 
@@ -53,6 +53,22 @@ function run(command, args) {
 }
 
 export default async function sealMacOsBundle(context) {
+  if (context.electronPlatformName === 'win32') {
+    const pending = [context.appOutDir];
+    const debs = [];
+    while (pending.length) {
+      const directory = pending.pop();
+      if (!directory || !existsSync(directory)) continue;
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const target = path.join(directory, entry.name);
+        if (entry.isDirectory()) pending.push(target);
+        else if (entry.isFile() && /^marks-agent_.*\.deb$/i.test(entry.name)) debs.push(target);
+      }
+    }
+    if (debs.length) throw new Error(`Windows app payload contains a Debian Marks Agent package: ${debs.join(', ')}`);
+    process.stdout.write('Verified Windows app payload excludes the Marks Agent Debian package.\n');
+    return;
+  }
   if (context.electronPlatformName !== 'darwin') return;
 
   const appName = `${context.packager.appInfo.productFilename}.app`;

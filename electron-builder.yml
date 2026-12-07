@@ -1,11 +1,11 @@
 appId: com.chatonsteroids.app
 productName: ChatMarks
 copyright: MIT licensed
-# Product revision 2.1.57.4; npm uses SemVer build metadata +4.
-buildVersion: 2.1.57.4
-buildNumber: '4'
+# Product revision 2.1.58.1; npm uses SemVer build metadata +1.
+buildVersion: 2.1.58.1
+buildNumber: '1'
 extraMetadata:
-  version: 2.1.57.4
+  version: 2.1.58.1
 
 directories:
   output: release
@@ -60,6 +60,7 @@ npmRebuild: false
 
 # macOS only; a no-op on every other platform. See the hook and the mac.identity note below.
 afterPack: scripts/afterpack-macos-adhoc-seal.mjs
+beforePack: scripts/verify-marks-agent-package.mjs
 
 asarUnpack:
   - '**/node_modules/@koromix/koffi-*/**'
@@ -190,6 +191,12 @@ linux:
     # Offline, SHA-verified optional Brain runtime; x64 only, arm64 disabled marker.
     - from: resources/packaging/claude-mem/linux/${arch}
       to: claude-mem
+      filter: ['**/*']
+    # Marks Agent manifest and optional Debian package are Linux-only; only the x64 source has a .deb.
+    - from: resources/marks-agent/manifest.json
+      to: marks-agent/manifest.json
+    - from: resources/marks-agent/linux/${arch}
+      to: marks-agent
       filter: ['**/*']
 
 deb:

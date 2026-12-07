@@ -6,6 +6,9 @@
 import { secretsRevision } from '../secrets.js';
 import { resolveApiChatBaseUrl } from './client.js';
 import { apiChatCredential, apiChatSettings, modelAvailability, noteEndpointDetected } from './settings.js';
+import { MARKSAI_API_BASE, marksAiCredential, rotateMarksAiCredential } from './marksai-credentials.js';
+import type { AgentEngineId } from '../../shared/agent-engine.js';
+import { apiChatHttpError, isRejectedApiKey } from './client.js';
 import { modelModality, type ApiChatModel, type ApiModelModality } from '../../shared/api-chat.js';
 
 const CACHE_MS = 5 * 60_000;
@@ -53,27 +56,37 @@ export function parseModelList(parsed: unknown): ListedModel[] {
   return models.sort((a, b) => (a.ownedBy ?? '').localeCompare(b.ownedBy ?? '') || a.id.localeCompare(b.id));
 }
 
-export async function allApiModels(options: { refresh?: boolean; fetchImpl?: typeof fetch } = {}): Promise<ListedModel[]> {
-  const { endpoint } = await apiChatSettings();
+export async function allApiModels(options: { refresh?: boolean; fetchImpl?: typeof fetch; engine?: AgentEngineId } = {}): Promise<ListedModel[]> {
+  const { endpoint: configuredEndpoint } = await apiChatSettings();
+  const endpoint = options.engine === 'marksai' ? MARKSAI_API_BASE : configuredEndpoint;
   const baseUrl = resolveApiChatBaseUrl(endpoint);
   // Read the revision before the key: replacing the key changes the scope at once.
   const revision = secretsRevision();
-  const key = await apiChatCredential(endpoint);
+  const key = options.engine === 'marksai' ? await marksAiCredential(options.fetchImpl) : await apiChatCredential(endpoint);
   const scope = `${baseUrl}:${key ? `key@${revision}` : 'public'}`;
   if (!options.refresh && cache && cache.scope === scope && Date.now() - cache.at < CACHE_MS) return cache.models;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), TIMEOUT_MS);
   try {
     let response: Response;
-    try {
-      response = await (options.fetchImpl ?? fetch)(`${baseUrl}/models`, {
+    const request = (credential: string | null) => (options.fetchImpl ?? fetch)(`${baseUrl}/models`, {
         redirect: 'error',
-        headers: key ? { authorization: `Bearer ${key}` } : {},
+        headers: credential ? { authorization: `Bearer ${credential}` } : {},
         signal: abort.signal
       });
-    } catch {
-      noteEndpointDetected(endpoint, false);
-      throw new Error(abort.signal.aborted ? `${baseUrl} did not answer in time` : `Nothing answered at ${baseUrl}`);
+    const fetchModels = async (credential: string | null): Promise<Response> => {
+      try { return await request(credential); }
+      catch {
+        noteEndpointDetected(endpoint, false);
+        throw new Error(abort.signal.aborted ? `${baseUrl} did not answer in time` : `Nothing answered at ${baseUrl}`);
+      }
+    };
+    response = await fetchModels(key);
+    if (options.engine === 'marksai' && response.status === 401) {
+      const error = await apiChatHttpError(response, key);
+      if (!isRejectedApiKey(error)) throw error;
+      const rotated = await rotateMarksAiCredential(options.fetchImpl, key);
+      response = await fetchModels(rotated);
     }
     if (!response.ok) {
       noteEndpointDetected(endpoint, false);
@@ -101,12 +114,13 @@ export async function allApiModels(options: { refresh?: boolean; fetchImpl?: typ
  * availability.
  */
 export async function listApiChatModels(
-  input: { query?: string; offset?: number; limit?: number; modality?: ApiModelModality; refresh?: boolean } = {},
+  input: { query?: string; offset?: number; limit?: number; modality?: ApiModelModality; refresh?: boolean; engine?: AgentEngineId } = {},
   fetchImpl?: typeof fetch
 ): Promise<{ models: ApiChatModel[]; total: number }> {
-  const listed = await allApiModels({ refresh: input.refresh, fetchImpl });
+  const listed = await allApiModels({ refresh: input.refresh, fetchImpl, engine: input.engine });
   const settings = await apiChatSettings();
-  const seen = await modelAvailability(settings.endpoint);
+  const endpoint = input.engine === 'marksai' ? MARKSAI_API_BASE : settings.endpoint;
+  const seen = await modelAvailability(endpoint);
   const favorite = new Map(settings.favorites.map((id, index) => [id, index]));
   const recent = new Map(settings.recents.map((id, index) => [id, index]));
   const modality = input.modality ?? 'chat';

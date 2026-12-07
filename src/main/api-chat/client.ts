@@ -97,25 +97,34 @@ function isLoopbackHost(hostname: string): boolean {
 }
 
 export class ApiChatHttpError extends Error {
-  constructor(readonly status: number, detail: string) {
+  constructor(readonly status: number, readonly detail: string, readonly code?: string, readonly retryAfter?: number, readonly resetAt?: string) {
     super(`HTTP ${status}${detail ? `: ${detail}` : ''}`);
   }
 }
 
-function oneLine(value: unknown, max = 300): string {
-  return typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, max) : '';
+/** Rotate only for a rejected key, never for a permission or entitlement 401. */
+export function isRejectedApiKey(error: unknown): error is ApiChatHttpError {
+  return error instanceof ApiChatHttpError && error.status === 401 &&
+    /(?:invalid|incorrect|expired).{0,40}api key|api key.{0,40}(?:invalid|incorrect|expired)/i.test(error.detail);
 }
 
-function errorDetail(parsed: unknown): string {
+function oneLine(value: unknown, max = 300, secret?: string | null): string {
+  if (typeof value !== 'string') return '';
+  const clean = value.replace(/[\r\n\t]+/g, ' ').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[redacted]');
+  return (secret && secret.length >= 8 ? clean.replaceAll(secret, '[redacted]') : clean).trim().slice(0, max);
+}
+
+function errorDetail(parsed: unknown, secret?: string | null): string {
   if (!parsed || typeof parsed !== 'object') return '';
   const error = (parsed as { error?: unknown }).error;
-  if (typeof error === 'string') return oneLine(error);
-  if (error && typeof error === 'object') return oneLine((error as { message?: unknown }).message);
+  if (typeof error === 'string') return oneLine(error, 300, secret);
+  if (error && typeof error === 'object') return oneLine((error as { message?: unknown }).message, 300, secret);
   return '';
 }
 
-async function readErrorBody(response: Response): Promise<string> {
-  if (!response.body) return '';
+async function readErrorBody(response: Response, secret?: string | null): Promise<{ detail: string; code?: string; retryAfter?: number; resetAt?: string }> {
+  if (!response.body) return { detail: '' };
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = '';
@@ -132,10 +141,23 @@ async function readErrorBody(response: Response): Promise<string> {
     await reader.cancel().catch(() => undefined);
   }
   try {
-    return errorDetail(JSON.parse(text)) || oneLine(text);
+    const parsed: unknown = JSON.parse(text);
+    const root = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+    const error = root.error && typeof root.error === 'object' ? root.error as Record<string, unknown> : {};
+    return {
+      detail: errorDetail(parsed, secret) || oneLine(text, 300, secret),
+      ...(typeof error.code === 'string' && /^[A-Za-z0-9_.-]{1,100}$/.test(error.code) ? { code: error.code } : {}),
+      ...(typeof error.retry_after === 'number' && Number.isFinite(error.retry_after) ? { retryAfter: Math.max(0, error.retry_after) } : {}),
+      ...(typeof error.reset_at === 'string' && !Number.isNaN(Date.parse(error.reset_at)) ? { resetAt: new Date(error.reset_at).toISOString() } : {})
+    };
   } catch {
-    return oneLine(text);
+    return { detail: oneLine(text, 300, secret) };
   }
+}
+
+export async function apiChatHttpError(response: Response, secret?: string | null): Promise<ApiChatHttpError> {
+  const error = await readErrorBody(response, secret);
+  return new ApiChatHttpError(response.status, error.detail, error.code, error.retryAfter, error.resetAt);
 }
 
 /** Accumulates one streamed completion: text deltas and tool-call fragments by index. */
@@ -145,12 +167,12 @@ export class CompletionAccumulator {
   usage: ApiCompletion['usage'] = null;
   private readonly calls = new Map<number, { id: string; name: string; arguments: string }>();
 
-  constructor(private readonly onText?: (text: string) => void) {}
+  constructor(private readonly onText?: (text: string) => void, private readonly secret?: string | null) {}
 
   /** Applies one parsed `data:` record. */
   apply(record: unknown): void {
     if (!record || typeof record !== 'object') return;
-    const detail = errorDetail(record);
+    const detail = errorDetail(record, this.secret);
     if ('error' in record && (record as { error?: unknown }).error) throw new Error(`The API reported an error${detail ? `: ${detail}` : ''}`);
     const usage = (record as { usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } }).usage;
     if (usage && typeof usage.prompt_tokens === 'number' && typeof usage.completion_tokens === 'number') {
@@ -217,9 +239,11 @@ export async function streamCompletion(options: {
     body: serializeApiCompletionRequest(request),
     signal: options.signal
   });
-  if (!response.ok) throw new ApiChatHttpError(response.status, await readErrorBody(response));
+  if (!response.ok) {
+    throw await apiChatHttpError(response, options.key);
+  }
   if (!response.body) throw new Error('The API returned no answer');
-  const accumulator = new CompletionAccumulator(options.onText);
+  const accumulator = new CompletionAccumulator(options.onText, options.key);
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffered = '';

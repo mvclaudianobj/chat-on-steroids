@@ -22,6 +22,7 @@ const store = await import('../src/main/session/store.js');
 const { resetRecorderForTests } = await import('../src/main/session/recorder.js');
 const executor = await import('../src/main/api-chat/executor.js');
 const settings = await import('../src/main/api-chat/settings.js');
+const marksAi = await import('../src/main/api-chat/marksai-credentials.js');
 const { enqueueInput } = await import('../src/main/session/input.js');
 const { setGoalObjectiveNow, setGoalSwitchNow } = await import('../src/main/goal.js');
 const { meshLlm } = await import('../src/main/mesh-llm.js');
@@ -66,6 +67,7 @@ beforeEach(async () => {
   secrets.clear();
   executor.resetApiChatExecutorForTests();
   settings.resetApiChatSettingsForTests();
+  marksAi.resetMarksAiCredentialsForTests();
   resetRecorderForTests();
   store.resetSessionStoreForTests();
   await writeDurableNow(executor.API_CHAT_SESSIONS_STATE, {});
@@ -83,6 +85,38 @@ afterAll(async () => {
 });
 
 describe('API chat executor', () => {
+  it.each(['default', 'full'] as const)('uses the MarksAI %s plan model only when no model was selected', async plan => {
+    await settings.updateApiChatSettings({ model: null, defaultProvider: 'marksai' });
+    await writeDurableNow(marksAi.MARKSAI_CREDENTIAL_META_STATE, {
+      hostId: 'chatmarks:123e4567-e89b-42d3-a456-426614174000', plan, quotaScope: 'per_installation', dailyLimitUsd: plan === 'full' ? null : 0.25
+    });
+    secrets.set('marks:chatMarksAiApiKey', 'synthetic-marksai-key');
+
+    expect((await settings.apiChatStatus()).model).toBe('codex/gpt-6-luna');
+    const chat = await executor.createApiChat({ engine: 'marksai' });
+    expect(chat).toMatchObject({ engine: 'marksai', model: 'codex/gpt-6-luna', effort: null });
+
+    await settings.updateApiChatSettings({ model: 'user-selected-model' });
+    expect((await settings.apiChatStatus()).model).toBe('user-selected-model');
+    expect((await executor.createApiChat({ engine: 'marksai' })).model).toBe('user-selected-model');
+  });
+
+  it('runs a MarksAI chat through the account endpoint with the full API-chat tools harness', async () => {
+    const model = 'MarksAI-1.0.0';
+    const chat = await executor.createApiChat({ engine: 'marksai', model });
+    expect(chat).toMatchObject({ engine: 'marksai', model, effort: null });
+    secrets.set('marks:chatMarksAiApiKey', 'synthetic-marksai-key');
+    const fetchImpl = vi.fn(async () => sse([delta('MarksAI answer')]));
+    const sent = await executor.sendApiChat(chat.sessionId, 'Use the local tools if required.', fetchImpl as unknown as typeof fetch, 'marksai');
+    expect(await sent.done).toBe('completed');
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://api.marks.ia.br/v1/chat/completions');
+    expect((init.headers as Record<string, string>).authorization).toBe('Bearer synthetic-marksai-key');
+    const body = JSON.parse(String(init.body));
+    expect(body).toMatchObject({ model, stream: true });
+    expect(body.tools.length).toBeGreaterThan(0);
+  });
+
   it('persists a MarksLLM chat engine and sends its selected Ollama tag only to the local authenticated API',async()=>{
     const model='qwen3:8b-q4_K_M';
     const chat=await executor.createApiChat({engine:'marksllm',model});

@@ -20,12 +20,15 @@ interface Pending {
   finish: (result: BrowserResult) => void;
 }
 type BrowserTransport = 'cos' | 'chrome-accessory';
+/** Browser runtime reported by its authenticated extension; unknown stays explicit. */
+export type BrowserHost = 'cos' | 'browser' | 'unknown';
+const browserHost = (value: unknown): BrowserHost => value === 'cos' || value === 'browser' ? value : 'unknown';
 const uuid = /^[a-f\d-]{36}$/i;
 const tabHandle = /^([a-f\d-]{36}):(\d+)$/i;
 
 export class BrowserControlBroker {
   private epoch = randomUUID();
-  private clients = new Map<string, { name: string; seen: number; enabled: boolean; slot: ChatSlot; transport: BrowserTransport }>();
+  private clients = new Map<string, { name: string; seen: number; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost }>();
   private pending = new Map<string, Pending>();
   private accessoryLease: { slot: ChatSlot; browserId: string; conversationId: string | null; touchedAt: number } | null = null;
 
@@ -60,28 +63,28 @@ export class BrowserControlBroker {
     return lease?.conversationId === conversationId ? this.releaseAccessoryLease('chat-ended') : false;
   }
 
-  browsers(slot?: ChatSlot): Array<{ id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport }> {
+  browsers(slot?: ChatSlot): Array<{ id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost }> {
     const now = Date.now();
     const current = [...this.clients].filter(([, client]) => now - client.seen < BROWSER_LIMITS.presenceMs && (slot === undefined || client.slot === slot));
     // One Chrome profile can be connected to more than one slot listener. Present one
     // browser identity and prefer its most recently authenticated transport route.
-    const unique = new Map<string, { id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; seen: number }>();
+    const unique = new Map<string, { id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost; seen: number }>();
     for (const [key, client] of current) {
       const id = key.slice(key.indexOf(':') + 1);
       const previous = unique.get(id);
       if (!previous || client.seen > previous.seen)
-        unique.set(id, { id, name: client.name, enabled: client.enabled, slot: client.slot, transport: client.transport, seen: client.seen });
+        unique.set(id, { id, name: client.name, enabled: client.enabled, slot: client.slot, transport: client.transport, host: client.host, seen: client.seen });
     }
     return [...unique.values()].map(({ seen: _seen, ...browser }) => browser);
   }
 
-  poll(slot: ChatSlot, browserId: string, name: string, enabled: boolean, transport: BrowserTransport = 'chrome-accessory'): { epoch: string; requests: string[] } {
+  poll(slot: ChatSlot, browserId: string, name: string, enabled: boolean, transport: BrowserTransport = 'chrome-accessory', host?: unknown): { epoch: string; requests: string[] } {
     this.expireAccessoryLease();
     if (!uuid.test(browserId)) throw new Error('Invalid browser identity');
     for (const [key, client] of this.clients) if (Date.now() - client.seen >= BROWSER_LIMITS.presenceMs) this.clients.delete(key);
     const key = `${slot}:${browserId}`;
     if (!this.clients.has(key) && this.clients.size >= BROWSER_LIMITS.clients) throw new Error('Too many browser connections');
-    this.clients.set(key, { name: name.slice(0, 80), seen: Date.now(), enabled, slot, transport });
+    this.clients.set(key, { name: name.slice(0, 80), seen: Date.now(), enabled, slot, transport, host: browserHost(host) });
     return { epoch: this.epoch, requests: enabled ? [...this.pending].filter(([, p]) => p.browserId === browserId &&
       p.transport === transport && (transport === 'chrome-accessory' || p.transportSlot === slot) && !p.claimed && !p.claiming)
       .map(([id]) => id) : [] };
@@ -180,7 +183,7 @@ export class BrowserControlBroker {
     const command: BrowserCommand = { id, epoch: this.epoch, slot, owner, conversationId, tool, args, expiresAt: Date.now() + BROWSER_LIMITS.timeoutMs };
     // Which browser answered (community #482), from the broker's own record of the poll; `transport` already says
     // whether it is the built-in browser (cos) or the Chrome accessory.
-    const answered = { id: browserId, name: client.name, slot: client.slot, transport: client.transport };
+    const answered = { id: browserId, name: client.name, host: client.host, slot: client.slot, transport: client.transport };
     const result = await new Promise<BrowserResult>(resolve => {
       const timer = setTimeout(() => p.finish({ error: p.claimed
         ? 'BROWSER_RESULT_UNCONFIRMED: the operation was dispatched but its result was not received. Inspect the tab before repeating any action.'

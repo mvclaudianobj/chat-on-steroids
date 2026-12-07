@@ -3,7 +3,7 @@ import type { AppApi } from '../preload/index.js';
 import type { MarksModuleAction, MarksModuleState } from '../shared/modules.js';
 import type { AgentEngineId } from '../shared/agent-engine.js';
 import { $, toast } from './dom.js';
-import { t, onLanguageChange } from './i18n.js';
+import { t, ui, onLanguageChange } from './i18n.js';
 import { createCliModulesUi, type CliModuleSummary } from './cli-modules-ui.js';
 import { createApiChatSettingsUi } from './api-chat-settings-ui.js';
 import { createApiChatUi } from './api-chat-ui.js';
@@ -13,6 +13,7 @@ import { createCcrManageUi } from './ccr-manage-ui.js';
 import { createVmsUi } from './vms-ui.js';
 import { createExternalModulesUi } from './external-modules-ui.js';
 import { createLocalLlmUi } from './local-llm-ui.js';
+import { createMarksAgentUi } from './marks-agent-ui.js';
 
 export interface MarksModulesUiHooks {
   showTab(name: string): void;
@@ -53,7 +54,12 @@ export function initMarksModulesUi(api: AppApi, hooks: MarksModulesUiHooks): Mar
   const vms = createVmsUi(api, document.querySelector('[data-panel="modules"] .appearance-content')!);
   const externalModules = createExternalModulesUi(api, document.querySelector('[data-panel="modules"] .appearance-content')!);
   const localLlm = createLocalLlmUi(api, document.querySelector('[data-panel="modules"] .appearance-content')!);
-  const apiChat = createApiChatSettingsUi(api, $('moduleCliError').closest<HTMLElement>('.modules-service')!);
+  const marksAgent = createMarksAgentUi(api, [
+    $('marksAgentSettingsMount'),
+    $('setupMarksAgentMount')
+  ]);
+  ui($('marksAgentPageLead'), 'textContent', () => t('Optional host agent for this computer.'));
+  const apiChat = createApiChatSettingsUi(api, document.querySelector<HTMLElement>('[data-agents-page="models"].settings-page-head')!);
   // Versions, verified install/update, management password and API keys inside the same card.
   const manage = createCliProxyManageUi(api, $('moduleCliError').closest<HTMLElement>('.modules-service')!,
     () => cliProxyModule, async () => { await refreshModules(); void apiChat.refresh(); }, () => paintModules());
@@ -232,7 +238,7 @@ export function initMarksModulesUi(api: AppApi, hooks: MarksModulesUiHooks): Mar
     }
   }
 
-  $('moduleRefresh').addEventListener('click', () => { void refreshModules().then(() => manage.refresh(true)); void apiChat.refresh(); void apiChatChats.refresh(); void ccr.refresh(true); void vms.refresh(); void externalModules.refresh(); });
+  $('moduleRefresh').addEventListener('click', () => { void refreshModules().then(() => manage.refresh(true)); void apiChat.refresh(); void apiChatChats.refresh(); void ccr.refresh(true); void vms.refresh(); void externalModules.refresh(); void marksAgent.refresh(); });
   $('moduleCliReopen').addEventListener('click', () => void actOnModule('open'));
   $<HTMLInputElement>('moduleCliActive').addEventListener('change', () =>
     setModuleUiActive($<HTMLInputElement>('moduleCliActive').checked));
@@ -260,7 +266,9 @@ export function initMarksModulesUi(api: AppApi, hooks: MarksModulesUiHooks): Mar
     projectChatItems: apiChatChats.projectChatItems,
     normalizeTab: name => cli.normalizeTab(name === 'module-cli-proxy' && !moduleUiActive ? 'modules' : name),
     onTabOpening: name => {
-      if (name === 'modules') { void refreshModules().then(() => manage.refresh()); void apiChat.refresh(); void ccr.refresh(); void vms.refresh(); void localLlm.refresh(); }
+      if (name === 'modules') { void refreshModules().then(() => manage.refresh()); void apiChat.refresh(); void ccr.refresh(); void vms.refresh(); void localLlm.refresh(); void marksAgent.refresh(); }
+      if (name === 'agents-models') void apiChat.refresh();
+      if (name === 'setup' || name === 'marks-agent') void marksAgent.refresh();
       if (name === 'chat') void apiChatChats.refresh();
       cli.onTabOpening(name);
     },
@@ -268,7 +276,7 @@ export function initMarksModulesUi(api: AppApi, hooks: MarksModulesUiHooks): Mar
     paintNavigation: name => {
       cli.paintNavigation(name);
       // Keep the parent Modules page visibly selected while its subitem is open.
-      if (name === 'module-cli-proxy') {
+      if (name === 'module-cli-proxy' || name === 'marks-agent') {
         document.querySelector<HTMLElement>('nav [data-tab="modules"]')?.classList.add('is-sel');
       }
       for (const item of document.querySelectorAll<HTMLElement>('nav [data-module-page]')) {
@@ -278,7 +286,8 @@ export function initMarksModulesUi(api: AppApi, hooks: MarksModulesUiHooks): Mar
         else item.removeAttribute('aria-current');
       }
     },
-    modulePage: button => cli.modulePage(button) ?? (button?.dataset.modulePage === 'module-cli-proxy' && moduleUiActive ? button.dataset.modulePage : null),
+    modulePage: button => cli.modulePage(button) ?? (button?.dataset.modulePage === 'module-cli-proxy' && moduleUiActive
+      ? button.dataset.modulePage : button?.dataset.modulePage === 'marks-agent' ? 'marks-agent' : null),
     // The chat list repaints on every selection and session change: API chats follow it.
     repaintSessions: () => { cli.repaintSessions(); apiChatChats.sync(); }
   };

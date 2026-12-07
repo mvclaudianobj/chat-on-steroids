@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 const ports = vi.hoisted(() => ({ spawn: vi.fn(), exists: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawnSync: ports.spawn }));
-vi.mock('node:fs', () => ({ existsSync: ports.exists }));
+vi.mock('node:fs', () => ({ existsSync: ports.exists, readdirSync: () => [] }));
 // @ts-ignore Build scripts are intentionally plain ESM JavaScript.
 import seal from '../scripts/afterpack-macos-adhoc-seal.mjs';
 const context = { electronPlatformName: 'darwin', appOutDir: '/package', packager: { appInfo: { productFilename: 'Chat Marks' } } };

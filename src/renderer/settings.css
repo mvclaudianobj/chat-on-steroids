@@ -33,6 +33,8 @@
 .modules-status[data-state='stopped'] { color: var(--soft); }
 .modules-status[data-state='missing'], .modules-status[data-state='error'] { color: var(--red); border-color: var(--red-line); background: var(--red-wash); }
 .modules-detail { margin: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.5; overflow-wrap: anywhere; }
+.marks-agent-facts { margin: 0; color: var(--soft); font-size: calc(12px * var(--text-scale, 1)); line-height: 1.6; overflow-wrap: anywhere; }
+.marks-agent-device-code { margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); font: 600 calc(14px * var(--text-scale, 1))/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
 .modules-service-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 0 18px; }
 .modules-service-actions .btn, .modules-console > .btn { min-height: 36px; padding: 8px 12px; }
 .modules-service .btn:disabled { opacity: .5; cursor: not-allowed; }

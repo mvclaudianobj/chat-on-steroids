@@ -15,6 +15,11 @@ export type ApiChatEffort = typeof API_CHAT_EFFORTS[number];
 export const MAX_FAVORITE_MODELS = 50;
 export const MAX_RECENT_MODELS = 10;
 
+/** MarksAI's safe first-chat choice; an explicit user model always takes precedence. */
+export function defaultMarksAiModel(plan: 'default' | 'full' | null | undefined): string | null {
+  return plan === 'default' || plan === 'full' ? 'codex/gpt-6-luna' : null;
+}
+
 export function isApiConversationId(id: unknown): id is string {
   return typeof id === 'string' && id.startsWith(API_CONVERSATION_PREFIX);
 }
@@ -65,6 +70,8 @@ export interface ApiChatModel {
 
 export interface ApiChatSettings {
   endpoint: string;
+  /** Provider selected for the next API chat; existing chats keep their ledger engine. */
+  defaultProvider: 'cliproxy' | 'marksai';
   /** The model a new API chat starts with; each chat keeps its own afterwards. */
   model: string | null;
   /** Sent as `reasoning_effort`; null leaves the model's default. */
@@ -82,6 +89,14 @@ export interface ApiChatStatus extends ApiChatSettings {
   detected: boolean | null;
   /** True once the endpoint refused a request for lacking a key. */
   keyRequired: boolean;
+  marksAi: {
+    connected: boolean;
+    hostId: string | null;
+    plan: 'default' | 'full' | null;
+    quotaScope: 'per_installation' | null;
+    /** Null means unlimited only for a known full plan; otherwise metadata is unavailable. */
+    dailyLimitUsd: number | null;
+  };
 }
 
 /** One API chat as the renderer sees it: its own model and effort, and whether a turn runs now. */

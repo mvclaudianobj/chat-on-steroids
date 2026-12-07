@@ -1,4 +1,5 @@
 import type { MarksModuleAction, MarksModuleState } from '../shared/modules.js';
+import { isMarksAgentLoginEvent, type MarksAgentAction, type MarksAgentLoginEvent, type MarksAgentStatus } from '../shared/marks-agent.js';
 import type { ChatGroup, ChatGroupsState } from '../shared/chat-groups.js';
 import type { DesktopAskPending } from '../shared/desktop-ask.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
@@ -943,6 +944,8 @@ const api = {
   },
   marksPanelLogout: () => call<boolean>('markspanel:logout'),
   apiChatStatus: () => call<import('../shared/api-chat.js').ApiChatStatus>('marksApiChat:request', { action: 'status' }),
+  apiChatMarksAiConnect: () => call<import('../shared/api-chat.js').ApiChatStatus>('marksApiChat:request', { action: 'marksAiConnect' }),
+  apiChatMarksAiRevoke: () => call<{ status: import('../shared/api-chat.js').ApiChatStatus; queued: boolean }>('marksApiChat:request', { action: 'marksAiRevoke' }),
   /** Stores (or, empty, removes) the API chat key; the reply never contains it. */
   apiChatSetKey: (key: string) => call<import('../shared/api-chat.js').ApiChatStatus>('marksApiChat:request', { action: 'setKey', key }),
   apiChatSetSettings: (settings: Partial<import('../shared/api-chat.js').ApiChatSettings>) => call<import('../shared/api-chat.js').ApiChatStatus>('marksApiChat:request', { action: 'setSettings', settings }),
@@ -952,7 +955,7 @@ const api = {
   apiChatEngines: () => call<import('../shared/agent-engine.js').AgentEngineInfo[]>('marksApiChat:request', { action: 'engines' }),
   apiChatToggleFavorite: (model: string) => call<import('../shared/api-chat.js').ApiChatStatus>('marksApiChat:request', { action: 'toggleFavorite', model }),
   /** A minimal real request with the model (the default one when omitted); records its availability. */
-  apiChatTest: (model?: string) => call<{ model: string }>('marksApiChat:request', { action: 'test', ...(model ? { model } : {}) }),
+  apiChatTest: (model?: string, engine?: 'cliproxy' | 'marksai') => call<{ model: string }>('marksApiChat:request', { action: 'test', ...(model ? { model } : {}), ...(engine ? { engine } : {}) }),
   /** A new API chat: a local session in the `cosapi-` namespace, optionally in a project, on an engine (CLIProxy by default). */
   apiChatCreate: (options: { projectId?: string | null; model?: string; engine?: import('../shared/agent-engine.js').AgentEngineId; route?: import('../shared/agent-engine.js').AgentEngineRoute } = {}) => call<import('../shared/api-chat.js').ApiChatView>('marksApiChat:request', { action: 'createChat', ...options }),
   /** Records the question and starts the answer; it streams into the session's history. */
@@ -1311,6 +1314,16 @@ const api = {
   // installer runs, and the app comes back as the new version. It takes no argument because
   // there is nothing here to choose - the main process knows what is staged.
   modulesStatus: () => call<MarksModuleState[]>('modules:status'),
+  marksAgentStatus: () => call<MarksAgentStatus>('marksAgent:status'),
+  marksAgentAction: (action: MarksAgentAction) => call<MarksAgentStatus>('marksAgent:action', { action }),
+  marksAgentLogin: () => call<boolean>('marksAgent:login'),
+  marksAgentCancelLogin: () => call<boolean>('marksAgent:cancelLogin'),
+  marksAgentOpenDeviceApproval: () => call<boolean>('marksAgent:openDeviceApproval'),
+  onMarksAgentLoginEvent: (listener: (event: MarksAgentLoginEvent) => void): (() => void) => {
+    const wrapped = (_event: unknown, value: unknown): void => { if (isMarksAgentLoginEvent(value)) listener(value); };
+    ipcRenderer.on('marksAgent:login-event', wrapped);
+    return () => ipcRenderer.removeListener('marksAgent:login-event', wrapped);
+  },
   localLlmPreflight: () => call<import('../shared/local-llm.js').LocalLlmStatus>('localLlm:preflight'),
   marksLlmStatus: () => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:status'),
   marksLlmRequestDownload: (model?:string) => call<import('../main/marksllm-runtime.js').MarksLlmState>('marksLlm:requestDownload',model?{model}:undefined),

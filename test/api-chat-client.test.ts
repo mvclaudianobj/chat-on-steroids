@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiChatHttpError, isMeshApiEndpoint, resolveApiChatBaseUrl, streamCompletion } from '../src/main/api-chat/client';
+import { ApiChatHttpError, isMeshApiEndpoint, isRejectedApiKey, resolveApiChatBaseUrl, streamCompletion } from '../src/main/api-chat/client';
 import { isApiConversationId, isChatModelId } from '../src/shared/api-chat';
 
 const sse = (records: unknown[], { done = true, split = 7 } = {}): Response => {
@@ -71,6 +71,26 @@ describe('API chat client', () => {
     const http = run(new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), { status: 401 }));
     await expect(http).rejects.toBeInstanceOf(ApiChatHttpError);
     await expect(run(new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), { status: 401 }))).rejects.toThrow('HTTP 401: Invalid API key');
+  });
+
+  it('keeps quota retry/reset metadata and distinguishes invalid-key 401s from auth failures', async () => {
+    const run = (response: Response, key = 'synthetic') => streamCompletion({ baseUrl: 'https://api.marks.ia.br/v1', key, request: { model: 'm', messages: [] }, signal: new AbortController().signal, fetchImpl: async () => response });
+    let quota: ApiChatHttpError | undefined;
+    try { await run(new Response(JSON.stringify({ error: { message: 'Daily quota reached', code: 'usage_limit_exceeded', retry_after: 120, reset_at: '2026-12-04T03:00:00Z' } }), { status: 429 })); }
+    catch (error) { if (error instanceof ApiChatHttpError) quota = error; }
+    expect(quota).toMatchObject({ status: 429, code: 'usage_limit_exceeded', retryAfter: 120, resetAt: '2026-12-04T03:00:00.000Z' });
+    const rejected = new ApiChatHttpError(401, 'Invalid API key');
+    const needsLogin = new ApiChatHttpError(401, 'Sign in again', 'AUTH_REQUIRED');
+    expect(isRejectedApiKey(rejected)).toBe(true);
+    expect(isRejectedApiKey(needsLogin)).toBe(false);
+    let echoedSecret: ApiChatHttpError | undefined;
+    const secret = 'synthetic-secret-without-key-prefix';
+    try { await run(new Response(JSON.stringify({ error: { message: `Bearer synthetic-secret ${secret} sk-chatmarks-secret-value` } }), { status: 401 }), secret); }
+    catch (error) { if (error instanceof ApiChatHttpError) echoedSecret = error; }
+    expect(echoedSecret).toBeInstanceOf(ApiChatHttpError);
+    expect(echoedSecret!.message).not.toContain('synthetic-secret');
+    expect(echoedSecret!.message).not.toContain(secret);
+    expect(echoedSecret!.message).not.toContain('sk-chatmarks-secret-value');
   });
 
   it('keeps a completion whose stream ends without [DONE] or a trailing newline', async () => {

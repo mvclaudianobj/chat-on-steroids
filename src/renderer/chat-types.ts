@@ -22,6 +22,7 @@ export type ChatType = 'chatgpt' | 'temporary' | 'terminal' | 'api' | AgentEngin
  */
 const ENGINE_ICONS: Readonly<Record<AgentEngineId, string>> = {
   cliproxy: 'i-plug',
+  marksai: 'i-sparkle',
   opencode: 'i-engine-opencode',
   markscode: 'i-engine-markscode',
   codex: 'i-engine-codex',

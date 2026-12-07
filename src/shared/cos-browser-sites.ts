@@ -11,6 +11,10 @@ const IN_BROWSER_HOSTS = new Set([
 export function opensInCosBrowser(url: string): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && IN_BROWSER_HOSTS.has(parsed.hostname);
+    if (parsed.protocol !== 'https:') return false;
+    if (IN_BROWSER_HOSTS.has(parsed.hostname)) return true;
+    if (parsed.hostname !== 'marks.ia.br' || parsed.pathname !== '/cliente/auth/device' || parsed.username || parsed.password || parsed.hash || parsed.searchParams.size !== 1) return false;
+    const code = parsed.searchParams.get('user_code');
+    return !!code && /^[A-Z0-9]{4,12}(?:-[A-Z0-9]{4,12})?$/.test(code);
   } catch { return false; }
 }

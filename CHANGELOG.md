@@ -9,6 +9,37 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.58.1] — Stability, approvals and account setup
+Combines community 2.1.58 with safer approval-card recovery, bounded worker admission, and clearer account setup and service status.
+
+## [2.1.58.2] — Marks Agent for Linux x64 and account-based Marks chat
+Optional Marks Agent installation and account linking, plus a Marks chat provider with credential protection, rotation and revocation. Includes integration of community 2.1.58 and features #314 and #316.
+
+## [2.1.58.1] — Answers recorded again on ChatGPT's new page layout, queues that release sooner, and Electron 45
+ChatGPT changed its page on 2 December and the app stopped recording answers on some accounts; it reads both layouts again. Stuck turns, queues and browser tabs release sooner, a suspended tab is no longer reloaded forever, and the built-in browser moves to Electron 45 (Chromium 156).
+### 👉 After updating
+- Nothing to do. The browser extension updates itself. If you run the unpacked extension from a checkout, reload it: the main fix of this release is in the extension.
+### 💪 Better
+- **Answers are recorded again on ChatGPT's new page layout.** On 2 December ChatGPT began serving pages where a turn's key is the id of its opening message, and some pages mark the main area only as the main focus area. The extension's page-model reader rejected every turn on such a page, so answers shown in ChatGPT never reached the app, Compact & Resume stalled at "Writing the handoff", and Continue could not read its last question (#2362, #2365). The reader now accepts both layouts, still joins every turn to its exact messages by identity, and never reads the page text as a substitute. (#2363, #2367)
+- **Automatic Compact & Resume survives ChatGPT's message editor disappearing for a moment.** The handoff Send waits for the editor to come back instead of giving up. (#2330)
+- **A Normal chat is released from a Compact & Resume whose new chat never answered, and the timeline says why.** The chat takes messages again and the card explains how to continue from the saved summary, in your language; a long status wraps instead of running off the edge. (#2336, #2341)
+- **A Stop the app gives up on ends the turn.** When no page holds the chat, the turn ends so queued messages go out. (#2339)
+- **A message typed into a turn that ended as "no visible progress" goes out.** It is sent once nothing is working instead of staying queued for hours. (#2354)
+- **A finished Goal or Loop run releases the browser tabs it used.** Another session can take them; the tabs are not closed or refreshed. (#2355)
+- **A suspended tab is no longer reloaded forever.** After five reloads with no sign of life from the page, the app stops and says so in the log. Any activity from the page starts the count over. (#2361)
+- **Goal no longer ends while the chat's plan has unfinished steps.** The helper is told which steps are open. (#2350)
+- **New ChatGPT models show up without a manual refresh.** The saved catalog is refreshed from the model choices the app's own fresh-chat selection already reads, only when it is at least an hour old. The picker is never opened just for this. (#2269)
+### 🔧 For developers
+- **Electron 45.5.0 (Chromium 156).** Checked on macOS, Windows and Linux: unit tests, UI checks, the packaged apps' runtime smoke tests and the native modules (`node-pty`, `tree-sitter`, `koffi`, `sharp`). (#2345)
+- Three indirect dependencies updated to remove advisories that did not affect the app (hono, `@hono/node-server`, node-forge), plus the regular package and GitHub Actions updates. (#2342, #2359, #2360)
+### Thank you
+- **@whenyoufind** for the fix for the new page layout (#2363), and **@wing9c**, **@biersack1515**, **@GrimmLiddell**, **@thaobeoo123**, **@StickLick**, **@shayena84-byte** and **@kipoleg** for the reports, the live inspections and the confirmation that led to it (#2362, #2365).
+- **@aaiyer** for the parallel fix and live check (#2366).
+- **@lavalava45** for the editor-remount fix (#2330) and **@Kilian-Sosa** for the model catalog refresh (#2269).
+- **@mpknott** and **@0xConsole** for the careful reports behind the Stop, queue, reload and Goal fixes (#2284, #2357), and **@htjrwns96-cloud** for the tab release request (#2286).
+
+This Chat Marks revision integrates the official community v2.1.58 release.
+
 ## [2.1.57.4] — Bring the Chrome login to the built-in browser again, local plugins, OpenDesign and a uniform slot Setup
 ### ✨ New
 - **Local plugins and skills.** Plugins discovers the skills and plugins already on this computer and imports the ones you pick.
@@ -53,15 +84,6 @@ On Linux, closing the window on a desktop without a tray no longer hides the app
 - **@leeworm** for the request behind the built-in browser field (#482).
 - **@27mfp** for the reports on the UI checks (#2233, #2234) that led to the Linux and window-size fixes.
 
-## [2.1.56.1] — Community 2.1.56, Brain memory sync, OpenDesign Skills and first-run pairing
-Includes everything in the community 2.1.56 release below.
-- Sync saved chat memories to claude-mem when session and slot ownership are proven; queue offline saves and show pending work in Brain.
-- Add OpenDesign to Plugins and the Skills library, with local daemon status and read-only Skill discovery.
-- Restore Jarvis pause and resume controls.
-- Fix first-run Setup waiting forever for the browser extension: the per-slot browser approval now counts as paired, and Setup shows the missing Connect step.
-- Automatic Claude/Codex configuration and per-slot desktop movement are not included; their safety guarantees are not implemented.
-- Add OpenDesign Apache-2.0 license and supplemental notice to the legal notices inventory.
-
 ## [2.1.56] — Stuck turns you can end, a steadier model choice, and a big round of fixes
 A Stop now ends a turn that no browser page holds, a requested reasoning level opens the chat without a model setting, Goal chats stop stalling on short answers, very long recordings open in a second instead of minutes, and files, Git commits and workers hold up better when something is interrupted.
 ### 👉 After updating
@@ -95,15 +117,7 @@ This release is a big round of fixes, and most of it started with your reports. 
 - **@Nam17111998** for the diagnostics in #2308 that showed the log could not say why a state file was unreadable.
 - **@Haz4rdovisk** for reviewing the visible changes, including the model picker fix where the review found a gap in how a selection could leave the chat's own model, and everyone who tested, reviewed and filed an issue this round.
 
-## [2.1.55.2] — Streamline chat creation and align settings screens
-Remove the duplicate temporary-chat sidebar button, shorten the new-chat slot label, and bring Settings and Company screens onto shared spacing, typography, surfaces and navigation patterns.
-### 💪 Better
-- **One place to start a temporary chat.** The Temporary chat choices stay in the New chat menu; the duplicate sidebar button is removed.
-- **A clearer slot control.** The new-chat menu says “Change slot” while its accessible name and tooltip retain the full explanation.
-- **Settings navigation is easier to scan.** Groups with subpages collapse, remember their state and expand for the active page.
-- **Settings and Company pages share a consistent layout.** Section headings, cards, lists, controls and modals follow the same spacing and appearance tokens across Overview, Modules, Agents, Insight and Company.
-
-## [2.1.55.1] — Restore a turn's files, manage Skills from their cards, and safer saves after a crash
+## [2.1.55] — Restore a turn's files, manage Skills from their cards, and safer saves after a crash
 A turn's edited files can be put back from the Changed files card, installed Skills can be paused from their cards, storage can be freed for one chat, and chat groups, settings imports and edit checkpoints survive an interruption.
 ### 👉 After updating
 - Nothing to do. The browser extension updates itself.
@@ -137,152 +151,9 @@ This release is mostly your work. Thank you:
 - **@rockomania-dot**, **@dashielllubsen** and **@digitalscalvia** for their reports and diagnostics on Compact & Resume (#2159, #2223) and on the model confirmation (#2241); **@domenicomassafra** for the replayed-input report that became the `already_delivered` answer (#2247).
 - **@Haz4rdovisk** for the product reviews of every visible change, and everyone who reviewed, tested and filed an issue this round.
 
-## [2.1.55.1] — Chat Marks Chrome accessory routing and worker continuity
-The Playwright plugin can use the paired Chrome accessory for the owning slot, while superseded embedded browser workers stop polling after a rebind.
-
-## [2.1.54.34] — Retire stale Slot 2 browser workers
-
-- Release an older embedded extension worker generation when a newer worker takes ownership, so a stale Slot 2 worker cannot keep probing with obsolete bridge proof while the current worker owns the port.
-- Let the default Chrome extension discover the sole enabled external slot and its actual bridge port; keep manual slot selection when more than one external profile is configured.
-- Route Playwright browser RPCs through the connected Chrome profile while preserving the requesting chat's slot for authorization and ownership.
-
-## [2.1.54.33] — Pair Chrome with the built-in browser
-
-- Add a per-slot opt-in for a separately paired Chrome extension beside the built-in browser.
-- Keep native browser proof and external browser credentials separate; display the external connection state and provide a setup-specific popup error.
-
-## [2.1.54.32] — Recover slot-specific browser connections
-
-- Default extension profiles without a saved slot to Slot 1; keep explicit Slot 2 and Slot 3 selections on their own ports.
-- Renew a rejected native Slot 2/3 proof and retry discovery once on that slot's assigned listener.
-- Route browser tools using the verified session slot.
-
-## [2.1.54.31] — Keep account slots and browser tools independent
-
-- Route companion-extension browser tools through the selected account slot's own bridge and fixed port, with explicit profile pairing and revocation.
-- Let verified Company sessions read bounded, read-only conversation history from sessions on another account slot.
-- Cancel in-flight browser requests when their slot profile is revoked, so stale requests cannot restore broker presence.
-
-## [2.1.54.30] — Reach the local control API over a trusted overlay
-
-- Keep the Local Control API on loopback by default, with an explicit opt-in to bind only to a current WireGuard (`wg_zt`) or Tailscale interface address. Never bind to `0.0.0.0`, change firewall rules, or silently substitute another address; retain per-run authentication and the separate action-authorization switch.
-
-## [2.1.54.29] — Migrate chats safely and let idle computers sleep
-
-- Moving a linked chat now opens a durable continuation in the CEO-selected destination slot. The saved-history brief explains the migration; an unlinked native project is created in that slot before the first resume is sent. The original session stays put until the destination confirms the new conversation.
-- Keep Awake is opt-in for new or missing settings. Existing saved choices remain unchanged; the OS hold is released when work finishes or expires, on authoritative-read errors, and at shutdown.
-- WhatsApp adds `/msg coo-ext` for the exact CEO-bound coordinator and `/aprovar todos` through the existing native CEO confirmation. Replies require app-confirmed delivery and completion.
-- Recovery of a proven pre-Send timeout retries the same outbox entry without waiting on a potentially stalled browser-open operation, so other recoveries continue.
-
-## [2.1.54.28] — Restore automatic Debian update detection
-
-- Recognize the current `chat-marks` Debian package while retaining compatibility with the legacy `chat-on-steroids` package, so the updater can stage the release owned by the running executable.
-
-## [2.1.54.27] — Keep Slot 2 extension connected without its MCP key
-
-- Keep the dedicated Browser Bridge available when a secondary Setup API key is missing. Slot MCP remains visibly unavailable until its own key is saved.
-
-## [2.1.54.26] — Hold browser recovery while an answer resumes
-
-- Keep a recovery retry queued while the browser still reports the recovered answer as generating, then retry after the page reports that generation ended or its observation expires.
-
-## [2.1.54.25] — Honor the selected slot through new-chat send
-
-- Wait for the native slot confirmation before admitting the first message of a new project chat. A cancellation cannot silently send it through Slot 1, and the one-shot picker resets after the selected-slot opening is admitted.
-
-## [2.1.54.24] — Align Goal timeout regression coverage
-
-- Update the browser-helper failure assertion to expect the 12-minute High-reasoning deadline shipped in .23. Preserve the existing API and lower-effort timeouts.
-
-## [2.1.54.23] — Keep long High-reasoning Goal drafts alive
-
-- Give ChatGPT Goal/Loop helper drafts using High reasoning up to 12 minutes, matching the existing xhigh/max allowance. API backends and lower reasoning levels retain their existing timeout.
-
-## [2.1.54.22] — Diagnose Slot 2 connection refusals safely
-
-- Dedicated slot listener logs now identify whether a rejected browser belongs to the requested slot and whether its proof is current, in the rebind grace window, or mismatched. Browser IDs and proofs remain private.
-
-## [2.1.54.21] — Wake the browser after queuing recovery batches
-
-- Unattributed activity recovery now wakes the extension after all eligible repairs in a deadline batch have been queued.
-
-## [2.1.54.20] — Revoke stale browser claims after a slot move
-
-Recheck the durable slot and its move generation after a browser claims queued input and again immediately before returning its text. If the conversation moved meanwhile, release the unhanded claim back to the queue so only the newly owning browser can collect it.
-
-## [2.1.54.19] — Keep browser slots and continuation ownership exact
-
-Keep the CEO-selected browser slot on the first message of a new project chat. Require native confirmation before moving a linked chat, then revalidate its ownership before committing. Refresh the built-in Slot 2 extension's native proof after a stale listener response and retry only its dedicated port. Do not start a second Compact & Resume destination while the first Send remains unresolved.
-
-## [2.1.54.18] — Release idle worker tabs and recover proven long-running work
-
-Allow settled sleeping workers with no pending work to release their browser tabs after the configured idle timeout. Worker history and identity remain available for reuse. File automatic compaction when a long-running turn starts, and when an exact MCP request proves it continued after a page-local Stop. Let an unattended Loop continue from its saved summary after its destination Send was dispatched but never acknowledged, without replaying that Send.
-
-## [2.1.54.17] — Keep selected chats visible and settle completed turns correctly
-
-Keep the selected conversation in the chat list when it is outside the current page, and do not treat a re-emitted progress note as new work after its answer completed. Preserve the stricter composer fingerprint checks that protect unproven drafts.
-
-## [2.1.54.16] — Restore workers when turn identity is omitted
-
-Use the session store's synthetic sequence identity when a committed `turn_start` omits `turnId`, so the new worker turn still supersedes stale archive work.
-
-## [2.1.54.15] — Prevent stale worker archives after a new turn
-
-Require explicit page-less proof before locally ending an orphan turn. A committed new worker turn supersedes a prior archive intent, and an archive finishing concurrently with new work is followed by a durable restore intent.
-
-## [2.1.54.14] — Complete worker cleanup and the 2.1.54 release
-
-Include the official Chat On Steroids v2.1.54 integration and the Chat Marks fixes. End and archive all workers now reports pending reasons, verifies the exact owning session, and resumes local/provider archiving only after that worker's exact turn ends. Replayed retirement intents are idempotent and do not override an acknowledged user restore.
-
-## [2.1.54.13] — Reconcile queued agent instructions safely
-
-Fold only unoffered, unacknowledged control requests into one ordered delivery across Compact & Resume, send an idle queue without waiting for a future turn, and preserve the existing batch when its target chat becomes blocked. Add regressions for a real in-flight MCP call and for acknowledged batches remaining immutable.
-
-## [2.1.54.12] — Prepare the integrated recovery candidate
-
-Package the reviewed Chat Marks and community changes for local validation, including bounded same-message recovery after an unclaimed browser delivery and the accumulated Jarvis, Cluster, archive and startup fixes.
-
-## [2.1.54.11] — Release idle API queues and resume Loop
-
-Fold safe, unclaimed control-API instructions waiting on a nonexistent future turn into one immediate queue batch when the chat is idle. Preserve every instruction ID and text for replay safety.
-
-## [2.1.54.10] — Stop repeated recovery when a tab is already open
-
-A browser confirmation that a chat is already open now refreshes the exact slot-owned tab observation, allowing history-wait recovery to settle instead of repeatedly reopening the same chat.
-
-## [2.1.54.9] — Make Jarvis Auto native-first and remove experimental Settings copy
-
-Clarify native-first Jarvis Auto behavior in all shipped languages, remove the obsolete platform compatibility panel and experimental confirmation prompts, and retain disabling for features the host cannot provide.
-
-## [2.1.54.8] — Validate resume delivery and restore native Jarvis speech
-
-Validate the complete Compact & Resume prompt and transport byte envelope before admitting a destination opening. Jarvis Auto now tries ChatGPT native Read aloud first and falls back to Piper; playback stays bound to the exact answer and turn, Stop targets that playback, and an unknown status remains visible until completion is confirmed.
-
-## [2.1.54.4] — Restore chat list loading on startup
-
-Complete renderer initialization, preserve saved preferences for controls absent from the current screen, and draw chats as soon as the sessions API responds without waiting for the project catalog.
-
-## [2.1.54.6] — Resume fallback respects the message limit
-
-Allow saved Compact & Resume briefs up to the shared 96,000-character message limit in the outbox-backed fallback. The 64,000-character guard incorrectly rejected valid handoffs before admission.
-
-## [2.1.54.7] — Retire superseded resume tabs in their owning slot
-
-Include committed Compact & Resume source conversations in slot-scoped tab custody so their existing close policy can release old browser tabs after the handoff.
-
-## [2.1.54.3] — Keep the app icon and give new chats the new logo
-
-Restore the established application, launcher and extension icon. The new artwork now appears only in the center of an empty new chat at three times its previous size.
-
-## [2.1.54.2] — Restore the workspace after startup
-
-Fix a renderer initialization race that could stop the chat list and history from appearing after launch. This revision also aligns the packaged tunnel and ripgrep metadata with the official Chat On Steroids v2.1.54 release.
-
-## [2.1.54.1] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
+## [2.1.54] — Goal chats that don't stand idle, a tidier Settings, and faster chat updates
 
 A Goal or Loop chat whose Compact & Resume got stuck now goes on by itself, Settings is easier to move around in, a chat shows new messages sooner, and Review lists the files a chat edited.
-
-The 2.1.54.1 integration candidate restores a bounded 60-second pickup window for eligible ordinary browser messages, with one safe retry under the same ID only when no page authorized Send; it also accounts for eligible scheduled pickup time and defers queued worker wakeups when the working-chat cap is full.
 
 ### 👉 After updating
 
@@ -532,7 +403,6 @@ Goal can have a second chat check each step's file changes. The theme can follow
 - **Goal no longer waits for good** after a step whose progress note ChatGPT showed only once the step had finished.
 - **Ctrl+K / ⌘K** no longer opens chat search on top of another open window, such as What's New.
 - **A long task continued in fresh turns** no longer repeats the earlier turns' sentences in each later turn.
-
 
 ## [2.1.47] — Scheduled runs, changed files under each answer, commit and pull request from Review, and your own chat style
 

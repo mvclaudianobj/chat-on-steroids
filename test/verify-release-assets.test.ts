@@ -5,10 +5,11 @@ import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { strToU8, zipSync } from 'fflate';
 // @ts-expect-error The checker is a plain Node script without type declarations.
-import { RELEASE_FILES as files, verifyReleaseAssets as verify } from '../scripts/verify-release-assets.mjs';
+import { RELEASE_FILES as files, releaseFilesForFirefoxMode as filesForMode, verifyReleaseAssets as verify } from '../scripts/verify-release-assets.mjs';
 
 const RELEASE_FILES = files as string[];
-const verifyReleaseAssets = verify as (options: { dir: string; tag: string }) => Promise<string[]>;
+const releaseFilesForFirefoxMode = filesForMode as (mode?: string) => string[];
+const verifyReleaseAssets = verify as (options: { dir: string; tag: string; firefoxMode?: string }) => Promise<string[]>;
 
 const EXTENSION_FILES = ['background.js', 'chatgpt-dom.js', 'content.js', 'fiber.js', 'overlay.css', 'popup.html', 'popup.css', 'popup.js',
   'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png', 'LICENSE'];
@@ -16,8 +17,9 @@ let dir = '';
 afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = ''; });
 
 /** A complete, correct release folder; `change` edits it before the checksums are written. */
-function release(change: { manifest?: object; stamp?: string | null; omit?: string; afterSums?: () => void; firefoxVersion?: string; updatesVersion?: string; updatesHash?: string; updatesRelease?: string; updatesLink?: string; version?: string } = {}) {
+function release(change: { manifest?: object; stamp?: string | null; omit?: string; afterSums?: () => void; firefoxVersion?: string; updatesVersion?: string; updatesHash?: string; updatesRelease?: string; updatesLink?: string; version?: string } = {}, firefoxMode: 'included' | 'omitted' = 'included') {
   dir = mkdtempSync(path.join(tmpdir(), 'release-'));
+  const releaseFiles = releaseFilesForFirefoxMode(firefoxMode);
   const extensionEntries: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(change.manifest ?? { version: change.version ?? '2.1.21' }))
   };
@@ -32,7 +34,7 @@ function release(change: { manifest?: object; stamp?: string | null; omit?: stri
     update_link: change.updatesLink ?? `https://github.com/mvclaudianobj/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? change.version ?? '2.1.21'}/ChatMarks-Firefox.xpi`,
     update_hash: `sha256:${change.updatesHash ?? createHash('sha256').update(xpi).digest('hex')}` }] } } }));
   const sums: string[] = [];
-  for (const name of RELEASE_FILES) {
+  for (const name of releaseFiles) {
     const bytes = name === 'ChatMarks-Extension.zip' ? zipSync(extensionEntries)
       : name === 'ChatMarks-Firefox.xpi' ? xpi : name === 'firefox-updates.json' ? updates : Buffer.from(`contents of ${name}`);
     sums.push(`${createHash('sha256').update(bytes).digest('hex')}  ${name}`);
@@ -45,7 +47,25 @@ function release(change: { manifest?: object; stamp?: string | null; omit?: stri
 
 it('accepts a complete release whose files match their checksums and whose extension is the tagged build', async () => {
   expect(RELEASE_FILES).not.toContain('ChatMarks-Firefox.zip');
+  expect(RELEASE_FILES).toHaveLength(10);
   expect(await verifyReleaseAssets({ dir: release(), tag: 'v2.1.21' })).toEqual([]);
+});
+
+it('accepts an explicit eight-file mode and fails closed on missing or present Firefox payloads', async () => {
+  const eightFiles = releaseFilesForFirefoxMode('omitted');
+  expect(eightFiles).toHaveLength(8);
+  expect(RELEASE_FILES.slice(0, 8)).toEqual(eightFiles);
+  expect(await verifyReleaseAssets({ dir: release({ version: '2.1.58.1' }, 'omitted'), tag: 'v2.1.58.1', firefoxMode: 'omitted' })).toEqual([]);
+
+  rmSync(dir, { recursive: true, force: true });
+  expect(await verifyReleaseAssets({ dir: release({ version: '2.1.58.1', omit: eightFiles[0] }, 'omitted'), tag: 'v2.1.58.1', firefoxMode: 'omitted' }))
+    .toEqual([`${eightFiles[0]} is missing from the release.`]);
+
+  rmSync(dir, { recursive: true, force: true });
+  const withUnexpectedFirefox = release({ version: '2.1.58.1' }, 'omitted');
+  writeFileSync(path.join(dir, 'ChatMarks-Firefox.xpi'), 'unexpected Firefox payload');
+  expect(await verifyReleaseAssets({ dir: withUnexpectedFirefox, tag: 'v2.1.58.1', firefoxMode: 'omitted' }))
+    .toContain('ChatMarks-Firefox.xpi is not allowed when Firefox mode is omitted.');
 });
 
 it('reports a file whose bytes differ from the published checksum', async () => {

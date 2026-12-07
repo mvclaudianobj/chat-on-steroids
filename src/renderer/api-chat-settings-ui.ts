@@ -6,6 +6,7 @@ import { askConfirm } from './ask-dialog.js';
 import type { AppApi } from '../preload/index.js';
 import type { ApiChatModel, ApiChatStatus } from '../shared/api-chat.js';
 import { t, ui } from './i18n.js';
+import { marksAiError } from './marksai-errors.js';
 
 export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refresh(): Promise<void> } {
   const el = <K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}): HTMLElementTagNameMap[K] =>
@@ -26,17 +27,33 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     return wrap;
   };
 
-  const surface = el('div', { className: 'settings-surface modules-service api-chat-settings' });
+  const surface = el('div', { className: 'settings-surface pane api-chat-settings' });
   surface.id = 'apiChatSettings';
+  surface.dataset.agentsPage = 'models';
   const head = el('div', { className: 'setting-text' });
   const title = el('b');
-  ui(title, 'textContent', () => t('Chat with CLIProxy'));
+  ui(title, 'textContent', () => t('API chat providers'));
   const hint = el('em');
-  ui(hint, 'textContent', () => t("Use CLIProxyAPI models in Chat Marks chats, with this app's local tools."));
+  ui(hint, 'textContent', () => t("Use account models in Chat Marks chats, with this app's local tools."));
   const detection = el('span', { className: 'modules-detail' });
   detection.id = 'apiChatDetection';
   detection.setAttribute('role', 'status');
   head.append(title, hint, detection);
+
+  const provider = el('select', { className: 'btn' });
+  provider.id = 'apiChatDefaultProvider';
+  for (const [value, labelText] of [['cliproxy', 'CLIProxy'], ['marksai', 'MarksAI']] as const) {
+    const option = el('option', { value });
+    ui(option, 'textContent', () => labelText);
+    provider.append(option);
+  }
+  const marksAiConnect = button('apiChatMarksAiConnect', () => t('Connect MarksAI account'));
+  const marksAiRevoke = button('apiChatMarksAiRevoke', () => t('Disconnect MarksAI'));
+  const marksAiState = el('span', { className: 'modules-detail' });
+  marksAiState.id = 'apiChatMarksAiState';
+  marksAiState.setAttribute('role', 'status');
+  const marksAiActions = el('span', { className: 'api-chat-key' });
+  marksAiActions.append(marksAiConnect, marksAiRevoke, marksAiState);
 
   const endpoint = el('input', { type: 'url', spellcheck: false, autocomplete: 'off' });
   endpoint.id = 'apiChatEndpoint';
@@ -79,6 +96,8 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
   result.setAttribute('role', 'status');
 
   surface.append(head,
+    label(() => t('Default API provider'), provider),
+    label(() => t('MarksAI account'), marksAiActions),
     label(() => t('API address'), endpoint),
     label(() => t('API key'), keyRow),
     keyNeeded,
@@ -100,10 +119,20 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     removeKey.disabled = presence !== 'saved';
     ui(keyState, 'textContent', () => presence === 'saved' ? t('A key is saved') : presence === 'unavailable' ? t('Secure credential storage is unavailable.') : t('No key saved'));
     keyNeeded.hidden = !status?.keyRequired;
-    ui(detection, 'textContent', () => !status || status.detected === null ? ''
-      : status.detected ? t('Found at {0} · {1} chat models', [status.endpoint, models.length])
-        : listError || t('Nothing answered at {0}', [status.endpoint]));
-    detection.classList.toggle('modules-error', status?.detected === false);
+    provider.value = status?.defaultProvider ?? 'marksai';
+    marksAiConnect.disabled = !!status?.marksAi?.connected;
+    marksAiRevoke.disabled = !status?.marksAi?.connected;
+    const marksAi = status?.marksAi;
+    marksAiState.textContent = !marksAi?.connected ? t('Not connected') : marksAi.hostId && marksAi.plan && marksAi.dailyLimitUsd !== null
+      ? t('Host {0} · {1} plan · ${2}/day per installation', [marksAi.hostId, marksAi.plan, marksAi.dailyLimitUsd])
+      : marksAi.hostId && marksAi.plan === 'full' && marksAi.dailyLimitUsd === null
+        ? t('Host {0} · full plan · no daily limit per installation', [marksAi.hostId])
+        : t('Connected to MarksAI');
+    const detected = status?.defaultProvider === 'marksai' ? (models.length ? true : listError ? false : null) : status?.detected ?? null;
+    ui(detection, 'textContent', () => !status || detected === null ? ''
+      : detected ? t('Found at {0} · {1} chat models', [status.defaultProvider === 'marksai' ? 'MarksAI' : status.endpoint, models.length])
+        : listError || t('Nothing answered at {0}', [status.defaultProvider === 'marksai' ? 'MarksAI' : status.endpoint]));
+    detection.classList.toggle('modules-error', detected === false);
     const selected = models.find(item => item.id === status?.model);
     favorite.disabled = !status?.model;
     ui(favorite, 'textContent', () => selected?.favorite ? t('Remove from favorites') : t('Add to favorites'));
@@ -133,7 +162,7 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     paintStatus();
   };
   const accept = (reply: Awaited<ReturnType<AppApi['apiChatStatus']>>): boolean => {
-    if (!reply?.ok) { if (reply) say(reply.error, true); return false; }
+    if (!reply?.ok) { if (reply) say(marksAiError(reply.error), true); return false; }
     if (!reply.data || typeof reply.data.endpoint !== 'string') return false;
     status = reply.data;
     if (document.activeElement !== endpoint) endpoint.value = status.endpoint;
@@ -142,8 +171,15 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     return true;
   };
   const loadModels = async (refresh = false): Promise<void> => {
-    const reply = await api.apiChatModels('', 0, 200, refresh);
-    listError = reply?.ok === false ? reply.error : '';
+    const selectedEngine = status?.defaultProvider === 'marksai' ? 'marksai' : 'cliproxy';
+    if (selectedEngine === 'marksai' && !status?.marksAi.connected) {
+      models = [];
+      listError = '';
+      paintModels();
+      return;
+    }
+    const reply = await api.apiChatModels('', 0, 200, refresh, selectedEngine);
+    listError = reply?.ok === false ? (selectedEngine === 'marksai' ? marksAiError(reply.error) : reply.error) : '';
     if (reply?.ok && Array.isArray(reply.data?.models)) models = reply.data.models;
     else if (reply?.ok === false) models = [];
     // Detection is learned from that answer; read it back with the rest of the status.
@@ -155,6 +191,11 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
   };
 
   endpoint.addEventListener('change', () => void save({ endpoint: endpoint.value }));
+  provider.addEventListener('change', () => void (async () => {
+    models = [];
+    await save({ defaultProvider: provider.value as ApiChatStatus['defaultProvider'], model: null, effort: null });
+    await loadModels(true);
+  })());
   model.addEventListener('change', () => void save({ model: model.value || null }));
   effort.addEventListener('change', () => void save({ effort: (effort.value || null) as ApiChatStatus['effort'] }));
   search.addEventListener('input', paintModels);
@@ -181,13 +222,39 @@ export function createApiChatSettingsUi(api: AppApi, after: HTMLElement): { refr
     test.disabled = true;
     say(t('Testing…'));
     try {
-      const reply = await api.apiChatTest();
-      if (reply.ok) say(t('{0} answered.', [reply.data.model])); else say(reply.error, true);
+      const reply = await api.apiChatTest(undefined, status?.defaultProvider === 'marksai' ? 'marksai' : 'cliproxy');
+      if (reply.ok) say(t('{0} answered.', [reply.data.model])); else say(marksAiError(reply.error), true);
       await loadModels();
       if (status?.keyRequired) key.focus();
     } finally {
       test.disabled = false;
     }
+  });
+  marksAiConnect.addEventListener('click', async () => {
+    marksAiConnect.disabled = true;
+    say(t('Connecting to MarksAI…'));
+    try {
+      const reply = await api.apiChatMarksAiConnect();
+      if (accept(reply)) { say(t('MarksAI account connected.')); await loadModels(true); }
+      else marksAiConnect.disabled = false;
+    } catch (error) {
+      say(marksAiError(error instanceof Error ? error.message : String(error)), true);
+      marksAiConnect.disabled = false;
+    }
+  });
+  marksAiRevoke.addEventListener('click', async () => {
+    if (!status?.marksAi.connected || !await askConfirm(t('Confirm'), t('Disconnect this MarksAI installation? Its local key will be removed immediately.'))) return;
+    marksAiRevoke.disabled = true;
+    say('');
+    try {
+      const reply = await api.apiChatMarksAiRevoke();
+      if (reply.ok && accept({ ok: true, data: reply.data.status })) say(reply.data.queued ? t('MarksAI revocation was queued for retry.') : t('MarksAI installation disconnected.'));
+      else if (!reply.ok) say(reply.error, true);
+    } catch (error) {
+      const refreshed = await api.apiChatStatus().catch(() => null);
+      if (refreshed) accept(refreshed);
+      say(marksAiError(error instanceof Error ? error.message : String(error)), true);
+    } finally { paintStatus(); }
   });
 
   return {

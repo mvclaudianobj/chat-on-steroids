@@ -25,7 +25,7 @@ describe('portable browser-backed feature parity', () => {
         enabled: true,
         maxWorkers: 2,
         chatsAtOnce: 0,
-        globalMaxWorkers: 0,
+        globalMaxWorkers: 3,
         allowUnattributedCalls: true,
         strictChatAllowlist: false,
         recoverAgentTabs: false,

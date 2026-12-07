@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyReleaseVersion } from './verify-release-version.mjs';
 import { releaseTargets } from './release-targets.mjs';
-import { RELEASE_FILES, verifyReleaseAssets } from './verify-release-assets.mjs';
+import { RELEASE_FILES, releaseFilesForFirefoxMode, verifyReleaseAssets } from './verify-release-assets.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = 'mvclaudianobj/chat-on-steroids';
@@ -31,7 +31,6 @@ function run(bin, args, { cwd = ROOT, env = process.env, quiet = false } = {}) {
 
 function gh(args) { return run('gh', args, { quiet: true }); }
 
-const BACKUP_FILES = [...RELEASE_FILES, 'SHA256SUMS.txt'];
 const HASH_LINE = /^([a-f0-9]{64})  ([A-Za-z0-9._-]+)$/;
 
 function syncPath(file) {
@@ -112,7 +111,7 @@ export async function moveWithFallback(from, to, hooks = {}) {
   }
 }
 
-function readStrictManifest(dir) {
+function readStrictManifest(dir, releaseFiles = RELEASE_FILES) {
   const manifestFile = path.join(dir, 'SHA256SUMS.txt');
   if (!lstatSync(manifestFile).isFile()) fail('SHA256SUMS.txt nao e arquivo regular.');
   const text = readFileSync(manifestFile, 'utf8');
@@ -121,11 +120,11 @@ function readStrictManifest(dir) {
   const result = new Map();
   for (const line of lines) {
     const match = HASH_LINE.exec(line);
-    if (!match || result.has(match[2]) || !RELEASE_FILES.includes(match[2])) fail('Manifesto SHA256 invalido ou contem arquivo desconhecido.');
+    if (!match || result.has(match[2]) || !releaseFiles.includes(match[2])) fail('Manifesto SHA256 invalido ou contem arquivo desconhecido.');
     result.set(match[2], match[1]);
   }
-  if (result.size !== RELEASE_FILES.length || RELEASE_FILES.some(name => !result.has(name))) fail('Manifesto SHA256 incompleto.');
-  if (lines.some((line, index) => HASH_LINE.exec(line)?.[2] !== RELEASE_FILES[index])) fail('Ordem do manifesto SHA256 invalida.');
+  if (result.size !== releaseFiles.length || releaseFiles.some(name => !result.has(name))) fail('Manifesto SHA256 incompleto.');
+  if (lines.some((line, index) => HASH_LINE.exec(line)?.[2] !== releaseFiles[index])) fail('Ordem do manifesto SHA256 invalida.');
   return result;
 }
 
@@ -151,18 +150,19 @@ function isReleaseScratchEntry(dir, name) {
   return ASSETS.some(asset => asset.endsWith('.exe') && name === `${asset}.blockmap`);
 }
 
-async function assertBackupFiles(dir, expectedManifest = null, exact = true) {
+async function assertBackupFiles(dir, expectedManifest = null, exact = true, releaseFiles = RELEASE_FILES) {
+  const backupFiles = [...releaseFiles, 'SHA256SUMS.txt'];
   const actualNames = readdirSync(dir).sort();
-  if (exact && JSON.stringify(actualNames) !== JSON.stringify([...BACKUP_FILES].sort())) fail('Conteudo do backup diverge da lista autorizada.');
+  if (exact && JSON.stringify(actualNames) !== JSON.stringify([...backupFiles].sort())) fail('Conteudo do backup diverge da lista autorizada.');
   if (!exact) {
     for (const name of actualNames) {
-      if (BACKUP_FILES.includes(name)) continue;
+      if (backupFiles.includes(name)) continue;
       if (!isReleaseScratchEntry(dir, name)) fail('Origem contem item desconhecido.');
     }
   }
-  const sums = readStrictManifest(dir);
+  const sums = readStrictManifest(dir, releaseFiles);
   if (expectedManifest && readFileSync(path.join(dir, 'SHA256SUMS.txt')).compare(expectedManifest) !== 0) fail('Manifesto do backup diverge da origem.');
-  for (const name of RELEASE_FILES) {
+  for (const name of releaseFiles) {
     const file = path.join(dir, name);
     const st = lstatSync(file);
     if (!st.isFile()) fail(`Artefato do backup nao e arquivo regular: ${name}`);
@@ -172,24 +172,26 @@ async function assertBackupFiles(dir, expectedManifest = null, exact = true) {
 }
 
 /** Copy, verify and durably publish a release backup before deleting the source. */
-export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = STATE, tag, hooks = {} }) {
+export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = STATE, tag, firefoxMode = 'included', hooks = {} }) {
   if (!/^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(tag ?? '')) fail('Tag invalida para backup.');
+  const releaseFiles = releaseFilesForFirefoxMode(firefoxMode);
+  const backupFiles = [...releaseFiles, 'SHA256SUMS.txt'];
   const parent = path.join(stateDir, 'releases-backup');
   const backup = path.join(parent, tag);
   const pending = path.join(parent, `.${tag}.partial`);
   mkdirSync(parent, { recursive: true });
   let sourceSums = null;
   if (existsSync(backup)) {
-    await assertBackupFiles(backup);
+    await assertBackupFiles(backup, null, true, releaseFiles);
     sourceSums = readFileSync(path.join(backup, 'SHA256SUMS.txt'));
     if (existsSync(releaseDir)) {
-      const expected = readStrictManifest(backup);
+      const expected = readStrictManifest(backup, releaseFiles);
       const sourceEntries = readdirSync(releaseDir);
       for (const name of sourceEntries) {
         const item = path.join(releaseDir, name);
         const st = lstatSync(item);
         if (isReleaseScratchEntry(releaseDir, name)) continue;
-        if (!BACKUP_FILES.includes(name) || !st.isFile()) fail(`Origem contem item inesperado durante retry: ${name}`);
+        if (!backupFiles.includes(name) || !st.isFile()) fail(`Origem contem item inesperado durante retry: ${name}`);
         if (name === 'SHA256SUMS.txt') {
           if (readFileSync(item).compare(sourceSums) !== 0) fail('Manifesto residual diverge do backup duravel.');
         } else if (await sha256(item) !== expected.get(name)) {
@@ -202,7 +204,7 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
     }
   } else if (existsSync(releaseDir)) {
     sourceSums = readFileSync(path.join(releaseDir, 'SHA256SUMS.txt'));
-    await assertBackupFiles(releaseDir, null, false);
+    await assertBackupFiles(releaseDir, null, false, releaseFiles);
   } else {
     fail('Origem e backup ausentes; nao ha dados comprovados para recuperar.');
   }
@@ -211,7 +213,7 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
     // A prior interrupted copy is disposable only while the complete source remains.
     rmSync(pending, { recursive: true, force: true });
     mkdirSync(pending, { mode: 0o700 });
-    for (const name of BACKUP_FILES) {
+    for (const name of backupFiles) {
       const source = path.join(releaseDir, name);
       const target = path.join(pending, name);
       const mode = statSync(source).mode & 0o7777;
@@ -221,8 +223,8 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
       syncPath(target);
       await hooks.afterCopy?.(name, target);
     }
-    await assertBackupFiles(pending, sourceSums);
-    for (const name of BACKUP_FILES) {
+    await assertBackupFiles(pending, sourceSums, true, releaseFiles);
+    for (const name of backupFiles) {
       if ((lstatSync(path.join(releaseDir, name)).mode & 0o7777) !== (lstatSync(path.join(pending, name)).mode & 0o7777)) {
         fail(`Modo de arquivo nao preservado: ${name}`);
       }
@@ -245,7 +247,7 @@ export async function backupReleaseArtifacts({ releaseDir = RELEASE, stateDir = 
   syncPath(parent);
 
   // Verify the published copy again before advancing the pointer or deleting any source bytes.
-  await assertBackupFiles(backup, sourceSums);
+  await assertBackupFiles(backup, sourceSums, true, releaseFiles);
   const latestTemp = path.join(stateDir, `.latest-${randomUUID()}.tmp`);
   try {
     writeFileSync(latestTemp, `${tag}\n`, { mode: 0o600, flag: 'wx' });
@@ -372,8 +374,8 @@ function assertArchive(name, required) {
   for (const entry of required) if (!entries.has(entry)) fail(`${name} sem ${entry}`);
 }
 
-function checkDeb(arch, version) {
-  const file = path.join(RELEASE, `ChatMarks-Linux-${arch}.deb`);
+function checkDeb(arch, version, directory = RELEASE) {
+  const file = path.join(directory, `ChatMarks-Linux-${arch}.deb`);
   const get = field => run('dpkg-deb', ['--field', file, field], { quiet: true });
   if (get('Package') !== 'chat-marks') fail(`Package incorreto: ${arch}`);
   if (get('Version') !== version) fail(`Version incorreta: ${arch}`);
@@ -411,26 +413,61 @@ function credentials(file) {
 
 export function parseArgs(args) {
   const flags = new Set(['--dry-run', '--skip-release-absent-check', '--prerelease']);
-  const values = new Set(['--tag', '--amo-credentials']);
-  const options = { dryRun: false, skipAbsent: false, prerelease: false, tag: null, amoCredentials: null };
+  const values = new Set(['--tag', '--amo-credentials', '--firefox-mode', '--artifact-dir', '--artifact-source-commit']);
+  const options = { dryRun: false, skipAbsent: false, prerelease: false, tag: null, amoCredentials: null, firefoxMode: 'included', artifactDir: null, artifactSourceCommit: null };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (flags.has(arg)) {
       if (arg === '--dry-run') options.dryRun = true;
       if (arg === '--skip-release-absent-check') options.skipAbsent = true;
       if (arg === '--prerelease') options.prerelease = true;
+    } else if (arg.startsWith('--firefox-mode=')) {
+      options.firefoxMode = arg.slice('--firefox-mode='.length);
     } else if (values.has(arg) && args[i + 1] && !args[i + 1].startsWith('--')) {
       if (arg === '--tag') options.tag = args[++i];
-      else options.amoCredentials = args[++i];
-    } else fail(`Argumento invalido: ${arg}. Uso: --tag vX.Y.Z.N [--dry-run] [--skip-release-absent-check] [--prerelease] [--amo-credentials /fora/do/repo]`);
+      else if (arg === '--amo-credentials') options.amoCredentials = args[++i];
+      else if (arg === '--artifact-dir') options.artifactDir = args[++i];
+      else if (arg === '--artifact-source-commit') options.artifactSourceCommit = args[++i];
+      else options.firefoxMode = args[++i];
+    } else fail(`Argumento invalido: ${arg}. Uso: --tag vX.Y.Z.N [--dry-run] [--firefox-mode included|omitted] [--artifact-dir /pasta/de/artefatos --artifact-source-commit SHA] [--skip-release-absent-check] [--prerelease] [--amo-credentials /fora/do/repo]`);
   }
   if (!/^v\d+\.\d+\.\d+(?:\.\d+)?$/.test(options.tag ?? '')) fail('Tag invalida; use --tag vX.Y.Z.N.');
   if (options.skipAbsent && !options.dryRun) fail('--skip-release-absent-check permitido SOMENTE com --dry-run.');
+  releaseFilesForFirefoxMode(options.firefoxMode);
+  if (options.artifactDir && options.firefoxMode !== 'omitted') {
+    fail('--artifact-dir permitido SOMENTE com --firefox-mode omitted.');
+  }
+  if (options.artifactDir && !/^[a-f0-9]{40}$/.test(options.artifactSourceCommit ?? '')) {
+    fail('--artifact-dir requer --artifact-source-commit com SHA completo.');
+  }
+  if (options.artifactSourceCommit && !options.artifactDir) fail('--artifact-source-commit requer --artifact-dir.');
+  if (options.artifactDir) options.artifactDir = path.resolve(options.artifactDir);
   return options;
 }
 
+function externalArtifactDir(dir) {
+  let canonical;
+  try { canonical = realpathSync(dir); } catch { fail('Diretorio de artefatos precompilados nao existe.'); }
+  if (canonical === ROOT || canonical.startsWith(`${ROOT}${path.sep}`)) {
+    fail('Diretorio de artefatos precompilados deve ficar fora da worktree.');
+  }
+  if (!lstatSync(canonical).isDirectory()) fail('Diretorio de artefatos precompilados nao e um diretorio regular.');
+  return canonical;
+}
+
+export function maySkipTagBindingForDryRun({ dryRun, firefoxMode = 'included' }) {
+  return dryRun === true && firefoxMode === 'omitted';
+}
+
+export function releaseArtifactsDirectory({ artifactDir = null, releaseDir = RELEASE } = {}) {
+  return artifactDir ?? releaseDir;
+}
+
 export async function releaseLocal(options) {
-  const { tag, dryRun, skipAbsent, amoCredentials } = options;
+  const { tag, dryRun, skipAbsent, amoCredentials, firefoxMode = 'included' } = options;
+  const artifactDir = options.artifactDir ? externalArtifactDir(options.artifactDir) : null;
+  const artifactSourceCommit = options.artifactSourceCommit ?? null;
+  const releaseFiles = releaseFilesForFirefoxMode(firefoxMode);
   let verifiedTarget = null;
   const elapsed = [];
   let step = 0;
@@ -446,18 +483,27 @@ export async function releaseLocal(options) {
     }
   }
   try {
-    await stage(() => {
+    await stage(async () => {
       // This cheap check must precede all expensive local work, including verification.
       if (!skipAbsent) checkReleaseAbsent(tag);
       // Fail before expensive builds and the one-time AMO signature.
       if (!dryRun) verifiedTarget = recordedReleaseTarget(tag);
       const head = run('git', ['rev-parse', 'HEAD'], { quiet: true });
-      const tagged = run('git', ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { quiet: true });
-      if (head !== tagged) fail(`HEAD ${head} diferente da tag ${tag} (${tagged}). Abra um worktree limpo nessa tag.`);
+      if (!maySkipTagBindingForDryRun({ dryRun, firefoxMode })) {
+        const tagged = run('git', ['rev-parse', '--verify', `refs/tags/${tag}^{commit}`], { quiet: true });
+        if (head !== tagged) fail(`HEAD ${head} diferente da tag ${tag} (${tagged}). Abra um worktree limpo nessa tag.`);
+      } else {
+        console.log(`Dry-run local de oito arquivos: HEAD ${head}; sem vinculo a tag para nao criar tag de teste.`);
+      }
       if (run('git', ['status', '--porcelain', '--untracked-files=normal'], { quiet: true })) fail('Worktree sujo; release exige arvore limpa.');
       verifyReleaseVersion({ root: ROOT, tag });
       const notes = path.join(ROOT, 'docs/release-notes', `${tag}.md`);
       if (!existsSync(notes) || !readFileSync(notes, 'utf8').trim()) fail(`Notas ausentes: ${tag}`);
+      if (artifactDir) {
+        const problems = await verifyReleaseAssets({ dir: artifactDir, tag, firefoxMode });
+        if (problems.length) fail(`Artefatos precompilados invalidos: ${problems.join('; ')}`);
+        console.log(`Artefatos de ${artifactSourceCommit} validados antes dos testes em ${artifactDir}; nenhum rebuild sera feito.`);
+      }
       run('npm', ['run', 'verify:privacy']);
       run('npm', ['run', 'verify:tunnel-current']);
       assertReleaseDirClear();
@@ -469,9 +515,18 @@ export async function releaseLocal(options) {
       // The handoff wrapper serializes complete suites and caps workers for this host.
       run('bash', [path.join(STATE, 'run-full-suite.sh'), ROOT]);
     });
-    await stage(() => {
+    await stage(async () => {
       prepareReleaseDir();
       const version = run('node', ['scripts/release-version.mjs', '--deb'], { quiet: true });
+      if (artifactDir) {
+        for (const name of releaseFiles) {
+          const item = lstatSync(path.join(artifactDir, name));
+          if (!item.isFile()) fail(`Artefato precompilado nao e arquivo regular: ${name}`);
+        }
+        for (const arch of ['x64', 'arm64']) checkDeb(arch, version, artifactDir);
+        console.log(`Usando os ${releaseFiles.length} artefatos precompilados do candidato ${artifactSourceCommit}; etapa de empacotamento ignorada.`);
+        return;
+      }
       for (const target of TARGETS) {
         console.log(`Pacote ${target.platform}/${target.arch} (${target.script})`);
         if (target.platform === 'darwin') fail('Target macOS habilitado sem runner local; revisar release-targets.json.');
@@ -482,6 +537,14 @@ export async function releaseLocal(options) {
       run('node', ['scripts/smoke-packaged-runtime.mjs', '--platform', 'linux', '--arch', 'x64']);
     });
     await stage(async () => {
+      if (artifactDir) {
+        const problems = await verifyReleaseAssets({ dir: artifactDir, tag, firefoxMode });
+        if (problems.length) fail(`Manifesto precompilado invalido: ${problems.join('; ')}`);
+        const manifest = readStrictManifest(artifactDir, releaseFiles);
+        for (const name of releaseFiles) console.log(`${manifest.get(name)}  ${name}`);
+        console.log(`Manifesto original de C: ${releaseFiles.length} assets; todos os hashes conferem; nenhuma saida de build foi reescrita.`);
+        return;
+      }
       run('node', ['scripts/package-native-sources.mjs']);
       run('node', ['scripts/write-extension-stamp.mjs']);
       run('zip', ['-qr', path.join(RELEASE, 'ChatMarks-Extension.zip'), '.', '-x', '*.map'], { cwd: path.join(ROOT, 'extension') });
@@ -489,12 +552,26 @@ export async function releaseLocal(options) {
       run('node', ['scripts/verify-release-version.mjs', '--package-only']);
       assertArchive('ChatMarks-Extension.zip', ['manifest.json', 'build-stamp.txt', 'background.js', 'chatgpt-dom.js', 'content.js', 'fiber.js', 'overlay.css', 'popup.html', 'popup.css', 'popup.js', 'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png', 'LICENSE']);
       await checksums(ASSETS);
+      if (firefoxMode === 'omitted') {
+        const problems = await verifyReleaseAssets({ dir: RELEASE, tag, firefoxMode });
+        if (problems.length) fail(`Assets invalidos no modo Firefox omitido: ${problems.join('; ')}`);
+        console.log(`Manifesto validado no modo explicitamente nomeado Firefox omitted: ${releaseFiles.length} assets.`);
+      }
     });
     if (dryRun) {
-      console.log('DRY-RUN concluido ate montagem; nao foi feita assinatura nem publicacao.');
+      const assembledAssets = ASSETS.length;
+      const manifestAssets = releaseFiles.length;
+      const source = artifactDir ? `artefatos precompilados do candidato ${artifactSourceCommit} validados` : `${assembledAssets} assets montados nesta worktree`;
+      console.log(`DRY-RUN concluido: ${source}; manifesto ${manifestAssets} (${firefoxMode}); assinatura e publicacao nao executadas.`);
       return;
     }
     await stage(async () => {
+      if (firefoxMode === 'omitted') {
+        console.log('Assinatura Firefox omitida somente pelo modo explicito --firefox-mode omitted.');
+        const problems = await verifyReleaseAssets({ dir: releaseArtifactsDirectory({ artifactDir }), tag, firefoxMode });
+        if (problems.length) fail(`Assets invalidos: ${problems.join('; ')}`);
+        return;
+      }
       checkReleaseAbsent(tag);
       const creds = credentials(amoCredentials);
       run('node', ['scripts/stage-firefox-extension.mjs', 'release/firefox-extension']);
@@ -508,11 +585,11 @@ export async function releaseLocal(options) {
       const xpi = path.join(RELEASE, 'ChatMarks-Firefox.xpi');
       await moveWithFallback(from, xpi);
       run('node', ['scripts/firefox-update-manifest.mjs', xpi, tag.slice(1), path.join(RELEASE, 'firefox-updates.json')]);
-      await checksums(RELEASE_FILES);
-      const problems = await verifyReleaseAssets({ dir: RELEASE, tag });
+      await checksums(releaseFiles);
+      const problems = await verifyReleaseAssets({ dir: RELEASE, tag, firefoxMode });
       if (problems.length) fail(`Assets invalidos: ${problems.join('; ')}`);
     });
-    await stage(() => {
+    await stage(async () => {
       checkReleaseAbsent(tag);
       run('npm', ['run', 'verify:tunnel-current']);
       // A changed handoff file or a remote API failure blocks publication.
@@ -521,29 +598,38 @@ export async function releaseLocal(options) {
       const notesPath = path.join(ROOT, 'docs/release-notes', `${tag}.md`);
       const title = readFileSync(notesPath, 'utf8').match(/^## (.+)$/m)?.[1];
       if (!title) fail('Notas de release sem titulo ##.');
-      run('gh', ['release', 'create', tag, ...RELEASE_FILES.map(name => path.join(RELEASE, name)), path.join(RELEASE, 'SHA256SUMS.txt'), '-R', PUBLIC, '--target', commit, options.prerelease ? '--prerelease' : '--latest', '--title', title, '--notes-file', notesPath]);
+      const assetsDir = releaseArtifactsDirectory({ artifactDir });
+      const problems = await verifyReleaseAssets({ dir: assetsDir, tag, firefoxMode });
+      if (problems.length) fail(`Assets invalidos antes da publicacao: ${problems.join('; ')}`);
+      run('gh', ['release', 'create', tag, ...releaseFiles.map(name => path.join(assetsDir, name)), path.join(assetsDir, 'SHA256SUMS.txt'), '-R', PUBLIC, '--target', commit, options.prerelease ? '--prerelease' : '--latest', '--title', title, '--notes-file', notesPath]);
     });
     await stage(async () => {
       const latest = JSON.parse(gh(['api', options.prerelease ? `repos/${PUBLIC}/releases/tags/${tag}` : `repos/${PUBLIC}/releases/latest`]));
       if (latest.tag_name !== tag) fail(`${options.prerelease ? 'Release' : 'Latest'} aponta para ${latest.tag_name}, esperado ${tag}.`);
       if (options.prerelease && latest.prerelease !== true) fail('Release criada deveria ser pre-release.');
-      const expectedNames = [...RELEASE_FILES, 'SHA256SUMS.txt'].sort();
+      const expectedNames = [...releaseFiles, 'SHA256SUMS.txt'].sort();
+      const assetsDir = releaseArtifactsDirectory({ artifactDir });
       const remoteNames = (latest.assets ?? []).map(asset => asset.name).sort();
-      if (JSON.stringify(remoteNames) !== JSON.stringify(expectedNames)) fail('Assets remotos divergem dos 11 arquivos esperados.');
+      if (JSON.stringify(remoteNames) !== JSON.stringify(expectedNames)) fail(`Assets remotos divergem dos ${expectedNames.length} arquivos esperados.`);
       const downloaded = mkdtempSync(path.join(os.tmpdir(), 'marks-release-verify-'));
       try {
-        for (const name of ['SHA256SUMS.txt', 'ChatMarks-Firefox.xpi', 'firefox-updates.json', 'ChatMarks-Linux-x64.deb']) {
+        const downloads = ['SHA256SUMS.txt', 'ChatMarks-Linux-x64.deb', ...(firefoxMode === 'included' ? ['ChatMarks-Firefox.xpi', 'firefox-updates.json'] : [])];
+        for (const name of downloads) {
           run('gh', ['release', 'download', tag, '-R', PUBLIC, '-p', name, '-D', downloaded]);
-          if (await sha256(path.join(downloaded, name)) !== await sha256(path.join(RELEASE, name))) fail(`Download remoto divergente: ${name}`);
+          if (await sha256(path.join(downloaded, name)) !== await sha256(path.join(assetsDir, name))) fail(`Download remoto divergente: ${name}`);
         }
       } finally { rmSync(downloaded, { recursive: true, force: true }); }
-      const problems = await verifyReleaseAssets({ dir: RELEASE, tag });
+      const problems = await verifyReleaseAssets({ dir: assetsDir, tag, firefoxMode });
       if (problems.length) fail(`Verificacao final: ${problems.join('; ')}`);
     });
     await stage(() => {
-      return backupReleaseArtifacts({ releaseDir: RELEASE, stateDir: STATE, tag });
+      if (artifactDir) {
+        console.log(`Artefatos precompilados preservados em ${artifactDir}; hashes remotos conferidos.`);
+        return;
+      }
+      return backupReleaseArtifacts({ releaseDir: RELEASE, stateDir: STATE, tag, firefoxMode });
     }).then(backup => {
-      console.log(`Backup salvo em ${backup}`);
+      if (backup) console.log(`Backup salvo em ${backup}`);
     });
   } finally {
     console.log('\nTempos por etapa:');

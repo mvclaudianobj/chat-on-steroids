@@ -8,9 +8,10 @@ import { readDurable, writeDurableNow } from '../durable.js';
 import { getSecret, hasSecret, setSecret, secureStorageStatus, storedSecretsUnreadable } from '../secrets.js';
 import { isMeshApiEndpoint, resolveApiChatBaseUrl } from './client.js';
 import { meshApiToken } from '../mesh-llm.js';
+import { marksAiStatus } from './marksai-credentials.js';
 import {
   API_CHAT_EFFORTS, DEFAULT_API_CHAT_ENDPOINT, MAX_FAVORITE_MODELS, MAX_RECENT_MODELS,
-  type ApiChatSettings, type ApiChatStatus, type ApiModelAvailability
+  defaultMarksAiModel, type ApiChatSettings, type ApiChatStatus, type ApiModelAvailability
 } from '../../shared/api-chat.js';
 
 export const API_CHAT_SETTINGS_STATE = 'marks-api-chat-settings';
@@ -20,6 +21,7 @@ export const API_CHAT_KEY = 'marks:cliproxyApiKey' as const;
 const modelId = z.string().min(1).max(200);
 const schema = z.object({
   endpoint: z.string().min(1).max(512),
+  defaultProvider: z.enum(['cliproxy', 'marksai']).optional(),
   model: modelId.nullable(),
   effort: z.enum(API_CHAT_EFFORTS).nullable(),
   favorites: z.array(modelId).max(MAX_FAVORITE_MODELS).default([]),
@@ -27,27 +29,33 @@ const schema = z.object({
 });
 const patchSchema = z.object({
   endpoint: z.string().min(1).max(512),
+  defaultProvider: z.enum(['cliproxy', 'marksai']),
   model: modelId.nullable(),
   effort: z.enum(API_CHAT_EFFORTS).nullable()
 }).partial().strict();
 const availabilitySchema = z.record(z.string().max(800), z.object({ ok: z.boolean(), at: z.number(), error: z.string().max(300).optional() }));
 
-const DEFAULTS: ApiChatSettings = { endpoint: DEFAULT_API_CHAT_ENDPOINT, model: null, effort: null, favorites: [], recents: [] };
+const DEFAULTS: ApiChatSettings = { endpoint: DEFAULT_API_CHAT_ENDPOINT, defaultProvider: 'marksai', model: null, effort: null, favorites: [], recents: [] };
 let current: ApiChatSettings | null = null;
+let providerExplicit = false;
 let availability: Record<string, ApiModelAvailability> | null = null;
 /** Learned per endpoint from the endpoint's own answers; nothing is guessed up front. */
 const detected = new Map<string, boolean>();
 const keyRequired = new Set<string>();
 
 export async function apiChatSettings(): Promise<ApiChatSettings> {
-  if (current) return current;
-  const stored = schema.safeParse(await readDurable<unknown>(API_CHAT_SETTINGS_STATE));
-  current = stored.success ? stored.data : { ...DEFAULTS };
+  if (!current) {
+    const stored = schema.safeParse(await readDurable<unknown>(API_CHAT_SETTINGS_STATE));
+    providerExplicit = stored.success && stored.data.defaultProvider !== undefined;
+    current = stored.success ? { ...DEFAULTS, ...stored.data } : { ...DEFAULTS };
+  }
   return current;
 }
 
 async function save(next: ApiChatSettings): Promise<ApiChatSettings> {
-  await writeDurableNow(API_CHAT_SETTINGS_STATE, next);
+  const persisted: Partial<ApiChatSettings> = { ...next };
+  if (!providerExplicit) delete persisted.defaultProvider;
+  await writeDurableNow(API_CHAT_SETTINGS_STATE, persisted);
   current = next;
   return next;
 }
@@ -55,6 +63,7 @@ async function save(next: ApiChatSettings): Promise<ApiChatSettings> {
 export async function updateApiChatSettings(patch: unknown): Promise<ApiChatSettings> {
   const changes = patchSchema.parse(patch);
   if (changes.endpoint !== undefined) changes.endpoint = resolveApiChatBaseUrl(changes.endpoint);
+  if (changes.defaultProvider !== undefined) providerExplicit = true;
   return save({ ...(await apiChatSettings()), ...changes });
 }
 
@@ -114,12 +123,15 @@ export async function apiChatStatus(): Promise<ApiChatStatus> {
   const keyPresence = isMeshApiEndpoint(settings.endpoint)
     ? hasKey ? 'saved' : 'absent'
     : !before.available || !after.available || storedSecretsUnreadable() ? 'unavailable' : hasKey ? 'saved' : 'absent';
+  const marksAi = await marksAiStatus();
   return {
     ...settings,
+    model: settings.model ?? (settings.defaultProvider === 'marksai' ? defaultMarksAiModel(marksAi.plan) : null),
     hasKey: keyPresence === 'saved',
     keyPresence,
     detected: detected.get(settings.endpoint) ?? null,
-    keyRequired: keyPresence === 'absent' && keyRequired.has(settings.endpoint)
+    keyRequired: keyPresence === 'absent' && keyRequired.has(settings.endpoint),
+    marksAi
   };
 }
 
@@ -148,6 +160,7 @@ export async function apiChatCredential(requestEndpoint?: string): Promise<strin
 
 export function resetApiChatSettingsForTests(): void {
   current = null;
+  providerExplicit = false;
   availability = null;
   detected.clear();
   keyRequired.clear();

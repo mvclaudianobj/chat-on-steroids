@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error Local ESM script has no declaration file.
-import { RELEASE_FILES } from '../scripts/verify-release-assets.mjs';
+import { RELEASE_FILES, releaseFilesForFirefoxMode } from '../scripts/verify-release-assets.mjs';
 // @ts-expect-error Local release runner is an ESM Node script without a declaration file.
 import { backupReleaseArtifacts, moveWithFallback } from '../scripts/release-local.mjs';
 
@@ -14,13 +14,13 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(firefoxMode: 'included' | 'omitted' = 'included') {
   const root = mkdtempSync(path.join(base, 'case-'));
   roots.push(root);
   const releaseDir = path.join(root, 'release');
   const stateDir = path.join(root, 'state');
   mkdirSync(releaseDir);
-  const names = RELEASE_FILES as string[];
+  const names = releaseFilesForFirefoxMode(firefoxMode) as string[];
   const modes = new Map<string, number>();
   for (const [i, name] of names.entries()) {
     writeFileSync(path.join(releaseDir, name), `fixture asset ${i}: ${name}\n`);
@@ -34,6 +34,17 @@ function fixture() {
 }
 
 describe('stage 8 EXDEV-safe release backup', () => {
+  it('backs up exactly eight assets when Firefox omission is explicit', async () => {
+    const f = fixture('omitted');
+    const backup = await backupReleaseArtifacts({ ...f, tag: 'v2.1.58.1', firefoxMode: 'omitted' });
+    const expected = [...f.names, 'SHA256SUMS.txt'].sort();
+    expect(readdirSync(backup).sort()).toEqual(expected);
+    expect(existsSync(f.releaseDir)).toBe(false);
+    expect(f.names).toHaveLength(8);
+    expect(f.names).not.toContain('ChatMarks-Firefox.xpi');
+    expect(f.names).not.toContain('firefox-updates.json');
+  });
+
   it('publishes a verified backup when the backup directory rename reports EXDEV', async () => {
     const f = fixture();
     const manifest = readFileSync(path.join(f.releaseDir, 'SHA256SUMS.txt'));

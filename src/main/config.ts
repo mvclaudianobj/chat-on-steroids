@@ -294,9 +294,9 @@ const DEFAULT_GOAL: GoalSettings = {
 const DEFAULT_MULTI_AGENT: MultiAgentSettings = {
   enabled: false,
   maxWorkers: 2,
-  // Preserve the historical behavior unless the user explicitly opts into a cap shared by
-  // independent prime families. Existing per-family maxWorkers remains authoritative too.
-  globalMaxWorkers: 0,
+  // Keep the company-wide worker pool bounded on a fresh install. Users can raise or lower
+  // this value explicitly; each prime family's maxWorkers remains an additional limit.
+  globalMaxWorkers: 3,
   chatsAtOnce: 0,
   allowUnattributedCalls: false,
   strictChatAllowlist: false,
@@ -679,7 +679,7 @@ const configSchema = z.object({
     defaultModel: z.string().max(80).optional(),
     defaultReasoning: z.enum(['', ...REASONING_EFFORTS]).optional(),
       maxWorkers: z.number().int().min(1).max(8).optional().default(DEFAULT_MULTI_AGENT.maxWorkers),
-      globalMaxWorkers: z.number().int().min(0).max(64).optional().default(DEFAULT_MULTI_AGENT.globalMaxWorkers ?? 0),
+      globalMaxWorkers: z.number().int().min(0).max(64).optional().default(DEFAULT_MULTI_AGENT.globalMaxWorkers ?? 3),
       chatsAtOnce: z.number().int().min(0).max(10).optional().default(0).catch(0),
       allowUnattributedCalls: z.boolean().optional().default(DEFAULT_MULTI_AGENT.allowUnattributedCalls),
       strictChatAllowlist: z.boolean().optional().default(DEFAULT_MULTI_AGENT.strictChatAllowlist ?? false),
@@ -694,7 +694,7 @@ const configSchema = z.object({
     .default({
       enabled: DEFAULT_MULTI_AGENT.enabled,
       maxWorkers: DEFAULT_MULTI_AGENT.maxWorkers,
-      globalMaxWorkers: DEFAULT_MULTI_AGENT.globalMaxWorkers ?? 0,
+      globalMaxWorkers: DEFAULT_MULTI_AGENT.globalMaxWorkers ?? 3,
       chatsAtOnce: DEFAULT_MULTI_AGENT.chatsAtOnce ?? 0,
       allowUnattributedCalls: DEFAULT_MULTI_AGENT.allowUnattributedCalls,
       strictChatAllowlist: DEFAULT_MULTI_AGENT.strictChatAllowlist ?? false,

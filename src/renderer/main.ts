@@ -2444,6 +2444,11 @@ function apply(next: AppState, passive = false): void {
   step('browser').hidden = !browserRequired;
   const cosBrowser = (config.ui.chatBrowser ?? 'chrome') === 'cos';
   const browserProgress = browserSetup.render(next);
+  const marksAgentSupported = next.platform?.family === 'linux' && next.appInfo?.arch === 'x64';
+  step('marks-agent').hidden = !marksAgentSupported;
+  ui($('setupMarksAgentRailLabel'), 'textContent', () => t('Marks Agent'));
+  ui($('setupMarksAgentTitle'), 'textContent', () => t('Optional: Marks Agent'));
+  ui($('setupMarksAgentLead'), 'textContent', () => t('Install and link the optional host agent for this computer.'));
   for (const other of externalSetupLinks) other.hidden = !cosBrowser;
   // Only this method needs a tunnel per connector. Cloudflare and manual publish the
   // whole address, so both connectors already ride the one tunnel on their own paths.
@@ -2544,8 +2549,10 @@ function apply(next: AppState, passive = false): void {
   }
 
   // Step marks: everything before the first unfinished step counts as done.
-  const order = ['browser', 'folder', 'access', 'tunnel', 'key', 'connect', 'chatgpt'];
+  const order = ['browser', 'folder', 'access', 'tunnel', 'key', 'connect', 'chatgpt', 'marks-agent'];
   const done = new Set<string>();
+  // Marks Agent is optional and never gates the standard Setup completion path.
+  done.add('marks-agent');
   if (config.roots.length > 0 || missingStep(next)?.step !== 'folder') done.add('folder');
   paintAccess(next);
   // Any choice finishes the step, read-only too: Ready then says what is limited and how to undo it.
@@ -2952,7 +2959,7 @@ for (const body of document.querySelectorAll<HTMLElement>('#wizard > .step > .st
   back.setAttribute('type', 'button');
   back.dataset.stepNav = 'back';
   back.append(icon('i-arrow-left'), el('span', '', () => t('Back')));
-  const forward = el('button', 'btn step-next');
+  const forward = el('button', 'btn btn-solid step-next');
   forward.setAttribute('type', 'button');
   forward.dataset.stepNav = 'next';
   forward.append(el('span', '', () => t('Next')), icon('i-arrow-right'));

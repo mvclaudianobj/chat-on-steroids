@@ -20,6 +20,7 @@ import {
 import { setIcon, toast } from './dom.js';
 import { chatTypeIcon, chatTypeMark, chatTypeOf } from './chat-types.js';
 import { t, ui, onLanguageChange } from './i18n.js';
+import { marksAiError } from './marksai-errors.js';
 import type { MixedRuntimeView, MixedSwitchResult } from '../shared/mixed-runtime.js';
 import { MIXED_DEFAULT_ORDER, type MixedModeChat, type MixedModeEngine, type MixedModeStep } from '../shared/mixed-mode.js';
 import type { RowMenuItem } from './row-menu.js';
@@ -54,6 +55,7 @@ export interface ApiChatUi {
 /** The menu wording of each engine. */
 const ENGINE_MENU: Readonly<Record<AgentEngineId, { title(): string; project(): string }>> = {
   cliproxy: { title: () => t('Chat with CLIProxy'), project: () => t('New CLIProxy chat in this project') },
+  marksai: { title: () => t('Chat with MarksAI'), project: () => t('New MarksAI chat in this project') },
   opencode: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.opencode]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.opencode]) },
   markscode: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.markscode]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.markscode]) },
   codex: { title: () => t('Chat with {0}', [AGENT_ENGINE_LABELS.codex]), project: () => t('New {0} chat in this project', [AGENT_ENGINE_LABELS.codex]) },
@@ -824,8 +826,9 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     } else {
       localNotice.hidden = true;
       localNotice.textContent = '';
-      model.setAttribute('aria-label', t('CLIProxy model'));
-      model.title = t('CLIProxy model');
+      const modelLabel = engineOf() === 'marksai' ? t('MarksAI model') : t('CLIProxy model');
+      model.setAttribute('aria-label', modelLabel);
+      model.title = modelLabel;
     }
     const options: HTMLOptionElement[] = [];
     const option = (value: string, text: string): HTMLOptionElement => Object.assign(document.createElement('option'), { value, textContent: text });
@@ -883,8 +886,9 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
     // Between turns only: the next message runs on the other route.
     route.disabled = !view || busy || view.running;
     model.disabled = !view || busy;
-    effort.hidden = isLocalEngine(engineOf());
-    effort.disabled = !view || busy || isLocalEngine(engineOf());
+    const supportsEffort = engineOf() !== 'marksai' && !isLocalEngine(engineOf());
+    effort.hidden = !supportsEffort;
+    effort.disabled = !view || busy || !supportsEffort;
     approval.hidden = isLocalEngine(engineOf());
     approval.disabled = !view || busy || isLocalEngine(engineOf());
     // A CLI engine lists each model's own efforts; the ones that model lacks are not offered.
@@ -1087,12 +1091,14 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
 
   function openSettings(message: string): void {
     toast(message);
-    hooks.showTab('modules');
+    hooks.showTab('agents-models');
     document.getElementById('apiChatSettings')?.scrollIntoView?.({ block: 'start' });
   }
 
   /** `projectId` is the project whose menu was used; New chat uses the selected workspace. */
-  async function create(projectId?: string | null, engine: AgentEngineId = DEFAULT_AGENT_ENGINE): Promise<string | null> {
+  async function create(projectId?: string | null, requestedEngine?: AgentEngineId): Promise<string | null> {
+    const defaultStatus = requestedEngine ? null : await api.apiChatStatus().catch(() => null);
+    const engine: AgentEngineId = requestedEngine ?? (defaultStatus?.ok ? defaultStatus.data.defaultProvider : undefined) ?? DEFAULT_AGENT_ENGINE;
     if (isLocalEngine(engine)) {
       // The app owns local admission and credentials. A fresh chat cannot select a model by
       // merely accepting a provider default: show the installed list and require a click.
@@ -1127,11 +1133,17 @@ export function createApiChatUi(api: AppApi, hooks: ApiChatUiHooks, onAvailabili
       const status = await api.apiChatStatus().catch(() => null);
       if (!status?.ok) { openSettings(status?.error ?? t('CLIProxy is not set up yet.')); return null; }
       if (status.data.keyRequired && !status.data.hasKey) { openSettings(t('CLIProxy needs an API key. Add it in Settings > Modules.')); return null; }
-      if (!status.data.model) { openSettings(t('Choose a default CLIProxy model in Settings > Modules first.')); return null; }
+      if (!status.data.model) { openSettings(t('Choose a default CLIProxy model in Settings > Models first.')); return null; }
+    }
+    if (engine === 'marksai') {
+      const status = defaultStatus?.ok ? defaultStatus : await api.apiChatStatus().catch(() => null);
+      if (!status?.ok) { openSettings(status?.error ?? t('Connect a MarksPanel account to use MarksAI.')); return null; }
+      if (!status.data.marksAi.connected) { openSettings(t('Connect a MarksPanel account to use MarksAI.')); return null; }
+      if (!status.data.model) { openSettings(t('Choose a default MarksAI model in Settings > Models first.')); return null; }
     }
     const target = projectId === undefined ? hooks.workspace() : projectId;
     const reply = await api.apiChatCreate(engine === 'cliproxy' ? { projectId: target } : { projectId: target, engine });
-    if (!reply.ok) { toast(t(reply.error)); return null; }
+    if (!reply.ok) { toast(engine === 'marksai' ? marksAiError(reply.error) : t(reply.error)); return null; }
     created.add(reply.data.sessionId);
     hooks.showTab('chat');
     await hooks.selectChat?.(reply.data.sessionId);

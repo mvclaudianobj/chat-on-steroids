@@ -133,7 +133,7 @@ function enqueue<T>(operation: () => Promise<T>): Promise<T> {
  * drafts, one per active provider), so they live under the same OS-backed encrypted blob
  * as the rest and never leave the main process.
  */
-export type SecretKey = 'openaiApiKey' | 'bridgeToken' | 'openRouterApiKey' | 'customProviderApiKey' | 'ntfyToken' | 'telegramBotToken' | 'marks:vaultKey' | 'markspanel:session' | 'marks:credentialRecoveryBackups' | 'marks:cliproxyApiKey' | 'marks:cliproxyManagementKey' | `plugin:${string}` | `setup:${string}` | `slots/${number}/profiles/${string}/${string}` | `mcp:path:${string}`;
+export type SecretKey = 'openaiApiKey' | 'bridgeToken' | 'openRouterApiKey' | 'customProviderApiKey' | 'ntfyToken' | 'telegramBotToken' | 'marks:vaultKey' | 'markspanel:session' | 'marks:credentialRecoveryBackups' | 'marks:cliproxyApiKey' | 'marks:cliproxyManagementKey' | 'marks:chatMarksAiApiKey' | `plugin:${string}` | `setup:${string}` | `slots/${number}/profiles/${string}/${string}` | `mcp:path:${string}`;
 const PRESERVED_RECOVERY_MARKER: SecretKey = 'marks:credentialRecoveryBackups';
 
 export function initSecretsPath(userDataDir: string): void {

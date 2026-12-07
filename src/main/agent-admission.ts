@@ -1,12 +1,39 @@
 import nodePath from 'node:path';
+import os from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { getConfig } from './config.js';
 import { agentInfoForOwnedConversation, noteAgentContextTokens, persistCriticalSwarmNow, stageSpawn, stageMessages, stageQueuedWorkerRevivals, requestWorkerRevivals, markStagedWorkerWorktree, swarmStateForCaller, statusForCaller, type Caller, type SpawnInput } from './agents.js';
 import { logWarn } from './logger.js';
+import { parseMemAvailable } from './local-llm.js';
 import { setWorkspaceFor } from './workspace.js';
 import { createSession, currentSessionOwnersForConversation, findSessionByConversation, setSessionTabAutoClosed } from './session/store.js';
 import { noteChatOrigin, sessionForConversation } from './session/recorder.js';
 import { isGitRepository } from './toolchain.js';
 import { allocWorkerWorkspace, validateWorkerWorkspaceLease, WorkerWorktreeError, type WorkerWorktreeLease, type WorkerWorkspace } from './worktrees/index.js';
+
+export const MIN_WORKER_MEMORY_BYTES = 8 * 1024 ** 3;
+
+async function readWorkerMemoryAvailableBytes(): Promise<number | null> {
+  if (process.platform !== 'linux') return os.freemem();
+  try { return parseMemAvailable(await readFile('/proc/meminfo', 'utf8')); }
+  catch { return null; }
+}
+
+let workerMemoryProbe: () => Promise<number | null> = readWorkerMemoryAvailableBytes;
+
+/** Test seam for exercising admission policy without depending on the host's current RAM. */
+export function setWorkerMemoryProbeForTests(probe?: () => Promise<number | null>): void {
+  workerMemoryProbe = probe ?? readWorkerMemoryAvailableBytes;
+}
+
+async function requireWorkerMemory(): Promise<void> {
+  const available = await workerMemoryProbe();
+  if (available !== null && available >= MIN_WORKER_MEMORY_BYTES) return;
+  const availableGiB = available === null ? 'unavailable' : `${(available / 1024 ** 3).toFixed(1)} GiB`;
+  const message = `WORKER_MEMORY_LOW: worker creation paused; MemAvailable is ${availableGiB}, and at least 8 GiB is required. Free memory and try again.`;
+  logWarn(`agents: ${message}`);
+  throw new Error(message);
+}
 
 /**
  * Re-measures how full each sleeping worker's chat is before status or a possible wake.
@@ -237,6 +264,7 @@ export async function spawnAgentWorkers(
         isolationNotes: [`Reused ${chosen.length} sleeping worker chat(s) with their existing identities and worktrees.`] };
     }
   }
+  await requireWorkerMemory();
   const staged = stageSpawn(input);
   // Newly staged admissions alone may own Git branches. A repeated spawn may show
   // existing workers in `created`, but must never reallocate their checkouts.

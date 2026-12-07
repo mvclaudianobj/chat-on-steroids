@@ -70,6 +70,7 @@
         <button id="moduleCliNav" class="modules-subnav" data-module-page="module-cli-proxy" type="button" aria-label="CLIProxyAPI" translate="no" hidden>
           <i class="ico ph ph-plug chat-type-icon module-mark" aria-hidden="true" data-module="cliproxy"></i><span translate="no">CLIProxyAPI</span>
         </button>
+        <button id="marksAgentNav" class="modules-subnav" data-module-page="marks-agent" type="button"><i class="ico ph ph-hard-drives" aria-hidden="true"></i><span>Marks Agent</span></button>
           </div>
         </div>
         <div class="tabs-group" role="group" aria-labelledby="tabsAgentsLabel" data-settings-group="agents" data-group-label="Agents">
@@ -794,6 +795,13 @@
           </div>
         </section>
 
+        <section class="panel settings-standard-page appearance-panel modules-panel scroll" data-panel="marks-agent" aria-labelledby="marksAgentPageTitle">
+          <div class="appearance-content settings-page-content">
+            <header class="settings-page-head"><h1 id="marksAgentPageTitle">Marks Agent</h1><p id="marksAgentPageLead">Optional host agent for this computer.</p></header>
+            <div id="marksAgentSettingsMount"></div>
+          </div>
+        </section>
+
         <section class="panel settings-standard-page appearance-panel scroll" data-panel="appearance" id="appearancePanel" aria-labelledby="appearanceTitle">
           <div class="appearance-content settings-page-content">
             <header class="settings-page-head appearance-page-head">
@@ -1206,6 +1214,7 @@
                   <li><button type="button" data-rail-step="key"><span class="setup-rail-mark" aria-hidden="true"><i class="ico ph ph-check"></i></span><span class="setup-rail-label">API key</span></button></li>
                   <li><button type="button" data-rail-step="connect"><span class="setup-rail-mark" aria-hidden="true"><i class="ico ph ph-check"></i></span><span class="setup-rail-label">Connect</span></button></li>
                   <li><button type="button" data-rail-step="chatgpt"><span class="setup-rail-mark" aria-hidden="true"><i class="ico ph ph-check"></i></span><span class="setup-rail-label">ChatGPT</span></button></li>
+                  <li><button type="button" data-rail-step="marks-agent"><span class="setup-rail-mark" aria-hidden="true"><i class="ico ph ph-check"></i></span><span class="setup-rail-label" id="setupMarksAgentRailLabel">Marks Agent</span></button></li>
                   <li class="setup-rail-ready"><button type="button" data-rail-step="ready"><span class="setup-rail-mark" aria-hidden="true"><i class="ico ph ph-check"></i></span><span class="setup-rail-label">Ready</span></button></li>
                 </ol>
               </nav>
@@ -1397,7 +1406,7 @@
                     <input id="apiKey" class="setup-required is-empty" aria-required="true" type="password" spellcheck="false" placeholder="sk-…" autocomplete="off" />
                     <p class="hint" id="apiKeyState"></p>
                     <div class="step-actions">
-                      <button class="btn btn-solid" id="saveApiKey" type="button">Save</button>
+                      <button class="btn btn-solid" id="saveApiKey" type="button">Store API key</button>
                       <button class="btn" id="removeApiKey" type="button">Remove stored API key</button>
                     </div>
                   </div>
@@ -1487,6 +1496,14 @@
                     </div>
                   </details>
                   <div class="connectors step-wide" id="connectorCards"></div>
+                </div>
+              </li>
+              <li class="step" data-step="marks-agent" hidden>
+                <div class="step-mark"><i class="ico tick ph ph-check" aria-hidden="true"></i></div>
+                <div class="step-body">
+                  <h3 id="setupMarksAgentTitle">Optional: Marks Agent</h3>
+                  <p class="step-lead" id="setupMarksAgentLead">Install and link the optional host agent for this computer.</p>
+                  <div id="setupMarksAgentMount"></div>
                 </div>
               </li>
               <!-- 7: not a task but the proof. It reads back every check above, says plainly when

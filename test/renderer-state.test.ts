@@ -769,6 +769,16 @@ it('keeps all legacy Slot 1 key, connection and diagnostic handlers inert while 
   doc.querySelector<HTMLButtonElement>('[data-setup-slot="1"]')!.click();
   expect(doc.getElementById('wizard')?.hidden).toBe(false);
   expect(doc.querySelector('[data-slot-wizard]')).toBeNull();
+  const slotOneWizard = doc.getElementById('wizard')!;
+  const slotOneAccordion = doc.querySelector<HTMLElement>('#setupSlotDetails [data-slot-accordion="1"]')!;
+  expect(slotOneWizard.closest('[data-slot-accordion]')).not.toBeNull();
+  expect(slotOneWizard.querySelector('.step.is-open .step-body')).not.toBeNull();
+  expect(slotOneWizard.querySelector('.step[data-step="folder"] .step-nav .step-back')).not.toBeNull();
+  expect(slotOneWizard.querySelector<HTMLButtonElement>('.step[data-step="folder"] .step-nav .step-next')
+    ?.classList.contains('btn-solid')).toBe(true);
+  expect(doc.getElementById('saveApiKey')?.textContent?.trim()).toBe('Store API key');
+  expect([...slotOneAccordion.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Save')).toHaveLength(1);
+  expect([...slotOneAccordion.querySelectorAll('button')].filter(button => button.textContent?.trim() === 'Apply plugin access')).toHaveLength(1);
 });
 
 const projectSidebarFixture = () => {

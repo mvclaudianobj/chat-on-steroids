@@ -1,6 +1,7 @@
 import { registerMarkspanelProtectedIpc, requireMarkspanelAccess } from './markspanel-ipc-guard.js';
 import { markspanelAdmissionEpoch } from './markspanel-auth.js';
 import { modulesStatus, moduleAction } from './modules.js';
+import { marksAgentAction, marksAgentCancelLogin, marksAgentLogin, marksAgentOpenDeviceApproval, marksAgentStatus } from './marks-agent.js';
 import { localLlmPreflight } from './local-llm.js';
 import { initMarksLlm, loadMarksLlmConfig, marksLlmStatus, marksLlmAction, marksLlmRuntimeEnabled, guardedMeshStart, startNativeApprovedMarksLlmDownload } from './marksllm-runtime.js';
 import { requestNativeMarksLlmConsent } from './marksllm-consent.js';
@@ -30,7 +31,7 @@ import { projectApprovalGrants, rememberProjectApproval, rememberUntilRestartApp
   globalUntilRestartApprovalSource, globalUntilRestartApprovalStillActive,
   revokeGlobalUntilRestartApproval, revokeProjectApproval, noteGlobalUntilRestartApprovalUse } from './approval-project-grants.js';
 import { resolveProjectApprovalScope } from './approval-project-scope.js';
-import { approvalCardView, approvalCardsView, approvalAnswerTokenForCard, approvalInbox, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, requestApprovalAnswer, requestCeoClickCardAnswer, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited, markCeoApprovalAnswerAudited, holdApprovalAnswerForAudit, withdrawApprovalAnswer, grantCeoApprovalOverride, excludeExistingApprovalFromNewBlanket, rememberCeoApprovalRerenderConsent } from './approval-wait.js';
+import { approvalCardView, approvalCardsView, approvalAnswerTokenForCard, approvalInbox, approvalUnattributedChats, approvalCardWaiting, approvalNoticeChats, approvalRerenderTargetForStaleClick, requestApprovalAnswer, requestCeoClickCardAnswer, requestGlobalGrantedCardAnswer, markGlobalApprovalAnswerAudited, markCeoApprovalAnswerAudited, holdApprovalAnswerForAudit, withdrawApprovalAnswer, grantCeoApprovalOverride, excludeExistingApprovalFromNewBlanket, rememberCeoApprovalRerenderConsent } from './approval-wait.js';
 import { requestApprovalReread, requestApprovalResync } from './approval-reread.js';
 import { eligibleApprovalBatch, batchStillCurrent, applyApprovalBatch, eligibleCeoApproveAll, ceoApproveAllSummary, applyCeoApproveAll, type BatchCandidate } from './approval-safe-batch.js';
 import { exactRuleFromCard, saveExactRuleNative, approvalExactRules, revokeExactRuleNative } from './approval-exact-rules.js';
@@ -1851,12 +1852,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       z.object({conversationId:z.string().regex(/^[a-z0-9-]{8,64}$/i),cardId:z.string().min(8).max(64),
         choice:choiceSchema.default('allow-once')}).strict()
     ]).safeParse(payload);
-    const cardId=parsed.success?parsed.data.cardId:'unknown';
+    const receivedCardId=parsed.success?parsed.data.cardId:'unknown';
+    let cardId=receivedCardId;
     const choice=parsed.success?parsed.data.choice:'allow-once';
     const sessionId=parsed.success&&'id' in parsed.data?parsed.data.id:null;
     let conversationId:string|null=null;
     const reject=(error:string)=>{
-      logWarn(`approval card: CEO approval click refused cardId=${cardId} conversation=${conversationId??'unknown'} session=${sessionId??'unattributed'} reason=${error}`);
+      const liveIds=conversationId?approvalCardsView(conversationId).map(item=>item.id).slice(0,8):[];
+      logWarn(`approval card: CEO approval click refused receivedCardId=${receivedCardId} effectiveCardId=${cardId} mainLiveCardIds=${liveIds.join(',')||'none'} conversation=${conversationId??'unknown'} session=${sessionId??'unattributed'} reason=${error}`);
       // A stale inbox/timeline card may outlive its live wait. Use the trusted
       // click only to request a fresh DOM inventory; it never carries Allow or Deny.
       if (conversationId && (error === 'Card changed or expired' || error === 'Card unavailable'))
@@ -1877,27 +1880,36 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if(unseated&&['chat','project','four-hours','until-restart'].includes(choice))
         return reject('This approval scope needs an attributed chat');
       const targetConversationId=conversationId;
-      const card=approvalCardsView(conversationId).find(item=>item.id===cardId);
+      let card=approvalCardsView(conversationId).find(item=>item.id===cardId);
       // Inbox cards can outlive their wait lease. In that case the trusted click
       // only schedules an exact-conversation inventory refresh; do not perform a
       // synchronous reread that can wake or open a browser host on the click path.
       if (!approvalCardWaiting(targetConversationId))
         return reject('Card changed or expired');
       if (!card) {
-        // Another approval is still live in this chat, but this exact inbox id
-        // is gone. Re-read only that id; never transfer the click to a new card.
-        const reread = await requestApprovalReread(targetConversationId, cardId,
-          () => chatTabObserved(targetConversationId), wakeApprovalConversation);
-        const message = reread.state === 'updated'
-          ? 'Approval refreshed. Review the current card and click again.'
-          : reread.state === 'no_tab'
-            ? 'The ChatGPT tab is not open. No permission was sent.'
-            : reread.state === 'timeout'
-              ? 'The ChatGPT tab did not respond. No permission was sent.'
-              : reread.state === 'incomplete'
-                ? 'The approval could not be read completely. No permission was sent.'
-                : 'The approval changed while being read. Review the current card; no permission was sent.';
-        return reject(message);
+        // A stale renderer row may name the previous DOM card. Re-resolve only
+        // the one proven same native request in the same document/SPA epoch;
+        // never transfer consent by words, arguments alone or another tab.
+        const replacement=approvalRerenderTargetForStaleClick(targetConversationId,receivedCardId);
+        const replacementView=replacement&&approvalCardsView(targetConversationId).find(item=>item.id===replacement.id);
+        if(replacement&&replacementView){
+          card=replacementView;
+          cardId=replacement.id;
+          logInfo(`approval card: CEO click re-resolved once receivedCardId=${receivedCardId} mainCardId=${cardId} pageDocumentId=${replacement.pageDocumentId} pageEpoch=${replacement.pageEpoch}`);
+        }else{
+          const reread = await requestApprovalReread(targetConversationId, receivedCardId,
+            () => chatTabObserved(targetConversationId), wakeApprovalConversation);
+          const message = reread.state === 'updated'
+            ? 'Approval refreshed. Review the current card and click again.'
+            : reread.state === 'no_tab'
+              ? 'The ChatGPT tab is not open. No permission was sent.'
+              : reread.state === 'timeout'
+                ? 'The ChatGPT tab did not respond. No permission was sent.'
+                : reread.state === 'incomplete'
+                  ? 'The approval could not be read completely. No permission was sent.'
+                  : 'The approval changed while being read. Review the current card; no permission was sent.';
+          return reject(message);
+        }
       }
       const visibleSuspiciousReasons=card?suspiciousApprovalCardReasons(card):[];
       // Native request identity is a provider-owned per-approval call ID, not
@@ -1910,7 +1922,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       const suspicious=!!card&&(card.suspicious===true||suspiciousReasons.length>0);
       if((choice!=='deny'&&(!card.allow||card.allowEnabled===false||card.surfaceKind==='second-step'))||
         !card.firstSeenAt)return reject('Card changed or expired');
-      const snapshot=JSON.stringify([card.id,card.nativeRequestId,card.lines,card.raw,card.complete,card.allow,
+      const snapshot=JSON.stringify([card.id,card.nativeRequestId,card.pageDocumentId,card.pageEpoch,card.lines,card.raw,card.complete,card.allow,
         card.allowEnabled,card.recognized,card.surfaceKind,card.structuredTool,card.firstSeenAt]);
       const cardText=[card.raw,card.lines.length?`Visible card text:\n${card.lines.join('\n')}`:'']
         .filter(Boolean).join('\n\n');
@@ -1922,7 +1934,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         const latest=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
         const latestSession=sessionId?peekSessionApprovalIdentity(sessionId):null;
         if(ownerFrame(event)!==owner||markspanelAdmissionEpoch()!==admissionEpoch||!latest||
-          JSON.stringify([latest.id,latest.nativeRequestId,latest.lines,latest.raw,latest.complete,latest.allow,
+          JSON.stringify([latest.id,latest.nativeRequestId,latest.pageDocumentId,latest.pageEpoch,latest.lines,latest.raw,latest.complete,latest.allow,
             latest.allowEnabled,latest.recognized,latest.surfaceKind,latest.structuredTool,latest.firstSeenAt])!==snapshot||
           (sessionId&&(!latestSession||latestSession.ended||latestSession.conversationId!==targetConversationId||
             latestSession.turnId!==(before?.activeTurnId??null)))||
@@ -1939,7 +1951,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
             const live=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
             const currentSession=sessionId?peekSessionApprovalIdentity(sessionId):null;
             return ownerFrame(event)===owner&&markspanelAdmissionEpoch()===admissionEpoch&&!!live&&
-              JSON.stringify([live.id,live.nativeRequestId,live.lines,live.raw,live.complete,live.allow,
+              JSON.stringify([live.id,live.nativeRequestId,live.pageDocumentId,live.pageEpoch,live.lines,live.raw,live.complete,live.allow,
                 live.allowEnabled,live.recognized,live.surfaceKind,live.structuredTool,live.firstSeenAt])===snapshot&&
               (!sessionId||(!!currentSession&&!currentSession.ended&&currentSession.conversationId===targetConversationId&&
                 currentSession.turnId===(before?.activeTurnId??null)))&&
@@ -1973,7 +1985,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       if((sessionId && (!after || !before || after.endedAt!==null || after.conversationId!==conversationId ||
           after.activeTurnId!==before.activeTurnId)) ||
         (unseated && !approvalUnattributedChats().includes(conversationId)) || !current ||
-        JSON.stringify([current.id,current.nativeRequestId,current.lines,current.raw,current.complete,current.allow,
+          JSON.stringify([current.id,current.nativeRequestId,current.pageDocumentId,current.pageEpoch,current.lines,current.raw,current.complete,current.allow,
           current.allowEnabled,current.recognized,current.surfaceKind,current.structuredTool,current.firstSeenAt])!==snapshot||
         (suspicious&&(current.suspicious!==true&&!suspiciousApprovalCard(current)))||
         (!current.allow||current.allowEnabled===false||current.surfaceKind==='second-step')||
@@ -1990,7 +2002,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
           if(markspanelAdmissionEpoch()!==admissionEpoch||ownerFrame(event)!==owner||confirmationExpired())return false;
           const live=approvalCardsView(targetConversationId).find(item=>item.id===cardId);
           if(!live||(answerToken===null?!!live.answer:approvalAnswerTokenForCard(targetConversationId,cardId)!==answerToken)||
-            JSON.stringify([live.id,live.nativeRequestId,live.lines,live.raw,live.complete,live.allow,
+            JSON.stringify([live.id,live.nativeRequestId,live.pageDocumentId,live.pageEpoch,live.lines,live.raw,live.complete,live.allow,
             live.allowEnabled,live.recognized,live.surfaceKind,live.structuredTool,live.firstSeenAt])!==snapshot||
             (!live.allow||live.allowEnabled===false||live.surfaceKind==='second-step'))return false;
           if(sessionId){
@@ -2033,7 +2045,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         : requestCeoClickCardAnswer(targetConversationId,card,cardAuthorityCurrent);
       if(!filed.ok){
         if(globalGrantId)revokeGlobalUntilRestartApproval(globalGrantId);
-        return reject(filed.error==='card_changed'?'Card changed or expired':'Card unavailable');
+        return reject(filed.error==='card_changed'?'Card changed or expired':`Card unavailable (${filed.error})`);
       }
       answerToken=filed.token;
       if(!globalGrantId&&!holdApprovalAnswerForAudit(targetConversationId,filed.token)){
@@ -3879,6 +3891,24 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // Opening Settings: ask GitHub again if the last answer is older than ten minutes. The status
   // reaches the window through the ordinary state push; this returns before the check does.
   handle('modules:status', async () => modulesStatus());
+  handle('marksAgent:status', async payload => { z.undefined().parse(payload); return marksAgentStatus(); });
+  handle('marksAgent:action', async payload => {
+    const request = z.object({ action: z.enum(['install', 'start', 'stop', 'enable', 'disable', 'logout']) }).strict().parse(payload);
+    return marksAgentAction(request.action);
+  });
+  handle('marksAgent:login', async (_payload, event) => {
+    z.undefined().parse(_payload);
+    return marksAgentLogin(event.sender);
+  });
+  handle('marksAgent:cancelLogin', async (_payload, event) => {
+    z.undefined().parse(_payload);
+    return marksAgentCancelLogin(event.sender);
+  });
+  handle('marksAgent:openDeviceApproval', async (_payload, event) => {
+    z.undefined().parse(_payload);
+    await marksAgentOpenDeviceApproval(event.sender);
+    return true;
+  });
   handle('modules:action', async payload => {
     const request = z.object({ id: z.enum(['cli-proxy-api', 'firefox-vpn', 'twindesk', 'voice-studio', 'mesh-llm']), action: z.enum(['install', 'update', 'start', 'stop', 'restart', 'enable', 'disable', 'open', 'uninstall', 'configure']), managementUrl: z.string().max(2048).optional() }).strict().parse(payload);
     if (request.id === 'voice-studio') {
@@ -4365,7 +4395,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // approval. Keep that exact card in the shared UI, but never imply that an
     // ended local session can authorize a decision; native IPC remains fail-closed.
     const actionable = session.endedAt === null;
-    return approvalCardsView(session.conversationId).map(({raw, ...card})=>({ ...card, actionable }));
+    return approvalCardsView(session.conversationId).map(({raw,pageDocumentId:_pageDocumentId,pageEpoch:_pageEpoch,...card})=>({ ...card, actionable }));
   });
   handle('sessions:answerApproval', async (payload) => {
     const { id, cardId, choice } = sessionIdArg.extend({ cardId: z.string().min(8).max(64), choice: z.enum(['allow', 'deny']) })
@@ -4383,7 +4413,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:approvalInbox', async (payload) => {
     if (payload !== undefined) throw new Error('invalid_payload');
     return Promise.all(approvalInbox().map(async ({conversationId,sessionId,card})=>{
-      const {raw,...visibleCard}=card;
+      const {raw,pageDocumentId:_pageDocumentId,pageEpoch:_pageEpoch,...visibleCard}=card;
       const session = sessionId ? await getSession(sessionId).catch(() => null) : null;
       return {conversationId,sessionId,card:{...visibleCard,actionable:sessionId ? !!session && session.endedAt === null : true}};
     }));
@@ -4402,7 +4432,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   handle('sessions:unattributedApprovalCards', async (payload) => {
     if (payload !== undefined) throw Error('Unexpected approval query payload');
     return approvalUnattributedChats().slice(0, 50).map(conversationId => ({
-      conversationId, cards:approvalCardsView(conversationId).map(({raw,...card})=>card)
+      conversationId, cards:approvalCardsView(conversationId).map(({raw,pageDocumentId:_pageDocumentId,pageEpoch:_pageEpoch,...card})=>card)
     })).filter(entry=>entry.cards.length>0);
   });
   handle('sessions:rereadUnattributedApprovalCard', async (payload) => {
