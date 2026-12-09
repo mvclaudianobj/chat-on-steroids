@@ -113,7 +113,10 @@ declare global {
 }
 
 const api = window.api;
-const scheduled = initScheduled({ list: () => api.listSchedules(), pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused), runNow: sessionId => api.runScheduleNow(sessionId), delete: sessionId => api.deleteSchedule(sessionId), openChat: sessionId => { showTab('chat'); openScheduledChat(sessionId); } });
+const scheduled = initScheduled({ list: () => api.listSchedules(), pause: (sessionId, paused) => api.pauseSchedule(sessionId, paused), runNow: sessionId => api.runScheduleNow(sessionId), delete: sessionId => api.deleteSchedule(sessionId), openChat: sessionId => { showTab('chat'); void openScheduledChat(sessionId); } });
+api.onSessionChanged(() => {
+  if (document.querySelector('.panel[data-panel="scheduled"]')?.classList.contains('is-active')) void scheduled.refresh();
+});
 installNotificationCenter(api);
 
 let aboutText = '';

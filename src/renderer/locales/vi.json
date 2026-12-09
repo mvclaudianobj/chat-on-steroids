@@ -7301,5 +7301,20 @@
   "MarksAI model": "Mô hình MarksAI",
   "Choose a default CLIProxy model in Settings > Models first.": "Hãy chọn mô hình CLIProxy mặc định trong Cài đặt > Mô hình trước.",
   "MarksAI Portal is not available (HTTP {0}).": "Cổng MarksAI hiện không khả dụng (HTTP {0}).",
-  "MarksAI Portal host configuration is invalid.": "Cấu hình máy chủ của Cổng MarksAI không hợp lệ."
+  "MarksAI Portal host configuration is invalid.": "Cấu hình máy chủ của Cổng MarksAI không hợp lệ.",
+  "Copy link address": "Sao chép địa chỉ liên kết",
+  "Copy image": "Sao chép hình ảnh",
+  "Conversation at its maximum length": "Cuộc trò chuyện đã đạt độ dài tối đa",
+  "ChatGPT says this conversation reached its maximum length and accepts no more messages.": "ChatGPT cho biết cuộc trò chuyện này đã đạt độ dài tối đa và không nhận thêm tin nhắn.",
+  "Rename open chats in ChatGPT": "Đổi tên các cuộc trò chuyện đang mở trong ChatGPT",
+  "When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.": "Khi đổi tên cuộc trò chuyện ở đây, hãy đổi tên cả trong thẻ ChatGPT đang mở nếu tiêu đề trước đó vẫn trùng khớp. Chỉ áp dụng cho cuộc trò chuyện cá nhân.",
+  "A steadier Compact & Resume, sends that no longer block the chat, a right-click menu in the built-in browser, and renames that reach ChatGPT.": "Compact & Resume ổn định hơn, việc gửi không còn chặn cuộc trò chuyện, menu chuột phải trong trình duyệt tích hợp và việc đổi tên đến được ChatGPT.",
+  "A steadier Compact & Resume": "Compact & Resume ổn định hơn",
+  "A restored handoff and a repeated journal entry no longer stall it.": "Bản bàn giao được khôi phục và một mục nhật ký lặp lại không còn làm nó kẹt nữa.",
+  "Sends no longer block the chat": "Việc gửi không còn chặn cuộc trò chuyện",
+  "A message whose delivery was never confirmed no longer stops every later message.": "Một tin nhắn chưa bao giờ được xác nhận là đã giao không còn chặn mọi tin nhắn sau đó.",
+  "Right-click in the built-in browser": "Nhấp chuột phải trong trình duyệt tích hợp",
+  "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "Các trang trong trình duyệt tích hợp giờ có menu để cắt, sao chép, dán, chọn và sao chép liên kết, hình ảnh.",
+  "Renames reach ChatGPT": "Đổi tên đến được ChatGPT",
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Một tùy chọn đổi tên cuộc trò chuyện đang mở trong ChatGPT khi tên được đổi ở đây."
 }

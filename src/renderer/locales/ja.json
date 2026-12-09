@@ -7301,5 +7301,20 @@
   "MarksAI model": "MarksAI モデル",
   "Choose a default CLIProxy model in Settings > Models first.": "先に設定 > モデルで CLIProxy の既定モデルを選択してください。",
   "MarksAI Portal is not available (HTTP {0}).": "MarksAI ポータルは利用できません（HTTP {0}）。",
-  "MarksAI Portal host configuration is invalid.": "MarksAI ポータルのホスト設定が無効です。"
+  "MarksAI Portal host configuration is invalid.": "MarksAI ポータルのホスト設定が無効です。",
+  "Copy link address": "リンクのアドレスをコピー",
+  "Copy image": "画像をコピー",
+  "Conversation at its maximum length": "会話が最大の長さに達しました",
+  "ChatGPT says this conversation reached its maximum length and accepts no more messages.": "ChatGPT によると、この会話は最大の長さに達しており、これ以上メッセージを受け付けません。",
+  "Rename open chats in ChatGPT": "ChatGPTで開いているチャットの名前を変更",
+  "When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.": "ここでチャットの名前を変更したとき、以前のタイトルが一致していれば、開いているChatGPTのタブでも名前を変更します。個人用チャットにのみ適用されます。",
+  "A steadier Compact & Resume, sends that no longer block the chat, a right-click menu in the built-in browser, and renames that reach ChatGPT.": "より安定した「圧縮して再開」、チャットをブロックしなくなった送信、内蔵ブラウザーの右クリックメニュー、ChatGPT にも届く名前変更。",
+  "A steadier Compact & Resume": "より安定した「圧縮して再開」",
+  "A restored handoff and a repeated journal entry no longer stall it.": "復元された引き継ぎや繰り返されたジャーナルの記録で止まらなくなりました。",
+  "Sends no longer block the chat": "送信がチャットをブロックしなくなりました",
+  "A message whose delivery was never confirmed no longer stops every later message.": "配信が確認できなかったメッセージが、以降のすべてのメッセージを止めることはなくなりました。",
+  "Right-click in the built-in browser": "内蔵ブラウザーで右クリック",
+  "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "内蔵ブラウザーのページで、切り取り・コピー・貼り付け・選択、リンクや画像のコピーができるメニューが使えます。",
+  "Renames reach ChatGPT": "名前変更が ChatGPT にも届く",
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "オプションの設定で、ここで名前を変更すると開いている ChatGPT のチャットも変更されます。"
 }

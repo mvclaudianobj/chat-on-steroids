@@ -7565,5 +7565,20 @@
   "MarksAI model": "Модель MarksAI",
   "Choose a default CLIProxy model in Settings > Models first.": "Сначала выберите модель CLIProxy по умолчанию в разделе Настройки > Модели.",
   "MarksAI Portal is not available (HTTP {0}).": "Портал MarksAI недоступен (HTTP {0}).",
-  "MarksAI Portal host configuration is invalid.": "Настройка хоста портала MarksAI недействительна."
+  "MarksAI Portal host configuration is invalid.": "Настройка хоста портала MarksAI недействительна.",
+  "Copy link address": "Копировать адрес ссылки",
+  "Copy image": "Копировать изображение",
+  "Conversation at its maximum length": "Беседа достигла максимальной длины",
+  "ChatGPT says this conversation reached its maximum length and accepts no more messages.": "ChatGPT сообщает, что эта беседа достигла максимальной длины и больше не принимает сообщения.",
+  "Rename open chats in ChatGPT": "Переименовывать открытые чаты в ChatGPT",
+  "When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.": "При переименовании чата здесь меняйте его название и в открытой вкладке ChatGPT, если прежнее название по-прежнему совпадает. Применяется только к личным чатам.",
+  "A steadier Compact & Resume, sends that no longer block the chat, a right-click menu in the built-in browser, and renames that reach ChatGPT.": "Более стабильное Сжать и продолжить, отправка, которая больше не блокирует чат, контекстное меню во встроенном браузере и переименования, доходящие до ChatGPT.",
+  "A steadier Compact & Resume": "Стабильнее Сжать и продолжить",
+  "A restored handoff and a repeated journal entry no longer stall it.": "Восстановленная передача и повторная запись журнала больше не вешают его.",
+  "Sends no longer block the chat": "Отправка больше не блокирует чат",
+  "A message whose delivery was never confirmed no longer stops every later message.": "Сообщение, доставка которого так и не подтвердилась, больше не останавливает все следующие.",
+  "Right-click in the built-in browser": "Правый клик во встроенном браузере",
+  "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "Страницы встроенного браузера теперь имеют меню: вырезать, копировать, вставить, выделить, а также копировать ссылки и изображения.",
+  "Renames reach ChatGPT": "Переименование доходит до ChatGPT",
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Необязательная настройка переименовывает открытый чат в ChatGPT, когда его переименовывают здесь."
 }

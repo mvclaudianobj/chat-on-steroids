@@ -131,10 +131,14 @@ import {
   goalArmedFor,
   GOAL_HOLD_TOOLS,
   goalObjectiveFor,
+  goalObjectiveSavePending,
   goalPendingReplyFor,
   goalReplySourceTurn,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
+  beginNamedGoalSave,
+  namedGoalSaveCurrent,
+  commitNamedGoalSave,
   goalViewFor, goalOutcomeFor,
   pendingGoalReplies,
   recordGoalPickupAttemptNow,
@@ -3260,6 +3264,7 @@ export type SessionControlsView = {
   loopAfterTurn?: boolean;
   proLoopDelivery?: boolean;
   objective: string;
+  objectiveSavePending?: boolean;
   activeTurnId: string | null;
   /**
    * A turn this chat's page still holds open although the app no longer counts it as work (its
@@ -3358,7 +3363,6 @@ export function sessionActiveTurnFor(session: SessionSummary): string | null {
 
 export async function sessionControlsFor(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
-  const control = goalSwitchFor(id);
   const blocked = goalBlockReason(id);
   const session = await getSession(sessionId);
   if (session?.conversationId !== id) throw new Error('conversation_changed');
@@ -3372,6 +3376,11 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
   const userRequests = await userRequestViews(sessionId);
   const finishWaiting = await sessionFinishWaiting(sessionId, activeTurnId, id);
   const recovery = await sessionRecoveryCountdowns(sessionId, id);
+  const lastSummary = await stuckSummaryOffer(sessionId, session);
+  // Read the switch after async work so a named Goal/Loop save cannot yield a stale mode in
+  // a controls snapshot while its durable commit lands (#2347).
+  const control = goalSwitchFor(id);
+  const objectiveSavePending = goalObjectiveSavePending(id);
   return { sessionId, plan, userRequests, conversationId: id, activeTurnId, heldTurnId, finishHeld,
     recovery,
     queueAtFinish: !blocked && inputPolicy.queueAtFinish, canInject: !blocked && inputPolicy.canInject,
@@ -3383,11 +3392,12 @@ export async function sessionControlsFor(sessionId: string): Promise<SessionCont
       : await goalWaitFor(id, sessionId, Date.now(), session.browserRecoveryDismissedAt !== undefined),
     stopPending: commands.some(c => c.spec.type === 'stop' && c.spec.sessionId === sessionId && c.spec.turnId === activeTurnId),
     objective: goalObjectiveFor(id),
+    objectiveSavePending,
     loopAfterTurn: control.afterTurn,
     proLoopDelivery: control.enabled && getConfig().ui.finishTool === true && session.selectedModel?.conversationId === id &&
       supportsFinishAutomation(control.mode, session.selectedModel.model, session.selectedModel.reasoningEffort),
     automation: goalArmedFor(id) && !blocked ? control.enabled ? control.mode : 'goal' : 'off',
-    blocked, job: resumeJobFor(sessionId), lastSummary: await stuckSummaryOffer(sessionId, session),
+    blocked, job: resumeJobFor(sessionId), lastSummary,
     rescuePending: await resumeNewChatRescueInfo(sessionId), pageless: pagelessChats.has(id) };
 }
 
@@ -3829,15 +3839,17 @@ async function pendingStopCommands(): Promise<Array<{ id: string; conversationId
   return pending;
 }
 /** Switch activation cannot spend a live generation or silence-recovery window. */
-function activateConversationGoalReply(id: string, active: boolean): Promise<boolean> {
+function activateConversationGoalReply(id: string, active: boolean, stagedToken?: string, owns = () => true): Promise<boolean> {
+  if (!owns()) { logInfo(`goal: ${id} switch receipt superseded`); return Promise.resolve(false); }
   const grant = activeUntil.get(id);
   const idle = (silenceSourceTurnId?: string) => {
+    if (stagedToken && observationWritesInFlight) throw new Error('observation write in flight');
     const live = liveConversations().find(row => row.conversationId === id);
-    return activeUntil.get(id) === grant && runningToolCalls(id) === 0 &&
+    return owns() && activeUntil.get(id) === grant && runningToolCalls(id) === 0 &&
       (!chatIsWorking(id) || (!!silenceSourceTurnId && live?.activeTurnId === silenceSourceTurnId)) &&
       observationWritesInFlight === 0 && (!grant || grant.until <= Date.now());
   };
-  return setGoalReplyActiveNow(id, active, idle);
+  return setGoalReplyActiveNow(id, active, idle, stagedToken);
 }
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
@@ -3848,22 +3860,37 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
   if (text.trim() && isChatBlocked(id)) throw new Error('chat_blocked');
   let chatSwitch: { enabled: boolean; mode: 'goal' | 'loop' } | null = null;
+  let staged: string | undefined;
+  const on = text.trim().length > 0;
+  const durable = async <T>(part: 'switch' | 'objective' | 'ticket', write: Promise<T>): Promise<T> => {
+    try { return await write; } catch (error) {
+      if (!named && part === 'objective') throw error;
+      logWarn(`goal: ${id} ${part} was not accepted: ${(error as Error).message}`);
+      throw new Error(`goal_${part}_not_durable`);
+    }
+  };
   if (named) {
     const held = goalSwitchFor(id);
-    const on = text.trim().length > 0;
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`); }
-    catch { throw new Error('goal_switch_not_durable'); }
+    staged = await durable('switch', beginNamedGoalSave(id, which));
   }
-  await assertCurrent();
-  const objective = await setGoalObjectiveNow(id, text);
-  await assertCurrent();
-  try {
-    await activateConversationGoalReply(id,
-      goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
+  const owns = async () => {
+    await assertCurrent();
+    return !staged || (!await conversationWasSuperseded(id) && namedGoalSaveCurrent(id, staged) && !goalWorkerChat(id) && !(on && isChatBlocked(id)));
+  };
+  const assertSaveCurrent = async () => { if (!await owns()) throw new Error('conversation_changed'); };
+  await assertSaveCurrent();
+  const objective = await durable('objective', setGoalObjectiveNow(id, text, staged));
+  await assertSaveCurrent();
+  await durable('ticket', (async () => {
+    const active = (staged ? on && !goalFencedChat(id) : goalActiveFor(id)) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id));
+    await assertSaveCurrent();
+    await activateConversationGoalReply(id, active, staged, () => namedGoalSaveCurrent(id, staged!));
     forgetGoalWatch(id);
-  } catch { throw new Error('goal_ticket_not_durable'); }
+  })());
+  await assertSaveCurrent();
+  if (staged) chatSwitch = await durable('switch', commitNamedGoalSave(id, staged, on, from));
   notifyBrowserActivity(id);
   changed();
   return { objective, ...(chatSwitch ? { enabled: chatSwitch.enabled, own: true, mode: chatSwitch.mode } : {}) };
@@ -3953,17 +3980,19 @@ export async function setSessionAutomation(sessionId: string, automation: Sessio
   const mode = automation === 'off' ? goalSwitchFor(id).mode : automation;
   const wasOn = goalSwitchFor(id).enabled;
   // The existing reply setter retires drafts and durably closes the pickup for Off.
-  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from);
-  if (!loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
+  let owns = () => false;
+  const held = await setGoalSwitchNow(id, mode, automation !== 'off', afterTurn, from, check => { owns = check; });
+  if (owns() && !loopAfterTurnFor(id) && goalPendingReplyFor(id)?.silencePro) await revokeSilenceLoop(id);
   const keyPresent = held.enabled && await goalKeyPresent(mode);
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
   const live = goalSwitchFor(id);
   await activateConversationGoalReply(id, held.enabled && live.enabled && live.mode === held.mode && !goalBlockReason(id)
-    && getConfig().sessions.record && keyPresent);
+    && getConfig().sessions.record && keyPresent, undefined, owns);
+  if (!owns()) return sessionControlsFor(sessionId);
   forgetGoalWatch(id);
   notifyBrowserActivity(id);
   changed();
-  for (const listener of automationListeners) { try { listener(sessionId, automation !== 'off', from); } catch { /* a listener never fails a switch */ } }
+  for (const listener of automationListeners) { try { listener(sessionId, held.enabled && goalSwitchFor(id).enabled, from); } catch { /* a listener never fails a switch */ } }
   if (automation === 'off' && wasOn) void releaseTabsOfEndedRun(sessionId, `Goal or Loop was turned off${from ? ` by ${from}` : ''}`);
   return sessionControlsFor(sessionId);
 }
@@ -5885,11 +5914,43 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       // may still carry the exact bootstrap. Prove it against the continuation's saved
       // handoff and dispatched send BEFORE recorder admission could invent B's owner.
       const localEvidence = uniqueLocalResumeEvidence(observations);
-      if (localEvidence.ambiguous.length) {
+      const unresolvedAmbiguity = new Set(localEvidence.ambiguous);
+      // The journal may contain both the exact checkpointed message and its root-level
+      // alias after a lost response. Accept that pair only when the committed WAL already
+      // pins the destination and canonical message ID; unrelated duplicate prompts remain
+      // ambiguous and cannot choose an owner.
+      for (const token of localEvidence.ambiguous) {
+        const entry = continuationByToken(token);
+        const checkpoint = entry?.destinationSend;
+        if (!entry || entry.to !== id || (entry.state !== 'committing' && entry.state !== 'committed') ||
+            checkpoint?.state !== 'sent' || checkpoint.conversationId !== id || !checkpoint.messageId) continue;
+        // Once the WAL has committed one exact destination row, later journal batches may
+        // legitimately contain separate edited/short messages that still carry its marker.
+        // They cannot change ownership; if the pinned row is absent, leave those rows to the
+        // recorder instead of treating them as competing bootstrap proofs.
+        if (!observations.some(item => item.kind === 'user_message' && item.messageId === checkpoint.messageId)) {
+          unresolvedAmbiguity.delete(token);
+          continue;
+        }
+        const matching = observations.filter(item => item.kind === 'user_message' && item.messageId && item.text &&
+          continuationMarkerOf(item.text)?.token === token);
+        const canonical = matching.find(item => item.messageId === checkpoint.messageId);
+        const aliases = matching.filter(item => item.messageId !== checkpoint.messageId && item.parentId === 'root' &&
+          item.parentExact !== true && item.authoredNow !== true && !item.attachments?.length && item.text === canonical?.text);
+        if (!canonical || aliases.length !== 1) continue;
+        unresolvedAmbiguity.delete(token);
+        for (const alias of aliases) localEvidence.candidates.push({ token, messageId: alias.messageId!, text: alias.text! });
+      }
+      if (unresolvedAmbiguity.size) {
         logWarn('bridge: multiple distinct destination proofs in one local journal batch; refusing to guess');
         return json(res, 503, { error: 'resume_journal_ambiguous', retryable: true }, origin);
       }
+      let recoveredToken: string | null = null;
       for (const evidence of localEvidence.candidates) {
+        if (recoveredToken && evidence.token !== recoveredToken) {
+          logInfo('bridge: journal resume recovery skipped — a different Resume token already recovered in this batch');
+          continue;
+        }
         const known = continuationByToken(evidence.token);
         if (known?.state === 'claimed' && known.destinationSend.state === 'dispatched-unresolved') {
           const sourceBrowser = await readResumeSourceBrowser(evidence.token);
@@ -5900,7 +5961,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
             return json(res, 503, { error: 'resume_source_browser_unproven', retryable: true }, origin);
           }
         }
-        const outcome = await recoverContinuationFromRecordedBootstrap(id, evidence.messageId, evidence.text);
+        const observation = observations.find(item => item.kind === 'user_message' && item.messageId === evidence.messageId && item.text === evidence.text);
+        const canAliasRoot = observation?.parentId === 'root' && observation.parentExact !== true &&
+          observation.authoredNow !== true && !observation.attachments?.length;
+        const outcome = await recoverContinuationFromRecordedBootstrap(id, evidence.messageId, evidence.text, canAliasRoot);
         if (!outcome) continue; // An unverified marker must never select a session.
         if (outcome.status === 'retryable' || outcome.status === 'rejected') {
           // Do not ACK an observation with a proven continuation whose owner is still
@@ -5908,12 +5972,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
           logWarn(`bridge: journal resume recovery for ${id} is ${outcome.status} — ${outcome.reason}`);
           return json(res, 503, { error: 'resume_recovery_pending', retryable: true }, origin);
         }
+        if (outcome.canonicalMessageId && observation) observation.messageId = outcome.canonicalMessageId;
         const entry = continuationByToken(evidence.token);
+        recoveredToken = evidence.token;
         const resume = commands.find(command => command.spec.type === 'resume' && command.spec.token === evidence.token);
-        if (resume) retire(resume, 'the recorded replacement message committed the continuation');
+        if (resume) await finalizeCommittedResumeCommand(resume, outcome.conversationId);
         if (outcome.status === 'committed' && entry) armResumedChat(entry.sessionId, outcome.conversationId, entry.from);
         noticeMarkedReplacement(id, evidence.token, 'committed from the durable journal');
-        break;
       }
       const agent = agentForOwnedConversation(id);
       // The command acknowledgement normally supplies this origin before the worker's first
@@ -7466,7 +7531,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       const command = commands.find(
         (candidate) => candidate.spec.type === 'resume' && candidate.spec.token === checkpointToken
       );
-      if (command) retire(command, 'the marked replacement message committed the continuation');
+      if (command) await finalizeCommittedResumeCommand(command, result.conversationId);
       if (result.status === 'committed') armResumedChat(entry.sessionId, result.conversationId, entry.from);
       noticeMarkedReplacement(id, checkpointToken, 'committed');
       return json(
@@ -10186,6 +10251,17 @@ function specKey(spec: CommandSpec): string {
   return `resume:${spec.sessionId}`;
 }
 
+function isCommittedResume(spec: CommandSpec): boolean {
+  return spec.type === 'resume' && continuationByToken(spec.token)?.state === 'committed';
+}
+
+/** A committed Resume only owes a receipt; a new handoff must not reuse that command ID. */
+function commandQueueKey(spec: CommandSpec): string {
+  return spec.type === 'resume' && isCommittedResume(spec)
+    ? `committed-resume:${spec.sessionId}:${spec.token}`
+    : specKey(spec);
+}
+
 const commandPhase = (command: Command): CommandPhase => (command.claimedAt === null ? 'queued' : 'leased');
 
 function durableCommand(command: Command): DurableCommandRecord {
@@ -10643,9 +10719,25 @@ async function finalizeCommand(command: Command, receipt: CommandReceipt): Promi
   });
 }
 
+/** A proven Resume can reach its commit checkpoint before the browser's ACK. */
+async function finalizeCommittedResumeCommand(command: Command, conversationId: string): Promise<void> {
+  const receipt: CommandReceipt = {
+    id: command.id,
+    client: command.owner,
+    conversationId,
+    outcome: 'committed',
+    committed: true,
+    error: null,
+    completedAt: Date.now()
+  };
+  // If this write fails, keep the command so the journal or browser ACK can retry it.
+  if (await finalizeCommand(command, receipt)) logInfo(`bridge: ${specKey(command.spec)} completed with ${receipt.outcome}`);
+  scheduleDeliver();
+}
+
 function queue(spec: CommandSpec): Command {
-  const key = specKey(spec);
-  const existing = commands.find((command) => specKey(command.spec) === key);
+  const key = commandQueueKey(spec);
+  const existing = commands.find((command) => commandQueueKey(command.spec) === key);
   if (existing) {
     // The same bootstrap arriving twice — a restart re-requesting a worker whose chat was
     // never bound, or the user pressing Compact & Resume again — is one job, not two tabs.
@@ -11059,7 +11151,9 @@ export function cancelResume(sessionId: string): boolean {
   if (unresolvedDestinationForSession(sessionId)) return false;
   const token = sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
-  const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId);
+  const targetToken = entry?.token ?? token;
+  const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId &&
+    (!targetToken || command.spec.token === targetToken));
   const project = queued ? commandProject(queued) : null;
   const aborted = entry ? abortContinuation(entry.token, 'cancelled') : false;
   const afterAbort = entry ? continuationByToken(entry.token) : null;
@@ -11111,8 +11205,9 @@ export async function cancelResumeNow(
   if (expected && (current?.token !== expected.token || current.from !== expected.from)) return false;
   const token = expected?.token ?? sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
+  const targetToken = entry?.token ?? token;
   const queued = commands.find((command) => command.spec.type === 'resume' &&
-    command.spec.sessionId === sessionId && (!expected || command.spec.token === expected.token)) ?? null;
+    command.spec.sessionId === sessionId && (!targetToken || command.spec.token === targetToken)) ?? null;
   const queuedProject = queued ? commandProject(queued) : null;
 
   if (expected && (!entry || entry.sessionId !== sessionId || entry.from !== expected.from)) return false;
@@ -11146,21 +11241,28 @@ export async function cancelResumeNow(
   if (expected && !aborted) return false;
   if (!entry && !queued) return false;
 
-  if (queued) {
+  const removed = queued ? await writeCommandTransition(queued, async () => {
+    // The command may have been replaced while the continuation abort or another ledger
+    // write was pending. Remove only this exact aborted incarnation before awaiting disk so
+    // a newer handoff gets its own command ID instead of being overwritten on return.
+    if (!commands.includes(queued) || queued.spec.type !== 'resume' || queued.spec.sessionId !== sessionId ||
+        (expected && queued.spec.token !== expected.token)) return false;
     if (queued.timer) clearTimeout(queued.timer);
     queued.timer = null;
+    commands = commands.filter((command) => command !== queued);
     try {
-      await writeDurableNow(COMMANDS_STATE, commandSnapshot({ removeCommandId: queued.id }));
+      await writeDurableNow(COMMANDS_STATE, commandSnapshot());
     } catch (err) {
-      // The semantic abort already landed. Keeping the failed removal generation queued for
-      // durable.ts retry is safe, and the in-memory transport must still disappear immediately.
+      // The semantic abort already landed; durable.ts retries the current, retired snapshot.
+      persistCommands();
       logWarn(`bridge: resume ${sessionId} was aborted but its command retirement will retry — ${err instanceof Error ? err.message : String(err)}`);
     }
-    commands = commands.filter((command) => command !== queued);
     if (queuedProject) releaseProjectHomeResumeReservation(queuedProject, queued.id);
     logInfo(`bridge: cancelled the queued fresh chat for ${sessionId}`);
-  }
-  if (!aborted && entry?.state !== 'aborted' && !queued) return false;
+    return true;
+  }) : false;
+  if (removed) scheduleDeliver();
+  if (!aborted && entry?.state !== 'aborted' && !removed) return false;
   if (entry) {
     if (compactionWatch.get(entry.from)?.token === entry.token) compactionWatch.delete(entry.from);
     const repair = repairsInFlight.get(entry.from);
@@ -11293,6 +11395,13 @@ export function queueResume(sessionId: string, token: string): BridgeCommand | n
 /** Source-page browser affinity survives all pre-Send retries in this process. */
 const resumeSourceBrowserByToken = new Map<string, string>();
 function queueResumeCommand(sessionId: string, token: string, sourceBrowserId: string | null = null, targetSlot?: ChatSlot): Command | null {
+  const state = continuationByToken(token)?.state;
+  if (state === 'committed' || state === 'aborted') {
+    // Capture retries may retrieve a saved brief after the send transport is gone,
+    // but must not requeue a continuation that already reached a terminal state.
+    logInfo(`bridge: skipped queueing Resume for ${sessionId} — its continuation is already ${state}`);
+    return null;
+  }
   const continuation = continuationByToken(token);
   const migration = continuation?.slotMigration;
   const resolvedTarget = targetSlot ?? continuation?.targetSlot ?? undefined;
@@ -17623,6 +17732,7 @@ function nextDeliverable(): Command | null {
     (command.slotRetryAt ?? 0) <= Date.now() &&
     (command.spec.type === 'worker' ||
       (command.spec.type === 'resume' &&
+        !isCommittedResume(command.spec) &&
         (continuationByToken(command.spec.token)?.openingRetryAt ?? 0) <= Date.now()))) ?? null;
 }
 
@@ -17967,7 +18077,7 @@ function planCommandRestore(
     }
   }
 
-  const retainedKeys = new Set(plannedCommands.map((command) => specKey(command.spec)));
+  const retainedKeys = new Set(plannedCommands.map((command) => commandQueueKey(command.spec)));
   const expiredRevivals: Array<{
     id: string;
     spec: Extract<CommandSpec, { type: 'revive' }>;
@@ -17996,8 +18106,11 @@ function planCommandRestore(
     if (!specRaw || typeof raw.id !== 'string' || raw.id.length === 0 || raw.id.length > 64) continue;
     const spec = restoredCommandSpec(version, specRaw);
     if (!spec) continue;
+    // A committed Resume with no durable lease could not have reached a browser and owes
+    // no ACK. Drop it rather than reviving a stale capture replay after restart.
+    if (version !== 1 && raw.phase !== 'leased' && isCommittedResume(spec)) continue;
     const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : 0;
-    const key = specKey(spec);
+    const key = commandQueueKey(spec);
     // In-memory state survived a settings stop/start and is newer authority than the disk
     // snapshot it produced. A stale old durable row for the same worker must never cancel or
     // replace that newer live transport merely because both have the same friendly key.

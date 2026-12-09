@@ -37,6 +37,15 @@ export const DIR_LINK: 'junction' | 'dir' = process.platform === 'win32' ? 'junc
 
 export const IS_WINDOWS = process.platform === 'win32';
 
+/** Pause an existing async boundary; entry is observable and release is idempotent. */
+export function faultGate(): { entered: Promise<void>; hold(): Promise<void>; release(): void } {
+  let entered!: () => void, release!: () => void;
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  return { entered: reached, hold: () => { entered(); return held; }, release };
+}
+
+
 /**
  * Windows Node stat().mode reflects the DOS read-only bit (typically 0666/0777),
  * not an ACL. Verify the object type there; retain the exact POSIX privacy
@@ -50,15 +59,6 @@ export function expectPrivateMode(stat: Stats, mode: 0o600 | 0o700, platform = p
     expect(stat.mode & 0o777).toBe(mode);
   }
 }
-
-/** Pause an existing async boundary; entry is observable and release is idempotent. */
-export function faultGate(): { entered: Promise<void>; hold(): Promise<void>; release(): void } {
-  let entered!: () => void, release!: () => void;
-  const reached = new Promise<void>(resolve => { entered = resolve; });
-  const held = new Promise<void>(resolve => { release = resolve; });
-  return { entered: reached, hold: () => { entered(); return held; }, release };
-}
-
 
 /**
  * A handoff brief long enough to be one.

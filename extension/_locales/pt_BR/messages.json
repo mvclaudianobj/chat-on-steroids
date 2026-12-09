@@ -321,7 +321,7 @@
     "message": "O editor do ChatGPT não ficou editável antes do envio."
   },
   "content_delivery_existing_draft": {
-    "message": "O ChatGPT já contém um rascunho não enviado. Envie ou limpe esse rascunho no Chrome antes de tentar novamente."
+    "message": "O ChatGPT já contém um rascunho não enviado. Envie ou limpe esse rascunho neste navegador antes de tentar novamente."
   },
   "content_delivery_model_unconfirmed": {
     "message": "Não foi possível confirmar o modelo ou o nível de raciocínio solicitado"

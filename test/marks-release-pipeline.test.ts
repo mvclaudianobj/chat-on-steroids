@@ -68,16 +68,19 @@ it('checks tag releases in CI; signing and publication belong to the local scrip
   expect(read('.github/workflows/release.yml')).toContain('release/ChatMarks-Extension.zip');
   const preflight = publish.jobs.preflight.steps.find((step: any) => step.name === 'Verify version and release notes');
   expect(preflight.run).toContain('node scripts/verify-release-version.mjs');
-  // Complete platform suites run alongside packaging but still gate assembly. No architecture
-  // gets to publish when any OS suite fails, and the slow Intel Mac can package immediately.
-  expect(workflow.jobs.assemble.needs).toContain('contracts');
-  const contractJobs = workflow.jobs.contracts.strategy.matrix.include;
-  expect(contractJobs.map(({ platform, runner }: any) => [platform, runner])).toEqual([
-    ['win32', 'windows-2025'], ['linux', 'ubuntu-24.04']
-  ]);
-  expect(workflow.jobs.contracts.steps.find((step: any) => step.name === 'Verify OS contracts').run).toBe('npm run verify:ci');
-  expect(workflow.jobs.contracts.steps.find((step: any) => step.name === 'Verify OS contracts').env.COS_TEST_RETRY).toContain("matrix.platform == 'win32'");
-  expect(workflow.jobs.package.needs).toBe('plan');
+  // Platform suites run in the sharded verify matrix and gate both packaging and assembly.
+  expect(workflow.jobs.assemble.needs).toContain('verify');
+  expect(workflow.jobs.assemble.needs).not.toContain('contracts');
+  expect(workflow.jobs.verify.needs).toBe('plan');
+  expect(workflow.jobs.verify.strategy.matrix.include).toBe('${{ fromJSON(needs.plan.outputs.verify) }}');
+  expect(workflow.jobs.plan.outputs.verify).toBe('${{ steps.plan.outputs.verify }}');
+  const verifySteps = workflow.jobs.verify.steps;
+  const unitTests = verifySteps.find((step: any) => step.name === 'Unit tests');
+  expect(unitTests.run).toContain('npx vitest run --shard=${{ matrix.shard }}');
+  expect(unitTests.env.COS_TEST_RETRY).toBe('${{ matrix.retry }}');
+  expect(verifySteps.find((step: any) => step.name === 'Tests that need the machine to themselves').run)
+    .toContain('--maxWorkers=1');
+  expect(workflow.jobs.package.needs).toEqual(['plan', 'verify']);
   expect(workflow.jobs.package.steps.some((step: any) => step.run === 'npm run verify:ci')).toBe(false);
   const cache = workflow.jobs.package.steps.find((step: any) => step.name === 'Reuse Electron packaging downloads');
   expect(cache.uses).toMatch(/^actions\/cache@[a-f0-9]{40}$/);

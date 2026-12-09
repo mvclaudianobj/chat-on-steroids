@@ -30,7 +30,7 @@ app.whenReady().then(async () => {
     });
     const state = {config,hasApiKey:false,hasGoalKey:false,resolvedBinary:null,
       status:{state:'disconnected',surfaces:[]},bridge:{running:false,paired:false,present:false},
-      update:{current:params.get('version')||'2.1.58',latest:null,stage:'idle'}};
+      update:{current:params.get('version')||'2.1.59',latest:null,stage:'idle'}};
     const ok=data=>Promise.resolve({ok:true,data});
     window.seenCalls=0; window.openedLinks=[];
     window.api=new Proxy({getState:()=>ok(state),getLog:()=>ok([]),listProjects:()=>ok([]),
@@ -82,7 +82,7 @@ app.whenReady().then(async () => {
           title:document.getElementById('whatsNewTitle').textContent,version:document.getElementById('whatsNewVersion').textContent,
           lead:document.getElementById('whatsNewLead').textContent,focus:document.activeElement.id,ring:document.activeElement.matches(':focus-visible'),
           sideways:list.scrollWidth>list.clientWidth,fits:list.scrollHeight<=list.clientHeight,clipped:[...list.querySelectorAll('b,span')].some(e=>e.scrollWidth>e.clientWidth+1)}})()`);
-      assert.equal(view.items,4,'Four highlights for 2.1.58');
+      assert.equal(view.items,4,'Four highlights for 2.1.59');
       assert.equal(view.title,"What's new");
       assert.equal(view.version,`Version ${appVersion}`);
       assert.match(view.lead,/^Answers recorded again/);

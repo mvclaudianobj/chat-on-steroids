@@ -1362,6 +1362,8 @@ let changedTranscripts: { all: boolean; ids: Set<string> } = { all: false, ids: 
 let detailStamp: { updatedAt: number; events: number } | null = null;
 let toolActivityTimer: number | undefined;
 let sessionsLoadGeneration = 0;
+let sessionsPageLoadPromise: Promise<void> | null = null;
+let scheduledOpenGeneration = 0;
 let detailLoadGeneration = 0;
 let handoffLoadGeneration = 0;
 
@@ -1754,7 +1756,9 @@ function sessionRow(summary: SessionSummary): HTMLElement {
       }
     }
     items.push(
-      { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
+      { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => deps.state()?.config.sessions.renameWebChatTitles
+        ? t('When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.')
+        : t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
       { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
       // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
       { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
@@ -1772,7 +1776,7 @@ function sessionRow(summary: SessionSummary): HTMLElement {
         title: () => t('Branch in new chat'), run: () => void forkChatFromMenu(summary) }
     );
     // #1826: a chat sends its own message at set times; workers are started by their prime, never on a clock.
-    if (summary.origin?.kind !== 'worker') {
+    if (summary.origin?.kind !== 'worker' && !!summary.conversationId) {
       items.push({ action: 'schedule', icon: 'i-clock', label: () => t('Schedule…'), title: () => t('Send a message into this chat at set times'),
         run: () => void scheduleDialog?.open(summary.id, summary.id === selectedId ? $<HTMLTextAreaElement>('chatInput').value : '') });
     }
@@ -1882,7 +1886,7 @@ function sessionRow(summary: SessionSummary): HTMLElement {
  * The chat being named in the sidebar (#1107). Kept outside the row because activity repaints the
  * sidebar many times a second: the field, its text and its caret survive every repaint.
  */
-let renaming: { id: string; original: string; value: string; start: number; end: number } | null = null;
+let renaming: { id: string; original: string; value: string; start: number; end: number; editId?: string } | null = null;
 
 /** Slash commands that act on the open chat; New Chat does not offer them. */
 const CHAT_COMMANDS = new Set(['rename', 'pin', 'status', 'compact', 'copy', 'export', 'share', 'find', 'remember-answer', 'controlar-maquina']);
@@ -2201,6 +2205,11 @@ function openSharePage(sessionId: string): void {
 function startRename(summary: SessionSummary): void {
   const current = summary.title || '';
   renaming = { id: summary.id, original: current, value: current, start: 0, end: current.length };
+  if (summary.conversationId && deps.state()?.config.sessions.renameWebChatTitles) {
+    const editId = crypto.randomUUID();
+    renaming.editId = editId;
+    void api.prepareWebRename(summary.id, editId).catch(() => undefined);
+  }
   removeSessionTooltip();
   paintSessions();
 }
@@ -2253,7 +2262,7 @@ async function finishRename(save: boolean): Promise<void> {
   paintSessions();
   if (!save || value === edit.original.trim()) return;
   // Empty asks for the title the app would show without a name: ChatGPT's own.
-  await run(api.renameSession(edit.id, value || null));
+  await run(edit.editId ? api.renameSession(edit.id, value || null, edit.editId) : api.renameSession(edit.id, value || null));
   await loadSessions('changed');
 }
 
@@ -2450,7 +2459,7 @@ function requestSelectedTabFollow(id: string | null): void {
  * explicit refreshes keep `'reread'`. Pushes are consumed after the list arrives, so the
  * detail read that follows always starts after every write they announced.
  */
-async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
+async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
   const generation = ++sessionsLoadGeneration;
   // The session list is the sidebar's primary content. A slow project catalog must not
   // keep chats hidden after sessions:list has already returned; reconcile projects as a
@@ -2464,7 +2473,15 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     // Repainting here as well doubles project lookup work on a cold load.
     if (sessionsPainted) paintSessions();
   }).catch(error => console.warn('Project catalog refresh unavailable', error));
-  const list = await run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
+  const listRequest = run(api.listSessions({ limit: SESSION_PAGE_SIZE }));
+  if (!sessionsPageLoadPromise) {
+    let tracked: Promise<void>;
+    tracked = listRequest.then(() => undefined).finally(() => {
+      if (sessionsPageLoadPromise === tracked) sessionsPageLoadPromise = null;
+    });
+    sessionsPageLoadPromise = tracked;
+  }
+  const list = await listRequest;
   if (!list || generation !== sessionsLoadGeneration) return;
   // A chat opened from Scheduled, a notification, or another surface may be outside the
   // bounded newest page. Verify that exact selected id instead of dropping the selection.
@@ -2584,6 +2601,10 @@ async function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
       latestRow?.updatedAt !== detailStamp?.updatedAt || latestRow?.events !== detailStamp?.events) await loadDetail();
   else if (controlsRefreshNeeded) void refreshSessionControls();
   void refreshInputQueue();
+}
+
+function loadSessions(detail: 'reread' | 'changed' = 'reread'): Promise<void> {
+  return readSessions(detail);
 }
 
 async function loadMoreSessions(): Promise<void> {
@@ -4633,7 +4654,8 @@ async function refreshSessionControls(): Promise<void> {
   const objective = $<HTMLTextAreaElement>('sessionObjective');
   if (objective.dataset.sessionId !== id || !objective.dataset.edited) {
     objective.value = controls.objective;
-    objective.dataset.saved = controls.objective;
+    if (controls.objectiveSavePending) delete objective.dataset.saved;
+    else objective.dataset.saved = controls.objective;
     objective.dataset.sessionId = id;
     delete objective.dataset.edited;
     $<HTMLSelectElement>('sessionObjectiveMode').value = controls.automation === 'loop' ? 'loop' : 'goal';
@@ -10155,6 +10177,7 @@ export function chatSettingsPatch(current: Config): {
       advisoryTokens: warningThreshold,
       limitTokens: urgentFrom(warningThreshold),
       checkWebChatTitles: $<HTMLInputElement>('checkWebChatTitles').checked,
+      renameWebChatTitles: $<HTMLInputElement>('renameWebChatTitles').checked,
       storageLimitGiB: (RECORDING_STORAGE_LIMITS_GIB as readonly number[]).includes(Number($<HTMLSelectElement>('recordingStorageLimit').value))
         ? Number($<HTMLSelectElement>('recordingStorageLimit').value) as RecordingStorageLimitGiB
         : current.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB
@@ -10649,6 +10672,7 @@ const CHAT_INPUTS = [
   'handoffLength',
   'recordingStorageLimit',
   'checkWebChatTitles',
+  'renameWebChatTitles',
   'goalPrompt',
   'goalObjectivePrompt',
   'goalLoopPrompt',
@@ -10750,6 +10774,7 @@ export function chatApply(state: AppState, previous?: Config): void {
     previous === undefined ? undefined : String(previous.sessions.storageLimitGiB ?? DEFAULT_RECORDING_STORAGE_GIB)
   );
   applyChatChecked($<HTMLInputElement>('checkWebChatTitles'), config.sessions.checkWebChatTitles === true, previous?.sessions.checkWebChatTitles);
+  applyChatChecked($<HTMLInputElement>('renameWebChatTitles'), config.sessions.renameWebChatTitles === true, previous?.sessions.renameWebChatTitles);
   if (previous && (previous.ui.chatBrowser !== config.ui.chatBrowser ||
       previous.sessions.checkWebChatTitles !== config.sessions.checkWebChatTitles)) {
     webTitleSettingsRevision++;
@@ -11831,8 +11856,12 @@ function selectSession(id: string): void {
   void refreshInputQueue();
 }
 
-/** Open a chat from the global Scheduled list using the same selection path as the sidebar. */
-export function openScheduledChat(sessionId: string): void {
+/** Open an off-page chat after the first catalog page, without waiting for fallback verification. */
+export async function openScheduledChat(sessionId: string): Promise<void> {
+  const opening = ++scheduledOpenGeneration;
+  const selection = selectionGeneration;
+  await (sessionsPageLoadPromise ?? Promise.resolve());
+  if (opening !== scheduledOpenGeneration || selection !== selectionGeneration) return;
   selectSession(sessionId);
 }
 

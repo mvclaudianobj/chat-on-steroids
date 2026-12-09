@@ -49,6 +49,8 @@ export function initScheduled(controller: ScheduledController): { refresh: () =>
   let records: ScheduledRunListItem[] = [];
   let busy = false;
   let reading = 0;
+  let refreshInFlight: Promise<void> | null = null;
+  let refreshDirty = false;
   let feedback = '';
 
   const setStatus = (message: string, error = false): void => {
@@ -98,7 +100,7 @@ export function initScheduled(controller: ScheduledController): { refresh: () =>
     }
   };
 
-  const refresh = async (): Promise<void> => {
+  const readOnce = async (): Promise<void> => {
     const own = ++reading;
     refreshButton.disabled = true;
     try {
@@ -113,6 +115,22 @@ export function initScheduled(controller: ScheduledController): { refresh: () =>
     } finally {
       if (own === reading) refreshButton.disabled = false;
     }
+  };
+
+  const refresh = (): Promise<void> => {
+    if (refreshInFlight) {
+      refreshDirty = true;
+      return refreshInFlight;
+    }
+    let task: Promise<void>;
+    task = (async () => {
+      do {
+        refreshDirty = false;
+        await readOnce();
+      } while (refreshDirty);
+    })().finally(() => { if (refreshInFlight === task) refreshInFlight = null; });
+    refreshInFlight = task;
+    return task;
   };
 
   const mutate = async (work: () => Promise<Reply<unknown>>): Promise<void> => {

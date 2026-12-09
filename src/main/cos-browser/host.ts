@@ -8,7 +8,7 @@
  * simply never shown: nothing appears in a taskbar or dock on any platform.
  */
 import { conversationOfUrl, planTabOpen, TabCounters } from './tab-pool.js';
-import { BaseWindow, BrowserWindow, WebContentsView, app, nativeImage, powerMonitor, session, shell, type NativeImage, type Session, type WebContents } from 'electron';
+import { BaseWindow, BrowserWindow, Menu, WebContentsView, app, clipboard, nativeImage, powerMonitor, session, shell, type NativeImage, type Session, type WebContents } from 'electron';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultAppearance, paletteTokens } from '../../shared/appearance.js';
@@ -25,6 +25,7 @@ import { EXTERNAL_BROWSER_LABELS, installedSignInBrowsers, openBrowserSignIn, ty
 import { opensInCosBrowser } from '../../shared/cos-browser-sites.js';
 import { TabModel, WINDOW_ID_NONE, type ModelEvent, type WindowState } from './tab-model.js';
 import { shownTheme } from '../theme.js';
+import { pageContextMenuTemplate } from './page-context-menu.js';
 import type { ChatSlot } from '../../shared/slots.js';
 import { cosPartitionForSlot, cosToolbarPartitionForSlot, additionalCosSlot } from './slot-partitions.js';
 import { bindEmbeddedSlotBrowser, clearEmbeddedSlotBrowser, embeddedBrowserBindingMatches,
@@ -979,6 +980,17 @@ export class CosBrowser {
     contents.on('did-navigate-in-page', (_event, url, isMainFrame) => { if (isMainFrame) this.model.sameDocumentNavigated(id, url); });
     contents.on('did-stop-loading', () => this.model.loadingStopped(id));
     contents.on('page-title-updated', (_event, title) => this.model.titleChanged(id, title));
+    // Electron draws no context menu for a page view, so right-click did nothing (#2423).
+    contents.on('context-menu', (_event, params) => {
+      const windowId = this.model.tab(id)?.windowId;
+      const base = windowId === undefined ? undefined : this.frames.get(windowId)?.base;
+      if (!base || base.isDestroyed() || contents.isDestroyed()) return;
+      const template = pageContextMenuTemplate(params, {
+        copyLink: url => clipboard.writeText(url),
+        copyImage: () => { if (!contents.isDestroyed()) contents.copyImageAt(params.x, params.y); }
+      });
+      if (template.length) Menu.buildFromTemplate(template).popup({ window: base, ...(params.frame ? { frame: params.frame } : {}) });
+    });
     if (this.slot !== 1) contents.on('console-message', (_event, level, message, lineNumber) => {
       if (message === AUTH_CONTINUE_CLICK_MARKER && AUTH_HOSTS.has(safeHost(contents.getURL()))) {
         logInfo(`cos browser: slot ${this.slot} auth Continue clicked webContents=${id} partition=${this.partition} host=${safeHost(contents.getURL())}`);
