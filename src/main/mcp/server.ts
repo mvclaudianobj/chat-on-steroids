@@ -29,7 +29,7 @@ import { logError, logInfo, logWarn } from '../logger.js';
 import { buildServer, resetToolClock, type ToolContext } from './tools.js';
 import { SURFACE_IDS, configuredConnectorName, type SurfaceId } from './surfaces.js';
 import { noteRouteRequestArrived } from '../tunnel/route-settle.js';
-import { providerSessionKey } from './provider-session.js';
+import { providerSessionDiagnostic, providerSessionKey } from './provider-session.js';
 import { observeProviderSessionRequest } from '../session/correlation.js';
 import { CHAT_SLOTS, type ChatSlot } from '../../shared/slots.js';
 import { noteApprovalMcpIngress, revokeApprovalMcpProofs } from '../approval-mcp-proof.js';
@@ -577,29 +577,27 @@ export async function startMcpServer(
       if ((route.slot === 2 || route.slot === 3) && route.id === 'plugins' && requestId &&
           (body as { method?: unknown } | undefined)?.method === 'tools/call') {
         const at = Date.now();
-        const ingressRoute = {
-          slot: route.slot, setupProfileId: route.providerProfileId, endpointGeneration,
-          isCurrent: () => !stopping && mayAdmit(route)
-        } as const;
+        const ingressRoute = { slot: route.slot, setupProfileId: route.providerProfileId, endpointGeneration,
+          isCurrent: () => !stopping && mayAdmit(route) } as const;
         noteSlotIngress(route.slot, route.id, at, requestId, ingressRoute);
         await noteAttributedPluginIngress({ slot: route.slot, requestId, route: ingressRoute, at }).catch(() => false);
       }
+      let providerKey: string | null = null;
       if ((body as { method?: unknown } | undefined)?.method === 'tools/call' && !selfTest && !tunnelProbe) {
         const params = (body as { params?: { name?: unknown; arguments?: unknown } }).params;
-        // Source of truth: the actual authenticated MCP ingress, NOT React
-        // approval props or a user-supplied tool name inside model arguments.
-        noteApprovalMcpIngress(requestId,(body as {id?:unknown}).id,
-          route.id,route.slot,route.providerProfileId,
-          params?.name,params?.arguments);
-        const providerKey = providerSessionKey(route.id, route.providerProfileId, req.headers, body,
+        noteApprovalMcpIngress(requestId, (body as { id?: unknown }).id,
+          route.id, route.slot, route.providerProfileId, params?.name, params?.arguments);
+        providerKey = providerSessionKey(route.id, route.providerProfileId, req.headers, body,
           { slot: route.slot, endpointGeneration });
+        const diagnostic = providerSessionDiagnostic(route.id, body, requestId, providerKey);
+        if (diagnostic) logInfo(diagnostic);
         if (requestId && providerKey) {
           try {
-            // A conflicting provider key supplies no identity. The registry logs the
-            // conflict once; ordinary dispatch still uses any native request proof.
-            await observeProviderSessionRequest(requestId, providerKey, route.slot);
+            const admission = await observeProviderSessionRequest(requestId, providerKey, route.slot);
+            if (admission === 'refused') providerKey = null;
           } catch {
             logWarn(`MCP provider session binding ignored surface=${route.id} request=${requestId}; durable correlation unavailable; dispatch uses existing request identity`);
+            providerKey = null;
           }
         }
       }
@@ -608,7 +606,7 @@ export async function startMcpServer(
         !selfTest && !tunnelProbe, {
           slot: route.slot, setupProfileId: route.providerProfileId,
           endpointGeneration, isCurrent: () => !stopping && mayAdmit(route)
-        });
+        }, providerKey);
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       void readBoundedJsonBody(req).then((parsed) => {

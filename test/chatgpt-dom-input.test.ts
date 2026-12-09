@@ -1529,7 +1529,7 @@ describe('native image readiness', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(settled).toHaveBeenCalledExactlyOnceWith(false);
       await expect(delivery).resolves.toBe(false);
-      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed');
+      expect(refusal).toHaveBeenCalledExactlyOnceWith('attachment-draft-changed-text');
       expect(record).not.toHaveBeenCalled();
       expect(authorize).not.toHaveBeenCalled();
       expect(click).not.toHaveBeenCalled();

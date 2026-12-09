@@ -7477,5 +7477,20 @@
   "MarksAI model": "Modelo MarksAI",
   "Choose a default CLIProxy model in Settings > Models first.": "Escolha primeiro um modelo CLIProxy predefinido em Definições > Modelos.",
   "MarksAI Portal is not available (HTTP {0}).": "O Portal MarksAI ainda não está disponível (HTTP {0}).",
-  "MarksAI Portal host configuration is invalid.": "A configuração do anfitrião do Portal MarksAI é inválida."
+  "MarksAI Portal host configuration is invalid.": "A configuração do anfitrião do Portal MarksAI é inválida.",
+  "Copy link address": "Copiar endereço da ligação",
+  "Copy image": "Copiar imagem",
+  "Conversation at its maximum length": "A conversa atingiu o comprimento máximo",
+  "ChatGPT says this conversation reached its maximum length and accepts no more messages.": "O ChatGPT indica que esta conversa atingiu o comprimento máximo e não aceita mais mensagens.",
+  "Rename open chats in ChatGPT": "Mudar o nome de conversas abertas no ChatGPT",
+  "When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.": "Ao mudar aqui o nome de uma conversa, altere-o também no separador aberto do ChatGPT se o título anterior ainda coincidir. Aplica-se apenas a conversas pessoais.",
+  "A steadier Compact & Resume, sends that no longer block the chat, a right-click menu in the built-in browser, and renames that reach ChatGPT.": "Compactar e retomar mais estável, envios que já não bloqueiam a conversa, um menu de contexto no navegador integrado e mudanças de nome que chegam ao ChatGPT.",
+  "A steadier Compact & Resume": "Compactar e retomar mais estável",
+  "A restored handoff and a repeated journal entry no longer stall it.": "Uma transferência restaurada e uma entrada repetida do diário já não o bloqueiam.",
+  "Sends no longer block the chat": "Os envios já não bloqueiam a conversa",
+  "A message whose delivery was never confirmed no longer stops every later message.": "Uma mensagem cuja entrega nunca foi confirmada já não impede todas as mensagens seguintes.",
+  "Right-click in the built-in browser": "Clique direito no navegador integrado",
+  "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "As páginas do navegador integrado passam a ter um menu para cortar, copiar, colar e selecionar, e para copiar ligações e imagens.",
+  "Renames reach ChatGPT": "A mudança de nome chega ao ChatGPT",
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Uma definição opcional muda o nome da conversa aberta no ChatGPT quando é mudado aqui."
 }

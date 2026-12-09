@@ -225,7 +225,8 @@ const DEFAULT_SESSIONS: SessionSettings = {
   // produce: the red line would move the first time anyone opened the panel and saved.
   limitTokens: Math.round((DEFAULT_CONTEXT_THRESHOLD * 4) / 3),
   storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB,
-  checkWebChatTitles: false
+  checkWebChatTitles: false,
+  renameWebChatTitles: false
 };
 
 /**
@@ -639,14 +640,15 @@ const configSchema = z.object({
         logWarn('config: repaired invalid Web title check setting (defaulted to off)');
         return false;
       }).default(false),
-      storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB)
+      storageLimitGiB: recordingStorageLimit.catch(DEFAULT_RECORDING_STORAGE_GIB),
+      renameWebChatTitles: z.boolean().default(false).catch(false)
     })
     // `record` and `retainDays` remain readable for old configs and wire compatibility, but
     // they are no longer user choices. Normalizing here covers disk load, renderer saves,
     // extension/config writers and direct updateConfig callers at one boundary.
     .transform((sessions) => ({ ...sessions, record: true, retainDays: 0 }))
     .optional()
-    .default(() => ({ ...DEFAULT_SESSIONS, checkWebChatTitles: DEFAULT_SESSIONS.checkWebChatTitles ?? false, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB })),
+    .default(() => ({ ...DEFAULT_SESSIONS, checkWebChatTitles: DEFAULT_SESSIONS.checkWebChatTitles ?? false, storageLimitGiB: DEFAULT_RECORDING_STORAGE_GIB, renameWebChatTitles: false })),
   compaction: z
     .object({
       auto: z.boolean().optional().default(DEFAULT_COMPACTION.auto),

@@ -1,5 +1,5 @@
 // @ts-expect-error The target planner is a plain Node script without type declarations.
-import { releaseTargets } from '../scripts/release-targets.mjs';
+import { releaseTargets, verifyShards } from '../scripts/release-targets.mjs';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -198,6 +198,39 @@ describe('cross-platform packaging targets', () => {
     const icons = readFileSync(path.join(root, 'scripts/make-icon.mjs'), 'utf8');
     expect(icons).toContain("'installerHeader.bmp'");
     expect(icons).toContain("'installerSidebar.bmp'");
+  });
+
+  it('verifies enabled release targets before packaging and retries a flaky test on every target', () => {
+    const all = verifyShards('all') as Array<{ name: string; platform: string; arch: string; runner: string; shard: string; first: boolean; retry: string }>;
+    const byName = (name: string) => all.filter(entry => entry.name === name);
+    expect(new Set(all.map(entry => entry.name))).toEqual(new Set(['Windows x64', 'Windows arm64', 'Linux x64', 'Linux arm64']));
+    for (const name of ['Windows x64', 'Windows arm64', 'Linux x64', 'Linux arm64']) {
+      expect(byName(name).map(entry => entry.shard)).toEqual(['1/1']);
+    }
+    // The checks that run once per target, and the tests that need the machine to themselves, run in shard one.
+    for (const name of new Set(all.map(entry => entry.name))) {
+      expect(byName(name).map(entry => entry.first)).toEqual(byName(name).map((_, index) => index === 0));
+    }
+    // CI retries once on every runner; the slow ones twice. Release used to retry on none of the fast ones.
+    expect(all.map(entry => [entry.name, entry.retry])).toEqual(expect.arrayContaining([
+      ['Windows x64', '2'], ['Windows arm64', '2'], ['Linux x64', '1'], ['Linux arm64', '1']
+    ]));
+    expect(all.every(entry => ['1', '2'].includes(entry.retry))).toBe(true);
+    expect(new Set(verifyShards('common').map((entry: { name: string }) => entry.name))).toEqual(new Set(['Windows x64', 'Linux x64']));
+    expect(() => verifyShards('some')).toThrow();
+
+    const parsed = yamlFile('.github/workflows/release.yml');
+    expect(parsed.jobs.verify.strategy.matrix.include).toBe('${{ fromJSON(needs.plan.outputs.verify) }}');
+    expect(parsed.jobs.verify['runs-on']).toBe('${{ matrix.runner }}');
+    expect(parsed.jobs.plan.outputs.verify).toBe('${{ steps.plan.outputs.verify }}');
+    expect(parsed.jobs.package.needs).toEqual(['plan', 'verify']);
+    expect(parsed.jobs.package.steps.map((step: { run?: string }) => step.run ?? '').join('\n')).not.toContain('verify:ci');
+    const runs = parsed.jobs.verify.steps.map((step: { run?: string }) => step.run ?? '').join('\n');
+    expect(runs).toContain('npx vitest run --shard=${{ matrix.shard }} --exclude test/mcp-shutdown.test.ts --exclude test/computer.test.ts');
+    expect(runs).toContain('npm run typecheck');
+    // Windows takes the exit code of the last native command of a step, so no step may chain two checks.
+    for (const step of parsed.jobs.verify.steps as Array<{ run?: string }>) expect((step.run ?? '').trim().split('\n')).toHaveLength(1);
+    expect(runs).toContain('npx vitest run --maxWorkers=1 test/computer.test.ts test/mcp-shutdown.test.ts');
   });
 
   it('builds canaries only for the targets most installs use, and releases for all of them', () => {

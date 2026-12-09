@@ -3534,7 +3534,7 @@ export async function closeConversation(conversationId: string, dismissBrowserRe
 export function rebindConversation(sessionId: string, fromConversationId: string, toConversationId: string): void {
   const previous = conversations.get(fromConversationId);
   if (previous?.sessionId === sessionId) conversations.delete(fromConversationId);
-  conversations.set(toConversationId, {
+  if (conversations.get(toConversationId)?.sessionId !== sessionId) conversations.set(toConversationId, {
     conversationId: toConversationId,
     sessionId,
     turnStartedAt: null,

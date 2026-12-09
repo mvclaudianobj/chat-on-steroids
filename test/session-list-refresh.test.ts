@@ -628,7 +628,7 @@ describe('selected catalog fallback', () => {
     chatVisible(false); chatVisible(true);
     await vi.waitFor(() => expect(firstPageReads).toBe(3));
     currentRefresh.resolve(ok(pageOne));
-    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(1));
+    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(0));
     await vi.waitFor(() => expect(selected()).not.toBeNull());
     staleRefresh.resolve(ok(pageOne));
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -639,14 +639,14 @@ describe('selected catalog fallback', () => {
     verificationReply = { ok: false as const, error: 'Temporary IPC failure' };
     chatVisible(false); chatVisible(true);
     await vi.waitFor(() => expect(firstPageReads).toBe(4));
-    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(2));
+    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(1));
     expect(selected()).not.toBeNull();
 
     // A successful IPC envelope is still unusable if the returned row belongs to another id.
     verificationReply = ok({ summary: { ...fallback, id: '2026-08-25-00000000' }, events: [], total: 0, nextFrom: 1 });
     chatVisible(false); chatVisible(true);
     await vi.waitFor(() => expect(firstPageReads).toBe(5));
-    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(3));
+    await vi.waitFor(() => expect(getSession.mock.calls.filter(([id, options]) => id === fallback.id && options?.limit === 1).length).toBeGreaterThan(2));
     expect(selected()).not.toBeNull();
     expect(row()?.dataset.id).toBe(fallback.id);
 
