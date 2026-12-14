@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "初期メッセージの挿入中に ChatGPT が入力欄を置き換えました"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "ChatGPTが開始用の使用可能な入力欄を表示しませんでした"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "モデル選択後にChatGPTが使用可能な入力欄を再表示しませんでした"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "ChatGPT に未送信の下書きがあります。再試行する前に このブラウザーでその下書きを送信するか削除してください。"
   },
+  "content_delivery_signed_out": {
+    "message": "このブラウザーでは ChatGPT にサインインしていません。そこで ChatGPT にサインインしてから、もう一度送信してください。"
+  },
   "content_delivery_model_unconfirmed": {
     "message": "指定したモデルまたは推論強度を確認できませんでした"
   },
@@ -505,6 +511,12 @@
   },
   "content_goal_wait_workers": {
     "message": "このチャットのワーカーを待っています"
+  },
+  "content_goal_wait_slots": {
+    "message": "空きを待っています（同時に作業するチャット数）"
+  },
+  "content_goal_wait_paused": {
+    "message": "ChatGPT から速度を落とすよう求められました · 指定時刻まで待機"
   },
   "content_goal_writing_first_message": {
     "message": "$1 が最初のメッセージを作成中"
@@ -782,9 +794,6 @@
   "popup_connect": {
     "message": "接続"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "Chat Marks に接続"
-  },
   "popup_copied": {
     "message": "コピーしました"
   },
@@ -961,18 +970,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "アプリに接続済み · ポート $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Chrome アクセサリ · スロット $1 · ポート 8701 · ナビゲーションツール"
-  },
-  "popup_accessory_busy": {
-    "message": "Chrome アクセサリ · ポート 8701 · スロット $1 が使用中"
-  },
-  "popup_accessory_free": {
-    "message": "Chrome アクセサリ · ポート 8701 · 空き"
-  },
-  "popup_accessory_release": {
-    "message": "Chrome アクセサリを解放"
   },
   "popup_state_disconnected": {
     "message": "切断済み"
@@ -1187,12 +1184,6 @@
   "popup_app_not_running_help": {
     "message": "このコンピューターで Chat Marks が開いていることを確認してください。拡張機能は自動的に接続します。"
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "ChatGPTが開始用の使用可能な入力欄を表示しませんでした"
-  },
-  "content_delivery_signed_out": {
-    "message": "このブラウザーでは ChatGPT にサインインしていません。そこで ChatGPT にサインインしてから、もう一度送信してください。"
-  },
   "content_workers_finished": {
     "message": "$1 完了"
   },
@@ -1235,11 +1226,20 @@
   "content_revival_draft_appeared": {
     "message": "ワーカーの起動を準備している間にチャットに入力があったため、起動メッセージはそれを置き換えませんでした。"
   },
-  "content_goal_wait_slots": {
-    "message": "空きを待っています（同時に作業するチャット数）"
+  "popup_connect_to_chat_marks": {
+    "message": "Chat Marks に接続"
   },
-  "content_goal_wait_paused": {
-    "message": "ChatGPT から速度を落とすよう求められました · 指定時刻まで待機"
+  "popup_chrome_accessory": {
+    "message": "Chrome アクセサリ · スロット $1 · ポート 8701 · ナビゲーションツール"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome アクセサリ · ポート 8701 · スロット $1 が使用中"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome アクセサリ · ポート 8701 · 空き"
+  },
+  "popup_accessory_release": {
+    "message": "Chrome アクセサリを解放"
   },
   "popup_slot_1": {
     "message": "スロット 1 · ポート 8765"
@@ -1273,5 +1273,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "このスロットではまだ Chrome 拡張機能が許可されていません。Chat Marks の「設定 → スロット」で「このスロットで Chrome 拡張機能を許可」を有効にして保存し、再接続してください。"
+  },
+  "content_stage_retrying_open": {
+    "message": "新しいチャットを開く操作を再試行しています"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT がプロジェクトを時間内に開きませんでした。引き継ぎは保存済みです。アプリは $1 に再試行します。"
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT がプロジェクトを時間内に開きませんでした。引き継ぎは保存済みです。アプリはまもなく再試行します。"
   }
 }

@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "O ChatGPT substituiu a caixa de mensagem enquanto o bootstrap era inserido"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "O ChatGPT não mostrou uma caixa de mensagem utilizável para o início"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "O ChatGPT não voltou a mostrar uma caixa de mensagem utilizável após a seleção do modelo"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "O ChatGPT já contém um rascunho não enviado. Envie ou limpe esse rascunho neste navegador antes de tentar novamente."
   },
+  "content_delivery_signed_out": {
+    "message": "O ChatGPT não está conectado neste navegador. Entre no ChatGPT nele e envie de novo."
+  },
   "content_delivery_model_unconfirmed": {
     "message": "Não foi possível confirmar o modelo ou o nível de raciocínio solicitado"
   },
@@ -452,6 +458,12 @@
   "content_goal_retrying": {
     "message": "Tentando o Goal de novo em $1 segundos"
   },
+  "content_goal_retrying__one": {
+    "message": "Tentando o Goal de novo em $1 segundo"
+  },
+  "content_goal_retrying__many": {
+    "message": "Tentando o Goal de novo em $1 de segundos"
+  },
   "content_goal_save": {
     "message": "Salvar como objetivo"
   },
@@ -505,6 +517,12 @@
   },
   "content_goal_wait_workers": {
     "message": "Aguardando os subagentes deste chat"
+  },
+  "content_goal_wait_slots": {
+    "message": "Aguardando uma vaga livre (Chats trabalhando ao mesmo tempo)"
+  },
+  "content_goal_wait_paused": {
+    "message": "O ChatGPT pediu para ir mais devagar · aguarda o horário indicado"
   },
   "content_goal_writing_first_message": {
     "message": "$1 está escrevendo a primeira mensagem"
@@ -635,8 +653,20 @@
   "content_tokens_from": {
     "message": "a partir de $1 tokens"
   },
+  "content_tokens_from__one": {
+    "message": "a partir de $1 token"
+  },
+  "content_tokens_from__many": {
+    "message": "a partir de $1 de tokens"
+  },
   "content_tool_calls_count": {
     "message": "$1 chamadas de ferramenta"
+  },
+  "content_tool_calls_count__one": {
+    "message": "$1 chamada de ferramenta"
+  },
+  "content_tool_calls_count__many": {
+    "message": "$1 de chamadas de ferramenta"
   },
   "content_tool_details_loading": {
     "message": "Carregando detalhes gravados…"
@@ -646,6 +676,12 @@
   },
   "content_tool_more_changed_files": {
     "message": "mais $1 arquivos alterados"
+  },
+  "content_tool_more_changed_files__one": {
+    "message": "mais $1 arquivo alterado"
+  },
+  "content_tool_more_changed_files__many": {
+    "message": "mais $1 de arquivos alterados"
   },
   "content_tool_outcome_completed": {
     "message": "concluído"
@@ -664,6 +700,12 @@
   },
   "content_tool_preview_truncated": {
     "message": "Prévia cortada a partir de $1 caracteres."
+  },
+  "content_tool_preview_truncated__one": {
+    "message": "Prévia cortada a partir de $1 caractere."
+  },
+  "content_tool_preview_truncated__many": {
+    "message": "Prévia cortada a partir de $1 de caracteres."
   },
   "content_tool_ran": {
     "message": "Executou $1"
@@ -716,6 +758,12 @@
   "content_waiting_local_tools": {
     "message": "Aguardando $1 ferramentas locais terminarem"
   },
+  "content_waiting_local_tools__one": {
+    "message": "Aguardando $1 ferramenta local terminar"
+  },
+  "content_waiting_local_tools__many": {
+    "message": "Aguardando $1 de ferramentas locais terminarem"
+  },
   "content_worker_generic": {
     "message": "um worker"
   },
@@ -730,6 +778,12 @@
   },
   "content_workers_still_running": {
     "message": "$1 workers ainda em execução"
+  },
+  "content_workers_still_running__one": {
+    "message": "$1 worker ainda em execução"
+  },
+  "content_workers_still_running__many": {
+    "message": "$1 de workers ainda em execução"
   },
   "content_working": {
     "message": "trabalhando…"
@@ -782,9 +836,6 @@
   "popup_connect": {
     "message": "Conectar"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "Conectar ao Chat Marks"
-  },
   "popup_copied": {
     "message": "copiado"
   },
@@ -803,7 +854,19 @@
   "popup_count_held": {
     "message": "$1 retidos"
   },
+  "popup_count_held__one": {
+    "message": "$1 retido"
+  },
+  "popup_count_held__many": {
+    "message": "$1 retidos"
+  },
   "popup_count_held_in_page": {
+    "message": "$1 retidos na página"
+  },
+  "popup_count_held_in_page__one": {
+    "message": "$1 retido na página"
+  },
+  "popup_count_held_in_page__many": {
     "message": "$1 retidos na página"
   },
   "popup_count_queued": {
@@ -887,6 +950,12 @@
   "popup_pipeline_call_fallback_many": {
     "message": "O app não conseguiu associar $1 chamadas pelo ID da solicitação. Em vez disso: $2."
   },
+  "popup_pipeline_call_fallback_many__one": {
+    "message": "O app não conseguiu associar $1 chamada pelo ID da solicitação. Em vez disso: $2."
+  },
+  "popup_pipeline_call_fallback_many__many": {
+    "message": "O app não conseguiu associar $1 de chamadas pelo ID da solicitação. Em vez disso: $2."
+  },
   "popup_pipeline_call_fallback_one": {
     "message": "O app não conseguiu associar uma chamada pelo ID da solicitação. Em vez disso: $1."
   },
@@ -916,6 +985,12 @@
   },
   "popup_pipeline_request_id_matched_many": {
     "message": "$1 IDs de solicitação associados à atividade de ferramentas gravada."
+  },
+  "popup_pipeline_request_id_matched_many__one": {
+    "message": "$1 ID de solicitação associado à atividade de ferramentas gravada."
+  },
+  "popup_pipeline_request_id_matched_many__many": {
+    "message": "$1 de IDs de solicitação associados à atividade de ferramentas gravada."
   },
   "popup_pipeline_request_id_matched_one": {
     "message": "1 ID de solicitação associado à atividade de ferramentas gravada."
@@ -961,18 +1036,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "App acessível · Porta $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Chrome acessório · Slot $1 · porta 8701 · ferramentas de navegação"
-  },
-  "popup_accessory_busy": {
-    "message": "Chrome acessório · porta 8701 · em uso pelo Slot $1"
-  },
-  "popup_accessory_free": {
-    "message": "Chrome acessório · porta 8701 · livre"
-  },
-  "popup_accessory_release": {
-    "message": "Liberar Chrome acessório"
   },
   "popup_state_disconnected": {
     "message": "Desconectado"
@@ -1187,78 +1250,6 @@
   "popup_app_not_running_help": {
     "message": "Verifique se o Chat Marks está aberto neste computador. A extensão se conecta sozinha."
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "O ChatGPT não mostrou uma caixa de mensagem utilizável para o início"
-  },
-  "content_delivery_signed_out": {
-    "message": "O ChatGPT não está conectado neste navegador. Entre no ChatGPT nele e envie de novo."
-  },
-  "content_goal_retrying__one": {
-    "message": "Tentando o Goal de novo em $1 segundo"
-  },
-  "content_goal_retrying__many": {
-    "message": "Tentando o Goal de novo em $1 de segundos"
-  },
-  "content_tokens_from__one": {
-    "message": "a partir de $1 token"
-  },
-  "content_tokens_from__many": {
-    "message": "a partir de $1 de tokens"
-  },
-  "content_tool_calls_count__one": {
-    "message": "$1 chamada de ferramenta"
-  },
-  "content_tool_calls_count__many": {
-    "message": "$1 de chamadas de ferramenta"
-  },
-  "content_tool_more_changed_files__one": {
-    "message": "mais $1 arquivo alterado"
-  },
-  "content_tool_more_changed_files__many": {
-    "message": "mais $1 de arquivos alterados"
-  },
-  "content_tool_preview_truncated__one": {
-    "message": "Prévia cortada a partir de $1 caractere."
-  },
-  "content_tool_preview_truncated__many": {
-    "message": "Prévia cortada a partir de $1 de caracteres."
-  },
-  "content_waiting_local_tools__one": {
-    "message": "Aguardando $1 ferramenta local terminar"
-  },
-  "content_waiting_local_tools__many": {
-    "message": "Aguardando $1 de ferramentas locais terminarem"
-  },
-  "content_workers_still_running__one": {
-    "message": "$1 worker ainda em execução"
-  },
-  "content_workers_still_running__many": {
-    "message": "$1 de workers ainda em execução"
-  },
-  "popup_count_held__one": {
-    "message": "$1 retido"
-  },
-  "popup_count_held__many": {
-    "message": "$1 retidos"
-  },
-  "popup_count_held_in_page__one": {
-    "message": "$1 retido na página"
-  },
-  "popup_count_held_in_page__many": {
-    "message": "$1 retidos na página"
-  },
-  "popup_pipeline_call_fallback_many__one": {
-    "message": "O app não conseguiu associar $1 chamada pelo ID da solicitação. Em vez disso: $2."
-  },
-  "popup_pipeline_call_fallback_many__many": {
-    "message": "O app não conseguiu associar $1 de chamadas pelo ID da solicitação. Em vez disso: $2."
-  },
-  "popup_pipeline_request_id_matched_many__one": {
-    "message": "$1 ID de solicitação associado à atividade de ferramentas gravada."
-  },
-  "popup_pipeline_request_id_matched_many__many": {
-    "message": "$1 de IDs de solicitação associados à atividade de ferramentas gravada."
-  },
   "content_workers_finished": {
     "message": "$1 concluídos"
   },
@@ -1337,11 +1328,20 @@
   "content_revival_draft_appeared": {
     "message": "Algo foi digitado no chat enquanto o despertar do worker era preparado, então o despertar não o substituiu."
   },
-  "content_goal_wait_slots": {
-    "message": "Aguardando uma vaga livre (Chats trabalhando ao mesmo tempo)"
+  "popup_connect_to_chat_marks": {
+    "message": "Conectar ao Chat Marks"
   },
-  "content_goal_wait_paused": {
-    "message": "O ChatGPT pediu para ir mais devagar · aguarda o horário indicado"
+  "popup_chrome_accessory": {
+    "message": "Chrome acessório · Slot $1 · porta 8701 · ferramentas de navegação"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome acessório · porta 8701 · em uso pelo Slot $1"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome acessório · porta 8701 · livre"
+  },
+  "popup_accessory_release": {
+    "message": "Liberar Chrome acessório"
   },
   "popup_slot_1": {
     "message": "Slot 1 · porta 8765"
@@ -1375,5 +1375,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "Este slot ainda não permite a extensão do Chrome. No Chat Marks, abra Configurações → Slots, ative “Permitir a extensão do Chrome neste slot”, salve e conecte novamente."
+  },
+  "content_stage_retrying_open": {
+    "message": "Tentando abrir o novo chat novamente"
+  },
+  "content_retry_open_at": {
+    "message": "O ChatGPT não abriu o projeto a tempo. A transferência está salva; o app tentará novamente às $1."
+  },
+  "content_retry_open_soon": {
+    "message": "O ChatGPT não abriu o projeto a tempo. A transferência está salva; o app tentará novamente em breve."
   }
 }

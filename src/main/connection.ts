@@ -15,7 +15,7 @@ import { effectiveCapabilities, getConfig } from './config.js';
 import { logError, logInfo, logWarn } from './logger.js';
 import { lastRequestAt, startMcpServer, tunnelProbeHeaders, type McpEndpoint } from './mcp/server.js';
 import { lastToolCallAt } from './mcp/tools.js';
-import { SURFACE_LIST, configuredConnectorName, liveConnectorName, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
+import { SURFACE_LIST, surfaceDefinition, configuredConnectorName, liveConnectorName, surfaceIsUseful, desktopToolNames, type SurfaceId } from './mcp/surfaces.js';
 import { getSecret, onStoredSecretsRestored, secretsRevision, storedSecretsKeyringPending } from './secrets.js';
 import { setupApiKeySlot } from '../shared/setup-profile.js';
 import { activeSlotSetupProblem } from './slot-setup-profiles.js';
@@ -265,13 +265,14 @@ function describeSurfaces(): SurfaceStatus[] {
   const running = endpoint !== null;
   return SURFACE_LIST.map((surface) => {
     const available = surfaceIsUseful(surface.id, caps);
+    const definition = surfaceDefinition(surface.id);
     const previous = status.surfaces.find((entry) => entry.id === surface.id);
     return {
       id: surface.id,
       connectorName: configuredConnectorName(surface.id),
       chatgptName: liveConnectorName(surface.id) !== configuredConnectorName(surface.id) ? liveConnectorName(surface.id) : null,
-      description: surface.description,
-      cardSummary: surface.cardSummary,
+      description: definition.description,
+      cardSummary: definition.cardSummary,
       optional: !surface.required,
       available,
       localUrl: endpoint?.urls[surface.id] ?? null,
@@ -293,6 +294,7 @@ function describeSurfaces(): SurfaceStatus[] {
 
 function desktopUnavailableDetail(id: SurfaceId): string {
   if (id === 'desktop' && !desktopAutomationSupported()) {
+    if (getConfig().mcp.browserToolsEnabled === false) return 'Turn on browser MCP tools or supported native Desktop access to use this plugin.';
     return 'Browser screen and input remain available through the companion extension. Linux keeps read-only screenshot capture and authorized AT-SPI ref actions; physical mouse and keyboard input are disabled.';
   }
   return id === 'desktop'

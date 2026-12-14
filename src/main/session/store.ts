@@ -24,7 +24,7 @@
 import { modelFacingText } from '../../shared/content-reference.js';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { isProModel } from '../../shared/chat-models.js';
-import { constants as fsConstants, promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs, type BigIntStats } from 'node:fs';
 import path from 'node:path';
 import type {
   AssetRef,
@@ -43,7 +43,7 @@ import type {
 } from '../../shared/session.js';
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, humanQuestionAuthoredAfter, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -102,23 +102,47 @@ let root = '';
 const missingCurrentConversations = new Set<string>();
 /** The journal reader can revisit the same malformed row on every timeline refresh.
  * Keep warnings informative without presenting unchanged damage as a fresh incident. */
-const recentUnreadableWarned = new Map<string, number>();
+type JournalWarning = { count: number; pending: number };
+type JournalSnapshotStatus = 'current' | 'grew' | 'stale';
+const recentUnreadableWarned = new Map<string, { full?: JournalWarning; recent?: JournalWarning }>();
 const MAX_RECENT_UNREADABLE_WARNED = 1024;
 
-function reportUnreadableRecentEvents(sessionId: string, damaged: number, fullyScanned: boolean): void {
+function reportUnreadableRecentEvents(
+  sessionId: string, damaged: number, fullyScanned: boolean, status: JournalSnapshotStatus, recent = true
+): void {
+  if (status === 'stale') return;
   if (damaged === 0) {
-    // A bounded page that never reached the beginning does not prove recovery.
-    if (fullyScanned) recentUnreadableWarned.delete(sessionId);
+    // A partial or changing journal scan does not prove recovery.
+    if (fullyScanned && status === 'current') recentUnreadableWarned.delete(sessionId);
     return;
   }
-  if (damaged <= (recentUnreadableWarned.get(sessionId) ?? 0)) return;
+  // A bounded tail count cannot be compared with a count for the entire journal.
+  const scope = fullyScanned ? 'full' : 'recent';
+  const state = recentUnreadableWarned.get(sessionId) ?? {};
+  const previous = state[scope] ?? { count: 0, pending: 0 };
+  const newDamage = damaged > previous.count;
+  if (status === 'grew') {
+    if (!newDamage || damaged <= previous.pending) return;
+    // Report the observed prefix, but leave the confirmed count to a stable scan.
+    state[scope] = { count: previous.count, pending: damaged };
+  } else {
+    const count = fullyScanned ? damaged : Math.max(previous.count, damaged);
+    const bounded = state.recent;
+    const disprovedBoundedCount = fullyScanned && bounded && Math.max(bounded.count, bounded.pending) > count;
+    if (count === previous.count && previous.pending === 0 && !disprovedBoundedCount) return;
+    if (disprovedBoundedCount) state.recent = { count: Math.min(bounded.count, count), pending: 0 };
+    state[scope] = { count, pending: 0 };
+  }
   recentUnreadableWarned.delete(sessionId);
-  recentUnreadableWarned.set(sessionId, damaged);
+  recentUnreadableWarned.set(sessionId, state);
   if (recentUnreadableWarned.size > MAX_RECENT_UNREADABLE_WARNED) {
     const oldest = recentUnreadableWarned.keys().next().value;
     if (oldest) recentUnreadableWarned.delete(oldest);
   }
-  logWarn(`session ${sessionId}: skipped ${damaged} unreadable recent event line(s)`);
+  if (newDamage) {
+    const note = status === 'grew' ? '; journal grew during the scan, count awaits a stable read' : '';
+    logWarn(`session ${sessionId}: skipped ${damaged} unreadable ${recent ? 'recent ' : ''}event line(s)${note}`);
+  }
 }
 
 interface AttachmentCatalog {
@@ -1761,6 +1785,11 @@ export function upsertMessageEvent(
           entry.assistantProvenance.set(key, nextObs);
         }
       }
+      // Historical discovery is not authorship, even for a new stable message ID.
+      // A later positive live observation may promote that same identity.
+      const historyOnly = nextEvent.kind === 'user_message' && options.work !== true &&
+        (previous?.kind === 'user_message' ? previous.historyOnly === true
+          : options.work === false || nextEvent.historyOnly === true);
       if (
         previous &&
         previous.kind === nextEvent.kind &&
@@ -1779,7 +1808,7 @@ export function upsertMessageEvent(
             previous.resolvedModel === nextEvent.resolvedModel &&
             JSON.stringify(previous.references) === JSON.stringify(nextEvent.references))) &&
         (nextEvent.kind !== 'user_message' || previous.kind !== 'user_message' ||
-          (nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
+          (Boolean(previous.historyOnly) === historyOnly && nextEvent.reaction === previous.reaction && nextEvent.parentId === previous.parentId && nextEvent.replaces === previous.replaces && nextEvent.replacesConfirmed === previous.replacesConfirmed && nextEvent.automatic === previous.automatic && nextEvent.conversationId === previous.conversationId && nextEvent.inputId === previous.inputId && nextEvent.authoredText === previous.authoredText && nextEvent.wireTokenEstimate === previous.wireTokenEstimate && nextEvent.inputDelivery === previous.inputDelivery && JSON.stringify(nextEvent.assets) === JSON.stringify(previous.assets) && JSON.stringify(nextEvent.retiredImageAssetIds) === JSON.stringify(previous.retiredImageAssetIds) && JSON.stringify(nextEvent.attachments) === JSON.stringify(previous.attachments))) &&
         (previous.turnId ?? undefined) === settledTurnId &&
         (nextEvent.agent === undefined || previous.agent === nextEvent.agent) &&
         JSON.stringify(nextEvent.retiredTextAssetIds) === JSON.stringify(previous.retiredTextAssetIds) &&
@@ -1789,6 +1818,10 @@ export function upsertMessageEvent(
       }
       const full = {
         ...nextEvent,
+        ...(nextEvent.kind === 'user_message' ? {
+          historyOnly: historyOnly ? true : undefined,
+          ...(preferTime && nextEvent.authoredAt === undefined ? { authoredAt: nextEvent.time } : {})
+        } : {}),
         // Cursor revisions publish richer markup/identity without manufacturing work.
         // A reload may reserialize an existing user bubble. Its updated text belongs
         // in history, but only a just-authored observation may revoke its recovery.
@@ -2212,7 +2245,8 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
   }
   const journal: SessionEvent[] = [];
   let damaged = 0;
-  const oversized = await scanJournalLines(sessionId, line => {
+  const file = path.join(sessionDir(sessionId), 'events.jsonl');
+  const { oversized, snapshot } = await scanJournalLines(file, line => {
     if (!line.trim()) return;
     let parsed: SessionEvent;
     try {
@@ -2250,7 +2284,9 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
     if (options.agent && message.agent !== options.agent) continue;
     out.push(message);
   }
-  if (damaged > 0) logWarn(`session ${sessionId}: skipped ${damaged} unreadable event line(s)`);
+  if (damaged > 0 || recentUnreadableWarned.has(sessionId)) {
+    reportUnreadableRecentEvents(sessionId, damaged, true, await journalSnapshotStatus(file, snapshot), false);
+  }
   // `seq` is the immutable cursor domain; logical chronology is only allowed to reorder a
   // bounded turn whose `turn_start` is present in this read window. Global time sorting used
   // to move unrelated/replayed page history across turn boundaries and disagreed with the
@@ -2264,15 +2300,21 @@ export async function readEvents(sessionId: string, options: ReadOptions = {}): 
 }
 
 /** A bounded line scan, including torn/oversized legacy lines and UTF-8 split across blocks. */
-async function scanJournalLines(sessionId: string, accept: (line: string) => void): Promise<number> {
+async function scanJournalLines(file: string, accept: (line: string) => void): Promise<{
+  oversized: number; snapshot: BigIntStats | null;
+}> {
   let handle: Awaited<ReturnType<typeof fs.open>>;
-  try { handle = await fs.open(path.join(sessionDir(sessionId), 'events.jsonl'), 'r'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
+  try { handle = await fs.open(file, 'r'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { oversized: 0, snapshot: null };
+    throw error;
+  }
   const block = Buffer.alloc(256 * 1024);
   const empty = Buffer.alloc(0);
   let carry = empty, skipping = false, damaged = 0, position = 0;
   try {
-    const { size } = await handle.stat();
+    const snapshot = await handle.stat({ bigint: true });
+    const size = Number(snapshot.size);
     // A live recorder may append during the scan. Read the captured journal extent once,
     // rather than chasing a moving EOF or borrowing a later generation's events.
     while (position < size) {
@@ -2297,8 +2339,20 @@ async function scanJournalLines(sessionId: string, accept: (line: string) => voi
     }
     if (skipping) damaged++;
     else if (carry.length) accept(carry.toString('utf8'));
-    return damaged;
+    return { oversized: damaged, snapshot };
   } finally { await handle.close(); }
+}
+
+async function journalSnapshotStatus(file: string, scanned: BigIntStats | null): Promise<JournalSnapshotStatus> {
+  try {
+    const current = await fs.stat(file, { bigint: true });
+    if (!scanned || current.dev !== scanned.dev || current.ino !== scanned.ino) return 'stale';
+    if (current.size > scanned.size) return 'grew';
+    return current.size === scanned.size && current.mtimeNs === scanned.mtimeNs && current.ctimeNs === scanned.ctimeNs
+      ? 'current' : 'stale';
+  } catch (error) {
+    return scanned === null && (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'current' : 'stale';
+  }
 }
 
 /**
@@ -2323,6 +2377,26 @@ export async function readRecentEvents(
   assertSessionId(sessionId);
   await settleSessionWrites(sessionId);
   return readRecentEventsFromDisk(sessionId, limit, options);
+}
+
+/** Check a post-Stop question boundary while recorder writes cannot cross the read.
+ * New origins are identity evidence, not necessarily newly authored progress. */
+export function afterStopQuestionState(
+  sessionId: string, conversationId: string, questionOrigin: number, since: number
+): Promise<'current' | 'moved' | 'newer'> {
+  return withSessionMutationFence(sessionId, async session => {
+    if (session.conversationId !== conversationId) return 'moved';
+    // A question may also have been discovered between the watchdog's check and
+    // the retry's filing. Its proven authorship time still outranks that row's origin.
+    const [newer] = await readRecentEventsFromDisk(sessionId, 1, {
+      kinds: ['user_message'], orderByOrigin: true,
+      acceptEvent: event => event.kind === 'user_message' && event.automatic !== true &&
+        (!event.conversationId || event.conversationId === conversationId) &&
+        (humanQuestionAuthoredAfter(event, since) ||
+          (!event.historyOnly && (event.origin ?? event.seq) > questionOrigin))
+    });
+    return newer ? 'newer' : 'current';
+  });
 }
 
 type UserMessageEvent = Extract<SessionEvent, { kind: 'user_message' }>;
@@ -2574,7 +2648,7 @@ export async function readCompletedFinal(sessionId: string, conversationId: stri
  * Anything short of that is `pending`; nothing here picks the newest or the mounted answer.
  */
 export async function readHandoffResponse(sessionId: string, conversationId: string, anchorMessageId: string, token: string): Promise<
-  { status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' }
+  ({ status: 'complete'; text: string; messageId: string } | { status: 'pending' | 'ambiguous' }) & { ignoredPriorMessages?: number }
 > {
   const pending = { status: 'pending' } as const, ambiguous = { status: 'ambiguous' } as const;
   const entry = await ensureOpen(sessionId);
@@ -2589,12 +2663,34 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   });
   if (entry.nextSeq !== revision || events.length >= MAX_EVENT_TAIL) return pending;
   const turns = entry.summary.timelineTurns;
-  const next = events.findIndex(event => event.kind === 'user_message' && !injectedUserMessage(event, turns));
+  // Presentation grouping can move a late final across a newer native question.
+  // Handoff intervals belong to durable first appearance, not display order.
+  events.sort((a, b) => positionOf(a) - positionOf(b) || a.seq - b.seq);
+  const next = events.findIndex(event => event.kind === 'user_message' &&
+    (continuationMarkerOf(event.message.text) !== null || !injectedUserMessage(event, turns)));
   // The source turn can end after the handoff was sent: an interrupted or stopped turn whose end
   // the page reports only on its next load. That end belongs to the turn before the request, so a
   // bare `turn_end` of a turn with no start and no answer in this interval is not a second answer.
   // On 2026-10-12 such an end, recorded with the handoff, kept a finished brief from being captured.
-  const bounded = next < 0 ? events : events.slice(0, next);
+  let ignoredPriorMessages = 0;
+  const bounded = (next < 0 ? events : events.slice(0, next)).filter(event => {
+    if (event.kind !== 'assistant_message' || !event.turnId) return true;
+    const owner = turns?.[responseTurnId(turns, event.turnId)];
+    if (!owner?.questionId || owner.questionId === anchorMessageId || owner.origin >= positionOf(anchor)) return true;
+    const question = entry.messages.get(`user_message\u0000${owner.questionId}`);
+    // A late final can first appear after the handoff request even though both its response
+    // and its exact opening question precede it. Keep unknown owners and same-question retries
+    // in the ambiguity check.
+    // Legacy unscoped messages are provably from this conversation only when
+    // the session has never been attached to another native chat.
+    const onlyThisChat = entry.summary.chatIds.length === 1 && entry.summary.chatIds[0] === conversationId;
+    if (question?.kind !== 'user_message' ||
+        (question.conversationId === undefined ? !onlyThisChat : question.conversationId !== conversationId) ||
+        positionOf(question) >= positionOf(anchor)) return true;
+    ignoredPriorMessages++;
+    return false;
+  });
+  const decision = ignoredPriorMessages ? { ignoredPriorMessages } : {};
   const answering = new Set(bounded.filter(event => event.kind === 'turn_start' || event.kind === 'assistant_message')
     .flatMap(event => event.turnId ? [responseTurnId(turns, event.turnId)] : []));
   const interval = bounded.filter(event => event.kind !== 'turn_end' || !event.turnId || answering.has(responseTurnId(turns, event.turnId)));
@@ -2602,21 +2698,23 @@ export async function readHandoffResponse(sessionId: string, conversationId: str
   for (const event of interval) {
     if (event.kind === 'user_message') continue;
     if (event.turnId) generations.add(responseTurnId(turns, event.turnId));
-    else if (event.kind !== 'assistant_message' || event.final) return ambiguous;
+    else if (event.kind !== 'assistant_message' || event.final) return { ...ambiguous, ...decision };
   }
-  if (generations.size > 1) return ambiguous;
+  if (generations.size > 1) return { ...ambiguous, ...decision };
   const [generation] = generations;
   const boundary = interval.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end').at(-1);
-  if (!generation || boundary?.kind !== 'turn_end' || boundary.outcome !== 'completed') return pending;
+  if (!generation || boundary?.kind !== 'turn_end' || boundary.outcome !== 'completed') return { ...pending, ...decision };
+  const question = turns?.[generation]?.questionId;
+  if (question !== undefined && question !== anchorMessageId) return { ...ambiguous, ...decision };
   const finals = interval.filter((event): event is Extract<SessionEvent, { kind: 'assistant_message' }> =>
     event.kind === 'assistant_message' && event.final === true && !!event.messageId && !!event.message.text.trim());
-  if (finals.length > 1) return ambiguous;
+  if (finals.length > 1) return { ...ambiguous, ...decision };
   const final = finals[0];
-  if (!final) return pending;
+  if (!final) return { ...pending, ...decision };
   const text = final.message.truncated
     ? final.message.assetId ? await readOverflowText(sessionId, final.message.assetId) : null
     : final.message.text;
-  return text?.trim() ? { status: 'complete', text, messageId: final.messageId! } : pending;
+  return text?.trim() ? { status: 'complete', text, messageId: final.messageId!, ...decision } : { ...pending, ...decision };
 }
 
 /** Evidence that the FIRST outbox-authored message in a new chat received one
@@ -2849,9 +2947,11 @@ async function readRecentEventsFromDisk(
       damaged += 1;
       return;
     }
+    const text = line.toString('utf8');
+    if (!text.trim()) return;
     let parsed: SessionEvent;
     try {
-      parsed = JSON.parse(line.toString('utf8')) as SessionEvent;
+      parsed = JSON.parse(text) as SessionEvent;
     } catch {
       damaged += 1;
       return;
@@ -2888,9 +2988,11 @@ async function readRecentEventsFromDisk(
   const file = path.join(sessionDir(sessionId), 'events.jsonl');
   let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
   let cursor = 0;
+  let snapshot: BigIntStats | null = null;
   try {
     handle = await fs.open(file, 'r');
-    cursor = (await handle.stat()).size;
+    snapshot = await handle.stat({ bigint: true });
+    cursor = Number(snapshot.size);
     let bytes = 0;
     let carry = Buffer.alloc(0);
     while (cursor > 0 && scanning() && bytes < readBudget) {
@@ -2905,11 +3007,10 @@ async function readRecentEventsFromDisk(
       if (firstNewline < 0) {
         // A corrupt/no-newline tail used to repeatedly copy the complete 8 MiB budget:
         // 64 KiB + 128 KiB + ... . Retain only one maximum event while seeking a boundary.
-        if (joined.length > MAX_LINE_BYTES + 1) damaged += 1;
         carry = joined.subarray(0, Math.min(joined.length, MAX_LINE_BYTES + 1));
         continue;
       }
-      carry = joined.subarray(0, firstNewline);
+      carry = joined.subarray(0, Math.min(firstNewline, MAX_LINE_BYTES + 1));
       const complete = joined.subarray(firstNewline + 1);
       let endAt = complete.length;
       for (let at = complete.length - 1; at >= 0 && scanning(); at--) {
@@ -2920,7 +3021,7 @@ async function readRecentEventsFromDisk(
       }
       if (scanning() && endAt > 0) accept(complete.subarray(0, endAt));
     }
-    if (cursor === 0 && scanning() && carry.length > 0) accept(carry);
+    if (scanning() && (cursor === 0 || carry.length > MAX_LINE_BYTES)) accept(carry);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   } finally {
@@ -2939,7 +3040,9 @@ async function readRecentEventsFromDisk(
   }
   candidates.sort((left, right) => sequence(left) - sequence(right));
   const selected = forward ? candidates.slice(0, cap) : candidates.slice(Math.max(0, candidates.length - cap));
-  reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning());
+  if (damaged > 0 || recentUnreadableWarned.has(sessionId)) {
+    reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning(), await journalSnapshotStatus(file, snapshot));
+  }
   const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
   return chronological(projectTimeline(selected, timeline?.timelineTurns, timeline?.requestTurns, messages.values()));
 }
@@ -3316,8 +3419,10 @@ function normalizeSummary(id: string, raw: string): MetaCheckpoint | null {
             : null,
         agents: Array.isArray(publicSummary.agents) ? publicSummary.agents : [],
         origin: publicSummary.origin ?? null,
+        // Lineage entries are conversation ids: a damaged record's number or null is dropped here so no reader
+        // calls a string method on it.
         chatIds: Array.isArray(publicSummary.chatIds)
-          ? publicSummary.chatIds
+          ? publicSummary.chatIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
           : publicSummary.conversationId
             ? [publicSummary.conversationId]
             : [],

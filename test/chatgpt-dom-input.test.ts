@@ -1654,6 +1654,109 @@ describe('native image readiness', () => {
       read.mockRestore();
     }
   });
+  // #2474: ChatGPT can re-encode a pasted PNG to WebP and rename the tile with a timestamp.
+  const pngBytes = (width: number, height: number) => {
+    const bytes = new Uint8Array(33);
+    bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(16, width); view.setUint32(20, height);
+    return bytes;
+  };
+  it.each([
+    { scenario: 'a WebP copy at the original pixel size', expected: true },
+    { scenario: 'a WebP copy of another pixel size', height: 1080 },
+    { scenario: 'a different name', name: 'other(20261211-215426).webp' },
+    { scenario: 'a name without the timestamp', name: 'image.webp' },
+    { scenario: 'a timestamp in another extension', name: 'image(20261211-215426).gif' },
+    { scenario: 'an extra attachment', extra: true },
+    { scenario: 'a preview that is not decoded yet', decoded: false },
+    { scenario: 'a preview that is not an image data URL', src: 'https://example.invalid/a.webp' },
+    { scenario: 'an original that is not a PNG', notPng: true },
+    { scenario: 'disabled Send', disabled: true },
+  ])('checks the pixel size of a re-encoded timestamped attachment ($scenario)', async ({
+    name = 'image(20261211-215426).webp', height = 1079, extra = false, decoded = true, notPng = false, disabled = false,
+    src = 'data:image/webp;base64,YQ==', expected = false
+  }) => {
+    const input = upload();
+    input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const recordAttachments = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    button.disabled = disabled;
+    input.addEventListener('change', () => {
+      const area = document.createElement('div');
+      area.setAttribute('data-composer-attachments', '');
+      area.innerHTML = `<div role="button" aria-label="${name}"><img alt="${name}" src="${src}"><button type="button" aria-label="Quitar ${name}"></button></div>`;
+      const image = area.querySelector('img')!;
+      Object.defineProperty(image, 'complete', { value: decoded });
+      Object.defineProperty(image, 'naturalWidth', { value: decoded ? 1919 : 0 });
+      Object.defineProperty(image, 'naturalHeight', { value: decoded ? height : 0 });
+      if (extra) area.insertAdjacentHTML('beforeend', '<button type="button" aria-label="Other attachment"></button>');
+      input.form!.append(area);
+    });
+    const file = new dom.window.File([notPng ? 'a' : pngBytes(1919, 1079)], 'image.png', { type: 'image/png' });
+    try {
+      const delivery = api.uploadImages([], () => true, draft, [file])
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn();
+      void delivery.then(settled);
+      if (expected) await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      else await vi.advanceTimersByTimeAsync(600_000);
+      await expect(delivery).resolves.toBe(expected);
+      expect(recordAttachments).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    } finally {
+      draft.dispose();
+    }
+  });
+  it.each([
+    { scenario: 'matching', height: 1079, expected: true },
+    { scenario: 'different', height: 1080, expected: false },
+  ])('waits for the re-encoded preview to load before checking its pixel size ($scenario size)', async ({ height, expected }) => {
+    const input = upload();
+    input.accept = '';
+    const draft = api.captureComposerDraft('Exact app prompt');
+    const recordAttachments = vi.spyOn(draft, 'attachments');
+    const authorize = vi.fn(async () => true);
+    const click = vi.fn(() => user('Exact app prompt'));
+    button.addEventListener('click', click);
+    const name = 'image(20261211-215426).webp';
+    let image!: HTMLImageElement;
+    const size = { complete: false, width: 0, height: 0 };
+    input.addEventListener('change', () => {
+      const area = document.createElement('div');
+      area.setAttribute('data-composer-attachments', '');
+      area.innerHTML = `<div role="button" aria-label="${name}"><img alt="${name}" src="data:image/webp;base64,YQ=="><button type="button" aria-label="Quitar ${name}"></button></div>`;
+      image = area.querySelector('img')!;
+      Object.defineProperty(image, 'complete', { get: () => size.complete });
+      Object.defineProperty(image, 'naturalWidth', { get: () => size.width });
+      Object.defineProperty(image, 'naturalHeight', { get: () => size.height });
+      input.form!.append(area);
+    });
+    const file = new dom.window.File([pngBytes(1919, 1079)], 'image.png', { type: 'image/png' });
+    try {
+      const delivery = api.uploadImages([], () => true, draft, [file])
+        .then(ready => ready && draft.current() && api.send({ beforeSend: authorize }));
+      const settled = vi.fn();
+      void delivery.then(settled);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(settled).not.toHaveBeenCalled();
+      // The preview decodes later; no DOM mutation, only the load event.
+      Object.assign(size, { complete: true, width: 1919, height });
+      image.dispatchEvent(new dom.window.Event('load'));
+      if (expected) await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      else await vi.advanceTimersByTimeAsync(600_000);
+      await expect(delivery).resolves.toBe(expected);
+      expect(recordAttachments).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(authorize).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(click).toHaveBeenCalledTimes(expected ? 1 : 0);
+    } finally {
+      draft.dispose();
+    }
+  });
   it.each(['duplicate', 'disabled', 'foreign'])('does not dispatch an upload with %s native ownership', async reason => {
     const input = upload(); const changed = vi.fn(); input.addEventListener('change', changed);
     if (reason === 'duplicate') input.after(input.cloneNode());
@@ -1962,6 +2065,54 @@ describe('transport-card scan cost', () => {
     expect(api.errors()).toEqual([
       expect.objectContaining({ text: 'Stream cache expired', recoverable: true })
     ]);
+  });
+
+  // ChatGPT's own notice for a full conversation (reported on #2284): red text in an outlined card with a
+  // "Start new chat" button. The chat takes no more messages, so it is not a transport failure to retry.
+  it('records ChatGPT\'s maximum-length notice as a failure no reload can repair', () => {
+    const card = document.createElement('div');
+    card.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+    document.body.append(card);
+
+    expect(api.errors()).toEqual([expect.objectContaining({
+      text: 'You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.',
+      recoverable: false,
+      fullConversation: true
+    })]);
+  });
+
+  it('does not take the notice on a retained page that CSS hides for the maximum-length notice', () => {
+    const kept = document.createElement('div');
+    kept.setAttribute('data-app-shell-page-surface', 'true');
+    kept.style.display = 'none';
+    kept.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+    document.body.append(kept);
+
+    expect(api.errors()).toEqual([]);
+  });
+
+  it('keeps two visible notice cards with the same sentence as two occurrences', () => {
+    for (let at = 0; at < 2; at++) {
+      const card = document.createElement('div');
+      card.innerHTML = '<p>You\u2019ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button>';
+      document.body.append(card);
+    }
+
+    const found = api.errors() as Array<{ node?: unknown }>;
+    expect(found).toHaveLength(2);
+    expect(found[0]!.node).not.toBe(found[1]!.node);
+  });
+
+  it.each([
+    ['the same words written in an answer', '<div class="markdown"><p>You\'ve reached the maximum length for this conversation, but you can keep talking by starting a new chat.</p><button>Start new chat</button></div>'],
+    ['other words beside the button', '<p>You have reached the daily limit for this feature.</p><button>Start new chat</button>'],
+    ['the sentence with extra text around it', '<p>Note: you\'ve reached the maximum length for this conversation, but you can keep talking by starting a new chat. Please read the guide.</p><button>Start new chat</button>']
+  ])('does not take %s for the maximum-length notice', (_name, html) => {
+    const card = document.createElement('div');
+    card.innerHTML = html;
+    document.body.append(card);
+
+    expect(api.errors()).toEqual([]);
   });
 
   it.each([500, 5000])('rejects a %i-character container before reading its rendered text', length => {

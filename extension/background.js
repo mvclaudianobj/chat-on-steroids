@@ -1353,6 +1353,27 @@ const workerStampReady = (async () => {
   }
 })();
 
+/**
+ * The proof the app minted for this worker, when it runs in the app's own browser (#2356). The app hands it over the
+ * worker's own channel, so no other process or page can present it. Empty until the app has answered; polls without it
+ * are simply not verified. It travels only on authenticated browser-control requests, never on discovery probes or
+ * pairing, so a listener that merely answers `/hello` never sees it.
+ */
+let workerInstance = '';
+let workerInstanceFlight = null;
+function loadWorkerInstance() {
+  if (!globalThis.__cosBrowserWorker || workerInstance || workerInstanceFlight) return;
+  workerInstanceFlight = globalThis.__cosBrowserWorker.call('cos.workerInstance', [])
+    .then(value => { if (typeof value === 'string') workerInstance = value; })
+    .catch(() => {})
+    .finally(() => { workerInstanceFlight = null; });
+}
+
+function workerInstanceHeaders(path) {
+  loadWorkerInstance();
+  return workerInstance && path === '/browser-control' ? { 'x-extension-instance': workerInstance } : {};
+}
+
 /** Lets the app say plainly when the two halves are out of step. */
 function versionHeaders() {
   let version = '0';
@@ -1630,6 +1651,7 @@ async function call(path, init = {}, retried = false, proofRetried = false) {
           ...(init.body ? { 'content-type': 'application/json' } : {}),
           ...versionHeaders(),
           ...(requestedSlot !== null ? { 'x-extension-slot': String(requestedSlot) } : {}),
+          ...workerInstanceHeaders(path),
           authorization: `Bearer ${token}`
         }
       },
@@ -5581,7 +5603,8 @@ const HANDLERS = {
     // `tunnelId` is the connector's own tunnel from ChatGPT's plugin page; the app accepts it as
     // enrollment proof only when it equals the tunnel it serves for that surface.
     const tunnelId = typeof message.tunnelId === 'string' && /^tunnel_[a-zA-Z0-9]{8,80}$/.test(message.tunnelId) ? message.tunnelId : undefined;
-    const body = JSON.stringify({ action: message.action, id: message.id, appId: message.appId, connectorName: message.connectorName, tools: message.tools, versionId: message.versionId, error: message.error, tunnelId });
+    const diagnostic = message.action === 'fail' && ['schema_bound', 'schema_shape', 'schema_accessor'].includes(message.diagnostic) ? message.diagnostic : undefined;
+    const body = JSON.stringify({ action: message.action, id: message.id, appId: message.appId, connectorName: message.connectorName, tools: message.tools, versionId: message.versionId, error: message.error, tunnelId, diagnostic });
     if (body.length > 310000) return { ok: false };
     const result = await call('/plugin-refresh', { method: 'POST', body });
     if (!ownsDocument(source) || pluginRefreshMarker(await chrome.tabs.get(source.tab)) !== message.id) return { ok: false };
@@ -6651,10 +6674,13 @@ async function environmentDiagnostics() {
   let page = null;
   if (awake.length) {
     try {
-      const reply = await tabReply(awake[0].id, { type: 'clf-page-checks' });
+      // A structural picker miss is read again after five seconds, so this answer may take a little longer.
+      const reply = await tabReply(awake[0].id, { type: 'clf-page-checks' }, undefined, 9000);
       if (reply && typeof reply === 'object') {
         page = {
           composer: reply.composer === true, sendArea: reply.sendArea === true, modelMenu: reply.modelMenu === true, plusMenu: reply.plusMenu === true,
+          ...(typeof reply.modelPicker === 'string' && /^(?:ok|not-shown|hydrating|unknown|drift:(?:no-owner|no-models-data|over-bounds|no-version|no-choice|selection-mismatch|invalid-reply))$/.test(reply.modelPicker) ? { modelPicker: reply.modelPicker } : {}),
+          ...(typeof reply.modelPickerEpisode === 'string' && /^[0-9a-f]{8}\.[1-9][0-9]{0,5}$/.test(reply.modelPickerEpisode) ? { modelPickerEpisode: reply.modelPickerEpisode } : {}),
           ...(typeof reply.renameControl === 'boolean' ? { renameControl: reply.renameControl } : {}),
           language: typeof reply.language === 'string' && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(reply.language) ? reply.language : null
         };

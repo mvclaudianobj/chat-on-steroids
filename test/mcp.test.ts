@@ -31,7 +31,7 @@ import { lastToolCallAt, type ToolContext } from '../src/main/mcp/tools.js';
 import { publishPluginSurface, pluginRefreshStatuses, resetPluginRefreshForTests } from '../src/main/plugin-refresh.js';
 import { friendlyError } from '../src/main/mcp/kernel.js';
 import { serverInstructions } from '../src/main/mcp/instructions.js';
-import { SURFACE_LIST, surfaceDefinition, type SurfaceId } from '../src/main/mcp/surfaces.js';
+import { SURFACE_LIST, surfaceDefinition, desktopToolNames, surfaceIsUseful, type SurfaceId } from '../src/main/mcp/surfaces.js';
 import {
   createSession,
   initSessionStore,
@@ -1958,6 +1958,54 @@ describe('desktop capabilities', () => {
   beforeEach(() => { getConfig().ui.desktopUnattributed = true; });
   afterEach(() => { delete getConfig().ui.desktopUnattributed; });
 
+  it('omits browser MCP tools from discovery without removing native desktop tools', async () => {
+    const config = getConfig();
+    const previous = config.mcp;
+    const previousAllowance = config.multiAgent.allowUnattributedCalls;
+    try {
+      // The HTTP fixture has no chat identity; code mode has its own unattributed-call gate.
+      config.multiAgent.allowUnattributedCalls = true;
+      const mcp = { ...previous, browserToolsEnabled: false };
+      config.mcp = mcp;
+      ctx.readOnly = false;
+      ctx.caps = withCaps({ screen: true, control: true, clipboardRead: true, clipboardWrite: true });
+      const names = toolNames(await desktop('tools/list'));
+      expect(serverInstructions(ctx, 'core')).not.toContain('browser_snapshot');
+      expect(serverInstructions(ctx, 'core')).not.toContain('background browser tabs');
+      expect(surfaceDefinition('desktop').description).not.toContain('browser tabs');
+      expect(serverInstructions(ctx, 'desktop')).not.toContain('browser_snapshot');
+      expect(failed(await desktop('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } }))).toBe(true);
+      for (const name of BROWSER_TOOLS) expect(names).not.toContain(name);
+      if (names.includes('exec')) {
+        const script = await desktop('tools/call', { name: 'exec', arguments: { code: 'text(ALL_TOOLS.map(t => t.name));' } });
+        expect(failed(script), textOf(script)).toBe(false);
+        for (const name of BROWSER_TOOLS) expect(textOf(script)).not.toContain(name);
+      }
+      if (IS_WINDOWS) {
+        for (const name of WINDOWS_COMPUTER_METHODS) expect(names).toContain(name);
+        expect(names).toContain('read_clipboard');
+        expect(names).toContain('write_clipboard');
+      } else if (process.platform === 'darwin') {
+        expect(names).toContain('observe');
+        expect(names).toContain('computer');
+      }
+      const linux = config.ui.linuxDesktopEnabled;
+      try {
+        config.ui.linuxDesktopEnabled = false;
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual([]);
+        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(false);
+        config.ui.linuxDesktopEnabled = true;
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual(['linux_observe', 'linux_act']);
+        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(true);
+      } finally { config.ui.linuxDesktopEnabled = linux; }
+      config.mcp = { ...previous, browserToolsEnabled: true };
+      expect(toolNames(await desktop('tools/list'))).toEqual(expect.arrayContaining([...BROWSER_TOOLS]));
+    } finally {
+      config.mcp = previous;
+      config.multiAgent.allowUnattributedCalls = previousAllowance;
+    }
+  });
+
   it.skipIf(!IS_WINDOWS && process.platform !== 'darwin')('refuses desktop control for a call without a known chat unless the person allowed it (2026-10-30)', async () => {
     ctx.readOnly = false;
     ctx.caps = withCaps({ screen: true, control: true });
@@ -2747,6 +2795,11 @@ describe('bounded output', () => {
     expect(text).toContain('lines 1-1 of 2');
   });
 
+  const GLOB_SCAN_TEST_TIMEOUT_MS = 120_000;
+  // Creating 5,000 files and removing them again takes 3 to 7 seconds on the hosted Windows runner (38 passing CI runs on
+  // 2026-12-12 and 13; one took 21 s). In one run the file system stalled for over 30 s twice in a row, so the default 30 s
+  // limit and its one retry both timed out while the rerun passed in 4.9 s. The scan itself is not slow: the limit is for
+  // the setup and cleanup, so this one test gets more room than the default.
   it('reports an exhausted glob scan instead of claiming there were no matches', async () => {
     const broad = path.join(approved, 'glob-scan-cap');
     await fs.mkdir(broad, { recursive: true });
@@ -2773,7 +2826,7 @@ describe('bounded output', () => {
     } finally {
       await fs.rm(broad, { recursive: true, force: true });
     }
-  });
+  }, GLOB_SCAN_TEST_TIMEOUT_MS);
 
   it('does not call an exactly-full glob result truncated until a 21st match actually exists', async () => {
     const folder = path.join(approved, 'exact-glob-cap');

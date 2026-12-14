@@ -414,7 +414,7 @@ const capabilitiesSchema = z
  * honour in front of the model.
  */
 export const MAX_MCP_INSTRUCTIONS_CHARS = 4000;
-const DEFAULT_MCP = { instructions: '', persistentUrls: false, suppressUnattributedNotices: false } as const;
+const DEFAULT_MCP = { instructions: '', persistentUrls: false, suppressUnattributedNotices: false, browserToolsEnabled: true } as const;
 /** Off for fresh installs and for every config written before the switches existed. */
 const DEFAULT_CONTROL_API = { enabled: false, bind: { kind: 'loopback' }, allowActions: false, coreTools: false, companyChatApproval: 'auto' } as const;
 /** Off for fresh installs and for every config written before the switch existed. */
@@ -552,6 +552,7 @@ const configSchema = z.object({
     cosBrowserCacheIdleMinutes: z.number().int().min(5).max(240).optional().default(10).catch(10),
     cosBrowserCacheLastClearedAt: z.object({ 1: z.number().int().nonnegative().optional(), 2: z.number().int().nonnegative().optional(), 3: z.number().int().nonnegative().optional() }).optional().catch(undefined),
     minimizeToTray: z.boolean(),
+    showTrayIcon: z.boolean().optional().default(true).catch(true),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional().default(false),
     turnNotifications: z.boolean().optional().default(true),
@@ -804,7 +805,8 @@ const configSchema = z.object({
         .catch(DEFAULT_MCP.instructions),
       // Opt-in only: a malformed value repairs to off, the rotating default.
       persistentUrls: z.boolean().optional().default(false).catch(false),
-      suppressUnattributedNotices: z.boolean().optional().default(false).catch(false)
+      suppressUnattributedNotices: z.boolean().optional().default(false).catch(false),
+      browserToolsEnabled: z.boolean().optional().default(true).catch(true)
     })
     .optional()
     .default({ ...DEFAULT_MCP })
@@ -866,7 +868,7 @@ export function defaultConfig(platform: NodeJS.Platform = process.platform, rele
     // Fresh installs refresh changed connector tools on their own: a permission chosen in Setup
     // changes the tool list, and nothing else tells a new user to refresh the plugin in ChatGPT.
     // Older configs keep the schema default (off).
-      ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 5 }), closeIdleTabsMinutes: 5, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, autoConnect: false, startAtLogin: false, keepAwake: false, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, secondarySlotBridgePortMigrationVersion: SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
+      ui: { slots: defaultSlots({ chatBrowser: 'chrome', tabsToKeepOpen: undefined, closeIdleTabsMinutes: 5 }), closeIdleTabsMinutes: 5, cosBrowserCacheCleanupEnabled: true, cosBrowserCacheCleanupIntervalDays: 1, cosBrowserCacheIdleMinutes: 10, cosBrowserCacheLastClearedAt: {}, marksSystemPromptEnabled: true, minimizeToTray: true, showTrayIcon: true, autoConnect: false, startAtLogin: false, keepAwake: true, keepScreenAwake: false, cosBrowserMinimize: 'taskbar', turnNotifications: true, archiveRetentionDays: 30, archiveRetentionPins: [], archiveRetentionPinsReady: false, sounds: false, rotateTurnMinutes: 30, rotateStopFallback: true, rotateStopFallbackAdopted: true, contextThresholdMigrationAdopted: true, secondarySetupOwnershipMigrationAdopted: true, secondarySlotBridgePortMigrationVersion: SECONDARY_SLOT_BRIDGE_PORT_MIGRATION_VERSION, localAppUsage: true, claudeNativeLoopDefault: false, privacyScreenshots: false, secretsShield: true, theme: 'dark', autoRefreshPlugins: true, autoSelectSkills: false, backgroundChats: true, backgroundPlacement: 'window', autoContinue: true, followUp: 'steer', enterSends: true, browserBridgePort: 'auto', followOutput: true, mentionCore: true, mentionPlugins: false, linuxDesktopEnabled: false,
       // The built-in browser is opt-in: Chrome with the companion stays the default for new and
       // existing installs alike, and the built-in one runs only once someone chooses it.
       chatBrowser: 'chrome' },

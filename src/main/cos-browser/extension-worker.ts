@@ -15,6 +15,8 @@
  * Nothing here imports Electron: the worker and its registry are the small interfaces below.
  */
 
+import { WORKER_INSTANCE_CALL, mintWorkerInstance, releaseWorkerInstance } from './worker-instance.js';
+
 export interface WorkerLike {
   readonly scope: string;
   isDestroyed(): boolean;
@@ -54,6 +56,8 @@ export class ExtensionWorkerLink {
   private readonly workers = new Map<number, WorkerLike>();
   private readonly ready = new Set<number>();
   private readonly keepAlive = new Map<number, { end(): void }>();
+  /** The proof each linked worker holds that its polls come from the app's own browser (#2356). */
+  private readonly instances = new Map<number, string>();
   private readonly pending: Array<[string, unknown[]]> = [];
   private dropped = 0;
   private closed = false;
@@ -114,6 +118,7 @@ export class ExtensionWorkerLink {
     this.keepAlive.delete(versionId);
     if (status === 'stopping') return;
     // A running browser keeps its extension running.
+    this.releaseInstance(versionId);
     if (this.workers.delete(versionId)) this.wake();
   }
 
@@ -150,6 +155,7 @@ export class ExtensionWorkerLink {
       try { task.end(); } catch { /* the worker is already gone */ }
     }
     this.keepAlive.clear();
+    for (const versionId of [...this.instances.keys()]) this.releaseInstance(versionId);
     this.workers.clear();
     this.ready.clear();
     this.boundVersionId = null;
@@ -199,10 +205,13 @@ export class ExtensionWorkerLink {
       const incarnation = this.incarnations.get(versionId)!;
       // A worker that outlived an earlier link still holds that link's handler.
       worker.ipc.removeHandler(API_CHANNEL);
+      // A different worker object is a different instance: retire its previous HTTP proof.
+      this.releaseInstance(versionId);
+      const instance = mintWorkerInstance();
+      this.instances.set(versionId, instance);
       worker.ipc.handle(API_CHANNEL, (event, name, args) => {
         const refusalReason = (): string | null => {
-          const origin = event as { type?: unknown; versionId?: unknown;
-            serviceWorker?: unknown; session?: unknown } | null;
+          const origin = event as { type?: unknown; versionId?: unknown; serviceWorker?: unknown; session?: unknown } | null;
           if (!origin) return 'ipc-event-missing';
           if (origin.type !== 'service-worker') return 'ipc-event-not-service-worker';
           if (origin.versionId !== versionId) return 'worker-version-mismatch';
@@ -212,19 +221,14 @@ export class ExtensionWorkerLink {
           if (this.stopping.has(versionId)) return 'worker-stopping';
           if (this.awaitingReplacement.has(versionId)) return 'worker-replacement-pending';
           if (this.newestVersionId !== versionId) return 'worker-not-current';
-          if (this.workers.get(versionId) !== worker || this.incarnations.get(versionId) !== incarnation)
-            return 'worker-incarnation-mismatch';
+          if (this.workers.get(versionId) !== worker || this.incarnations.get(versionId) !== incarnation) return 'worker-incarnation-mismatch';
           if (this.registry.getWorkerFromVersionID(versionId) !== worker) return 'worker-registry-mismatch';
           if (worker.scope !== this.scope) return 'worker-scope-mismatch';
           if (worker.isDestroyed()) return 'worker-destroyed';
           return null;
         };
-        const origin: NativeWorkerOrigin = {
-          versionId,
-          incarnation,
-          refusalReason,
-          isCurrent: () => refusalReason() === null
-        };
+        if (name === WORKER_INSTANCE_CALL) return refusalReason() === null ? { ok: true, value: instance } : { ok: false };
+        const origin: NativeWorkerOrigin = { versionId, incarnation, refusalReason, isCurrent: () => refusalReason() === null };
         return this.answer(String(name), args, origin);
       });
     }
@@ -282,9 +286,17 @@ export class ExtensionWorkerLink {
     }
     try { this.keepAlive.get(versionId)?.end(); } catch { /* worker already stopped */ }
     this.keepAlive.delete(versionId);
+    this.releaseInstance(versionId);
     this.workers.delete(versionId);
     this.incarnations.delete(versionId);
     this.awaitingReplacement.delete(versionId);
+  }
+
+  private releaseInstance(versionId: number): void {
+    const instance = this.instances.get(versionId);
+    if (instance === undefined) return;
+    this.instances.delete(versionId);
+    releaseWorkerInstance(instance);
   }
 
   private live(): WorkerLike[] {

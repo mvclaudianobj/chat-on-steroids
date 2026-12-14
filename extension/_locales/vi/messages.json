@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "ChatGPT đã thay thế ô soạn thảo khi chèn nội dung khởi tạo"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "ChatGPT không hiển thị ô soạn thảo khả dụng để bắt đầu"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "ChatGPT không hiển thị lại ô soạn thảo khả dụng sau khi chọn mô hình"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "ChatGPT đã có một bản nháp chưa gửi. Hãy gửi hoặc xóa bản nháp đó trong trình duyệt này trước khi thử lại."
   },
+  "content_delivery_signed_out": {
+    "message": "Trình duyệt này chưa đăng nhập ChatGPT. Hãy đăng nhập ChatGPT ở đó rồi gửi lại."
+  },
   "content_delivery_model_unconfirmed": {
     "message": "Không thể xác nhận mô hình hoặc mức suy luận được yêu cầu"
   },
@@ -505,6 +511,12 @@
   },
   "content_goal_wait_workers": {
     "message": "Đang chờ các tác nhân phụ của cuộc trò chuyện này"
+  },
+  "content_goal_wait_slots": {
+    "message": "Đang chờ chỗ trống (Số cuộc trò chuyện làm việc cùng lúc)"
+  },
+  "content_goal_wait_paused": {
+    "message": "ChatGPT yêu cầu chậm lại · chờ đến giờ đã báo"
   },
   "content_goal_writing_first_message": {
     "message": "$1 đang viết tin nhắn đầu tiên"
@@ -782,9 +794,6 @@
   "popup_connect": {
     "message": "Kết nối"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "Kết nối với Chat Marks"
-  },
   "popup_copied": {
     "message": "đã sao chép"
   },
@@ -961,18 +970,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Có thể kết nối ứng dụng · Cổng $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Chrome phụ trợ · Slot $1 · cổng 8701 · công cụ điều hướng"
-  },
-  "popup_accessory_busy": {
-    "message": "Chrome phụ trợ · cổng 8701 · Slot $1 đang sử dụng"
-  },
-  "popup_accessory_free": {
-    "message": "Chrome phụ trợ · cổng 8701 · đang rảnh"
-  },
-  "popup_accessory_release": {
-    "message": "Giải phóng Chrome phụ trợ"
   },
   "popup_state_disconnected": {
     "message": "Đã ngắt kết nối"
@@ -1187,12 +1184,6 @@
   "popup_app_not_running_help": {
     "message": "Hãy chắc rằng Chat Marks đang mở trên máy tính này. Tiện ích sẽ tự kết nối."
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "ChatGPT không hiển thị ô soạn thảo khả dụng để bắt đầu"
-  },
-  "content_delivery_signed_out": {
-    "message": "Trình duyệt này chưa đăng nhập ChatGPT. Hãy đăng nhập ChatGPT ở đó rồi gửi lại."
-  },
   "content_workers_finished": {
     "message": "$1 đã hoàn tất"
   },
@@ -1235,11 +1226,20 @@
   "content_revival_draft_appeared": {
     "message": "Có nội dung được nhập vào cuộc trò chuyện trong lúc chuẩn bị đánh thức worker, nên lệnh đánh thức không thay thế nó."
   },
-  "content_goal_wait_slots": {
-    "message": "Đang chờ chỗ trống (Số cuộc trò chuyện làm việc cùng lúc)"
+  "popup_connect_to_chat_marks": {
+    "message": "Kết nối với Chat Marks"
   },
-  "content_goal_wait_paused": {
-    "message": "ChatGPT yêu cầu chậm lại · chờ đến giờ đã báo"
+  "popup_chrome_accessory": {
+    "message": "Chrome phụ trợ · Slot $1 · cổng 8701 · công cụ điều hướng"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome phụ trợ · cổng 8701 · Slot $1 đang sử dụng"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome phụ trợ · cổng 8701 · đang rảnh"
+  },
+  "popup_accessory_release": {
+    "message": "Giải phóng Chrome phụ trợ"
   },
   "popup_slot_1": {
     "message": "Slot 1 · cổng 8765"
@@ -1273,5 +1273,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "Slot này chưa cho phép tiện ích Chrome. Trong Chat Marks, mở Cài đặt → Slot, bật “Cho phép tiện ích Chrome trên slot này”, lưu rồi kết nối lại."
+  },
+  "content_stage_retrying_open": {
+    "message": "Đang thử mở lại cuộc trò chuyện mới"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT không mở dự án kịp thời. Bản bàn giao đã được lưu; ứng dụng sẽ thử lại lúc $1."
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT không mở dự án kịp thời. Bản bàn giao đã được lưu; ứng dụng sẽ sớm thử lại."
   }
 }

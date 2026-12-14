@@ -17,18 +17,24 @@ interface Pending {
   claiming: boolean;
   claimSlot?: ChatSlot;
   allowed: () => Promise<boolean>;
+  expectedGeneration?: string;
+  answeredBinding?: BrowserBinding;
   finish: (result: BrowserResult) => void;
 }
 type BrowserTransport = 'cos' | 'chrome-accessory';
+/** App-verified identity of one continuous built-in browser worker. */
+export interface BrowserBinding { verified: boolean; generation?: string }
 /** Browser runtime reported by its authenticated extension; unknown stays explicit. */
 export type BrowserHost = 'cos' | 'browser' | 'unknown';
-const browserHost = (value: unknown): BrowserHost => value === 'cos' || value === 'browser' ? value : 'unknown';
+export const browserHost = (value: unknown): BrowserHost => value === 'cos' || value === 'browser' ? value : 'unknown';
+const STALE_BINDING = 'BROWSER_BINDING_STALE: the built-in browser was replaced, reconnected or is not verified. List browsers again for its current binding.';
+const UNCONFIRMED_AFTER_REPLACEMENT = 'BROWSER_RESULT_UNCONFIRMED: the browser host was replaced after the operation was dispatched. Inspect the tab before repeating any action.';
 const uuid = /^[a-f\d-]{36}$/i;
 const tabHandle = /^([a-f\d-]{36}):(\d+)$/i;
 
 export class BrowserControlBroker {
   private epoch = randomUUID();
-  private clients = new Map<string, { name: string; seen: number; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost }>();
+  private clients = new Map<string, { name: string; seen: number; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost; instance: string | null; generation: string | null }>();
   private pending = new Map<string, Pending>();
   private accessoryLease: { slot: ChatSlot; browserId: string; conversationId: string | null; touchedAt: number } | null = null;
 
@@ -63,28 +69,34 @@ export class BrowserControlBroker {
     return lease?.conversationId === conversationId ? this.releaseAccessoryLease('chat-ended') : false;
   }
 
-  browsers(slot?: ChatSlot): Array<{ id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost }> {
+  browsers(slot?: ChatSlot): Array<{ id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost; binding: BrowserBinding }> {
     const now = Date.now();
     const current = [...this.clients].filter(([, client]) => now - client.seen < BROWSER_LIMITS.presenceMs && (slot === undefined || client.slot === slot));
     // One Chrome profile can be connected to more than one slot listener. Present one
     // browser identity and prefer its most recently authenticated transport route.
-    const unique = new Map<string, { id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost; seen: number }>();
+    const unique = new Map<string, { id: string; name: string; enabled: boolean; slot: ChatSlot; transport: BrowserTransport; host: BrowserHost; binding: BrowserBinding; seen: number }>();
     for (const [key, client] of current) {
       const id = key.slice(key.indexOf(':') + 1);
       const previous = unique.get(id);
       if (!previous || client.seen > previous.seen)
-        unique.set(id, { id, name: client.name, enabled: client.enabled, slot: client.slot, transport: client.transport, host: client.host, seen: client.seen });
+        unique.set(id, { id, name: client.name, enabled: client.enabled, slot: client.slot, transport: client.transport, host: client.host, binding: client.generation ? { verified: true, generation: client.generation } : { verified: false }, seen: client.seen });
     }
     return [...unique.values()].map(({ seen: _seen, ...browser }) => browser);
   }
 
-  poll(slot: ChatSlot, browserId: string, name: string, enabled: boolean, transport: BrowserTransport = 'chrome-accessory', host?: unknown): { epoch: string; requests: string[] } {
+  poll(slot: ChatSlot, browserId: string, name: string, enabled: boolean, transport: BrowserTransport = 'chrome-accessory', host?: unknown, instance?: string | null): { epoch: string; requests: string[]; unproven?: true } {
     this.expireAccessoryLease();
     if (!uuid.test(browserId)) throw new Error('Invalid browser identity');
     for (const [key, client] of this.clients) if (Date.now() - client.seen >= BROWSER_LIMITS.presenceMs) this.clients.delete(key);
     const key = `${slot}:${browserId}`;
     if (!this.clients.has(key) && this.clients.size >= BROWSER_LIMITS.clients) throw new Error('Too many browser connections');
-    this.clients.set(key, { name: name.slice(0, 80), seen: Date.now(), enabled, slot, transport, host: browserHost(host) });
+    const known = this.clients.get(key);
+    const verified = [...this.clients].find(([clientKey, client]) => clientKey.slice(clientKey.indexOf(':') + 1) === browserId && !!client.instance)?.[1];
+    const proof = typeof instance === 'string' && instance.length > 0 && browserHost(host) === 'cos' && transport === 'cos' ? instance : null;
+    if (verified && (!proof || verified.instance !== proof)) return { epoch: this.epoch, requests: [], unproven: true };
+    const generation = proof ? ((known?.instance === proof && known.generation) || (verified?.instance === proof && verified.generation) || randomUUID()) : null;
+    this.clients.set(key, { name: name.slice(0, 80), seen: Date.now(), enabled, slot, transport, host: browserHost(host), instance: proof, generation });
+    if (known?.generation && known.generation !== generation) this.retireGeneration(slot, browserId, generation);
     return { epoch: this.epoch, requests: enabled ? [...this.pending].filter(([, p]) => p.browserId === browserId &&
       p.transport === transport && (transport === 'chrome-accessory' || p.transportSlot === slot) && !p.claimed && !p.claiming)
       .map(([id]) => id) : [] };
@@ -101,10 +113,12 @@ export class BrowserControlBroker {
     if (!p || p.browserId !== browserId || epoch !== this.epoch || p.claimed || p.claiming ||
       (p.transport === 'cos' ? p.transportSlot !== slot : !this.pairedTransport(slot, browserId, p.transport))) return null;
     p.claiming = true;
+    const answeringBinding = this.bindingOf(p.transportSlot, p.browserId);
     const allowed = await p.allowed().catch(() => false);
     // Async policy reads cannot revive an expired/retired request.
     if (this.pending.get(id) !== p || p.command.expiresAt <= Date.now()) return null;
     if (!allowed) { p.finish({ error: 'BROWSER_PERMISSION_REVOKED: request was not dispatched.' }); return null; }
+    if (p.expectedGeneration !== undefined && this.generationOf(p.transportSlot, p.browserId) !== p.expectedGeneration) { p.finish({ error: STALE_BINDING + ' The request was not dispatched.' }); return null; }
     // Only the bridge supplies these proofs from the canonical request index. A browser's
     // held-owner hints never authorize another session or the legacy anonymous principal.
     const aliases = [...new Set(ownerProofs.slice(0, 32)
@@ -113,6 +127,7 @@ export class BrowserControlBroker {
     if (aliases.length) p.command.ownerAliases = aliases;
     p.claimSlot = slot;
     p.claimed = true;
+    p.answeredBinding = answeringBinding;
     return p.command;
   }
 
@@ -120,6 +135,7 @@ export class BrowserControlBroker {
     const p = this.pending.get(id);
     if (!p || p.claimSlot !== slot || p.browserId !== browserId || epoch !== this.epoch || !p.claimed ||
       (p.transport === 'cos' ? p.transportSlot !== slot : !this.pairedTransport(slot, browserId, p.transport))) return false;
+    if (p.expectedGeneration !== undefined && this.generationOf(p.transportSlot, browserId) !== p.expectedGeneration) { p.finish({ error: UNCONFIRMED_AFTER_REPLACEMENT }); return false; }
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > BROWSER_LIMITS.resultBytes) {
       p.finish({ error: 'BROWSER_RESULT_TOO_LARGE: operation may have completed; inspect before repeating it.' });
     } else p.finish(result);
@@ -131,7 +147,8 @@ export class BrowserControlBroker {
     if (!p || p.claimSlot !== slot || p.browserId !== browserId || epoch !== this.epoch || !p.claimed ||
       (p.transport === 'cos' ? p.transportSlot !== slot : !this.pairedTransport(slot, browserId, p.transport))) return false;
     const allowed = await p.allowed().catch(() => false);
-    return allowed && this.pending.get(id) === p && p.command.expiresAt > Date.now();
+    const current = p.expectedGeneration === undefined || this.generationOf(p.transportSlot, browserId) === p.expectedGeneration;
+    return allowed && current && this.pending.get(id) === p && p.command.expiresAt > Date.now();
   }
 
   async execute(tool: BrowserTool, input: Record<string, unknown>, owner: string, conversationId: string | null,
@@ -179,21 +196,26 @@ export class BrowserControlBroker {
     }
     onRoute?.(client.transport);
     delete args.browserId;
+    const expectedGeneration = typeof args.expectedGeneration === 'string' ? args.expectedGeneration : undefined;
+    delete args.expectedGeneration;
+    if (expectedGeneration !== undefined && client.binding.generation !== expectedGeneration) return { error: STALE_BINDING + ' Nothing was dispatched.' };
     const id = randomUUID();
     const command: BrowserCommand = { id, epoch: this.epoch, slot, owner, conversationId, tool, args, expiresAt: Date.now() + BROWSER_LIMITS.timeoutMs };
     // Which browser answered (community #482), from the broker's own record of the poll; `transport` already says
     // whether it is the built-in browser (cos) or the Chrome accessory.
-    const answered = { id: browserId, name: client.name, host: client.host, slot: client.slot, transport: client.transport };
+    const answered = { id: browserId, name: client.name, host: client.host, slot: client.slot, transport: client.transport, binding: client.binding };
+    let entry: Pending | undefined;
     const result = await new Promise<BrowserResult>(resolve => {
       const timer = setTimeout(() => p.finish({ error: p.claimed
         ? 'BROWSER_RESULT_UNCONFIRMED: the operation was dispatched but its result was not received. Inspect the tab before repeating any action.'
         : 'BROWSER_NOT_DISPATCHED: the extension did not claim this request before its deadline.' }), BROWSER_LIMITS.timeoutMs);
       timer.unref?.();
-      const p: Pending = { browserId, slot, transportSlot: client.slot, transport: client.transport, command, claimed: false, claiming: false, allowed, finish: result => {
+      const p: Pending = { browserId, slot, transportSlot: client.slot, transport: client.transport, command, claimed: false, claiming: false, allowed, expectedGeneration, finish: result => {
         if (this.pending.get(id) !== p) return;
         this.pending.delete(id); clearTimeout(timer);
         resolve(result);
       } };
+      entry = p;
       this.pending.set(id, p);
       this.wake();
     });
@@ -201,9 +223,24 @@ export class BrowserControlBroker {
     // its own record of the poll, so the extension's reply cannot name another browser.
     const value = result.value;
     if (tool === 'browser_tabs' && args.action === 'list' && value && typeof value === 'object' && !Array.isArray(value)) {
-      return { ...result, value: { ...value, browser: answered } };
+      return { ...result, value: { ...value, browser: { ...answered, binding: entry?.answeredBinding ?? answered.binding } } };
     }
     return result;
+  }
+
+  private bindingOf(slot: ChatSlot, browserId: string): BrowserBinding {
+    const generation = this.generationOf(slot, browserId);
+    return generation ? { verified: true, generation } : { verified: false };
+  }
+  private generationOf(slot: ChatSlot, browserId: string): string | null {
+    const client = this.clients.get(`${slot}:${browserId}`);
+    return client && Date.now() - client.seen < BROWSER_LIMITS.presenceMs ? client.generation : null;
+  }
+  private retireGeneration(slot: ChatSlot, browserId: string, current: string | null): void {
+    for (const p of [...this.pending.values()]) {
+      if (p.transportSlot !== slot || p.browserId !== browserId || p.expectedGeneration === undefined || p.expectedGeneration === current) continue;
+      p.finish({ error: p.claimed ? UNCONFIRMED_AFTER_REPLACEMENT : STALE_BINDING + ' The request was not dispatched.' });
+    }
   }
 
   reset(): void {

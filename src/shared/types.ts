@@ -226,6 +226,8 @@ export interface UiPrefs {
   /** Set once the notice that the CoS browser hid to the tray, still running, was shown. */
   cosBrowserTrayHint?: boolean;
   minimizeToTray: boolean;
+  /** Whether to show the system tray / menu bar icon (macOS option, default true). */
+  showTrayIcon?: boolean;
   autoConnect: boolean;
   startAtLogin?: boolean;
   /** A notification when a chat finishes a turn while the window is in the background. Missing means on. */
@@ -512,6 +514,8 @@ export interface McpSettings {
   persistentUrls?: boolean;
   /** Omit informational identity notices when unattributed calls are allowed. Off by default. */
   suppressUnattributedNotices?: boolean;
+  /** Expose CoS browser MCP tools independently of native Desktop permissions. On by default. */
+  browserToolsEnabled?: boolean;
 }
 
 /** The opt-in local control API for an agent watching this app (`src/main/control-api.ts`). */
@@ -726,6 +730,11 @@ export interface LogEntry {
 
 /** What the renderer needs to know about the extension bridge, without any secrets. */
 export interface BridgeStatus {
+  /**
+   * Conversation ids a browser that is still polling reports open (#1975), sorted. The chat list marks the
+   * rows whose chat is in it. Display only; ids of chats the app does not know are harmless and never shown.
+   */
+  openChats?: string[];
   /** "Chats working at once" (#1694): ChatGPT asked the app to slow down; automatic sends wait until then. Null otherwise. */
   automaticPauseUntil?: number | null;
   /** Effective environment override, independent of the saved Settings choice. */
@@ -813,7 +822,7 @@ export interface CompanionEnvironment {
   /** ChatGPT tabs by state. */
   tabs: { open: number; discarded: number; frozen: number; loading: number; grouped: number; inBackgroundWindow: number };
   /** Which of ChatGPT's controls the most recently used awake ChatGPT tab still has. */
-  page: { composer: boolean; sendArea: boolean; modelMenu: boolean; plusMenu: boolean; renameControl?: boolean; language: string | null } | null;
+  page: { composer: boolean; sendArea: boolean; modelMenu: boolean; plusMenu: boolean; renameControl?: boolean; modelPicker?: string; modelPickerEpisode?: string; language: string | null } | null;
 }
 
 export interface CompanionTraceEntry {

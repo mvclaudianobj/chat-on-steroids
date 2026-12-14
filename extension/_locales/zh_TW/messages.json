@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "ChatGPT 在插入啟動引導訊息時替換了輸入框"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "ChatGPT 未顯示可用於啟動的輸入框"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "選擇模型後，ChatGPT 未重新顯示可用的輸入框"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "ChatGPT 中已有未傳送的草稿。重試前，請先在此瀏覽器中傳送或清除該草稿。"
   },
+  "content_delivery_signed_out": {
+    "message": "此瀏覽器中未登入 ChatGPT。請在其中登入 ChatGPT，然後重新傳送。"
+  },
   "content_delivery_model_unconfirmed": {
     "message": "無法確認要求的模型或推理強度"
   },
@@ -505,6 +511,12 @@
   },
   "content_goal_wait_workers": {
     "message": "正在等待此對話的子代理"
+  },
+  "content_goal_wait_slots": {
+    "message": "等待空位（同時工作的聊天數）"
+  },
+  "content_goal_wait_paused": {
+    "message": "ChatGPT 要求放慢速度 · 等到它指定的時間"
   },
   "content_goal_writing_first_message": {
     "message": "$1 正在撰寫第一則訊息"
@@ -782,9 +794,6 @@
   "popup_connect": {
     "message": "連線"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "連線至 Chat Marks"
-  },
   "popup_copied": {
     "message": "已複製"
   },
@@ -961,18 +970,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "應用程式可連線 · 連線埠 $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Chrome 輔助瀏覽器 · 插槽 $1 · 連接埠 8701 · 瀏覽工具"
-  },
-  "popup_accessory_busy": {
-    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 插槽 $1 使用中"
-  },
-  "popup_accessory_free": {
-    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 閒置"
-  },
-  "popup_accessory_release": {
-    "message": "釋放 Chrome 輔助瀏覽器"
   },
   "popup_state_disconnected": {
     "message": "已中斷連線"
@@ -1187,12 +1184,6 @@
   "popup_app_not_running_help": {
     "message": "請確認 Chat Marks 已在這台電腦上開啟。擴充功能會自動連線。"
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "ChatGPT 未顯示可用於啟動的輸入框"
-  },
-  "content_delivery_signed_out": {
-    "message": "此瀏覽器中未登入 ChatGPT。請在其中登入 ChatGPT，然後重新傳送。"
-  },
   "content_workers_finished": {
     "message": "$1 個已完成"
   },
@@ -1235,11 +1226,20 @@
   "content_revival_draft_appeared": {
     "message": "準備喚醒工作者時，對話中輸入了內容，因此喚醒沒有取代它。"
   },
-  "content_goal_wait_slots": {
-    "message": "等待空位（同時工作的聊天數）"
+  "popup_connect_to_chat_marks": {
+    "message": "連線至 Chat Marks"
   },
-  "content_goal_wait_paused": {
-    "message": "ChatGPT 要求放慢速度 · 等到它指定的時間"
+  "popup_chrome_accessory": {
+    "message": "Chrome 輔助瀏覽器 · 插槽 $1 · 連接埠 8701 · 瀏覽工具"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 插槽 $1 使用中"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome 輔助瀏覽器 · 8701 連接埠 · 閒置"
+  },
+  "popup_accessory_release": {
+    "message": "釋放 Chrome 輔助瀏覽器"
   },
   "popup_slot_1": {
     "message": "槽位 1 · 連接埠 8765"
@@ -1273,5 +1273,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "此槽位尚未允許 Chrome 擴充功能。在 Chat Marks 中開啟「設定 → 槽位」，啟用「允許此槽位使用 Chrome 擴充功能」，儲存後重新連線。"
+  },
+  "content_stage_retrying_open": {
+    "message": "正在重試開啟新聊天"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT 未能及時開啟該專案。交接內容已儲存；應用程式將在 $1 重試。"
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT 未能及時開啟該專案。交接內容已儲存；應用程式稍後將重試。"
   }
 }

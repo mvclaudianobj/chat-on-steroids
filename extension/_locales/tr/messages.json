@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "ChatGPT, başlangıç metni eklenirken mesaj alanını değiştirdi"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "ChatGPT başlangıç için kullanılabilir bir ileti alanı göstermedi"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "Model seçiminden sonra ChatGPT kullanılabilir bir ileti alanını yeniden göstermedi"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "ChatGPT’de zaten gönderilmemiş bir taslak var. Yeniden denemeden önce bu taslağı bu tarayıcıda gönderin veya temizleyin."
   },
+  "content_delivery_signed_out": {
+    "message": "Bu tarayıcıda ChatGPT oturumu açık değil. Orada ChatGPT’ye giriş yapın, sonra yeniden gönderin."
+  },
   "content_delivery_model_unconfirmed": {
     "message": "İstenen model veya akıl yürütme düzeyi doğrulanamadı"
   },
@@ -452,6 +458,9 @@
   "content_goal_retrying": {
     "message": "Hedef $1 saniye içinde yeniden denenecek"
   },
+  "content_goal_retrying__one": {
+    "message": "Hedef $1 saniye içinde yeniden denenecek"
+  },
   "content_goal_save": {
     "message": "Hedef olarak kaydet"
   },
@@ -505,6 +514,12 @@
   },
   "content_goal_wait_workers": {
     "message": "Bu sohbetin yardımcı ajanları bekleniyor"
+  },
+  "content_goal_wait_slots": {
+    "message": "Boş yer bekleniyor (Aynı anda çalışan sohbetler)"
+  },
+  "content_goal_wait_paused": {
+    "message": "ChatGPT yavaşlamayı istedi · belirttiği saate kadar bekler"
   },
   "content_goal_writing_first_message": {
     "message": "$1 ilk mesajı yazıyor"
@@ -635,7 +650,13 @@
   "content_tokens_from": {
     "message": "$1 tokendan itibaren"
   },
+  "content_tokens_from__one": {
+    "message": "$1 tokendan itibaren"
+  },
   "content_tool_calls_count": {
+    "message": "$1 araç çağrısı"
+  },
+  "content_tool_calls_count__one": {
     "message": "$1 araç çağrısı"
   },
   "content_tool_details_loading": {
@@ -645,6 +666,9 @@
     "message": "Bu etkinlik sürümü için kayıtlı ayrıntılar kullanılamıyor."
   },
   "content_tool_more_changed_files": {
+    "message": "$1 değiştirilmiş dosya daha"
+  },
+  "content_tool_more_changed_files__one": {
     "message": "$1 değiştirilmiş dosya daha"
   },
   "content_tool_outcome_completed": {
@@ -663,6 +687,9 @@
     "message": "bilinmiyor"
   },
   "content_tool_preview_truncated": {
+    "message": "Önizleme $1 karakterden kısaltıldı."
+  },
+  "content_tool_preview_truncated__one": {
     "message": "Önizleme $1 karakterden kısaltıldı."
   },
   "content_tool_ran": {
@@ -716,6 +743,9 @@
   "content_waiting_local_tools": {
     "message": "$1 yerel aracın tamamlanması bekleniyor"
   },
+  "content_waiting_local_tools__one": {
+    "message": "$1 yerel aracın tamamlanması bekleniyor"
+  },
   "content_worker_generic": {
     "message": "bir yardımcı ajan"
   },
@@ -729,6 +759,9 @@
     "message": "Yardımcı ajan hâlâ çalışıyor: $1"
   },
   "content_workers_still_running": {
+    "message": "$1 yardımcı ajan hâlâ çalışıyor"
+  },
+  "content_workers_still_running__one": {
     "message": "$1 yardımcı ajan hâlâ çalışıyor"
   },
   "content_working": {
@@ -782,9 +815,6 @@
   "popup_connect": {
     "message": "Bağlan"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "Chat Marks'a bağlan"
-  },
   "popup_copied": {
     "message": "kopyalandı"
   },
@@ -803,7 +833,13 @@
   "popup_count_held": {
     "message": "$1 bekletiliyor"
   },
+  "popup_count_held__one": {
+    "message": "$1 bekletiliyor"
+  },
   "popup_count_held_in_page": {
+    "message": "$1 sayfada bekletiliyor"
+  },
+  "popup_count_held_in_page__one": {
     "message": "$1 sayfada bekletiliyor"
   },
   "popup_count_queued": {
@@ -887,6 +923,9 @@
   "popup_pipeline_call_fallback_many": {
     "message": "Uygulama $1 çağrıyı istek kimliğiyle eşleştiremedi. Bunun yerine: $2."
   },
+  "popup_pipeline_call_fallback_many__one": {
+    "message": "Uygulama $1 çağrıyı istek kimliğiyle eşleştiremedi. Bunun yerine: $2."
+  },
   "popup_pipeline_call_fallback_one": {
     "message": "Uygulama çağrıyı istek kimliğiyle eşleştiremedi. Bunun yerine: $1."
   },
@@ -915,6 +954,9 @@
     "message": "Uygulama kimliği aldı. Sahip doğrulaması bekleniyor."
   },
   "popup_pipeline_request_id_matched_many": {
+    "message": "$1 istek kimliği kaydedilmiş araç etkinliğiyle eşleştirildi."
+  },
+  "popup_pipeline_request_id_matched_many__one": {
     "message": "$1 istek kimliği kaydedilmiş araç etkinliğiyle eşleştirildi."
   },
   "popup_pipeline_request_id_matched_one": {
@@ -961,18 +1003,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Uygulamaya erişilebilir · Bağlantı noktası $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Chrome yardımcı · Slot $1 · bağlantı noktası 8701 · gezinme araçları"
-  },
-  "popup_accessory_busy": {
-    "message": "Chrome aksesuarı · 8701 bağlantı noktası · Slot $1 kullanıyor"
-  },
-  "popup_accessory_free": {
-    "message": "Chrome aksesuarı · 8701 bağlantı noktası · boş"
-  },
-  "popup_accessory_release": {
-    "message": "Chrome aksesuarını serbest bırak"
   },
   "popup_state_disconnected": {
     "message": "Bağlantı kesildi"
@@ -1187,45 +1217,6 @@
   "popup_app_not_running_help": {
     "message": "Chat Marks'in bu bilgisayarda açık olduğundan emin olun. Eklenti kendiliğinden bağlanır."
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "ChatGPT başlangıç için kullanılabilir bir ileti alanı göstermedi"
-  },
-  "content_delivery_signed_out": {
-    "message": "Bu tarayıcıda ChatGPT oturumu açık değil. Orada ChatGPT’ye giriş yapın, sonra yeniden gönderin."
-  },
-  "content_goal_retrying__one": {
-    "message": "Hedef $1 saniye içinde yeniden denenecek"
-  },
-  "content_tokens_from__one": {
-    "message": "$1 tokendan itibaren"
-  },
-  "content_tool_calls_count__one": {
-    "message": "$1 araç çağrısı"
-  },
-  "content_tool_more_changed_files__one": {
-    "message": "$1 değiştirilmiş dosya daha"
-  },
-  "content_tool_preview_truncated__one": {
-    "message": "Önizleme $1 karakterden kısaltıldı."
-  },
-  "content_waiting_local_tools__one": {
-    "message": "$1 yerel aracın tamamlanması bekleniyor"
-  },
-  "content_workers_still_running__one": {
-    "message": "$1 yardımcı ajan hâlâ çalışıyor"
-  },
-  "popup_count_held__one": {
-    "message": "$1 bekletiliyor"
-  },
-  "popup_count_held_in_page__one": {
-    "message": "$1 sayfada bekletiliyor"
-  },
-  "popup_pipeline_call_fallback_many__one": {
-    "message": "Uygulama $1 çağrıyı istek kimliğiyle eşleştiremedi. Bunun yerine: $2."
-  },
-  "popup_pipeline_request_id_matched_many__one": {
-    "message": "$1 istek kimliği kaydedilmiş araç etkinliğiyle eşleştirildi."
-  },
   "content_workers_finished": {
     "message": "$1 tamamlandı"
   },
@@ -1286,11 +1277,20 @@
   "content_revival_draft_appeared": {
     "message": "Çalışanın uyandırması hazırlanırken sohbete bir şey yazıldı, bu yüzden uyandırma onun yerine geçmedi."
   },
-  "content_goal_wait_slots": {
-    "message": "Boş yer bekleniyor (Aynı anda çalışan sohbetler)"
+  "popup_connect_to_chat_marks": {
+    "message": "Chat Marks'a bağlan"
   },
-  "content_goal_wait_paused": {
-    "message": "ChatGPT yavaşlamayı istedi · belirttiği saate kadar bekler"
+  "popup_chrome_accessory": {
+    "message": "Chrome yardımcı · Slot $1 · bağlantı noktası 8701 · gezinme araçları"
+  },
+  "popup_accessory_busy": {
+    "message": "Chrome aksesuarı · 8701 bağlantı noktası · Slot $1 kullanıyor"
+  },
+  "popup_accessory_free": {
+    "message": "Chrome aksesuarı · 8701 bağlantı noktası · boş"
+  },
+  "popup_accessory_release": {
+    "message": "Chrome aksesuarını serbest bırak"
   },
   "popup_slot_1": {
     "message": "Yuva 1 · bağlantı noktası 8765"
@@ -1324,5 +1324,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "Bu slotta Chrome uzantısına henüz izin verilmiyor. Chat Marks’ta Ayarlar → Slotlar’ı açın, “Bu slota Chrome uzantısına izin ver” seçeneğini etkinleştirip kaydedin ve yeniden bağlanın."
+  },
+  "content_stage_retrying_open": {
+    "message": "Yeni sohbeti açma yeniden deneniyor"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT projeyi zamanında açmadı. Devir kaydedildi; uygulama $1 saatinde yeniden deneyecek."
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT projeyi zamanında açmadı. Devir kaydedildi; uygulama kısa süre içinde yeniden deneyecek."
   }
 }

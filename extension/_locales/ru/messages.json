@@ -38,6 +38,9 @@
   "content_bootstrap_composer_replaced": {
     "message": "ChatGPT заменил редактор сообщения во время вставки запуска"
   },
+  "content_bootstrap_composer_never_ready": {
+    "message": "ChatGPT так и не показал доступный редактор сообщения для запуска"
+  },
   "content_bootstrap_composer_unavailable": {
     "message": "после выбора модели ChatGPT так и не показал доступный редактор сообщения"
   },
@@ -323,6 +326,9 @@
   "content_delivery_existing_draft": {
     "message": "В ChatGPT уже есть неотправленный черновик. Отправьте или очистите его в этом браузере перед повтором."
   },
+  "content_delivery_signed_out": {
+    "message": "В этом браузере не выполнен вход в ChatGPT. Войдите в ChatGPT там и отправьте снова."
+  },
   "content_delivery_model_unconfirmed": {
     "message": "Не удалось подтвердить выбранную модель или уровень рассуждений"
   },
@@ -452,6 +458,15 @@
   "content_goal_retrying": {
     "message": "Повтор Цели через $1 с"
   },
+  "content_goal_retrying__one": {
+    "message": "Повтор Цели через $1 с"
+  },
+  "content_goal_retrying__few": {
+    "message": "Повтор Цели через $1 с"
+  },
+  "content_goal_retrying__many": {
+    "message": "Повтор Цели через $1 с"
+  },
   "content_goal_save": {
     "message": "Сохранить как Цель"
   },
@@ -505,6 +520,12 @@
   },
   "content_goal_wait_workers": {
     "message": "Ожидание субагентов этого чата"
+  },
+  "content_goal_wait_slots": {
+    "message": "Ждёт свободного места (Чатов, работающих одновременно)"
+  },
+  "content_goal_wait_paused": {
+    "message": "ChatGPT попросил притормозить · ждёт до указанного времени"
   },
   "content_goal_writing_first_message": {
     "message": "$1 пишет первое сообщение"
@@ -635,8 +656,26 @@
   "content_tokens_from": {
     "message": "от $1 токена"
   },
+  "content_tokens_from__one": {
+    "message": "от $1 токена"
+  },
+  "content_tokens_from__few": {
+    "message": "от $1 токенов"
+  },
+  "content_tokens_from__many": {
+    "message": "от $1 токенов"
+  },
   "content_tool_calls_count": {
     "message": "$1 вызова инструментов"
+  },
+  "content_tool_calls_count__one": {
+    "message": "$1 вызов инструмента"
+  },
+  "content_tool_calls_count__few": {
+    "message": "$1 вызова инструментов"
+  },
+  "content_tool_calls_count__many": {
+    "message": "$1 вызовов инструментов"
   },
   "content_tool_details_loading": {
     "message": "Загрузка записанных сведений…"
@@ -646,6 +685,15 @@
   },
   "content_tool_more_changed_files": {
     "message": "ещё $1 изменённого файла"
+  },
+  "content_tool_more_changed_files__one": {
+    "message": "ещё $1 изменённый файл"
+  },
+  "content_tool_more_changed_files__few": {
+    "message": "ещё $1 изменённых файла"
+  },
+  "content_tool_more_changed_files__many": {
+    "message": "ещё $1 изменённых файлов"
   },
   "content_tool_outcome_completed": {
     "message": "выполнено"
@@ -664,6 +712,15 @@
   },
   "content_tool_preview_truncated": {
     "message": "Предпросмотр сокращён с $1 символа."
+  },
+  "content_tool_preview_truncated__one": {
+    "message": "Предпросмотр сокращён с $1 символа."
+  },
+  "content_tool_preview_truncated__few": {
+    "message": "Предпросмотр сокращён с $1 символов."
+  },
+  "content_tool_preview_truncated__many": {
+    "message": "Предпросмотр сокращён с $1 символов."
   },
   "content_tool_ran": {
     "message": "Выполнено: $1"
@@ -716,6 +773,15 @@
   "content_waiting_local_tools": {
     "message": "Ожидание завершения локальных инструментов: $1"
   },
+  "content_waiting_local_tools__one": {
+    "message": "Ожидание завершения локальных инструментов: $1"
+  },
+  "content_waiting_local_tools__few": {
+    "message": "Ожидание завершения локальных инструментов: $1"
+  },
+  "content_waiting_local_tools__many": {
+    "message": "Ожидание завершения локальных инструментов: $1"
+  },
   "content_worker_generic": {
     "message": "воркер"
   },
@@ -729,6 +795,15 @@
     "message": "Воркер ещё работает: $1"
   },
   "content_workers_still_running": {
+    "message": "Воркеры ещё работают: $1"
+  },
+  "content_workers_still_running__one": {
+    "message": "Воркеры ещё работают: $1"
+  },
+  "content_workers_still_running__few": {
+    "message": "Воркеры ещё работают: $1"
+  },
+  "content_workers_still_running__many": {
     "message": "Воркеры ещё работают: $1"
   },
   "content_working": {
@@ -782,9 +857,6 @@
   "popup_connect": {
     "message": "Подключить"
   },
-  "popup_connect_to_chat_marks": {
-    "message": "Подключиться к Chat Marks"
-  },
   "popup_copied": {
     "message": "скопировано"
   },
@@ -803,7 +875,25 @@
   "popup_count_held": {
     "message": "$1 удерживаются"
   },
+  "popup_count_held__one": {
+    "message": "$1 удерживается"
+  },
+  "popup_count_held__few": {
+    "message": "$1 удерживаются"
+  },
+  "popup_count_held__many": {
+    "message": "$1 удерживаются"
+  },
   "popup_count_held_in_page": {
+    "message": "$1 удерживаются на странице"
+  },
+  "popup_count_held_in_page__one": {
+    "message": "$1 удерживается на странице"
+  },
+  "popup_count_held_in_page__few": {
+    "message": "$1 удерживаются на странице"
+  },
+  "popup_count_held_in_page__many": {
     "message": "$1 удерживаются на странице"
   },
   "popup_count_queued": {
@@ -887,6 +977,15 @@
   "popup_pipeline_call_fallback_many": {
     "message": "Приложение не смогло сопоставить $1 вызова по ID запроса. Вместо этого: $2."
   },
+  "popup_pipeline_call_fallback_many__one": {
+    "message": "Приложение не смогло сопоставить $1 вызов по ID запроса. Вместо этого: $2."
+  },
+  "popup_pipeline_call_fallback_many__few": {
+    "message": "Приложение не смогло сопоставить $1 вызова по ID запроса. Вместо этого: $2."
+  },
+  "popup_pipeline_call_fallback_many__many": {
+    "message": "Приложение не смогло сопоставить $1 вызовов по ID запроса. Вместо этого: $2."
+  },
   "popup_pipeline_call_fallback_one": {
     "message": "Приложение не смогло сопоставить вызов по ID запроса. Вместо этого: $1."
   },
@@ -916,6 +1015,15 @@
   },
   "popup_pipeline_request_id_matched_many": {
     "message": "$1 ID запроса сопоставлено с записанной активностью инструментов."
+  },
+  "popup_pipeline_request_id_matched_many__one": {
+    "message": "$1 ID запроса сопоставлен с записанной активностью инструментов."
+  },
+  "popup_pipeline_request_id_matched_many__few": {
+    "message": "$1 ID запросов сопоставлены с записанной активностью инструментов."
+  },
+  "popup_pipeline_request_id_matched_many__many": {
+    "message": "$1 ID запросов сопоставлено с записанной активностью инструментов."
   },
   "popup_pipeline_request_id_matched_one": {
     "message": "1 ID запроса сопоставлен с записанной активностью инструментов."
@@ -961,18 +1069,6 @@
   },
   "popup_state_app_reachable_port": {
     "message": "Приложение доступно · порт $1"
-  },
-  "popup_chrome_accessory": {
-    "message": "Вспомогательный Chrome · слот $1 · порт 8701 · инструменты навигации"
-  },
-  "popup_accessory_busy": {
-    "message": "Аксессуар Chrome · порт 8701 · используется слотом $1"
-  },
-  "popup_accessory_free": {
-    "message": "Аксессуар Chrome · порт 8701 · свободен"
-  },
-  "popup_accessory_release": {
-    "message": "Освободить аксессуар Chrome"
   },
   "popup_state_disconnected": {
     "message": "Отключено"
@@ -1187,111 +1283,6 @@
   "popup_app_not_running_help": {
     "message": "Убедитесь, что Chat Marks открыт на этом компьютере. Расширение подключится само."
   },
-  "content_bootstrap_composer_never_ready": {
-    "message": "ChatGPT так и не показал доступный редактор сообщения для запуска"
-  },
-  "content_delivery_signed_out": {
-    "message": "В этом браузере не выполнен вход в ChatGPT. Войдите в ChatGPT там и отправьте снова."
-  },
-  "content_goal_retrying__one": {
-    "message": "Повтор Цели через $1 с"
-  },
-  "content_goal_retrying__few": {
-    "message": "Повтор Цели через $1 с"
-  },
-  "content_goal_retrying__many": {
-    "message": "Повтор Цели через $1 с"
-  },
-  "content_tokens_from__one": {
-    "message": "от $1 токена"
-  },
-  "content_tokens_from__few": {
-    "message": "от $1 токенов"
-  },
-  "content_tokens_from__many": {
-    "message": "от $1 токенов"
-  },
-  "content_tool_calls_count__one": {
-    "message": "$1 вызов инструмента"
-  },
-  "content_tool_calls_count__few": {
-    "message": "$1 вызова инструментов"
-  },
-  "content_tool_calls_count__many": {
-    "message": "$1 вызовов инструментов"
-  },
-  "content_tool_more_changed_files__one": {
-    "message": "ещё $1 изменённый файл"
-  },
-  "content_tool_more_changed_files__few": {
-    "message": "ещё $1 изменённых файла"
-  },
-  "content_tool_more_changed_files__many": {
-    "message": "ещё $1 изменённых файлов"
-  },
-  "content_tool_preview_truncated__one": {
-    "message": "Предпросмотр сокращён с $1 символа."
-  },
-  "content_tool_preview_truncated__few": {
-    "message": "Предпросмотр сокращён с $1 символов."
-  },
-  "content_tool_preview_truncated__many": {
-    "message": "Предпросмотр сокращён с $1 символов."
-  },
-  "content_waiting_local_tools__one": {
-    "message": "Ожидание завершения локальных инструментов: $1"
-  },
-  "content_waiting_local_tools__few": {
-    "message": "Ожидание завершения локальных инструментов: $1"
-  },
-  "content_waiting_local_tools__many": {
-    "message": "Ожидание завершения локальных инструментов: $1"
-  },
-  "content_workers_still_running__one": {
-    "message": "Воркеры ещё работают: $1"
-  },
-  "content_workers_still_running__few": {
-    "message": "Воркеры ещё работают: $1"
-  },
-  "content_workers_still_running__many": {
-    "message": "Воркеры ещё работают: $1"
-  },
-  "popup_count_held__one": {
-    "message": "$1 удерживается"
-  },
-  "popup_count_held__few": {
-    "message": "$1 удерживаются"
-  },
-  "popup_count_held__many": {
-    "message": "$1 удерживаются"
-  },
-  "popup_count_held_in_page__one": {
-    "message": "$1 удерживается на странице"
-  },
-  "popup_count_held_in_page__few": {
-    "message": "$1 удерживаются на странице"
-  },
-  "popup_count_held_in_page__many": {
-    "message": "$1 удерживаются на странице"
-  },
-  "popup_pipeline_call_fallback_many__one": {
-    "message": "Приложение не смогло сопоставить $1 вызов по ID запроса. Вместо этого: $2."
-  },
-  "popup_pipeline_call_fallback_many__few": {
-    "message": "Приложение не смогло сопоставить $1 вызова по ID запроса. Вместо этого: $2."
-  },
-  "popup_pipeline_call_fallback_many__many": {
-    "message": "Приложение не смогло сопоставить $1 вызовов по ID запроса. Вместо этого: $2."
-  },
-  "popup_pipeline_request_id_matched_many__one": {
-    "message": "$1 ID запроса сопоставлен с записанной активностью инструментов."
-  },
-  "popup_pipeline_request_id_matched_many__few": {
-    "message": "$1 ID запросов сопоставлены с записанной активностью инструментов."
-  },
-  "popup_pipeline_request_id_matched_many__many": {
-    "message": "$1 ID запросов сопоставлено с записанной активностью инструментов."
-  },
   "content_workers_finished": {
     "message": "завершено: $1"
   },
@@ -1388,11 +1379,20 @@
   "content_revival_draft_appeared": {
     "message": "Пока готовилось пробуждение воркера, в чат что-то ввели, поэтому пробуждение не заменило этот текст."
   },
-  "content_goal_wait_slots": {
-    "message": "Ждёт свободного места (Чатов, работающих одновременно)"
+  "popup_connect_to_chat_marks": {
+    "message": "Подключиться к Chat Marks"
   },
-  "content_goal_wait_paused": {
-    "message": "ChatGPT попросил притормозить · ждёт до указанного времени"
+  "popup_chrome_accessory": {
+    "message": "Вспомогательный Chrome · слот $1 · порт 8701 · инструменты навигации"
+  },
+  "popup_accessory_busy": {
+    "message": "Аксессуар Chrome · порт 8701 · используется слотом $1"
+  },
+  "popup_accessory_free": {
+    "message": "Аксессуар Chrome · порт 8701 · свободен"
+  },
+  "popup_accessory_release": {
+    "message": "Освободить аксессуар Chrome"
   },
   "popup_slot_1": {
     "message": "Слот 1 · порт 8765"
@@ -1426,5 +1426,14 @@
   },
   "popup_external_browser_not_enabled": {
     "message": "Для этого слота расширение Chrome ещё не разрешено. В Chat Marks откройте Настройки → Слоты, включите «Разрешить расширение Chrome для этого слота», сохраните и подключитесь снова."
+  },
+  "content_stage_retrying_open": {
+    "message": "Повторная попытка открыть новый чат"
+  },
+  "content_retry_open_at": {
+    "message": "ChatGPT не открыл проект вовремя. Передача сохранена; приложение повторит попытку в $1."
+  },
+  "content_retry_open_soon": {
+    "message": "ChatGPT не открыл проект вовремя. Передача сохранена; приложение скоро повторит попытку."
   }
 }

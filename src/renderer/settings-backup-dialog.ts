@@ -30,7 +30,7 @@ function widerLabel(path: string): string {
     'controlApi.allowActions': 'Local control API actions on', 'multiAgent.strictChatAllowlist': 'Trust only selected chats off',
     'controlApi.coreTools': 'Core chat control tools on',
     'controlApi.companyChatApproval': 'Automatic approval in Company Codex chats',
-    'multiAgent.allowUnattributedCalls': 'Unattributed calls allowed', 'ui.linuxDesktopEnabled': 'Native Linux Desktop access on', 'ui.secretsShield': 'Hide secrets from ChatGPT off'
+    'multiAgent.allowUnattributedCalls': 'Unattributed calls allowed', 'ui.linuxDesktopEnabled': 'Native Linux Desktop access on', 'mcp.browserToolsEnabled': 'Enable browser MCP tools', 'ui.secretsShield': 'Hide secrets from ChatGPT off'
   };
   return labels[path] ? t(labels[path]) : path;
 }

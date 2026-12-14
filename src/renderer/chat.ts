@@ -24,6 +24,7 @@ import { accountMigrationActionable, accountMigrationRowText } from './account-m
 import { historyWaitActionable, historyWaitRowText } from './history-wait-text.js';
 import { HISTORY_WAIT_PROGRESS_PREFIX } from '../shared/history-wait.js';
 import { askFields } from './ask-dialog.js';
+import { isAppNoteKey } from '../shared/app-notes.js';
 import { APP_COMMANDS, initSkills } from './skills.js';
 import { typedAppCommand } from '../shared/app-command.js';
 import { LINUX_DESKTOP_BACKEND_UNAVAILABLE, LINUX_DESKTOP_BACKEND_UNAVAILABLE_MESSAGE } from '../shared/computer-control.js';
@@ -129,7 +130,7 @@ import {
   DEFAULT_GOAL_SYSTEM_PROMPT,
   MAX_GOAL_SYSTEM_PROMPT_CHARS
 } from '../shared/goal.js';
-import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
+import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_COMPACT_FOCUS_CHARS, MAX_HANDOFF_PROMPT_CHARS, type HandoffLength } from '../shared/handoff.js';
 import { browserExtensionRequired, type AppState, type Config } from '../shared/types.js';
 import { $, ago, clockTime, compactAgeText, compactNumber, disclosureChevron, el, elapsedDurationText, icon, rowTime, run, setIcon, toast } from './dom.js';
 import { APPROVAL_ANSWERED_TEXT, APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT, type ApprovalCardView } from '../shared/approval-wait.js';
@@ -1553,11 +1554,30 @@ function removeSessionTooltip(): void {
 /** Unsent text waits in this chat's composer. The open chat shows its draft itself, so it never counts. */
 function draftedChat(summary: SessionSummary): boolean { return summary.id !== selectedId && inputDrafts.has(summary.id); }
 
+/**
+ * Chats a browser that is still polling has open (#1975), as the app's main process last reported them. A row marks
+ * its chat with it, and the row's Open in browser item then says it shows that tab: the item already focuses an
+ * open tab and opens the chat otherwise. Display only; an older main process sends none and nothing is marked.
+ */
+let chatsOpenInBrowser: ReadonlySet<string> = new Set();
+function openInTab(summary: SessionSummary): boolean {
+  return !!summary.conversationId && chatsOpenInBrowser.has(summary.conversationId);
+}
+/**
+ * Whether the row's Open in browser item can promise to show the tab. The report merges every browser, but the
+ * action follows the selected one: with the CoS browser it opens the chat there, so a tab only another browser
+ * holds would not be shown. The mark still says the chat is open somewhere; the item keeps its generic text.
+ * An unset choice is Chrome, as in the main process.
+ */
+function showsOpenTab(summary: SessionSummary): boolean {
+  return openInTab(summary) && (deps.state()?.config.ui.chatBrowser ?? 'chrome') !== 'cos';
+}
+
 /** A row's tooltip: its name, then `state` when a card says more than its badges, then the badges and its age. */
 function sessionRowTitle(summary: SessionSummary, pinned: boolean, badges: Badge[], state: string[] = []): string {
   // The list shows only a `[ref]`; the full title and the chat's ids are here, on their own lines.
   return [[shownSessionTitle(summary), ...(slotDisplayEnabled() ? [slotDescription(summary.slot ?? 1)] : []), ...state, ...(pinned ? [t("Pinned")] : []), ...(draftedChat(summary) ? [t('Draft')] : []),
-    ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · '), ...sessionIdLines(summary)].join('\n');
+    ...(openInTab(summary) ? [t('Open in a browser tab')] : []), ...badges.map((badge) => t(badge.text)), ago(summary.updatedAt)].join(' · '), ...sessionIdLines(summary)].join('\n');
 }
 
 /** A single configured Slot 1 keeps the previous row appearance unchanged. */
@@ -1625,6 +1645,13 @@ function sessionRow(summary: SessionSummary): HTMLElement {
     const mark = icon('i-pencil', 'ico sess-draft-mark');
     mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
     ui(mark, 'aria-label', () => t('Draft'));
+    top.append(mark);
+  }
+  if (openInTab(summary)) {
+    // Like the draft mark: the row's tooltip says it to a pointer; the mark says it to a screen reader.
+    const mark = icon('i-globe', 'ico sess-tab-mark');
+    mark.removeAttribute('aria-hidden'); mark.setAttribute('role', 'img');
+    ui(mark, 'aria-label', () => t('Open in a browser tab'));
     top.append(mark);
   }
   ui(row, 'title', () => sessionRowTitle(summary, pinned, badges));
@@ -1759,7 +1786,8 @@ function sessionRow(summary: SessionSummary): HTMLElement {
       { action: 'rename', icon: 'i-pencil', label: () => t('Rename'), title: () => deps.state()?.config.sessions.renameWebChatTitles
         ? t('When you rename a personal chat here, also rename it in its open ChatGPT tab if the previous title still matches.')
         : t("Rename this chat in the app. Its title in ChatGPT stays the same."), run: () => startRename(summary) },
-      { action: 'open', icon: 'i-out', label: () => t('Open in browser'), title: () => t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
+      { action: 'open', icon: 'i-out', label: () => showsOpenTab(summary) ? t('Show browser tab') : t('Open in browser'),
+        title: () => showsOpenTab(summary) ? t("Show this chat's browser tab") : t("Open this chat in your browser"), run: () => void run(api.openSessionChat(summary.id)) },
       // ChatGPT opens /c/<id> wherever the chat lives, a project included (#1107).
       { action: 'copy-link', icon: 'i-copy', label: () => t('Copy link'), title: () => t("Copy this chat's ChatGPT link"),
         run: async () => { if (await run(api.writeClipboard(`https://chatgpt.com/c/${summary.conversationId}`))) toast(t('Link copied')); } },
@@ -1894,6 +1922,19 @@ const CHAT_COMMANDS = new Set(['rename', 'pin', 'status', 'compact', 'copy', 'ex
 const MODE_COMMANDS = new Set(['plan', 'goal', 'loop']);
 /** The draft a typed /image is being sent from (#1701): that one message asks for a picture. */
 let pictureRequestFor: string | null = null;
+
+async function triggerCompaction(focus?: string): Promise<boolean> {
+  const id = selectedId; if (!id) return false;
+  const button = $<HTMLButtonElement>('compactSession');
+  if (button.disabled) return false;
+  button.disabled = true;
+  try {
+    const result = await run(api.compactSession(id, focus));
+    return result !== null;
+  } finally {
+    if (selectedId === id) { button.disabled = false; void refreshSessionControls(); }
+  }
+}
 
 /** What a slash command does, picked from the composer menu or typed at the start of a message. */
 function runComposerCommand(name: string, argument = ''): void {
@@ -2071,6 +2112,33 @@ async function sendTypedCommand(controlAction: boolean, delivery?: 'auto' | 'aft
     if (!rest.trim()) { input.value = '/image '; input.dispatchEvent(new Event('input', { bubbles: true })); return; }
     pictureRequestFor = draftKey();
     void sendComposer(delivery, undefined, undefined, controlAction);
+    return;
+  }
+  if (name === 'compact') {
+    const focus = rest.trim();
+    if (focus.length > MAX_COMPACT_FOCUS_CHARS) {
+      input.value = draft;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      toast(t('Compaction focus can be at most {0} characters.', [String(MAX_COMPACT_FOCUS_CHARS)]));
+      return;
+    }
+    if (focus) {
+      const button = $<HTMLButtonElement>('compactSession');
+      if (!selectedId || button.disabled) {
+        input.value = draft;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+      }
+      input.value = '';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const accepted = await triggerCompaction(focus);
+      if (!accepted && selection === selectionGeneration && input.value === '') {
+        input.value = draft;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      return;
+    }
+    runComposerCommand(name);
     return;
   }
   if (name !== 'plan' || !taskPlans.has(draftKey())) runComposerCommand(name, rest);
@@ -7578,7 +7646,8 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
     case 'tool_call':
       return toolBody(event, context);
     case 'note':
-      return el('p', 'meta', event.message.text);
+      // The recorded sentence is English; a note that names one the app can translate is shown in the person's language.
+      return el('p', 'meta', () => noteText(event));
     /**
      * Rendered rather than left to fall through to "Unknown event".
      *
@@ -8918,6 +8987,8 @@ const expandedRecoveryEpisodes = new Set<string>();
 function episodeItemText(item: EpisodeItem): string {
   if (item.kind === 'continue') return item.text === 'fresh-turn' ? t('Fresh turn started') : t('Automatic Continue sent');
   if (item.kind === 'turn') return t('The turn failed');
+  // A note is translated by its key; one recorded without a key (an older build) stays as recorded, as in the banner.
+  if (item.kind === 'note') return isAppNoteKey(item.noteKey) ? t(item.noteKey, item.noteArgs ?? []) : item.text;
   return item.kind === 'reload' ? repairRowText(t(item.text)) : t(item.text);
 }
 
@@ -9090,6 +9161,10 @@ function paintRecoveryRows(): boolean {
  * note) stays here until a newer question or turn supersedes it, or it is dismissed.
  */
 /** Per shown stop note: how long the chat's newest answer was when the note first showed. */
+/** A note's sentence: in the person's language when it names one the app can translate, as recorded otherwise (#2343). */
+function noteText(event: Extract<SessionEvent, { kind: 'note' }>): string {
+  return isAppNoteKey(event.key) ? t(event.key, event.args ?? []) : event.message.text;
+}
 const verdictAnswerChars = new Map<string, number>();
 function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): boolean {
   const verdict = detailFor === selectedId ? [...events].reverse().find(event => event.source === 'app' && event.kind === 'note' && !event.continuation) : undefined;
@@ -9109,7 +9184,7 @@ function paintRecoveryVerdict(host: HTMLElement, sessionId: string | null): bool
       (event.kind === 'assistant_message' && event.source === 'extension')));
   if (superseded || grew || (!!sessionId && dismissedRecoveryNotices.get(sessionId) === revision)) return false;
   const row = el('div', 'recovery-notice');
-  row.append(icon('i-pulse'), el('span', 'queue-label', verdict.message.text),
+  row.append(icon('i-pulse'), el('span', 'queue-label', () => noteText(verdict)),
     dockAction(() => t('Dismiss recovery notice'), 'i-x', () => {
       if (sessionId) dismissedRecoveryNotices.set(sessionId, revision);
       host.hidden = true; host.replaceChildren();
@@ -10744,6 +10819,13 @@ export function chatApply(state: AppState, previous?: Config): void {
   if (previous && JSON.stringify(previous.roots) !== JSON.stringify(config.roots)) reviewPanel?.invalidateChatEdits();
   applyRouteSettling(state.status.routeSettlingUntil ?? 0);
   if (bridgePresent !== bridge.present) { bridgePresent = bridge.present; paintPendingInputs(); }
+  const openChats = bridge.openChats ?? [];
+  if (openChats.length !== chatsOpenInBrowser.size || openChats.some(id => !chatsOpenInBrowser.has(id))) {
+    chatsOpenInBrowser = new Set(openChats);
+    paintSessions();
+    // An open row menu says what its Open in browser item does now (no-op when none is open).
+    refreshRowMenu();
+  }
   selectedTabFollow?.observe(sessions.find(row => row.id === selectedId));
   if (sendCheckConfigured !== !!config.ui.sendCheckUrl) { sendCheckConfigured = !!config.ui.sendCheckUrl; paintPendingInputs(); }
   if (visible && selectedId) void refreshSessionControls();
@@ -11011,6 +11093,13 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   row.classList.toggle('is-delivery-error', !!entry.error || entry.state === 'failed');
   const held = routeHeld(entry);
   row.classList.toggle('is-route-held', held);
+  // #2437: a message ChatGPT has not taken must not read as part of the conversation: its own row says so.
+  // A receipt (deliveredAt) is proof of delivery, even on a row that was cancelled before it arrived.
+  const undelivered = ['queued', 'browser', 'failed', 'cancelled'].includes(entry.state) && entry.deliveredAt === undefined;
+  // One flag drives the badge word and every red part of the look, so they cannot disagree.
+  const notTaken = entry.state === 'failed' || entry.state === 'cancelled';
+  row.classList.toggle('is-undelivered', undelivered);
+  row.classList.toggle('is-not-taken', undelivered && notTaken);
   const waiting = queuedWaitReason(entry);
   row.classList.toggle('is-waiting', !!waiting && !held);
   row.dataset.inputId = entry.id;
@@ -11019,6 +11108,12 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   visibleInputIds.add(entry.id);
   if (visibleInputIds.size > 100) visibleInputIds.delete(visibleInputIds.values().next().value!);
   const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
+  if (undelivered) {
+    // role="status" on the badge only: a queued row turning failed is announced, the rest of the chat is not.
+    const badge = el('div', 'pending-message-badge', () => notTaken ? t('Failed') : entry.state === 'browser' ? t("Delivery confirmation pending") : t('Queued'));
+    badge.setAttribute('role', 'status');
+    row.append(badge);
+  }
   const files = el('div', 'message-attachments');
   if (entry.attachments?.length) files.append(...entry.attachments.map(file => attachmentCard(file)));
   for (const image of entry.images ?? []) { const preview = document.createElement('img'); preview.src = image.dataUrl; preview.alt = image.name; files.append(preview); }
@@ -12222,9 +12317,10 @@ export function initChat(next: Deps): void {
   });
   for (const [buttonId, cancel] of [['compactSession', false], ['cancelCompaction', true]] as const) {
     $(buttonId).addEventListener('click', async () => {
+      if (!cancel) { await triggerCompaction(); return; }
       const id = selectedId; if (!id) return;
       const button = $<HTMLButtonElement>(buttonId); button.disabled = true;
-      try { await run(cancel ? api.cancelSessionCompaction(id) : api.compactSession(id)); }
+      try { await run(api.cancelSessionCompaction(id)); }
       finally { button.disabled = false; if (selectedId === id) void refreshSessionControls(); }
     });
   }

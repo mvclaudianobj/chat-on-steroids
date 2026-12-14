@@ -9,6 +9,7 @@ import { localLlmDownloadableModel } from '../shared/local-llm.js';
 import { voiceStudio } from './voice-studio.js';
 import { meshLlm } from './mesh-llm.js';
 import { appBrand } from './app-brand.js';
+import { conversationIdFromChatUrl } from '../shared/chat-url.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
@@ -71,6 +72,7 @@ import { setStopNoticeTranslations } from './stuck-notice.js';
 import { dialogLabel, mainText, setMainTextTranslations } from './main-texts.js';
 import { MAIN_TEXTS } from '../shared/main-texts.js';
 import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
+import { MAX_COMPACT_FOCUS_CHARS } from '../shared/handoff.js';
 import { restoreCheckpoint, restoreTurnCheckpoint, turnCheckpointRef } from './checkpoints/index.js';
 import { applyLoginStartup, supportsLoginStartup } from './window-lifecycle.js';
 import { controlApiRuntime, restartControlApi, startControlApi, stopControlApi } from './control-api.js';
@@ -409,6 +411,7 @@ const settingsPatch = z.object({
     tabsToKeepOpen: z.number().int().min(1).max(50).optional(),
     closeIdleTabsMinutes: z.number().int().min(1).max(1440).nullable().optional(),
     minimizeToTray: z.boolean(),
+    showTrayIcon: z.boolean().optional(),
     autoConnect: z.boolean(),
     startAtLogin: z.boolean().optional(),
     turnNotifications: z.boolean().optional(),
@@ -471,7 +474,8 @@ const settingsPatch = z.object({
   mcp: z.object({
     instructions: z.string().trim().max(MAX_MCP_INSTRUCTIONS_CHARS),
     persistentUrls: z.boolean().optional(),
-    suppressUnattributedNotices: z.boolean().optional()
+    suppressUnattributedNotices: z.boolean().optional(),
+    browserToolsEnabled: z.boolean().optional()
   }).strict().optional(),
   controlApi: z.object({ enabled: z.boolean(), bind: z.discriminatedUnion('kind', [
     z.object({ kind: z.literal('loopback') }).strict(),
@@ -603,7 +607,10 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       persistentUrls: pick(current.mcp.persistentUrls === true, base.mcp?.persistentUrls === true, wanted.mcp.persistentUrls ?? current.mcp.persistentUrls === true),
       suppressUnattributedNotices: wanted.mcp.suppressUnattributedNotices === undefined
         ? current.mcp.suppressUnattributedNotices === true
-        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices)
+        : pick(current.mcp.suppressUnattributedNotices === true, base.mcp?.suppressUnattributedNotices === true, wanted.mcp.suppressUnattributedNotices),
+      browserToolsEnabled: wanted.mcp.browserToolsEnabled === undefined
+        ? current.mcp.browserToolsEnabled !== false
+        : pick(current.mcp.browserToolsEnabled !== false, base.mcp?.browserToolsEnabled !== false, wanted.mcp.browserToolsEnabled)
     } : current.mcp,
     controlApi,
     projects,
@@ -688,6 +695,7 @@ function mergeSettings(current: Config, base: SettingsSnapshot, wanted: Settings
       tabsToKeepOpen: pick(current.ui.tabsToKeepOpen, base.ui.tabsToKeepOpen, wanted.ui.tabsToKeepOpen),
       closeIdleTabsMinutes: pick(current.ui.closeIdleTabsMinutes ?? null, base.ui.closeIdleTabsMinutes ?? null, wanted.ui.closeIdleTabsMinutes ?? null),
       minimizeToTray: pick(current.ui.minimizeToTray, base.ui.minimizeToTray, wanted.ui.minimizeToTray),
+      showTrayIcon: pick(current.ui.showTrayIcon !== false, (base.ui as { showTrayIcon?: boolean }).showTrayIcon !== false, wanted.ui.showTrayIcon ?? current.ui.showTrayIcon !== false),
       autoConnect: pick(current.ui.autoConnect, base.ui.autoConnect, wanted.ui.autoConnect),
       startAtLogin: pick(current.ui.startAtLogin, base.ui.startAtLogin, wanted.ui.startAtLogin),
       turnNotifications: pick(current.ui.turnNotifications, base.ui.turnNotifications, wanted.ui.turnNotifications),
@@ -1071,7 +1079,7 @@ export function personsMessage(entry: InputEntry): boolean {
 }
 
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void,
-  isQuitting: () => boolean = () => false): void {
+  syncTrayVisibility?: () => void, isQuitting: () => boolean = () => false): void {
   registerSlotRuntimeIpc(getWindow, isQuitting);
   handle('networkVnc:status', async (_payload, event) => {
     if (!ownerFrame(event)) throw new Error('Window not authorized');
@@ -2590,16 +2598,20 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
       else if (!config.goal.impulseMinutes && (proposed.goal.impulseMinutes ?? 0) > 0) await cancelFinishInputs(true);
       return proposed;
     }, async (published, previous) => {
-      if (published.sessions.checkWebChatTitles !== previous.sessions.checkWebChatTitles ||
-          published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
-          published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
-      if (published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
-          published.ui.chatBrowser !== previous.ui.chatBrowser) {
-        webRenameEdit = null;
-        webRenameSettingsRevision++;
+      try {
+        if (published.sessions.checkWebChatTitles !== previous.sessions.checkWebChatTitles ||
+            published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) cancelWebChatTitleCheck();
+        if (published.sessions.renameWebChatTitles !== previous.sessions.renameWebChatTitles ||
+            published.ui.chatBrowser !== previous.ui.chatBrowser) {
+          webRenameEdit = null;
+          webRenameSettingsRevision++;
+        }
+        if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
+        else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
+      } finally {
+        if ((previous.ui.showTrayIcon !== false) !== (published.ui.showTrayIcon !== false)) syncTrayVisibility?.();
       }
-      if (previous.ui.finishTool && !published.ui.finishTool) await cancelFinishInputs(false);
-      else if ((previous.goal.impulseMinutes ?? 0) > 0 && !published.goal.impulseMinutes) await cancelFinishInputs(true);
     }, publishBridgePortChange);
     // Renderer palette changes are immediate, so keep OS/Electron-owned chrome in lock-step too.
     // Without this, selecting Dark on macOS left the title bar, menus and file picker in the
@@ -2648,6 +2660,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     // reaches automatic plugin refresh. Cosmetic saves must not invalidate discovery.
     if (before.multiAgent.enabled !== next.multiAgent.enabled || before.sessions.record !== next.sessions.record ||
         before.ui.finishTool !== next.ui.finishTool ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false) ||
         (before.ui.linuxDesktopEnabled === true) !== (next.ui.linuxDesktopEnabled === true) ||
         JSON.stringify(effectiveCapabilities(before)) !== JSON.stringify(effectiveCapabilities(next))) forgetExposedSurface();
     if ((before.ui.linuxDesktopEnabled === true && next.ui.linuxDesktopEnabled !== true) ||
@@ -2692,7 +2705,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     }
     await step(() => browserExtensionRequired(next) ? startBridge() : stopBridge());
     if (before.ui.chatBrowser !== next.ui.chatBrowser) await step(syncCosBrowser);
-    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly) wakeBrowserWork('browser-control');
+    if (before.capabilities.screen !== next.capabilities.screen || before.capabilities.control !== next.capabilities.control || before.readOnly !== next.readOnly ||
+        (before.mcp.browserToolsEnabled !== false) !== (next.mcp.browserToolsEnabled !== false)) wakeBrowserWork('browser-control');
     // Permissions and the second tunnel id both decide whether the optional Desktop
     // connector should be published. Without this, enabling desktop access or pasting its
     // tunnel id left the connector unpublished until the user happened to reconnect, with
@@ -4213,17 +4227,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return setSessionObjective(id, text, mode);
   });
   handle('sessions:compact', async (payload) => {
-    const parsed = sessionIdArg.safeParse(payload);
-    if (!parsed.success) {
-      logWarn('compact: refused session=unknown reason=invalid_session_payload');
-      throw parsed.error;
-    }
-    const { id } = parsed.data;
+    const args = sessionIdArg.extend({ focus: z.string().max(MAX_COMPACT_FOCUS_CHARS).optional() }).parse(payload);
+    const { id } = args;
     try {
-      return await compactSession(id);
+      return await compactSession(id, args.focus);
     } catch (error) {
-      // Record useful exception metadata without ever copying arbitrary exception text
-      // (which may contain a title, prompt, summary, path, credential or user content).
       const raw = error instanceof Error ? error.message : '';
       const errorClass = error instanceof Error ? error.constructor?.name : typeof error;
       const errorName = error instanceof Error ? error.name : typeof error;
@@ -4233,12 +4241,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
         'worker_compaction_disabled', 'chat_blocked', 'mixed_transition_open',
         'automatic_compaction_disabled', 'automatic_compaction_refused'
       ]);
-      const safeCode = /^[a-zA-Z0-9_.:-]{1,80}$/.test(raw) && !/[\\/]|[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(raw)
-        ? raw : '';
+      const safeCode = /^[a-zA-Z0-9_.:-]{1,80}$/.test(raw) && !/[\\/]|[0-9a-f]{8}-[0-9a-f-]{27,}/i.test(raw) ? raw : '';
       const reason = known.has(raw) ? raw.split(':')[0]!.replace(/[^a-zA-Z0-9_-]/g, '_')
-        : raw.startsWith('Este chat já foi substituído ou está em resgate pelo novo chat')
-          ? 'resume_new_chat_rescue_pending'
-          : safeCode || 'internal_or_unclassified';
+        : raw.startsWith('Este chat já foi substituído ou está em resgate pelo novo chat') ? 'resume_new_chat_rescue_pending'
+        : safeCode || 'internal_or_unclassified';
       const safeClass = /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(errorClass ?? '') ? errorClass : 'UnknownError';
       const safeName = /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(errorName ?? '') ? errorName : 'UnknownError';
       logWarn(`compact: refused session=${id} class=${safeClass} name=${safeName} message=${reason} reason=${reason}`);
@@ -4631,8 +4637,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
 
   // Search chats by title and by what was said in them (#1107).
   handle('sessions:search', async (payload) => {
-    const { query } = z.object({ query: z.string().max(200) }).parse(payload);
-    return searchSessions(query);
+    // A word search stays at 200 characters; a pasted chat address may carry a longer query string, up to the
+    // parser's own bound (400), and only a text that is exactly one chat address gets that room.
+    const { query, primeOnly } = z.object({
+      query: z.string().max(400).refine(text => text.length <= 200 || conversationIdFromChatUrl(text) !== null),
+      primeOnly: z.boolean().optional()
+    }).strict().parse(payload);
+    return searchSessions(query, undefined, { primeOnly: primeOnly === true });
   });
   // Where a text match is in its chat, so opening the result shows that message.
   handle('sessions:find', async (payload) => {

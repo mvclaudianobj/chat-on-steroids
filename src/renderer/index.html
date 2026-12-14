@@ -1563,6 +1563,7 @@
                 <label class="inline" id="startAtLoginRow" hidden><input type="checkbox" id="startAtLogin" /> Start Chat Marks when I sign in</label>
                 <label class="inline"><input type="checkbox" id="autoConnect" /> Connect automatically at startup</label>
                 <label class="inline"><input type="checkbox" id="minimizeToTray" /> <span id="minimizeToTrayCopy">Keep running when closed</span></label>
+                <label class="inline" id="showTrayIconRow" hidden><input type="checkbox" id="showTrayIcon" /> <span id="showTrayIconCopy">Show icon in the menu bar</span></label>
               </div>
             </details>
           </div>
@@ -2368,6 +2369,7 @@
       <div class="search-dialog-field">
         <i class="ico ph ph-magnifying-glass" aria-hidden="true"></i>
         <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats" aria-controls="searchResults" autocomplete="off" spellcheck="false" />
+        <button class="btn search-dialog-prime" id="chatSearchPrime" type="button" aria-pressed="false" title="Search only the chats you started. Worker and sub-agent chats are left out.">Prime chats</button>
         <button class="btn search-dialog-clear" id="chatSearchClear" type="button" title="Clear search" aria-label="Clear search" hidden></button>
       </div>
       <div class="search-dialog-results" id="searchResults" aria-live="polite"></div>
