@@ -89,6 +89,13 @@ it('allows absent optional targets but rejects an invalid installed optional man
   expect(result.stderr).toContain('Missing or invalid production dependency');
 });
 
+it('allows a dev-optional transitive package omitted by npm ci', async () => {
+  await write('package-lock.json', JSON.stringify({ packages: {
+    'node_modules/dev-optional': { version: '1.0.0', devOptional: true }
+  } }));
+  expect(generate('--check').status).toBe(0);
+});
+
 it('rejects changed catalog notice bytes before publishing an inventory', async () => {
   await write('docs/licenses/plugins/inventory.json', JSON.stringify([{ package: 'fixture', version: '1.0.0', notices: [{ file: 'LICENSE', sha256: '0'.repeat(64) }] }]));
   await write('docs/licenses/plugins/LICENSE', 'changed');
