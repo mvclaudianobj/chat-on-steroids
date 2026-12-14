@@ -24,6 +24,7 @@ const { initSessionStore, resetSessionStoreForTests, findSessionByConversation, 
 const { requestCorrelation, resetCorrelationRegistryForTests } = await import('../src/main/session/correlation.js');
 const { recordRequestEvidence, recordChatObservations, noteChatOrigin, resetRecorderForTests, flushRecorder } = await import('../src/main/session/recorder.js');
 const broker = await import('../src/main/agents.js');
+const { setWorkerMemoryProbeForTests } = await import('../src/main/agent-admission.js');
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { inFlightMcpRequests } = await import('../src/main/mcp/call-context.js');
 const scripts = ['fiber', 'chatgpt-dom', 'content'].map(name => readFileSync(new URL(`../extension/${name}.js`, import.meta.url), 'utf8'));
@@ -32,6 +33,7 @@ const pages = new Set<JSDOM>();
 
 beforeAll(async () => {
   directory = await makeTempDir('clf-shell-agent-wire-');
+  setWorkerMemoryProbeForTests(async () => 16 * 1024 ** 3);
   initConfigPath(directory); initDurableStore(directory); initSessionStore(directory);
   const config = defaultConfig();
   await saveConfig({ ...config, multiAgent: { ...config.multiAgent, enabled: true, maxWorkers: 2, allowUnattributedCalls: true } });
@@ -40,6 +42,7 @@ beforeAll(async () => {
     caps: config.capabilities, readOnly: false, agentTools: true, sessionTools: true }));
 });
 afterAll(async () => {
+  setWorkerMemoryProbeForTests();
   for (const page of pages) { (page.window as any).__CLF_CONTENT_RECORDER__?.stop(); page.window.close(); }
   await endpoint?.stop(); await flushRecorder(); await flushSessions(); await flushDurable();
   broker.resetAgentsForTests(); resetRecorderForTests(); resetCorrelationRegistryForTests();

@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BrowserControlBroker } from '../src/main/browser-control.js';
 import { browserToolWrites } from '../src/shared/browser-control.js';
+import { mintWorkerInstance, releaseWorkerInstance, resetWorkerInstances } from '../src/main/cos-browser/worker-instance.js';
 
 const browser = '11111111-1111-4111-8111-111111111111';
 const other = '22222222-2222-4222-8222-222222222222';
@@ -11,7 +12,7 @@ function setup() {
   const {epoch} = broker.poll(slot,browser,'Test Chrome',true);
   return {broker,wake,epoch};
 }
-afterEach(() => { brokers.splice(0).forEach(b => b.reset()); vi.useRealTimers(); });
+afterEach(() => { brokers.splice(0).forEach(b => b.reset()); resetWorkerInstances(); vi.useRealTimers(); });
 
 describe('browser RPC custody', () => {
   it('reports which browser transport actually claims navigation tools', async () => {
@@ -191,8 +192,8 @@ describe('browser RPC custody', () => {
     const {broker} = setup(); broker.poll(slot,other,'Edge',true);
     const list = await broker.execute('browser_tabs',{action:'list'},'A',null,async () => true,slot);
     expect(list.value).toMatchObject({browsers:expect.arrayContaining([
-      {id:browser,name:'Test Chrome',enabled:true,slot,transport:'chrome-accessory',host:'unknown'},
-      {id:other,name:'Edge',enabled:true,slot,transport:'chrome-accessory',host:'unknown'}
+      {id:browser,name:'Test Chrome',enabled:true,slot,transport:'chrome-accessory',host:'unknown',binding:{verified:false}},
+      {id:other,name:'Edge',enabled:true,slot,transport:'chrome-accessory',host:'unknown',binding:{verified:false}}
     ])});
     expect(await broker.execute('browser_action',{tabId:'123'},'A',null,async () => true,slot)).toMatchObject({error:expect.stringContaining('TAB_INVALID')});
   });
@@ -205,7 +206,7 @@ describe('browser RPC custody', () => {
     const [request] = broker.poll(slot,browser,'Test Chrome',true).requests;
     await broker.claim(slot,browser,request!,epoch);
     broker.result(slot,browser,request!,epoch,{value:{browserId:browser,tabs:[],total:0}});
-    expect(await work).toEqual({value:{browserId:browser,tabs:[],total:0,browser:{id:browser,name:'Test Chrome',slot,transport:'chrome-accessory',host:'unknown'}}});
+    expect(await work).toEqual({value:{browserId:browser,tabs:[],total:0,browser:{id:browser,name:'Test Chrome',slot,transport:'chrome-accessory',host:'unknown',binding:{verified:false}}}});
   });
   it('does not add the browser to results that are not a tab list, and keeps the extension\'s own fields', async () => {
     const {broker,epoch} = setup();
@@ -232,8 +233,10 @@ describe('browser RPC custody', () => {
 // Verified built-in browser binding (#2356, AGENTS.md "Verified browser binding"): the app, not a companion's
 // header, says which poller is the built-in browser's own worker, and a call can name the generation it expects.
 describe('verified built-in browser binding', () => {
-  const WORKER_A = 'worker-instance-a', WORKER_B = 'worker-instance-b';
+  let WORKER_A: string, WORKER_B: string;
+  beforeEach(() => { WORKER_A = mintWorkerInstance(); WORKER_B = mintWorkerInstance(); });
   const cosClient = (broker: BrowserControlBroker, instance?: string) => broker.poll(slot, browser, 'Built-in', true, 'cos', 'cos', instance);
+  const replaceWorker = (broker: BrowserControlBroker) => { releaseWorkerInstance(WORKER_A); return cosClient(broker, WORKER_B); };
   const bindingOf = (broker: BrowserControlBroker, id = browser) => broker.browsers(slot).find(entry => entry.id === id)?.binding;
   const dispatch = (broker: BrowserControlBroker, expectedGeneration?: string) =>
     broker.execute('browser_snapshot', { tabId: `${browser}:1`, ...(expectedGeneration === undefined ? {} : { expectedGeneration }) }, 'session:A', 'chat-A', async () => true, slot);
@@ -261,8 +264,18 @@ describe('verified built-in browser binding', () => {
     const first = bindingOf(broker)!.generation;
     cosClient(broker, WORKER_A);
     expect(bindingOf(broker)!.generation).toBe(first);
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     expect(bindingOf(broker)!.generation).not.toBe(first);
+  });
+  it('lets a live successor take over after the old worker proof is released and refuses the stale generation', async () => {
+    const { broker, wake } = setup();
+    cosClient(broker, WORKER_A);
+    const stale = bindingOf(broker)!.generation!;
+    const successor = replaceWorker(broker);
+    expect(successor.unproven).toBeUndefined();
+    expect(bindingOf(broker)!.generation).not.toBe(stale);
+    expect(await dispatch(broker, stale)).toMatchObject({ error: expect.stringContaining('BROWSER_BINDING_STALE') });
+    expect(wake).not.toHaveBeenCalled();
   });
   it('mints a new generation after the browser disconnected and after the broker was reset', () => {
     vi.useFakeTimers();
@@ -281,7 +294,7 @@ describe('verified built-in browser binding', () => {
     const { broker, wake } = setup();
     cosClient(broker, WORKER_A);
     const stale = bindingOf(broker)!.generation!;
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     expect(await dispatch(broker, stale)).toMatchObject({ error: expect.stringContaining('BROWSER_BINDING_STALE') });
     expect(wake).not.toHaveBeenCalled();
     expect(broker.poll(slot, browser, 'Built-in', true, 'cos', 'cos', WORKER_B).requests).toEqual([]);
@@ -298,7 +311,7 @@ describe('verified built-in browser binding', () => {
     const work = dispatch(broker, generation);
     const [request] = cosClient(broker, WORKER_A).requests;
     expect(request).toBeDefined();
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     expect(await broker.claim(slot, browser, request!, epoch)).toBeNull();
     expect(await work).toMatchObject({ error: expect.stringContaining('BROWSER_BINDING_STALE') });
   });
@@ -309,7 +322,7 @@ describe('verified built-in browser binding', () => {
     const work = dispatch(broker, generation);
     const [request] = cosClient(broker, WORKER_A).requests;
     expect(await broker.claim(slot, browser, request!, epoch)).not.toBeNull();
-    const replacement = cosClient(broker, WORKER_B);
+    const replacement = replaceWorker(broker);
     expect(replacement.requests).toEqual([]);
     expect(broker.result(slot, browser, request!, epoch, { value: 'late success from the old host' })).toBe(false);
     expect(await work).toMatchObject({ error: expect.stringContaining('BROWSER_RESULT_UNCONFIRMED') });
@@ -328,7 +341,7 @@ describe('verified built-in browser binding', () => {
   it('behaves as before for a call that names no generation, verified or not, even across a replacement', async () => {
     const { broker, epoch } = setup();
     cosClient(broker, WORKER_A);
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     const work = dispatch(broker);
     const [request] = cosClient(broker, WORKER_B).requests;
     expect(await broker.claim(slot, browser, request!, epoch)).toMatchObject({ args: { tabId: 1 } });
@@ -346,12 +359,13 @@ describe('verified built-in browser binding', () => {
     cosClient(broker, WORKER_A);
     const work = broker.execute('browser_tabs', { action: 'list', browserId: browser }, 'session:A', 'chat-A', async () => true, slot);
     const [request] = cosClient(broker, WORKER_A).requests;
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     const replacement = bindingOf(broker)!;
     const command = await broker.claim(slot, browser, request!, epoch);
     expect(command).not.toBeNull();
     // Another replacement after the claim must not rewrite who answered.
-    cosClient(broker, 'worker-instance-c');
+    releaseWorkerInstance(WORKER_B);
+    cosClient(broker, mintWorkerInstance());
     expect(broker.result(slot, browser, request!, epoch, { value: { browserId: browser, tabs: [], total: 0 } })).toBe(true);
     expect(await work).toMatchObject({ value: { browser: { id: browser, binding: replacement } } });
   });
@@ -364,7 +378,7 @@ describe('verified built-in browser binding', () => {
     const work = broker.execute('browser_tabs', { action: 'list', browserId: browser }, 'session:A', 'chat-A', () => gate, slot);
     const [request] = cosClient(broker, WORKER_A).requests;
     const claiming = broker.claim(slot, browser, request!, epoch);
-    cosClient(broker, WORKER_B);
+    replaceWorker(broker);
     expect(bindingOf(broker)).not.toEqual(first);
     release(true);
     expect(await claiming).not.toBeNull();

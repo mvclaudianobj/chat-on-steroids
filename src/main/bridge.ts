@@ -6962,6 +6962,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
       ...(slotWait ? { slotWait } : {}),
       enabled: !superseded && !finishOnly && goalEnabledFor(id),
       configuredEnabled: !superseded && goalEnabledFor(id),
+      objectiveSavePending: goalObjectiveSavePending(id),
       afterTurn: loopAfterTurnFor(id),
       proLoopDelivery: goalEnabledFor(id) && getConfig().ui.finishTool === true && astraSession?.selectedModel?.conversationId === id &&
         supportsFinishAutomation(goalModeFor(id), astraSession.selectedModel.model, astraSession.selectedModel.reasoningEffort),
@@ -9275,8 +9276,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse, liste
         }
         // The browser stopped before Send. A human click or keystroke must stop
         // this page immediately, but must never abandon the exact saved brief.
-        // All Project-entry failures use one bounded, durable three-attempt
-        // budget; only after the third may Edith's exact-source rescue run.
+        // Remaining pre-Send Project-entry failures use a durable three-attempt
+        // budget; automatic source/transition timeouts keep their scheduled pickup path above.
         const draftBlocked = projectEntryDetail === 'composer-has-foreign-text';
         const failure = await failResumeOpeningNow(command.spec.token, command.id,
           draftBlocked ? 'project-home-draft-blocked' : 'Project entry failed before Send', false, PROJECT_ENTRY_MAX_ATTEMPTS,
@@ -11058,17 +11059,13 @@ function rememberToken(sessionId: string, token: string): void {
 
 /**
  * When the ticket next queues an opening pickup, or null when that is unknown or due. Only the opening
- * phase's own watch counts: a watch left from an earlier phase says nothing about it. After the last quick
- * pickup the sweep queues nothing at `nextAt` but moves the deadline to the hourly cadence (see
- * inspectOwedCompactions), so the forecast is that later deadline.
+ * phase's own watch counts: a watch left from an earlier phase says nothing about it. The sweep owns the
+ * cadence and advances `nextAt` to the hourly deadline after the last quick pickup, so publish it directly.
  */
 function nextOpeningTryAt(entry: ContinuationView): number | null {
   const watch = compactionWatch.get(entry.from);
   if (!watch || watch.token !== entry.token || watch.phase !== 'opening') return null;
-  const schedule = COMPACTION_PICKUPS.opening;
-  const at = entry.automatic && watch.attempts >= schedule.attempts
-    ? watch.nextAt + AUTOMATIC_OPENING_SLOW_MS - schedule.every
-    : watch.nextAt;
+  const at = watch.nextAt;
   // An automatic ticket expires six hours after its source was dispatched; a pickup at or after that never happens.
   if (entry.askedAt !== null && at >= entry.askedAt + AUTOMATIC_HANDOVER_TTL_MS) return null;
   return at > Date.now() ? at : null;

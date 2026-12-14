@@ -13,7 +13,13 @@ const code = source.slice(start - 4, source.indexOf('\n/**\n * Finds the app, pr
 function headers(worker: unknown) {
   const context = vm.createContext({
     chrome: { runtime: { getManifest: () => ({ version: '9.9.9' }) } },
-    BRIDGE_PROTOCOL: 7, workerStampValue: '', browserId: 'b', ...(worker ? { __cosBrowserWorker: worker } : {})
+    BRIDGE_PROTOCOL: 7,
+    requestedSlot: 1,
+    workerStampValue: '',
+    browserId: 'b',
+    accessoryMode: false,
+    nativeSlotProof: '',
+    ...(worker ? { __cosBrowserWorker: worker } : {})
   });
   return vm.runInContext(`${code}\n({ versionHeaders, workerInstanceHeaders })`, context) as
     { versionHeaders: () => Record<string, string>; workerInstanceHeaders: (path: string) => Record<string, string> };

@@ -600,7 +600,7 @@ export async function startMcpServer(
         if (!res.destroyed) {
           logInfo('server refused late request: stopping');
           res.setHeader('connection', 'close');
-          jsonError(res, 503, 'route_unavailable');
+          jsonError(res, 503, stopping ? 'server_stopping' : 'route_unavailable');
         }
         return;
       }

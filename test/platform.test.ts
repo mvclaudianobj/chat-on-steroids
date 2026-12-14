@@ -114,6 +114,44 @@ describe('cross-platform product surface', () => {
     expect(surfaceIsUseful('desktop', { ...live, screen: false, control: false }, 'linux')).toBe(true);
   });
 
+  it('offers clipboard-only Linux Desktop with native opt-in off while keeping browser and physical tools gated', () => {
+    const config = getConfig();
+    const previousMcp = config.mcp;
+    const previousLinuxDesktop = config.ui.linuxDesktopEnabled;
+    try {
+      config.mcp = { ...previousMcp, browserToolsEnabled: false };
+      config.ui.linuxDesktopEnabled = false;
+      const clipboardOnly = {
+        ...allCapabilities(),
+        screen: false,
+        control: false,
+        clipboardRead: true,
+        clipboardWrite: false
+      };
+      const clipboardTools = desktopToolNames(clipboardOnly, 'linux');
+      expect(clipboardTools).toContain('read_clipboard');
+      expect(clipboardTools).not.toContain('browser_tabs');
+      expect(clipboardTools).not.toContain('linux_observe');
+      expect(clipboardTools).not.toContain('linux_act');
+      expect(surfaceIsUseful('desktop', clipboardOnly, 'linux')).toBe(true);
+
+      config.mcp = { ...previousMcp, browserToolsEnabled: true };
+      const screenTools = desktopToolNames({ ...clipboardOnly, screen: true }, 'linux');
+      expect(screenTools).toContain('browser_tabs');
+      expect(screenTools).not.toContain('linux_observe');
+
+      config.mcp = { ...previousMcp, browserToolsEnabled: false };
+      config.ui.linuxDesktopEnabled = true;
+      const nativeTools = desktopToolNames({ ...clipboardOnly, screen: true, control: true }, 'linux');
+      expect(nativeTools).toContain('linux_observe');
+      expect(nativeTools).toContain('linux_act');
+      expect(nativeTools).not.toContain('browser_tabs');
+    } finally {
+      config.mcp = previousMcp;
+      config.ui.linuxDesktopEnabled = previousLinuxDesktop;
+    }
+  });
+
   it('reports the host family and Desktop support explicitly', () => {
     expect(hostPlatformInfo('win32')).toEqual({ family: 'windows', name: 'Windows', desktopAutomation: true });
     expect(hostPlatformInfo('darwin', '21.4.0')).toEqual({
@@ -166,15 +204,15 @@ describe('cross-platform product surface', () => {
     expect(SURFACES.desktop.description).toContain('Linux physical tools are conditionally exposed');
   });
 
-  it('warns that conditional Linux tools must not be called when not declared and documents X11 physical control', () => {
+  it('states conditional Linux desktop availability and documents platform support', () => {
     const instructions = serverInstructions(
       { roots: [], caps: allCapabilities(), readOnly: false, sessionTools: false, agentTools: false },
       'desktop',
       'linux'
     );
-    expect(instructions).toContain('Linux desktop tools are conditionally exposed according to Linux Desktop opt-in');
-    expect(instructions).toContain('/controlar-maquina');
-    expect(instructions).toContain('X11 physical input uses XTest and supports mouse and keyboard events');
+    expect(instructions).toContain('Linux desktop tools are conditionally exposed according to Linux Desktop opt-in and live Screen/Control permissions.');
+    expect(instructions).toContain('Native Linux tools linux_observe and linux_act are available with the opt-in and permissions.');
+    expect(instructions).toContain('The configured Linux X11 path can provide physical XTest mouse and keyboard input');
     expect(instructions).toContain('Read-only mode disables native actions.');
   });
 
@@ -242,7 +280,7 @@ describe('cross-platform product surface', () => {
     );
 
     expect(instructions).toContain(platform === 'darwin' ? 'Host: macOS.' : 'Host: Linux.');
-    expect(instructions).toContain('host normal POSIX shell');
+    expect(instructions).toContain('host’s normal POSIX shell');
     expect(instructions).not.toMatch(/PowerShell|Get-ChildItem|Windows desktop|Native Windows paths/);
     expect(instructions).toContain('Chat Marks Desktop');
   });
@@ -254,7 +292,7 @@ describe('cross-platform product surface', () => {
       'win32'
     );
     expect(instructions).toContain('Host: Windows.');
-    expect(instructions).toContain('does not expand wildcard characters for native programs');
+    expect(instructions).toContain('PowerShell does not expand * or ? for native programs.');
     expect(instructions).toContain('Chat Marks Desktop');
   });
 

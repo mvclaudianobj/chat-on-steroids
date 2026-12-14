@@ -584,9 +584,8 @@ const configSchema = z.object({
     // Reading Codex's and Claude Code's own logs for the Usage page (#482). Missing means on.
     localAppUsage: z.boolean().optional().default(true),
     claudeNativeLoopDefault: z.boolean().optional().default(false).catch(false),
-    // Sleeping is the operating-system default. Keep Awake is an explicit opt-in while work runs;
-    // preserve an existing saved choice, but do not infer consent from an omitted legacy field.
-    keepAwake: z.boolean().optional().default(false),
+    // Keep the computer awake while active work runs by default; preserve an explicit saved choice.
+    keepAwake: z.boolean().optional().default(true),
     keepScreenAwake: z.boolean().optional().default(false),
     privacyScreenshots: z.boolean().optional().default(false),
     // Phone notifications through ntfy. Each field repairs on its own, so a damaged one never

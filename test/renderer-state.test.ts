@@ -4521,7 +4521,7 @@ it('saves the stable connector URL option from For developers, and only with sec
   const instructions = mounted.state.config.mcp?.instructions ?? '';
   box.checked = true;
   box.dispatchEvent(new mounted.window.Event('change', { bubbles: true }));
-  await waitFor(() => expect(mounted.calls.at(-1)?.mcp).toEqual({ instructions, persistentUrls: true, suppressUnattributedNotices: false }));
+  await waitFor(() => expect(mounted.calls.at(-1)?.mcp).toEqual({ instructions, persistentUrls: true, suppressUnattributedNotices: false, browserToolsEnabled: true }));
   const unavailable = structuredClone(mounted.state) as any;
   unavailable.secureStorage = { available: false };
   unavailable.config.mcp = { instructions, persistentUrls: false };

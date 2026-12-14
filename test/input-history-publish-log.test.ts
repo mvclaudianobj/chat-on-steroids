@@ -11,13 +11,15 @@ import { configureInputDelivery, listInputs, resetInputForTests, type InputEntry
 import { recordDeliveredInput } from '../src/main/session/input-history.js';
 import { getLog, resetLoggerForTests } from '../src/main/logger.js';
 
-const T0 = 1793454400000;
+const T0 = Date.parse('2026-10-31T00:00:00.000Z');
 
 // A delivered message whose history entry cannot be written stays pending and is retried. That retry used to be
 // silent, so a store that keeps failing left the chat without the message and nothing in the log said why.
 describe('a history entry that cannot be recorded yet', () => {
   let directory: string;
   beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cos-history-publish-log-'));
     initConfigPath(directory);
     initSessionStore(directory);
@@ -30,6 +32,7 @@ describe('a history entry that cannot be recorded yet', () => {
     await saveConfig(defaultConfig());
   });
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await flushDurable();
     resetInputForTests();

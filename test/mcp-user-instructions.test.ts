@@ -99,10 +99,10 @@ describe('the user’s own connector instructions', () => {
     expect(text).toContain('completed_session_id');
     // write_stdin has one id argument. completed_session_id is an exec_command result field that
     // goes into it; read as a second argument, the strict schema refuses the call.
-    expect(text).toContain('completed_session_id is accepted by write_stdin as session_id');
+    expect(text).toContain("pass a finished command's completed_session_id as session_id");
     expect(text).toContain('expected_exit');
     expect(text).not.toContain('benign');
-    expect(text).toContain('without rerunning the command');
+    expect(text).toContain('Never replay successful patches or commands to recover a terminal.');
     if (platform !== 'win32') {
       expect(text).toContain('normal POSIX shell');
       expect(text).not.toContain('Pipe foreach output');
@@ -111,25 +111,24 @@ describe('the user’s own connector instructions', () => {
   it('starts with the coding guidance and explains connectors once beside the local tools without a setup link', () => {
     const text = serverInstructions(ctx, 'core', 'win32');
     expect(text.startsWith('You are a coding agent working with the user through Chat Marks.')).toBe(true);
-    const intro = text.split('\n').find(line => line.startsWith('Connectors:'))!;
-    expect(intro).toContain('Chat Marks Core exposes files');
-    expect(intro).toContain('Chat Marks Desktop exposes browser');
-    expect(intro).toContain('Chat Marks Plugins exposes enabled external integrations');
-    expect(text.indexOf(intro)).toBeGreaterThan(text.indexOf('# Core connector'));
+    const intro = text.split('\n').find(line => line.startsWith('Use the connected tools as needed:'))!;
+    expect(intro).toContain('Chat Marks Core for files, terminal, plans and workers');
+    expect(intro).toContain('Chat Marks Desktop for background browser tabs');
+    expect(intro).toContain('Chat Marks Plugins for enabled external apps and services');
+    expect(text.indexOf(intro)).toBeGreaterThan(text.indexOf('# Local tools'));
     expect(text).not.toMatch(/This is Chat Marks|https:\/\/chatgpt.com\/#settings\/Plugins/);
     expect(serverInstructions(ctx, 'core', 'linux')).toContain('Chat Marks Desktop');
   });
   it('describes the native Chat Marks controls only when exposed on Core', () => {
     const exposed = serverInstructions({ ...ctx, exposedCoreChatTools: true }, 'core', 'linux');
-    expect(exposed).toContain('Native Chat Marks control tools in Core');
-    expect(exposed).toContain('`chatmarks_status`');
-    expect(exposed).toContain('`chatmarks_read_history` reads bounded, paginated messages from another Empresa chat');
-    expect(exposed).toContain('read-only; slot is derived from its owner, and personal chats are excluded');
-    expect(exposed).toContain('`chatmarks_send`');
-    expect(exposed).toContain('An admitted message is not proof of delivery or completion');
-    expect(exposed).toContain('These native tools need no external plugin file or API token.');
-    expect(exposed).toContain('exact caller identity and Empresa-project scope');
-    expect(exposed).toContain('Company changes retain their CEO confirmation flow.');
+    expect(exposed).toContain('Native Chat Marks control tools can inspect other Empresa chats');
+    expect(exposed).toContain('read bounded history');
+    expect(exposed).toContain('read Company settings or request Company changes');
+    expect(exposed).toContain('chatmarks_send submits work to another Empresa chat');
+    expect(exposed).toContain('Admission is not proof of delivery or completion');
+    expect(exposed).toContain('Additional Core tools can include local memory, vault requests, remote host profiles and Empresa chat controls when those features are enabled.');
+    expect(exposed).toContain('Exact caller identity and Empresa-project scope remain enforced');
+    expect(exposed).toContain('Company changes retain CEO confirmation.');
 
     expect(serverInstructions({ ...ctx, exposedCoreChatTools: false }, 'core', 'linux'))
       .not.toContain('Native Chat Marks control tools in Core');
@@ -151,8 +150,8 @@ describe('the user’s own connector instructions', () => {
     expect(text).toContain('/skills/<id>/SKILL.md');
     expect(text).not.toContain('Use update_plan');
     const recorded = serverInstructions({ ...ctx, sessionTools: true }, 'core', 'win32');
-    expect(recorded).toContain('task plans');
-    expect(recorded).not.toContain('Use update_plan');
+    expect(recorded).toContain('# Task plan');
+    expect(recorded).toContain('Use update_plan for tasks with several meaningful steps');
     expect(recorded).not.toMatch(/session action=|update_cursor|recorded history/);
     const withoutCommands = serverInstructions({ ...ctx, caps: { ...ctx.caps, command: false } }, 'core', 'linux');
     expect(withoutCommands).toContain('find searches');
@@ -179,19 +178,19 @@ describe('the user’s own connector instructions', () => {
       expect(text).not.toMatch(/authority|guards? decide|under current guards|polic(y|ies)|\btrusted\b|succeeds when made again|changes no tool permission/i);
       // The facts the lines carried are still there.
       expect(text).toMatch(/Enabled in Core: .*command=on/);
-      expect(text).toContain('is generated by ChatGPT before the call reaches CoS.');
-      expect(text).toContain('COMMAND_NOT_ALLOWED indicates that a program was not started.');
+      expect(text).toContain('comes from ChatGPT before the call reaches CoS, so CoS neither ran nor refused it.');
+      expect(text).toContain('COMMAND_NOT_ALLOWED is a refusal by those rules: the program was not started.');
     } finally { await saveConfig(config); }
   });
 
   it('explains the transient ChatGPT safety refusal and offers session_finish to any model', () => {
     // #555: a benign call was blocked once by ChatGPT and succeeded unchanged on retry.
     const text = serverInstructions({ ...ctx, exposedFinishTool: true }, 'core', 'win32');
-    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." is generated by ChatGPT before the call reaches CoS.');
+    expect(text).toContain('"This tool call was blocked by OpenAI because we couldn\'t determine the safety status of the request." comes from ChatGPT before the call reaches CoS, so CoS neither ran nor refused it.');
     // The fact stays; the nudge to repeat a call ChatGPT's check blocked does not (2026-10-24).
     expect(text).not.toContain('the same call often succeeds when made again');
     // #556: the tool is exposed by the finish setting, not by model; Sol users were told "Astra only".
-    expect(text).toContain('Session completion hold is available for user-requested finish control.');
+    expect(text).toContain('Use session_finish only when the user prompt explicitly requests it, with any model.');
     expect(text).not.toMatch(/Astra only/);
   });
 

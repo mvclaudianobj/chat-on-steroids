@@ -10,12 +10,14 @@ import { initDurableStore, resetDurableForTests, flushDurable, writeDurableNow }
 import { configureInputDelivery, dismissUnconfirmedInput, listInputs, resetInputForTests, type InputEntry } from '../src/main/session/input.js';
 import { recordDeliveredInput } from '../src/main/session/input-history.js';
 
-const T0 = 1793454400000;
+const T0 = Date.parse('2026-10-31T00:00:00.000Z');
 
 // #2440: dismissing an unconfirmed tool message must not drop the history record that was still waiting to be written.
 describe('dismissing an unconfirmed tool message', () => {
   let directory: string;
   beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cos-dismiss-history-'));
     initConfigPath(directory);
     initSessionStore(directory);
@@ -27,6 +29,7 @@ describe('dismissing an unconfirmed tool message', () => {
     await saveConfig(defaultConfig());
   });
   afterEach(async () => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     await flushDurable();
     resetInputForTests();

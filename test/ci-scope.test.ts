@@ -29,7 +29,7 @@ it('runs everything when anything but such a note changes, or when nothing is kn
     expect(docsOnly([file])).toBe(false);
 });
 
-it('never classifies a document that code, a test or a workflow reads as skippable', () => {
+it('never classifies a directly referenced document that code, a test or a workflow reads as skippable', () => {
   const tracked = execFileSync('git', ['ls-files', 'docs'], { cwd: root, encoding: 'utf8' }).split('\n').filter(file => file.endsWith('.md'));
   const readers: string[] = [];
   const walk = (dir: string) => {
@@ -43,7 +43,8 @@ it('never classifies a document that code, a test or a workflow reads as skippab
   for (const dir of ['test', 'scripts', 'src', 'extension', '.github']) walk(dir);
   readers.push(readFileSync(path.join(root, 'package.json'), 'utf8'));
   const text = readers.join('\n');
-  const read = tracked.filter(file => skippableDoc(file) && (text.includes(file) || text.includes(path.basename(file))));
+  // Match paths, not basenames: README.md and SKILL.md are common and occur in unrelated fixtures.
+  const read = tracked.filter(file => skippableDoc(file) && text.includes(file));
   expect(read).toEqual([]);
 });
 
@@ -53,7 +54,7 @@ it('gates every heavy CI job on the scope decision, and leaves the typecheck and
   expect(Object.keys(jobs)).toEqual(['scope', 'checks', 'verify', 'ui', 'ui-windows', 'coverage']);
   for (const name of ['verify', 'ui', 'ui-windows']) {
     expect(jobs[name]).toContain('needs: scope');
-    expect(jobs[name]).toContain("if: needs.scope.outputs.docs_only != 'true'");
+    expect(jobs[name]).toMatch(/^\s+if: .*needs\.scope\.outputs\.docs_only != 'true'/m);
   }
   expect(jobs['checks']).not.toContain('needs:');
   expect(jobs['checks']).not.toContain('if:');

@@ -14864,14 +14864,15 @@
       const leftover = !ownResidue && ownLeftover();
       const draftText = !ownsFreshPage() && CLF_DOM.composerText(composer).trim() && !ownResidue && !leftover;
       const draftAttachments = CLF_DOM.hasComposerAttachments();
-      if (draftText || draftAttachments) return fail(t(
+      // The page fingerprint is the proof that an otherwise unknown leftover belongs to the app.
+      // Ask the DOM owner to validate it before refusing the text; it clears only an exact,
+      // conversation-scoped match and leaves every unproven or edited draft untouched.
+      const appDraftScope = input.sessionId ? 'session:' + input.sessionId : 'ticket:' + input.id;
+      const guarded = await CLF_DOM.prepareAppComposer(appDraftScope, onTarget, !!message.directTurn);
+      if (draftAttachments || (draftText && !guarded.cleared)) return fail(t(
         'content_delivery_existing_draft',
         'ChatGPT already contains an unsent draft. Send or clear that draft in this browser before trying again.'
       ), draftAttachments ? 'draft-attachments' : ownUnsent.length ? 'draft-text' : 'draft-text-no-leftovers');
-      // Text that may be app residue is still cleared only after the Marks journal proves
-      // its exact scope and conversation. Upstream's ownUnsent hint is not clear authority.
-      const appDraftScope = input.sessionId ? 'session:' + input.sessionId : 'ticket:' + input.id;
-      const guarded = await CLF_DOM.prepareAppComposer(appDraftScope, onTarget, !!message.directTurn);
       if (!guarded.ok) return fail(draftReviewFailure(target), guarded.reason);
       if (guarded.cleared) console.info('Chat Marks cleared app composer residue', {
         length: guarded.cleared, reason: guarded.reason

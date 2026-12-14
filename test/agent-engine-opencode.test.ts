@@ -427,6 +427,9 @@ describe('OpenCode 2.x agent engine (fake HTTP+SSE service)', () => {
     expect(fake.calls('POST', `/api/session/${backendId}/prompt`)).toHaveLength(0);
     expect(fake.calls('POST', '/api/session')).toHaveLength(1);
     expect((await ledger.storedChatRecord(chat.sessionId))?.backendSessionId).toBe(backendId);
+    // The durable turn_end can become readable just before end() releases the
+    // in-memory running lease. Wait for the public lifecycle projection too.
+    await until(async () => !(await engine.openCodeEngine.view(chat.sessionId)).running);
     fake.onPrompt = sessionID => fake.finish(sessionID, 'succeeded');
     await engine.openCodeEngine.send(chat.sessionId, 'Continue with the original project');
     await until(async () => (await events(chat.sessionId)).filter(event => event.kind === 'turn_end').length === 2);

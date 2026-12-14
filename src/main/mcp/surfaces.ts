@@ -210,8 +210,7 @@ export function surfaceIsUseful(
     return (
       ((getConfig().mcp.browserToolsEnabled !== false || desktopAutomationSupported(platform, release) ||
         (platform === 'linux' && getConfig().ui.linuxDesktopEnabled === true)) && (caps.screen || caps.control)) ||
-      (desktopAutomationSupported(platform, release) && (caps.clipboardRead || caps.clipboardWrite)) ||
-      (platform === 'linux' && getConfig().ui.linuxDesktopEnabled === true &&
+      ((desktopAutomationSupported(platform, release) || platform === 'linux') &&
         (caps.clipboardRead || caps.clipboardWrite))
     );
   }

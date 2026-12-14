@@ -85,7 +85,9 @@ it.each([
   const source = read('src/main/index.ts');
   const refresh = source.slice(source.indexOf('function refreshTray('), source.indexOf("app.on('second-instance'"))
     .replace('function refreshTray(target?: unknown): void', 'function refreshTray(target)')
-    .replace('function syncTray(): void', 'function syncTray()');
+    .replace('function syncTray(): void', 'function syncTray()')
+    .replace(/\s+as const\b/g, '')
+    .replace(/\s+as 'connected' \| 'starting' \| 'offline'/g, '');
   class Tray {
     setImage = vi.fn();
     setToolTip = vi.fn();

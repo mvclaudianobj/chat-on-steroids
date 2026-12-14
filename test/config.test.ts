@@ -71,15 +71,17 @@ describe('Local Control API bind recovery', () => {
 });
 
 describe('settings migration', () => {
-  it('defaults Keep Awake off when absent and preserves an explicit saved choice', async () => {
-    expect(defaultConfig().ui.keepAwake).toBe(false);
+  it('defaults Keep Awake on when absent and preserves an explicit saved choice', async () => {
+    expect(defaultConfig().ui.keepAwake).toBe(true);
     const legacy = defaultConfig();
     delete legacy.ui.keepAwake;
     await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify(legacy), 'utf8');
-    expect((await loadConfig()).ui.keepAwake).toBe(false);
-
-    await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, keepAwake: true } });
     expect((await loadConfig()).ui.keepAwake).toBe(true);
+
+    for (const keepAwake of [false, true]) {
+      await saveConfig({ ...defaultConfig(), ui: { ...defaultConfig().ui, keepAwake } });
+      expect((await loadConfig()).ui.keepAwake).toBe(keepAwake);
+    }
   });
 
   it('migrates legacy secondary bridge defaults once and persists the migration marker', async () => {

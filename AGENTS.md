@@ -4507,8 +4507,11 @@ When an automatic Compact & Resume's page acks `project-entry:source-ready-timeo
 `…transition-timeout…` (nothing sent), the bridge releases that attempt's destination claim
 (`releaseContinuationDestinationSendNow`) instead of aborting, logs it, and the next opening pickup
 offers the same brief again (#1882: ChatGPT limiting history or a region change made the Project open
-late, and the written brief was thrown away). A manual press, a user interruption or any other
-failure still aborts. After its three quick opening pickups an automatic ticket tries once an hour
+late, and the written brief was thrown away). These automatic timeouts use the opening watch's
+15-minute cadence and then its hourly cadence, without incrementing the Project-entry failure count.
+Other recognized pre-Send Project-entry failures use a durable three-attempt quiet path before the
+exact-source rescue is considered; failures without recognized pre-Send proof abort. After its three
+quick opening pickups an automatic ticket tries once an hour
 (`AUTOMATIC_OPENING_SLOW_MS`, logged once): while open it owns the chat's recovery, so it must not stop.
 A dispatched new-chat send (`destinationSend` `dispatched-unresolved`) is never replayed, so no pickup is queued for
 it; while no browser attempt is out, each quarter hour still counts as one of the three opening pickups (logged:
@@ -4529,11 +4532,12 @@ after the page proves it idle and empty (`retireFailedCommandTab`, `failedEntry`
 The source half's `dispatched-unresolved` fence is never replayed on doubt. A click that never
 reached ChatGPT has no marker to end it, so the dispatch records the chat's newest user message
 before the click (`sourceSend.before`, `dispatchedAt`): a document loaded after the click, idle,
-15 s or more later, that still shows that same message as the newest proves ChatGPT never received
-it. That proof is read only from the pickup's ready view (an editable composer, nothing running,
+15 s or more later, that still shows that same message as the newest records a negative observation;
+it does not prove that a late acceptance cannot arrive. This observation is read only from the pickup's ready view (an editable composer, nothing running,
 the pre-click question shown), because a transcript can hydrate in steps, and it is read again 3 s
-later with the same verdict. Then `releaseUndeliveredSourceDispatchNow` hands the fence back to `attempted-unresolved` (the
-app re-checks every condition) for one new Send. ChatGPT restores an unsent draft on every load,
+later with the same verdict. Then `releaseUndeliveredSourceDispatchNow` records `undeliveredAt`
+while retaining the `dispatched-unresolved` fence, so a late acceptance cannot race a replay.
+ChatGPT restores an unsent draft on every load,
 so an earlier attempt's own handoff request can stay in the box; in its text the marker runs
 straight into the instruction (`]]Chat On Steroids…`). `handoffMarked` recognizes it: the repair
 check does not hold on it, and the attempt replaces it only when it is exactly the instruction

@@ -187,6 +187,28 @@ it('binds an exact authorized opening before recording and acknowledges only its
   expect((await listInputs())[0]).toMatchObject({ sessionId: row.sessionId, deliveredSessionId: row.sessionId, state: 'sent', opening: true });
 });
 
+it('binds and acknowledges a fresh opening in a local project', async () => {
+  const requestedRoot = path.join(directory, 'project-root');
+  await fs.mkdir(requestedRoot, { recursive: true });
+  const approved = await validateNewRoot(requestedRoot, []);
+  await saveConfig({ ...defaultConfig(), roots: [{ name: 'project', path: approved }] });
+  const project = await addProject(approved);
+  const row = await enqueueInput(args({ projectId: project.id, text: 'Project-scoped opening' }));
+  const conversation = randomUUID();
+
+  expect(await claimBrowserInput(row.id, 'project-page', null, true)).toMatchObject({
+    opening: true, sessionId: row.sessionId, projectId: project.id
+  });
+  expect(await authorizeBrowserInput(row.id, 'project-page', null)).toBe(true);
+  expect(await bindBrowserInputProject(row.id, 'project-page', conversation)).toBe(true);
+  expect(await acknowledgeBrowserInput(row.id, 'project-page', conversation, 'project-message')).toBe(true);
+
+  expect(await getSession(row.sessionId!)).toMatchObject({ conversationId: conversation, projectId: project.id });
+  expect((await listInputs()).find(entry => entry.id === row.id)).toMatchObject({
+    state: 'sent', deliveredAt: expect.any(Number), deliveredSessionId: row.sessionId
+  });
+});
+
 it('trusts a strict-mode CoS composer opening only after its exact authoritative bind', async () => {
   const config = defaultConfig();
   await saveConfig({ ...config, multiAgent: { ...config.multiAgent, strictChatAllowlist: true } });

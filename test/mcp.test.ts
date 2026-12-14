@@ -30,6 +30,7 @@ import { lastRequestAt, selfTestHeaders, startMcpServer, tunnelProbeHeaders, typ
 import { lastToolCallAt, type ToolContext } from '../src/main/mcp/tools.js';
 import { publishPluginSurface, pluginRefreshStatuses, resetPluginRefreshForTests } from '../src/main/plugin-refresh.js';
 import { friendlyError } from '../src/main/mcp/kernel.js';
+import { setWorkerMemoryProbeForTests } from '../src/main/agent-admission.js';
 import { serverInstructions } from '../src/main/mcp/instructions.js';
 import { SURFACE_LIST, surfaceDefinition, desktopToolNames, surfaceIsUseful, type SurfaceId } from '../src/main/mcp/surfaces.js';
 import {
@@ -306,6 +307,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   vi.unstubAllEnvs();
+  setWorkerMemoryProbeForTests();
   if (endpoint) await endpoint.stop();
   // Every live exec test uses UnifiedExecProcessManager. The old teardown still stopped the
   // retired connector-native process manager, which meant it looked like this suite protected
@@ -316,6 +318,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   if (endpoint) await endpoint.stop();
+  // MCP contract tests must not pass or fail based on host memory pressure.
+  setWorkerMemoryProbeForTests(async () => 16 * 1024 ** 3);
   // The usage tool reads Codex's and Claude Code's own logs. Without this it read the real home
   // folders, which on a busy developer machine took past the 30 s test timeout (2026-10-31, twice).
   // Per test, because a test that calls vi.unstubAllEnvs() would otherwise drop it for the rest.
@@ -1579,7 +1583,7 @@ describe('2025-era clients', () => {
     // in server instructions so the model can decide which surface/tool to inspect.
     const commandTool = toolList(await core('tools/list')).find(tool => tool.name === 'exec_command')!;
     expect(commandTool.inputSchema.properties.cmds.description).toContain('Runs sequentially in one shell session');
-    expect(instructions).toContain('# Core connector');
+    expect(instructions).toContain('# Local tools');
     expect(instructions).toContain('Approved roots:');
     expect(instructions).not.toContain('/workspace/src/main.ts');
     expect(instructions).not.toMatch(/functions\.|request_user_input|approval auto-review/);
@@ -1589,7 +1593,7 @@ describe('2025-era clients', () => {
     expect(instructions).toContain(
       'Enabled in Core: ' +
       'browse=on search=on read=on metadata=on create=off edit=off move=off delete=off command=on; ' +
-      'read-only=off; task plans=off; worker tools=off.'
+      'read-only=off; plans=off; workers=off.'
     );
     expect(instructions).not.toContain(approved);
     // Budget the actual native-platform payload, including the full Skills catalogue.
@@ -1992,10 +1996,10 @@ describe('desktop capabilities', () => {
       const linux = config.ui.linuxDesktopEnabled;
       try {
         config.ui.linuxDesktopEnabled = false;
-        expect(desktopToolNames(ctx.caps, 'linux')).toEqual([]);
-        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(false);
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual(['read_clipboard', 'write_clipboard']);
+        expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(true);
         config.ui.linuxDesktopEnabled = true;
-        expect(desktopToolNames(ctx.caps, 'linux')).toEqual(['linux_observe', 'linux_act']);
+        expect(desktopToolNames(ctx.caps, 'linux')).toEqual(['linux_observe', 'linux_act', 'linux_open', 'read_clipboard', 'write_clipboard']);
         expect(surfaceIsUseful('desktop', ctx.caps, 'linux')).toBe(true);
       } finally { config.ui.linuxDesktopEnabled = linux; }
       config.mcp = { ...previous, browserToolsEnabled: true };
@@ -2405,7 +2409,7 @@ describe('sandbox enforcement through the tool layer', () => {
     });
     const instructions: string = reply.body.result.instructions ?? '';
     expect(instructions).toContain('/workspace');
-    expect(instructions).toContain('The current Core capability set is read-only.');
+    expect(instructions).toContain('The local tools are read-only.');
   });
 
   /**

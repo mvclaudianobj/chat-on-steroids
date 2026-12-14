@@ -19,6 +19,7 @@ vi.mock('electron', () => ({
 const config = await import('../src/main/config.js');
 const api = await import('../src/main/control-api.js');
 const broker = await import('../src/main/agents.js');
+const { setWorkerMemoryProbeForTests } = await import('../src/main/agent-admission.js');
 const durable = await import('../src/main/durable.js');
 const { addProject } = await import('../src/main/projects.js');
 const { resetWorkspaces } = await import('../src/main/workspace.js');
@@ -44,6 +45,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await api.stopControlApi();
   broker.resetAgentsForTests();
+  setWorkerMemoryProbeForTests(async () => 16 * 1024 ** 3);
   resetWorkspaces();
   const current = config.getConfig();
   await config.saveConfig({ ...current, controlApi: { enabled: true, allowActions: true },
@@ -54,6 +56,7 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
+  setWorkerMemoryProbeForTests();
   await api.shutdownControlApi();
   broker.resetAgentsForTests();
   await durable.flushDurable();

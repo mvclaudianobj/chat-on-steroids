@@ -1168,6 +1168,33 @@ describe('desktop input delivery and helper ownership', () => {
     expect(emitted(live.sent, 'turn_start')).toHaveLength(1);
   });
 
+  it('confirms a first Send opened from a linked Project home', async () => {
+    const project = 'g-p-11111111222233334444555555555555';
+    const submitted = 'Project opening: reply with exactly the word ready.';
+    live = await harness(`https://chatgpt.com/g/${project}/project?cos-input=${inputId}`, {
+      bind: message => ({ ok: true, bound: 0, projectBound: message.projectInput?.id }),
+      desktop_input: message => ({ ok: true, data: message.authorize
+        ? { ok: true } : message.ack ? { ok: true } : { input: claimed({ text: submitted, opening: true,
+          sessionId: inputId, projectId: 'local-project-id' }) } })
+    });
+    const send = vi.fn(() => {
+      userTurn(live!.document, 'project-opening-user', submitted, { sent: false });
+      live!.dom.reconfigure({ url: `https://chatgpt.com/g/${project}/c/${chatB}` });
+      live!.hook.observe();
+    });
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', send);
+
+    expect(await live.runtimeMessage({ type: 'clf-desktop-input', id: inputId, conversationId: null, project })).toEqual({ ok: true });
+    await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(live.sent.filter(message => message.type === 'bind')).toContainEqual(expect.objectContaining({
+      conversationId: chatB, projectInput: { id: inputId, owner: 'input-owner' }
+    }));
+    expect(live.sent.filter(message => message.ack)).toContainEqual(expect.objectContaining({
+      id: inputId, conversationId: chatB, messageId: 'm-project-opening-user', ack: true
+    }));
+  });
+
   it('closes a fast first answer whose end_turn ChatGPT reported before the turn opened (#1099)', async () => {
     // 2026-10-04, live: in a new chat ChatGPT redrew the first exchange without the question, and
     // an Instant answer had finished, end_turn and all, before the accepted Send opened the turn.
@@ -1602,9 +1629,15 @@ describe('desktop input delivery and helper ownership', () => {
     } else {
       expect(refused.some(error => /unsent draft/.test(error))).toBe(true);
       expect(sends()).toBe(0);
-      // The log says which kind of draft held it (#2391, #2409): the words are the same for all of them.
+      // The exact fingerprint authorizes the plain residue only. Markdown-unescaped equivalence
+      // helps recognize an ownUnsent hint, but does not make differently stored text an exact hash.
+      // Unproven text is refused by the DOM owner's fingerprint check.
       expect(live.sent.find(message => message.type === 'desktop_input' && message.fail)?.detail)
-        .toBe('draft-text');
+        .toBe(kind === 'fingerprinted escaped' ? 'draft-text-no-leftovers'
+          : kind === 'unproven' ? 'composer-has-foreign-text' : 'draft-text');
+      expect(live.document.querySelector('#prompt-textarea')!.textContent).toBe(
+        kind === 'edited after fingerprint' ? `${leftover} And also this.` : residue
+      );
     }
   });
 

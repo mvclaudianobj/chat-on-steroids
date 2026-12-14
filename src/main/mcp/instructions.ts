@@ -34,7 +34,8 @@ export function serverInstructions(
     ...(getConfig().mcp.browserToolsEnabled === false ? [] : [browserInstructions()]),
     ...(platform === 'win32' || platform === 'darwin' ? [desktopInstructions(ctx, platform)] : [
       ...(platform === 'linux' ? [
-        'Native Linux tools linux_observe and linux_act require a separate Linux Desktop opt-in and live Screen/Control permission. Observe an exact window and its accessibility state before acting; actions require proven chat/session identity and fresh observation state. Browser windows and ambiguous targets are forbidden.',
+        'Linux desktop tools are conditionally exposed according to Linux Desktop opt-in and live Screen/Control permissions.',
+        'Native Linux tools linux_observe and linux_act are available with the opt-in and permissions. Observe an exact window and its accessibility state before acting; actions require proven chat/session identity and fresh observation state. Browser windows and ambiguous targets are forbidden.',
         'The configured Linux X11 path can provide physical XTest mouse and keyboard input without pen pressure. Wayland screenshot capture uses a desktop portal and may require local approval; physical XTest input is unavailable on Wayland. Read-only mode disables native actions.',
         ...(getConfig().mcp.browserToolsEnabled === false ? [] : ['Use browser_* tools for browser windows instead.']),
         'After every action, inspect its receipt, fresh frame or snapshot, and returned screenshot before continuing. Do not retry denied, timed-out or uncertain input automatically.'

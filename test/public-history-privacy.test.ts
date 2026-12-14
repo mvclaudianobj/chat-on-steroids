@@ -209,6 +209,57 @@ describe('public-history privacy gate', () => {
   });
 
   it.each([
+    'https://github.com/totec448-spec/chat-on-steroids.git',
+    'git@github.com:totec448-spec/chat-on-steroids.git',
+    'ssh://git@github.com/totec448-spec/chat-on-steroids',
+  ])('exempts commits already published under a canonical versioned release ref (%s)', url => {
+    const repository = makeRepository();
+    const privateEmail = ['totec448', 'gmail.com'].join('@');
+    execFileSync('git', ['remote', 'add', 'community-source', url], { cwd: repository });
+    commit(repository, 'Already public in a community release', privateEmail);
+    execFileSync('git', ['update-ref', 'refs/remotes/community-source/releases/v9.8.7', 'HEAD'], { cwd: repository });
+    commit(repository, 'Clean local integration commit', safeEmail);
+
+    expect(verify(repository).status).toBe(0);
+
+    commit(repository, 'New unpublished unsafe identity', privateEmail);
+    const result = verify(repository);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('non-noreply maintainer email');
+    expect(result.stderr).not.toContain(privateEmail);
+  });
+
+  it.each([
+    'refs/remotes/community-source/branches/v9.8.7',
+    'refs/remotes/community-source/releases/v9.8.7-rc.1',
+    'refs/remotes/community-source/releases/v9.8.7.1',
+  ])('does not treat a non-release ref as public history (%s)', ref => {
+    const repository = makeRepository();
+    execFileSync('git', ['remote', 'add', 'community-source', 'https://github.com/totec448-spec/chat-on-steroids.git'], { cwd: repository });
+    const privateEmail = ['totec448', 'gmail.com'].join('@');
+    commit(repository, 'Not proven public by a release', privateEmail);
+    execFileSync('git', ['update-ref', ref, 'HEAD'], { cwd: repository });
+    commit(repository, 'Local clean commit', safeEmail);
+
+    const result = verify(repository);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('non-noreply maintainer email');
+  });
+
+  it('does not trust a release-shaped ref from an unrelated remote URL', () => {
+    const repository = makeRepository();
+    execFileSync('git', ['remote', 'add', 'community-source', 'https://github.com/example/chat-on-steroids.git'], { cwd: repository });
+    const privateEmail = ['totec448', 'gmail.com'].join('@');
+    commit(repository, 'Not proven public by an unrelated repository', privateEmail);
+    execFileSync('git', ['update-ref', 'refs/remotes/community-source/releases/v9.8.7', 'HEAD'], { cwd: repository });
+    commit(repository, 'Local clean commit', safeEmail);
+
+    const result = verify(repository);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('non-noreply maintainer email');
+  });
+
+  it.each([
     'https://github.com/example/chat-on-steroids.git',
     'https://github.com/totec448-spec/chat-on-steroids-extra.git',
     'https://github.com.example/totec448-spec/chat-on-steroids.git'

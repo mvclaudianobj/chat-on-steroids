@@ -13,6 +13,7 @@ import { registerCoreTools } from '../src/main/mcp/tools-core.js';
 import { initSessionStore, resetSessionStoreForTests } from '../src/main/session/store.js';
 import { resetWorkspaces, setWorkspaceFor } from '../src/main/workspace.js';
 import * as worktrees from '../src/main/worktrees/index.js';
+import { setWorkerMemoryProbeForTests } from '../src/main/agent-admission.js';
 import { DEFAULT_CAPABILITIES } from '../src/shared/types.js';
 
 describe('MCP worker spawn with automatic Git isolation', () => {
@@ -44,6 +45,7 @@ describe('MCP worker spawn with automatic Git isolation', () => {
   });
 
   afterAll(async () => {
+    setWorkerMemoryProbeForTests();
     resetAgentsForTests();
     resetSessionStoreForTests();
     vi.restoreAllMocks();
@@ -52,6 +54,7 @@ describe('MCP worker spawn with automatic Git isolation', () => {
 
   beforeEach(async () => {
     resetAgentsForTests();
+    setWorkerMemoryProbeForTests(async () => 16 * 1024 ** 3);
     resetWorkspaces();
     vi.restoreAllMocks();
     await fs.writeFile(path.join(repository, 'tracked.txt'), 'committed\n');

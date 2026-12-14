@@ -76,12 +76,20 @@ async function targets(): Promise<SessionImportTarget[]> {
   return result.sort((a, b) => a.title.localeCompare(b.title));
 }
 
-async function selectedTarget(id: string, expectedConversation: string): Promise<{ id: string; conversationId: string; projectId: string | null }> {
+async function selectedTarget(id: string, expectedConversation: string): Promise<{
+  id: string; conversationId: string; projectId: string | null; activeTurnId: string | null
+}> {
   const session = await getSession(id);
   if (!session || session.endedAt || session.archivedAt || !session.conversationId || session.conversationId !== expectedConversation ||
       session.origin?.kind === 'worker' || session.origin?.kind === 'helper')
     throw new Error('Destination chat changed or is unavailable; select it again');
-  return { id: session.id, conversationId: session.conversationId, projectId: session.projectId ?? null };
+  return { id: session.id, conversationId: session.conversationId, projectId: session.projectId ?? null,
+    activeTurnId: session.activeTurnId ?? null };
+}
+
+/** A briefing must send now to an idle chat and wait only when its exact destination turn is active. */
+export function sessionImportDeliveryMode(activeTurnId: string | null | undefined): 'auto' | 'after-turn' {
+  return activeTurnId ? 'after-turn' : 'auto';
 }
 
 async function send(input: Extract<SessionImportAction, {action:'send'}>, assertActionAllowed?: () => void): Promise<SessionImportOutcome> {
@@ -109,7 +117,7 @@ async function send(input: Extract<SessionImportAction, {action:'send'}>, assert
   if (!api) {
     assertActionAllowed?.();
     const entry = await sendDesktopInput({ id: input.requestId, sessionId: current.id, projectId: current.projectId,
-      text: preview.briefing, mode: 'after-turn', dueAt: Date.now(), model: null, reasoningEffort: null });
+      text: preview.briefing, mode: sessionImportDeliveryMode(current.activeTurnId), dueAt: Date.now(), model: null, reasoningEffort: null });
     outcome = { status: 'queued', inputId: entry.id };
   } else if (queuedByAutomation) {
     assertActionAllowed?.();

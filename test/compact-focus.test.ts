@@ -79,7 +79,9 @@ beforeAll(async () => {
   initSessionStore(dir);
   initDurableStore(dir);
   const baseConfig = defaultConfig();
-  await saveConfig({ ...baseConfig, sessions: { ...baseConfig.sessions, record: true } });
+  await saveConfig({ ...baseConfig, sessions: { ...baseConfig.sessions, record: true },
+    ui: { ...baseConfig.ui, chatBrowser: 'cos', slots: { ...baseConfig.ui.slots!,
+      1: { ...baseConfig.ui.slots![1], browser: 'cos' } } } });
   const port = await startBridge();
   expect(port).not.toBeNull();
   base = `http://127.0.0.1:${port}`;

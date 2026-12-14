@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { BROWSER_LIMITS, type BrowserCommand, type BrowserResult, type BrowserTool } from '../shared/browser-control.js';
 import { wakeBrowserWork } from './browser-wake.js';
+import { isWorkerInstance } from './cos-browser/worker-instance.js';
 import type { ChatSlot } from '../shared/slots.js';
 import { logInfo, logWarn } from './logger.js';
 
@@ -91,7 +92,9 @@ export class BrowserControlBroker {
     const key = `${slot}:${browserId}`;
     if (!this.clients.has(key) && this.clients.size >= BROWSER_LIMITS.clients) throw new Error('Too many browser connections');
     const known = this.clients.get(key);
-    const verified = [...this.clients].find(([clientKey, client]) => clientKey.slice(clientKey.indexOf(':') + 1) === browserId && !!client.instance)?.[1];
+    // A broker record can outlive its MV3 worker proof. The proof registry owns
+    // liveness; a released worker must not reserve this browser id against its successor.
+    const verified = [...this.clients].find(([clientKey, client]) => clientKey.slice(clientKey.indexOf(':') + 1) === browserId && isWorkerInstance(client.instance))?.[1];
     const proof = typeof instance === 'string' && instance.length > 0 && browserHost(host) === 'cos' && transport === 'cos' ? instance : null;
     if (verified && (!proof || verified.instance !== proof)) return { epoch: this.epoch, requests: [], unproven: true };
     const generation = proof ? ((known?.instance === proof && known.generation) || (verified?.instance === proof && verified.generation) || randomUUID()) : null;

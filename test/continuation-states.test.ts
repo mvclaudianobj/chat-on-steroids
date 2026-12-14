@@ -91,8 +91,8 @@ function recordAs(token: string, patch: Record<string, unknown>) {
 }
 
 describe('the exits of a Compact & Resume ticket that were not pinned', () => {
-  // Exit: awaiting-summary, source Send dispatched -> attempted-unresolved (the click never reached ChatGPT).
-  it('hands the armed source Send back only on the page proof, after 15 seconds, and then lets it be sent once more', async () => {
+  // A negative page observation is recorded, but cannot release a dispatched Send fence.
+  it('records the page proof that a dispatched source Send was not received without replaying it', async () => {
     vi.useFakeTimers();
     const summary = await createSession({ title: 'undelivered click', conversationId: CHAT_A });
     const { token } = await openContinuationNow(summary.id, CHAT_A);
@@ -112,9 +112,11 @@ describe('the exits of a Compact & Resume ticket that were not pinned', () => {
     expect(continuationByToken(token)!.sourceSend.state).toBe('dispatched-unresolved');
 
     const released = await releaseUndeliveredSourceDispatchNow(token, 'm-before', dispatchedAt + 1);
-    expect(released).toMatchObject({ state: 'attempted-unresolved', messageId: null });
-    // The next Send is the first one: the fence can be armed again, exactly once.
-    expect(await dispatchContinuationSourceSendNow(token, 'm-before')).toBe(true);
+    expect(released).toMatchObject({ state: 'dispatched-unresolved', messageId: null, undeliveredAt: expect.any(Number) });
+    expect(released!.undeliveredAt).toBeGreaterThan(dispatchedAt);
+    // The negative observation is evidence, not a terminal receipt. ChatGPT may still accept late.
+    expect((await beginContinuationSourceSendNow(token))?.allowed).toBe(false);
+    expect(await dispatchContinuationSourceSendNow(token, 'm-before')).toBe(false);
     expect(await dispatchContinuationSourceSendNow(token, 'm-before')).toBe(false);
   });
 

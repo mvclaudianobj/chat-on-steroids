@@ -12,9 +12,10 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-/** Documents under docs/ that tests or code read, and folders that carry licence or release evidence. */
+/** Documents under docs/ that code directly reads or names as operational guidance, and licence/release evidence folders. */
 const READ_BY_CODE = [
   /^docs\/(?:README|setup|tool-surface|usage-model-attribution)\.md$/,
+  /^docs\/(?:community-merge|design\/ui-standard)\.md$/,
   /^docs\/archive\/(?:README|bug-audit-2026-08-24)\.md$/,
   /^docs\/(?:licenses|release-notes)\//
 ];

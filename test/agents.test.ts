@@ -167,6 +167,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  setWorkerMemoryProbeForTests();
   resetAgentsForTests();
   resetSessionStoreForTests();
   await removeTempDir(dir);
@@ -174,7 +175,9 @@ afterAll(async () => {
 
 beforeEach(() => {
   resetAgentsForTests();
-  setWorkerMemoryProbeForTests();
+  // Worker admission tests exercise the broker/workspace contract, not this host's
+  // fluctuating free RAM. The dedicated low-memory case supplies its own probe.
+  setWorkerMemoryProbeForTests(async () => 16 * 1024 ** 3);
   resetRecorderForTests();
   resetWorkspaces();
   // The real app wires the broker's immediate persistence sink during startup. MCP endpoint

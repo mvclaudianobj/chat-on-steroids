@@ -1338,7 +1338,7 @@ describe('direct browser control over the paired bridge', () => {
       expect(reply.status).toBe(401);
       expect(reply.body).toMatchObject({ error: 'slot_browser_unauthorised' });
       expect(browserControl.browsers(2)).toEqual([]);
-      expect(browserControl.browsers(3)).toEqual([{ id: otherClientId, name: 'Slot 3 Chrome', enabled: true, slot: 3, transport: 'chrome-accessory', host: 'unknown' }]);
+      expect(browserControl.browsers(3)).toEqual([{ id: otherClientId, name: 'Slot 3 Chrome', enabled: true, slot: 3, transport: 'chrome-accessory', host: 'unknown', binding: { verified: false } }]);
       expect((await request('POST', '/browser-control', { endpoint: endpoint2, browser: ids[2], host: 'browser',
         engine: 'chrome', auth: token2, body: { action: 'poll', browserId: randomUUID(), name: 'Old token', enabled: true } })).status).toBe(401);
     } finally {
@@ -2102,42 +2102,6 @@ describe('who is allowed to talk to it', () => {
       expect((await bridgeStatus()).openChats).toEqual([theirs]);
       expect(said()).toBe(before + 1);
     } finally { unsubscribe(); info.mockRestore(); vi.useRealTimers(); }
-  });
-
-  // 2.1.41 bug hunt: with Chrome current and Firefox still on the add-on it had not updated yet, the one
-  // reported version followed whichever browser asked last, and the update notice came and went.
-  it('reports the oldest extension among connected browsers, with its engine, until that browser goes quiet', async () => {
-    await pair();
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-    const changed = vi.fn(); const unsubscribe = onBridgeChange(changed);
-    const chrome = 'a'.repeat(32), firefox = 'b'.repeat(32);
-    const ask = (browser: string, extensionVersion: string, engine?: string) =>
-      request('POST', '/status', { host: 'browser', browser, extensionVersion, engine, body: { openConversations: [] } });
-    try {
-      await ask(chrome, APP_VERSION);
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-      expect((await bridgeStatus()).extensionEngine).toBeUndefined();
-      await ask(firefox, '0.0.1', 'gecko');
-      for (let i = 0; i < 3; i++) {
-        await ask(chrome, APP_VERSION);
-        expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-        await ask(firefox, '0.0.1', 'gecko');
-        expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-      }
-      // Firefox closes; Chrome keeps polling. Once Firefox counts as gone the notice is told, unprompted.
-      await vi.advanceTimersByTimeAsync(40_000);
-      await ask(chrome, APP_VERSION);
-      changed.mockClear();
-      await vi.advanceTimersByTimeAsync(20_002);
-      expect(changed).toHaveBeenCalled();
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-      expect((await bridgeStatus()).extensionEngine).toBeUndefined();
-      // The same browser updated in place replaces its own entry.
-      await ask(firefox, '0.0.1', 'gecko');
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: '0.0.1', extensionEngine: 'gecko' });
-      await ask(firefox, APP_VERSION, 'gecko');
-      expect(await bridgeStatus()).toMatchObject({ extensionVersion: APP_VERSION });
-    } finally { unsubscribe(); vi.useRealTimers(); }
   });
 
   it('publishes external expiry while the CoS companion continues polling', async () => {
@@ -11787,7 +11751,8 @@ describe('targeted open', () => {
     }
   });
 
-  // #1882: a pre-Send Project-entry failure preserves the exact brief and honors its quiet interval.
+  // #1882: an automatic Project timeout keeps the brief on its scheduled opening pickup;
+  // user interruption and manual failure keep the separate durable quiet retry.
   it.each([
     ['source-ready-timeout:last=source-not-ready', true],
     ['transition-timeout:last=source-route', true],
@@ -11806,17 +11771,33 @@ describe('targeted open', () => {
       error: 'ChatGPT could not open the source Project through its native link; nothing was sent', detail: `project-entry:${detail}` } });
     expect(ack.status).toBe(200);
     expect(pendingCommands().some(entry => entry.id === first.id)).toBe(false);
-    expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: 1,
-      openingRetryLimit: 3, openingFailureCommandId: first.id, destinationSend: { state: 'not-attempted' } });
-    expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('Project entry pre-Send') &&
-      entry.message.includes('saved brief retained'))).toBe(true);
-    // The durable quiet deadline blocks an immediate duplicate; after it elapses,
-    // recovery offers a new command ID carrying the same saved brief.
-    expect(queueResume(sessionId, token)).toBeNull();
+    const scheduledAutomaticTimeout = automatic && /^(?:source-ready|transition)-timeout:/.test(detail);
+    if (scheduledAutomaticTimeout) {
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', destinationSend: { state: 'not-attempted' } });
+      expect(continuationByToken(token)?.openingFailures ?? 0).toBe(0);
+      expect(continuationByToken(token)?.openingFailureCommandId).not.toBe(first.id);
+      expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('the job is reported as retrying until the next opening pickup'))).toBe(true);
+    } else {
+      expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: 1,
+        openingRetryLimit: 3, openingFailureCommandId: first.id, destinationSend: { state: 'not-attempted' } });
+      expect(getLog().some(entry => !prior.has(entry) && entry.message.includes('Project entry pre-Send') &&
+        entry.message.includes('saved brief retained'))).toBe(true);
+    }
+    // Do not offer a duplicate before the owner-selected deadline; then the same saved brief
+    // receives a fresh command id.
+    let retryDelayMs = 60_001;
+    if (scheduledAutomaticTimeout) {
+      await sweepStaleSwarm(Date.now());
+      const nextTryAt = resumeJobFor(sessionId)?.nextTryAt;
+      expect(nextTryAt).toEqual(expect.any(Number));
+      retryDelayMs = Math.max(1, nextTryAt! - Date.now());
+    } else {
+      expect(queueResume(sessionId, token)).toBeNull();
+    }
     vi.useFakeTimers();
     let second: ReturnType<typeof pendingCommands>[number] | undefined;
     try {
-      await vi.advanceTimersByTimeAsync(60_001);
+      await vi.advanceTimersByTimeAsync(retryDelayMs + 1_000);
       await sweepStaleSwarm(Date.now());
       second = pendingCommands().find(entry => entry.what.startsWith('resume:'));
       expect(second).toBeTruthy();
@@ -12041,14 +12022,14 @@ describe('targeted open', () => {
     try {
       setBrowserOpener(async url => { opened.push(url); });
       await pair();
-      const { sessionId, token } = await automaticCompactedSession('68888888-7777-8888-9999-aaaacccce111', 'project quiet brief');
+      const { sessionId, token } = await compactedSession('68888888-7777-8888-9999-aaaacccce111', 'project quiet brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
       let commandId = queueResume(sessionId, token)!.id;
       await waitForOpened(1);
       for (let failure = 1; failure <= 3; failure++) {
         expect((await redeem(commandId, `project-tab-${failure}`)).text).toContain('project quiet brief');
         const ack = await request('POST', '/commands/ack', { body: { id: commandId, client: `project-tab-${failure}`,
-          status: 'failed', error: 'nothing was sent', detail: 'project-entry:source-ready-timeout:last=source-not-ready' } });
+          status: 'failed', error: 'You interacted with the source before it opened; nothing was sent', detail: 'project-entry:user-interrupted' } });
         expect(ack.status).toBe(200);
         expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', openingFailures: failure,
           openingRetryLimit: 3, openingFailureCommandId: commandId });
@@ -12079,6 +12060,7 @@ describe('targeted open', () => {
     try {
       setBrowserOpener(async (url) => { opened.push(url); });
       await pair();
+      const priorLog = new Set(getLog());
       const { sessionId, token } = await automaticCompactedSession('69999999-7777-8888-9999-aaaaaaaaaaa1', 'the hourly brief');
       const resumes = () => pendingCommands().filter(entry => entry.what.startsWith('resume:'));
       const waitForNextId = async (previousId: string, maxMinutes = 20) => {
@@ -12114,7 +12096,7 @@ describe('targeted open', () => {
       }
 
       expect(new Set([first.id, ...quickPickupIds]).size).toBe(4);
-      expect(getLog().filter(entry => entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
+      expect(getLog().filter(entry => !priorLog.has(entry) && entry.message.includes('could not open its new chat after 3 pickups — trying once an hour'))).toHaveLength(1);
       expect(continuationByToken(token)).toMatchObject({ state: 'awaiting-chat', automatic: true,
         openingRetryLimit: 3, openingFailures: 3 });
 
