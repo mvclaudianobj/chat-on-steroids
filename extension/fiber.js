@@ -2881,7 +2881,21 @@
     const candidates = [];
     if (triggers.length <= 8) for (const trigger of triggers) {
       try {
-        const picker = readPickerSnapshot(trigger) || readShellPickerSnapshot(trigger);
+        const read = node => readPickerSnapshot(node) || readShellPickerSnapshot(node);
+        let picker = read(trigger);
+        // The native Codex composer exposes its selected execution id on this label, while the
+        // React picker owner can sit on the label's own Fiber instead of the reasoning button.
+        // Use that one provider-marked child only as an alternate path to the same owner state;
+        // the attribute value itself never establishes a model or account catalog.
+        if (!picker) {
+          const labels = trigger.querySelectorAll('[data-model-selection-label]');
+          if (labels.length === 1) {
+            const label = labels[0].getAttribute('data-model-selection-label');
+            const state = read(labels[0]);
+            const selected = state?.choices.find(choice => choice.bucket === state.currentBucket);
+            if (selected?.id === label) picker = state;
+          }
+        }
         if (picker) candidates.push({ node: trigger, picker });
       } catch { /* An unrelated native menu is not picker evidence. */ }
     }

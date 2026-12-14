@@ -663,6 +663,35 @@ it.each(['data-codex-intelligence-trigger', 'data-composer-navigation-target'])(
   expect(await f.api.selectModelSettings('future-model', 'ultra')).toBe(true);
   expect(f.api.visibleModelSelection()).toEqual({ model: 'future-model', reasoningEffort: 'ultra' });
 });
+it('reads the picker owner from its one native model-selection label when the reasoning trigger has no Fiber', async () => {
+  const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
+  trigger.removeAttribute('aria-haspopup'); trigger.setAttribute('data-composer-navigation-target', 'reasoning');
+  trigger.setAttribute('data-selected-reasoning-effort', 'high');
+  const label = doc.createElement('span'); label.setAttribute('data-model-selection-label', 'gpt-5-6-thinking'); label.textContent = 'GPT-5.6 Sol';
+  trigger.append(label);
+  const fiber = (trigger as any).__reactFiber$test;
+  delete (trigger as any).__reactFiber$test;
+  (label as any).__reactFiber$test = fiber;
+  const read = () => new Promise<any>(resolve => {
+    const receive = (event: MessageEvent) => { if (event.data?.source === 'clf-picker-reply') { page.window.removeEventListener('message', receive as any); resolve(event.data); } };
+    page.window.addEventListener('message', receive as any);
+    page.window.postMessage({ source: 'clf-picker-ask', nonce: 'native-model-label-owner' }, page.window.location.origin);
+  });
+
+  const reply = await read();
+  expect(reply.picker?.choices).toHaveLength(3);
+  expect(f.api.visibleModelSelection()).toEqual({ model: 'gpt-5-6-thinking', reasoningEffort: 'high' });
+  expect(f.actions).not.toHaveBeenCalled();
+  label.setAttribute('data-model-selection-label', 'different-model');
+  expect((await read()).picker).toBeNull();
+  expect(f.api.visibleModelSelection()).toBeNull();
+  label.setAttribute('data-model-selection-label', 'gpt-5-6-thinking');
+  const secondLabel = label.cloneNode(true);
+  (secondLabel as any).__reactFiber$test = fiber;
+  trigger.append(secondLabel);
+  expect((await read()).picker).toBeNull();
+  expect(f.api.visibleModelSelection()).toBeNull();
+});
 it.each(['Hoch', '高', 'عالٍ'])('uses the reported machine effort rather than translated caption %s without claiming a catalog', async caption => {
   const f = fixture(), doc = page.window.document, trigger = doc.querySelector('button')!;
   doc.querySelector('#prompt-textarea')!.removeAttribute('id');
